@@ -1,0 +1,153 @@
+# The app target lives outside `Sources/` so that `swift build` and `swift test`
+# keep working untouched — both peer sessions depend on the package staying a
+# plain SwiftPM package with no Xcode in the loop.
+#
+# The `.xcodeproj` itself is generated, not committed: three sessions share one
+# worktree and a pbxproj is the worst possible file to merge. Regenerate with:
+#
+#     cd App && xcodegen generate
+#
+name: Mirume
+
+options:
+  bundleIdPrefix: wtf.laux
+  deploymentTarget:
+    macOS: "27.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+  groupSortPosition: top
+
+# English base, German maintained alongside — see Resources/Localizable.xcstrings.
+fileGroups:
+  - ../PLAN.md
+  - ../docs/APP-BRIEF.md
+
+packages:
+  Mirume:
+    path: ..
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    # SE-0466. The UI target is the one place a MainActor default is right: it
+    # is almost entirely main-thread code, and the package deliberately does the
+    # opposite. Decode and I/O opt out explicitly with `nonisolated`/`actor`.
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY: YES
+    # Apple silicon only (the user, 2026-11-09). A universal Release compiled
+    # every module twice, optimised, and nobody runs this on an Intel Mac.
+    ARCHS: arm64
+    CLANG_ENABLE_MODULES: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEAD_CODE_STRIPPING: YES
+    GCC_TREAT_WARNINGS_AS_ERRORS: NO
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: NO
+    LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+    SWIFT_EMIT_LOC_STRINGS: YES
+
+targets:
+  Mirume:
+    type: application
+    platform: macOS
+    sources:
+      - path: Mirume
+    dependencies:
+      - package: Mirume
+        product: MirumeCore
+      - package: Mirume
+        product: MirumeDB
+      - package: Mirume
+        product: MirumeIngest
+      - package: Mirume
+        product: MirumeMedia
+      - package: Mirume
+        product: MirumeCoordinator
+      - package: Mirume
+        product: MirumeImmich
+      - package: Mirume
+        product: MirumeDevelop
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: wtf.laux.Mirume
+        PRODUCT_NAME: Mirume
+        INFOPLIST_FILE: Mirume/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Mirume/Mirume.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        COMBINE_HIDPI_IMAGES: YES
+        # Developer ID distribution, non-sandboxed: the app reads folders the
+        # user drops from anywhere, including NAS mounts, and a sandbox would
+        # turn every reopen into a bookmark-resolution problem for no security
+        # gain in a read-only viewer.
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_APP_SANDBOX: NO
+        # A real team, never ad-hoc: an ad-hoc signature's designated
+        # requirement is the binary's cdhash, so the login keychain saw every
+        # rebuild as a stranger and asked for the password before handing over
+        # the Immich key. Signed by the team, the requirement is bundle id +
+        # team and survives rebuilds. The team with the Developer ID cert.
+        # Set DEVELOPMENT_TEAM in a local gitignored App/Local.xcconfig
+        # (e.g. `DEVELOPMENT_TEAM = YOUR_TEAM_ID`) for signed builds.
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+        MIRUME_APP_COPY_DIR: $(SRCROOT)/../build/Debug
+        MIRUME_DISPLAY_NAME: Mirume
+      configs:
+        # Debug is its own app to macOS: a separate bundle identifier gives it
+        # its own UserDefaults domain, so toggles flipped while debugging never
+        # leak into the build the user actually works in, and Launch Services
+        # keeps the two apart. The display name tells them apart in the Dock.
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: wtf.laux.Mirume.debug
+          MIRUME_DISPLAY_NAME: Mirume Debug
+        Release:
+          # Signed as it ships. No provisioning profile: nothing in the
+          # entitlements needs one.
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: Developer ID Application
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+          MIRUME_APP_COPY_DIR: $(SRCROOT)/../build
+
+schemes:
+  Mirume:
+    build:
+      targets:
+        Mirume: all
+      # The .app lands in the repo's `build/` (gitignored) for every build,
+      # Xcode's ⌘R included — never only in DerivedData, where nobody looks
+      # for it. Release flat at build/Mirume.app, Debug one level down so
+      # the two cannot overwrite each other.
+      #
+      # Copied, not built there: CONFIGURATION_BUILD_DIR on the target moved
+      # only the app, while the package products kept building in DerivedData,
+      # and the app compiled against whatever stale package modules an earlier
+      # build had left in build/ — a link failure the moment a package API
+      # changed. And a scheme post-action, not a build phase: script phases run
+      # before code signing, so a copy made there is unsigned and macOS refuses
+      # to open it.
+      #
+      # Build post-actions also run for `clean`, when there is no app to copy:
+      # unguarded, that deleted the copy in build/ and then failed the whole
+      # `clean build`. Only a build with a product to show for it copies.
+      postActions:
+        - name: Copy app to build/
+          settingsTarget: Mirume
+          script: |
+            [ "$ACTION" = build ] || exit 0
+            [ -d "$BUILT_PRODUCTS_DIR/$FULL_PRODUCT_NAME" ] || exit 0
+            mkdir -p "$MIRUME_APP_COPY_DIR"
+            rm -rf "$MIRUME_APP_COPY_DIR/$FULL_PRODUCT_NAME"
+            ditto "$BUILT_PRODUCTS_DIR/$FULL_PRODUCT_NAME" "$MIRUME_APP_COPY_DIR/$FULL_PRODUCT_NAME"
+            # ditto keeps the bundle folder's date from DerivedData, where it
+            # was made once and only its contents change — so Finder showed
+            # every fresh build as days old. The date is not signed content.
+            touch "$MIRUME_APP_COPY_DIR/$FULL_PRODUCT_NAME"
+    run:
+      config: Debug
+    archive:
+      config: Release

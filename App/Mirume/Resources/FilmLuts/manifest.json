@@ -1,0 +1,532 @@
+{
+  "attribution" : {
+    "citation" : "Andrea Volpato, spektrafilm: spectral simulation of analog photography; cite per upstream CITATION.cff (Zenodo DOI pending upstream).",
+    "license" : "spektrafilm LUT by Andrea Volpato, licensed under CC BY-SA 4.0. Full text and attribution requirements in SPEKTRAFILM_LICENSE.txt (shipped in this bundle); also at https:\/\/github.com\/andreavolpato\/spektrafilm\/blob\/main\/SPEKTRAFILM_LICENSE.txt.",
+    "source" : "spektrafilm",
+    "terms" : "Profiles and derivatives CC BY-SA 4.0; LUTs under spektrafilm's custom license: commercial use OK, free share, no resale.",
+    "url" : "https:\/\/github.com\/andreavolpato\/spektrafilm"
+  },
+  "luts" : [
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "5aaf90a1e900fefc117caae380c6c3b63f6488a95d7e06b91b78a18627e94514",
+      "film" : "fujifilm_c200",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Fujifilm C200",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1,
+        "slope" : 0.25
+      },
+      "sourceDigest" : "1ba2311de53dd1a2d33f45ed5930d799b573a5048ca30a97429849f313fbe8c2",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "77eb1e1c8995beb24607f45acf3d5495372d8d80dd820632878ccb202c97c38c",
+      "film" : "fujifilm_pro_400h",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Fujifilm Pro 400H",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.25
+      },
+      "sourceDigest" : "720c34400d28f6d9fd4c9c452f7332513a1f23b80f0a9adac2bdd2a42db524a9",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "d0fc3b6f96d40779d4c85ed5f6a1b8a6adbcc6d92d6c5829be36f35a750d0625",
+      "film" : "fujifilm_provia_100f",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Fujifilm Provia 100F",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : true,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "03bc9d5c1f8d89621460d0dac1526c122fd8770007b0fd43e09a348307067c4a",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "6136863c2cd321a5c5b7e3ecfa8dc5ea29ac82aba14c0e3e7d9c543d9cd336c4",
+      "film" : "fujifilm_xtra_400",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Fujifilm Superia X-Tra 400",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1,
+        "slope" : 0.25
+      },
+      "sourceDigest" : "6d62ffdb6f5f38a3cbd1a8faac87a65a751b8f3080f1d8da03e41102eabe2144",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "c9f0760792eb5259cb675feef679025d127d326029c4234ed26c0e802d18a216",
+      "film" : "fujifilm_velvia_100",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Fujifilm Velvia 100",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : true,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.25
+      },
+      "sourceDigest" : "f6696b002dc13968b909d955c66fb104f294894f8bf8f4ed6200eecb7337a569",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "cb4d571d2ce97051f239a433f1e196afc80432718bcc7cede95b1f22f5e5966a",
+      "film" : "kodak_ektachrome_100",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Ektachrome 100",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : true,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "3a3bd60faa186c95fd52391dd548667a44386edb64d88bb0418319f38527064d",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "a7ce9bb79984d23b5426a01c85de9dbe5c09c0dba1cbb8ed3f8e8dfe9e130afe",
+      "film" : "kodak_ektar_100",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Ektar 100",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1,
+        "slope" : 0.25
+      },
+      "sourceDigest" : "378f75e532a6631ed105a7b301d0e5d9fdb3e994e6c6853219d0881c9e3ea558",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "4c628d308ea9920947d53aa704e1383d00c9ae40091568097c97042458b2ccfb",
+      "film" : "kodak_gold_200",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Gold 200",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "9b4de3ceb69e127c3258603258f1e024af27001a10f9b5df78c43d6080fec66a",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "ee895c6ec9250ab4ac904bbccdd9e90276035f51fa5964ce1cb7f6d7977b4c7b",
+      "film" : "kodak_kodachrome_64",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Kodachrome 64",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : true,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "464e5f850e943ffce12f3e66d79815cc4ec278c1ab3c8789fbc111b5bdbbae75",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "040060886570c332fdcc3550784eeff5ed720b3449256351a4f00b4ca902bec0",
+      "film" : "kodak_portra_160",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Portra 160",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "85f320970251a76ab3819ac90924c560457321342bbff7212e139909b2aef576",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "9ec8f2772e7789ee1c7ae7ecab27833b15a3a0a9adc9d9275525ad5176549e58",
+      "film" : "kodak_portra_400",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Portra 400",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "5b6183cd76b22dbe7ab7cdc6251f04b29caf594332e469d9beb86f1924f84186",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "3181e24cfc76a8a611f32d7a7cbff45b3ceac75bda4330bc8ee869d72fd65101",
+      "film" : "kodak_portra_800",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Portra 800",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "d3a9e907185d207fa855f6f7afc7b6d52ed0a86db970959336c1406bd11c64b3",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "c66b241220cfdfed11062f83ffe3a36bb907f22c0e0752614971d3d7f53e70a5",
+      "film" : "kodak_portra_800_push1",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Portra 800 Push 1",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "eb72025823936fab6c305a45a138d8399f3d8b0b0808956f42514b6095c47ee9",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "8bca07030e94736c4291eda9697efbbcbc8783d7e8b996d433e3824646d15e8b",
+      "film" : "kodak_portra_800_push2",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Portra 800 Push 2",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1,
+        "slope" : 0.25
+      },
+      "sourceDigest" : "50bc46bb7a4c1b69e660de7ac157018ff2097238ded6f7ce0ca6f8fb78e0a2c7",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "d2d54c8c990309a5411424886191d4977b9a668b04f533c8dfb5781acc21c02e",
+      "film" : "kodak_ultramax_400",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak UltraMax 400",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "40fd26058333ae9a965f5f54c65f5a17fdec691b9900fae3d621e640900c74c0",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "13209ba47ee4e7546562be3c861937fc69689a3afcfa05c8999630aebc986463",
+      "film" : "kodak_verita_200d",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Verita 200D",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "1134ecb30a4bd8ef24850dbdb2a5578d07ba860276ac359ec95d62fa026741b8",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "c9b82bfd6c9315d9738d9cb737f2317bed3af3c56acf2041739dae2ee0ee9cb6",
+      "film" : "kodak_vision3_50d",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Vision3 50D",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "d2a570f92e6c66ea425afb6302c85f58e693af9c45b9d35d9764875d05211d3b",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "2c000a8971451837a7adb36a7b449b4a05db959ec5f225209052804f3949dfe8",
+      "film" : "kodak_vision3_200t",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Vision3 200T",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "d10eba488bfae0ebf250cda9492c2d2df986fd0a0aa8c013a764dc558ab54425",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "1edf0bab51f93cc70b4fa28a2b23c4acdceb3c5728a7613d7c0c4c143561ed68",
+      "film" : "kodak_vision3_250d",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Vision3 250D",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "75fce97e9e2241cd31b2ee934aa49fe78f45e3688e2225405674d81693f97ff9",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    },
+    {
+      "blackPoint" : {
+        "followsBase" : true,
+        "kneeStops" : -1
+      },
+      "digest" : "23a8fae17aa3877fed516f7cda170ca5d52a2e215fc00b2736f6eaf81086e6d3",
+      "film" : "kodak_vision3_500t",
+      "inputGain" : 0.99997838212899159,
+      "inputSpace" : "sRGB",
+      "name" : "Kodak Vision3 500T",
+      "outputSpace" : "sRGB",
+      "resolution" : 33,
+      "scanned" : false,
+      "shadowLift" : {
+        "kneeStops" : 1.5,
+        "slope" : 0.34999999999999998
+      },
+      "sourceDigest" : "27ace54b82b1a85f42d0f3066d834d01aabcb1fb94ea13fbb4d14374d7159940",
+      "spektrafilmVersion" : "0.3.4",
+      "stopsAboveMidgray" : 2.4739,
+      "whitePoint" : {
+        "kneeStops" : 1,
+        "shoulder" : 1,
+        "targetDisplay" : 1
+      }
+    }
+  ],
+  "schema" : 1
+}

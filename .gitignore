@@ -1,0 +1,74 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+DerivedData/
+Packages/
+*.resolved.backup
+*.xcodeproj
+!App/project.yml
+*.xcworkspace
+*.xcuserstate
+xcuserdata/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.xccheckout
+timeline.xctimeline
+playground.xcworkspace
+
+# Generated from App/project.yml by `cd App && xcodegen generate`.
+# A pbxproj is the worst file to merge, and multiple sessions share this worktree.
+App/*.xcodeproj
+
+# Build products dropped here by `xcodebuild`; the .app is a product, not a source.
+build/
+
+# Mirume project/style/database scratch files
+*.mirume
+*.mirume-wal
+*.mirume-shm
+*.sqlite-wal
+*.sqlite-shm
+
+# Python scripts (scripts/film-sims, scripts/ax, scripts/leftovers.py)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local secrets & environment
+.env
+.env.*
+!.env.example
+App/Local.xcconfig
+
+# Internal benchmark/comparison reports
+reports/
+
+# Editor & local agent state
+.claude/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Capture One reference screenshots, for looking at while building Develop.
+inspiration-for-edit/
+
+# Local research notes (large reference dumps, not part of the app source)
+research_notes/
+
+# Agents' list of leftovers safe to delete (machine-specific); see scripts/leftovers.py
+/SAFE-TO-DELETE.txt
