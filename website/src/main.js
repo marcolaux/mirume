@@ -1,9 +1,15 @@
 import './styles/site.css';
 import { COPY } from './i18n.js';
+import { createCameraDial } from './dial.js';
 
 // ============================================================================
-// Static Screenshot Registry
+// Ordered Keys & Static Screenshot Registry
 // ============================================================================
+const HERO_KEYS = ['compare', 'grid', 'color', 'looks', 'easy'];
+const DEVELOP_KEYS = ['color', 'exposure', 'easy', 'geometry', 'detail', 'portrait'];
+const WORKSPACE_KEYS = ['splits', 'tabs', 'multi', 'focus'];
+const SHORTCUT_KEYS = ['culling', 'editing', 'video', 'tabs', 'grid'];
+
 const HERO_IMAGES = {
   compare: {
     src: './screenshots/compare-wipe.webp',
@@ -69,13 +75,19 @@ const ZONE_META = [
 ];
 
 // ============================================================================
-// State
+// State & Three.js Camera Dial Instances
 // ============================================================================
 let currentLang = detectInitialLang();
 let activeHeroView = 'compare';
 let activeDevelopTab = 'color';
+let activeWorkspaceView = 'splits';
 let activeShortcutCat = 'culling';
 let activeZone = 5;
+
+let heroDial = null;
+let developDial = null;
+let workspaceDial = null;
+let shortcutsDial = null;
 
 function detectInitialLang() {
   try {
@@ -125,9 +137,9 @@ function swapFrameImage(frameEl, imgEl, { src, alt, title }) {
 }
 
 // ============================================================================
-// Renderers (Hero, Develop Workbench, Zone System, Shortcuts)
+// Renderers (Hero, Develop, Workspace, Zone System, Shortcuts)
 // ============================================================================
-function renderHeroView(key) {
+function renderHeroView(key, { syncDial = true } = {}) {
   activeHeroView = key;
   const frame = document.getElementById('hero-stage-frame');
   const img = document.getElementById('hero-stage-img');
@@ -142,9 +154,13 @@ function renderHeroView(key) {
   document.querySelectorAll('[data-hero-view]').forEach((btn) => {
     btn.setAttribute('aria-selected', String(btn.dataset.heroView === key));
   });
+
+  if (syncDial && heroDial) {
+    heroDial.setIndex(HERO_KEYS.indexOf(key));
+  }
 }
 
-function renderDevelopTab(key) {
+function renderDevelopTab(key, { syncDial = true } = {}) {
   activeDevelopTab = key;
   const frame = document.getElementById('develop-stage-frame');
   const img = document.getElementById('develop-stage-img');
@@ -170,6 +186,41 @@ function renderDevelopTab(key) {
   document.querySelectorAll('[data-develop-tab]').forEach((btn) => {
     btn.setAttribute('aria-selected', String(btn.dataset.developTab === key));
   });
+
+  if (syncDial && developDial) {
+    developDial.setIndex(DEVELOP_KEYS.indexOf(key));
+  }
+}
+
+function renderWorkspaceView(key, { syncDial = true } = {}) {
+  activeWorkspaceView = key;
+  const titleEl = document.getElementById('workspace-title');
+  const chipsEl = document.getElementById('workspace-chips');
+  const tagEl = document.getElementById('workspace-shortcut-tag');
+  const bulletsEl = document.getElementById('workspace-bullets');
+  const data = t(`workspace.panels.${key}`);
+  if (!data) return;
+
+  document.querySelectorAll('[data-ws-panel]').forEach((panel) => {
+    panel.classList.toggle('is-active', panel.dataset.wsPanel === key);
+  });
+
+  document.querySelectorAll('[data-ws-view]').forEach((btn) => {
+    btn.setAttribute('aria-selected', String(btn.dataset.wsView === key));
+  });
+
+  if (titleEl) titleEl.textContent = data.title;
+  if (chipsEl) chipsEl.textContent = data.chips;
+  if (tagEl) tagEl.textContent = data.tag;
+  if (bulletsEl) {
+    bulletsEl.innerHTML = data.bullets
+      .map((b) => `<li><span class="plus" aria-hidden="true">+</span><span>${b}</span></li>`)
+      .join('');
+  }
+
+  if (syncDial && workspaceDial) {
+    workspaceDial.setIndex(WORKSPACE_KEYS.indexOf(key));
+  }
 }
 
 function renderZoneReadout(index) {
@@ -207,7 +258,7 @@ function initZoneSystem() {
   renderZoneReadout(activeZone);
 }
 
-function renderShortcuts(cat) {
+function renderShortcuts(cat, { syncDial = true } = {}) {
   activeShortcutCat = cat;
   const grid = document.getElementById('shortcuts-grid');
   const list = t(`shortcuts.items.${cat}`) || [];
@@ -233,6 +284,10 @@ function renderShortcuts(cat) {
   document.querySelectorAll('[data-shortcut-cat]').forEach((btn) => {
     btn.setAttribute('aria-selected', String(btn.dataset.shortcutCat === cat));
   });
+
+  if (syncDial && shortcutsDial) {
+    shortcutsDial.setIndex(SHORTCUT_KEYS.indexOf(cat));
+  }
 }
 
 // ============================================================================
@@ -267,10 +322,11 @@ function applyLanguage(lang) {
     if (val) el.innerHTML = val;
   });
 
-  renderHeroView(activeHeroView);
-  renderDevelopTab(activeDevelopTab);
+  renderHeroView(activeHeroView, { syncDial: false });
+  renderDevelopTab(activeDevelopTab, { syncDial: false });
+  renderWorkspaceView(activeWorkspaceView, { syncDial: false });
   renderZoneReadout(activeZone);
-  renderShortcuts(activeShortcutCat);
+  renderShortcuts(activeShortcutCat, { syncDial: false });
 }
 
 // ============================================================================
@@ -379,6 +435,35 @@ function initReveals() {
 // Boot
 // ============================================================================
 document.addEventListener('DOMContentLoaded', () => {
+  // Initialize Three.js camera command wheels for every switchable section
+  heroDial = createCameraDial({
+    container: document.getElementById('dial-hero'),
+    count: HERO_KEYS.length,
+    initialIndex: 0,
+    onChange: (idx) => renderHeroView(HERO_KEYS[idx], { syncDial: false }),
+  });
+
+  developDial = createCameraDial({
+    container: document.getElementById('dial-develop'),
+    count: DEVELOP_KEYS.length,
+    initialIndex: 0,
+    onChange: (idx) => renderDevelopTab(DEVELOP_KEYS[idx], { syncDial: false }),
+  });
+
+  workspaceDial = createCameraDial({
+    container: document.getElementById('dial-workspace'),
+    count: WORKSPACE_KEYS.length,
+    initialIndex: 0,
+    onChange: (idx) => renderWorkspaceView(WORKSPACE_KEYS[idx], { syncDial: false }),
+  });
+
+  shortcutsDial = createCameraDial({
+    container: document.getElementById('dial-shortcuts'),
+    count: SHORTCUT_KEYS.length,
+    initialIndex: 0,
+    onChange: (idx) => renderShortcuts(SHORTCUT_KEYS[idx], { syncDial: false }),
+  });
+
   document.querySelectorAll('[data-lang]').forEach((btn) => {
     btn.addEventListener('click', () => applyLanguage(btn.dataset.lang));
   });
@@ -389,6 +474,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.querySelectorAll('[data-develop-tab]').forEach((btn) => {
     btn.addEventListener('click', () => renderDevelopTab(btn.dataset.developTab));
+  });
+
+  document.querySelectorAll('[data-ws-view]').forEach((btn) => {
+    btn.addEventListener('click', () => renderWorkspaceView(btn.dataset.wsView));
   });
 
   document.querySelectorAll('[data-shortcut-cat]').forEach((btn) => {

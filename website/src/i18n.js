@@ -4,9 +4,9 @@
 export const COPY = {
   en: {
     meta: {
-      title: 'Mirume (見る目) — Native macOS RAW & Video Darkroom',
+      title: 'Mirume — Native macOS RAW & Video Darkroom',
       description:
-        'Mirume (見る目 — the eye for judging quality) is a native macOS RAW and video viewer, culler, and non-destructive darkroom built with Swift, AppKit, and Core Image. Originals stay byte-identical.',
+        'Mirume is a native macOS RAW and video viewer, culler, and non-destructive darkroom built with Swift, AppKit, and Core Image. Originals stay byte-identical.',
     },
     nav: {
       skip: 'Skip to content',
@@ -14,9 +14,13 @@ export const COPY = {
       library: 'Library',
       develop: 'Develop',
       film: 'Film',
+      workspace: 'Workspace',
       workflow: 'Workflow',
       shortcuts: 'Shortcuts',
       faq: 'FAQ',
+    },
+    dial: {
+      cue: 'Drag wheel',
     },
     shot: {
       zoom: 'Inspect full resolution',
@@ -25,7 +29,7 @@ export const COPY = {
       details: 'In detail',
     },
     hero: {
-      gloss: 'the eye for judging quality',
+      subtitle: 'Mirume — RAW & Video Darkroom',
       stamp: 'Native macOS · Apple Silicon · Open Source',
       title: 'Your frames. Your darkroom.<br /><span class="serif-i">Nothing touched.</span>',
       lede: 'Mirume is a native macOS RAW and video viewer, culler, and non-destructive darkroom built with Swift, AppKit, and Core Image. Drop folders from a local drive or NAS, judge tens of thousands of frames without lag, and develop with spectral film stocks — while your originals stay byte-identical.',
@@ -211,8 +215,65 @@ export const COPY = {
         'Pure White — specular light sources',
       ],
     },
+    workspace: {
+      eyebrow: '04 — Workspace',
+      title: 'Tabs, splits, and windows that <span class="serif-i">move</span> with you.',
+      body: 'Never get trapped in a single fixed catalog screen. Open tabs inside any pane, split right or down to compare shoots beside a live darkroom, tear tabs into independent windows across displays, and restore every layout automatically.',
+      tabs: {
+        splits: 'Split Panes',
+        tabs: 'Tabs per Pane',
+        multi: 'Multi-Window',
+        focus: 'Focus Mode',
+      },
+      panels: {
+        splits: {
+          title: 'Side-by-side grid & darkroom splits',
+          tag: '⌘\\ SPLIT RIGHT · ⇧⌘\\ SPLIT DOWN',
+          chips: '⌘\\ Split Right · ⇧⌘\\ Split Down · ⌥⌘ Arrows',
+          bullets: [
+            '<strong>Split any pane right or down</strong> — Keep your contact sheet scrolling on the left while grading a full-height RAW on the right.',
+            '<strong>Full-height viewer panes</strong> — Grid toolbars and filter chips disappear automatically above viewer panes so images get every pixel.',
+            '<strong>Instant pane focus</strong> — Jump between adjacent panes with ⌥⌘←/→/↑/↓; single-key shortcuts always route to the focused pane.',
+            '<strong>Drag tabs across panes</strong> — Re-arrange a shoot layout on the fly without closing your current loupe or losing scroll state.',
+          ],
+        },
+        tabs: {
+          title: 'Independent tabs inside every pane',
+          tag: '⌘T NEW TAB · ⌃TAB CYCLE · ⌘1–9 JUMP',
+          chips: 'Per-Tab Scroll · Per-Tab Zoom · Reopen Closed Tab (⇧⌘T)',
+          bullets: [
+            '<strong>Own state per tab</strong> — Each tab holds its own folder scope, filters, grid scroll position, loupe zoom, and active develop face.',
+            '<strong>Quiet chrome until needed</strong> — A single-tab window hides the tab strip automatically so small sessions stay minimal.',
+            '<strong>Horizontal + vertical nesting</strong> — Combine a Wipe Compare tab on top with an independent golden-hour contact sheet underneath.',
+            '<strong>Undo closed tabs</strong> — Press ⇧⌘T to bring back a closed tab exactly where you left off.',
+          ],
+        },
+        multi: {
+          title: 'Multi-window darkrooms & .mirume projects',
+          tag: '⌘N NEW WINDOW · ⇧⌘N NEW PROJECT',
+          chips: 'Dual-Display Grading · Torn-Off Tabs · Session Restore',
+          bullets: [
+            '<strong>Tear any tab into a window</strong> — Put your 85k-item library on one screen and a full-screen 3-Way Color darkroom on your reference display.',
+            '<strong>Shared live database</strong> — Ratings, color labels, and recipe tweaks reflect immediately across every open window.',
+            '<strong>Independent .mirume documents</strong> — Keep client shoots or travel archives in dedicated project files with full layout restore.',
+            '<strong>Native AppKit windows</strong> — True macOS window management, Mission Control, and Stage Manager support.',
+          ],
+        },
+        focus: {
+          title: 'Full-window focus without losing your layout',
+          tag: '⇧F FULL-WINDOW FOCUS · F FULL SCREEN',
+          chips: 'Zero Layout Jump · Instant Return · Preserves Splits',
+          bullets: [
+            '<strong>Expand any split pane instantly</strong> — Press ⇧F to bring the focused viewer over the entire window for uninterrupted color judgment.',
+            '<strong>Underlying splits stay steady</strong> — Your grid scroll position, open tabs, and sibling panes wait untouched beneath.',
+            '<strong>Clean keyboard toggle</strong> — Tap ⇧F or Esc to drop right back into your multi-pane workspace.',
+            '<strong>Distraction-free loupe</strong> — Pair with I and E to hide or summon the EXIF and Develop panels on demand.',
+          ],
+        },
+      },
+    },
     workflow: {
-      eyebrow: '04 — Workflow',
+      eyebrow: '05 — Workflow',
       title: 'From camera card to timeline.',
       lede: 'Built for hybrid photographers and videographers who keep their own storage — local drives, a home NAS, or a self-hosted Immich server.',
       video: {
@@ -271,7 +332,7 @@ export const COPY = {
       },
     },
     shortcuts: {
-      eyebrow: '05 — Shortcuts',
+      eyebrow: '06 — Shortcuts',
       title: 'One hand on the keys.',
       body: 'Collision-free single keys modeled on Lightroom, Capture One, and NLE shuttles. Press ⌘/ or ? inside Mirume at any time.',
       cats: {
@@ -375,9 +436,9 @@ export const COPY = {
 
   de: {
     meta: {
-      title: 'Mirume (見る目) — Native macOS RAW- & Video-Dunkelkammer',
+      title: 'Mirume — Native macOS RAW- & Video-Dunkelkammer',
       description:
-        'Mirume (見る目 — das Auge für Qualität) ist ein nativer macOS-Viewer, Culler und eine nicht-destruktive Dunkelkammer für RAW und Video, geschrieben in Swift, AppKit und Core Image.',
+        'Mirume ist ein nativer macOS-Viewer, Culler und eine nicht-destruktive Dunkelkammer für RAW und Video, geschrieben in Swift, AppKit und Core Image.',
     },
     nav: {
       skip: 'Zum Inhalt springen',
@@ -385,9 +446,13 @@ export const COPY = {
       library: 'Mediathek',
       develop: 'Entwickeln',
       film: 'Film',
+      workspace: 'Arbeitsbereich',
       workflow: 'Workflow',
       shortcuts: 'Kurzbefehle',
       faq: 'Fragen',
+    },
+    dial: {
+      cue: 'Rad drehen',
     },
     shot: {
       zoom: 'In voller Auflösung ansehen',
@@ -396,7 +461,7 @@ export const COPY = {
       details: 'Im Detail',
     },
     hero: {
-      gloss: 'das Auge für Qualität',
+      subtitle: 'Mirume — RAW- & Video-Dunkelkammer',
       stamp: 'Natives macOS · Apple Silicon · Open Source',
       title: 'Deine Bilder. Deine Dunkelkammer.<br /><span class="serif-i">Nichts angetastet.</span>',
       lede: 'Mirume ist ein nativer macOS-Viewer, Culler und eine nicht-destruktive Dunkelkammer für RAW und Video — geschrieben in Swift, AppKit und Core Image. Ziehe Ordner von der lokalen Platte oder vom NAS hinein, sichte Zehntausende Bilder verzögerungsfrei und entwickle mit spektralen Filmsimulationen, während deine Originale Byte für Byte unverändert bleiben.',
@@ -582,8 +647,65 @@ export const COPY = {
         'Reines Weiß — Lichtquellen & Spitzlichter',
       ],
     },
+    workspace: {
+      eyebrow: '04 — Arbeitsbereich',
+      title: 'Tabs, Splits und Fenster, die sich dir <span class="serif-i">anpassen</span>.',
+      body: 'Kein starres Ein-Fenster-Korsett. Öffne Tabs in jedem Bereich, teile Ansichten nach rechts oder unten neben deiner Dunkelkammer, ziehe Tabs auf eigene Fenster und stelle jedes Layout automatisch wieder her.',
+      tabs: {
+        splits: 'Geteilte Bereiche',
+        tabs: 'Tabs je Bereich',
+        multi: 'Mehrere Fenster',
+        focus: 'Fokus-Modus',
+      },
+      panels: {
+        splits: {
+          title: 'Übersicht & Dunkelkammer nebeneinander',
+          tag: '⌘\\ RECHTS TEILEN · ⇧⌘\\ UNTEN TEILEN',
+          chips: '⌘\\ Rechts teilen · ⇧⌘\\ Unten teilen · ⌥⌘ Pfeiltasten',
+          bullets: [
+            '<strong>Jede Ansicht frei teilen</strong> — Links durch den Kontaktbogen blättern, rechts ein RAW in voller Höhe entwickeln.',
+            '<strong>Volle Höhe für Viewer-Bereiche</strong> — Grid-Leisten blenden sich über Viewer-Bereichen automatisch aus, damit Bilder maximalen Raum bekommen.',
+            '<strong>Direkter Fokuswechsel</strong> — Mit ⌥⌘←/→/↑/↓ zwischen Bereichen springen; Einzeltasten steuern immer den aktiven Bereich.',
+            '<strong>Tabs frei verschieben</strong> — Ziehe Tabs zwischen geteilten Bereichen hin und her, ohne Zoom oder Auswahl zu verlieren.',
+          ],
+        },
+        tabs: {
+          title: 'Eigene Tabs in jedem Bereich',
+          tag: '⌘T NEUER TAB · ⌃TAB WECHSELN · ⌘1–9 SPRINGEN',
+          chips: 'Eigener Scrollstand · Eigener Zoom · Tab wiederherstellen (⇧⌘T)',
+          bullets: [
+            '<strong>Eigener Zustand pro Tab</strong> — Jeder Tab merkt sich Ordner, Filter, Scrollposition, Lupen-Zoom und aktive Entwickeln-Ansicht.',
+            '<strong>Ruhige Oberfläche bei Einzelansicht</strong> — Bei nur einem Tab verschwindet die Tableiste automatisch.',
+            '<strong>Vertikale + horizontale Kombination</strong> — Oben der Wischvergleich, darunter ein eigener Kontaktbogen im selben Fenster.',
+            '<strong>Versehentlich geschlossen?</strong> — Mit ⇧⌘T kehrt der geschlossene Tab exakt an derselben Stelle zurück.',
+          ],
+        },
+        multi: {
+          title: 'Mehrere Fenster & .mirume-Projekte',
+          tag: '⌘N NEUES FENSTER · ⇧⌘N NEUES PROJEKT',
+          chips: 'Zwei-Monitor-Grading · Abgelöste Tabs · Sitzung wiederherstellen',
+          bullets: [
+            '<strong>Tabs in eigene Fenster ziehen</strong> — Die Mediathek auf dem Laptop, die 3-Wege-Farbkorrektur auf dem kalibrierten Referenzmonitor.',
+            '<strong>Gemeinsame Live-Datenbank</strong> — Bewertungen, Farbmarkierungen und Rezepte aktualisieren sich sofort über alle Fenster.',
+            '<strong>Eigene .mirume-Projekte</strong> — Trenne Kunden-Shootings oder Reisen in eigenständige Projektdateien mit voller Wiederherstellung.',
+            '<strong>Natives AppKit-Fenstermanagement</strong> — Voll integriert in Mission Control, Spaces und Stage Manager.',
+          ],
+        },
+        focus: {
+          title: 'Fokus-Modus ohne Layout-Verlust',
+          tag: '⇧F FOKUS-MODUS · F VOLLBILD',
+          chips: 'Kein Springen · Sofort zurück · Splits bleiben erhalten',
+          bullets: [
+            '<strong>Aktiven Bereich sofort maximieren</strong> — ⇧F legt die aktuelle Lupe ruhig über das gesamte Fenster zur ungestörten Beurteilung.',
+            '<strong>Dein Layout wartet darunter</strong> — Alle geteilten Bereiche, offenen Tabs und Scrollpositionen bleiben exakt erhalten.',
+            '<strong>Ein Tastendruck zurück</strong> — Erneutes ⇧F oder Esc bringt deinen geteilten Arbeitsbereich unmittelbar zurück.',
+            '<strong>Ablenkungsfreies Sichten</strong> — Kombiniere I und E, um Inspektor und Dunkelkammer bei Bedarf ein- oder auszublenden.',
+          ],
+        },
+      },
+    },
     workflow: {
-      eyebrow: '04 — Workflow',
+      eyebrow: '05 — Workflow',
       title: 'Von der Speicherkarte bis zur Timeline.',
       lede: 'Gemacht für Fotografen und hybride Filmemacher mit eigenem Speicher — lokale SSDs, ein NAS zu Hause oder ein selbst gehosteter Immich-Server.',
       video: {
@@ -642,7 +764,7 @@ export const COPY = {
       },
     },
     shortcuts: {
-      eyebrow: '05 — Kurzbefehle',
+      eyebrow: '06 — Kurzbefehle',
       title: 'Eine Hand auf der Tastatur.',
       body: 'Kollisionsfreie Einzeltasten nach dem Vorbild von Lightroom, Capture One und Schnittprogrammen. Drücke jederzeit ⌘/ oder ? in Mirume.',
       cats: {

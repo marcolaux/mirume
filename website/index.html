@@ -10,10 +10,10 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'"
     />
-    <title>Mirume (見る目) — Native macOS RAW &amp; Video Darkroom</title>
+    <title>Mirume — Native macOS RAW &amp; Video Darkroom</title>
     <meta
       name="description"
-      content="Mirume (見る目 — the eye for judging quality) is a native macOS RAW and video viewer, culler, and non-destructive darkroom built with Swift, AppKit, and Core Image. Originals stay byte-identical."
+      content="Mirume is a native macOS RAW and video viewer, culler, and non-destructive darkroom built with Swift, AppKit, and Core Image. Originals stay byte-identical."
     />
     <meta name="theme-color" content="#0a0908" />
 
@@ -21,10 +21,10 @@
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Mirume" />
     <meta property="og:url" content="https://mirume.miniml.net/" />
-    <meta property="og:title" content="Mirume (見る目) — Native macOS RAW &amp; Video Darkroom" />
+    <meta property="og:title" content="Mirume — Native macOS RAW &amp; Video Darkroom" />
     <meta
       property="og:description"
-      content="Fast culling, display-only LOG view assist, 20 spectral film simulations, 3-way color grading, Vision AI masks, and native Immich integration. Non-destructive by design."
+      content="Fast culling, display-only LOG view assist, 20 spectral film simulations, 3-way color grading, multi-window splits, Vision AI masks, and native Immich integration."
     />
     <meta property="og:image" content="https://mirume.miniml.net/brand/og-preview.jpg" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -45,7 +45,6 @@
         <a href="#top" class="brand" aria-label="Mirume">
           <img src="./brand/icon-192.png" alt="" class="brand-icon" width="26" height="26" />
           <span>Mirume</span>
-          <span class="brand-kanji" lang="ja">見る目</span>
         </a>
 
         <nav class="nav-links" aria-label="Sections">
@@ -53,6 +52,7 @@
           <a href="#library" data-i18n="nav.library">Library</a>
           <a href="#develop" data-i18n="nav.develop">Develop</a>
           <a href="#film" data-i18n="nav.film">Film</a>
+          <a href="#workspace" data-i18n="nav.workspace">Workspace</a>
           <a href="#workflow" data-i18n="nav.workflow">Workflow</a>
           <a href="#shortcuts" data-i18n="nav.shortcuts">Shortcuts</a>
           <a href="#faq" data-i18n="nav.faq">FAQ</a>
@@ -91,7 +91,7 @@
           <div class="hero-head-row">
             <img src="./brand/icon-192.png" alt="Mirume" class="hero-mark" width="56" height="56" />
             <div class="hero-stamp">
-              <span class="hero-stamp-jp" lang="ja">見る目 — <span class="serif-i" data-i18n="hero.gloss">the eye for judging quality</span></span>
+              <span class="hero-stamp-name" data-i18n="hero.subtitle">Mirume — RAW &amp; Video Darkroom</span>
               <span class="hero-stamp-meta" data-i18n="hero.stamp">Native macOS · Apple Silicon · Open Source</span>
             </div>
           </div>
@@ -138,23 +138,39 @@
               <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
             </figure>
 
-            <div class="strip-bar">
-              <div class="strip-tabs" role="tablist" aria-label="Mirume workspace views">
-                <button type="button" class="strip-tab" role="tab" aria-selected="true" data-hero-view="compare">
-                  <span class="idx">01</span><span data-i18n="hero.tabs.compare">Wipe Compare</span>
-                </button>
-                <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="grid">
-                  <span class="idx">02</span><span data-i18n="hero.tabs.grid">Library Grid</span>
-                </button>
-                <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="color">
-                  <span class="idx">03</span><span data-i18n="hero.tabs.color">3-Way Color</span>
-                </button>
-                <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="looks">
-                  <span class="idx">04</span><span data-i18n="hero.tabs.looks">Film Stocks</span>
-                </button>
-                <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="easy">
-                  <span class="idx">05</span><span data-i18n="hero.tabs.easy">Easy Mode</span>
-                </button>
+            <!-- Three.js Camera Wheel Switcher: Hero Views -->
+            <div class="cam-switcher" id="dial-hero">
+              <div class="cam-dial-row">
+                <div class="cam-dial-unit">
+                  <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous view">&lsaquo;</button>
+                  <div class="dial-shell">
+                    <span class="dial-vernier" aria-hidden="true"></span>
+                    <div class="dial-canvas-mount" aria-label="Hero view dial"></div>
+                  </div>
+                  <button type="button" class="dial-step-btn" data-dial-next aria-label="Next view">&rsaquo;</button>
+                  <div class="dial-meta-stack">
+                    <span class="dial-readout" data-dial-readout>01 / 05</span>
+                    <span class="dial-cue" data-i18n="dial.cue">Drag wheel</span>
+                  </div>
+                </div>
+
+                <div class="strip-tabs" role="tablist" aria-label="Mirume workspace views">
+                  <button type="button" class="strip-tab" role="tab" aria-selected="true" data-hero-view="compare">
+                    <span class="idx">01</span><span data-i18n="hero.tabs.compare">Wipe Compare</span>
+                  </button>
+                  <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="grid">
+                    <span class="idx">02</span><span data-i18n="hero.tabs.grid">Library Grid</span>
+                  </button>
+                  <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="color">
+                    <span class="idx">03</span><span data-i18n="hero.tabs.color">3-Way Color</span>
+                  </button>
+                  <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="looks">
+                    <span class="idx">04</span><span data-i18n="hero.tabs.looks">Film Stocks</span>
+                  </button>
+                  <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="easy">
+                    <span class="idx">05</span><span data-i18n="hero.tabs.easy">Easy Mode</span>
+                  </button>
+                </div>
               </div>
               <p id="hero-stage-caption" class="strip-caption"></p>
             </div>
@@ -205,11 +221,9 @@
             <div class="why-col reveal">
               <span class="eyebrow">Fig. 0.1</span>
               <svg class="why-art" viewBox="0 0 240 160" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round">
-                <!-- 35mm film strip protected inside an archival sleeve -->
                 <rect x="26" y="34" width="128" height="92" rx="5" />
                 <line x1="26" y1="50" x2="154" y2="50" />
                 <line x1="26" y1="110" x2="154" y2="110" />
-                <!-- Sprocket holes top & bottom -->
                 <rect x="38" y="39" width="10" height="6" rx="1.5" />
                 <rect x="64" y="39" width="10" height="6" rx="1.5" />
                 <rect x="90" y="39" width="10" height="6" rx="1.5" />
@@ -218,10 +232,8 @@
                 <rect x="64" y="115" width="10" height="6" rx="1.5" />
                 <rect x="90" y="115" width="10" height="6" rx="1.5" />
                 <rect x="116" y="115" width="10" height="6" rx="1.5" />
-                <!-- Mountain / horizon inside the untouched negative -->
                 <path d="M40 100l26-26 18 16 20-24 36 34" />
                 <circle cx="122" cy="64" r="6" />
-                <!-- Separate XMP sidecar sheet beside it -->
                 <path d="M174 52h28l12 12v48h-40V52z" stroke-dasharray="3 3" opacity="0.8" />
                 <path d="M202 52v12h12" opacity="0.8" />
                 <line x1="182" y1="78" x2="204" y2="78" opacity="0.7" />
@@ -237,18 +249,14 @@
             <div class="why-col reveal">
               <span class="eyebrow">Fig. 0.2</span>
               <svg class="why-art" viewBox="0 0 240 160" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round">
-                <!-- Flat LOG curve -->
                 <path d="M20 106c14-12 30-16 48-18" stroke-dasharray="3 3" opacity="0.7" />
                 <line x1="20" y1="116" x2="68" y2="116" opacity="0.35" />
-                <!-- 3D LUT cube / shader prism -->
                 <polygon points="102,52 138,52 150,64 114,64" />
                 <polygon points="102,52 114,64 114,104 102,92" />
                 <rect x="114" y="64" width="36" height="40" />
-                <!-- S-curve Rec.709 output -->
                 <path d="M168 112c16 0 18-56 44-58" />
                 <circle cx="168" cy="112" r="2.2" fill="currentColor" />
                 <circle cx="212" cy="54" r="2.2" fill="currentColor" />
-                <!-- Flow arrows -->
                 <line x1="76" y1="84" x2="94" y2="84" opacity="0.6" />
                 <line x1="156" y1="84" x2="170" y2="84" opacity="0.6" />
               </svg>
@@ -262,19 +270,16 @@
             <div class="why-col reveal">
               <span class="eyebrow">Fig. 0.3</span>
               <svg class="why-art" viewBox="0 0 240 160" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round">
-                <!-- Contact sheet grid -->
                 <rect x="24" y="38" width="38" height="28" rx="3" />
                 <rect x="70" y="38" width="38" height="28" rx="3" />
                 <rect x="116" y="38" width="38" height="28" rx="3" />
                 <rect x="24" y="74" width="38" height="28" rx="3" />
                 <rect x="70" y="74" width="38" height="28" rx="3" />
                 <rect x="116" y="74" width="38" height="28" rx="3" opacity="0.5" />
-                <!-- Volume link to NAS cylinder -->
                 <path d="M162 72h22" stroke-dasharray="3 3" opacity="0.7" />
                 <ellipse cx="204" cy="56" rx="18" ry="6" />
                 <path d="M186 56v34c0 3.3 8 6 18 6s18-2.7 18-6V56" />
                 <path d="M186 73c0 3.3 8 6 18 6s18-2.7 18-6" opacity="0.6" />
-                <!-- Timeline bar beneath -->
                 <line x1="24" y1="120" x2="154" y2="120" opacity="0.45" />
                 <circle cx="66" cy="120" r="3.5" fill="currentColor" />
               </svg>
@@ -328,7 +333,6 @@
               </div>
             </div>
 
-            <!-- Hypha two-up cropped focus detail row -->
             <div class="shot-pair">
               <div>
                 <figure
@@ -391,7 +395,7 @@
       </section>
 
       <!-- ==================================================================
-           02 — Non-Destructive Develop Workbench (hypha FeatureSection)
+           02 — Non-Destructive Develop Workbench (Three.js Camera Wheel)
            ================================================================== -->
       <section id="develop" class="feat">
         <hr class="rule" />
@@ -408,7 +412,25 @@
         </div>
 
         <div class="feat-media wrap-wide">
-          <div class="wb-rail">
+          <!-- Three.js Camera Wheel Switcher: Develop Workspaces -->
+          <div class="cam-switcher cam-switcher--top" id="dial-develop">
+            <div class="cam-dial-row">
+              <div class="cam-dial-unit">
+                <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous develop tool">&lsaquo;</button>
+                <div class="dial-shell">
+                  <span class="dial-vernier" aria-hidden="true"></span>
+                  <div class="dial-canvas-mount" aria-label="Develop workspace dial"></div>
+                </div>
+                <button type="button" class="dial-step-btn" data-dial-next aria-label="Next develop tool">&rsaquo;</button>
+                <div class="dial-meta-stack">
+                  <span class="dial-readout" data-dial-readout>01 / 06</span>
+                  <span class="dial-cue" data-i18n="dial.cue">Drag wheel</span>
+                </div>
+              </div>
+
+              <span id="develop-pipeline-tag" class="wb-meta">METAL · OKLCH · RGBA16FLOAT</span>
+            </div>
+
             <div class="strip-tabs" role="tablist" aria-label="Develop workspaces">
               <button type="button" class="strip-tab" role="tab" aria-selected="true" data-develop-tab="color">
                 <span class="idx">01</span><span data-i18n="develop.tabs.color">3-Way Color</span>
@@ -429,7 +451,6 @@
                 <span class="idx">06</span><span data-i18n="develop.tabs.portrait">Portrait &amp; Heal</span>
               </button>
             </div>
-            <span id="develop-pipeline-tag" class="wb-meta">METAL · OKLCH · RGBA16FLOAT</span>
           </div>
 
           <figure
@@ -608,12 +629,234 @@
       </section>
 
       <!-- ==================================================================
-           04 — Workflow Vignettes (hypha TogetherSection 3-column rhythm)
+           04 — Flexible Workspace: Tabs, Splits & Multi-Window (Camera Wheel)
+           ================================================================== -->
+      <section id="workspace" class="feat">
+        <hr class="rule" />
+        <div class="wrap feat-head">
+          <div>
+            <p class="eyebrow" data-i18n="workspace.eyebrow">04 — Workspace</p>
+            <h2 class="feat-title" data-i18n-html="workspace.title">Tabs, splits, and windows that <span class="serif-i">move</span> with you.</h2>
+          </div>
+          <div class="feat-body">
+            <p class="lede" data-i18n="workspace.body">
+              Never get trapped in a single fixed catalog screen. Open tabs inside any pane, split right or down to compare shoots beside a live darkroom, tear tabs into independent windows across displays, and restore every layout automatically.
+            </p>
+          </div>
+        </div>
+
+        <div class="feat-media wrap-wide">
+          <!-- Three.js Camera Wheel Switcher: Workspace Layouts -->
+          <div class="cam-switcher cam-switcher--top" id="dial-workspace">
+            <div class="cam-dial-row">
+              <div class="cam-dial-unit">
+                <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous workspace layout">&lsaquo;</button>
+                <div class="dial-shell">
+                  <span class="dial-vernier" aria-hidden="true"></span>
+                  <div class="dial-canvas-mount" aria-label="Workspace layout dial"></div>
+                </div>
+                <button type="button" class="dial-step-btn" data-dial-next aria-label="Next workspace layout">&rsaquo;</button>
+                <div class="dial-meta-stack">
+                  <span class="dial-readout" data-dial-readout>01 / 04</span>
+                  <span class="dial-cue" data-i18n="dial.cue">Drag wheel</span>
+                </div>
+              </div>
+
+              <span id="workspace-shortcut-tag" class="wb-meta">⌘\ SPLIT RIGHT · ⇧⌘\ SPLIT DOWN</span>
+            </div>
+
+            <div class="strip-tabs" role="tablist" aria-label="Workspace layout examples">
+              <button type="button" class="strip-tab" role="tab" aria-selected="true" data-ws-view="splits">
+                <span class="idx">01</span><span data-i18n="workspace.tabs.splits">Split Panes</span>
+              </button>
+              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-ws-view="tabs">
+                <span class="idx">02</span><span data-i18n="workspace.tabs.tabs">Tabs per Pane</span>
+              </button>
+              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-ws-view="multi">
+                <span class="idx">03</span><span data-i18n="workspace.tabs.multi">Multi-Window</span>
+              </button>
+              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-ws-view="focus">
+                <span class="idx">04</span><span data-i18n="workspace.tabs.focus">Focus Mode</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="ws-stage">
+            <!-- Layout 01: Vertical Split Panes (Grid left + Develop right) -->
+            <div class="ws-panel is-active" data-ws-panel="splits">
+              <div class="mac-win mac-win--focused">
+                <div class="mac-chrome">
+                  <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span class="mac-win-tag">MyLibrary.mirume · 2 PANES · ⌘\</span>
+                </div>
+                <div class="ws-split-v">
+                  <div class="ws-pane">
+                    <div class="ws-pane-bar">
+                      <div class="mac-tabs">
+                        <span class="mac-tab is-current"><span class="mac-tab-dot"></span>summertime</span>
+                        <span class="mac-tab">Aug 2024</span>
+                        <span class="mac-tab-plus">+</span>
+                      </div>
+                      <span class="mac-win-tag">GRID</span>
+                    </div>
+                    <div
+                      class="ws-pane-shot js-zoomable"
+                      data-lightbox-src="./screenshots/library-grid.webp"
+                      data-lightbox-title="Split Pane Left — Library Grid"
+                      data-lightbox-caption="Browse folders, Smart Albums, and ratings in the left pane while grading live on the right."
+                    >
+                      <img src="./screenshots/library-grid.webp" alt="Left split pane showing Mirume Library Grid" loading="lazy" />
+                      <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
+                    </div>
+                  </div>
+
+                  <div class="ws-pane">
+                    <div class="ws-pane-bar">
+                      <div class="mac-tabs">
+                        <span class="mac-tab is-current"><span class="mac-tab-dot"></span>_DSC5989.ARW · Gold 200</span>
+                        <span class="mac-tab">Wipe</span>
+                        <span class="mac-tab-plus">+</span>
+                      </div>
+                      <span class="mac-win-tag">DEVELOP</span>
+                    </div>
+                    <div
+                      class="ws-pane-shot js-zoomable"
+                      data-lightbox-src="./screenshots/develop-looks.webp"
+                      data-lightbox-title="Split Pane Right — Develop Darkroom"
+                      data-lightbox-caption="Full-height non-destructive Develop pane running side by side with your contact sheet."
+                    >
+                      <img src="./screenshots/develop-looks.webp" alt="Right split pane showing Mirume Develop Looks darkroom" loading="lazy" />
+                      <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Layout 02: Tabs per Pane + Horizontal Split (⇧⌘\) -->
+            <div class="ws-panel" data-ws-panel="tabs">
+              <div class="mac-win mac-win--focused">
+                <div class="mac-chrome">
+                  <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <div class="mac-tabs">
+                    <span class="mac-tab">All Media (85.8k)</span>
+                    <span class="mac-tab">summertime</span>
+                    <span class="mac-tab is-current"><span class="mac-tab-dot"></span>_DSC5979 · Wipe Compare</span>
+                    <span class="mac-tab">B&amp;W Studies</span>
+                    <span class="mac-tab-plus">+</span>
+                  </div>
+                  <span class="mac-win-tag">⌘T · ⌃TAB · ⇧⌘\</span>
+                </div>
+                <div class="ws-split-h">
+                  <div
+                    class="ws-split-h-top js-zoomable"
+                    data-lightbox-src="./screenshots/compare-wipe.webp"
+                    data-lightbox-title="Active Tab — Live Wipe Compare"
+                    data-lightbox-caption="Each tab keeps its own viewport zoom, active tool face, selection, and scroll position."
+                  >
+                    <img src="./screenshots/compare-wipe.webp" alt="Top pane showing Mirume Wipe Compare tab" loading="lazy" />
+                    <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
+                  </div>
+                  <div class="ws-split-h-bot">
+                    <div class="ws-pane-bar">
+                      <div class="mac-tabs">
+                        <span class="mac-tab is-current"><span class="mac-tab-dot"></span>Golden Hour · Contact Sheet</span>
+                        <span class="mac-tab">Immich Timeline</span>
+                      </div>
+                      <span class="mac-win-tag">SPLIT DOWN · ⇧⌘\</span>
+                    </div>
+                    <div
+                      class="ws-split-h-bot-shot js-zoomable"
+                      data-lightbox-src="./screenshots/library-grid-sunset.webp"
+                      data-lightbox-title="Bottom Split Pane — Golden Hour Contact Sheet"
+                      data-lightbox-caption="Keep a live grid strip below your loupe or compare pane, each with independent tabs."
+                    >
+                      <img src="./screenshots/library-grid-sunset.webp" alt="Bottom split pane showing golden hour contact sheet" loading="lazy" />
+                      <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Layout 03: Multi-Window & Independent .mirume Projects -->
+            <div class="ws-panel" data-ws-panel="multi">
+              <div class="ws-multi">
+                <div class="mac-win mac-win--back ws-multi-back">
+                  <div class="mac-chrome">
+                    <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                    <div class="mac-tabs">
+                      <span class="mac-tab is-current">MyLibrary.mirume — summertime</span>
+                      <span class="mac-tab">NAS / 2024</span>
+                    </div>
+                    <span class="mac-win-tag">WINDOW 01</span>
+                  </div>
+                  <div
+                    class="ws-multi-shot js-zoomable"
+                    data-lightbox-src="./screenshots/library-grid-sunset.webp"
+                    data-lightbox-title="Window 01 — Library Grid &amp; Sources"
+                    data-lightbox-caption="Keep your full archive open in one window or display while grading in another."
+                  >
+                    <img src="./screenshots/library-grid-sunset.webp" alt="First Mirume window showing Library Grid" loading="lazy" />
+                    <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
+                  </div>
+                </div>
+
+                <div class="mac-win mac-win--focused ws-multi-front">
+                  <div class="mac-chrome">
+                    <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                    <div class="mac-tabs">
+                      <span class="mac-tab is-current"><span class="mac-tab-dot"></span>_DSC5989.ARW · 3-Way Color</span>
+                      <span class="mac-tab">Monochrome</span>
+                    </div>
+                    <span class="mac-win-tag">WINDOW 02 · ⌘N</span>
+                  </div>
+                  <div
+                    class="ws-multi-shot js-zoomable"
+                    data-lightbox-src="./screenshots/develop-color.webp"
+                    data-lightbox-title="Window 02 — Torn-Off 3-Way Color Darkroom"
+                    data-lightbox-caption="Tear any tab into a standalone macOS window or open independent .mirume project documents."
+                  >
+                    <img src="./screenshots/develop-color.webp" alt="Second focused Mirume window showing 3-Way Color grading" loading="lazy" />
+                    <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Layout 04: Full-Window Focus Mode (⇧F) -->
+            <div class="ws-panel" data-ws-panel="focus">
+              <div class="mac-win mac-win--focused">
+                <div class="ws-focus-shot js-zoomable"
+                  data-lightbox-src="./screenshots/viewer-metadata.webp"
+                  data-lightbox-title="Full-Window Focus Mode (⇧F)"
+                  data-lightbox-caption="Expand the active viewer across the whole window without disturbing underlying split panes or grid scroll."
+                >
+                  <img src="./screenshots/viewer-metadata.webp" alt="Mirume Full-Window Focus Mode with EXIF inspector" loading="lazy" />
+                  <span class="ws-focus-pill">⇧F · FULL-WINDOW FOCUS · 3 TABS PRESERVED UNDERNEATH</span>
+                  <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="wrap feat-points">
+          <div class="feat-k">
+            <span id="workspace-title">Side-by-side grid &amp; darkroom splits</span>
+            <span id="workspace-chips" class="feat-k-sub">⌘\ Split Right · ⇧⌘\ Split Down · ⌥⌘ Arrows</span>
+          </div>
+          <ul id="workspace-bullets" class="feat-list"></ul>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           05 — Workflow Vignettes (hypha TogetherSection 3-column rhythm)
            ================================================================== -->
       <section id="workflow">
         <hr class="rule" />
         <div class="wrap section">
-          <p class="eyebrow" data-i18n="workflow.eyebrow">04 — Workflow</p>
+          <p class="eyebrow" data-i18n="workflow.eyebrow">05 — Workflow</p>
           <h2 class="h-section" data-i18n="workflow.title">From camera card to timeline.</h2>
           <p class="lede" data-i18n="workflow.lede">
             Built for hybrid photographers and videographers who keep their own storage — local drives, a home NAS, or a self-hosted Immich server.
@@ -700,33 +943,50 @@
       </section>
 
       <!-- ==================================================================
-           05 — Keyboard Shortcuts (5fr 7fr architectural sheet)
+           06 — Keyboard Shortcuts (Three.js Camera Wheel + 5fr 7fr sheet)
            ================================================================== -->
       <section id="shortcuts">
         <hr class="rule" />
         <div class="wrap section keys-grid">
           <div>
-            <p class="eyebrow" data-i18n="shortcuts.eyebrow">05 — Shortcuts</p>
+            <p class="eyebrow" data-i18n="shortcuts.eyebrow">06 — Shortcuts</p>
             <h2 class="h-section" data-i18n="shortcuts.title">One hand on the keys.</h2>
             <p class="lede" data-i18n="shortcuts.body">
               Collision-free single keys modeled on Lightroom, Capture One, and NLE shuttles. Press ⌘/ or ? inside Mirume at any time.
             </p>
-            <div class="keys-cats" role="tablist" aria-label="Keyboard shortcut categories">
-              <button type="button" class="strip-tab" role="tab" aria-selected="true" data-shortcut-cat="culling">
-                <span class="idx">01</span><span data-i18n="shortcuts.cats.culling">Culling</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-shortcut-cat="editing">
-                <span class="idx">02</span><span data-i18n="shortcuts.cats.editing">Editing</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-shortcut-cat="video">
-                <span class="idx">03</span><span data-i18n="shortcuts.cats.video">Video</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-shortcut-cat="tabs">
-                <span class="idx">04</span><span data-i18n="shortcuts.cats.tabs">Tabs &amp; Splits</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-shortcut-cat="grid">
-                <span class="idx">05</span><span data-i18n="shortcuts.cats.grid">Grid</span>
-              </button>
+
+            <!-- Three.js Camera Wheel Switcher: Shortcut Categories -->
+            <div class="cam-switcher cam-switcher--compact" id="dial-shortcuts">
+              <div class="cam-dial-unit">
+                <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous shortcut category">&lsaquo;</button>
+                <div class="dial-shell">
+                  <span class="dial-vernier" aria-hidden="true"></span>
+                  <div class="dial-canvas-mount" aria-label="Shortcut category dial"></div>
+                </div>
+                <button type="button" class="dial-step-btn" data-dial-next aria-label="Next shortcut category">&rsaquo;</button>
+                <div class="dial-meta-stack">
+                  <span class="dial-readout" data-dial-readout>01 / 05</span>
+                  <span class="dial-cue" data-i18n="dial.cue">Drag wheel</span>
+                </div>
+              </div>
+
+              <div class="strip-tabs" role="tablist" aria-label="Keyboard shortcut categories">
+                <button type="button" class="strip-tab" role="tab" aria-selected="true" data-shortcut-cat="culling">
+                  <span class="idx">01</span><span data-i18n="shortcuts.cats.culling">Culling</span>
+                </button>
+                <button type="button" class="strip-tab" role="tab" aria-selected="false" data-shortcut-cat="editing">
+                  <span class="idx">02</span><span data-i18n="shortcuts.cats.editing">Editing</span>
+                </button>
+                <button type="button" class="strip-tab" role="tab" aria-selected="false" data-shortcut-cat="video">
+                  <span class="idx">03</span><span data-i18n="shortcuts.cats.video">Video</span>
+                </button>
+                <button type="button" class="strip-tab" role="tab" aria-selected="false" data-shortcut-cat="tabs">
+                  <span class="idx">04</span><span data-i18n="shortcuts.cats.tabs">Tabs &amp; Splits</span>
+                </button>
+                <button type="button" class="strip-tab" role="tab" aria-selected="false" data-shortcut-cat="grid">
+                  <span class="idx">05</span><span data-i18n="shortcuts.cats.grid">Grid</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -842,13 +1102,14 @@
           <a href="#library" data-i18n="nav.library">Library</a>
           <a href="#develop" data-i18n="nav.develop">Develop</a>
           <a href="#film" data-i18n="nav.film">Film</a>
+          <a href="#workspace" data-i18n="nav.workspace">Workspace</a>
           <a href="#workflow" data-i18n="nav.workflow">Workflow</a>
           <a href="#shortcuts" data-i18n="nav.shortcuts">Shortcuts</a>
           <a href="https://github.com/marcolaux/mirume" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://github.com/marcolaux/mirume/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT</a>
         </nav>
         <p class="made">
-          Mirume (<span lang="ja">見る目</span>) · mirume.miniml.net ·
+          Mirume · mirume.miniml.net ·
           <span data-i18n="footer.luts">Film LUTs by</span>
           <a href="https://github.com/andreavolpato/spektrafilm" target="_blank" rel="noopener noreferrer">spektrafilm</a>
         </p>
