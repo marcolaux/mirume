@@ -1,0 +1,759 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Mirume (見る目) — Native macOS RAW &amp; Video Viewer, Culler &amp; Darkroom</title>
+    <meta
+      name="description"
+      content="Mirume (見る目 — the eye for judging quality) is a fast, native macOS RAW &amp; video viewer, culler, and non-destructive darkroom built with Swift, AppKit, and Core Image."
+    />
+    <meta name="theme-color" content="#08090c" />
+
+    <!-- Open Graph / Social -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://mirume.miniml.net/" />
+    <meta property="og:title" content="Mirume (見る目) — Native macOS RAW &amp; Video Darkroom" />
+    <meta
+      property="og:description"
+      content="Fast culling, display-only LOG view assist, 20 spectral film simulations, 3-way color grading, AI masks, and native Immich integration. Non-destructive by design."
+    />
+    <meta property="og:image" content="https://mirume.miniml.net/brand/og-preview.jpg" />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <!-- Icons -->
+    <link rel="icon" type="image/png" sizes="64x64" href="./brand/favicon-64.png" />
+    <link rel="apple-touch-icon" sizes="192x192" href="./brand/icon-192.png" />
+
+    <!-- Optional crisp editorial fonts with instant system-font fallback -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <!-- ====================================================================
+         Navigation
+         ==================================================================== -->
+    <header class="nav">
+      <div class="container nav-inner">
+        <a href="#top" class="brand" aria-label="Mirume home">
+          <img src="./brand/icon-192.png" alt="" class="brand-icon" width="32" height="32" />
+          <span>Mirume</span>
+          <span class="brand-kanji" lang="ja">見る目</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#library">Library</a>
+          <a href="#develop">Develop</a>
+          <a href="#film">Film &amp; B&amp;W</a>
+          <a href="#workflow">Workflow</a>
+          <a href="#shortcuts">Shortcuts</a>
+          <a href="#build">Open Source</a>
+        </nav>
+
+        <div class="nav-actions">
+          <a
+            href="https://github.com/marcolaux/mirume"
+            class="btn btn-secondary btn-sm"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path
+                d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"
+              />
+            </svg>
+            <span>GitHub</span>
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- ====================================================================
+           Hero
+           ==================================================================== -->
+      <section class="hero">
+        <div class="container">
+          <div class="hero-header">
+            <div class="eyebrow">
+              <span class="eyebrow-dot" aria-hidden="true"></span>
+              <span>Native macOS · Apple Silicon · Open Source</span>
+            </div>
+
+            <h1>
+              The eye for judging quality.<br />
+              <span class="gradient-text">Built at native Mac speed.</span>
+            </h1>
+
+            <p class="hero-sub">
+              <strong>Mirume</strong> (<span lang="ja">見る目</span>) is a native macOS RAW &amp; video viewer, culler,
+              and non-destructive darkroom crafted in Swift, AppKit, and Core Image. Drop folders from a local drive or
+              NAS, review tens of thousands of frames without lag, and develop with Capture One–class precision —
+              without ever touching your originals.
+            </p>
+
+            <div class="hero-cta">
+              <a
+                href="https://github.com/marcolaux/mirume"
+                class="btn btn-primary"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path
+                    d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"
+                  />
+                </svg>
+                <span>View on GitHub</span>
+              </a>
+              <a href="#develop" class="btn btn-secondary">Explore the Darkroom</a>
+            </div>
+
+            <div class="hero-meta">
+              <span>macOS 27+ (arm64)</span>
+              <span>Swift 6 &amp; Metal Core Image</span>
+              <span>English &amp; Deutsch</span>
+              <span>MIT License</span>
+            </div>
+          </div>
+
+          <!-- Hero Interactive Stage -->
+          <div class="hero-stage">
+            <div
+              id="hero-stage-frame"
+              class="stage-frame js-zoomable"
+              data-lightbox-src="./screenshots/compare-wipe.webp"
+              data-lightbox-title="Before / After Wipe Compare — Kodak Gold 200"
+              data-lightbox-caption="Live wipe compare showing raw Sony ARW data on the left and Kodak Gold 200 spectral film simulation on the right."
+            >
+              <img
+                id="hero-stage-img"
+                src="./screenshots/compare-wipe.webp"
+                alt="Mirume Before/After Wipe Compare showing linear RAW vs Kodak Gold 200 spectral film simulation"
+                width="1800"
+                height="1130"
+                fetchpriority="high"
+              />
+              <span class="stage-zoom-hint">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m20 20-3.5-3.5M11 8v6M8 11h6" />
+                </svg>
+                Click to inspect full resolution
+              </span>
+            </div>
+
+            <div class="stage-controls">
+              <div class="pill-tabs" role="tablist" aria-label="Mirume workspace views">
+                <button type="button" class="pill-tab active" role="tab" aria-selected="true" data-hero-view="compare">
+                  Before / After Wipe
+                </button>
+                <button type="button" class="pill-tab" role="tab" aria-selected="false" data-hero-view="grid">
+                  Library Grid
+                </button>
+                <button type="button" class="pill-tab" role="tab" aria-selected="false" data-hero-view="color">
+                  3-Way Color
+                </button>
+                <button type="button" class="pill-tab" role="tab" aria-selected="false" data-hero-view="easy">
+                  Easy Edit
+                </button>
+                <button type="button" class="pill-tab" role="tab" aria-selected="false" data-hero-view="looks">
+                  Film Simulations
+                </button>
+              </div>
+              <p id="hero-stage-caption" class="stage-caption">
+                <strong>Live Wipe Compare (Y)</strong> — Drag across the frame to judge raw sensor data against Kodak
+                Gold 200 in real time, with 20 spectral film simulations previewed live.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================
+           Three Non-Negotiable Promises
+           ==================================================================== -->
+      <section class="section section-bordered">
+        <div class="container">
+          <div class="section-head reveal">
+            <span class="section-kicker">Architecture &amp; Trust</span>
+            <h2>Your files stay untouched. Always.</h2>
+            <p>
+              Mirume is engineered around three non-negotiable invariants enforced by automated tests — your archive
+              remains byte-identical before and after every session.
+            </p>
+          </div>
+
+          <div class="pillars-grid">
+            <article class="pillar-card reveal">
+              <div class="pillar-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                  <path d="m9 12 2 2 4-4" />
+                </svg>
+              </div>
+              <h3>Byte-Identical Originals</h3>
+              <p>
+                Mirume never rewrites, renames, or embeds metadata into source files. Recipes live in a fast SQLite
+                library, and optional Lightroom-compatible <code>.xmp</code> sidecars preserve foreign properties.
+              </p>
+            </article>
+
+            <article class="pillar-card reveal">
+              <div class="pillar-icon plum" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <rect x="2" y="4" width="20" height="16" rx="2" />
+                  <path d="m10 9 5 3-5 3V9Z" />
+                </svg>
+              </div>
+              <h3>Display-Only LOG View Assist</h3>
+              <p>
+                Real-time GPU shaders convert Apple Log, Sony S-Log3, Panasonic V-Log, Canon C-Log3, Nikon N-Log,
+                Fujifilm F-Log2, and DJI D-Log straight to Rec.709 on display — no proxies, no transcoding.
+              </p>
+            </article>
+
+            <article class="pillar-card reveal">
+              <div class="pillar-icon sky" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <ellipse cx="12" cy="5" rx="9" ry="3" />
+                  <path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5" />
+                  <path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3" />
+                </svg>
+              </div>
+              <h3>Built for 100k+ NAS Archives</h3>
+              <p>
+                Layer-backed AppKit <code>NSCollectionView</code> grid with volume-aware bandwidth scheduling and
+                offline-safe caching. Browse tens of thousands of frames smoothly — even when your NAS is unplugged.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================
+           Section 1: Library, Culling & Metadata
+           ==================================================================== -->
+      <section id="library" class="section section-bordered section-alt">
+        <div class="container">
+          <div class="section-head reveal">
+            <span class="section-kicker">Library &amp; Culling</span>
+            <h2>Find the keeper in milliseconds.</h2>
+            <p>
+              Drag any folder in and start reviewing immediately. Mirume keeps stills, RAW+JPEG pairs, virtual copies,
+              and video clips sorted by capture date — with zero import friction.
+            </p>
+          </div>
+
+          <div class="split-showcase reveal">
+            <div class="split-media">
+              <div
+                id="library-stage-frame"
+                class="stage-frame js-zoomable"
+                data-lightbox-src="./screenshots/library-grid.webp"
+                data-lightbox-title="Library Grid, Sidebar &amp; Metadata Inspector"
+                data-lightbox-caption="Date-grouped RAW library with Sources, Smart Albums, Date Timeline scroller, and live EXIF metadata."
+              >
+                <img
+                  id="library-stage-img"
+                  src="./screenshots/library-grid.webp"
+                  alt="Mirume date-grouped Library Grid with Sidebar, Smart Albums, and Metadata Inspector"
+                  width="1800"
+                  height="1130"
+                  loading="lazy"
+                />
+                <span class="stage-zoom-hint">Click to zoom</span>
+              </div>
+            </div>
+
+            <div class="split-list">
+              <button type="button" class="feature-trigger active" aria-pressed="true" data-library-view="grid">
+                <div class="feature-trigger-top">
+                  <h3>Smart Albums, Projects &amp; Folders</h3>
+                  <span class="feature-tag">Sidebar</span>
+                </div>
+                <p>
+                  Scope instantly by mounted Sources, nested folders, camera body, local Albums, rule-based Smart
+                  Albums, or Immich Albums. Import existing Capture One catalogs in one step.
+                </p>
+              </button>
+
+              <button type="button" class="feature-trigger" aria-pressed="false" data-library-view="sunset">
+                <div class="feature-trigger-top">
+                  <h3>Date Timeline &amp; Effortless Filtering</h3>
+                  <span class="feature-tag">Grid</span>
+                </div>
+                <p>
+                  Scrub across years on the vertical Date Timeline. Filter by stars, 7 color labels, media type, tags,
+                  or instant filename search (<code>⌘F</code>) — with RAW+JPEG pairs neatly grouped.
+                </p>
+              </button>
+
+              <button type="button" class="feature-trigger" aria-pressed="false" data-library-view="loupe">
+                <div class="feature-trigger-top">
+                  <h3>Full-Screen Loupe &amp; Deep EXIF</h3>
+                  <span class="feature-tag">Viewer</span>
+                </div>
+                <p>
+                  Three-stage progressive RAW rendering with direction-biased neighbor preloading. Inspect full 16-bit
+                  EXIF, Display P3 profile, notes, hierarchical tags, XMP rating, and Immich status.
+                </p>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================
+           Section 2: Develop Darkroom Workbench
+           ==================================================================== -->
+      <section id="develop" class="section section-bordered">
+        <div class="container">
+          <div class="section-head reveal">
+            <span class="section-kicker">Non-Destructive Develop</span>
+            <h2>Easy when you&rsquo;re fast. Deep when it counts.</h2>
+            <p>
+              Switch seamlessly between a clean single-list <strong>Easy</strong> mode and a Capture One–inspired
+              <strong>Advanced</strong> workspace. Every slider runs live on Metal in RGBA16Float extended Display P3
+              — for both RAW stills and video.
+            </p>
+          </div>
+
+          <div class="workbench reveal">
+            <div class="workbench-nav" role="tablist" aria-label="Develop tool workspaces">
+              <button type="button" class="workbench-tab active" role="tab" aria-selected="true" data-develop-tab="color">
+                3-Way Color
+              </button>
+              <button type="button" class="workbench-tab" role="tab" aria-selected="false" data-develop-tab="exposure">
+                Exposure &amp; Layers
+              </button>
+              <button type="button" class="workbench-tab" role="tab" aria-selected="false" data-develop-tab="easy">
+                Easy Mode
+              </button>
+              <button type="button" class="workbench-tab" role="tab" aria-selected="false" data-develop-tab="geometry">
+                Crop &amp; Keystone
+              </button>
+              <button type="button" class="workbench-tab" role="tab" aria-selected="false" data-develop-tab="detail">
+                Detail &amp; Grain
+              </button>
+              <button type="button" class="workbench-tab" role="tab" aria-selected="false" data-develop-tab="portrait">
+                Portrait &amp; Heal
+              </button>
+            </div>
+
+            <div class="workbench-body">
+              <div
+                id="develop-stage-frame"
+                class="stage-frame js-zoomable"
+                data-lightbox-src="./screenshots/develop-color.webp"
+                data-lightbox-title="3-Way Color Balance, Color Editor &amp; B&amp;W"
+                data-lightbox-caption="Mirume Advanced Color workspace with 3-Way Color Balance wheels, OKLCh Color Editor, and Black &amp; White controls."
+              >
+                <img
+                  id="develop-stage-img"
+                  src="./screenshots/develop-color.webp"
+                  alt="Mirume Advanced Color tab with 3-Way Color Balance wheels, Color Editor, and Black &amp; White tools"
+                  width="1800"
+                  height="1130"
+                  loading="lazy"
+                />
+                <span class="stage-zoom-hint">Click to zoom</span>
+              </div>
+
+              <div class="workbench-info">
+                <h3 id="develop-title">Precision Color Grading in OKLCh</h3>
+                <p id="develop-summary"></p>
+                <ul id="develop-bullets" class="spec-list"></ul>
+                <div id="develop-chips" class="chip-row"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================
+           Section 3: Spectral Film Simulations, Match a Look & Monochrome
+           ==================================================================== -->
+      <section id="film" class="section section-bordered section-alt">
+        <div class="container">
+          <div class="section-head reveal">
+            <span class="section-kicker">Color Science &amp; Craft</span>
+            <h2>Analog soul, spectral precision.</h2>
+            <p>
+              Built-in spectral film simulations, custom <code>.cube</code> LUTs, local reference look matching, and a
+              dedicated darkroom monochrome suite with Ansel Adams&rsquo; Zone System.
+            </p>
+          </div>
+
+          <div class="editorial-stack">
+            <!-- Card A: Film Simulations + Match a Look -->
+            <article class="editorial-card reveal">
+              <div class="editorial-media">
+                <div
+                  class="stage-frame js-zoomable"
+                  data-lightbox-src="./screenshots/develop-looks.webp"
+                  data-lightbox-title="20 Spectral Film Simulations &amp; Match a Look"
+                  data-lightbox-caption="Kodak Gold 200 applied live to a Sony ARW summer meadow, alongside 20 spectral film simulations and Match a Look."
+                >
+                  <img
+                    src="./screenshots/develop-looks.webp"
+                    alt="Mirume Looks panel showing Kodak Gold 200 applied with 20 spectral film simulations and Match a Look"
+                    width="1800"
+                    height="1130"
+                    loading="lazy"
+                  />
+                  <span class="stage-zoom-hint">Click to zoom</span>
+                </div>
+              </div>
+
+              <div class="editorial-copy">
+                <span class="section-kicker">20 Spectral Film Stocks + Match a Look</span>
+                <h3>Film stocks you recognize. Looks you can stack and export.</h3>
+                <p>
+                  Every built-in film simulation is rendered live on your photo using spectral analog models from
+                  <em>spektrafilm</em>. Dial strength, stack multiple looks with your own <code>.cube</code> LUTs,
+                  export any Mirume grade as a portable <code>.cube</code> LUT, or drop a reference photograph into
+                  <strong>Match a Look</strong> to generate 3 local color takes instantly.
+                </p>
+
+                <div class="stock-grid" aria-label="Built-in film simulations">
+                  <span class="stock-pill kodak">Kodak Portra 160 / 400 / 800</span>
+                  <span class="stock-pill kodak">Portra 800 Push +1 / +2</span>
+                  <span class="stock-pill kodak">Kodak Gold 200</span>
+                  <span class="stock-pill kodak">Kodak Ektar 100</span>
+                  <span class="stock-pill kodak">Kodachrome 64</span>
+                  <span class="stock-pill kodak">Ektachrome 100</span>
+                  <span class="stock-pill kodak">UltraMax 400</span>
+                  <span class="stock-pill kodak">Verita 200D</span>
+                  <span class="stock-pill kodak">Vision3 50D / 200T / 250D / 500T</span>
+                  <span class="stock-pill fuji">Fujifilm Velvia 100</span>
+                  <span class="stock-pill fuji">Provia 100F</span>
+                  <span class="stock-pill fuji">Pro 400H</span>
+                  <span class="stock-pill fuji">Superia X-Tra 400</span>
+                  <span class="stock-pill fuji">Fujifilm C200</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- Card B: Monochrome & Zone System -->
+            <article class="editorial-card reversed reveal">
+              <div class="editorial-media">
+                <div
+                  class="stage-frame js-zoomable"
+                  data-lightbox-src="./screenshots/develop-monochrome.webp"
+                  data-lightbox-title="Fine-Art Monochrome Styles &amp; Zone System"
+                  data-lightbox-caption="12 live-previewed Black &amp; White darkroom styles, Base Characteristics, and Ansel Adams Zone System histogram."
+                >
+                  <img
+                    src="./screenshots/develop-monochrome.webp"
+                    alt="Mirume Base Characteristics and 12 Black &amp; White darkroom styles"
+                    width="1800"
+                    height="1130"
+                    loading="lazy"
+                  />
+                  <span class="stage-zoom-hint">Click to zoom</span>
+                </div>
+              </div>
+
+              <div class="editorial-copy">
+                <span class="section-kicker">Darkroom Monochrome &amp; Zone System</span>
+                <h3>Twelve fine-art B&amp;W styles. Eleven tonal zones.</h3>
+                <p>
+                  Inspired by classic silver-gelatin printing and Silver Efex workflows. Preview 12 non-destructive
+                  monochrome styles directly on your RAW, refine tonal separation with color filters and split toning,
+                  and inspect exact exposure placement across Ansel Adams&rsquo; 11 zones right beneath the histogram.
+                </p>
+
+                <div class="stock-grid" aria-label="Built-in Black and White styles">
+                  <span class="stock-pill bw">Neutral</span>
+                  <span class="stock-pill bw">Fine Grain</span>
+                  <span class="stock-pill bw">Classic</span>
+                  <span class="stock-pill bw">Pushed</span>
+                  <span class="stock-pill bw">Soft Portrait</span>
+                  <span class="stock-pill bw">Dramatic</span>
+                  <span class="stock-pill bw">Low Key</span>
+                  <span class="stock-pill bw">High Key</span>
+                  <span class="stock-pill bw">Red Filter</span>
+                  <span class="stock-pill bw">Selenium</span>
+                  <span class="stock-pill bw">Sepia</span>
+                  <span class="stock-pill bw">Cyanotype</span>
+                </div>
+
+                <!-- Interactive Zone System Demo -->
+                <div class="zone-bar-wrap">
+                  <div class="zone-bar-header">
+                    <span>Interactive Zone System (hover or tap a zone)</span>
+                    <span id="zone-readout" class="zone-bar-readout">Zone V (45–55%)</span>
+                  </div>
+                  <div id="zone-strip" class="zone-strip" role="group" aria-label="Ansel Adams Zone System"></div>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================
+           Section 4: Pro Workflow Bento Grid
+           ==================================================================== -->
+      <section id="workflow" class="section section-bordered">
+        <div class="container">
+          <div class="section-head reveal">
+            <span class="section-kicker">End-to-End Workflow</span>
+            <h2>From camera card to Immich timeline.</h2>
+            <p>
+              Everything a working photographer and hybrid video shooter needs in one cohesive, native Mac app — with
+              zero subscriptions and zero cloud lock-in.
+            </p>
+          </div>
+
+          <div class="bento-grid">
+            <!-- Video & LOG View Assist -->
+            <article class="bento-card wide reveal">
+              <div>
+                <span class="bento-badge">Video &amp; LOG Pipeline</span>
+                <h3>Stills &amp; 10-bit LOG video, side by side.</h3>
+                <p>
+                  Review rushes with <code>J</code>/<code>K</code>/<code>L</code> shuttle and single-frame stepping
+                  (<code>&lt;</code> <code>&gt;</code>). Automatic tiered LOG detection applies a 64&sup3; GPU Rec.709
+                  display transform — and lets you color-grade video non-destructively with the same develop tools and
+                  export to HEVC or ProRes 422.
+                </p>
+              </div>
+              <div class="log-pills" aria-label="Supported LOG profiles">
+                <span class="log-pill">Apple Log</span>
+                <span class="log-pill">Apple Log 2</span>
+                <span class="log-pill">S-Log3 / S-Gamut3</span>
+                <span class="log-pill">S-Log3.Cine</span>
+                <span class="log-pill">S-Log2</span>
+                <span class="log-pill">Panasonic V-Log</span>
+                <span class="log-pill">Canon C-Log3</span>
+                <span class="log-pill">Nikon N-Log</span>
+                <span class="log-pill">Fujifilm F-Log2</span>
+                <span class="log-pill">DJI D-Log / M</span>
+                <span class="log-pill">Custom .cube LUT</span>
+              </div>
+            </article>
+
+            <!-- Native Immich Integration -->
+            <article class="bento-card narrow reveal">
+              <div>
+                <span class="bento-badge">Self-Hosted Sync</span>
+                <h3>First-class Immich integration.</h3>
+                <p>
+                  Connect your self-hosted Immich server to browse Immich albums, accelerate NAS grids with Immich&rsquo;s
+                  1440&nbsp;px previews, and automatically render &amp; stack edited photos back into your timeline while
+                  keeping originals mounted read-only.
+                </p>
+              </div>
+              <div class="chip-row">
+                <span class="chip">Immich Albums</span>
+                <span class="chip">Preview Fast-Path</span>
+                <span class="chip">Auto Render &amp; Stack</span>
+              </div>
+            </article>
+
+            <!-- Multi-Window, Tabs & Splits -->
+            <article class="bento-card third reveal">
+              <div>
+                <span class="bento-badge">Workspace</span>
+                <h3>Multi-window, tabs &amp; split views.</h3>
+                <p>
+                  Split any pane right or down (<code>⌘\</code>, <code>⇧⌘\</code>), drag tabs to compare shoots side by
+                  side, jump into full-window focus (<code>⇧F</code>), and organize shoots in independent
+                  <code>.mirume</code> project documents with full session restore.
+                </p>
+              </div>
+            </article>
+
+            <!-- Direct Camera Card Ingest -->
+            <article class="bento-card third reveal">
+              <div>
+                <span class="bento-badge">Ingest &amp; Safety</span>
+                <h3>Direct camera card culling &amp; ingest.</h3>
+                <p>
+                  Plug in an SD or CFexpress card, cull straight off the card without importing junk, and copy keepers
+                  into your archive with verification. Cards are strictly read-only — Mirume never deletes from them.
+                </p>
+              </div>
+            </article>
+
+            <!-- Open Interop & Virtual Copies -->
+            <article class="bento-card third reveal">
+              <div>
+                <span class="bento-badge">Zero Lock-In</span>
+                <h3>XMP sidecars, Virtual Copies &amp; C1 import.</h3>
+                <p>
+                  Create unlimited Virtual Copies (<code>⌘'</code>) for alternate grades, save Snapshots, step back
+                  through 100-step History, write opt-in Lightroom <code>crs:</code>/<code>xmp:</code> sidecars with
+                  foreign-edit protection, and import Capture One catalogs.
+                </p>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================
+           Section 5: Keyboard-First Speed
+           ==================================================================== -->
+      <section id="shortcuts" class="section section-bordered section-alt">
+        <div class="container">
+          <div class="section-head centered reveal">
+            <span class="section-kicker">Muscle Memory</span>
+            <h2>Single-key culling. Zero mouse detours.</h2>
+            <p>
+              Every high-frequency action maps to clean, collision-free single keys modeled on the best of Lightroom,
+              Capture One, and NLE shuttles. Press <code>⌘/</code> or <code>?</code> inside Mirume at any time.
+            </p>
+          </div>
+
+          <div class="shortcuts-shell reveal">
+            <div class="pill-tabs" role="tablist" aria-label="Keyboard shortcut categories">
+              <button type="button" class="pill-tab active" role="tab" aria-selected="true" data-shortcut-cat="culling">
+                Viewer &amp; Culling
+              </button>
+              <button type="button" class="pill-tab" role="tab" aria-selected="false" data-shortcut-cat="editing">
+                Editing &amp; Masks
+              </button>
+              <button type="button" class="pill-tab" role="tab" aria-selected="false" data-shortcut-cat="video">
+                Video Shuttle
+              </button>
+              <button type="button" class="pill-tab" role="tab" aria-selected="false" data-shortcut-cat="tabs">
+                Tabs &amp; Splits
+              </button>
+              <button type="button" class="pill-tab" role="tab" aria-selected="false" data-shortcut-cat="grid">
+                Navigation &amp; Grid
+              </button>
+            </div>
+
+            <div id="shortcuts-grid" class="shortcuts-grid" aria-live="polite"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================
+           Section 6: Open Source & Build
+           ==================================================================== -->
+      <section id="build" class="section section-bordered">
+        <div class="container">
+          <div class="cta-panel reveal">
+            <div>
+              <div class="cta-brand-row">
+                <img src="./brand/icon-192.png" alt="Mirume app icon" width="56" height="56" loading="lazy" />
+                <div>
+                  <span class="section-kicker" style="margin-bottom: 2px">Open Source · MIT License</span>
+                  <div style="font-size: 0.9rem; color: var(--text-secondary)">mirume.miniml.net</div>
+                </div>
+              </div>
+              <h2>Own your darkroom. Build Mirume in minutes.</h2>
+              <p>
+                Mirume is free, open-source software written natively in Swift for Apple Silicon Macs — localized in
+                English and German, with full SwiftPM unit &amp; integration tests.
+              </p>
+              <div class="cta-buttons">
+                <a
+                  href="https://github.com/marcolaux/mirume"
+                  class="btn btn-primary"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Open GitHub Repository
+                </a>
+                <a
+                  href="https://github.com/marcolaux/mirume/blob/main/README.md"
+                  class="btn btn-secondary"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Read Documentation
+                </a>
+              </div>
+              <div class="req-row">
+                <span class="chip">macOS 27.0+</span>
+                <span class="chip">Apple Silicon (arm64)</span>
+                <span class="chip">Swift 6 &amp; XcodeGen</span>
+                <span class="chip">EN &amp; DE</span>
+              </div>
+            </div>
+
+            <div>
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span>Terminal — Build Mirume.app</span>
+                  <button type="button" id="copy-build-btn" class="copy-btn">Copy</button>
+                </div>
+                <pre><code><span class="code-comment"># Clone the repository</span>
+<span class="code-cmd">git clone</span> https://github.com/marcolaux/mirume.git
+<span class="code-cmd">cd</span> mirume
+
+<span class="code-comment"># Install XcodeGen and build the macOS app</span>
+<span class="code-cmd">brew install</span> xcodegen
+<span class="code-cmd">./scripts/build-app.sh</span>
+
+<span class="code-comment"># Run the SwiftPM test suite</span>
+<span class="code-cmd">swift test</span></code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ====================================================================
+         Footer
+         ==================================================================== -->
+    <footer class="footer">
+      <div class="container">
+        <div class="footer-inner">
+          <a href="#top" class="brand">
+            <img src="./brand/icon-192.png" alt="" class="brand-icon" width="28" height="28" />
+            <span>Mirume</span>
+            <span class="brand-kanji" lang="ja">見る目</span>
+          </a>
+
+          <div class="footer-links">
+            <a href="#library">Library</a>
+            <a href="#develop">Develop</a>
+            <a href="#film">Film &amp; B&amp;W</a>
+            <a href="#workflow">Workflow</a>
+            <a href="#shortcuts">Shortcuts</a>
+            <a href="https://github.com/marcolaux/mirume" target="_blank" rel="noopener noreferrer">GitHub</a>
+            <a href="https://github.com/marcolaux/mirume/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">
+              MIT License
+            </a>
+          </div>
+        </div>
+
+        <div class="footer-note">
+          <span>Mirume is licensed under the MIT License. Hosted for mirume.miniml.net.</span>
+          <span>
+            Built-in spectral film LUTs powered by
+            <a href="https://github.com/andreavolpato/spektrafilm" target="_blank" rel="noopener noreferrer">
+              spektrafilm
+            </a>
+            (Andrea Volpato).
+          </span>
+        </div>
+      </div>
+    </footer>
+
+    <!-- ====================================================================
+         Full-Screen Screenshot Lightbox
+         ==================================================================== -->
+    <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-hidden="true" aria-label="Screenshot preview">
+      <div class="lightbox-bar">
+        <span id="lightbox-title" class="lightbox-title">Mirume</span>
+        <button type="button" id="lightbox-close" class="lightbox-close" aria-label="Close preview">&times;</button>
+      </div>
+      <img id="lightbox-img" class="lightbox-img" src="" alt="" />
+      <p id="lightbox-caption" class="lightbox-caption"></p>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
