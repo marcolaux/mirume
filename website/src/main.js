@@ -13,50 +13,69 @@ const SHORTCUT_KEYS = ['culling', 'editing', 'video', 'tabs', 'grid'];
 const HERO_IMAGES = {
   compare: {
     src: './screenshots/compare-wipe.webp',
-    alt: 'Mirume Before/After Wipe Compare showing linear RAW vs Kodak Gold 200 spectral film simulation',
+    alt: 'Mirume Wipe Compare showing the original RAW against Kodak Gold 200 film simulation',
   },
   grid: {
     src: './screenshots/library-grid.webp',
-    alt: 'Mirume Library Grid browsing an 85,000+ item NAS & Immich library with Metadata Inspector',
+    alt: 'Mirume Library Grid browsing an 85,000+ item NAS & Immich library with Inspector',
   },
   color: {
     src: './screenshots/develop-color.webp',
-    alt: 'Mirume Advanced Color Grading with 3-Way Color Balance wheels, OKLCh Color Editor, and B&W mixer',
+    alt: 'Mirume 3-Way Color Balance wheels, Color Editor, and Black & White mixer',
   },
   looks: {
     src: './screenshots/develop-looks.webp',
-    alt: 'Mirume Looks Panel with 20 spectral film simulations, stackable LUTs, and Match a Look',
+    alt: 'Mirume Film Stocks panel with 20 film simulations, custom LUTs, and Match a Look',
   },
   easy: {
     src: './screenshots/develop-easy.webp',
-    alt: 'Mirume Easy Edit Mode with single-list essentials, Histogram Zone System, and live film previews',
+    alt: 'Mirume Easy Mode with single-column essentials, Zone System histogram, and live film previews',
   },
 };
 
 const DEVELOP_IMAGES = {
   color: {
     src: './screenshots/develop-color.webp',
-    alt: 'Mirume Advanced Color tab with 3-Way Color Balance wheels, Color Editor, and Black & White tools',
+    alt: 'Mirume 3-Way Color Balance wheels, Color Editor, and Black & White tools',
   },
   exposure: {
     src: './screenshots/develop-exposure.webp',
-    alt: 'Mirume Advanced Exposure & Tone tab with White Balance, HDR, Adaptive Tone, Levels, and Layers & Masks',
+    alt: 'Mirume Exposure & Tone tools with White Balance, HDR, Adaptive Tone, Levels, and Layers & Masks',
   },
   easy: {
     src: './screenshots/develop-easy.webp',
-    alt: 'Mirume Easy Edit mode showing Looks, Match a Look, Light, Color, Effects, and Crop',
+    alt: 'Mirume Easy Mode showing Film Looks, Match a Look, Light, Color, Effects, and Crop',
   },
   geometry: {
     src: './screenshots/develop-geometry.webp',
-    alt: 'Mirume Crop & Rotation tab with aspect presets, Keystone Guides, and Lens Correction',
+    alt: 'Mirume Crop & Rotation tools with aspect presets, Keystone Guides, and Lens Correction',
   },
   detail: {
     src: './screenshots/develop-detail.webp',
-    alt: 'Mirume Detail tab with Sharpening, Noise Reduction, procedural Film Grain, Moire, and Purple Fringing',
+    alt: 'Mirume Detail tools with Sharpening, Noise Reduction, Film Grain, Moire, and Purple Fringing',
   },
   portrait: {
     src: './screenshots/develop-portrait.webp',
-    alt: 'Mirume Portrait tab with Find Faces detection and frequency-separated Heal Layer',
+    alt: 'Mirume Portrait tools with Find Faces detection and Heal & Clone layers',
+  },
+};
+
+const WORKSPACE_IMAGES = {
+  splits: {
+    src: './screenshots/workspace-splits.webp',
+    alt: 'Mirume split panes showing the Library Grid on the left and a live Develop viewer on the right',
+  },
+  tabs: {
+    src: './screenshots/workspace-tabs.webp',
+    alt: 'Mirume multi-tab 3-pane workspace with Viewer on the left, tabbed Grid top-right, and second Viewer bottom-right',
+  },
+  multi: {
+    src: './screenshots/workspace-multiwindow.webp',
+    alt: 'Two Mirume windows open side by side for multi-window browsing and grading',
+  },
+  focus: {
+    src: './screenshots/workspace-focus.webp',
+    alt: 'Mirume Full-Window Focus Mode with filmstrip and unobstructed photo preview',
   },
 };
 
@@ -194,16 +213,17 @@ function renderDevelopTab(key, { syncDial = true } = {}) {
 
 function renderWorkspaceView(key, { syncDial = true } = {}) {
   activeWorkspaceView = key;
+  const frame = document.getElementById('workspace-stage-frame');
+  const img = document.getElementById('workspace-stage-img');
   const titleEl = document.getElementById('workspace-title');
   const chipsEl = document.getElementById('workspace-chips');
   const tagEl = document.getElementById('workspace-shortcut-tag');
   const bulletsEl = document.getElementById('workspace-bullets');
+  const media = WORKSPACE_IMAGES[key];
   const data = t(`workspace.panels.${key}`);
-  if (!data) return;
+  if (!media || !data) return;
 
-  document.querySelectorAll('[data-ws-panel]').forEach((panel) => {
-    panel.classList.toggle('is-active', panel.dataset.wsPanel === key);
-  });
+  swapFrameImage(frame, img, { src: media.src, alt: media.alt, title: data.title });
 
   document.querySelectorAll('[data-ws-view]').forEach((btn) => {
     btn.setAttribute('aria-selected', String(btn.dataset.wsView === key));
