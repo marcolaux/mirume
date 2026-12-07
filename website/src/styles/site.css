@@ -1,0 +1,1622 @@
+@import "./tokens.css";
+
+/* Self-hosted Inter variable face (SIL OFL 1.1 — `src/fonts/LICENSE-Inter.txt`).
+   Bundled by Vite so there are zero third-party font requests and relative
+   asset paths work on both mirume.miniml.net and GitHub Pages. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/InterVariable.woff2") format("woff2");
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  overflow-x: clip;
+  background: var(--ground);
+  color: var(--paragraph);
+  font-family: var(--font-sans);
+  font-feature-settings: "cv11", "ss01", "calt";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  scroll-behavior: smooth;
+  scroll-padding-top: 4.5rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  overflow-x: clip;
+  background: var(--ground);
+  color: var(--paragraph);
+  position: relative;
+}
+
+/* Full-viewport analog silver-halide veil: ultra-fine, static, tactile. */
+.film-grain {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  background-image: var(--grain-fine);
+  background-size: 200px 200px;
+  opacity: 0.048;
+  mix-blend-mode: overlay;
+}
+
+/* Display typography: Inter at 510 weight with tight tracking — light,
+   architectural, never chunky (matching hypha's product-page grammar). */
+h1,
+h2,
+h3 {
+  color: var(--heading);
+  font-weight: 510;
+  letter-spacing: -0.024em;
+  text-wrap: balance;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+kbd,
+code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--accent) 34%, transparent);
+  color: var(--heading);
+}
+
+/* Editorial film italic — used sparingly like a photobook title plate. */
+.serif-i {
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+}
+
+/* ── Page rhythm (hypha columns & vertical cadence) ──────────────────────── */
+
+.wrap {
+  width: min(100% - 2rem, 72rem);
+  margin-inline: auto;
+}
+
+.wrap-wide {
+  width: min(100% - 2rem, 84rem);
+  margin-inline: auto;
+}
+
+.section {
+  padding-block: clamp(4.5rem, 10vw, 8.25rem);
+}
+
+.rule {
+  border: 0;
+  border-top: 1px solid var(--hairline);
+  margin: 0;
+}
+
+.eyebrow {
+  margin: 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.085em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+}
+
+.lede {
+  color: var(--paragraph);
+  font-size: clamp(1.0625rem, 1.45vw, 1.225rem);
+  line-height: 1.55;
+  max-width: 38rem;
+}
+
+.h-section {
+  font-size: clamp(2rem, 4vw, 3.25rem);
+  line-height: 1.04;
+  margin: 0.75rem 0 1rem;
+}
+
+/* Two-tone editorial statement */
+.statement {
+  font-size: clamp(1.5rem, 3.3vw, 2.7rem);
+  line-height: 1.2;
+  letter-spacing: -0.022em;
+  font-weight: 510;
+  color: var(--muted);
+  text-wrap: balance;
+  max-width: 54rem;
+  margin: 0;
+}
+
+.statement b {
+  font-weight: inherit;
+  color: var(--heading);
+}
+
+.statement .serif-i {
+  color: color-mix(in oklab, var(--accent-sun) 88%, var(--heading));
+}
+
+/* Buttons — hypha pill geometry, darkroom paper/ink contrast */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.625rem 1.05rem;
+  border-radius: 999px;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.btn-primary {
+  background: var(--heading);
+  color: var(--ground);
+}
+
+.btn-primary:hover {
+  background: color-mix(in oklab, var(--heading) 86%, var(--accent-sun));
+}
+
+.btn-ghost {
+  background: var(--btn-fill);
+  box-shadow: var(--btn-ring);
+  color: var(--heading);
+}
+
+.btn-ghost:hover {
+  background: var(--fill-active);
+}
+
+.btn-sm {
+  font-size: 0.84rem;
+  padding: 0.48rem 0.9rem;
+}
+
+.btn svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+/* Card material — opaque, hairline, well ring, subtle warm top-left light */
+.card {
+  position: relative;
+  background: var(--card);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  box-shadow: var(--well-ring);
+  overflow: hidden;
+}
+
+.card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(85% 65% at 0% 0%, var(--glow), transparent 62%);
+}
+
+/* ── Grain-Gradient Atmospheric Washes (Halation & Light Leaks) ────────────
+   Each wash pairs a painterly multi-focal film-emulsion gradient with a
+   masked rich-grain texture pass so the colour itself carries tactile 35mm
+   granularity instead of smooth digital banding. */
+
+.grain-wash {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 0;
+}
+
+.grain-wash::before,
+.grain-wash::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+/* Hero wash: warm Kodak sunset gold + dusty halation rose + twilight plum */
+.grain-wash--hero::before {
+  background:
+    radial-gradient(58% 42% at 72% 16%, color-mix(in oklab, var(--accent) 26%, transparent), transparent 68%),
+    radial-gradient(52% 48% at 24% 46%, color-mix(in oklab, var(--accent-plum) 22%, transparent), transparent 70%),
+    radial-gradient(46% 38% at 62% 58%, color-mix(in oklab, var(--accent-rose) 20%, transparent), transparent 68%),
+    radial-gradient(64% 44% at 46% 82%, color-mix(in oklab, var(--accent-cyan) 16%, transparent), transparent 72%);
+  filter: blur(18px);
+}
+
+.grain-wash--hero::after {
+  background-image: var(--grain-rich);
+  background-size: 220px 220px;
+  opacity: 0.34;
+  mix-blend-mode: soft-light;
+  -webkit-mask-image:
+    radial-gradient(72% 62% at 54% 44%, black 15%, transparent 78%);
+  mask-image:
+    radial-gradient(72% 62% at 54% 44%, black 15%, transparent 78%);
+}
+
+/* Film & Monochrome darkroom wash: warm ochre left -> cool selenium right */
+.grain-wash--film::before {
+  background:
+    radial-gradient(54% 46% at 18% 28%, color-mix(in oklab, var(--accent) 22%, transparent), transparent 70%),
+    radial-gradient(46% 42% at 42% 38%, color-mix(in oklab, var(--accent-rose) 14%, transparent), transparent 70%),
+    radial-gradient(56% 48% at 84% 72%, color-mix(in oklab, var(--accent-cyan) 22%, transparent), transparent 72%),
+    radial-gradient(42% 36% at 64% 82%, color-mix(in oklab, var(--accent-plum) 15%, transparent), transparent 70%);
+  filter: blur(22px);
+}
+
+.grain-wash--film::after {
+  background-image: var(--grain-rich);
+  background-size: 210px 210px;
+  opacity: 0.3;
+  mix-blend-mode: soft-light;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%);
+}
+
+/* Closing sunset wash: subtle horizon bloom rising behind the centered close */
+.grain-wash--close::before {
+  background:
+    radial-gradient(60% 58% at 50% 84%, color-mix(in oklab, var(--accent) 21%, transparent), transparent 70%),
+    radial-gradient(52% 48% at 32% 66%, color-mix(in oklab, var(--accent-rose) 16%, transparent), transparent 72%),
+    radial-gradient(52% 48% at 68% 68%, color-mix(in oklab, var(--accent-plum) 18%, transparent), transparent 72%);
+  filter: blur(20px);
+}
+
+.grain-wash--close::after {
+  background-image: var(--grain-rich);
+  background-size: 210px 210px;
+  opacity: 0.32;
+  mix-blend-mode: soft-light;
+  -webkit-mask-image: radial-gradient(74% 68% at 50% 72%, black 10%, transparent 78%);
+  mask-image: radial-gradient(74% 68% at 50% 72%, black 10%, transparent 78%);
+}
+
+/* ── Navigation (hypha sticky bar + EN/DE switcher) ──────────────────────── */
+
+.nav {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: color-mix(in oklab, var(--ground) 76%, transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.skip {
+  position: absolute;
+  left: 1rem;
+  top: -3rem;
+  padding: 0.5rem 0.75rem;
+  background: var(--overlay);
+  color: var(--heading);
+  border-radius: 8px;
+  font-size: 0.875rem;
+}
+
+.skip:focus {
+  top: 0.75rem;
+}
+
+.nav-row {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  height: 3.5rem;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  color: var(--heading);
+  font-weight: 560;
+  font-size: 1rem;
+  letter-spacing: -0.015em;
+}
+
+.brand-icon {
+  width: 1.65rem;
+  height: 1.65rem;
+  border-radius: 6px;
+}
+
+.brand-kanji {
+  font-weight: 400;
+  font-size: 0.8125rem;
+  color: var(--muted);
+  letter-spacing: 0.06em;
+  padding-left: 0.55rem;
+  border-left: 1px solid var(--hairline-strong);
+}
+
+.nav-links {
+  display: none;
+  gap: 1.25rem;
+  font-size: 0.875rem;
+  color: var(--paragraph);
+}
+
+.nav-links a {
+  transition: color 120ms ease;
+}
+
+.nav-links a:hover {
+  color: var(--heading);
+}
+
+.nav-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.lang {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  box-shadow: var(--btn-ring);
+  background: var(--btn-fill);
+}
+
+.lang-btn {
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  padding: 0.25rem 0.55rem;
+  border-radius: 999px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.lang-btn:hover {
+  color: var(--paragraph);
+}
+
+.lang-btn.on {
+  background: var(--fill-active);
+  color: var(--heading);
+}
+
+@media (min-width: 58rem) {
+  .nav-links {
+    display: flex;
+  }
+}
+
+/* ── Hero Section (hypha left-aligned editorial + grainy halation stage) ─── */
+
+.hero {
+  position: relative;
+  padding-top: clamp(3.5rem, 8.5vw, 7rem);
+  overflow: hidden;
+}
+
+.hero-top {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1.25rem;
+}
+
+.hero-head-row {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+}
+
+.hero-mark {
+  width: clamp(2.75rem, 4.5vw, 3.5rem);
+  height: clamp(2.75rem, 4.5vw, 3.5rem);
+  border-radius: 12px;
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--heading) 14%, transparent),
+    0 18px 44px -14px rgba(0, 0, 0, 0.75);
+}
+
+.hero-stamp {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.hero-stamp-jp {
+  font-size: 0.875rem;
+  color: var(--paragraph);
+  letter-spacing: 0.06em;
+}
+
+.hero-stamp-meta {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.hero-title {
+  font-size: clamp(2.5rem, 6.2vw, 4.75rem);
+  line-height: 1.01;
+  letter-spacing: -0.032em;
+  margin: 0.25rem 0 0;
+  max-width: 19ch;
+}
+
+.hero-title .serif-i {
+  color: color-mix(in oklab, var(--accent-sun) 85%, var(--heading));
+  font-size: 1.04em;
+}
+
+.hero-lede {
+  margin: 0;
+  color: var(--paragraph);
+  font-size: clamp(1.0625rem, 1.5vw, 1.25rem);
+  line-height: 1.55;
+  max-width: 44rem;
+}
+
+.hero-cta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.6rem;
+}
+
+/* Hero stage & film-plate frame */
+.stage {
+  position: relative;
+  z-index: 1;
+  margin-top: clamp(2.5rem, 5.5vw, 4.5rem);
+  padding-bottom: 1rem;
+}
+
+/* Soft grainy halo tucked right behind the hero window */
+.stage::before {
+  content: "";
+  position: absolute;
+  inset: -12% 4% 8%;
+  background:
+    radial-gradient(62% 54% at 48% 36%, color-mix(in oklab, var(--accent) 22%, transparent), transparent 68%),
+    radial-gradient(50% 44% at 72% 48%, color-mix(in oklab, var(--accent-plum) 18%, transparent), transparent 72%);
+  filter: blur(28px);
+  pointer-events: none;
+}
+
+.stage > * {
+  position: relative;
+}
+
+/* ── Product Shot Frame (hypha Shot mechanics + darkroom lightbox affordance) */
+
+.shot {
+  position: relative;
+  margin: 0;
+  width: 100%;
+  aspect-ratio: var(--ratio, 1800 / 1130);
+  overflow: hidden;
+  border-radius: var(--radius-frame);
+  border: 1px solid var(--hairline-strong);
+  background: var(--background);
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, black 45%, transparent),
+    0 40px 100px -30px rgba(0, 0, 0, 0.78);
+}
+
+.shot--zoom {
+  cursor: zoom-in;
+}
+
+.shot.fade {
+  -webkit-mask-image: linear-gradient(to bottom, black 64%, transparent 100%);
+  mask-image: linear-gradient(to bottom, black 64%, transparent 100%);
+  border-bottom-color: transparent;
+  box-shadow: none;
+}
+
+.shot img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: opacity 240ms ease;
+}
+
+/* Focused crop variant (hypha Shot.vue math: zoom into a real slice of the app) */
+.shot--crop img {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: auto;
+  max-width: none;
+  object-fit: unset;
+  width: calc(var(--z, 1) * 100%);
+  transform: translate(calc(var(--x, 0) * -1%), calc(var(--y, 0) * -1%));
+  transform-origin: top left;
+}
+
+@media (max-width: 48rem) {
+  .shot--crop {
+    aspect-ratio: var(--ratio-n, 4 / 3);
+  }
+  .shot--crop img {
+    width: calc(var(--z-n, var(--z, 1)) * 100%);
+    transform: translate(calc(var(--x-n, var(--x, 0)) * -1%), calc(var(--y-n, var(--y, 0)) * -1%));
+  }
+}
+
+.shot.is-switching img {
+  opacity: 0.2;
+}
+
+.shot-hint {
+  position: absolute;
+  right: 0.85rem;
+  bottom: 0.85rem;
+  padding: 0.32rem 0.65rem;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--ground) 82%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--hairline-strong);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.04em;
+  color: var(--paragraph);
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 160ms ease, transform 160ms ease;
+  pointer-events: none;
+}
+
+.shot--zoom:hover .shot-hint {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Contact-sheet view switcher under Hero & Develop frames */
+.strip-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.85rem 2rem;
+  margin-top: 1.1rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--hairline);
+}
+
+.strip-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.35rem;
+}
+
+.strip-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.42rem;
+  padding: 0.3rem 0;
+  font-size: 0.875rem;
+  font-weight: 480;
+  color: var(--muted);
+  transition: color 140ms ease;
+}
+
+.strip-tab:hover {
+  color: var(--paragraph);
+}
+
+.strip-tab .idx {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: color-mix(in oklab, var(--muted) 72%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+.strip-tab[aria-selected="true"] {
+  color: var(--heading);
+}
+
+.strip-tab[aria-selected="true"] .idx {
+  color: var(--accent);
+}
+
+.strip-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -0.15rem;
+  height: 1px;
+  background: linear-gradient(90deg, var(--accent), color-mix(in oklab, var(--accent-plum) 60%, transparent));
+}
+
+.strip-caption {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--muted);
+  max-width: 34rem;
+}
+
+.strip-caption strong {
+  color: var(--paragraph);
+  font-weight: 510;
+}
+
+/* ── Platform / Specs Row + Two-Tone Statement (hypha PlatformRow) ───────── */
+
+.platforms {
+  padding-block: clamp(3rem, 6vw, 5rem) 0;
+}
+
+.platforms ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
+  gap: 1.25rem 2rem;
+}
+
+.platforms li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+}
+
+.p-name {
+  color: var(--heading);
+  font-weight: 510;
+  font-size: 1.2rem;
+  letter-spacing: -0.015em;
+}
+
+.p-note {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+
+.platforms .caption {
+  margin-top: 1.75rem;
+}
+
+.platforms .statement {
+  margin-top: clamp(3rem, 6vw, 5rem);
+  margin-bottom: clamp(3rem, 6vw, 5rem);
+}
+
+/* ── Three Figures / Invariants (hypha WhySection) ───────────────────────── */
+
+.why-cols {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2.75rem 0;
+}
+
+@media (min-width: 48rem) {
+  .why-cols {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .why-col {
+    padding-right: 2.5rem;
+  }
+  .why-col + .why-col {
+    border-left: 1px solid var(--hairline);
+    padding-left: 2.5rem;
+  }
+}
+
+.why-col {
+  display: flex;
+  flex-direction: column;
+}
+
+.why-art {
+  width: min(100%, 17rem);
+  height: auto;
+  margin: 1.75rem 0 1.5rem;
+  color: var(--muted);
+  opacity: 0.85;
+}
+
+.why-col h3 {
+  font-size: 1rem;
+  font-weight: 510;
+  margin: 0 0 0.5rem;
+  letter-spacing: -0.01em;
+}
+
+.why-col p {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.6;
+  font-size: 0.9375rem;
+  max-width: 24rem;
+}
+
+/* ── Feature Sections (hypha FeatureSection 5fr 7fr grammar) ─────────────── */
+
+.feat {
+  position: relative;
+  padding-bottom: clamp(4rem, 9vw, 7.5rem);
+}
+
+.feat-head {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.5rem 4rem;
+  align-items: start;
+  padding-top: clamp(4rem, 9vw, 7.5rem);
+}
+
+@media (min-width: 60rem) {
+  .feat-head {
+    grid-template-columns: 5fr 7fr;
+  }
+}
+
+.feat-title {
+  font-size: clamp(2rem, 4vw, 3.25rem);
+  line-height: 1.04;
+  margin: 0.75rem 0 0;
+  max-width: 15ch;
+}
+
+.feat-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  padding-top: 0.25rem;
+}
+
+@media (min-width: 60rem) {
+  .feat-body {
+    padding-top: 2.35rem;
+  }
+}
+
+.feat-body .lede {
+  margin: 0;
+  max-width: 35rem;
+}
+
+.feat-media {
+  position: relative;
+  z-index: 1;
+  margin-top: clamp(2.5rem, 5vw, 4rem);
+  min-width: 0;
+}
+
+.feat-points {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem 4rem;
+  margin-top: clamp(2.5rem, 5vw, 4rem);
+}
+
+@media (min-width: 60rem) {
+  .feat-points {
+    grid-template-columns: 5fr 7fr;
+  }
+}
+
+.feat-k {
+  color: var(--muted);
+  font-size: 0.9375rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.feat-k-sub {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: color-mix(in oklab, var(--accent) 82%, var(--muted));
+}
+
+.feat-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.85rem 2.25rem;
+  max-width: 44rem;
+}
+
+@media (min-width: 40rem) {
+  .feat-list {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.feat-list li {
+  display: flex;
+  gap: 0.6rem;
+  align-items: flex-start;
+  font-size: 0.9375rem;
+  line-height: 1.55;
+  color: var(--paragraph);
+}
+
+.feat-list strong {
+  color: var(--heading);
+  font-weight: 510;
+}
+
+.plus {
+  flex: none;
+  color: var(--muted);
+  font-weight: 500;
+  margin-top: 0.04em;
+}
+
+/* Hypha `.two` + `.two-row` multi-shot composition (Library contact sheet) */
+.shot-stack {
+  display: grid;
+  gap: 1.25rem;
+}
+
+.shot-pair {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.25rem;
+}
+
+@media (min-width: 48rem) {
+  .shot-pair {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.plate-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 0.65rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+
+/* Develop workbench rail above the wide app frame */
+.wb-rail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 2rem;
+  margin-bottom: 1.15rem;
+  padding-bottom: 0.85rem;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.wb-meta {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* ── Film & Monochrome Darkroom Band (Grain-Gradient Centerpiece) ────────── */
+
+.film-band {
+  position: relative;
+  overflow: hidden;
+}
+
+.film-plate-block {
+  position: relative;
+  z-index: 1;
+  margin-top: clamp(2.75rem, 5.5vw, 4.5rem);
+}
+
+.film-plate-block + .film-plate-block {
+  margin-top: clamp(4.5rem, 8.5vw, 7rem);
+  padding-top: clamp(3.5rem, 6.5vw, 5.5rem);
+  border-top: 1px solid var(--hairline);
+}
+
+.film-plate-head {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem 4rem;
+  margin-bottom: 1.75rem;
+}
+
+@media (min-width: 60rem) {
+  .film-plate-head {
+    grid-template-columns: 5fr 7fr;
+  }
+}
+
+.film-plate-head h3 {
+  margin: 0.5rem 0 0;
+  font-size: clamp(1.45rem, 2.5vw, 2rem);
+  line-height: 1.12;
+  max-width: 18ch;
+}
+
+.film-plate-head p {
+  margin: 0;
+  color: var(--paragraph);
+  font-size: 0.96rem;
+  line-height: 1.6;
+  max-width: 36rem;
+}
+
+@media (min-width: 60rem) {
+  .film-plate-head p {
+    padding-top: 1.7rem;
+  }
+}
+
+/* Film stock emulsion index — styled like analog film-canister catalog rows */
+.stock-catalog {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.75rem 3rem;
+  margin-top: 2rem;
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--hairline);
+}
+
+@media (min-width: 52rem) {
+  .stock-catalog {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+.stock-group-label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 0.75rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.emulsion-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.emulsion-dot--kodak {
+  background: var(--accent);
+}
+
+.emulsion-dot--cinema {
+  background: var(--accent-rose);
+}
+
+.emulsion-dot--fuji {
+  background: var(--accent-fuji);
+}
+
+.stock-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.95rem;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--paragraph);
+}
+
+.stock-items li {
+  white-space: nowrap;
+}
+
+/* Monochrome 12 styles + Ansel Adams Zone System step wedge */
+.mono-footer {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2rem 4rem;
+  margin-top: 2rem;
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--hairline);
+  align-items: start;
+}
+
+@media (min-width: 60rem) {
+  .mono-footer {
+    grid-template-columns: 5fr 7fr;
+  }
+}
+
+.mono-styles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.95rem;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.875rem;
+  color: var(--paragraph);
+}
+
+.zone-wedge {
+  width: 100%;
+}
+
+.zone-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  margin-bottom: 0.65rem;
+}
+
+.zone-readout {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--heading);
+  font-variant-numeric: tabular-nums;
+}
+
+.zone-strip {
+  display: grid;
+  grid-template-columns: repeat(11, minmax(0, 1fr));
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--hairline-strong);
+}
+
+.zone-cell {
+  height: 2.55rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 560;
+  position: relative;
+  transition: transform 120ms ease;
+}
+
+.zone-cell.active {
+  box-shadow: inset 0 0 0 2px var(--accent);
+  z-index: 2;
+}
+
+/* ── Workflow Vignettes (hypha TogetherSection 3-column rhythm) ──────────── */
+
+.vig {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2.25rem 0;
+  margin-top: clamp(2.5rem, 5vw, 4rem);
+}
+
+@media (min-width: 48rem) {
+  .vig {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .vig-col {
+    padding-right: 2.5rem;
+  }
+  .vig-col + .vig-col {
+    border-left: 1px solid var(--hairline);
+    padding-left: 2.5rem;
+  }
+}
+
+.vig-col h3 {
+  font-size: 1rem;
+  margin: 0.55rem 0 0.5rem;
+  letter-spacing: -0.01em;
+}
+
+.vig-col p {
+  margin: 0;
+  line-height: 1.6;
+  font-size: 0.9375rem;
+  color: var(--muted);
+  max-width: 24rem;
+}
+
+.vig-meta {
+  margin: 1rem 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  line-height: 1.75;
+  color: var(--paragraph);
+}
+
+/* ── MoreGrid (hypha razor-sharp 1px hairline grid) ──────────────────────── */
+
+.more-grid {
+  list-style: none;
+  margin: 2.25rem 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1px;
+  background: var(--hairline);
+  border-block: 1px solid var(--hairline);
+}
+
+@media (min-width: 40rem) {
+  .more-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (min-width: 60rem) {
+  .more-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+.more-cell {
+  background: var(--ground);
+  padding: 1.5rem 1.5rem 1.5rem 0;
+}
+
+@media (min-width: 40rem) {
+  .more-cell {
+    padding: 1.75rem 2rem 1.75rem 1.5rem;
+  }
+  .more-cell:nth-child(odd) {
+    padding-left: 0;
+  }
+}
+
+@media (min-width: 60rem) {
+  .more-cell {
+    padding: 1.75rem 2rem 1.75rem 1.5rem;
+  }
+  .more-cell:nth-child(odd) {
+    padding-left: 1.5rem;
+  }
+  .more-cell:first-child,
+  .more-cell:nth-child(3n + 1) {
+    padding-left: 0;
+  }
+}
+
+.more-cell h3 {
+  font-size: 1rem;
+  margin: 0 0 0.4rem;
+  letter-spacing: -0.01em;
+}
+
+.more-cell p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9375rem;
+  line-height: 1.55;
+  max-width: 22rem;
+}
+
+/* ── Keyboard Shortcuts (5fr 7fr architectural sheet) ────────────────────── */
+
+.keys-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2.25rem 4rem;
+  align-items: start;
+}
+
+@media (min-width: 60rem) {
+  .keys-grid {
+    grid-template-columns: 5fr 7fr;
+  }
+}
+
+.keys-cats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 1.25rem;
+  margin-top: 1.75rem;
+}
+
+.keys-list {
+  border-top: 1px solid var(--hairline);
+}
+
+.key-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.78rem 0;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 0.9375rem;
+}
+
+.key-action {
+  color: var(--paragraph);
+}
+
+.key-combo {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex-shrink: 0;
+}
+
+.key-sep {
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.key-combo kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.65rem;
+  padding: 0.2rem 0.48rem;
+  border-radius: 5px;
+  font-size: 0.75rem;
+  line-height: 1.2;
+  color: var(--heading);
+  background: var(--card);
+  border: 1px solid var(--hairline-strong);
+}
+
+/* ── FAQ (exact hypha 5fr 7fr definition list) ───────────────────────────── */
+
+.faq-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2rem 4rem;
+  align-items: start;
+}
+
+@media (min-width: 60rem) {
+  .faq-grid {
+    grid-template-columns: 5fr 7fr;
+  }
+}
+
+.qa {
+  margin: 0;
+  display: grid;
+  gap: 1.65rem;
+  max-width: 40rem;
+}
+
+.qa dt {
+  color: var(--heading);
+  font-weight: 510;
+  font-size: 1rem;
+  letter-spacing: -0.01em;
+}
+
+.qa dd {
+  margin: 0.4rem 0 0;
+  color: var(--paragraph);
+  font-size: 0.9375rem;
+  line-height: 1.6;
+}
+
+/* ── Closing / Build from Source (hypha centered close + grainy sunset) ──── */
+
+.close-sec {
+  position: relative;
+  overflow: hidden;
+}
+
+.close-inner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding-block: clamp(5rem, 11vw, 9.5rem);
+}
+
+.close-icon {
+  width: 3.25rem;
+  height: 3.25rem;
+  border-radius: 12px;
+  margin-bottom: 1.5rem;
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--heading) 14%, transparent),
+    0 20px 50px -12px rgba(0, 0, 0, 0.8);
+}
+
+.close-title {
+  font-size: clamp(2.25rem, 5vw, 4rem);
+  line-height: 1.02;
+  margin: 0.75rem 0 1rem;
+  max-width: 15ch;
+}
+
+.close-inner .lede {
+  margin: 0;
+  max-width: 36rem;
+}
+
+.close-cta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem;
+  margin-top: 2rem;
+}
+
+.code-wrap {
+  width: min(100%, 44rem);
+  margin-top: 2.5rem;
+  text-align: left;
+}
+
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.7rem 1.25rem;
+  border-bottom: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.copy-btn {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--paragraph);
+  padding: 0.25rem 0.6rem;
+  border-radius: 6px;
+  box-shadow: var(--btn-ring);
+  background: var(--btn-fill);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.copy-btn:hover {
+  background: var(--fill-active);
+  color: var(--heading);
+}
+
+.code-card pre {
+  margin: 0;
+  padding: 1.15rem 1.25rem;
+  overflow-x: auto;
+  font-size: 0.8125rem;
+  line-height: 1.75;
+  color: var(--heading);
+}
+
+.c-p {
+  color: var(--muted);
+  user-select: none;
+}
+
+.c-c {
+  color: var(--muted);
+}
+
+.close-meta {
+  margin: 1.5rem 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.close-meta a {
+  color: var(--paragraph);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.close-meta a:hover {
+  color: var(--heading);
+}
+
+/* ── Footer (hypha single-row minimal footer) ────────────────────────────── */
+
+.foot {
+  border-top: 1px solid var(--hairline);
+  padding-block: 2rem 3rem;
+  font-size: 0.875rem;
+}
+
+.foot-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem 2rem;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.fl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  color: var(--paragraph);
+}
+
+.fl a:hover {
+  color: var(--heading);
+}
+
+.made {
+  margin: 0;
+  color: var(--muted);
+}
+
+.made a {
+  color: var(--paragraph);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.made a:hover {
+  color: var(--heading);
+}
+
+/* ── Darkroom Lightbox ───────────────────────────────────────────────────── */
+
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(1rem, 3vw, 2.5rem);
+  background: color-mix(in oklab, var(--ground) 92%, black);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms ease;
+}
+
+.lightbox.open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.lightbox-bar {
+  width: min(100%, 84rem);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.85rem;
+}
+
+.lightbox-title {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--paragraph);
+}
+
+.lightbox-close {
+  width: 2rem;
+  height: 2rem;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.25rem;
+  line-height: 1;
+  color: var(--heading);
+  background: var(--btn-fill);
+  box-shadow: var(--btn-ring);
+}
+
+.lightbox-close:hover {
+  background: var(--fill-active);
+}
+
+.lightbox-img {
+  max-width: min(100%, 84rem);
+  max-height: calc(100dvh - 8.5rem);
+  width: auto;
+  height: auto;
+  border-radius: var(--radius-frame);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 36px 90px rgba(0, 0, 0, 0.85);
+}
+
+.lightbox-caption {
+  margin: 0.85rem 0 0;
+  max-width: 48rem;
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+/* Subtle motion reveal (respects prefers-reduced-motion) */
+.reveal {
+  opacity: 0;
+  transform: translateY(10px);
+  transition: opacity 420ms ease, transform 420ms ease;
+}
+
+.reveal.is-visible {
+  opacity: 1;
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reveal {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+}

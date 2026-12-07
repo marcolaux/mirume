@@ -1,0 +1,58 @@
+/*
+ * Mirume — Film Darkroom Tokens
+ *
+ * Adapted from hypha's product-page ladder (`--ground` one rung beneath
+ * `--background` so every product frame reads as a lit object on the page),
+ * tuned to warm silver-halide obsidian, archival cotton-rag ink, and analog
+ * grain-gradient halation pulled from the Mirume icon and film stocks.
+ */
+:root {
+  color-scheme: dark;
+
+  /* Warm darkroom ground and ink */
+  --ground: #0a0908;
+  --background: #12100e;
+  --heading: #f2ece3;
+  --paragraph: #c4bcb0;
+  --muted: #847c72;
+
+  /* Emulsion accents — used sparingly for halation washes, hairline cues, and active indices */
+  --accent: #d8925a;        /* Kodak Gold / tungsten amber */
+  --accent-sun: #ebd09b;    /* warm highlight cream */
+  --accent-rose: #b86c74;   /* Cinestill halation rose */
+  --accent-plum: #9c74bf;   /* Mirume app selection violet / twilight dusk */
+  --accent-fuji: #6ea18f;   /* Fujifilm Provia / Velvia emerald */
+  --accent-cyan: #678796;   /* Selenium / cyanotype shadow slate */
+
+  /* Surface ladder (hypha color-mix shape in oklab) */
+  --paper: color-mix(in oklab, var(--background) 92%, black);
+  --card: color-mix(in oklab, var(--paper) 93%, var(--paragraph));
+  --nested: color-mix(in oklab, var(--card) 96%, var(--paragraph));
+  --overlay: color-mix(in oklab, var(--background) 92%, var(--paragraph));
+
+  --hairline: color-mix(in oklab, var(--heading) 8%, transparent);
+  --hairline-strong: color-mix(in oklab, var(--heading) 15%, transparent);
+
+  --well-ring: 0 0 0 1px color-mix(in oklab, black 35%, transparent);
+  --glow: color-mix(in oklab, var(--accent-sun) 6%, transparent);
+
+  --fill-hover: color-mix(in oklab, var(--heading) 3.5%, transparent);
+  --fill-active: color-mix(in oklab, var(--heading) 7%, transparent);
+  --btn-fill: color-mix(in oklab, var(--heading) 3%, transparent);
+  --btn-ring: inset 0 0 0 1px color-mix(in oklab, var(--heading) 10%, transparent);
+
+  --radius-frame: 12px;
+  --radius-card: 10px;
+
+  /* Typography */
+  --font-sans:
+    "Inter", system-ui, -apple-system, "SF Pro Display", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-serif:
+    "Iowan Old Style", "New York", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  --font-mono:
+    ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* Tactile 35mm SVG fractal-noise textures (zero network requests) */
+  --grain-fine: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.86' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
+  --grain-rich: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.68' numOctaves='4' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='1.35' intercept='-0.18'/%3E%3CfeFuncG type='linear' slope='1.35' intercept='-0.18'/%3E%3CfeFuncB type='linear' slope='1.35' intercept='-0.18'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
+}
