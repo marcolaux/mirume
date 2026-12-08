@@ -18,12 +18,25 @@ public struct LibraryAlbum: Sendable, Hashable, Identifiable {
     /// All members; a file observed gone is still one, exactly like Immich's
     /// mirror holds members the local walk has not reached.
     public var memberCount: Int
+    /// Optional owning sidebar group (`album_group`), nil at top level.
+    public var parentID: AlbumGroupID?
+    /// External catalog identity (e.g. `c1:<uuid>`) for idempotent re-import.
+    public var externalID: String?
 
-    public init(id: AlbumID, name: String, createdAt: Date, memberCount: Int) {
+    public init(
+        id: AlbumID,
+        name: String,
+        createdAt: Date,
+        memberCount: Int,
+        parentID: AlbumGroupID? = nil,
+        externalID: String? = nil
+    ) {
         self.id = id
         self.name = name
         self.createdAt = createdAt
         self.memberCount = memberCount
+        self.parentID = parentID
+        self.externalID = externalID
     }
 }
 
@@ -35,17 +48,21 @@ struct AlbumRecord: LibraryRecord, Sendable, Hashable {
     var key: Int64?
     var id: AlbumID
     var name: String
+    var parentKey: Int64?
+    var externalID: String?
     var createdAt: Date
 
     enum CodingKeys: String, CodingKey {
         case key
         case id
         case name
+        case parentKey = "parent_key"
+        case externalID = "external_id"
         case createdAt = "created_at"
     }
 
     /// The member count is filled in by whatever read the membership alongside.
     var album: LibraryAlbum {
-        LibraryAlbum(id: id, name: name, createdAt: createdAt, memberCount: 0)
+        LibraryAlbum(id: id, name: name, createdAt: createdAt, memberCount: 0, externalID: externalID)
     }
 }

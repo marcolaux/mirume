@@ -35,6 +35,16 @@ struct SidebarView: View {
     @State private var albumToDelete: ImmichAlbumRecord?
     /// The same slot for a local album's "Delete Album…".
     @State private var localAlbumToDelete: LibraryAlbum?
+    @State private var smartAlbumToDelete: SmartAlbum?
+    @State private var groupToDelete: AlbumGroup?
+    @State private var smartEditorRequest: SmartEditorRequest?
+    @State private var collapsedAlbumGroups: Set<AlbumGroupID> = []
+
+    struct SmartEditorRequest: Identifiable {
+        let id = UUID()
+        let existing: SmartAlbum?
+        let parentID: AlbumGroupID?
+    }
 
     init(project: LibraryProjectModel, workspace: WorkspaceController) {
         self.model = project
@@ -103,17 +113,34 @@ struct SidebarView: View {
             // household with none yet sees the thing it would have. Search
             // applies to the names like it does to everything else.
             Section {
-                ForEach(model.localAlbums.filter { matchesSearch($0.name) }) { album in
+                ForEach(model.smartAlbums.filter { $0.parentID == nil && matchesSearch($0.name) }) { smart in
+                    smartAlbumRow(smart)
+                }
+                ForEach(model.albumGroups.filter { $0.parentID == nil }) { group in
+                    albumGroupNode(group)
+                }
+                ForEach(model.localAlbums.filter { $0.parentID == nil && matchesSearch($0.name) }) { album in
                     localAlbumRow(album)
                 }
             } header: {
                 HStack {
                     Text("Albums")
                     Spacer()
-                    Button { newLocalAlbum() } label: { Image(systemName: "plus") }
-                        .buttonStyle(.borderless)
-                        .help("New Album…")
-                        .accessibilityLabel(Text("New Album…"))
+                    Menu {
+                        Button("New Album…") { newLocalAlbum(parentID: nil) }
+                        Button("New Smart View…") {
+                            smartEditorRequest = SmartEditorRequest(existing: nil, parentID: nil)
+                        }
+                        Divider()
+                        Button("New Group…") { newAlbumGroup(parentID: nil) }
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("New Album, Smart View, or Group…")
+                    .accessibilityLabel(Text("New Album, Smart View, or Group…"))
                 }
             }
 
@@ -254,6 +281,12 @@ struct SidebarView: View {
                  ? "It holds one photo, which is not affected — only the album is removed."
                  : "It holds \(album.memberCount) photos, which are not affected — only the album is removed.")
         }
+        .modifier(SmartAlbumDialogsModifier(
+            model: model,
+            smartAlbumToDelete: $smartAlbumToDelete,
+            groupToDelete: $groupToDelete,
+            smartEditorRequest: $smartEditorRequest
+        ))
     }
 
     /// The selected tab's, read as the binding is used, so a click lands on
@@ -345,6 +378,72 @@ struct SidebarView: View {
         }
     }
 
+    private func smartAlbumRow(_ smart: SmartAlbum) -> some View {
+        HStack(spacing: 4) {
+            Label {
+                Text(smart.name).lineLimit(1)
+            } icon: {
+                Image(systemName: "sparkles.rectangle.stack")
+            }
+            Spacer(minLength: 4)
+            if let matched = model.smartAlbumCounts[smart.id] {
+                count(matched)
+            }
+        }
+        .tag(SidebarRow.smartAlbum(smart.id))
+        .opensTabOnMiddleClick(.smartAlbum(smart.id), in: workspace)
+        .help(smart.name)
+        .contextMenu {
+            OpenElsewhereButtons(workspace: workspace, row: .smartAlbum(smart.id))
+            Divider()
+            Button("Edit Smart View…") {
+                smartEditorRequest = SmartEditorRequest(existing: smart, parentID: smart.parentID)
+            }
+            Button("Delete Smart View…", role: .destructive) { smartAlbumToDelete = smart }
+        }
+    }
+
+    @ViewBuilder
+    private func albumGroupNode(_ group: AlbumGroup) -> some View {
+        let childSmarts = model.smartAlbums.filter { $0.parentID == group.id && matchesSearch($0.name) }
+        let childAlbums = model.localAlbums.filter { $0.parentID == group.id && matchesSearch($0.name) }
+        let childGroups = model.albumGroups.filter { $0.parentID == group.id }
+        let visible = !model.isSearching || matchesSearch(group.name) || !childSmarts.isEmpty || !childAlbums.isEmpty || !childGroups.isEmpty
+        if visible {
+            DisclosureGroup(isExpanded: Binding(
+                get: { !collapsedAlbumGroups.contains(group.id) },
+                set: { expanded in
+                    if expanded { collapsedAlbumGroups.remove(group.id) } else { collapsedAlbumGroups.insert(group.id) }
+                }
+            )) {
+                ForEach(childSmarts) { smart in
+                    smartAlbumRow(smart)
+                }
+                ForEach(childGroups) { sub in
+                    AnyView(albumGroupNode(sub))
+                }
+                ForEach(childAlbums) { album in
+                    localAlbumRow(album)
+                }
+            } label: {
+                Label {
+                    Text(group.name).lineLimit(1)
+                } icon: {
+                    Image(systemName: "folder")
+                }
+                .contextMenu {
+                    Button("New Album…") { newLocalAlbum(parentID: group.id) }
+                    Button("New Smart View…") {
+                        smartEditorRequest = SmartEditorRequest(existing: nil, parentID: group.id)
+                    }
+                    Divider()
+                    Button("Rename Group…") { renameAlbumGroup(group) }
+                    Button("Delete Group…", role: .destructive) { groupToDelete = group }
+                }
+            }
+        }
+    }
+
     /// The account's own trashed assets, resolved from the mirror like an
     /// album's members. Always present — even at zero, this row is where a
     /// trashed photo went, and the one scope it can still be seen in; a bin
@@ -412,13 +511,32 @@ struct SidebarView: View {
         model.renameAlbum(album, to: name)
     }
 
-    private func newLocalAlbum() {
+    private func newLocalAlbum(parentID: AlbumGroupID? = nil) {
         guard let name = TextAlert.ask(
             title: String(localized: "New Album"),
             placeholder: String(localized: "Album name"),
             button: String(localized: "Create")
         ) else { return }
-        model.newLocalAlbum(name: name)
+        model.newLocalAlbum(name: name, parentID: parentID)
+    }
+
+    private func newAlbumGroup(parentID: AlbumGroupID? = nil) {
+        guard let name = TextAlert.ask(
+            title: String(localized: "New Group"),
+            placeholder: String(localized: "Group name"),
+            button: String(localized: "Create")
+        ) else { return }
+        model.createAlbumGroup(name: name, parentID: parentID)
+    }
+
+    private func renameAlbumGroup(_ group: AlbumGroup) {
+        guard let name = TextAlert.ask(
+            title: String(localized: "Rename Group"),
+            placeholder: String(localized: "Group name"),
+            initial: group.name,
+            button: String(localized: "Rename")
+        ) else { return }
+        model.renameAlbumGroup(group, to: name)
     }
 
     private func rename(_ album: LibraryAlbum) {
@@ -1014,5 +1132,65 @@ private struct BlankSpaceGuard: NSViewRepresentable {
             else { return false }
             return table.row(at: table.convert(event.locationInWindow, from: nil)) == -1
         }
+    }
+}
+
+private struct SmartAlbumDialogsModifier: ViewModifier {
+    let model: LibraryProjectModel
+    @Binding var smartAlbumToDelete: SmartAlbum?
+    @Binding var groupToDelete: AlbumGroup?
+    @Binding var smartEditorRequest: SidebarView.SmartEditorRequest?
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(
+                smartAlbumToDelete.map { String(localized: "Delete the smart view “\($0.name)”?") } ?? "",
+                isPresented: Binding(
+                    get: { smartAlbumToDelete != nil },
+                    set: { if !$0 { smartAlbumToDelete = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: smartAlbumToDelete
+            ) { smart in
+                Button("Delete Smart View", role: .destructive) {
+                    model.deleteSmartAlbum(smart)
+                    smartAlbumToDelete = nil
+                }
+                Button("Cancel", role: .cancel) { smartAlbumToDelete = nil }
+            } message: { _ in
+                Text("No photos are affected — only the smart view is removed.")
+            }
+            .confirmationDialog(
+                groupToDelete.map { String(localized: "Delete the group “\($0.name)”?") } ?? "",
+                isPresented: Binding(
+                    get: { groupToDelete != nil },
+                    set: { if !$0 { groupToDelete = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: groupToDelete
+            ) { group in
+                Button("Delete Group", role: .destructive) {
+                    model.deleteAlbumGroup(group)
+                    groupToDelete = nil
+                }
+                Button("Cancel", role: .cancel) { groupToDelete = nil }
+            } message: { _ in
+                Text("Albums and smart views inside this group are moved to the top level; no photos are affected.")
+            }
+            .sheet(item: $smartEditorRequest) { request in
+                SmartAlbumEditorSheet(
+                    existing: request.existing,
+                    initialParentID: request.parentID,
+                    groups: model.albumGroups,
+                    library: model.services.library,
+                    projectMembership: model.currentMembershipScope
+                ) { name, predicate, parentID in
+                    if let existing = request.existing {
+                        model.updateSmartAlbum(existing.id, name: name, predicate: predicate, parentID: parentID)
+                    } else {
+                        model.createSmartAlbum(name: name, predicate: predicate, parentID: parentID)
+                    }
+                }
+            }
     }
 }

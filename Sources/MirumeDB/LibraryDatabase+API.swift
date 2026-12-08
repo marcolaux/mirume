@@ -406,6 +406,108 @@ extension LibraryDatabase {
             return result
         }
     }
+
+    /// Updates `file_metadata.external_rating` and `external_label` from `.xmp`
+    /// sidecars read during a scan, without touching the user's `rating` rows.
+    ///
+    /// A nil rating/label from a sidecar clears the sidecar's previous external
+    /// value only when the sidecar actually exists and was read (callers pass
+    /// entries only for files whose sidecar was read).
+    public func reconcileSidecarRatings(
+        _ entries: [(fileID: FileID, rating: Int?, label: String?)]
+    ) async throws {
+        guard !entries.isEmpty else { return }
+        try await pool.write { db in
+            for entry in entries {
+                guard let fileKey = try Self.fileKey(entry.fileID, in: db) else { continue }
+                let normalizedLabel = entry.label.flatMap { ColorLabel(xmpLabel: $0)?.xmpName ?? $0 }
+                try db.execute(
+                    sql: """
+                        UPDATE file_metadata
+                        SET external_rating = ?, external_label = ?
+                        WHERE file_key = ?
+                        """,
+                    arguments: [entry.rating, normalizedLabel, fileKey]
+                )
+            }
+        }
+    }
+
+    /// Bulk-applies imported ratings and/or color labels (e.g. from a Capture
+    /// One catalog) into the `rating` table.
+    ///
+    /// - Parameters:
+    ///   - overwriteRatings: When false, leaves existing Mirume star/reject
+    ///     ratings alone and fills only unrated files.
+    ///   - overwriteLabels: When false, leaves existing Mirume color labels
+    ///     alone and fills only unlabeled files.
+    /// - Returns: Number of files whose rating or label row was created or updated.
+    @discardableResult
+    public func applyImportedRatings(
+        _ entries: [(fileID: FileID, rating: Rating)],
+        overwriteRatings: Bool = false,
+        overwriteLabels: Bool = false
+    ) async throws -> Int {
+        guard !entries.isEmpty else { return 0 }
+        let updatedAt = clock().timeIntervalSince1970
+        return try await pool.write { db in
+            var changed = 0
+            for entry in entries {
+                let incomingStars = entry.rating.stars
+                let incomingRejected = entry.rating.isRejected
+                let incomingLabel = entry.rating.colorLabel?.xmpName ?? entry.rating.label
+                guard incomingStars != nil || incomingRejected || incomingLabel != nil else { continue }
+                guard let fileKey = try Self.fileKey(entry.fileID, in: db) else { continue }
+
+                let existing = try Row.fetchOne(
+                    db,
+                    sql: "SELECT stars, is_rejected, label FROM rating WHERE file_key = ?",
+                    arguments: [fileKey]
+                )
+                if let existing {
+                    let curStars: Int? = existing["stars"]
+                    let curRejected: Bool = existing["is_rejected"] ?? false
+                    let curLabel: String? = existing["label"]
+
+                    let hasCurRating = curStars != nil || curRejected
+                    let hasIncomingRating = incomingStars != nil || incomingRejected
+                    let nextStars = (overwriteRatings && hasIncomingRating) || (!hasCurRating && hasIncomingRating)
+                        ? incomingStars : curStars
+                    let nextRejected = (overwriteRatings && hasIncomingRating) || (!hasCurRating && hasIncomingRating)
+                        ? incomingRejected : curRejected
+
+                    let nextLabel: String? = if let incomingLabel, overwriteLabels || curLabel == nil {
+                        incomingLabel
+                    } else {
+                        curLabel
+                    }
+
+                    if nextStars != curStars || nextRejected != curRejected || nextLabel != curLabel {
+                        try db.execute(
+                            sql: """
+                                UPDATE rating
+                                SET stars = ?, is_rejected = ?, label = ?, updated_at = ?
+                                WHERE file_key = ?
+                                """,
+                            arguments: [nextStars, nextRejected, nextLabel, updatedAt, fileKey]
+                        )
+                        changed += 1
+                    }
+                } else {
+                    try db.execute(
+                        sql: """
+                            INSERT INTO rating (file_key, stars, is_rejected, label, updated_at,
+                                                sidecar_modification_date, sidecar_written_at)
+                            VALUES (?, ?, ?, ?, ?, NULL, NULL)
+                            """,
+                        arguments: [fileKey, incomingStars, incomingRejected, incomingLabel, updatedAt]
+                    )
+                    changed += 1
+                }
+            }
+            return changed
+        }
+    }
 }
 
 /// `?, ?, ?` for an `IN` clause. SQLite's variable limit is far above our batch

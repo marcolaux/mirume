@@ -516,12 +516,16 @@ final class AssetCell: NSCollectionViewItem {
     private static func marks(rating: Rating, note: Bool, edited: Bool, imported: Bool) -> NSAttributedString? {
         let stars = rating.stars ?? 0
         let rated = rating.isRejected || stars >= 1
-        guard rated || note || edited || imported else { return nil }
-        let key = "marks\u{1F}\(rating.isRejected)\u{1F}\(stars)\u{1F}\(note)\u{1F}\(edited)\u{1F}\(imported)"
+        let colorLabel = rating.colorLabel
+        guard rated || colorLabel != nil || note || edited || imported else { return nil }
+        let key = "marks\u{1F}\(rating.isRejected)\u{1F}\(stars)\u{1F}\(colorLabel?.rawValue ?? "")\u{1F}\(note)\u{1F}\(edited)\u{1F}\(imported)"
         if let cached = badgeCache[key] { return cached }
 
         var parts: [NSAttributedString] = []
         if imported { parts.append(badge(symbol: "checkmark.circle.fill", text: "")) }
+        if let colorLabel {
+            parts.append(makeBadge(symbol: "circle.fill", text: "", tint: colorLabel.nsColor))
+        }
         // A reject has no count, and a rejected frame's old stars are not worth
         // stating. The number is the point: it is how the key press answers.
         if rating.isRejected {

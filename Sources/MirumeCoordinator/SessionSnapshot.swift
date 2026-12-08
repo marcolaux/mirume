@@ -95,6 +95,7 @@ public enum SidebarSnapshotRow: Codable, Sendable, Equatable, Hashable {
     case root(RootID)
     case folder(FolderScope)
     case album(AlbumID)
+    case smartAlbum(SmartAlbumID)
     case immichAlbum(String)
     case camera(String)
     case unknownCamera

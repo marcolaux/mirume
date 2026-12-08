@@ -38,6 +38,7 @@ public struct ImageHeaderReader: Sendable {
     public func read(url: URL, filesystemDate: Date? = nil) throws -> Outcome {
         var bytesRead = 0
         var properties: [CFString: Any]?
+        var xmpMetadata: CGImageMetadata?
         var prefixUsed: Int?
 
         if let handle = try? FileHandle(forReadingFrom: url) {
@@ -61,6 +62,7 @@ public struct ImageHeaderReader: Sendable {
                 if let candidate = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
                     if Self.isSufficient(candidate) {
                         properties = candidate
+                        xmpMetadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil)
                         prefixUsed = buffer.count
                         break
                     }
@@ -73,6 +75,7 @@ public struct ImageHeaderReader: Sendable {
                     // library. Keep what was parsed and stop.
                     if Self.cannotGainEXIF(candidate, type: CGImageSourceGetType(source)) {
                         properties = candidate
+                        xmpMetadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil)
                         prefixUsed = buffer.count
                         break
                     }
@@ -88,11 +91,12 @@ public struct ImageHeaderReader: Sendable {
                 kCGImageSourceShouldCache: false,
             ] as CFDictionary) {
                 properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+                xmpMetadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil)
                 usedFallback = true
             }
         }
 
-        var metadata = Self.metadata(from: properties ?? [:])
+        var metadata = Self.metadata(from: properties ?? [:], xmp: xmpMetadata)
         // Very common, and not a failure: plenty of stills carry no EXIF at all
         // (exports, screenshots, scans). The filesystem date already sorted them
         // correctly, so we keep it rather than leaving the row dateless.
@@ -130,7 +134,9 @@ public struct ImageHeaderReader: Sendable {
             || exif[kCGImagePropertyExifDateTimeDigitized] != nil
     }
 
-    static func metadata(from properties: [CFString: Any]) -> FileMetadata {
+    private static let xmpNamespace = "http://ns.adobe.com/xap/1.0/"
+
+    static func metadata(from properties: [CFString: Any], xmp: CGImageMetadata? = nil) -> FileMetadata {
         var metadata = FileMetadata()
         let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
         let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
@@ -166,6 +172,29 @@ public struct ImageHeaderReader: Sendable {
         metadata.exposureTimeSeconds = exif[kCGImagePropertyExifExposureTime] as? Double
         metadata.fNumber = exif[kCGImagePropertyExifFNumber] as? Double
         metadata.focalLengthMM = exif[kCGImagePropertyExifFocalLength] as? Double
+
+        if let xmp {
+            CGImageMetadataEnumerateTagsUsingBlock(xmp, nil, nil) { _, tag in
+                guard (CGImageMetadataTagCopyNamespace(tag) as String?) == xmpNamespace,
+                      let name = CGImageMetadataTagCopyName(tag) as String? else { return true }
+                if name == "Rating" {
+                    if let str = CGImageMetadataTagCopyValue(tag) as? String,
+                       let parsed = Int(str.trimmingCharacters(in: .whitespacesAndNewlines)),
+                       (-1...5).contains(parsed) {
+                        metadata.externalRating = parsed
+                    } else if let num = CGImageMetadataTagCopyValue(tag) as? NSNumber {
+                        let parsed = num.intValue
+                        if (-1...5).contains(parsed) { metadata.externalRating = parsed }
+                    }
+                } else if name == "Label", let raw = CGImageMetadataTagCopyValue(tag) as? String {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        metadata.externalLabel = ColorLabel(xmpLabel: trimmed)?.xmpName ?? trimmed
+                    }
+                }
+                return true
+            }
+        }
         return metadata
     }
 }

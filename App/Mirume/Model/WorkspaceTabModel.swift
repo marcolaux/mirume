@@ -667,6 +667,9 @@ final class WorkspaceTabModel {
             case .album(let albumID):
                 let name = project.localAlbum(albumID)?.name ?? ""
                 descriptors.append((2, name, .album(name: name)))
+            case .smartAlbum(let smartID):
+                let name = project.smartAlbum(smartID)?.name ?? ""
+                descriptors.append((2, name, .album(name: name)))
             case .immichAlbum(let albumID):
                 let name = project.immichAlbum(albumID)?.name ?? ""
                 descriptors.append((3, name, .immichAlbum(name: name)))
@@ -958,6 +961,7 @@ final class WorkspaceTabModel {
             case .missing: continue
             // Resolved separately: membership is a query, and this is not.
             case .album: continue
+            case .smartAlbum(let id): scope.smartAlbums.insert(id)
             case .immichAlbum: continue
             // Until its read has registered the card, a root that cannot
             // exist: an empty grid, never the whole library.
@@ -1146,10 +1150,15 @@ final class WorkspaceTabModel {
             if case .album(let id) = row { return id }
             return nil
         }
+        let smartIDs = rows.compactMap { row -> SmartAlbumID? in
+            if case .smartAlbum(let id) = row { return id }
+            return nil
+        }
         let immich = project.services.immich
         let wantsBin = rows.contains(.immichBin)
         scope.immichBin = wantsBin ? immich.binScope : nil
         scope.albums = Set(localIDs)
+        scope.smartAlbums = Set(smartIDs)
         guard !albumIDs.isEmpty || wantsBin else {
             // Import sessions carry their own `collectionMembers` from `scope(for:)`.
             if !rows.contains(.importSession) {
@@ -1457,6 +1466,11 @@ final class WorkspaceTabModel {
     /// A number key in the grid: one rating on everything selected.
     func setRating(_ rating: Rating, forSelection ids: Set<AssetID>) {
         project.setRating(rating, for: ids, contents: contents)
+    }
+
+    /// Sets or clears a color label on everything selected.
+    func setColorLabel(_ label: ColorLabel?, forSelection ids: Set<AssetID>) {
+        project.setColorLabel(label, for: ids, contents: contents)
     }
 
     /// The grid's form: copies the selection, then selects the copies.

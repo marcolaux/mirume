@@ -193,6 +193,7 @@ final class AssetGridController: NSViewController, NSUserInterfaceValidations {
     /// `T`, a note on this one frame.
     var onWriteNote: (AssetID) -> Void = { _ in }
     var onRate: (Rating, Set<AssetID>) -> Void = { _, _ in }
+    var onSetColorLabel: (ColorLabel?, Set<AssetID>) -> Void = { _, _ in }
     /// `⌘C`, or the context menu: copy the media itself. The model decides
     /// whether that needs a question first.
     var onCopyMedia: (Set<AssetID>) -> Void = { _ in }
@@ -1280,8 +1281,35 @@ final class AssetGridController: NSViewController, NSUserInterfaceValidations {
     /// reports it per photo, and the banner under the grid says what actually
     /// happened.
     private func addAlbumItems(to menu: NSMenu, count: Int) {
+        addColorLabelItems(to: menu)
         addLocalAlbumItems(to: menu, count: count)
         addImmichAlbumItems(to: menu, count: count)
+    }
+
+    private func addColorLabelItems(to menu: NSMenu) {
+        let root = menu.addItem(withTitle: String(localized: "Color Label"), action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        let clear = submenu.addItem(withTitle: String(localized: "None"), action: #selector(applyColorLabel(_:)), keyEquivalent: "")
+        clear.target = self
+        clear.representedObject = nil
+        submenu.addItem(.separator())
+        for label in ColorLabel.allCases {
+            let item = submenu.addItem(withTitle: label.localizedName, action: #selector(applyColorLabel(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = label.rawValue
+            if let dot = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: label.localizedName) {
+                let config = NSImage.SymbolConfiguration(paletteColors: [label.nsColor])
+                item.image = dot.withSymbolConfiguration(config)
+            }
+        }
+        root.submenu = submenu
+    }
+
+    @objc private func applyColorLabel(_ sender: NSMenuItem) {
+        let label = (sender.representedObject as? String).flatMap(ColorLabel.init(rawValue:))
+        let ids = Set(collectionView.selectionIndexPaths.compactMap { contents.id(at: $0) })
+        guard !ids.isEmpty else { return }
+        onSetColorLabel(label, ids)
     }
 
     /// The library's own albums: the unqualified "Add to Album" and "New

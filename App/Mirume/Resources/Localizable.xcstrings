@@ -381,6 +381,26 @@
         }
       }
     },
+    "%lld created, %lld updated": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld erstellt, %2$lld aktualisiert"
+          }
+        }
+      }
+    },
+    "%lld created, %lld updated (%lld items added)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld erstellt, %2$lld aktualisiert (%3$lld Objekte hinzugefügt)"
+          }
+        }
+      }
+    },
     "%lld faces": {
       "localizations": {
         "de": {
@@ -641,6 +661,36 @@
         }
       }
     },
+    "%lld images": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Bilder"
+          }
+        }
+      }
+    },
+    "%lld images (%lld in albums)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld Bilder (%2$lld in Alben)"
+          }
+        }
+      }
+    },
+    "%lld images · %lld albums · %lld smart views": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld Bilder · %2$lld Alben · %3$lld intelligente Ansichten"
+          }
+        }
+      }
+    },
     "%lld items": {
       "localizations": {
         "de": {
@@ -677,6 +727,26 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "%lld matched, %lld unmatched": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld zugeordnet, %2$lld nicht zugeordnet"
+          }
+        }
+      }
+    },
+    "%lld matching items": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld passende Objekte"
           }
         }
       }
@@ -1331,6 +1401,16 @@
         }
       }
     },
+    "%lld tag links added": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Tag-Verknüpfungen hinzugefügt"
+          }
+        }
+      }
+    },
     "%lld the key may not add": {
       "localizations": {
         "de": {
@@ -1347,6 +1427,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld darf der Schlüssel nicht entfernen"
+          }
+        }
+      }
+    },
+    "%lld updated": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld aktualisiert"
           }
         }
       }
@@ -1505,6 +1595,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "1 Gesicht"
+          }
+        }
+      }
+    },
+    "1 matching item": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 passendes Objekt"
           }
         }
       }
@@ -2099,6 +2199,16 @@
         }
       }
     },
+    "Add Rule": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Regel hinzufügen"
+          }
+        }
+      }
+    },
     "Add a Note": {
       "localizations": {
         "de": {
@@ -2229,16 +2339,6 @@
         }
       }
     },
-    "Add to Mirume": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Zu Mirume hinzufügen"
-          }
-        }
-      }
-    },
     "Add to Immich Album": {
       "localizations": {
         "de": {
@@ -2255,6 +2355,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Zur Import-Session hinzufügen …"
+          }
+        }
+      }
+    },
+    "Add to Mirume": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zu Mirume hinzufügen"
           }
         }
       }
@@ -2399,6 +2509,16 @@
         }
       }
     },
+    "Album items matched: %lld / %lld": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Album-Objekte zugeordnet: %1$lld / %2$lld"
+          }
+        }
+      }
+    },
     "Album name": {
       "localizations": {
         "de": {
@@ -2435,6 +2555,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Alben"
+          }
+        }
+      }
+    },
+    "Albums & Groups (%lld albums, %lld groups)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alben & Gruppen (%1$lld Alben, %2$lld Gruppen)"
+          }
+        }
+      }
+    },
+    "Albums and smart views inside this group are moved to the top level; no photos are affected.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alben und intelligente Ansichten in dieser Gruppe werden auf die oberste Ebene verschoben; keine Fotos sind betroffen."
           }
         }
       }
@@ -2579,12 +2719,42 @@
         }
       }
     },
+    "Any": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine"
+          }
+        }
+      }
+    },
+    "Any Color Label": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beliebige Farbmarkierung"
+          }
+        }
+      }
+    },
     "Any Rating": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Beliebige Bewertung"
+          }
+        }
+      }
+    },
+    "Any Text": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beliebiger Text"
           }
         }
       }
@@ -2935,6 +3105,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Automatischer Weißabgleich"
+          }
+        }
+      }
+    },
+    "Automatically Check for Updates": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatisch nach Updates suchen"
+          }
+        }
+      }
+    },
+    "Automatically Download Updates": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updates automatisch laden"
           }
         }
       }
@@ -3441,6 +3631,16 @@
         }
       }
     },
+    "Camera model": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kameramodell"
+          }
+        }
+      }
+    },
     "Cameras": {
       "localizations": {
         "de": {
@@ -3517,6 +3717,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Aufnahme"
+          }
+        }
+      }
+    },
+    "Capture Date": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aufnahmedatum"
           }
         }
       }
@@ -3621,6 +3831,26 @@
         }
       }
     },
+    "Check for Updates…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nach Updates suchen …"
+          }
+        }
+      }
+    },
+    "Check for new versions of Mirume in the background.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Im Hintergrund nach neuen Versionen von Mirume suchen."
+          }
+        }
+      }
+    },
     "Checking with the server…": {
       "localizations": {
         "de": {
@@ -3637,6 +3867,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Auswählen"
+          }
+        }
+      }
+    },
+    "Choose Capture One Catalog": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture-One-Katalog auswählen"
+          }
+        }
+      }
+    },
+    "Choose Catalog…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Katalog auswählen …"
           }
         }
       }
@@ -3687,6 +3937,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Referenzbild auswählen"
+          }
+        }
+      }
+    },
+    "Choose a Capture One catalog (.cocatalog or .cocatalogdb)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture-One-Katalog auswählen (.cocatalog oder .cocatalogdb)"
           }
         }
       }
@@ -3941,6 +4201,16 @@
         }
       }
     },
+    "Clear Color Label": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Farbmarkierung entfernen"
+          }
+        }
+      }
+    },
     "Clear Filters": {
       "localizations": {
         "de": {
@@ -3957,6 +4227,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Import-Session leeren"
+          }
+        }
+      }
+    },
+    "Clear Mapping": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zuordnung entfernen"
           }
         }
       }
@@ -4281,6 +4561,26 @@
         }
       }
     },
+    "Color Label": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Farbmarkierung"
+          }
+        }
+      }
+    },
+    "Color Labels (%lld labeled images)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Farbmarkierungen (%lld markierte Bilder)"
+          }
+        }
+      }
+    },
     "Color Range": {
       "localizations": {
         "de": {
@@ -4317,6 +4617,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Farbraum"
+          }
+        }
+      }
+    },
+    "Color: %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Farbe: %@"
           }
         }
       }
@@ -5201,6 +5511,26 @@
         }
       }
     },
+    "Delete Group": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppe löschen"
+          }
+        }
+      }
+    },
+    "Delete Group…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppe löschen …"
+          }
+        }
+      }
+    },
     "Delete LUT": {
       "localizations": {
         "de": {
@@ -5261,6 +5591,26 @@
         }
       }
     },
+    "Delete Smart View": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansicht löschen"
+          }
+        }
+      }
+    },
+    "Delete Smart View…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansicht löschen …"
+          }
+        }
+      }
+    },
     "Delete Snapshot": {
       "localizations": {
         "de": {
@@ -5301,12 +5651,32 @@
         }
       }
     },
+    "Delete the group “%@”?": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppe „%@“ löschen?"
+          }
+        }
+      }
+    },
     "Delete the selected preset or group": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Die ausgewählte Vorgabe oder Gruppe löschen"
+          }
+        }
+      }
+    },
+    "Delete the smart view “%@”?": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansicht „%@“ löschen?"
           }
         }
       }
@@ -5551,6 +5921,16 @@
         }
       }
     },
+    "Download updates in the background and install them when you quit.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updates im Hintergrund laden und beim Beenden installieren."
+          }
+        }
+      }
+    },
     "Drag the black, midtone and white handles to set the levels": {
       "localizations": {
         "de": {
@@ -5787,6 +6167,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Notiz bearbeiten"
+          }
+        }
+      }
+    },
+    "Edit Smart View": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansicht bearbeiten"
+          }
+        }
+      }
+    },
+    "Edit Smart View…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansicht bearbeiten …"
           }
         }
       }
@@ -6621,6 +7021,16 @@
         }
       }
     },
+    "File Extension": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dateiendung"
+          }
+        }
+      }
+    },
     "File Name": {
       "localizations": {
         "de": {
@@ -6767,6 +7177,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Nach Bewertung filtern"
+          }
+        }
+      }
+    },
+    "Filter by rating or color label": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nach Bewertung oder Farbmarkierung filtern"
           }
         }
       }
@@ -7141,6 +7561,16 @@
         }
       }
     },
+    "Folder Mapping (Capture One → Mirume)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ordnerzuordnung (Capture One → Mirume)"
+          }
+        }
+      }
+    },
     "Folder could not be read": {
       "localizations": {
         "de": {
@@ -7417,6 +7847,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "Rastersteuerung"
+          }
+        }
+      }
+    },
+    "Group": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppe"
+          }
+        }
+      }
+    },
+    "Group “%@” created": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppe „%@“ erstellt"
+          }
+        }
+      }
+    },
+    "Group “%@” deleted": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppe „%@“ gelöscht"
           }
         }
       }
@@ -7981,36 +8441,6 @@
         }
       }
     },
-    "Mirume": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mirume"
-          }
-        }
-      }
-    },
-    "Mirume has not read your Immich library yet. Wait for the first sync to finish, then try again.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mirume hat deine Immich-Mediathek noch nicht gelesen. Warte, bis die erste Synchronisierung fertig ist, und versuche es dann erneut."
-          }
-        }
-      }
-    },
-    "Mirume knows about them but cannot find them on this Mac.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mirume kennt sie, findet sie aber nicht auf diesem Mac."
-          }
-        }
-      }
-    },
     "Immich": {
       "localizations": {
         "de": {
@@ -8161,6 +8591,36 @@
         }
       }
     },
+    "Import Capture One Catalog": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture-One-Katalog importieren"
+          }
+        }
+      }
+    },
+    "Import Capture One Catalog…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture-One-Katalog importieren …"
+          }
+        }
+      }
+    },
+    "Import Complete": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import abgeschlossen"
+          }
+        }
+      }
+    },
     "Import LUT…": {
       "localizations": {
         "de": {
@@ -8291,12 +8751,32 @@
         }
       }
     },
+    "Importing from “%@”…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import aus „%@“ läuft …"
+          }
+        }
+      }
+    },
     "In Advanced: %@": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "In „Erweitert“: %@"
+          }
+        }
+      }
+    },
+    "In Catalog": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Im Katalog"
           }
         }
       }
@@ -8397,6 +8877,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Platzhalter einfügen"
+          }
+        }
+      }
+    },
+    "Inspecting “%@”…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%@“ wird analysiert …"
           }
         }
       }
@@ -8761,6 +9251,36 @@
         }
       }
     },
+    "Keyword": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stichwort"
+          }
+        }
+      }
+    },
+    "Keywords": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stichwörter"
+          }
+        }
+      }
+    },
+    "Keywords (%lld tagged images — merged as Mirume tags)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stichwörter (%lld verschlagwortete Bilder – als Mirume-Tags zusammenführen)"
+          }
+        }
+      }
+    },
     "LUT": {
       "localizations": {
         "de": {
@@ -8917,6 +9437,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Objektivkorrektur (Kameraprofil)"
+          }
+        }
+      }
+    },
+    "Lens model": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Objektivmodell"
           }
         }
       }
@@ -9107,6 +9637,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Lokaler Kontrast in jeder Größe, von feiner Textur bis zu großen Formen. Starke Kanten bleiben unberührt."
+          }
+        }
+      }
+    },
+    "Locate Folder for “%@”": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ordner für „%@“ auswählen"
           }
         }
       }
@@ -9451,6 +9991,16 @@
         }
       }
     },
+    "Match": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Erfülle"
+          }
+        }
+      }
+    },
     "Match Look": {
       "localizations": {
         "de": {
@@ -9491,6 +10041,26 @@
         }
       }
     },
+    "Matched images": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zugeordnete Bilder"
+          }
+        }
+      }
+    },
+    "Matched images: %lld / %lld": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zugeordnete Bilder: %1$lld / %2$lld"
+          }
+        }
+      }
+    },
     "Matching files…": {
       "localizations": {
         "de": {
@@ -9517,6 +10087,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Medienordner"
+          }
+        }
+      }
+    },
+    "Media Type": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Medientyp"
           }
         }
       }
@@ -9647,6 +10227,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "Gespiegelt, um 90° im Uhrzeigersinn gedreht"
+          }
+        }
+      }
+    },
+    "Mirume": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mirume"
+          }
+        }
+      }
+    },
+    "Mirume has not read your Immich library yet. Wait for the first sync to finish, then try again.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mirume hat deine Immich-Mediathek noch nicht gelesen. Warte, bis die erste Synchronisierung fertig ist, und versuche es dann erneut."
+          }
+        }
+      }
+    },
+    "Mirume knows about them but cannot find them on this Mac.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mirume kennt sie, findet sie aber nicht auf diesem Mac."
           }
         }
       }
@@ -10341,6 +10951,16 @@
         }
       }
     },
+    "New Album, Smart View, or Group…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neues Album, intelligente Ansicht oder Gruppe …"
+          }
+        }
+      }
+    },
     "New Album…": {
       "localizations": {
         "de": {
@@ -10367,6 +10987,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Neue Gruppe aus den angehakten Vorgaben"
+          }
+        }
+      }
+    },
+    "New Group…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neue Gruppe …"
           }
         }
       }
@@ -10407,6 +11037,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Neues Projekt…"
+          }
+        }
+      }
+    },
+    "New Smart View": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neue intelligente Ansicht"
+          }
+        }
+      }
+    },
+    "New Smart View…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neue intelligente Ansicht …"
           }
         }
       }
@@ -10741,6 +11391,16 @@
         }
       }
     },
+    "No photos are affected — only the smart view is removed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keine Fotos sind betroffen – nur die intelligente Ansicht wird entfernt."
+          }
+        }
+      }
+    },
     "No scans since Mirume opened.": {
       "localizations": {
         "de": {
@@ -10897,6 +11557,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Kein Log"
+          }
+        }
+      }
+    },
+    "Not mapped": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nicht zugeordnet"
           }
         }
       }
@@ -11591,6 +12261,26 @@
         }
       }
     },
+    "Overwrite existing Mirume color labels": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vorhandene Mirume-Farbmarkierungen überschreiben"
+          }
+        }
+      }
+    },
+    "Overwrite existing Mirume ratings": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vorhandene Mirume-Bewertungen überschreiben"
+          }
+        }
+      }
+    },
     "PNG": {
       "localizations": {
         "de": {
@@ -11941,6 +12631,16 @@
         }
       }
     },
+    "Pick an existing Mirume folder or choose a subfolder": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vorhandenen Mirume-Ordner wählen oder Unterordner auswählen"
+          }
+        }
+      }
+    },
     "Pick from Picture": {
       "localizations": {
         "de": {
@@ -12022,6 +12722,16 @@
         }
       }
     },
+    "Pink": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rosa"
+          }
+        }
+      }
+    },
     "Platinum": {
       "localizations": {
         "de": {
@@ -12078,6 +12788,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Dazu %@ geteilte Fotos und Videos von %@ Personen"
+          }
+        }
+      }
+    },
+    "Point each Capture One root folder to the corresponding folder already in Mirume.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ordne jeden Capture-One-Stammordner dem passenden Ordner zu, der bereits in Mirume ist."
           }
         }
       }
@@ -12482,6 +13202,16 @@
         }
       }
     },
+    "Ratings & Labels": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bewertungen & Markierungen"
+          }
+        }
+      }
+    },
     "Read from the file's header.": {
       "localizations": {
         "de": {
@@ -12498,6 +13228,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Schreibgeschützt — anderswo geöffnet"
+          }
+        }
+      }
+    },
+    "Read-only on your Capture One catalog. Matches folders already in Mirume without moving or modifying any files.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nur lesender Zugriff auf deinen Capture-One-Katalog. Ordnet bereits in Mirume vorhandene Ordner zu, ohne Dateien zu verschieben oder zu verändern."
           }
         }
       }
@@ -13227,6 +13967,16 @@
         }
       }
     },
+    "Remove Rule": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Regel entfernen"
+          }
+        }
+      }
+    },
     "Remove blemishes and dust with a Heal layer in Layers & Masks.": {
       "localizations": {
         "de": {
@@ -13493,6 +14243,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Album umbenennen"
+          }
+        }
+      }
+    },
+    "Rename Group": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppe umbenennen"
+          }
+        }
+      }
+    },
+    "Rename Group…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppe umbenennen …"
           }
         }
       }
@@ -14407,6 +15177,16 @@
         }
       }
     },
+    "Search text": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suchtext"
+          }
+        }
+      }
+    },
     "Select": {
       "localizations": {
         "de": {
@@ -15223,6 +16003,76 @@
         }
       }
     },
+    "Smart View": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansicht"
+          }
+        }
+      }
+    },
+    "Smart View “%@” created": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansicht „%@“ erstellt"
+          }
+        }
+      }
+    },
+    "Smart View “%@” deleted": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansicht „%@“ gelöscht"
+          }
+        }
+      }
+    },
+    "Smart View “%@” updated": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansicht „%@“ aktualisiert"
+          }
+        }
+      }
+    },
+    "Smart Views": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansichten"
+          }
+        }
+      }
+    },
+    "Smart Views (%lld smart views — %lld with skipped C1-only rules)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansichten (%1$lld intelligente Ansichten – %2$lld mit übersprungenen C1-Regeln)"
+          }
+        }
+      }
+    },
+    "Smart Views (%lld smart views)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Intelligente Ansichten (%lld intelligente Ansichten)"
+          }
+        }
+      }
+    },
     "Smooth 3D Finish": {
       "localizations": {
         "de": {
@@ -15359,6 +16209,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Weichheit"
+          }
+        }
+      }
+    },
+    "Software Update": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Softwareupdate"
           }
         }
       }
@@ -15509,6 +16369,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Standardanzeige (sRGB hinein, sRGB heraus)"
+          }
+        }
+      }
+    },
+    "Star Ratings (%lld rated images)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sternebewertungen (%lld bewertete Bilder)"
           }
         }
       }
@@ -15919,6 +16789,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Tabs & geteilte Bereiche"
+          }
+        }
+      }
+    },
+    "Tag": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tag"
           }
         }
       }
@@ -17223,6 +18103,16 @@
         }
       }
     },
+    "Unedited": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unbearbeitet"
+          }
+        }
+      }
+    },
     "Uniformity": {
       "localizations": {
         "de": {
@@ -17313,6 +18203,16 @@
         }
       }
     },
+    "Unrated (0)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unbewertet (0)"
+          }
+        }
+      }
+    },
     "Unsupported": {
       "localizations": {
         "de": {
@@ -17359,6 +18259,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Mit aktuellen Einstellungen aktualisieren"
+          }
+        }
+      }
+    },
+    "Updates": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updates"
           }
         }
       }
@@ -17449,6 +18359,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "VIDEO"
+          }
+        }
+      }
+    },
+    "Version %@ (%@)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %1$@ (%2$@)"
           }
         }
       }
@@ -17653,6 +18573,16 @@
         }
       }
     },
+    "What to Import": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Was importiert werden soll"
+          }
+        }
+      }
+    },
     "What you see is the cached preview.": {
       "localizations": {
         "de": {
@@ -17833,6 +18763,16 @@
         }
       }
     },
+    "Write Ratings & Color Labels to Sidecars": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bewertungen & Farbmarkierungen in Sidecars schreiben"
+          }
+        }
+      }
+    },
     "Write Tags to Sidecars": {
       "localizations": {
         "de": {
@@ -17923,12 +18863,32 @@
         }
       }
     },
+    "You can map Capture One’s top-level folders to folders already scanned in Mirume before anything is imported.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Du kannst die obersten Ordner aus Capture One bereits gescannten Ordnern in Mirume zuordnen, bevor etwas importiert wird."
+          }
+        }
+      }
+    },
     "Your photos": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Deine Fotos"
+          }
+        }
+      }
+    },
+    "Your star ratings, rejects and color labels as XMP metadata in the .xmp beside each original — compatible with Lightroom and Capture One. Never written into Immich’s own folders.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deine Sternebewertungen, Ablehnungen und Farbmarkierungen als XMP-Metadaten in der .xmp neben jedem Original – kompatibel mit Lightroom und Capture One. Wird nie in Immichs eigene Ordner geschrieben."
           }
         }
       }
@@ -18033,12 +18993,62 @@
         }
       }
     },
+    "contains": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "enthält"
+          }
+        }
+      }
+    },
     "couldn't be checked against your library": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "konnte nicht mit deiner Bibliothek abgeglichen werden"
+          }
+        }
+      }
+    },
+    "days": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tage"
+          }
+        }
+      }
+    },
+    "does not contain": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "enthält nicht"
+          }
+        }
+      }
+    },
+    "e.g. 5-Star RAWs": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "z. B. 5-Sterne-RAWs"
+          }
+        }
+      }
+    },
+    "e.g. jpg, arw, raf": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "z. B. jpg, arw, raf"
           }
         }
       }
@@ -18089,6 +19099,96 @@
           "stringUnit": {
             "state": "translated",
             "value": "in den eigenen Daten der App"
+          }
+        }
+      }
+    },
+    "is": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ist"
+          }
+        }
+      }
+    },
+    "is at least": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ist mindestens"
+          }
+        }
+      }
+    },
+    "is at most": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ist höchstens"
+          }
+        }
+      }
+    },
+    "is empty": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ist leer"
+          }
+        }
+      }
+    },
+    "is greater than": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ist größer als"
+          }
+        }
+      }
+    },
+    "is in the last": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "in den letzten"
+          }
+        }
+      }
+    },
+    "is less than": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ist kleiner als"
+          }
+        }
+      }
+    },
+    "is not": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ist nicht"
+          }
+        }
+      }
+    },
+    "is not empty": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ist nicht leer"
           }
         }
       }
@@ -18153,6 +19253,16 @@
         }
       }
     },
+    "of the following rules:": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "der folgenden Regeln:"
+          }
+        }
+      }
+    },
     "offline": {
       "localizations": {
         "de": {
@@ -18209,6 +19319,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "spektrafilm auf GitHub"
+          }
+        }
+      }
+    },
+    "starts with": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "beginnt mit"
           }
         }
       }

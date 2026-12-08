@@ -155,6 +155,16 @@ struct MetadataInspectorView: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+
+            ColorLabelPickerRow(
+                selected: (model.ratingOverrides[item.id] ?? item.rating).colorLabel,
+                onPick: { label in
+                    onInteraction()
+                    let current = model.ratingOverrides[item.id] ?? item.rating
+                    model.setColorLabel(label, for: item.id, current: current)
+                }
+            )
+            .padding(.top, 4)
         }
     }
 
@@ -581,9 +591,60 @@ private struct RatingSummary: View {
     let rating: Rating
 
     var body: some View {
-        if rating.isRejected || rating.stars != nil {
-            RatingGlyphs(rating: rating)
-                .labelStyle(.iconOnly)
+        HStack(spacing: 4) {
+            if let color = rating.colorLabel {
+                Circle()
+                    .fill(color.swiftUIColor)
+                    .frame(width: 8, height: 8)
+                    .accessibilityLabel(Text(color.localizedName))
+            }
+            if rating.isRejected || rating.stars != nil {
+                RatingGlyphs(rating: rating)
+                    .labelStyle(.iconOnly)
+            }
+        }
+    }
+}
+
+private struct ColorLabelPickerRow: View {
+    let selected: ColorLabel?
+    let onPick: (ColorLabel?) -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(ColorLabel.allCases, id: \.self) { label in
+                let isSelected = selected == label
+                Button {
+                    onPick(isSelected ? nil : label)
+                } label: {
+                    Circle()
+                        .fill(label.swiftUIColor)
+                        .frame(width: 12, height: 12)
+                        .overlay {
+                            if isSelected {
+                                Circle()
+                                    .strokeBorder(.primary, lineWidth: 1.5)
+                                    .padding(-2.5)
+                            }
+                        }
+                        .padding(2)
+                }
+                .buttonStyle(.plain)
+                .help(label.localizedName)
+                .accessibilityLabel(Text(label.localizedName))
+            }
+            if selected != nil {
+                Button {
+                    onPick(nil)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help(String(localized: "Clear Color Label"))
+            }
+            Spacer(minLength: 0)
         }
     }
 }

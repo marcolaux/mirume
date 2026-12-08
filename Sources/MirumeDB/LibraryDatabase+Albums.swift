@@ -35,8 +35,10 @@ extension LibraryDatabase {
         let rows = try Row.fetchAll(
             db,
             sql: """
-                SELECT a.id, a.name, a.created_at, COUNT(m.file_key) AS member_count
+                SELECT a.id, a.name, a.created_at, a.external_id,
+                       g.id AS parent_id, COUNT(m.file_key) AS member_count
                 FROM album a
+                LEFT JOIN album_group g ON g.key = a.parent_key
                 LEFT JOIN album_member m ON m.album_key = a.key
                 GROUP BY a.key
                 ORDER BY a.created_at, a.name, a.id
@@ -48,9 +50,13 @@ extension LibraryDatabase {
                 let name: String = row["name"],
                 let createdAt: Double = row["created_at"]
             else { return nil }
+            let parentID: AlbumGroupID? = row["parent_id"]
+            let externalID: String? = row["external_id"]
             return LibraryAlbum(
                 id: id, name: name, createdAt: Date(timeIntervalSince1970: createdAt),
-                memberCount: row["member_count"] ?? 0
+                memberCount: row["member_count"] ?? 0,
+                parentID: parentID,
+                externalID: externalID
             )
         }
     }
@@ -79,15 +85,61 @@ extension LibraryDatabase {
     /// rather than minting one. Duplicate names are allowed, like Immich's.
     /// The first member count is known without asking: there is none.
     @discardableResult
-    public func createAlbum(name: String) async throws -> LibraryAlbum {
+    public func createAlbum(name: String, parentID: AlbumGroupID? = nil) async throws -> LibraryAlbum {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw AlbumError.emptyName }
         let now = clock()
         let id = AlbumID()
         try await pool.write { db in
-            try AlbumRecord(key: nil, id: id, name: trimmed, createdAt: now).insert(db)
+            let parentKey = try parentID.flatMap { try Self.albumGroupKey(for: $0, in: db) }
+            try AlbumRecord(
+                key: nil, id: id, name: trimmed, parentKey: parentKey, externalID: nil, createdAt: now
+            ).insert(db)
         }
-        return LibraryAlbum(id: id, name: trimmed, createdAt: now, memberCount: 0)
+        return LibraryAlbum(id: id, name: trimmed, createdAt: now, memberCount: 0, parentID: parentID)
+    }
+
+    /// Idempotently creates or updates a local album keyed by `externalID`
+    /// (e.g. `c1:<ZUUID>`), returning its `AlbumID` and whether it was newly created.
+    @discardableResult
+    public func upsertAlbum(
+        externalID: String,
+        name: String,
+        parentID: AlbumGroupID? = nil
+    ) async throws -> (id: AlbumID, created: Bool) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw AlbumError.emptyName }
+        let now = clock()
+        return try await pool.write { db in
+            let parentKey = try parentID.flatMap { try Self.albumGroupKey(for: $0, in: db) }
+            if let existingID = try AlbumID.fetchOne(
+                db,
+                sql: "SELECT id FROM album WHERE external_id = ?",
+                arguments: [externalID]
+            ) {
+                try db.execute(
+                    sql: "UPDATE album SET name = ?, parent_key = ? WHERE id = ?",
+                    arguments: [trimmed, parentKey, existingID]
+                )
+                return (existingID, false)
+            }
+            let id = AlbumID()
+            try AlbumRecord(
+                key: nil, id: id, name: trimmed, parentKey: parentKey, externalID: externalID, createdAt: now
+            ).insert(db)
+            return (id, true)
+        }
+    }
+
+    /// Moves a local album into a group (or to the top level when `parentID` is nil).
+    public func setAlbumParent(_ id: AlbumID, parentID: AlbumGroupID?) async throws {
+        try await pool.write { db in
+            let parentKey = try parentID.flatMap { try Self.albumGroupKey(for: $0, in: db) }
+            try db.execute(
+                sql: "UPDATE album SET parent_key = ? WHERE id = ?",
+                arguments: [parentKey, id]
+            )
+        }
     }
 
     /// Renames the album, trimming as `createAlbum` does.

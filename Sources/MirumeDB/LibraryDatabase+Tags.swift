@@ -288,6 +288,50 @@ extension LibraryDatabase {
         )
     }
 
+    /// Bulk-merges imported keywords (e.g. from a Capture One catalog) as
+    /// `.user` tags so subsequent folder scans never strip them when `.xmp`
+    /// sidecars are absent. Existing tags on each file are kept untouched.
+    /// Returns the number of newly added file-tag links.
+    @discardableResult
+    public func mergeUserTags(
+        _ batch: [(fileID: FileID, keywords: [String])]
+    ) async throws -> Int {
+        guard !batch.isEmpty else { return 0 }
+        return try await pool.write { db in
+            let now = clock()
+            var spellings: [String: String] = [:]
+            var perFile: [(FileID, [String])] = []
+            perFile.reserveCapacity(batch.count)
+            for item in batch {
+                var keys: [String] = []
+                var seen: Set<String> = []
+                for kw in item.keywords {
+                    let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let key = Self.nameKey(trimmed)
+                    guard !key.isEmpty, seen.insert(key).inserted else { continue }
+                    if spellings[key] == nil { spellings[key] = trimmed }
+                    keys.append(key)
+                }
+                if !keys.isEmpty { perFile.append((item.fileID, keys)) }
+            }
+            guard !perFile.isEmpty else { return 0 }
+            let tagKeys = try Self.resolveTags(spellings, in: db, createdAt: now)
+            var inserted = 0
+            for (fileID, keys) in perFile {
+                guard let fileKey = try Self.fileKey(fileID, in: db) else { continue }
+                for key in keys {
+                    guard let tagKey = tagKeys[key] else { continue }
+                    try db.execute(
+                        sql: "INSERT OR IGNORE INTO file_tag (file_key, tag_key, source, updated_at) VALUES (?, ?, ?, ?)",
+                        arguments: [fileKey, tagKey, TagSource.user.rawValue, now]
+                    )
+                    inserted += db.changesCount
+                }
+            }
+            return inserted
+        }
+    }
+
     // MARK: - Sidecar mapping
 
     /// A file's root and on-disk location, for the sidecar writers — the

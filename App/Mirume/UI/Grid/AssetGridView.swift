@@ -79,6 +79,8 @@ struct AssetGridView: NSViewControllerRepresentable {
     let onWriteNote: (AssetID) -> Void
     /// `0`–`5`: this rating on everything selected.
     let onRate: (Rating, Set<AssetID>) -> Void
+    /// Context menu ▸ Color Label.
+    var onSetColorLabel: (ColorLabel?, Set<AssetID>) -> Void = { _, _ in }
     /// ⌘C, or the context menu: copy the selected media.
     let onCopyMedia: (Set<AssetID>) -> Void
     /// The date axis's inputs, reported as the grid scrolls and relays out.
@@ -148,6 +150,7 @@ struct AssetGridView: NSViewControllerRepresentable {
         controller.onToggleEdit = onToggleEdit
         controller.onWriteNote = onWriteNote
         controller.onRate = onRate
+        controller.onSetColorLabel = onSetColorLabel
         controller.onCopyMedia = onCopyMedia
         controller.onTimeline = onTimeline
         controller.isActivePane = isActivePane
@@ -179,6 +182,7 @@ struct AssetGridView: NSViewControllerRepresentable {
         controller.onToggleEdit = onToggleEdit
         controller.onWriteNote = onWriteNote
         controller.onRate = onRate
+        controller.onSetColorLabel = onSetColorLabel
         controller.onCopyMedia = onCopyMedia
         controller.onTimeline = onTimeline
         scrubber.scrub = { [weak controller] in controller?.scrub(to: $0) }

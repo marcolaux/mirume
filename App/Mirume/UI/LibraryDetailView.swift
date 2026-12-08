@@ -197,6 +197,7 @@ struct LibraryDetailView: View {
                 },
                 onWriteNote: { tab.notingID = $0 },
                 onRate: tab.setRating(_:forSelection:),
+                onSetColorLabel: tab.setColorLabel(_:forSelection:),
                 onCopyMedia: tab.requestCopyFiles,
                 onTimeline: tab.updateTimeline,
                 scrubber: scrubber,

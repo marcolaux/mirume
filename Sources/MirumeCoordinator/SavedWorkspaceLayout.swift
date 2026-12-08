@@ -105,6 +105,7 @@ public struct SavedTabState: Codable, Sendable, Equatable {
         case .root(let id): "1:\(id)"
         case .folder(let folder): "2:\(folder.rootID):\(folder.relativePath)"
         case .album(let id): "3:\(id)"
+        case .smartAlbum(let id): "3S:\(id)"
         case .immichAlbum(let id): "4:\(id)"
         case .camera(let model): "5:\(model)"
         case .unknownCamera: "6"

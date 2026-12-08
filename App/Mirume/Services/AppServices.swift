@@ -51,6 +51,9 @@ final class AppServices {
     /// The tag sidecar writer — a no-op until the user turns it on, and never
     /// inside Immich's own folders.
     let tagSidecars: TagSidecars
+    /// The rating & color-label sidecar writer — off by default, never inside
+    /// Immich's own folders or camera cards.
+    let ratingSidecars: RatingSidecars
     /// The develop `.xmp` sidecar writer — one serialized writer across all
     /// windows, observing `LibraryDatabase` directly.
     let developSidecars: DevelopSidecars
@@ -141,6 +144,7 @@ final class AppServices {
         trash = ImmichTrashService(library: library, immich: immich)
         localAlbums = LocalAlbumService(library: library)
         tagSidecars = TagSidecars(library: library)
+        ratingSidecars = RatingSidecars(library: library)
         developSidecars = DevelopSidecars(database: library)
         cards = CardService(
             location: location,

@@ -35,7 +35,7 @@ extension LibraryDatabase {
     public func itemIDs(_ query: GridQuery, includingBinned: Bool = false) async throws -> [FileID] {
         try await pool.read { db in
             let predicate = Self.predicate(
-                for: query.scope, filter: query.filter, includingBinned: includingBinned
+                for: query.scope, filter: query.filter, includingBinned: includingBinned, in: db
             )
             return try FileID.fetchAll(
                 db,
@@ -109,7 +109,7 @@ extension LibraryDatabase {
             AND m.source_modification_date IS f.modification_date
         """
 
-    fileprivate static func fromClause(_ versions: Versions) -> String {
+    static func fromClause(_ versions: Versions) -> String {
         switch versions {
         case .originals: return fromClause
         case .copies: return copiesFromClause
@@ -130,7 +130,7 @@ extension LibraryDatabase {
     ) throws -> Int {
         var total = 0
         for versions in [Versions.originals, .copies] {
-            let predicate = predicate(for: scope, filter: filter, ignoring: excluded, versions: versions)
+            let predicate = predicate(for: scope, filter: filter, ignoring: excluded, versions: versions, in: db)
             total += try Int.fetchOne(
                 db,
                 sql: "SELECT COUNT(*) FROM \(fromClause(versions)) WHERE \(predicate.sql)\(extraClause)",
@@ -138,6 +138,36 @@ extension LibraryDatabase {
             ) ?? 0
         }
         return total
+    }
+
+    /// Effective rating/label SQL expressions: an original's `rating` row
+    /// always wins when present (including an explicit clear); when absent,
+    /// external XMP / Immich metadata in `file_metadata` shows through.
+    static func effectiveStarsExpr(_ versions: Versions) -> String {
+        switch versions {
+        case .originals:
+            "(CASE WHEN r.file_key IS NOT NULL THEN r.stars WHEN m.external_rating >= 0 THEN m.external_rating ELSE NULL END)"
+        case .copies:
+            "r.stars"
+        }
+    }
+
+    static func effectiveRejectedExpr(_ versions: Versions) -> String {
+        switch versions {
+        case .originals:
+            "(CASE WHEN r.file_key IS NOT NULL THEN COALESCE(r.is_rejected, 0) WHEN m.external_rating = -1 THEN 1 ELSE 0 END)"
+        case .copies:
+            "COALESCE(r.is_rejected, 0)"
+        }
+    }
+
+    static func effectiveLabelExpr(_ versions: Versions) -> String {
+        switch versions {
+        case .originals:
+            "(CASE WHEN r.file_key IS NOT NULL THEN r.label ELSE m.external_label END)"
+        case .copies:
+            "r.label"
+        }
     }
 
     /// The columns one cell needs, for either kind of version. Both halves of
@@ -158,7 +188,9 @@ extension LibraryDatabase {
             m.camera_make AS camera_make, m.camera_model AS camera_model,
             m.pixel_width AS pixel_width, m.pixel_height AS pixel_height,
             m.orientation AS orientation, m.duration_seconds AS duration_seconds,
-            r.stars AS stars, r.is_rejected AS is_rejected, r.label AS label,
+            \(effectiveStarsExpr(versions)) AS stars,
+            \(effectiveRejectedExpr(versions)) AS is_rejected,
+            \(effectiveLabelExpr(versions)) AS label,
             COALESCE(m.capture_date, f.modification_date) AS effective_date,
             COALESCE(m.capture_date, f.modification_date) IS NULL AS undated,
             -- A subquery, not a join: a file is linked to at most one
@@ -217,8 +249,8 @@ extension LibraryDatabase {
     /// Each half is filtered on its own terms, so a three-star copy of an
     /// unrated original still answers a "≥ 3 stars" filter.
     private static func fetchItems(_ query: GridQuery, in db: Database) throws -> [GridItem] {
-        let originals = predicate(for: query.scope, filter: query.filter, versions: .originals)
-        let copies = predicate(for: query.scope, filter: query.filter, versions: .copies)
+        let originals = predicate(for: query.scope, filter: query.filter, versions: .originals, in: db)
+        let copies = predicate(for: query.scope, filter: query.filter, versions: .copies, in: db)
         var arguments = originals.arguments
         arguments += copies.arguments
         // A cursor, not `Row.fetchAll`: the whole scope is decoded straight
@@ -415,14 +447,15 @@ extension LibraryDatabase {
     /// - Parameter ignoring: sections to leave unconstrained, used when counting
     ///   a facet against the *other* facets, and when counting All Media against
     ///   none of them.
-    fileprivate static func predicate(
+    static func predicate(
         for scope: GridScope,
         filter: GridFilter,
         ignoring excluded: Set<ScopeSection> = [],
         versions: Versions = .originals,
-        includingBinned: Bool = false
+        includingBinned: Bool = false,
+        in db: Database? = nil
     ) -> SQLPredicate {
-        let parts = predicateParts(for: scope, filter: filter, versions: versions)
+        let parts = predicateParts(for: scope, filter: filter, versions: versions, in: db)
         let collectionsApply = !excluded.contains(.collections)
         return .all([
             excluded.contains(.sources) ? nil : parts.sources,
@@ -437,10 +470,11 @@ extension LibraryDatabase {
         ])
     }
 
-    fileprivate static func predicateParts(
+    static func predicateParts(
         for scope: GridScope,
         filter: GridFilter,
-        versions: Versions
+        versions: Versions,
+        in db: Database? = nil
     ) -> PredicateParts {
         // Sources: whole roots, plus subtrees of roots.
         var sources: SQLPredicate?
@@ -589,6 +623,17 @@ extension LibraryDatabase {
             ))
         }
 
+        // Smart views (smart albums), union within the section.
+        if !scope.smartAlbums.isEmpty {
+            let predicates = (try? db.map { try Self.smartAlbumPredicates(for: scope.smartAlbums, in: $0) }) ?? []
+            if predicates.isEmpty {
+                collectionClauses.append(SQLPredicate(sql: "0", arguments: []))
+            } else {
+                let compiled = predicates.map { SmartAlbumSQLCompiler.compile($0, versions: versions) }
+                collectionClauses.append(.any(compiled))
+            }
+        }
+
         // Filters apply to every facet count, because they are not a facet.
         //
         // An empty set means no items, not every item. That reading is both
@@ -623,16 +668,29 @@ extension LibraryDatabase {
             }
         }
 
+        let starsExpr = effectiveStarsExpr(versions)
+        let rejectedExpr = effectiveRejectedExpr(versions)
+        let labelExpr = effectiveLabelExpr(versions)
+
         switch filter.rating {
         case .any:
             break
         case let .atLeast(stars):
-            clauses.append("COALESCE(r.stars, 0) >= ? AND COALESCE(r.is_rejected, 0) = 0")
+            clauses.append("COALESCE(\(starsExpr), 0) >= ? AND \(rejectedExpr) = 0")
             arguments.append(stars.databaseValue)
         case .rejected:
-            clauses.append("COALESCE(r.is_rejected, 0) = 1")
+            clauses.append("\(rejectedExpr) = 1")
         case .unrated:
-            clauses.append("r.stars IS NULL AND COALESCE(r.is_rejected, 0) = 0")
+            clauses.append("\(starsExpr) IS NULL AND \(rejectedExpr) = 0")
+        }
+
+        if let labels = filter.colorLabels {
+            if labels.isEmpty {
+                clauses.append("0")
+            } else {
+                clauses.append("\(labelExpr) IN (\(databaseQuestionMarks(count: labels.count)))")
+                arguments.append(contentsOf: labels.map { $0.xmpName.databaseValue })
+            }
         }
 
         if let search = filter.filenameSearch, !search.isEmpty {
@@ -761,7 +819,7 @@ extension LibraryDatabase {
         versions: Versions,
         into tally: inout FacetTally
     ) throws {
-        let parts = predicateParts(for: query.scope, filter: query.filter, versions: versions)
+        let parts = predicateParts(for: query.scope, filter: query.filter, versions: versions, in: db)
         // In the bin, the facet badges read the bin's gate and All Media the
         // plain one, so a row passing either is counted and the two are told
         // apart by column. Outside it they are the same gate, in the WHERE.
@@ -913,7 +971,7 @@ extension LibraryDatabase {
         return try await pool.read { db in
             var result: [LibraryTag: Int] = [:]
             for versions in [Self.Versions.originals, .copies] {
-                let predicate = Self.predicate(for: query.scope, filter: filter, versions: versions)
+                let predicate = Self.predicate(for: query.scope, filter: filter, versions: versions, in: db)
                 let rows = try Row.fetchAll(
                     db,
                     sql: """
@@ -944,9 +1002,9 @@ extension LibraryDatabase {
     /// media contributes no path.
     public func folderTree(forRoot rootID: RootID, filter: GridFilter = .none) async throws -> FolderNode {
         let scope = GridScope(roots: [rootID])
-        let predicate = Self.predicate(for: scope, filter: filter)
         let paths = try await pool.read { db in
-            try String.fetchAll(
+            let predicate = Self.predicate(for: scope, filter: filter, in: db)
+            return try String.fetchAll(
                 db,
                 sql: "SELECT f.relative_path FROM \(Self.fromClause) WHERE \(predicate.sql)",
                 arguments: predicate.arguments

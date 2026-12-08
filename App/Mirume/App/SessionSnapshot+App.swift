@@ -17,6 +17,7 @@ extension SidebarSnapshotRow {
         case .unknownCamera: self = .unknownCamera
         case .missing: self = .missing
         case .album(let id): self = .album(id)
+        case .smartAlbum(let id): self = .smartAlbum(id)
         case .immichAlbum(let id): self = .immichAlbum(id)
         case .immichBin: self = .immichBin
         case .card(let id): self = .card(id)
@@ -31,6 +32,7 @@ extension SidebarSnapshotRow {
         case .root(let id): .root(id)
         case .folder(let scope): .folder(scope)
         case .album(let id): .album(id)
+        case .smartAlbum(let id): .smartAlbum(id)
         case .immichAlbum(let id): .immichAlbum(id)
         case .camera(let model): .camera(model)
         case .unknownCamera: .unknownCamera

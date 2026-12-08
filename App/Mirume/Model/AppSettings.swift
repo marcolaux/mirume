@@ -84,6 +84,10 @@ enum AppSettings {
         /// default; never inside Immich's own folders (PLAN.md, write
         /// inventory).
         static let writeTagSidecars = "writeTagSidecars"
+        /// Write ratings and color labels as `xmp:Rating` and `xmp:Label` into
+        /// originals' `.xmp` sidecars, so Lightroom and Capture One read them.
+        /// Off by default; never inside Immich's own folders.
+        static let writeRatingSidecars = "writeRatingSidecars"
         /// The exposure warning: clipped highlights and shadows marked on
         /// the canvas.
         static let showsClipping = "showsClippingWarning"

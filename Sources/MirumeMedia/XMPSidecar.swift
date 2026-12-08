@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
+import MirumeCore
 
 /// The `.xmp` sidecar beside a media file: read, merge, write.
 ///
@@ -28,10 +29,28 @@ public enum XMPSidecar {
     public static let crsNamespace = "http://ns.adobe.com/camera-raw-settings/1.0/"
     public static let ownNamespace = "http://ns.laux.wtf/mirume/1.0/"
     public static let dcNamespace = "http://purl.org/dc/elements/1.1/"
+    public static let xmpNamespace = "http://ns.adobe.com/xap/1.0/"
+    public static let lrNamespace = "http://ns.adobe.com/lightroom/1.0/"
     static let crsPrefix = "crs"
     static let ownPrefix = "mirume"
     static let dcPrefix = "dc"
+    static let xmpPrefix = "xmp"
+    static let lrPrefix = "lr"
     static let hashKey = "crsHash"
+
+    /// What a single sidecar read extracts for scan reconciliation: keywords,
+    /// `xmp:Rating` (-1 rejected, 0…5 stars), and `xmp:Label` (color label).
+    public struct SidecarMetadata: Sendable, Equatable {
+        public var keywords: [String]?
+        public var rating: Int?
+        public var label: String?
+
+        public init(keywords: [String]? = nil, rating: Int? = nil, label: String? = nil) {
+            self.keywords = keywords
+            self.rating = rating
+            self.label = label
+        }
+    }
 
     /// One property value: plain text, or an ordered list of texts (a tone
     /// curve's points).
@@ -172,11 +191,10 @@ public enum XMPSidecar {
     }
 
     /// Replaces the `dc:subject` keywords in `media`'s sidecar with `keywords`,
-    /// preserving every other property. No ownership guard — see the type
-    /// comment for why keywords differ from develop settings. Set comparison
-    /// decides `.unchanged`: sorted, trimmed, exact strings. An empty set
-    /// never creates a sidecar; on an existing sidecar it removes the
-    /// property.
+    /// preserving every other property. Also keeps any existing
+    /// `lr:hierarchicalSubject` bag consistent so Lightroom and Capture One do
+    /// not resurrect removed keywords on their next sync. No ownership guard —
+    /// see the type comment for why keywords differ from develop settings.
     @discardableResult
     public static func writeKeywords(_ keywords: [String], for media: URL) throws -> Outcome {
         let sidecar = url(for: media)
@@ -185,8 +203,11 @@ public enum XMPSidecar {
         for _ in 0..<2 {
             let snapshot = try read(sidecar)
             let existing = snapshot.flatMap { Self.keywords(in: $0.metadata) }
+            let existingHierarchical = snapshot.flatMap { Self.hierarchicalKeywords(in: $0.metadata) }
+            let nextHierarchical = existingHierarchical.map { Self.syncedHierarchical($0, with: wanted) }
             if let existing {
-                if Set(existing) == Set(wanted) { return .unchanged }
+                let hierarchicalUnchanged = existingHierarchical.map { Set($0) } == nextHierarchical.map { Set($0) }
+                if Set(existing) == Set(wanted), hierarchicalUnchanged { return .unchanged }
             } else if wanted.isEmpty {
                 return .unchanged
             }
@@ -207,11 +228,155 @@ public enum XMPSidecar {
                     throw SidecarError.encodeFailed
                 }
             }
+            if let nextHierarchical {
+                CGImageMetadataRegisterNamespaceForPrefix(merged, lrNamespace as CFString, lrPrefix as CFString, nil)
+                CGImageMetadataRemoveTagWithPath(merged, nil, "\(lrPrefix):hierarchicalSubject" as CFString)
+                if !nextHierarchical.isEmpty {
+                    let lrElements = nextHierarchical.compactMap {
+                        CGImageMetadataTagCreate(lrNamespace as CFString, lrPrefix as CFString,
+                                                 "hierarchicalSubject" as CFString, .string, $0 as CFString)
+                    }
+                    if let lrTag = CGImageMetadataTagCreate(lrNamespace as CFString, lrPrefix as CFString,
+                                                            "hierarchicalSubject" as CFString,
+                                                            .arrayUnordered, lrElements as CFArray) {
+                        CGImageMetadataSetTagWithPath(merged, nil, "\(lrPrefix):hierarchicalSubject" as CFString, lrTag)
+                    }
+                }
+            }
             guard let data = CGImageMetadataCreateXMPData(merged, nil) as Data? else { throw SidecarError.encodeFailed }
 
             if try replace(sidecar, with: data, expecting: snapshot?.stamp) { return .written }
         }
         throw SidecarError.changedDuringWrite
+    }
+
+    // MARK: - Ratings & Labels
+
+    /// Reads keywords, `xmp:Rating` and `xmp:Label` in a single sidecar read.
+    /// Returns nil when no sidecar exists at `sidecar`.
+    public static func readMetadata(atSidecar sidecar: URL) throws -> SidecarMetadata? {
+        guard let snapshot = try read(sidecar) else { return nil }
+        return metadata(in: snapshot.metadata)
+    }
+
+    public static func readMetadata(for media: URL) throws -> SidecarMetadata? {
+        try readMetadata(atSidecar: url(for: media))
+    }
+
+    /// Reads `xmp:Rating` (-1 rejected, 0…5 stars) and normalized `xmp:Label`
+    /// from any `CGImageMetadata` (sidecar or embedded image metadata).
+    public static func metadata(in metadata: CGImageMetadata) -> SidecarMetadata {
+        var rating: Int?
+        var label: String?
+        CGImageMetadataEnumerateTagsUsingBlock(metadata, nil, nil) { _, tag in
+            guard (CGImageMetadataTagCopyNamespace(tag) as String?) == xmpNamespace,
+                  let name = CGImageMetadataTagCopyName(tag) as String? else { return true }
+            if name == "Rating" {
+                if let str = CGImageMetadataTagCopyValue(tag) as? String,
+                   let parsed = Int(str.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   (-1...5).contains(parsed) {
+                    rating = parsed
+                } else if let num = CGImageMetadataTagCopyValue(tag) as? NSNumber {
+                    let parsed = num.intValue
+                    if (-1...5).contains(parsed) { rating = parsed }
+                }
+            } else if name == "Label", let raw = CGImageMetadataTagCopyValue(tag) as? String {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    label = ColorLabel(xmpLabel: trimmed)?.xmpName ?? trimmed
+                }
+            }
+            return true
+        }
+        return SidecarMetadata(keywords: keywords(in: metadata), rating: rating, label: label)
+    }
+
+    /// Writes `xmp:Rating` and `xmp:Label` to `media`'s `.xmp` sidecar,
+    /// preserving every other property (`crs:`, `dc:subject`, `lr:`, IPTC, EXIF).
+    /// Never creates a sidecar for an empty/unrated value.
+    @discardableResult
+    public static func writeRating(_ rating: Rating, for media: URL) throws -> Outcome {
+        let sidecar = url(for: media)
+        precondition(sidecar.standardizedFileURL != media.standardizedFileURL, "a sidecar is never its media")
+        let wantedRating = rating.xmpRatingValue
+        let wantedLabel = rating.colorLabel?.xmpName
+            ?? rating.label?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+
+        for _ in 0..<2 {
+            let snapshot = try read(sidecar)
+            let existing = snapshot.map { Self.metadata(in: $0.metadata) }
+            if let existing {
+                if existing.rating == wantedRating && existing.label == wantedLabel {
+                    return .unchanged
+                }
+            } else if wantedRating == nil && wantedLabel == nil {
+                return .unchanged
+            }
+
+            let merged = snapshot.flatMap { CGImageMetadataCreateMutableCopy($0.metadata) } ?? CGImageMetadataCreateMutable()
+            CGImageMetadataRegisterNamespaceForPrefix(merged, xmpNamespace as CFString, xmpPrefix as CFString, nil)
+            CGImageMetadataRemoveTagWithPath(merged, nil, "\(xmpPrefix):Rating" as CFString)
+            CGImageMetadataRemoveTagWithPath(merged, nil, "\(xmpPrefix):Label" as CFString)
+
+            if let wantedRating {
+                guard let tag = CGImageMetadataTagCreate(
+                    xmpNamespace as CFString, xmpPrefix as CFString, "Rating" as CFString,
+                    .string, "\(wantedRating)" as CFString
+                ) else { throw SidecarError.encodeFailed }
+                CGImageMetadataSetTagWithPath(merged, nil, "\(xmpPrefix):Rating" as CFString, tag)
+            }
+            if let wantedLabel {
+                guard let tag = CGImageMetadataTagCreate(
+                    xmpNamespace as CFString, xmpPrefix as CFString, "Label" as CFString,
+                    .string, wantedLabel as CFString
+                ) else { throw SidecarError.encodeFailed }
+                CGImageMetadataSetTagWithPath(merged, nil, "\(xmpPrefix):Label" as CFString, tag)
+            }
+
+            guard let data = CGImageMetadataCreateXMPData(merged, nil) as Data? else { throw SidecarError.encodeFailed }
+            if try replace(sidecar, with: data, expecting: snapshot?.stamp) { return .written }
+        }
+        throw SidecarError.changedDuringWrite
+    }
+
+    static func hierarchicalKeywords(in metadata: CGImageMetadata) -> [String]? {
+        var found: [String]?
+        CGImageMetadataEnumerateTagsUsingBlock(metadata, nil, nil) { _, tag in
+            guard (CGImageMetadataTagCopyNamespace(tag) as String?) == lrNamespace,
+                  (CGImageMetadataTagCopyName(tag) as String?) == "hierarchicalSubject" else { return true }
+            switch CGImageMetadataTagGetType(tag) {
+            case .arrayUnordered, .arrayOrdered:
+                let items = (CGImageMetadataTagCopyValue(tag) as? [CGImageMetadataTag]) ?? []
+                found = items.compactMap { CGImageMetadataTagCopyValue($0) as? String }
+            case .string:
+                found = [(CGImageMetadataTagCopyValue(tag) as? String) ?? ""]
+            default:
+                break
+            }
+            return true
+        }
+        return found?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    /// Keeps existing Lightroom/C1 hierarchical paths whose leaf tag is still in
+    /// `wanted`, drops removed leaves, and appends newly added flat tags.
+    static func syncedHierarchical(_ existing: [String], with wanted: [String]) -> [String] {
+        guard !wanted.isEmpty else { return [] }
+        let wantedLower = Set(wanted.map { $0.lowercased() })
+        var kept: [String] = []
+        var coveredLeaves: Set<String> = []
+        for entry in existing {
+            let leaf = entry.split(separator: "|").last.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? entry
+            let key = leaf.lowercased()
+            if wantedLower.contains(key) {
+                kept.append(entry)
+                coveredLeaves.insert(key)
+            }
+        }
+        for kw in wanted where !coveredLeaves.contains(kw.lowercased()) {
+            kept.append(kw)
+        }
+        return normalized(kept)
     }
 
     /// The keywords a sidecar's `dc:subject` holds, or nil when the sidecar
@@ -413,4 +578,8 @@ public enum XMPSidecar {
         guard rename(temporary.path, sidecar.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         return true
     }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }

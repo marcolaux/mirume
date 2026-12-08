@@ -44,6 +44,9 @@ public struct GridScope: Sendable, Hashable {
     /// are different sidebar sections, and sections intersect: an album browsed
     /// while an Immich album is selected shows what the two share.
     public var albums: Set<AlbumID>
+    /// Smart views (smart albums) being browsed, union within the section.
+    /// Empty places no constraint. Composes with folders, cameras, and albums.
+    public var smartAlbums: Set<SmartAlbumID>
     /// The Immich bin being browsed, when one is: it lifts the visibility
     /// gate's trash half for that account's own files, letting the bin's
     /// `collectionMembers` through where every other scope stays behind the
@@ -71,6 +74,7 @@ public struct GridScope: Sendable, Hashable {
         collectionMembers: Set<FileID>? = nil,
         collectionAssets: Set<AssetID>? = nil,
         albums: Set<AlbumID> = [],
+        smartAlbums: Set<SmartAlbumID> = [],
         immichBin: ImmichBinScope? = nil,
         excludesCardVolumes: Bool = false,
         localBin: Bool = false
@@ -83,6 +87,7 @@ public struct GridScope: Sendable, Hashable {
         self.collectionMembers = collectionMembers
         self.collectionAssets = collectionAssets
         self.albums = albums
+        self.smartAlbums = smartAlbums
         self.immichBin = immichBin
         self.excludesCardVolumes = excludesCardVolumes
         self.localBin = localBin
@@ -148,6 +153,8 @@ public struct GridFilter: Sendable, Hashable, Codable {
     /// filter; an empty set means *no* items, same rule as `kinds` — the
     /// filter menu never sends an empty selection, but a saved document could.
     public var tags: Set<TagID>?
+    /// Color labels to show, Any semantics (union). Nil = no filter; empty = no items.
+    public var colorLabels: Set<ColorLabel>?
     /// What to do about files observed gone. Included by default.
     public var missing: MissingFilter
 
@@ -156,12 +163,14 @@ public struct GridFilter: Sendable, Hashable, Codable {
         kinds: Set<MediaKind> = [.photo, .raw, .video],
         filenameSearch: String? = nil,
         tags: Set<TagID>? = nil,
+        colorLabels: Set<ColorLabel>? = nil,
         missing: MissingFilter = .included
     ) {
         self.rating = rating
         self.kinds = kinds
         self.filenameSearch = filenameSearch
         self.tags = tags
+        self.colorLabels = colorLabels
         self.missing = missing
     }
 
@@ -170,7 +179,7 @@ public struct GridFilter: Sendable, Hashable, Codable {
 
 extension GridFilter {
     private enum CodingKeys: String, CodingKey {
-        case rating, kinds, filenameSearch, tags, missing
+        case rating, kinds, filenameSearch, tags, colorLabels, missing
         /// The pre-`MissingFilter` spelling, read so a project document written
         /// by an older build keeps the setting it saved.
         case includesMissing
@@ -194,6 +203,7 @@ extension GridFilter {
         result.kinds = value(Set<MediaKind>.self, .kinds, or: result.kinds)
         result.filenameSearch = (try? container.decodeIfPresent(String.self, forKey: .filenameSearch)) ?? nil
         result.tags = (try? container.decodeIfPresent(Set<TagID>.self, forKey: .tags)) ?? nil
+        result.colorLabels = (try? container.decodeIfPresent(Set<ColorLabel>.self, forKey: .colorLabels)) ?? nil
         let legacy = value(Bool.self, .includesMissing, or: true) ? MissingFilter.included : .excluded
         result.missing = value(MissingFilter.self, .missing, or: legacy)
         self = result
@@ -205,6 +215,7 @@ extension GridFilter {
         try container.encode(kinds.sorted { $0.rawValue < $1.rawValue }, forKey: .kinds)
         try container.encodeIfPresent(filenameSearch, forKey: .filenameSearch)
         try container.encodeIfPresent(tags?.sorted { $0.rawValue.uuidString < $1.rawValue.uuidString }, forKey: .tags)
+        try container.encodeIfPresent(colorLabels?.sorted { $0.rawValue < $1.rawValue }, forKey: .colorLabels)
         try container.encode(missing, forKey: .missing)
     }
 }

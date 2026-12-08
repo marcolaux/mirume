@@ -377,23 +377,23 @@ import MirumeCore
         let file = observedFile(root: library.rootA, volume: library.local, path: "Day1/IMG_0001.JPG", inode: 42)
         let id = try #require(try await library.matcher.resolve([file])[0].fileID)
 
-        // Moved onto a share, mounted under the home folder.
+        // Moved onto a share, mounted at a separate NFS mount point.
         let nfs = VolumeTraits(
-            id: VolumeID(mountPoint: URL(filePath: "/Volumes/NAS")),
-            mountPoint: URL(filePath: "/Volumes/NAS"),
+            id: VolumeID(mountPoint: URL(filePath: "/Volumes/NFS")),
+            mountPoint: URL(filePath: "/Volumes/NFS"),
             isLocal: false,
             supportsPersistentIDs: false
         )
-        try await library.database.relinkRoot(library.rootA, to: "/Volumes/NAS/Shoots/Trip", on: nfs)
+        try await library.database.relinkRoot(library.rootA, to: "/Volumes/NFS/Shoots/Trip", on: nfs)
 
         let source = try #require(try await library.database.sources().first { $0.id == library.rootA })
-        #expect(source.url.path(percentEncoded: false).hasPrefix("/Volumes/NAS/Shoots/Trip"))
+        #expect(source.url.path(percentEncoded: false).hasPrefix("/Volumes/NFS/Shoots/Trip"))
         #expect(source.volume.id == nfs.id)
 
         // The file kept its identity and now resolves at the new place.
         let items = try await library.database.items(GridQuery(scope: GridScope(roots: [library.rootA])))
         #expect(items.map(\.fileID) == [id])
-        #expect(items[0].url.path(percentEncoded: false) == "/Volumes/NAS/Shoots/Trip/Day1/IMG_0001.JPG")
+        #expect(items[0].url.path(percentEncoded: false) == "/Volumes/NFS/Shoots/Trip/Day1/IMG_0001.JPG")
     }
 }
 

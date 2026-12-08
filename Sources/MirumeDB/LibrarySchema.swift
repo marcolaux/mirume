@@ -35,6 +35,7 @@ enum LibrarySchema {
         registerV18(in: &migrator)
         registerV19(in: &migrator)
         registerV20(in: &migrator)
+        registerV21(in: &migrator)
         return migrator
     }
 
@@ -912,6 +913,52 @@ enum LibrarySchema {
     private static func registerV20(in migrator: inout DatabaseMigrator) {
         migrator.registerMigration("v20.virtual-copy-bin") { db in
             try db.execute(sql: "ALTER TABLE virtual_copy ADD COLUMN binned_at DOUBLE")
+        }
+    }
+
+    // Album groups (sidebar folders for albums & smart views), saved Smart
+    // Views (`smart_album`), and optional `external_id` for idempotent catalog
+    // re-imports (e.g. Capture One `ZCOLLECTION.ZUUID`).
+    private static func registerV21(in migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v21.smart-albums-and-groups") { db in
+            try db.execute(sql: """
+                CREATE TABLE album_group (
+                    key         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id          TEXT    NOT NULL UNIQUE,
+                    name        TEXT    NOT NULL,
+                    parent_key  INTEGER REFERENCES album_group(key) ON DELETE SET NULL,
+                    external_id TEXT,
+                    created_at  DOUBLE  NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX album_group_on_external_id ON album_group(external_id)
+                WHERE external_id IS NOT NULL
+                """)
+
+            try db.execute(sql: "ALTER TABLE album ADD COLUMN parent_key INTEGER REFERENCES album_group(key) ON DELETE SET NULL")
+            try db.execute(sql: "ALTER TABLE album ADD COLUMN external_id TEXT")
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX album_on_external_id ON album(external_id)
+                WHERE external_id IS NOT NULL
+                """)
+
+            try db.execute(sql: """
+                CREATE TABLE smart_album (
+                    key            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id             TEXT    NOT NULL UNIQUE,
+                    name           TEXT    NOT NULL,
+                    parent_key     INTEGER REFERENCES album_group(key) ON DELETE SET NULL,
+                    external_id    TEXT,
+                    predicate_json TEXT    NOT NULL,
+                    created_at     DOUBLE  NOT NULL,
+                    updated_at     DOUBLE  NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX smart_album_on_external_id ON smart_album(external_id)
+                WHERE external_id IS NOT NULL
+                """)
         }
     }
 }

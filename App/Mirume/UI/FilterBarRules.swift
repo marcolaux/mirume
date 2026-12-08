@@ -105,6 +105,19 @@ enum FilterBarRules {
         model.setFilter(filter)
     }
 
+    static func setColorLabel(_ label: ColorLabel, isOn: Bool, in model: WorkspaceTabModel) {
+        var filter = model.filter
+        if isOn {
+            var labels = filter.colorLabels ?? []
+            labels.insert(label)
+            filter.colorLabels = labels
+        } else if var labels = filter.colorLabels {
+            labels.remove(label)
+            filter.colorLabels = labels.isEmpty ? nil : labels
+        }
+        model.setFilter(filter)
+    }
+
     static func setSort(_ sort: GridSort, in model: WorkspaceTabModel) {
         model.setSort(sort)
     }

@@ -160,6 +160,10 @@ struct ScopeChipRow: View {
                 let name = tab.project.localAlbum(id)?.name ?? String(localized: "Album")
                 return ChipModel(id: "local-album-\(id)", label: name,
                                  systemImage: "rectangle.stack", remove: { deselect(row) })
+            case .smartAlbum(let id):
+                let name = tab.project.smartAlbum(id)?.name ?? String(localized: "Smart View")
+                return ChipModel(id: "smart-album-\(id)", label: name,
+                                 systemImage: "sparkles.rectangle.stack", remove: { deselect(row) })
             case .immichAlbum(let id):
                 let name = tab.project.immichAlbum(id)?.name ?? String(localized: "Album")
                 return ChipModel(id: "album-\(id)", label: linkedLabel(for: id, name: name),
@@ -258,6 +262,15 @@ struct ScopeChipRow: View {
             chips.append(ChipModel(id: "tags", label: label, systemImage: "tag", remove: { clearTags() }))
         }
 
+        if let labels = filter.colorLabels {
+            let names = ColorLabel.allCases.filter { labels.contains($0) }.map(\.localizedName)
+            let label = names.isEmpty
+                ? String(localized: "Color Label")
+                : String(localized: "Color: \(names.joined(separator: " · "))")
+            chips.append(ChipModel(id: "colorLabels", label: label, systemImage: "circle.fill",
+                                   remove: { clearColorLabels() }))
+        }
+
         if let search = filter.filenameSearch, !search.isEmpty {
             chips.append(ChipModel(id: "search", label: "“\(search)”", systemImage: "magnifyingglass",
                                    remove: { clearSearch() }))
@@ -291,6 +304,12 @@ struct ScopeChipRow: View {
     private func clearTags() {
         var filter = tab.filter
         filter.tags = nil
+        tab.setFilter(filter)
+    }
+
+    private func clearColorLabels() {
+        var filter = tab.filter
+        filter.colorLabels = nil
         tab.setFilter(filter)
     }
 

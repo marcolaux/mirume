@@ -54,8 +54,8 @@ final class LocalAlbumService {
         scheduleDismiss()
     }
 
-    func createAlbum(name: String, containing selection: [AssetID]) async {
-        guard let album = await run({ try await library.createAlbum(name: name) }) else { return }
+    func createAlbum(name: String, parentID: AlbumGroupID? = nil, containing selection: [AssetID]) async {
+        guard let album = await run({ try await library.createAlbum(name: name, parentID: parentID) }) else { return }
         let files = Set(selection.map(\.fileID))
         if !files.isEmpty {
             do { try await library.addFiles(Array(files), toAlbum: album.id) } catch {
@@ -85,6 +85,44 @@ final class LocalAlbumService {
     func deleteAlbum(_ album: LibraryAlbum) async {
         guard await run({ try await library.deleteAlbum(album.id) }) != nil else { return }
         banner = Banner(title: String(localized: "Album “\(album.name)” deleted"))
+        scheduleDismiss()
+    }
+
+    // MARK: - Smart Views & Album Groups
+
+    func createSmartAlbum(name: String, predicate: SmartAlbumPredicate, parentID: AlbumGroupID? = nil) async {
+        guard let smart = await run({ try await library.createSmartAlbum(name: name, predicate: predicate, parentID: parentID) }) else { return }
+        banner = Banner(title: String(localized: "Smart View “\(smart.name)” created"))
+        scheduleDismiss()
+    }
+
+    func updateSmartAlbum(_ id: SmartAlbumID, name: String, predicate: SmartAlbumPredicate, parentID: AlbumGroupID? = nil) async {
+        guard await run({ try await library.updateSmartAlbum(id, name: name, predicate: predicate, parentID: parentID) }) != nil else { return }
+        banner = Banner(title: String(localized: "Smart View “\(name)” updated"))
+        scheduleDismiss()
+    }
+
+    func deleteSmartAlbum(_ album: SmartAlbum) async {
+        guard await run({ try await library.deleteSmartAlbum(album.id) }) != nil else { return }
+        banner = Banner(title: String(localized: "Smart View “\(album.name)” deleted"))
+        scheduleDismiss()
+    }
+
+    func createAlbumGroup(name: String, parentID: AlbumGroupID? = nil) async {
+        guard let group = await run({ try await library.createAlbumGroup(name: name, parentID: parentID) }) else { return }
+        banner = Banner(title: String(localized: "Group “\(group.name)” created"))
+        scheduleDismiss()
+    }
+
+    func renameAlbumGroup(_ group: AlbumGroup, to name: String) async {
+        guard await run({ try await library.renameAlbumGroup(group.id, to: name) }) != nil else { return }
+        banner = Banner(title: String(localized: "Renamed “\(group.name)” to “\(name)”"))
+        scheduleDismiss()
+    }
+
+    func deleteAlbumGroup(_ group: AlbumGroup) async {
+        guard await run({ try await library.deleteAlbumGroup(group.id) }) != nil else { return }
+        banner = Banner(title: String(localized: "Group “\(group.name)” deleted"))
         scheduleDismiss()
     }
 

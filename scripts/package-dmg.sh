@@ -78,13 +78,17 @@ trap 'rm -rf "$STAGING"' EXIT
 # Notarize and staple the .app first so the bundle inside the DMG carries its
 # own stapled ticket even after the user drags it to /Applications and ejects.
 if [ -n "$notary_mode" ]; then
-    echo "==> Notarizing $APP_PATH ($notary_mode)"
-    APP_ZIP="$STAGING/Mirume.zip"
-    ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP"
-    notarize_file "$APP_ZIP"
-    rm -f "$APP_ZIP"
-    xcrun stapler staple "$APP_PATH"
-    xcrun stapler validate "$APP_PATH"
+    if xcrun stapler validate "$APP_PATH" >/dev/null 2>&1; then
+        echo "==> $APP_PATH already notarized and stapled"
+    else
+        echo "==> Notarizing $APP_PATH ($notary_mode)"
+        APP_ZIP="$STAGING/Mirume.zip"
+        ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP"
+        notarize_file "$APP_ZIP"
+        rm -f "$APP_ZIP"
+        xcrun stapler staple "$APP_PATH"
+        xcrun stapler validate "$APP_PATH"
+    fi
     spctl -a -vvv -t exec "$APP_PATH"
 fi
 
@@ -92,12 +96,27 @@ ditto "$APP_PATH" "$STAGING/Mirume.app"
 ln -s /Applications "$STAGING/Applications"
 
 rm -f "$DMG_PATH" "$SHA_PATH"
-hdiutil create \
-    -volname "Mirume ${VERSION}" \
-    -srcfolder "$STAGING" \
-    -ov \
-    -format UDZO \
-    "$DMG_PATH"
+# hdiutil create -srcfolder can transiently fail with "Resource busy" when
+# Spotlight/mds indexes the temporary mount before detach; retry up to 3 times.
+dmg_attempt=1
+while true; do
+    if hdiutil create \
+        -volname "Mirume ${VERSION}" \
+        -srcfolder "$STAGING" \
+        -ov \
+        -format UDZO \
+        "$DMG_PATH"; then
+        break
+    fi
+    if [ "$dmg_attempt" -ge 3 ]; then
+        echo "hdiutil create failed after ${dmg_attempt} attempts" >&2
+        exit 1
+    fi
+    echo "hdiutil create busy (attempt ${dmg_attempt}/3), retrying..." >&2
+    rm -f "$DMG_PATH"
+    sleep 3
+    dmg_attempt=$((dmg_attempt + 1))
+done
 
 if security find-identity -v -p codesigning | grep -q "Developer ID Application"; then
     codesign --force --sign "Developer ID Application" --timestamp "$DMG_PATH"
@@ -115,3 +134,10 @@ fi
 (cd build && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$SHA_PATH")")
 ls -lh "$DMG_PATH"
 cat "$SHA_PATH"
+
+SPARKLE_ACCOUNT="${SPARKLE_ACCOUNT:-mirume}"
+if [ -n "${SPARKLE_ED_KEY_FILE:-}" ] || security find-generic-password -s "https://sparkle-project.org" -a "$SPARKLE_ACCOUNT" >/dev/null 2>&1; then
+    ./scripts/generate-appcast.sh
+else
+    echo "Skipping appcast.xml: no Sparkle EdDSA key found for account '$SPARKLE_ACCOUNT'." >&2
+fi

@@ -24,6 +24,8 @@ enum SidebarRow: Hashable {
     /// from the library the same way an Immich album's resolve from the
     /// mirror; sections intersect, so it composes with every other scope.
     case album(AlbumID)
+    /// A saved Smart View (dynamic query) in the global library.
+    case smartAlbum(SmartAlbumID)
     /// An Immich album, by the server's id. Its members are whatever of the
     /// album is on this Mac — a scope like a folder, resolved from the mirror.
     case immichAlbum(String)

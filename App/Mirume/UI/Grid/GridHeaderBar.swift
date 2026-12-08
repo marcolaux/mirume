@@ -53,13 +53,14 @@ struct GridHeaderBar: View {
     private var hasRatingFilter: Bool { tab.filter.rating != .any }
     private var hasKindsFilter: Bool { tab.filter.kinds != Set(FilterBarRules.filterableKinds) }
     private var hasTagsFilter: Bool { tab.filter.tags != nil }
+    private var hasColorLabelFilter: Bool { tab.filter.colorLabels != nil }
     private var hasSearchFilter: Bool {
         guard let search = tab.filter.filenameSearch else { return false }
         return !search.isEmpty
     }
 
     private var activeFilterGroupCount: Int {
-        (hasRatingFilter ? 1 : 0) + (hasKindsFilter ? 1 : 0) + (hasTagsFilter ? 1 : 0)
+        (hasRatingFilter ? 1 : 0) + (hasKindsFilter ? 1 : 0) + (hasTagsFilter ? 1 : 0) + (hasColorLabelFilter ? 1 : 0)
     }
 
     var body: some View {
@@ -179,17 +180,21 @@ struct GridHeaderBar: View {
     private var ratingMenu: some View {
         Menu {
             ratingMenuItems
+            Divider()
+            Menu("Color Label") {
+                colorLabelMenuItems
+            }
         } label: {
             barIcon(
-                systemImage: hasRatingFilter ? "star.fill" : "star",
-                isActive: hasRatingFilter
+                systemImage: (hasRatingFilter || hasColorLabelFilter) ? "star.fill" : "star",
+                isActive: hasRatingFilter || hasColorLabelFilter
             )
         }
         .menuStyle(.button)
         .buttonStyle(.borderless)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("Filter by rating")
+        .help("Filter by rating or color label")
         .accessibilityLabel(Text("Rating"))
     }
 
@@ -239,6 +244,27 @@ struct GridHeaderBar: View {
         .fixedSize()
         .help("Sort order")
         .accessibilityLabel(Text("Sort By"))
+    }
+
+    @ViewBuilder
+    private var colorLabelMenuItems: some View {
+        ForEach(ColorLabel.allCases, id: \.self) { label in
+            Toggle(
+                label.localizedName,
+                isOn: Binding(
+                    get: { tab.filter.colorLabels?.contains(label) == true },
+                    set: { FilterBarRules.setColorLabel(label, isOn: $0, in: tab) }
+                )
+            )
+        }
+        if tab.filter.colorLabels != nil {
+            Divider()
+            Button("Any Color Label") {
+                var filter = tab.filter
+                filter.colorLabels = nil
+                tab.setFilter(filter)
+            }
+        }
     }
 
     @ViewBuilder
@@ -353,6 +379,36 @@ struct GridHeaderBar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
+            // Color Label
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Color Label")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    ForEach(ColorLabel.allCases, id: \.self) { label in
+                        let isOn = tab.filter.colorLabels?.contains(label) == true
+                        Button {
+                            FilterBarRules.setColorLabel(label, isOn: !isOn, in: tab)
+                        } label: {
+                            Circle()
+                                .fill(label.swiftUIColor)
+                                .frame(width: 14, height: 14)
+                                .overlay {
+                                    if isOn {
+                                        Circle()
+                                            .strokeBorder(.white, lineWidth: 2)
+                                            .padding(-2)
+                                    }
+                                }
+                                .padding(3)
+                        }
+                        .buttonStyle(.plain)
+                        .help(label.localizedName)
+                        .accessibilityLabel(Text(label.localizedName))
+                    }
+                }
+            }
+
             // Type
             VStack(alignment: .leading, spacing: 6) {
                 Text("Type")
@@ -445,6 +501,7 @@ struct GridHeaderBar: View {
                         filter.rating = .any
                         filter.kinds = Set(FilterBarRules.filterableKinds)
                         filter.tags = nil
+                        filter.colorLabels = nil
                         tab.setFilter(filter)
                     }
                     .buttonStyle(.link)

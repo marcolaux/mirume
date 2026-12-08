@@ -646,7 +646,7 @@ export const COPY = {
       a6: 'An Apple silicon Mac running macOS 27.0 or newer. Mirume is written natively in Swift with AppKit, Metal, and Core Image (16-bit Display P3). Download the ready-to-run disk image directly from GitHub Releases, or build from source with Xcode (Swift 6) and XcodeGen.',
     },
     close: {
-      eyebrow: 'v0.1.0 · Apple Silicon · MIT License',
+      eyebrow: 'v0.1.1 · Apple Silicon · MIT License',
       title: 'Own your <span class="serif-i">darkroom.</span>',
       lede: 'Free, open-source, and built natively for Apple silicon Macs. Download the disk image and drag Mirume into Applications.',
       ctaDownload: 'Download Mirume for macOS',
@@ -1307,7 +1307,7 @@ export const COPY = {
       a6: 'Einen Mac mit Apple Silicon und macOS 27.0 oder neuer. Mirume ist nativ in Swift mit AppKit, Metal und Core Image (16-Bit Display P3) geschrieben. Lade das fertige Disk-Image direkt über GitHub Releases oder baue die App selbst mit Xcode (Swift 6) und XcodeGen.',
     },
     close: {
-      eyebrow: 'v0.1.0 · Apple Silicon · MIT-Lizenz',
+      eyebrow: 'v0.1.1 · Apple Silicon · MIT-Lizenz',
       title: 'Deine eigene <span class="serif-i">Dunkelkammer.</span>',
       lede: 'Kostenlos, Open Source und nativ für Apple Silicon Macs gebaut. Lade das Disk-Image herunter und ziehe Mirume in deinen Programme-Ordner.',
       ctaDownload: 'Mirume für macOS laden',

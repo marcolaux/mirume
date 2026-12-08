@@ -1,6 +1,6 @@
 # Mirume
 
-**Mirume** (*見る目* — "the eye for judging quality") is a fast, native macOS RAW/video viewer, culler, and non-destructive developer built with Swift, AppKit, SwiftUI, and Core Image.
+**Mirume** is a fast, native macOS RAW/video viewer, culler, and non-destructive developer built with Swift, AppKit, SwiftUI, and Core Image.
 
 Website: [mirume.miniml.net](https://mirume.miniml.net)
 
@@ -37,10 +37,16 @@ Then generate the Xcode project and build both Release (`build/Mirume.app`) and 
 ./scripts/build-app.sh
 ```
 
-To package a signed disk image (`build/Mirume-arm64.dmg`) for distribution:
+To package a signed disk image (`build/Mirume-arm64.dmg`) and Sparkle update feed (`build/appcast.xml`) for distribution:
 
 ```sh
 ./scripts/package-dmg.sh
+```
+
+Upload `build/Mirume-arm64.dmg`, `build/Mirume-arm64.dmg.sha256`, and `build/appcast.xml` to the GitHub Release. Before each release, bump the version and build number with:
+
+```sh
+./scripts/bump-version.sh patch   # or: minor, major, build, or X.Y.Z
 ```
 
 Or open the generated project in Xcode:

@@ -27,13 +27,14 @@ struct SettingsView: View {
     /// reads the launch state and finds the services there once a library is
     /// open — which is always, by the time anyone presses ⌘,.
     let launch: LaunchState
+    let updater: UpdateController
 
     @AppStorage(AppSettings.Key.settingsTab) private var tab = Pane.general.rawValue
 
     var body: some View {
         TabView(selection: $tab) {
             Tab("General", systemImage: "gearshape", value: Pane.general.rawValue) {
-                GeneralSettingsPane(services: services)
+                GeneralSettingsPane(services: services, updater: updater)
             }
             if let immich {
                 Tab("Immich", systemImage: "photo.stack", value: Pane.immich.rawValue) {
@@ -60,9 +61,11 @@ struct SettingsView: View {
 /// rather than a server.
 private struct GeneralSettingsPane: View {
     let services: AppServices?
+    @Bindable var updater: UpdateController
     @AppStorage(AppSettings.Key.soundEffects) private var soundEffectsEnabled = true
     @AppStorage(AppSettings.Key.writeDevelopSidecars) private var writeDevelopSidecars = false
     @AppStorage(AppSettings.Key.writeTagSidecars) private var writeTagSidecars = false
+    @AppStorage(AppSettings.Key.writeRatingSidecars) private var writeRatingSidecars = false
     @AppStorage(AppSettings.Key.debugLogs) private var writeDebugLogs = false
     @AppStorage(AppSettings.Key.viewerBackground)
     private var backgroundRawValue = ViewerBackground.default.rawValue
@@ -82,6 +85,11 @@ private struct GeneralSettingsPane: View {
             Toggle(isOn: $writeTagSidecars) {
                 Text("Write Tags to Sidecars")
                 Text("Your tags as XMP keywords in the .xmp beside each tagged original, from now on — readable by Lightroom, Bridge and Immich. Never written into Immich’s own folders.")
+            }
+
+            Toggle(isOn: $writeRatingSidecars) {
+                Text("Write Ratings & Color Labels to Sidecars")
+                Text("Your star ratings, rejects and color labels as XMP metadata in the .xmp beside each original — compatible with Lightroom and Capture One. Never written into Immich’s own folders.")
             }
 
             LabeledContent {
@@ -114,18 +122,43 @@ private struct GeneralSettingsPane: View {
                 }
             }
 
+            Section("Updates") {
+                Toggle(isOn: $updater.automaticallyChecksForUpdates) {
+                    Text("Automatically Check for Updates")
+                    Text("Check for new versions of Mirume in the background.")
+                }
+
+                Toggle(isOn: $updater.automaticallyDownloadsUpdates) {
+                    Text("Automatically Download Updates")
+                    Text("Download updates in the background and install them when you quit.")
+                }
+                .disabled(!updater.allowsAutomaticUpdates)
+
+                LabeledContent {
+                    Button("Check for Updates…") {
+                        updater.checkForUpdates()
+                    }
+                    .disabled(!updater.canCheckForUpdates)
+                } label: {
+                    Text("Software Update")
+                    Text(updater.appVersionDescription)
+                }
+            }
+
             // The built-in film simulations' attribution: spektrafilm's
             // license asks for it wherever the derived LUTs ship, and this
             // is the one place in the app that is about the app itself
             // (docs/FILM-SIM-BAKE.md, "Citation text").
-            LabeledContent {
-                VStack(alignment: .trailing, spacing: 4) {
-                    Link("spektrafilm on GitHub", destination: Self.spektrafilmURL)
-                    Link("License (CC BY-SA 4.0)", destination: Self.spektrafilmLicenseURL)
+            Section {
+                LabeledContent {
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Link("spektrafilm on GitHub", destination: Self.spektrafilmURL)
+                        Link("License (CC BY-SA 4.0)", destination: Self.spektrafilmLicenseURL)
+                    }
+                } label: {
+                    Text("Film Simulations")
+                    Text("The built-in film looks are LUTs derived from spektrafilm by Andrea Volpato, a spectral simulation of analog photography. Profiles and LUTs are licensed CC BY-SA 4.0 under spektrafilm’s terms: commercial use allowed, free to share, not for resale.")
                 }
-            } label: {
-                Text("Film Simulations")
-                Text("The built-in film looks are LUTs derived from spektrafilm by Andrea Volpato, a spectral simulation of analog photography. Profiles and LUTs are licensed CC BY-SA 4.0 under spektrafilm’s terms: commercial use allowed, free to share, not for resale.")
             }
         }
         .formStyle(.grouped)

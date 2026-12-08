@@ -45,6 +45,24 @@ extension AlbumID: DatabaseValueConvertible {
     }
 }
 
+extension AlbumGroupID: DatabaseValueConvertible {
+    public var databaseValue: DatabaseValue { rawValue.uuidString.databaseValue }
+
+    public static func fromDatabaseValue(_ dbValue: DatabaseValue) -> AlbumGroupID? {
+        String.fromDatabaseValue(dbValue).flatMap(UUID.init(uuidString:)).map(AlbumGroupID.init)
+    }
+}
+
+extension SmartAlbumID: DatabaseValueConvertible {
+    public var databaseValue: DatabaseValue { rawValue.uuidString.databaseValue }
+
+    public static func fromDatabaseValue(_ dbValue: DatabaseValue) -> SmartAlbumID? {
+        String.fromDatabaseValue(dbValue).flatMap(UUID.init(uuidString:)).map(SmartAlbumID.init)
+    }
+}
+
+extension ColorLabel: DatabaseValueConvertible {}
+
 extension TagID: DatabaseValueConvertible {
     public var databaseValue: DatabaseValue { rawValue.uuidString.databaseValue }
 

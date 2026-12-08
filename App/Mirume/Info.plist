@@ -32,6 +32,12 @@
 	<true/>
 	<key>NSSupportsSuddenTermination</key>
 	<false/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/marcolaux/mirume/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>bzTDpZkT98/YeAzK3/HTLWqr3sekC9MTvV7SnuavsAM=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>

@@ -303,6 +303,14 @@ struct WindowSheetsRoot: View {
             ) {
                 DuplicatesSheet(model: model)
             }
+            .sheet(
+                isPresented: Binding(
+                    get: { model.showsCaptureOneImport },
+                    set: { model.showsCaptureOneImport = $0 }
+                )
+            ) {
+                CaptureOneImportSheet(model: model)
+            }
             // Copy's three payloads for one word: project state, asked once
             // for the window whichever pane's grid or viewer asked. The stock
             // dialog rather than a sheet of our own, because the user asked

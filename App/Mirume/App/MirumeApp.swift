@@ -28,19 +28,23 @@ struct MirumeApp: App {
         // `CommandSource`, so the AppKit window can be first without any
         // SwiftUI scene knowing about it.
         Settings {
-            SettingsView(launch: delegate.launch)
+            SettingsView(launch: delegate.launch, updater: delegate.updater)
         }
         // Every command reads `delegate.launch.commands` — the app-level
         // source — and gates on its key flag, instead of on `@FocusedValue`.
         // Nothing here changes a title or a shortcut: the menu delivers what
         // it did when the `WindowGroup` was here.
         .commands {
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesCommand(updater: delegate.updater)
+            }
             CommandGroup(replacing: .newItem) {
                 NewTabCommands(commands: delegate.launch.commands)
                 Divider()
                 ProjectCommands(commands: delegate.launch.commands)
                 Divider()
                 AddMediaCommand(commands: delegate.launch.commands)
+                ImportCaptureOneCommand(commands: delegate.launch.commands)
                 FindDuplicatesCommand(commands: delegate.launch.commands)
             }
             CommandGroup(replacing: .saveItem) {
@@ -108,6 +112,18 @@ struct MirumeApp: App {
             KeyboardShortcutsView()
         }
         .defaultSize(width: 740, height: 560)
+    }
+}
+
+/// `Mirume ▸ Check for Updates…`, sitting directly below `About Mirume`.
+private struct CheckForUpdatesCommand: View {
+    let updater: UpdateController
+
+    var body: some View {
+        Button("Check for Updates…") {
+            updater.checkForUpdates()
+        }
+        .disabled(!updater.canCheckForUpdates)
     }
 }
 
@@ -298,6 +314,17 @@ private struct FindDuplicatesCommand: View {
     }
 }
 
+/// `File ▸ Import Capture One Catalog…`.
+private struct ImportCaptureOneCommand: View {
+    let commands: CommandSource
+    private var model: LibraryProjectModel? { commands.library }
+
+    var body: some View {
+        Button("Import Capture One Catalog…") { model?.showsCaptureOneImport = true }
+            .disabled(model == nil || !commands.libraryWindowIsKey)
+    }
+}
+
 /// `File ▸ Save As…` — and only that.
 ///
 /// There is no `Save`, because there is nothing to save: every change commits
@@ -471,18 +498,20 @@ private struct FilmstripPinCommand: View {
     }
 }
 
-/// The app's delegate. Owns the single `LaunchState` and `WindowManager` for
-/// all open `LibraryWindowController`s.
+/// The app's delegate. Owns the single `LaunchState`, `WindowManager`, and
+/// Sparkle `UpdateController` for all open `LibraryWindowController`s.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let launch: LaunchState
     let windowManager: WindowManager
+    let updater: UpdateController
 
     override init() {
         let launch = LaunchState()
         let manager = WindowManager(launch: launch)
         self.launch = launch
         self.windowManager = manager
+        self.updater = UpdateController()
         super.init()
         launch.windowManager = manager
     }

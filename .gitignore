@@ -53,8 +53,11 @@ venv/
 !.env.example
 App/Local.xcconfig
 
-# Internal benchmark/comparison reports
+# Internal benchmark/comparison reports & local catalog schema dumps
 reports/
+c1-catalog-schema*.md
+*.cocatalog
+*.cocatalogdb
 
 # Editor & local agent state
 .claude/

@@ -195,6 +195,10 @@ final class LibraryProjectModel {
     /// albums are library-wide, and the grid intersects with the project's
     /// membership.
     private(set) var localAlbums: [LibraryAlbum] = []
+    private(set) var albumGroups: [AlbumGroup] = []
+    private(set) var smartAlbums: [SmartAlbum] = []
+    private(set) var smartAlbumCounts: [SmartAlbumID: Int] = [:]
+    var showsCaptureOneImport = false
     /// The open disclosures of the Sources tree, a source's own being the
     /// scope with an empty path. One level opens per click. Library-wide
     /// fact, so it lives in app defaults and outlives the window (see
@@ -271,6 +275,7 @@ final class LibraryProjectModel {
     /// focused tab count again.
     private func invalidateCounts() {
         noteGridDataChanged()
+        scheduleSmartAlbumCountRefresh()
         onCountsInvalidated?()
     }
 
@@ -278,6 +283,9 @@ final class LibraryProjectModel {
 
     @ObservationIgnored private var sourceObservation: Task<Void, Never>?
     @ObservationIgnored private var localAlbumObservation: Task<Void, Never>?
+    @ObservationIgnored private var albumGroupObservation: Task<Void, Never>?
+    @ObservationIgnored private var smartAlbumObservation: Task<Void, Never>?
+    @ObservationIgnored private var smartAlbumCountTask: Task<Void, Never>?
     @ObservationIgnored private var tagObservation: Task<Void, Never>?
     @ObservationIgnored private var noteObservation: Task<Void, Never>?
     @ObservationIgnored private var editObservation: Task<Void, Never>?
@@ -321,6 +329,7 @@ final class LibraryProjectModel {
         observeSources()
         observeSharedProject()
         observeLocalAlbums()
+        observeAlbumGroupsAndSmartAlbums()
         observeTags()
         observeNotes()
         observeEdits()
@@ -340,6 +349,9 @@ final class LibraryProjectModel {
         isTornDown = true
         sourceObservation?.cancel(); sourceObservation = nil
         localAlbumObservation?.cancel(); localAlbumObservation = nil
+        albumGroupObservation?.cancel(); albumGroupObservation = nil
+        smartAlbumObservation?.cancel(); smartAlbumObservation = nil
+        smartAlbumCountTask?.cancel(); smartAlbumCountTask = nil
         tagObservation?.cancel(); tagObservation = nil
         noteObservation?.cancel(); noteObservation = nil
         editObservation?.cancel(); editObservation = nil
@@ -446,6 +458,53 @@ final class LibraryProjectModel {
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.failure = error.localizedDescription
+            }
+        }
+    }
+
+    private func observeAlbumGroupsAndSmartAlbums() {
+        albumGroupObservation?.cancel()
+        albumGroupObservation = Task { [weak self, library = services.library] in
+            do {
+                for try await rows in library.observeAlbumGroups() {
+                    guard let self else { return }
+                    self.albumGroups = rows
+                }
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.failure = error.localizedDescription
+            }
+        }
+        smartAlbumObservation?.cancel()
+        smartAlbumObservation = Task { [weak self, library = services.library] in
+            do {
+                for try await rows in library.observeSmartAlbums() {
+                    guard let self else { return }
+                    self.smartAlbums = rows
+                    self.scheduleSmartAlbumCountRefresh()
+                }
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.failure = error.localizedDescription
+            }
+        }
+    }
+
+    var currentMembershipScope: MembershipScope? { project.membershipScope }
+
+    func scheduleSmartAlbumCountRefresh() {
+        smartAlbumCountTask?.cancel()
+        guard !smartAlbums.isEmpty else {
+            smartAlbumCounts = [:]
+            return
+        }
+        let membership = project.membershipScope
+        smartAlbumCountTask = Task { [weak self, library = services.library] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            if let counts = try? await library.smartAlbumCounts(in: membership) {
+                guard !Task.isCancelled, let self else { return }
+                self.smartAlbumCounts = counts
             }
         }
     }
@@ -689,8 +748,8 @@ final class LibraryProjectModel {
     }
 
     /// - Parameter selection: empty when the sidebar's + creates the album.
-    func newLocalAlbum(name: String, containing selection: Set<AssetID> = []) {
-        Task { await services.localAlbums.createAlbum(name: name, containing: Array(selection)) }
+    func newLocalAlbum(name: String, parentID: AlbumGroupID? = nil, containing selection: Set<AssetID> = []) {
+        Task { await services.localAlbums.createAlbum(name: name, parentID: parentID, containing: Array(selection)) }
     }
 
     func renameLocalAlbum(_ album: LibraryAlbum, to name: String) {
@@ -699,6 +758,37 @@ final class LibraryProjectModel {
 
     func deleteLocalAlbum(_ album: LibraryAlbum) {
         Task { await services.localAlbums.deleteAlbum(album) }
+    }
+
+    func smartAlbum(_ id: SmartAlbumID) -> SmartAlbum? {
+        smartAlbums.first { $0.id == id }
+    }
+
+    func createSmartAlbum(name: String, predicate: SmartAlbumPredicate, parentID: AlbumGroupID? = nil) {
+        Task { await services.localAlbums.createSmartAlbum(name: name, predicate: predicate, parentID: parentID) }
+    }
+
+    func updateSmartAlbum(_ id: SmartAlbumID, name: String, predicate: SmartAlbumPredicate, parentID: AlbumGroupID? = nil) {
+        Task {
+            await services.localAlbums.updateSmartAlbum(id, name: name, predicate: predicate, parentID: parentID)
+            invalidateCounts()
+        }
+    }
+
+    func deleteSmartAlbum(_ album: SmartAlbum) {
+        Task { await services.localAlbums.deleteSmartAlbum(album) }
+    }
+
+    func createAlbumGroup(name: String, parentID: AlbumGroupID? = nil) {
+        Task { await services.localAlbums.createAlbumGroup(name: name, parentID: parentID) }
+    }
+
+    func renameAlbumGroup(_ group: AlbumGroup, to name: String) {
+        Task { await services.localAlbums.renameAlbumGroup(group, to: name) }
+    }
+
+    func deleteAlbumGroup(_ group: AlbumGroup) {
+        Task { await services.localAlbums.deleteAlbumGroup(group) }
     }
 
     // MARK: - The bin
@@ -1575,6 +1665,46 @@ final class LibraryProjectModel {
         writeRating(rating, for: [id])
     }
 
+    /// Sets or clears a color label on the selection while keeping each item's
+    /// existing star/reject rating intact.
+    func setColorLabel(_ colorLabel: ColorLabel?, for ids: Set<AssetID>, contents: GridContents) {
+        let assets = contents.assets(in: ids)
+        var changing: [(AssetID, Rating, Rating)] = []
+        for asset in assets {
+            let current = ratingOverrides[asset.id] ?? asset.rating
+            var updated = current
+            updated.colorLabel = colorLabel
+            if updated != current {
+                changing.append((asset.id, current, updated))
+            }
+        }
+        guard !changing.isEmpty else { return }
+        var before: [AssetID: Rating] = [:]
+        var overrides = ratingOverrides
+        for (id, prev, next) in changing {
+            before[id] = prev
+            overrides[id] = next
+        }
+        ratingOverrides = overrides
+        // Group writes by resulting Rating so mixed stars keep their own stars.
+        let grouped = Dictionary(grouping: changing, by: { $0.2 })
+        if grouped.count == 1, let only = grouped.keys.first {
+            push(.ratings(RatingChange(before: before, after: only)))
+        }
+        for (nextRating, entries) in grouped {
+            writeRating(nextRating, for: entries.map(\.0))
+        }
+    }
+
+    /// Sets or clears a color label on one item (e.g. from the inspector).
+    func setColorLabel(_ colorLabel: ColorLabel?, for id: AssetID, current: Rating) {
+        var updated = current
+        updated.colorLabel = colorLabel
+        guard updated != current else { return }
+        ratingOverrides[id] = updated
+        writeRating(updated, for: [id])
+    }
+
     /// A number key in the grid: one rating on everything selected in the
     /// calling tab, whose `contents` holds those items.
     ///
@@ -1582,22 +1712,36 @@ final class LibraryProjectModel {
     /// writes nothing and stays quiet, the way the viewer's pill does.
     func setRating(_ rating: Rating, for ids: Set<AssetID>, contents: GridContents) {
         let assets = contents.assets(in: ids)
-            .filter { (ratingOverrides[$0.id] ?? $0.rating) != rating }
-        let changing = assets.map(\.id)
+        var changing: [(AssetID, Rating, Rating)] = []
+        for asset in assets {
+            let current = ratingOverrides[asset.id] ?? asset.rating
+            var next = rating
+            if next.label == nil { next.label = current.label }
+            if next != current {
+                changing.append((asset.id, current, next))
+            }
+        }
         guard !changing.isEmpty else { return }
         // One key reaches the whole selection, ⌘A included, so it has to be
         // one ⌘Z to take back.
         var before: [AssetID: Rating] = [:]
-        for asset in assets { before[asset.id] = ratingOverrides[asset.id] ?? asset.rating }
-        push(.ratings(RatingChange(before: before, after: rating)))
         var overrides = ratingOverrides
-        for id in changing { overrides[id] = rating }
+        for (id, prev, next) in changing {
+            before[id] = prev
+            overrides[id] = next
+        }
         ratingOverrides = overrides
         // Once for the key press, however many tiles it reached. No sound for
         // taking a rating away, as in the viewer.
         let soundOn = UserDefaults.standard.object(forKey: AppSettings.Key.soundEffects) as? Bool ?? true
         if soundOn, rating.isRejected || rating.stars != nil { RatingChime.shared.play(for: rating) }
-        writeRating(rating, for: changing)
+        let grouped = Dictionary(grouping: changing, by: { $0.2 })
+        if grouped.count == 1, let only = grouped.keys.first {
+            push(.ratings(RatingChange(before: before, after: only)))
+        }
+        for (nextRating, entries) in grouped {
+            writeRating(nextRating, for: entries.map(\.0))
+        }
     }
 
     /// Ratings the grid has been told about and the library has not yet
@@ -1619,6 +1763,11 @@ final class LibraryProjectModel {
             do {
                 try await library.setRating(rating, for: ids)
                 self?.invalidateCounts()
+                if let sidecars = self?.services.ratingSidecars {
+                    for id in ids where !id.isVirtualCopy {
+                        sidecars.schedule(for: id.fileID)
+                    }
+                }
             } catch {
                 guard let self else { return }
                 // Nothing was written, so the tiles go back to the truth, and

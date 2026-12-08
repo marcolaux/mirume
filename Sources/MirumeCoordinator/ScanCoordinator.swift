@@ -1195,40 +1195,49 @@ public actor ScanCoordinator {
         guard !order.isEmpty else { return }
         let queue = await scheduler.queue(for: traits(for: volumeID))
 
-        var pending: [(fileID: FileID, keywords: [String])] = []
-        await withTaskGroup(of: (URL, [String]?).self) { group in
+        var pendingKeywords: [(fileID: FileID, keywords: [String])] = []
+        var pendingRatings: [(fileID: FileID, rating: Int?, label: String?)] = []
+        await withTaskGroup(of: (URL, XMPSidecar.SidecarMetadata?).self) { group in
             for sidecar in order {
                 group.addTask {
                     // A kilobyte of XML, so the blocking path — the same
                     // reasoning as a header read. A thrown read and a
                     // vanished sidecar both land as nil: absent is not a
                     // wrong answer, and the next change re-reads it.
-                    let keywords = (try? await queue.runBlocking(
+                    let meta = (try? await queue.runBlocking(
                         .latencyBound, priority: priority, ticket: nil
                     ) {
-                        try XMPSidecar.keywords(atSidecar: sidecar)
+                        try XMPSidecar.readMetadata(atSidecar: sidecar)
                     }) ?? nil
-                    return (sidecar, keywords)
+                    return (sidecar, meta)
                 }
             }
-            for await (sidecar, keywords) in group {
-                guard let keywords else { continue }
+            for await (sidecar, meta) in group {
+                guard let meta else { continue }
                 for fileID in filesBySidecar[sidecar] ?? [] {
-                    pending.append((fileID, keywords))
-                    if pending.count >= Self.metadataWriteBatch {
-                        try? await library.reconcileTags(Array(pending.prefix(Self.metadataWriteBatch)))
-                        pending.removeFirst(Self.metadataWriteBatch)
+                    pendingKeywords.append((fileID, meta.keywords ?? []))
+                    if meta.rating != nil || meta.label != nil {
+                        pendingRatings.append((fileID, meta.rating, meta.label))
+                    }
+                    if pendingKeywords.count >= Self.metadataWriteBatch {
+                        try? await library.reconcileTags(Array(pendingKeywords.prefix(Self.metadataWriteBatch)))
+                        pendingKeywords.removeFirst(Self.metadataWriteBatch)
+                    }
+                    if pendingRatings.count >= Self.metadataWriteBatch {
+                        try? await library.reconcileSidecarRatings(Array(pendingRatings.prefix(Self.metadataWriteBatch)))
+                        pendingRatings.removeFirst(Self.metadataWriteBatch)
                     }
                 }
             }
         }
-        if !pending.isEmpty { try? await library.reconcileTags(pending) }
+        if !pendingKeywords.isEmpty { try? await library.reconcileTags(pendingKeywords) }
+        if !pendingRatings.isEmpty { try? await library.reconcileSidecarRatings(pendingRatings) }
     }
 
     /// The sibling lane: sidecars Lightroom (or anything) rewrote while
     /// touching none of the media beside them. Pass B skips unchanged media,
-    /// so these keywords are fresher than the library's rows and nothing else
-    /// would read them.
+    /// so these keywords and ratings are fresher than the library's rows and
+    /// nothing else would read them.
     ///
     /// A file that also appears in the metadata-needing set is read twice —
     /// once here, once in `readKeywords` — which costs a repeated sidecar
@@ -1240,7 +1249,8 @@ public actor ScanCoordinator {
         priority: WorkPriority
     ) async {
         let queue = await scheduler.queue(for: traits(for: volumeID))
-        var pending: [(fileID: FileID, keywords: [String])] = []
+        var pendingKeywords: [(fileID: FileID, keywords: [String])] = []
+        var pendingRatings: [(fileID: FileID, rating: Int?, label: String?)] = []
         for sidecar in sidecars {
             guard let root = rootURLs[sidecar.rootID] else { continue }
             let url = root.appending(path: sidecar.relativePath)
@@ -1250,19 +1260,29 @@ public actor ScanCoordinator {
             // error must not strip tags. A successful read of a vanished
             // sidecar is nil, and nil *is* the answer: the sidecar is gone,
             // and its rows go with it.
-            let outcome = try? await queue.runBlocking(
-                .latencyBound, priority: priority, ticket: nil,
-                operation: { try XMPSidecar.keywords(atSidecar: url) })
-            guard let outcome else { continue }
+            let outcome: XMPSidecar.SidecarMetadata?
+            do {
+                outcome = try await queue.runBlocking(
+                    .latencyBound, priority: priority, ticket: nil,
+                    operation: { try XMPSidecar.readMetadata(atSidecar: url) })
+            } catch {
+                continue
+            }
             for fileID in files {
-                pending.append((fileID, outcome ?? []))
-                if pending.count >= Self.metadataWriteBatch {
-                    try? await library.reconcileTags(Array(pending.prefix(Self.metadataWriteBatch)))
-                    pending.removeFirst(Self.metadataWriteBatch)
+                pendingKeywords.append((fileID, outcome?.keywords ?? []))
+                pendingRatings.append((fileID, outcome?.rating, outcome?.label))
+                if pendingKeywords.count >= Self.metadataWriteBatch {
+                    try? await library.reconcileTags(Array(pendingKeywords.prefix(Self.metadataWriteBatch)))
+                    pendingKeywords.removeFirst(Self.metadataWriteBatch)
+                }
+                if pendingRatings.count >= Self.metadataWriteBatch {
+                    try? await library.reconcileSidecarRatings(Array(pendingRatings.prefix(Self.metadataWriteBatch)))
+                    pendingRatings.removeFirst(Self.metadataWriteBatch)
                 }
             }
         }
-        if !pending.isEmpty { try? await library.reconcileTags(pending) }
+        if !pendingKeywords.isEmpty { try? await library.reconcileTags(pendingKeywords) }
+        if !pendingRatings.isEmpty { try? await library.reconcileSidecarRatings(pendingRatings) }
     }
 
     /// An `.xmp` companion the batch resolved as new, changed or moved — the
