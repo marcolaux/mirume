@@ -12,19 +12,21 @@ Website: [mirume.miniml.net](https://mirume.miniml.net)
 - **Card import & Immich integration** — direct camera card ingest and optional Immich library sync/publishing.
 - **English & German** — localized in both languages via String Catalogs.
 
-## Requirements
+## Download
 
-- macOS 27.0+ (Apple Silicon / `arm64`)
-- Xcode (Swift 6.2 toolchain)
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
+**[Download Mirume for macOS (Apple Silicon)](https://github.com/marcolaux/mirume/releases/latest/download/Mirume-arm64.dmg)** · [All Releases](https://github.com/marcolaux/mirume/releases)
 
-## Building & Testing
-
-### Run the SwiftPM test suite
+- **Requirements:** macOS 27.0+ on Apple Silicon (`arm64`)
+- **Install:** Open `Mirume-arm64.dmg` and drag **Mirume.app** into **Applications**.
+- **First launch:** Builds are signed with a Developer ID Application certificate (Hardened Runtime) and are not yet Apple-notarized. If macOS Gatekeeper blocks the first launch, open **System Settings → Privacy & Security** and click **Open Anyway**, or run:
 
 ```sh
-swift test
+xattr -dr com.apple.quarantine /Applications/Mirume.app
 ```
+
+## Building from Source
+
+If you prefer to build Mirume locally, you need Xcode (Swift 6.2 toolchain) and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
 
 ### Build the macOS app
 
@@ -40,10 +42,22 @@ Then generate the Xcode project and build both Release (`build/Mirume.app`) and 
 ./scripts/build-app.sh
 ```
 
+To package a signed disk image (`build/Mirume-arm64.dmg`) for distribution:
+
+```sh
+./scripts/package-dmg.sh
+```
+
 Or open the generated project in Xcode:
 
 ```sh
 cd App && xcodegen generate && open Mirume.xcodeproj
+```
+
+### Run the SwiftPM test suite
+
+```sh
+swift test
 ```
 
 ## Project Structure

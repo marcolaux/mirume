@@ -2436,6 +2436,48 @@ code {
   margin-top: 2rem;
 }
 
+.build-details {
+  width: min(100%, 44rem);
+  margin-top: 2.25rem;
+  text-align: center;
+}
+
+.build-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  cursor: pointer;
+  list-style: none;
+  color: var(--muted);
+  font-size: 0.875rem;
+  padding: 0.35rem 0.75rem;
+  border-radius: 999px;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.build-summary::-webkit-details-marker {
+  display: none;
+}
+
+.build-summary::after {
+  content: '▾';
+  font-size: 0.75rem;
+  transition: transform 160ms ease;
+}
+
+.build-details[open] .build-summary::after {
+  transform: rotate(180deg);
+}
+
+.build-summary:hover {
+  color: var(--heading);
+  background: var(--fill-active);
+}
+
+.build-details .code-wrap {
+  margin-top: 1.25rem;
+}
+
 .code-wrap {
   width: min(100%, 44rem);
   margin-top: 2.5rem;
