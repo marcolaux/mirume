@@ -13,7 +13,7 @@
     <title>Mirume — RAW &amp; Video Darkroom for macOS</title>
     <meta
       name="description"
-      content="A fast, non-destructive RAW and video darkroom for Mac. Cull huge libraries, grade with real film stocks, and view LOG video naturally — without touching your originals."
+      content="A fast, non-destructive RAW and video darkroom for Mac. Cull huge libraries, grade with real film stocks, and view LOG video naturally — your source files are never overwritten."
     />
     <meta name="theme-color" content="#0a0908" />
 
@@ -97,11 +97,11 @@
           </div>
 
           <h1 class="hero-title" data-i18n-html="hero.title">
-            Your frames. Your darkroom.<br /><span class="serif-i">Nothing touched.</span>
+            Your frames. Your darkroom.<br /><span class="serif-i">Fast, flexible, non-destructive.</span>
           </h1>
 
           <p class="hero-lede" data-i18n="hero.lede">
-            A fast Mac darkroom for RAW photos and LOG video. Open any folder, cull without waiting, and grade with real film stocks — completely non-destructive.
+            Open any folder of RAW photos and LOG video, cull without waiting, and grade with real film stocks — right on your Mac, with zero catalog lock-in.
           </p>
 
           <div class="hero-cta">
@@ -123,14 +123,14 @@
             <figure
               id="hero-stage-frame"
               class="shot shot--zoom js-zoomable"
-              data-lightbox-src="./screenshots/compare-wipe.webp"
-              data-lightbox-title="01 / Wipe Compare — Kodak Gold 200"
-              data-lightbox-caption="Mirume Wipe Compare showing the original RAW against Kodak Gold 200 film simulation."
+              data-lightbox-src="./screenshots/develop-easy.webp"
+              data-lightbox-title="01 / Easy Mode"
+              data-lightbox-caption="Mirume Easy Mode with single-column essentials, Zone System histogram, and live film previews."
             >
               <img
                 id="hero-stage-img"
-                src="./screenshots/compare-wipe.webp"
-                alt="Mirume Wipe Compare showing the original RAW against Kodak Gold 200 film simulation"
+                src="./screenshots/develop-easy.webp"
+                alt="Mirume Easy Mode with single-column essentials, Zone System histogram, and live film previews"
                 width="1800"
                 height="1130"
                 fetchpriority="high"
@@ -138,41 +138,28 @@
               <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
             </figure>
 
-            <!-- Three.js Camera Wheel Switcher: Hero Views -->
-            <div class="cam-switcher" id="dial-hero">
-              <div class="cam-dial-row">
-                <div class="cam-dial-unit">
-                  <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous view">&lsaquo;</button>
-                  <div class="dial-shell">
-                    <span class="dial-vernier" aria-hidden="true"></span>
-                    <div class="dial-canvas-mount" aria-label="Hero view dial"></div>
-                  </div>
-                  <button type="button" class="dial-step-btn" data-dial-next aria-label="Next view">&rsaquo;</button>
-                  <div class="dial-meta-stack">
-                    <span class="dial-readout" data-dial-readout>01 / 05</span>
-                    <span class="dial-cue" data-i18n="dial.cue">Drag wheel</span>
-                  </div>
+            <!-- Full-Width Camera Mode Dial: Hero Views -->
+            <div class="mode-dial" id="dial-hero">
+              <div class="mode-dial-top">
+                <div class="mode-dial-meta-left">
+                  <span class="mode-dial-readout" data-dial-readout>01 / 05</span>
+                  <span class="mode-dial-cue" data-i18n="dial.cue">Click an icon or drag the dial</span>
                 </div>
-
-                <div class="strip-tabs" role="tablist" aria-label="Mirume workspace views">
-                  <button type="button" class="strip-tab" role="tab" aria-selected="true" data-hero-view="compare">
-                    <span class="idx">01</span><span data-i18n="hero.tabs.compare">Wipe Compare</span>
-                  </button>
-                  <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="grid">
-                    <span class="idx">02</span><span data-i18n="hero.tabs.grid">Library Grid</span>
-                  </button>
-                  <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="color">
-                    <span class="idx">03</span><span data-i18n="hero.tabs.color">3-Way Color</span>
-                  </button>
-                  <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="looks">
-                    <span class="idx">04</span><span data-i18n="hero.tabs.looks">Film Stocks</span>
-                  </button>
-                  <button type="button" class="strip-tab" role="tab" aria-selected="false" data-hero-view="easy">
-                    <span class="idx">05</span><span data-i18n="hero.tabs.easy">Easy Mode</span>
-                  </button>
+                <div class="mode-dial-index" aria-hidden="true">
+                  <span class="mode-dial-index-dot"></span>
+                  <span class="mode-dial-index-caret"></span>
+                </div>
+                <div class="mode-dial-controls">
+                  <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous view">&lsaquo;</button>
+                  <button type="button" class="dial-step-btn" data-dial-next aria-label="Next view">&rsaquo;</button>
                 </div>
               </div>
-              <p id="hero-stage-caption" class="strip-caption"></p>
+              <div class="mode-dial-stage">
+                <div class="mode-dial-viewport"></div>
+              </div>
+              <div class="mode-dial-caption-bar">
+                <p id="hero-stage-caption" class="mode-dial-caption"></p>
+              </div>
             </div>
           </div>
         </div>
@@ -193,7 +180,7 @@
           </li>
           <li>
             <span class="p-name" data-i18n="specs.nondestructiveTitle">Non-destructive</span>
-            <span class="p-note" data-i18n="specs.nondestructive">Originals stay untouched, no imports</span>
+            <span class="p-note" data-i18n="specs.nondestructive">Original files never overwritten, no imports</span>
           </li>
           <li>
             <span class="p-name" data-i18n="specs.immichTitle">Immich</span>
@@ -206,7 +193,7 @@
         </ul>
         <p class="eyebrow caption" data-i18n="specs.caption">Every screenshot on this page is the real macOS app</p>
         <p class="statement" data-i18n-html="statement">
-          <b>A darkroom that stays out of your way.</b> No catalog lock-in, no subscriptions, no proxy files. Point Mirume at any folder or NAS, find the keepers, and grade stills and LOG video — your originals stay <span class="serif-i">untouched</span>.
+          <b>A darkroom that stays out of your way.</b> No catalog lock-in, no subscriptions, no proxy files. Point Mirume at any folder or NAS, find the keepers, and grade stills and LOG video — every edit stays <span class="serif-i">reversible</span>.
         </p>
       </section>
 
@@ -217,7 +204,7 @@
         <hr class="rule" />
         <div class="wrap section">
           <div class="why-cols">
-            <!-- Fig. 0.1: Originals stay untouched -->
+            <!-- Fig. 0.1: Originals are never overwritten -->
             <div class="why-col reveal">
               <span class="eyebrow">Fig. 0.1</span>
               <svg class="why-art" viewBox="0 0 240 160" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round">
@@ -239,7 +226,7 @@
                 <line x1="182" y1="78" x2="204" y2="78" opacity="0.7" />
                 <line x1="182" y1="90" x2="200" y2="90" opacity="0.7" />
               </svg>
-              <h3 data-i18n="why.originals.title">Originals stay untouched</h3>
+              <h3 data-i18n="why.originals.title">Originals are never overwritten</h3>
               <p data-i18n="why.originals.body">
                 Mirume never modifies, renames, or writes inside your RAWs or videos. Every rating and edit lives separately, with optional .xmp sidecars.
               </p>
@@ -412,70 +399,54 @@
         </div>
 
         <div class="feat-media wrap-wide">
-          <!-- Three.js Camera Wheel Switcher: Develop Workspaces -->
-          <div class="cam-switcher cam-switcher--top" id="dial-develop">
-            <div class="cam-dial-row">
-              <div class="cam-dial-unit">
-                <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous develop tool">&lsaquo;</button>
-                <div class="dial-shell">
-                  <span class="dial-vernier" aria-hidden="true"></span>
-                  <div class="dial-canvas-mount" aria-label="Develop workspace dial"></div>
-                </div>
-                <button type="button" class="dial-step-btn" data-dial-next aria-label="Next develop tool">&rsaquo;</button>
-                <div class="dial-meta-stack">
-                  <span class="dial-readout" data-dial-readout>01 / 06</span>
-                  <span class="dial-cue" data-i18n="dial.cue">Drag wheel</span>
-                </div>
-              </div>
-
-              <span id="develop-pipeline-tag" class="wb-meta">3-WAY WHEELS · COLOR EDITOR · B&amp;W</span>
-            </div>
-
-            <div class="strip-tabs" role="tablist" aria-label="Develop workspaces">
-              <button type="button" class="strip-tab" role="tab" aria-selected="true" data-develop-tab="color">
-                <span class="idx">01</span><span data-i18n="develop.tabs.color">3-Way Color</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-develop-tab="exposure">
-                <span class="idx">02</span><span data-i18n="develop.tabs.exposure">Exposure &amp; Layers</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-develop-tab="easy">
-                <span class="idx">03</span><span data-i18n="develop.tabs.easy">Easy Mode</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-develop-tab="geometry">
-                <span class="idx">04</span><span data-i18n="develop.tabs.geometry">Crop &amp; Keystone</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-develop-tab="detail">
-                <span class="idx">05</span><span data-i18n="develop.tabs.detail">Detail &amp; Grain</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-develop-tab="portrait">
-                <span class="idx">06</span><span data-i18n="develop.tabs.portrait">Portrait &amp; Heal</span>
-              </button>
-            </div>
-          </div>
-
           <figure
             id="develop-stage-frame"
             class="shot shot--zoom js-zoomable"
-            data-lightbox-src="./screenshots/develop-color.webp"
-            data-lightbox-title="Precision color grading"
-            data-lightbox-caption="Mirume 3-Way Color Balance wheels, Color Editor, and Black &amp; White tools."
+            data-lightbox-src="./screenshots/develop-easy.webp"
+            data-lightbox-title="Easy Mode — speed without compromise"
+            data-lightbox-caption="Mirume Easy Mode showing Film Looks, Match a Look, Light, Color, Effects, and Crop."
           >
             <img
               id="develop-stage-img"
-              src="./screenshots/develop-color.webp"
-              alt="Mirume 3-Way Color Balance wheels, Color Editor, and Black &amp; White tools"
+              src="./screenshots/develop-easy.webp"
+              alt="Mirume Easy Mode showing Film Looks, Match a Look, Light, Color, Effects, and Crop"
               width="1800"
               height="1130"
               loading="lazy"
             />
             <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
           </figure>
+
+          <!-- Full-Width Camera Mode Dial: Develop Workspaces -->
+          <div class="mode-dial" id="dial-develop">
+            <div class="mode-dial-top">
+              <div class="mode-dial-meta-left">
+                <span class="mode-dial-readout" data-dial-readout>01 / 06</span>
+                <span class="mode-dial-cue" data-i18n="dial.cue">Click an icon or drag the dial</span>
+              </div>
+              <div class="mode-dial-index" aria-hidden="true">
+                <span class="mode-dial-index-dot"></span>
+                <span class="mode-dial-index-caret"></span>
+              </div>
+              <div class="mode-dial-controls">
+                <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous develop tool">&lsaquo;</button>
+                <button type="button" class="dial-step-btn" data-dial-next aria-label="Next develop tool">&rsaquo;</button>
+              </div>
+            </div>
+            <div class="mode-dial-stage">
+              <div class="mode-dial-viewport"></div>
+            </div>
+            <div class="mode-dial-caption-bar">
+              <p id="develop-dial-summary" class="mode-dial-caption"></p>
+              <span id="develop-pipeline-tag" class="wb-meta">ESSENTIALS IN ONE COLUMN · FULL DARKROOM</span>
+            </div>
+          </div>
         </div>
 
         <div class="wrap feat-points">
           <div class="feat-k">
-            <span id="develop-title">Precision color grading</span>
-            <span id="develop-chips" class="feat-k-sub">Shadows / Midtones / Highlights · Skin Tone · Split Tone</span>
+            <span id="develop-title">Easy Mode — speed without compromise</span>
+            <span id="develop-chips" class="feat-k-sub">Auto Light · Auto WB · 20 Film Stocks · Undo History</span>
           </div>
           <ul id="develop-bullets" class="feat-list"></ul>
         </div>
@@ -646,41 +617,6 @@
         </div>
 
         <div class="feat-media wrap-wide">
-          <!-- Three.js Camera Wheel Switcher: Workspace Layouts -->
-          <div class="cam-switcher cam-switcher--top" id="dial-workspace">
-            <div class="cam-dial-row">
-              <div class="cam-dial-unit">
-                <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous workspace layout">&lsaquo;</button>
-                <div class="dial-shell">
-                  <span class="dial-vernier" aria-hidden="true"></span>
-                  <div class="dial-canvas-mount" aria-label="Workspace layout dial"></div>
-                </div>
-                <button type="button" class="dial-step-btn" data-dial-next aria-label="Next workspace layout">&rsaquo;</button>
-                <div class="dial-meta-stack">
-                  <span class="dial-readout" data-dial-readout>01 / 04</span>
-                  <span class="dial-cue" data-i18n="dial.cue">Drag wheel</span>
-                </div>
-              </div>
-
-              <span id="workspace-shortcut-tag" class="wb-meta">⌘\ SPLIT RIGHT · ⇧⌘\ SPLIT DOWN</span>
-            </div>
-
-            <div class="strip-tabs" role="tablist" aria-label="Workspace layout examples">
-              <button type="button" class="strip-tab" role="tab" aria-selected="true" data-ws-view="splits">
-                <span class="idx">01</span><span data-i18n="workspace.tabs.splits">Split Panes</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-ws-view="tabs">
-                <span class="idx">02</span><span data-i18n="workspace.tabs.tabs">Multi-Tab Splits</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-ws-view="multi">
-                <span class="idx">03</span><span data-i18n="workspace.tabs.multi">Multi-Window</span>
-              </button>
-              <button type="button" class="strip-tab" role="tab" aria-selected="false" data-ws-view="focus">
-                <span class="idx">04</span><span data-i18n="workspace.tabs.focus">Focus Mode</span>
-              </button>
-            </div>
-          </div>
-
           <figure
             id="workspace-stage-frame"
             class="shot shot--zoom js-zoomable"
@@ -698,6 +634,31 @@
             />
             <span class="shot-hint" data-i18n="shot.zoom">Inspect full resolution</span>
           </figure>
+
+          <!-- Full-Width Camera Mode Dial: Workspace Layouts -->
+          <div class="mode-dial" id="dial-workspace">
+            <div class="mode-dial-top">
+              <div class="mode-dial-meta-left">
+                <span class="mode-dial-readout" data-dial-readout>01 / 04</span>
+                <span class="mode-dial-cue" data-i18n="dial.cue">Click an icon or drag the dial</span>
+              </div>
+              <div class="mode-dial-index" aria-hidden="true">
+                <span class="mode-dial-index-dot"></span>
+                <span class="mode-dial-index-caret"></span>
+              </div>
+              <div class="mode-dial-controls">
+                <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous workspace layout">&lsaquo;</button>
+                <button type="button" class="dial-step-btn" data-dial-next aria-label="Next workspace layout">&rsaquo;</button>
+              </div>
+            </div>
+            <div class="mode-dial-stage">
+              <div class="mode-dial-viewport"></div>
+            </div>
+            <div class="mode-dial-caption-bar">
+              <p id="workspace-dial-summary" class="mode-dial-caption"></p>
+              <span id="workspace-shortcut-tag" class="wb-meta">⌘\ SPLIT RIGHT · ⇧⌘\ SPLIT DOWN</span>
+            </div>
+          </div>
         </div>
 
         <div class="wrap feat-points">
@@ -735,7 +696,7 @@
               <span class="eyebrow">02 / Immich</span>
               <h3 data-i18n="workflow.immich.title">Native Immich support</h3>
               <p data-i18n="workflow.immich.body">
-                Connect your self-hosted Immich server to browse albums, load fast previews over slow NAS connections, and automatically stack finished edits back into your timeline while originals stay untouched.
+                Connect your self-hosted Immich server to browse albums, load fast previews over slow NAS connections, and automatically stack finished edits alongside your originals in the timeline.
               </p>
               <p class="vig-meta" data-i18n="workflow.immich.meta">Immich Albums · Fast remote previews · Auto render &amp; stack</p>
             </article>
@@ -814,21 +775,8 @@
               Familiar single-key shortcuts inspired by Lightroom, Capture One, and video editors. Press ⌘/ or ? inside Mirume at any time.
             </p>
 
-            <!-- Three.js Camera Wheel Switcher: Shortcut Categories -->
-            <div class="cam-switcher cam-switcher--compact" id="dial-shortcuts">
-              <div class="cam-dial-unit">
-                <button type="button" class="dial-step-btn" data-dial-prev aria-label="Previous shortcut category">&lsaquo;</button>
-                <div class="dial-shell">
-                  <span class="dial-vernier" aria-hidden="true"></span>
-                  <div class="dial-canvas-mount" aria-label="Shortcut category dial"></div>
-                </div>
-                <button type="button" class="dial-step-btn" data-dial-next aria-label="Next shortcut category">&rsaquo;</button>
-                <div class="dial-meta-stack">
-                  <span class="dial-readout" data-dial-readout>01 / 05</span>
-                  <span class="dial-cue" data-i18n="dial.cue">Drag wheel</span>
-                </div>
-              </div>
-
+            <!-- Shortcut Category Tabs -->
+            <div class="cam-switcher cam-switcher--compact">
               <div class="strip-tabs" role="tablist" aria-label="Keyboard shortcut categories">
                 <button type="button" class="strip-tab" role="tab" aria-selected="true" data-shortcut-cat="culling">
                   <span class="idx">01</span><span data-i18n="shortcuts.cats.culling">Culling</span>
@@ -871,7 +819,7 @@
             </div>
             <div>
               <dt data-i18n="faq.q2">Where do my ratings and edits live?</dt>
-              <dd data-i18n="faq.a2">In a local SQLite library database, plus optional Lightroom-compatible .xmp sidecars next to your photos if you turn them on. Existing XMP metadata from other apps is preserved untouched.</dd>
+              <dd data-i18n="faq.a2">In a local SQLite library database, plus optional Lightroom-compatible .xmp sidecars next to your photos if you turn them on. Existing XMP metadata from other apps is preserved.</dd>
             </div>
             <div>
               <dt data-i18n="faq.q3">How does LOG video preview work without proxies?</dt>

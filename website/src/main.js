@@ -5,8 +5,8 @@ import { createCameraDial } from './dial.js';
 // ============================================================================
 // Ordered Keys & Static Screenshot Registry
 // ============================================================================
-const HERO_KEYS = ['compare', 'grid', 'color', 'looks', 'easy'];
-const DEVELOP_KEYS = ['color', 'exposure', 'easy', 'geometry', 'detail', 'portrait'];
+const HERO_KEYS = ['easy', 'compare', 'grid', 'color', 'looks'];
+const DEVELOP_KEYS = ['easy', 'color', 'exposure', 'geometry', 'detail', 'portrait'];
 const WORKSPACE_KEYS = ['splits', 'tabs', 'multi', 'focus'];
 const SHORTCUT_KEYS = ['culling', 'editing', 'video', 'tabs', 'grid'];
 
@@ -97,8 +97,8 @@ const ZONE_META = [
 // State & Three.js Camera Dial Instances
 // ============================================================================
 let currentLang = detectInitialLang();
-let activeHeroView = 'compare';
-let activeDevelopTab = 'color';
+let activeHeroView = 'easy';
+let activeDevelopTab = 'easy';
 let activeWorkspaceView = 'splits';
 let activeShortcutCat = 'culling';
 let activeZone = 5;
@@ -106,7 +106,6 @@ let activeZone = 5;
 let heroDial = null;
 let developDial = null;
 let workspaceDial = null;
-let shortcutsDial = null;
 
 function detectInitialLang() {
   try {
@@ -127,38 +126,120 @@ function t(path) {
 }
 
 // ============================================================================
-// Smooth Image Swap Helper
+// Smooth Directional Image Swap Helper
 // ============================================================================
-function swapFrameImage(frameEl, imgEl, { src, alt, title }) {
+const prefersReducedMotion = () =>
+  window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+function swapFrameImage(frameEl, imgEl, { src, alt, title, direction = 0 }) {
   if (!frameEl || !imgEl) return;
   if (title) frameEl.dataset.lightboxTitle = title;
   frameEl.dataset.lightboxSrc = src;
   frameEl.dataset.lightboxCaption = alt;
 
-  if (imgEl.getAttribute('src') === src) {
+  if (imgEl.getAttribute('src') === src && !frameEl.querySelector('.shot-incoming')) {
     imgEl.alt = alt;
     return;
   }
 
-  frameEl.classList.add('is-switching');
-  const preload = new Image();
-  preload.onload = () => {
-    imgEl.src = src;
-    imgEl.alt = alt;
-    requestAnimationFrame(() => frameEl.classList.remove('is-switching'));
+  const token = (frameEl._swapToken = (frameEl._swapToken || 0) + 1);
+  const animateSlide = direction !== 0 && !prefersReducedMotion();
+  const enterShift = direction > 0 ? '38%' : '-38%';
+  const exitShift = direction > 0 ? '-18%' : '18%';
+
+  const incoming = new Image();
+  incoming.className = 'shot-incoming';
+  incoming.alt = alt;
+  incoming.decoding = 'async';
+  incoming.src = src;
+
+  const ready =
+    typeof incoming.decode === 'function'
+      ? incoming.decode().catch(() => {})
+      : new Promise((resolve) => {
+          if (incoming.complete) resolve();
+          else {
+            incoming.onload = resolve;
+            incoming.onerror = resolve;
+          }
+        });
+
+  ready.then(() => {
+    if (frameEl._swapToken !== token) return;
+
+    // Clean up any previous in-flight overlay or exit animation
+    frameEl.querySelectorAll('.shot-incoming').forEach((el) => el.remove());
+    imgEl._exitAnim?.cancel();
+    imgEl.style.setProperty('--dial-shift', '0px');
+
+    if (!animateSlide || typeof incoming.animate !== 'function') {
+      imgEl.src = src;
+      imgEl.alt = alt;
+      return;
+    }
+
+    // Place fully decoded incoming image above the current image (zero dark flash)
+    const hint = frameEl.querySelector('.shot-hint');
+    if (hint) frameEl.insertBefore(incoming, hint);
+    else frameEl.appendChild(incoming);
+
+    const timing = {
+      duration: 340,
+      easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      fill: 'forwards',
+    };
+
+    imgEl._exitAnim = imgEl.animate(
+      [
+        { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
+        { transform: `translate3d(${exitShift}, 0, 0) scale(0.985)`, opacity: 0.35 },
+      ],
+      timing
+    );
+
+    const anim = incoming.animate(
+      [
+        { transform: `translate3d(${enterShift}, 0, 0)`, opacity: 0.25 },
+        { transform: 'translate3d(0, 0, 0)', opacity: 1 },
+      ],
+      timing
+    );
+
+    anim.onfinish = () => {
+      if (frameEl._swapToken !== token) {
+        incoming.remove();
+        return;
+      }
+      imgEl.src = src;
+      imgEl.alt = alt;
+      imgEl._exitAnim?.cancel();
+      incoming.remove();
+    };
+  });
+}
+
+function bindDialImageParallax(imgId) {
+  return (offset, dragging) => {
+    if (prefersReducedMotion()) return;
+    const img = document.getElementById(imgId);
+    if (!img) return;
+    if (!dragging) {
+      img.style.setProperty('--dial-shift', '0px');
+      return;
+    }
+    const clamped = Math.max(-0.6, Math.min(0.6, offset));
+    const px = Math.abs(clamped) < 0.006 ? 0 : clamped * 72;
+    img.style.setProperty('--dial-shift', `${px.toFixed(1)}px`);
   };
-  preload.onerror = () => {
-    imgEl.src = src;
-    imgEl.alt = alt;
-    frameEl.classList.remove('is-switching');
-  };
-  preload.src = src;
 }
 
 // ============================================================================
 // Renderers (Hero, Develop, Workspace, Zone System, Shortcuts)
 // ============================================================================
 function renderHeroView(key, { syncDial = true } = {}) {
+  const prevIdx = HERO_KEYS.indexOf(activeHeroView);
+  const nextIdx = HERO_KEYS.indexOf(key);
+  const direction = Math.sign(nextIdx - prevIdx);
   activeHeroView = key;
   const frame = document.getElementById('hero-stage-frame');
   const img = document.getElementById('hero-stage-img');
@@ -167,7 +248,7 @@ function renderHeroView(key, { syncDial = true } = {}) {
   const copy = t(`hero.views.${key}`);
   if (!media || !copy) return;
 
-  swapFrameImage(frame, img, { src: media.src, alt: media.alt, title: copy.title });
+  swapFrameImage(frame, img, { src: media.src, alt: media.alt, title: copy.title, direction });
   if (caption) caption.innerHTML = copy.caption;
 
   document.querySelectorAll('[data-hero-view]').forEach((btn) => {
@@ -180,10 +261,14 @@ function renderHeroView(key, { syncDial = true } = {}) {
 }
 
 function renderDevelopTab(key, { syncDial = true } = {}) {
+  const prevIdx = DEVELOP_KEYS.indexOf(activeDevelopTab);
+  const nextIdx = DEVELOP_KEYS.indexOf(key);
+  const direction = Math.sign(nextIdx - prevIdx);
   activeDevelopTab = key;
   const frame = document.getElementById('develop-stage-frame');
   const img = document.getElementById('develop-stage-img');
   const titleEl = document.getElementById('develop-title');
+  const summaryEl = document.getElementById('develop-dial-summary');
   const chipsEl = document.getElementById('develop-chips');
   const pipelineEl = document.getElementById('develop-pipeline-tag');
   const bulletsEl = document.getElementById('develop-bullets');
@@ -192,8 +277,9 @@ function renderDevelopTab(key, { syncDial = true } = {}) {
   const data = t(`develop.panels.${key}`);
   if (!media || !data) return;
 
-  swapFrameImage(frame, img, { src: media.src, alt: media.alt, title: data.title });
+  swapFrameImage(frame, img, { src: media.src, alt: media.alt, title: data.title, direction });
   if (titleEl) titleEl.textContent = data.title;
+  if (summaryEl) summaryEl.textContent = data.summary || '';
   if (chipsEl) chipsEl.textContent = data.chips;
   if (pipelineEl) pipelineEl.textContent = data.pipeline;
   if (bulletsEl) {
@@ -212,10 +298,14 @@ function renderDevelopTab(key, { syncDial = true } = {}) {
 }
 
 function renderWorkspaceView(key, { syncDial = true } = {}) {
+  const prevIdx = WORKSPACE_KEYS.indexOf(activeWorkspaceView);
+  const nextIdx = WORKSPACE_KEYS.indexOf(key);
+  const direction = Math.sign(nextIdx - prevIdx);
   activeWorkspaceView = key;
   const frame = document.getElementById('workspace-stage-frame');
   const img = document.getElementById('workspace-stage-img');
   const titleEl = document.getElementById('workspace-title');
+  const summaryEl = document.getElementById('workspace-dial-summary');
   const chipsEl = document.getElementById('workspace-chips');
   const tagEl = document.getElementById('workspace-shortcut-tag');
   const bulletsEl = document.getElementById('workspace-bullets');
@@ -223,13 +313,14 @@ function renderWorkspaceView(key, { syncDial = true } = {}) {
   const data = t(`workspace.panels.${key}`);
   if (!media || !data) return;
 
-  swapFrameImage(frame, img, { src: media.src, alt: media.alt, title: data.title });
+  swapFrameImage(frame, img, { src: media.src, alt: media.alt, title: data.title, direction });
 
   document.querySelectorAll('[data-ws-view]').forEach((btn) => {
     btn.setAttribute('aria-selected', String(btn.dataset.wsView === key));
   });
 
   if (titleEl) titleEl.textContent = data.title;
+  if (summaryEl) summaryEl.textContent = data.summary || '';
   if (chipsEl) chipsEl.textContent = data.chips;
   if (tagEl) tagEl.textContent = data.tag;
   if (bulletsEl) {
@@ -278,7 +369,7 @@ function initZoneSystem() {
   renderZoneReadout(activeZone);
 }
 
-function renderShortcuts(cat, { syncDial = true } = {}) {
+function renderShortcuts(cat) {
   activeShortcutCat = cat;
   const grid = document.getElementById('shortcuts-grid');
   const list = t(`shortcuts.items.${cat}`) || [];
@@ -304,10 +395,6 @@ function renderShortcuts(cat, { syncDial = true } = {}) {
   document.querySelectorAll('[data-shortcut-cat]').forEach((btn) => {
     btn.setAttribute('aria-selected', String(btn.dataset.shortcutCat === cat));
   });
-
-  if (syncDial && shortcutsDial) {
-    shortcutsDial.setIndex(SHORTCUT_KEYS.indexOf(cat));
-  }
 }
 
 // ============================================================================
@@ -346,7 +433,7 @@ function applyLanguage(lang) {
   renderDevelopTab(activeDevelopTab, { syncDial: false });
   renderWorkspaceView(activeWorkspaceView, { syncDial: false });
   renderZoneReadout(activeZone);
-  renderShortcuts(activeShortcutCat, { syncDial: false });
+  renderShortcuts(activeShortcutCat);
 }
 
 // ============================================================================
@@ -379,6 +466,7 @@ function initLightbox() {
 
   document.querySelectorAll('.js-zoomable').forEach((el) => {
     el.addEventListener('click', () => {
+      if (el.dataset.justSwiped === '1') return;
       const img = el.querySelector('img');
       const src = el.dataset.lightboxSrc || img?.getAttribute('src');
       const title = el.dataset.lightboxTitle || img?.getAttribute('title') || 'Mirume';
@@ -455,33 +543,50 @@ function initReveals() {
 // Boot
 // ============================================================================
 document.addEventListener('DOMContentLoaded', () => {
-  // Initialize Three.js camera command wheels for every switchable section
+  // Initialize full-width SVG camera mode dials for visual showcases
   heroDial = createCameraDial({
     container: document.getElementById('dial-hero'),
-    count: HERO_KEYS.length,
+    swipeTarget: document.getElementById('hero-stage-frame'),
+    ariaLabel: 'Mirume workspace views',
+    items: HERO_KEYS.map((key) => ({
+      key,
+      icon: key,
+      labelI18n: `hero.tabs.${key}`,
+      label: t(`hero.tabs.${key}`),
+    })),
     initialIndex: 0,
     onChange: (idx) => renderHeroView(HERO_KEYS[idx], { syncDial: false }),
+    onProgress: bindDialImageParallax('hero-stage-img'),
   });
 
   developDial = createCameraDial({
     container: document.getElementById('dial-develop'),
-    count: DEVELOP_KEYS.length,
+    swipeTarget: document.getElementById('develop-stage-frame'),
+    ariaLabel: 'Develop workspaces',
+    items: DEVELOP_KEYS.map((key) => ({
+      key,
+      icon: key,
+      labelI18n: `develop.tabs.${key}`,
+      label: t(`develop.tabs.${key}`),
+    })),
     initialIndex: 0,
     onChange: (idx) => renderDevelopTab(DEVELOP_KEYS[idx], { syncDial: false }),
+    onProgress: bindDialImageParallax('develop-stage-img'),
   });
 
   workspaceDial = createCameraDial({
     container: document.getElementById('dial-workspace'),
-    count: WORKSPACE_KEYS.length,
+    swipeTarget: document.getElementById('workspace-stage-frame'),
+    ariaLabel: 'Workspace layouts',
+    items: WORKSPACE_KEYS.map((key) => ({
+      key,
+      icon: key,
+      labelI18n: `workspace.tabs.${key}`,
+      label: t(`workspace.tabs.${key}`),
+    })),
     initialIndex: 0,
     onChange: (idx) => renderWorkspaceView(WORKSPACE_KEYS[idx], { syncDial: false }),
-  });
-
-  shortcutsDial = createCameraDial({
-    container: document.getElementById('dial-shortcuts'),
-    count: SHORTCUT_KEYS.length,
-    initialIndex: 0,
-    onChange: (idx) => renderShortcuts(SHORTCUT_KEYS[idx], { syncDial: false }),
+    onProgress: bindDialImageParallax('workspace-stage-img'),
   });
 
   document.querySelectorAll('[data-lang]').forEach((btn) => {

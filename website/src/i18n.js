@@ -5,7 +5,7 @@ export const COPY = {
     meta: {
       title: 'Mirume — RAW & Video Darkroom for macOS',
       description:
-        'A fast, non-destructive RAW and video darkroom for Mac. Cull huge libraries, grade with real film stocks, and view LOG video naturally — without touching your originals.',
+        'A fast, non-destructive RAW and video darkroom for Mac. Cull huge libraries, grade with real film stocks, and view LOG video naturally — your source files are never overwritten.',
     },
     nav: {
       skip: 'Skip to content',
@@ -19,7 +19,7 @@ export const COPY = {
       faq: 'FAQ',
     },
     dial: {
-      cue: 'Drag wheel',
+      cue: 'Click an icon or drag the dial',
     },
     shot: {
       zoom: 'Inspect full resolution',
@@ -30,8 +30,8 @@ export const COPY = {
     hero: {
       subtitle: 'Mirume — RAW & Video Darkroom',
       stamp: 'macOS · Free & Open Source',
-      title: 'Your frames. Your darkroom.<br /><span class="serif-i">Nothing touched.</span>',
-      lede: 'A fast Mac darkroom for RAW photos and LOG video. Open any folder, cull without waiting, and grade with real film stocks — completely non-destructive.',
+      title: 'Your frames. Your darkroom.<br /><span class="serif-i">Fast, flexible, non-destructive.</span>',
+      lede: 'Open any folder of RAW photos and LOG video, cull without waiting, and grade with real film stocks — right on your Mac, with zero catalog lock-in.',
       ctaGithub: 'View on GitHub',
       ctaBuild: 'Build from source',
       tabs: {
@@ -75,7 +75,7 @@ export const COPY = {
       mediaTitle: 'RAW & LOG Video',
       media: 'Real-time color for stills and video',
       nondestructiveTitle: 'Non-destructive',
-      nondestructive: 'Originals stay untouched, no imports',
+      nondestructive: 'Original files never overwritten, no imports',
       immichTitle: 'Immich',
       immich: 'Optional albums & fast previews',
       licenseTitle: 'Free & Open',
@@ -83,10 +83,10 @@ export const COPY = {
       caption: 'Every screenshot on this page is the real macOS app',
     },
     statement:
-      '<b>A darkroom that stays out of your way.</b> No catalog lock-in, no subscriptions, no proxy files. Point Mirume at any folder or NAS, find the keepers, and grade stills and LOG video — your originals stay <span class="serif-i">untouched</span>.',
+      '<b>A darkroom that stays out of your way.</b> No catalog lock-in, no subscriptions, no proxy files. Point Mirume at any folder or NAS, find the keepers, and grade stills and LOG video — every edit stays <span class="serif-i">reversible</span>.',
     why: {
       originals: {
-        title: 'Originals stay untouched',
+        title: 'Originals are never overwritten',
         body: 'Mirume never modifies, renames, or writes inside your RAWs or videos. Every rating and edit lives separately, with optional .xmp sidecars.',
       },
       log: {
@@ -124,6 +124,8 @@ export const COPY = {
       panels: {
         color: {
           title: 'Precision color grading',
+          summary:
+            'Shape shadows, midtones, and highlights with 3-way color wheels, 8-band Color Editor, and B&W mixer.',
           pipeline: '3-WAY WHEELS · COLOR EDITOR · B&W',
           chips: 'Shadows / Midtones / Highlights · Skin Tone · Split Tone',
           bullets: [
@@ -135,6 +137,8 @@ export const COPY = {
         },
         exposure: {
           title: 'Exposure, tone & local masks',
+          summary:
+            'Balance tone, HDR highlights, and curves — plus non-destructive brush, gradient, and AI subject masks.',
           pipeline: 'TONE & HDR · LAYERS · SMART MASKS',
           chips: 'White Balance · Curves · Brush & Gradients · AI Masks',
           bullets: [
@@ -146,6 +150,8 @@ export const COPY = {
         },
         easy: {
           title: 'Easy Mode — speed without compromise',
+          summary:
+            'One-click Auto Light, film stocks, and essential sliders in one quiet column when you want to finish fast.',
           pipeline: 'ESSENTIALS IN ONE COLUMN · FULL DARKROOM',
           chips: 'Auto Light · Auto WB · 20 Film Stocks · Undo History',
           bullets: [
@@ -157,6 +163,8 @@ export const COPY = {
         },
         geometry: {
           title: 'Crop, optics & straight lines',
+          summary:
+            'Level horizons in one click, straighten buildings with Keystone Guides, and correct lens distortion.',
           pipeline: 'CROP · KEYSTONE GUIDES · LENS CORRECTION',
           chips: 'Auto Horizon · Keystone Guides · Distortion & Fringing',
           bullets: [
@@ -168,6 +176,8 @@ export const COPY = {
         },
         detail: {
           title: 'Sharpness, noise & film grain',
+          summary:
+            'Dial in natural sharpening, clean high-ISO noise reduction, and organic Fine, Silver, or Soft film grain.',
           pipeline: 'SHARPEN · NOISE REDUCTION · FILM GRAIN',
           chips: 'Halo Control · Fine / Silver / Soft Grain · Focus Peaking (P)',
           bullets: [
@@ -179,6 +189,8 @@ export const COPY = {
         },
         portrait: {
           title: 'Portrait retouch & clean heal',
+          summary:
+            'Detect faces locally on your Mac and clean up dust or blemishes on non-destructive Heal & Clone layers.',
           pipeline: 'FACE DETECTION · HEAL & CLONE · 100% LOCAL',
           chips: 'Find Faces · Heal & Clone · Natural Skin Texture',
           bullets: [
@@ -231,6 +243,7 @@ export const COPY = {
       panels: {
         splits: {
           title: 'Contact sheet and darkroom side by side',
+          summary: 'Keep your contact sheet on the left and a full-height live RAW darkroom on the right.',
           tag: '⌘\\ SPLIT RIGHT · ⇧⌘\\ SPLIT DOWN',
           chips: '⌘\\ Split Right · ⇧⌘\\ Split Down · ⌥⌘ Arrows',
           bullets: [
@@ -242,6 +255,8 @@ export const COPY = {
         },
         tabs: {
           title: 'Multi-tab layouts inside any pane',
+          summary:
+            'Combine multiple tabbed grids and comparison viewers in one window — each with its own zoom and filters.',
           tag: '⌘T NEW TAB · ⌃TAB CYCLE · ⌘1–9 JUMP',
           chips: '3-Pane Layouts · Per-Tab Zoom · Reopen Tab (⇧⌘T)',
           bullets: [
@@ -253,6 +268,8 @@ export const COPY = {
         },
         multi: {
           title: 'Multiple windows & separate projects',
+          summary:
+            'Spread windows across displays for dual-monitor grading, with live sync of every rating and edit.',
           tag: '⌘N NEW WINDOW · ⇧⌘N NEW PROJECT',
           chips: 'Dual-Display Grading · Separate Windows · Session Restore',
           bullets: [
@@ -264,6 +281,8 @@ export const COPY = {
         },
         focus: {
           title: 'Full-window Focus mode with filmstrip',
+          summary:
+            'Press ⇧F to expand the active photo across the full window with a quiet filmstrip, without losing your layout.',
           tag: '⇧F FOCUS MODE · F FULL SCREEN',
           chips: 'Unobstructed View · Filmstrip · Preserves Your Layout',
           bullets: [
@@ -285,7 +304,7 @@ export const COPY = {
       },
       immich: {
         title: 'Native Immich support',
-        body: 'Connect your self-hosted Immich server to browse albums, load fast previews over slow NAS connections, and automatically stack finished edits back into your timeline while originals stay untouched.',
+        body: 'Connect your self-hosted Immich server to browse albums, load fast previews over slow NAS connections, and automatically stack finished edits alongside your originals in the timeline.',
         meta: 'Immich Albums · Fast remote previews · Auto render & stack',
       },
       ingest: {
@@ -412,7 +431,7 @@ export const COPY = {
       q1: 'Does Mirume ever modify my RAW or video files?',
       a1: 'No. Source media is opened read-only — Mirume never embeds metadata, renames files, or writes proxies beside your originals. Automated tests verify that source files remain completely unchanged after every session.',
       q2: 'Where do my ratings and edits live?',
-      a2: 'In a local SQLite library database, plus optional Lightroom-compatible .xmp sidecars next to your photos if you turn them on. Existing XMP metadata from other apps is preserved untouched.',
+      a2: 'In a local SQLite library database, plus optional Lightroom-compatible .xmp sidecars next to your photos if you turn them on. Existing XMP metadata from other apps is preserved.',
       q3: 'How does LOG video preview work without proxies?',
       a3: 'Mirume detects common camera LOG profiles automatically and applies a real-time GPU Rec.709 transform on screen. Nothing is re-encoded unless you export a graded still or clip to HEVC or ProRes 422.',
       q4: 'Do I need Immich to use Mirume?',
@@ -441,7 +460,7 @@ export const COPY = {
     meta: {
       title: 'Mirume — RAW- & Video-Dunkelkammer für macOS',
       description:
-        'Eine schnelle, nicht-destruktive RAW- und Video-Dunkelkammer für den Mac. Große Archive sichten, mit echten Filmlooks entwickeln und LOG-Video natürlich ansehen — Originale bleiben unberührt.',
+        'Eine schnelle, nicht-destruktive RAW- und Video-Dunkelkammer für den Mac. Große Archive sichten, mit echten Filmlooks entwickeln und LOG-Video natürlich ansehen — ohne deine Originaldateien zu überschreiben.',
     },
     nav: {
       skip: 'Zum Inhalt springen',
@@ -455,7 +474,7 @@ export const COPY = {
       faq: 'Fragen',
     },
     dial: {
-      cue: 'Rad drehen',
+      cue: 'Icon klicken oder Rad drehen',
     },
     shot: {
       zoom: 'In voller Auflösung ansehen',
@@ -466,8 +485,8 @@ export const COPY = {
     hero: {
       subtitle: 'Mirume — RAW- & Video-Dunkelkammer',
       stamp: 'macOS · Kostenlos & Open Source',
-      title: 'Deine Bilder. Deine Dunkelkammer.<br /><span class="serif-i">Nichts angetastet.</span>',
-      lede: 'Eine schnelle Mac-Dunkelkammer für RAW-Fotos und LOG-Video. Ordner öffnen, sofort sichten und mit echten Filmlooks entwickeln — vollständig nicht-destruktiv.',
+      title: 'Deine Bilder. Deine Dunkelkammer.<br /><span class="serif-i">Schnell, flexibel, nicht-destruktiv.</span>',
+      lede: 'Öffne beliebige Ordner mit RAW-Fotos und LOG-Video, sichte ohne Wartezeit und entwickle mit echten Filmlooks — direkt auf dem Mac, ganz ohne Katalog-Zwang.',
       ctaGithub: 'Auf GitHub ansehen',
       ctaBuild: 'Selbst bauen',
       tabs: {
@@ -511,7 +530,7 @@ export const COPY = {
       mediaTitle: 'RAW & LOG-Video',
       media: 'Echtzeit-Farbe für Fotos und Video',
       nondestructiveTitle: 'Nicht-destruktiv',
-      nondestructive: 'Originale bleiben unberührt, kein Import',
+      nondestructive: 'Originaldateien unverändert, kein Import',
       immichTitle: 'Immich',
       immich: 'Optionale Alben & schnelle Vorschauen',
       licenseTitle: 'Frei & Open Source',
@@ -519,10 +538,10 @@ export const COPY = {
       caption: 'Jeder Screenshot auf dieser Seite zeigt die echte macOS-App',
     },
     statement:
-      '<b>Eine Dunkelkammer, die dir nicht im Weg steht.</b> Kein Katalog-Zwang, kein Abo, keine Proxy-Dateien. Zeige Mirume einen Ordner oder ein NAS, finde die besten Bilder und entwickle Fotos wie LOG-Video — deine Originale bleiben <span class="serif-i">unberührt</span>.',
+      '<b>Eine Dunkelkammer, die dir nicht im Weg steht.</b> Kein Katalog-Zwang, kein Abo, keine Proxy-Dateien. Zeige Mirume einen Ordner oder ein NAS, finde die besten Bilder und entwickle Fotos wie LOG-Video — jeder Schritt bleibt <span class="serif-i">umkehrbar</span>.',
     why: {
       originals: {
-        title: 'Originale bleiben unberührt',
+        title: 'Originale werden nie überschrieben',
         body: 'Mirume verändert, benennt oder beschreibt niemals deine RAWs oder Videos. Bewertungen und Bearbeitungen liegen getrennt — auf Wunsch auch als .xmp-Sidecar.',
       },
       log: {
@@ -560,6 +579,8 @@ export const COPY = {
       panels: {
         color: {
           title: 'Präzise Farbkorrektur',
+          summary:
+            'Forme Tiefen, Mitten und Lichter mit 3-Wege-Farbrädern, 8-Band-Farbeditor und Schwarzweiß-Mixer.',
           pipeline: '3-WEGE-RÄDER · FARBEDITOR · S/W',
           chips: 'Tiefen / Mitten / Lichter · Hauttöne · Teiltonung',
           bullets: [
@@ -571,6 +592,8 @@ export const COPY = {
         },
         exposure: {
           title: 'Belichtung, Tonwert & lokale Masken',
+          summary:
+            'Steuere Belichtung, HDR-Lichter und Kurven — plus nicht-destruktive Pinsel-, Verlaufs- und KI-Masken.',
           pipeline: 'TONWERT & HDR · EBENEN · KI-MASKEN',
           chips: 'Weißabgleich · Kurven · Pinsel & Verläufe · Motiv-Masken',
           bullets: [
@@ -582,6 +605,8 @@ export const COPY = {
         },
         easy: {
           title: 'Einfach-Modus — Tempo ohne Abstriche',
+          summary:
+            'Auto-Licht per Klick, Filmlooks und die wichtigsten Regler in einer ruhigen Spalte für schnelle Ergebnisse.',
           pipeline: 'WESENTLICHES IN EINER SPALTE · VOLLE DUNKELKAMMER',
           chips: 'Auto-Licht · Auto-WB · 20 Filmlooks · Verlauf',
           bullets: [
@@ -593,6 +618,8 @@ export const COPY = {
         },
         geometry: {
           title: 'Beschnitt, Optik & gerade Linien',
+          summary:
+            'Horizont mit einem Klick ausrichten, stürzende Linien per Keystone begradigen und Objektive korrigieren.',
           pipeline: 'BESCHNITT · KEYSTONE · OBJEKTIVKORREKTUR',
           chips: 'Auto-Horizont · Hilfslinien · Verzeichnung & Farbsäume',
           bullets: [
@@ -604,6 +631,8 @@ export const COPY = {
         },
         detail: {
           title: 'Schärfe, Rauschen & Filmkorn',
+          summary:
+            'Natürliche Schärfung, saubere High-ISO-Rauschreduzierung und organisches Fein-, Silber- oder Weichkorn.',
           pipeline: 'SCHÄRFEN · RAUSCHREDUZIERUNG · FILMKORN',
           chips: 'Halo-Schutz · Fein / Silber / Weich · Fokus-Peaking (P)',
           bullets: [
@@ -615,6 +644,8 @@ export const COPY = {
         },
         portrait: {
           title: 'Porträt-Retusche & sauberes Heilen',
+          summary:
+            'Lokale Gesichtserkennung auf dem Mac sowie nicht-destruktive Heil- und Kopierebenen mit echter Hautstruktur.',
           pipeline: 'GESICHTSERKENNUNG · HEILEN & KOPIEREN · 100 % LOKAL',
           chips: 'Gesichter finden · Heil- & Kopierebenen · Natürliche Haut',
           bullets: [
@@ -667,6 +698,7 @@ export const COPY = {
       panels: {
         splits: {
           title: 'Kontaktbogen & Dunkelkammer nebeneinander',
+          summary: 'Links durch den Kontaktbogen blättern, rechts direkt im vollen RAW-Viewer entwickeln.',
           tag: '⌘\\ RECHTS TEILEN · ⇧⌘\\ UNTEN TEILEN',
           chips: '⌘\\ Rechts teilen · ⇧⌘\\ Unten teilen · ⌥⌘ Pfeiltasten',
           bullets: [
@@ -678,6 +710,8 @@ export const COPY = {
         },
         tabs: {
           title: 'Mehrere Tabs in jedem Bereich',
+          summary:
+            'Kombiniere mehrere Tab-Übersichten und Vergleichs-Viewer in einem Fenster — jeweils mit eigenem Zoom und Filter.',
           tag: '⌘T NEUER TAB · ⌃TAB WECHSELN · ⌘1–9 SPRINGEN',
           chips: '3-Spalten-Layouts · Eigener Zoom · Tab wiederherstellen (⇧⌘T)',
           bullets: [
@@ -689,6 +723,8 @@ export const COPY = {
         },
         multi: {
           title: 'Mehrere Fenster & eigene Projekte',
+          summary:
+            'Verteile Fenster über mehrere Monitore — Bewertungen und Bearbeitungen bleiben überall live synchron.',
           tag: '⌘N NEUES FENSTER · ⇧⌘N NEUES PROJEKT',
           chips: 'Zwei-Monitor-Grading · Eigene Fenster · Sitzung wiederherstellen',
           bullets: [
@@ -700,6 +736,8 @@ export const COPY = {
         },
         focus: {
           title: 'Fokus-Modus im ganzen Fenster mit Filmstreifen',
+          summary:
+            'Mit ⇧F das aktuelle Bild ruhig über das gesamte Fenster legen — dein geteiltes Layout wartet darunter.',
           tag: '⇧F FOKUS-MODUS · F VOLLBILD',
           chips: 'Ungestörte Ansicht · Filmstreifen · Layout bleibt erhalten',
           bullets: [
@@ -721,7 +759,7 @@ export const COPY = {
       },
       immich: {
         title: 'Direkte Immich-Integration',
-        body: 'Verbinde deinen eigenen Immich-Server für Alben, schnelle Vorschauen über langsame NAS-Verbindungen und automatisches Zurückspielen fertiger Bearbeitungen als Stack — Originale bleiben unberührt.',
+        body: 'Verbinde deinen eigenen Immich-Server für Alben, schnelle Vorschauen über langsame NAS-Verbindungen und automatisches Zurückspielen fertiger Bearbeitungen als Stack — deine Originale bleiben dabei unverändert.',
         meta: 'Immich-Alben · Schnelle Vorschauen · Auto-Render & Stack',
       },
       ingest: {
@@ -848,7 +886,7 @@ export const COPY = {
       q1: 'Verändert Mirume jemals meine RAW- oder Videodateien?',
       a1: 'Nein. Quelldateien werden ausschließlich lesend geöffnet — Mirume bettet keine Metadaten ein, benennt nichts um und legt keine Proxies neben deine Originale. Automatisierte Tests prüfen nach jeder Sitzung, dass alle Quelldateien unverändert bleiben.',
       q2: 'Wo werden meine Bewertungen und Bearbeitungen gespeichert?',
-      a2: 'In einer lokalen SQLite-Datenbank sowie optional in Lightroom-kompatiblen .xmp-Sidecars neben den Bildern. Bestehende XMP-Metadaten anderer Programme bleiben unangetastet.',
+      a2: 'In einer lokalen SQLite-Datenbank sowie optional in Lightroom-kompatiblen .xmp-Sidecars neben den Bildern. Bestehende XMP-Metadaten anderer Programme bleiben erhalten.',
       q3: 'Wie funktioniert die LOG-Vorschau ohne Proxy-Dateien?',
       a3: 'Mirume erkennt gängige Kamera-LOG-Profile automatisch und wendet auf dem Bildschirm eine Echtzeit-Rec.709-GPU-Konvertierung an. Es wird nichts neu kodiert, solange du nicht ausdrücklich nach HEVC oder ProRes 422 exportierst.',
       q4: 'Brauche ich Immich für Mirume?',
