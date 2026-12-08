@@ -1,12 +1,35 @@
 #!/bin/sh
-# Packages build/Mirume.app into a signed, compressed drag-to-Applications DMG
-# at build/Mirume-arm64.dmg (and writes its SHA-256 checksum alongside).
+# Packages build/Mirume.app into a signed, notarized (when credentials are
+# present), compressed drag-to-Applications DMG at build/Mirume-arm64.dmg, and
+# writes its SHA-256 checksum alongside.
 #
-# Optional environment variables:
-#   NOTARY_PROFILE  Keychain profile name for `xcrun notarytool` (if set, the
-#                   DMG is submitted for Apple notarization and stapled).
+# Notarization credentials (read from the environment or a gitignored .env):
+#   APPLE_API_KEY + APPLE_API_KEY_ID + APPLE_API_ISSUER  App Store Connect API key (.p8)
+#   or NOTARY_PROFILE                                    Keychain profile for notarytool
 set -eu
 cd "$(dirname "$0")/.."
+
+# Load local .env without overriding variables already set in the environment.
+if [ -f .env ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ''|'#'*) continue ;;
+            *=*)
+                key="${line%%=*}"
+                val="${line#*=}"
+                # Strip optional surrounding single or double quotes.
+                val="${val#\"}"
+                val="${val%\"}"
+                val="${val#\'}"
+                val="${val%\'}"
+                eval "existing=\${${key}:-}"
+                if [ -z "$existing" ]; then
+                    export "${key}=${val}"
+                fi
+                ;;
+        esac
+    done < .env
+fi
 
 APP_PATH="build/Mirume.app"
 if [ ! -d "$APP_PATH" ]; then
@@ -15,12 +38,55 @@ fi
 
 codesign --verify --deep --strict "$APP_PATH"
 
+notary_mode=""
+if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+    notary_mode="api-key"
+elif [ -n "${NOTARY_PROFILE:-}" ]; then
+    notary_mode="profile"
+fi
+
+notarize_file() {
+    target="$1"
+    log_file="$STAGING/notary-result.json"
+    if [ "$notary_mode" = "api-key" ]; then
+        xcrun notarytool submit "$target" \
+            --key "$APPLE_API_KEY" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait \
+            --output-format json > "$log_file"
+    elif [ "$notary_mode" = "profile" ]; then
+        xcrun notarytool submit "$target" \
+            --keychain-profile "$NOTARY_PROFILE" \
+            --wait \
+            --output-format json > "$log_file"
+    fi
+    cat "$log_file"
+    if ! grep -q '"status":"Accepted"' "$log_file" && ! grep -q '"status": "Accepted"' "$log_file"; then
+        echo "Notarization failed for $target" >&2
+        exit 1
+    fi
+}
+
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist")"
 DMG_PATH="build/Mirume-arm64.dmg"
 SHA_PATH="${DMG_PATH}.sha256"
 
 STAGING="$(mktemp -d "${TMPDIR:-/tmp}/mirume-dmg.XXXXXX")"
 trap 'rm -rf "$STAGING"' EXIT
+
+# Notarize and staple the .app first so the bundle inside the DMG carries its
+# own stapled ticket even after the user drags it to /Applications and ejects.
+if [ -n "$notary_mode" ]; then
+    echo "==> Notarizing $APP_PATH ($notary_mode)"
+    APP_ZIP="$STAGING/Mirume.zip"
+    ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP"
+    notarize_file "$APP_ZIP"
+    rm -f "$APP_ZIP"
+    xcrun stapler staple "$APP_PATH"
+    xcrun stapler validate "$APP_PATH"
+    spctl -a -vvv -t exec "$APP_PATH"
+fi
 
 ditto "$APP_PATH" "$STAGING/Mirume.app"
 ln -s /Applications "$STAGING/Applications"
@@ -38,9 +104,12 @@ if security find-identity -v -p codesigning | grep -q "Developer ID Application"
     codesign --verify --verbose "$DMG_PATH"
 fi
 
-if [ -n "${NOTARY_PROFILE:-}" ]; then
-    xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+if [ -n "$notary_mode" ]; then
+    echo "==> Notarizing $DMG_PATH ($notary_mode)"
+    notarize_file "$DMG_PATH"
     xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
+    spctl --assess --type open --context context:primary-signature -vv "$DMG_PATH"
 fi
 
 (cd build && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$SHA_PATH")")

@@ -107,9 +107,13 @@ targets:
           MIRUME_DISPLAY_NAME: Mirume Debug
         Release:
           # Signed as it ships. No provisioning profile: nothing in the
-          # entitlements needs one.
+          # entitlements needs one. Disable base entitlement injection
+          # (get-task-allow) and require a secure timestamp so Release builds
+          # pass Apple notarization directly.
           CODE_SIGN_STYLE: Manual
           CODE_SIGN_IDENTITY: Developer ID Application
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+          OTHER_CODE_SIGN_FLAGS: "--timestamp"
           SWIFT_OPTIMIZATION_LEVEL: "-O"
           MIRUME_APP_COPY_DIR: $(SRCROOT)/../build
 

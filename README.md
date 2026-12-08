@@ -17,12 +17,7 @@ Website: [mirume.miniml.net](https://mirume.miniml.net)
 **[Download Mirume for macOS (Apple Silicon)](https://github.com/marcolaux/mirume/releases/latest/download/Mirume-arm64.dmg)** · [All Releases](https://github.com/marcolaux/mirume/releases)
 
 - **Requirements:** macOS 27.0+ on Apple Silicon (`arm64`)
-- **Install:** Open `Mirume-arm64.dmg` and drag **Mirume.app** into **Applications**.
-- **First launch:** Builds are signed with a Developer ID Application certificate (Hardened Runtime) and are not yet Apple-notarized. If macOS Gatekeeper blocks the first launch, open **System Settings → Privacy & Security** and click **Open Anyway**, or run:
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Mirume.app
-```
+- **Install:** Open `Mirume-arm64.dmg` and drag **Mirume.app** into **Applications**. Builds are Developer ID–signed and Apple-notarized.
 
 ## Building from Source
 
