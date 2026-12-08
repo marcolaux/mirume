@@ -1,6 +1,7 @@
 import './styles/site.css';
 import { COPY } from './i18n.js';
 import { createCameraDial } from './dial.js';
+import { initLayersDemo } from './layers-demo.js';
 
 // ============================================================================
 // Ordered Keys & Static Screenshot Registry
@@ -169,6 +170,7 @@ let cullImportedCount = null;
 let heroDial = null;
 let developDial = null;
 let workspaceDial = null;
+let layersDemo = null;
 
 function detectInitialLang() {
   try {
@@ -774,6 +776,7 @@ function applyLanguage(lang) {
   renderZoneReadout(activeZone);
   renderShortcuts(activeShortcutCat);
   renderCullDeck();
+  layersDemo?.rerender();
 }
 
 // ============================================================================
@@ -951,6 +954,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   initZoneSystem();
   initWorkflowDemo();
+  layersDemo = initLayersDemo(t);
   initLightbox();
   initCopyButton();
   initReveals();

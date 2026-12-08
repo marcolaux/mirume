@@ -1423,6 +1423,10 @@ code {
   background: var(--accent-fuji);
 }
 
+.emulsion-dot--plum {
+  background: var(--accent-plum);
+}
+
 .stock-items {
   list-style: none;
   margin: 0;
@@ -2175,6 +2179,548 @@ code {
   font-size: 0.68rem;
   letter-spacing: 0.03em;
   color: var(--muted);
+}
+
+/* ── Layers, Masks & AI Masks Interactive Darkroom Deck ──────────────────── */
+
+.layers-viewport {
+  touch-action: none;
+  cursor: default;
+}
+
+.layers-viewport.is-draggable {
+  cursor: grab;
+}
+
+.layers-viewport.is-draggable:active {
+  cursor: grabbing;
+}
+
+.layers-viewport.is-select,
+.layers-viewport.is-brush {
+  cursor: crosshair;
+}
+
+.layers-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.layers-handles {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.lh-guide {
+  stroke: rgba(242, 236, 227, 0.72);
+  stroke-width: 0.35;
+  vector-effect: non-scaling-stroke;
+}
+
+.lh-guide--dash {
+  stroke-dasharray: 2 1.6;
+  stroke: rgba(242, 236, 227, 0.45);
+}
+
+.lh-guide--mid {
+  stroke: rgba(235, 208, 155, 0.85);
+}
+
+.lh-axis {
+  stroke: rgba(216, 146, 90, 0.85);
+  stroke-width: 0.4;
+  stroke-dasharray: 1.4 1.2;
+}
+
+.lh-ring {
+  fill: none;
+  stroke: rgba(235, 208, 155, 0.82);
+  stroke-width: 0.38;
+  stroke-dasharray: 1.8 1.4;
+}
+
+.lh-ring--inner {
+  stroke: rgba(242, 236, 227, 0.38);
+  stroke-dasharray: none;
+}
+
+.lh-pin {
+  fill: rgba(14, 12, 11, 0.88);
+  stroke: var(--accent-sun);
+  stroke-width: 0.5;
+}
+
+.lh-pin--cp {
+  fill: var(--accent);
+  stroke: var(--heading);
+}
+
+.lh-seed circle {
+  fill: rgba(12, 11, 10, 0.86);
+  stroke-width: 0.5;
+}
+
+.lh-seed line {
+  stroke-width: 0.55;
+  stroke-linecap: round;
+}
+
+.lh-seed--inc circle,
+.lh-seed--inc line {
+  stroke: var(--accent-fuji);
+}
+
+.lh-seed--exc circle,
+.lh-seed--exc line {
+  stroke: var(--accent-rose);
+}
+
+.layers-hud-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  pointer-events: auto;
+}
+
+.cull-pill--rendition.is-rubylith {
+  border-color: color-mix(in oklab, #e43a46 62%, transparent);
+  background: color-mix(in oklab, #e43a46 22%, color-mix(in oklab, var(--ground) 84%, transparent));
+}
+
+.cull-pill--rendition.is-rubylith .cull-rendition-dot {
+  background: #f0525e;
+  box-shadow: 0 0 9px rgba(240, 82, 94, 0.85);
+}
+
+.layers-hint-pill {
+  max-width: 72%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Right inspector panel (Mirume Layers & Masks) */
+.layers-panel {
+  gap: 0.85rem;
+}
+
+.lp-palette {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0.3rem;
+  padding: 0.32rem;
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--ground) 70%, var(--paper));
+  border: 1px solid var(--hairline);
+}
+
+.lp-tool {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.22rem;
+  padding: 0.42rem 0.2rem;
+  border-radius: 6px;
+  color: var(--muted);
+  border: 1px solid transparent;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.lp-tool svg {
+  width: 15px;
+  height: 15px;
+}
+
+.lp-tool-label {
+  font-family: var(--font-mono);
+  font-size: 0.58rem;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.lp-tool:hover {
+  color: var(--heading);
+  background: var(--fill-hover);
+}
+
+.lp-tool.is-active {
+  color: var(--heading);
+  background: color-mix(in oklab, var(--accent-plum) 20%, var(--card));
+  border-color: color-mix(in oklab, var(--accent-plum) 48%, transparent);
+}
+
+.lp-select-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.35rem 0.45rem;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--accent-plum) 9%, var(--background));
+  border: 1px solid color-mix(in oklab, var(--accent-plum) 30%, transparent);
+}
+
+.lp-select-bar[hidden] {
+  display: none;
+}
+
+.lp-select-seg {
+  display: inline-flex;
+  gap: 0.25rem;
+}
+
+.lp-seg-btn {
+  padding: 0.22rem 0.58rem;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--muted);
+  border: 1px solid transparent;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.lp-seg-btn:hover {
+  color: var(--heading);
+}
+
+.lp-seg-btn.is-active {
+  color: var(--heading);
+  background: var(--fill-active);
+  border-color: var(--hairline-strong);
+}
+
+#layers-sel-inc.is-active {
+  border-color: color-mix(in oklab, var(--accent-fuji) 52%, transparent);
+  color: var(--accent-fuji);
+}
+
+#layers-sel-exc.is-active {
+  border-color: color-mix(in oklab, var(--accent-rose) 55%, transparent);
+  color: var(--accent-rose);
+}
+
+.lp-reset-btn {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  color: var(--muted);
+  padding: 0.2rem 0.48rem;
+  border-radius: 5px;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.lp-reset-btn:hover {
+  color: var(--heading);
+  background: var(--fill-hover);
+}
+
+/* Layer Stack Outline */
+.lp-outline {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+  padding: 0.4rem;
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--ground) 72%, var(--paper));
+  border: 1px solid var(--hairline);
+}
+
+.lp-layer-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.lp-layer-group.is-disabled .lp-layer-name,
+.lp-layer-group.is-disabled .lp-layer-op {
+  opacity: 0.48;
+}
+
+.lp-layer-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.42rem 0.55rem;
+  border-radius: 6px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.lp-layer-row:hover {
+  background: var(--fill-hover);
+}
+
+.lp-layer-row.is-selected {
+  background: color-mix(in oklab, var(--accent-plum) 18%, var(--card));
+  border-color: color-mix(in oklab, var(--accent-plum) 42%, transparent);
+}
+
+.lp-layer-row--base {
+  margin-top: 0.15rem;
+  padding-top: 0.48rem;
+  border-top: 1px solid var(--hairline);
+  border-radius: 0 0 6px 6px;
+}
+
+.lp-layer-row--base.is-selected {
+  border-radius: 6px;
+  border-top-color: color-mix(in oklab, var(--accent-plum) 42%, transparent);
+}
+
+.lp-eye-btn,
+.lp-base-icon {
+  width: 1.25rem;
+  height: 1.25rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  flex-shrink: 0;
+  border-radius: 4px;
+}
+
+.lp-eye-btn.is-on {
+  color: var(--heading);
+}
+
+.lp-eye-btn:hover {
+  background: var(--fill-active);
+}
+
+.lp-eye-btn svg,
+.lp-base-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.lp-layer-name {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--heading);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.lp-layer-tag {
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 0.1rem 0.36rem;
+  border-radius: 4px;
+  border: 1px solid var(--hairline);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.lp-layer-tag--ai {
+  color: var(--accent-sun);
+  border-color: color-mix(in oklab, var(--accent) 42%, transparent);
+  background: color-mix(in oklab, var(--accent) 12%, transparent);
+}
+
+.lp-layer-tag--local {
+  color: var(--accent-fuji);
+  border-color: color-mix(in oklab, var(--accent-fuji) 40%, transparent);
+  background: color-mix(in oklab, var(--accent-fuji) 11%, transparent);
+}
+
+.lp-layer-tag--range {
+  color: var(--accent-cyan);
+  border-color: color-mix(in oklab, var(--accent-cyan) 42%, transparent);
+  background: color-mix(in oklab, var(--accent-cyan) 12%, transparent);
+}
+
+.lp-layer-op {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 2.3rem;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.lp-mask-children {
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+  padding-left: 1.35rem;
+}
+
+.lp-mask-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.3rem 0.48rem;
+  border-radius: 5px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.lp-mask-row:hover {
+  background: var(--fill-hover);
+}
+
+.lp-mask-row.is-selected {
+  background: color-mix(in oklab, var(--accent) 11%, var(--card));
+  border-color: color-mix(in oklab, var(--accent) 36%, transparent);
+}
+
+.lp-mask-icon {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.lp-mask-row.is-selected .lp-mask-icon {
+  color: var(--accent-sun);
+}
+
+.lp-mask-name {
+  font-size: 0.76rem;
+  color: var(--paragraph);
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lp-mask-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.lp-mode-static {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  padding-inline: 0.25rem;
+}
+
+.lp-mode-btn {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.03em;
+  padding: 0.12rem 0.42rem;
+  border-radius: 4px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--btn-fill);
+  color: var(--paragraph);
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.lp-mode-btn.is-int,
+.lp-mode-btn.is-sub {
+  color: var(--accent-sun);
+  border-color: color-mix(in oklab, var(--accent) 46%, transparent);
+  background: color-mix(in oklab, var(--accent) 14%, transparent);
+}
+
+.lp-mode-btn:hover {
+  background: var(--fill-active);
+}
+
+.lp-icon-btn {
+  width: 1.35rem;
+  height: 1.35rem;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.78rem;
+  color: var(--muted);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.lp-icon-btn:hover {
+  color: var(--heading);
+  background: var(--fill-active);
+}
+
+.lp-icon-btn.is-on {
+  color: var(--accent-sun);
+  background: color-mix(in oklab, var(--accent) 18%, transparent);
+}
+
+/* Opacity & Feather Sliders */
+.lp-sliders {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--background) 78%, transparent);
+  border: 1px solid var(--hairline);
+}
+
+.lp-slider-row {
+  display: grid;
+  grid-template-columns: 4.5rem 1fr 2.6rem;
+  align-items: center;
+  gap: 0.65rem;
+  font-size: 0.76rem;
+  color: var(--paragraph);
+}
+
+.lp-slider-label {
+  color: var(--muted);
+}
+
+.lp-slider-val {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--heading);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.lp-range {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.lp-range:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.lp-adj-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--hairline);
+}
+
+.lp-adj-summary {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  line-height: 1.5;
+  color: var(--paragraph);
+}
+
+.mask-catalog {
+  margin-top: clamp(2rem, 4vw, 3rem);
 }
 
 /* ── Workflow Vignettes (hypha TogetherSection 3-column rhythm) ──────────── */

@@ -52,6 +52,7 @@
           <a href="#workflow" data-i18n="nav.workflow">Workflow</a>
           <a href="#library" data-i18n="nav.library">Library</a>
           <a href="#develop" data-i18n="nav.develop">Develop</a>
+          <a href="#layers" data-i18n="nav.layers">Layers</a>
           <a href="#film" data-i18n="nav.film">Film</a>
           <a href="#workspace" data-i18n="nav.workspace">Workspace</a>
           <a href="#shortcuts" data-i18n="nav.shortcuts">Shortcuts</a>
@@ -682,7 +683,251 @@
       </section>
 
       <!-- ==================================================================
-           04 — Film Stocks & Fine-Art Monochrome
+           04 — Layers, Masks & On-Device AI Masks
+           ================================================================== -->
+      <section id="layers" class="feat layers-sec">
+        <hr class="rule" />
+        <div class="wrap feat-head">
+          <div>
+            <p class="eyebrow" data-i18n="layers.eyebrow">04 — Layers &amp; Masks</p>
+            <h2 class="feat-title" data-i18n-html="layers.title">
+              Local control, <span class="serif-i">composited</span> with precision.
+            </h2>
+          </div>
+          <div class="feat-body">
+            <p class="lede" data-i18n="layers.lede">
+              Shape light and color only where the frame needs it. Stack non-destructive adjustment and retouch layers, combine masks with Add, Subtract, and Intersect, or isolate subjects in one click with on-device Apple Vision.
+            </p>
+          </div>
+        </div>
+
+        <!-- Three-Pillar Layers / Masks / AI Masks Architecture -->
+        <div class="wrap">
+          <ol class="wf-steps">
+            <!-- Pillar 01: Layers -->
+            <li class="wf-step reveal">
+              <div class="wf-step-head">
+                <span class="eyebrow" data-i18n="layers.p1.kicker">01 · Layers</span>
+              </div>
+              <svg class="wf-art" viewBox="0 0 240 120" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round">
+                <!-- Base Image Layer plate -->
+                <polygon points="36,88 120,66 204,88 120,110" opacity="0.5" />
+                <!-- Middle Retouch / Adjustment Layer -->
+                <polygon points="36,64 120,42 204,64 120,86" opacity="0.82" />
+                <!-- Top Active Masked Layer -->
+                <polygon points="36,40 120,18 204,40 120,62" stroke="var(--accent)" />
+                <ellipse cx="120" cy="40" rx="34" ry="10" stroke="var(--accent)" stroke-dasharray="3 2.5" opacity="0.85" />
+                <!-- Vertical crop-lock axis -->
+                <line x1="120" y1="40" x2="120" y2="88" stroke="var(--accent)" stroke-dasharray="2 3" opacity="0.6" />
+                <circle cx="120" cy="40" r="2.2" fill="var(--accent)" stroke="none" />
+                <circle cx="120" cy="88" r="2.2" fill="currentColor" stroke="none" opacity="0.6" />
+              </svg>
+              <h3 data-i18n="layers.p1.title">Non-destructive adjustment &amp; retouch layers</h3>
+              <p data-i18n="layers.p1.body">
+                Pinned right beneath the histogram across every Develop tab. Pick a layer once to adjust Exposure, HDR, Curves, 3-Way Color, Clarity, Dehaze, or Skin Smoothing locally — or add Heal &amp; Clone layers. Masks stay locked to your subject if you re-crop.
+              </p>
+              <p class="wf-meta" data-i18n="layers.p1.meta">Per-layer Opacity · Drag to reorder · Heal &amp; Clone · Crop-locked</p>
+            </li>
+
+            <!-- Pillar 02: Masks -->
+            <li class="wf-step reveal">
+              <div class="wf-step-head">
+                <span class="eyebrow" data-i18n="layers.p2.kicker">02 · Masks</span>
+              </div>
+              <svg class="wf-art" viewBox="0 0 240 120" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round">
+                <!-- Boolean composition diagram: Add / Intersect / Subtract -->
+                <circle cx="88" cy="54" r="32" opacity="0.85" />
+                <circle cx="132" cy="54" r="32" stroke="var(--accent)" stroke-dasharray="4 3" />
+                <!-- Control point target + bell halo -->
+                <circle cx="110" cy="54" r="7" stroke="var(--accent)" />
+                <circle cx="110" cy="54" r="2" fill="var(--accent)" stroke="none" />
+                <!-- Gradient ramp indicator on right -->
+                <line x1="184" y1="24" x2="218" y2="24" opacity="0.85" />
+                <line x1="184" y1="42" x2="218" y2="42" stroke-dasharray="3 2.5" opacity="0.65" />
+                <line x1="184" y1="60" x2="218" y2="60" opacity="0.35" />
+                <line x1="201" y1="24" x2="201" y2="60" stroke="var(--accent)" />
+                <circle cx="201" cy="24" r="2.2" fill="var(--accent)" stroke="none" />
+                <!-- Boolean labels -->
+                <text x="110" y="106" text-anchor="middle" fill="var(--accent)" stroke="none" font-family="ui-monospace, monospace" font-size="8.5" letter-spacing="1">+ ADD · − SUB · ∩ INT</text>
+              </svg>
+              <h3 data-i18n="layers.p2.title">Composable shapes, control points &amp; ranges</h3>
+              <p data-i18n="layers.p2.body">
+                Stack multiple masks inside one layer with Add, Subtract, or Intersect — each with its own Invert toggle and Feather slider. Combine pressure-sensitive Brush strokes, Linear and Radial Gradients, selective Control Points, and Color or Luminance Ranges.
+              </p>
+              <p class="wf-meta" data-i18n="layers.p2.meta">Brush · Gradients · Control Points · Color &amp; Luma Range</p>
+            </li>
+
+            <!-- Pillar 03: AI Masks (accent hero pillar) -->
+            <li class="wf-step wf-step--hero reveal">
+              <div class="wf-step-head">
+                <span class="eyebrow wf-eyebrow-accent" data-i18n="layers.p3.kicker">03 · AI Masks</span>
+                <span class="wf-badge" data-i18n="layers.p3.badge">100% On-Device</span>
+              </div>
+              <svg class="wf-art" viewBox="0 0 240 120" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round">
+                <!-- Viewfinder corners -->
+                <path d="M36 30V18h14" opacity="0.6" />
+                <path d="M190 18h14v12" opacity="0.6" />
+                <path d="M36 86v12h14" opacity="0.6" />
+                <path d="M190 98h14V86" opacity="0.6" />
+                <!-- Subject silhouette outline -->
+                <circle cx="112" cy="40" r="14" stroke="var(--accent)" />
+                <path d="M82 90c4-18 16-28 30-28s26 10 30 28" stroke="var(--accent)" />
+                <!-- Face landmark micro-dots -->
+                <circle cx="107" cy="39" r="1.3" fill="var(--accent)" stroke="none" />
+                <circle cx="117" cy="39" r="1.3" fill="var(--accent)" stroke="none" />
+                <path d="M108 46c2.5 1.8 5.5 1.8 8 0" stroke="var(--accent)" opacity="0.85" />
+                <!-- Include (+) and Exclude (-) AI Select seed pins -->
+                <circle cx="154" cy="48" r="8" stroke="var(--accent-fuji)" />
+                <path d="M150.5 48h7M154 44.5v7" stroke="var(--accent-fuji)" />
+                <circle cx="68" cy="42" r="8" stroke="var(--accent-rose)" />
+                <path d="M64.5 42h7" stroke="var(--accent-rose)" />
+                <text x="120" y="114" text-anchor="middle" fill="var(--accent)" stroke="none" font-family="ui-monospace, monospace" font-size="8.5" letter-spacing="0.6">SUBJECT · PEOPLE · AI SELECT · FACE</text>
+              </svg>
+              <h3 data-i18n="layers.p3.title">One-click &amp; click-to-select AI masks</h3>
+              <p data-i18n="layers.p3.body">
+                Isolate Subject, Background, or People in a single click, or use AI Select to click what you want and ⌥-click what to exclude. Portrait Face Landmarks build separate masks for Skin, Eyes, Irises, Teeth, and Lips — all locally via Apple Vision.
+              </p>
+              <p class="wf-meta" data-i18n="layers.p3.meta">Subject · Background · People · AI Select · Face Parts · Zero Cloud</p>
+            </li>
+          </ol>
+        </div>
+
+        <!-- Interactive Layers, Masks & AI Masks Darkroom Deck -->
+        <div class="wrap-wide feat-media">
+          <div id="layers-deck" class="cull-deck layers-deck" tabindex="0" aria-label="Interactive Layers, Masks, and AI Masks demo">
+            <div class="cull-deck-bar">
+              <div class="cull-deck-bar-left">
+                <span class="cull-live-dot" aria-hidden="true"></span>
+                <span class="eyebrow" data-i18n="layers.demo.eyebrow">Interactive Demo · Layers, Masks &amp; AI Selection</span>
+              </div>
+              <div id="layers-presets" class="cull-devices" aria-label="Layer presets"></div>
+            </div>
+
+            <div class="cull-deck-body">
+              <!-- Live Canvas Stage with Rubylith Mask Overlay & Interactive Handles -->
+              <div class="cull-loupe layers-stage">
+                <div id="layers-viewport" class="cull-viewport layers-viewport">
+                  <canvas id="layers-canvas" class="layers-canvas" width="720" height="480"></canvas>
+                  <svg id="layers-handles" class="layers-handles" viewBox="0 0 150 100" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
+
+                  <div class="cull-hud-top">
+                    <div class="cull-pill cull-pill--file">
+                      <span id="layers-hud-title" class="cull-source">AI Subject · Meadow</span>
+                      <span class="cull-sep" aria-hidden="true">·</span>
+                      <span id="layers-hud-formula" class="cull-filename">AI Subject</span>
+                    </div>
+
+                    <div class="layers-hud-actions">
+                      <button type="button" id="layers-show-mask" class="cull-pill cull-pill--rendition is-rubylith" aria-pressed="true">
+                        <span class="cull-rendition-dot" aria-hidden="true"></span>
+                        <span data-i18n="layers.demo.showMask">Show Mask</span>
+                        <kbd>M</kbd>
+                      </button>
+                      <button type="button" id="layers-compare-btn" class="cull-pill cull-pill--rendition" aria-pressed="false">
+                        <span data-i18n="layers.demo.beforeAfter">Original</span>
+                        <kbd>\</kbd>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="cull-hud-bottom">
+                    <span id="layers-hud-hint" class="cull-rendition-note layers-hint-pill"></span>
+                    <span class="cull-counter" data-i18n="layers.demo.onDeviceTag">Apple Vision · Local</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Mirume Layers & Masks Inspector Panel -->
+              <div class="cull-panel layers-panel">
+                <div class="cull-session-head">
+                  <span class="eyebrow" data-i18n="layers.demo.panelTitle">Layers &amp; Masks</span>
+                  <span class="cull-focus-hint" data-i18n="layers.demo.panelHint">M Mask · \ Original · ⌥ Exclude</span>
+                </div>
+
+                <!-- 6-Tool Mask Palette -->
+                <div id="layers-palette" class="lp-palette" role="toolbar" aria-label="Mask tools"></div>
+
+                <!-- AI Select Include / Exclude Toggle Bar (shown when AI Select is active) -->
+                <div id="layers-select-bar" class="lp-select-bar" hidden>
+                  <div class="lp-select-seg" role="group" aria-label="AI Select seed mode">
+                    <button type="button" id="layers-sel-inc" class="lp-seg-btn is-active" data-i18n="layers.demo.selInclude">+ Include</button>
+                    <button type="button" id="layers-sel-exc" class="lp-seg-btn" data-i18n="layers.demo.selExclude">− Exclude (⌥)</button>
+                  </div>
+                  <button type="button" id="layers-sel-reset" class="lp-reset-btn" data-i18n="layers.demo.selReset">Reset pins</button>
+                </div>
+
+                <!-- Layer & Mask Outline List -->
+                <div id="layers-outline" class="lp-outline" aria-label="Layer stack"></div>
+
+                <!-- Opacity & Feather Sliders -->
+                <div class="lp-sliders">
+                  <label class="lp-slider-row" for="layers-opacity">
+                    <span class="lp-slider-label" data-i18n="layers.demo.opacity">Opacity</span>
+                    <input id="layers-opacity" class="lp-range" type="range" min="0" max="100" value="90" />
+                    <span id="layers-opacity-val" class="lp-slider-val">90%</span>
+                  </label>
+                  <label class="lp-slider-row" for="layers-feather">
+                    <span class="lp-slider-label" data-i18n="layers.demo.feather">Feather</span>
+                    <input id="layers-feather" class="lp-range" type="range" min="0" max="100" value="14" />
+                    <span id="layers-feather-val" class="lp-slider-val">14</span>
+                  </label>
+                </div>
+
+                <!-- Active Layer Local Adjustments Readout -->
+                <div class="lp-adj-bar">
+                  <span class="eyebrow" data-i18n="layers.demo.adjLabel">Local Adjustments</span>
+                  <span id="layers-adj-summary" class="lp-adj-summary"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Full Mask & Layer Capability Catalog -->
+        <div class="wrap">
+          <div class="stock-catalog mask-catalog" aria-label="Layers, masks, and AI masks capabilities">
+            <div>
+              <p class="stock-group-label"><span class="emulsion-dot emulsion-dot--kodak" aria-hidden="true"></span><span data-i18n="layers.cat.aiTitle">AI &amp; Portrait Masks (Apple Vision)</span></p>
+              <ul class="stock-items">
+                <li data-i18n="layers.cat.ai1">Subject</li>
+                <li data-i18n="layers.cat.ai2">Background</li>
+                <li data-i18n="layers.cat.ai3">People</li>
+                <li data-i18n="layers.cat.ai4">AI Select (+ / ⌥−)</li>
+                <li data-i18n="layers.cat.ai5">Face Skin</li>
+                <li data-i18n="layers.cat.ai6">Eyes &amp; Irises</li>
+                <li data-i18n="layers.cat.ai7">Teeth &amp; Lips</li>
+              </ul>
+            </div>
+            <div>
+              <p class="stock-group-label"><span class="emulsion-dot emulsion-dot--cinema" aria-hidden="true"></span><span data-i18n="layers.cat.shapesTitle">Precision &amp; Selective Masks</span></p>
+              <ul class="stock-items">
+                <li data-i18n="layers.cat.sh1">Pressure-sensitive Brush</li>
+                <li data-i18n="layers.cat.sh2">Linear Gradient</li>
+                <li data-i18n="layers.cat.sh3">Radial Gradient (Even / Bell)</li>
+                <li data-i18n="layers.cat.sh4">Control Points (Tone &amp; Color)</li>
+                <li data-i18n="layers.cat.sh5">Color Range (OKLCh)</li>
+                <li data-i18n="layers.cat.sh6">Luminance Range</li>
+                <li data-i18n="layers.cat.sh7">Full / Fill Mask</li>
+              </ul>
+            </div>
+            <div>
+              <p class="stock-group-label"><span class="emulsion-dot emulsion-dot--plum" aria-hidden="true"></span><span data-i18n="layers.cat.toolsTitle">Composition &amp; Per-Layer Tools</span></p>
+              <ul class="stock-items">
+                <li data-i18n="layers.cat.tl1">Add / Subtract / Intersect</li>
+                <li data-i18n="layers.cat.tl2">Per-mask Invert &amp; Feather</li>
+                <li data-i18n="layers.cat.tl3">White Balance &amp; Exposure</li>
+                <li data-i18n="layers.cat.tl4">HDR, Levels &amp; Curves</li>
+                <li data-i18n="layers.cat.tl5">3-Way Color &amp; Color Editor</li>
+                <li data-i18n="layers.cat.tl6">Clarity, Dehaze &amp; Smoothing</li>
+                <li data-i18n="layers.cat.tl7">Heal &amp; Clone Layers</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           05 — Film Stocks & Fine-Art Monochrome
            ================================================================== -->
       <section id="film" class="feat film-band">
         <hr class="rule" />
@@ -690,7 +935,7 @@
 
         <div class="wrap feat-head">
           <div>
-            <p class="eyebrow" data-i18n="film.eyebrow">04 — Film &amp; Monochrome</p>
+            <p class="eyebrow" data-i18n="film.eyebrow">05 — Film &amp; Monochrome</p>
             <h2 class="feat-title" data-i18n-html="film.title">Analog soul, <span class="serif-i">spectral</span> craft.</h2>
           </div>
           <div class="feat-body">
@@ -829,13 +1074,13 @@
       </section>
 
       <!-- ==================================================================
-           05 — Flexible Workspace: Tabs, Splits & Multi-Window (Camera Dial)
+           06 — Flexible Workspace: Tabs, Splits & Multi-Window (Camera Dial)
            ================================================================== -->
       <section id="workspace" class="feat">
         <hr class="rule" />
         <div class="wrap feat-head">
           <div>
-            <p class="eyebrow" data-i18n="workspace.eyebrow">05 — Workspace</p>
+            <p class="eyebrow" data-i18n="workspace.eyebrow">06 — Workspace</p>
             <h2 class="feat-title" data-i18n-html="workspace.title">Tabs, splits, and windows that <span class="serif-i">move</span> with you.</h2>
           </div>
           <div class="feat-body">
@@ -992,13 +1237,13 @@
       </section>
 
       <!-- ==================================================================
-           06 — Keyboard Shortcuts (Three.js Camera Wheel + 5fr 7fr sheet)
+           07 — Keyboard Shortcuts (Three.js Camera Wheel + 5fr 7fr sheet)
            ================================================================== -->
       <section id="shortcuts">
         <hr class="rule" />
         <div class="wrap section keys-grid">
           <div>
-            <p class="eyebrow" data-i18n="shortcuts.eyebrow">06 — Shortcuts</p>
+            <p class="eyebrow" data-i18n="shortcuts.eyebrow">07 — Shortcuts</p>
             <h2 class="h-section" data-i18n="shortcuts.title">One hand on the keys.</h2>
             <p class="lede" data-i18n="shortcuts.body">
               Familiar single-key shortcuts inspired by Lightroom, Capture One, and video editors. Press ⌘/ or ? inside Mirume at any time.
@@ -1152,6 +1397,7 @@
           <a href="#workflow" data-i18n="nav.workflow">Workflow</a>
           <a href="#library" data-i18n="nav.library">Library</a>
           <a href="#develop" data-i18n="nav.develop">Develop</a>
+          <a href="#layers" data-i18n="nav.layers">Layers</a>
           <a href="#film" data-i18n="nav.film">Film</a>
           <a href="#workspace" data-i18n="nav.workspace">Workspace</a>
           <a href="#shortcuts" data-i18n="nav.shortcuts">Shortcuts</a>
