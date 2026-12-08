@@ -1,12 +1,14 @@
 /**
- * Interactive Layers, Masks & AI Masks Darkroom Demo.
+ * Mirume macOS Window Click Dummy — Layers, Masks & AI Masks.
  *
- * Uses the existing local summer-meadow RAW screenshot (`./screenshots/develop-looks.webp`,
- * cropped to the exact 3000x2000 3:2 photograph bounds) to demonstrate Mirume's
- * non-destructive layer stack, boolean mask composition (Add / Subtract / Intersect),
- * per-mask Invert & Feather, Layer Opacity, rubylith Show Mask (M) overlay,
- * AI Subject / AI Background / AI Select (+ / - seed pins), Silver Efex-style
- * Control Points with Tone & Color Selectivity, Luminance Range, and Brush/Erase.
+ * Closely mirrors Mirume's actual macOS Develop UI:
+ *   - Window layout & inspector sidebar from `LayersPanel.swift` & `EditLayers.swift`
+ *   - Mask red preview (`rgb(255, 38, 25)` at 0.55 alpha) from `DevelopMaskPreview.swift`
+ *   - On-canvas handles (linear lines, radial/control-point rings + yellow knob + teal
+ *     feather dot, green/red AI Select dots) from `DevelopMaskOverlay.swift`
+ *   - Boolean mask composition (Add / Subtract / Intersect), Invert, Feather, Opacity,
+ *     Silver Efex bell falloff + Tone/Color Selectivity, Luminance Range, and local
+ *     Exposure & Saturation sliders.
  */
 
 const PHOTO_SRC = './screenshots/develop-looks.webp';
@@ -22,14 +24,13 @@ function createInitialLayers() {
     {
       id: 'subject',
       nameKey: 'layers.demo.layers.subject.name',
-      tagKey: 'layers.demo.tags.ai',
-      tagKind: 'ai',
-      adjustmentsKey: 'layers.demo.layers.subject.adj',
       hintKey: 'layers.demo.layers.subject.hint',
       tool: 'ai',
       enabled: true,
       opacity: 90,
-      grade: { exposure: 1.14, warmth: 16, contrast: 1.14, sat: 1.16, blueShift: -4 },
+      expEV: 0.28,
+      satShift: 16,
+      grade: { warmth: 14, contrast: 1.12, blueShift: -4 },
       components: [
         {
           id: 'subj-ai',
@@ -44,14 +45,13 @@ function createInitialLayers() {
     {
       id: 'sky',
       nameKey: 'layers.demo.layers.sky.name',
-      tagKey: 'layers.demo.tags.ai',
-      tagKind: 'ai',
-      adjustmentsKey: 'layers.demo.layers.sky.adj',
       hintKey: 'layers.demo.layers.sky.hint',
       tool: 'linear',
       enabled: true,
       opacity: 85,
-      grade: { exposure: 0.78, warmth: -18, contrast: 1.18, sat: 1.28, blueShift: 24 },
+      expEV: -0.45,
+      satShift: 22,
+      grade: { warmth: -16, contrast: 1.16, blueShift: 22 },
       components: [
         {
           id: 'sky-bg',
@@ -68,22 +68,23 @@ function createInitialLayers() {
           mode: 'intersect',
           inverted: false,
           feather: 0,
-          start: { x: 0.5, y: 0.06 },
-          end: { x: 0.5, y: 0.56 },
+          start: { x: 0.5, y: 0.08 },
+          end: { x: 0.5, y: 0.54 },
+          tone: 0,
+          color: 0,
         },
       ],
     },
     {
       id: 'select',
       nameKey: 'layers.demo.layers.select.name',
-      tagKey: 'layers.demo.tags.ai',
-      tagKind: 'ai',
-      adjustmentsKey: 'layers.demo.layers.select.adj',
       hintKey: 'layers.demo.layers.select.hint',
       tool: 'ai',
       enabled: true,
-      opacity: 80,
-      grade: { exposure: 0.9, warmth: -8, contrast: 1.16, sat: 1.32, greenShift: 16 },
+      opacity: 82,
+      expEV: -0.2,
+      satShift: 26,
+      grade: { warmth: -6, contrast: 1.14, greenShift: 14 },
       components: [
         {
           id: 'sel-ai',
@@ -91,7 +92,7 @@ function createInitialLayers() {
           labelKey: 'layers.demo.shapes.select',
           mode: 'add',
           inverted: false,
-          feather: 12,
+          feather: 10,
           include: [
             { x: 0.22, y: 0.28 },
             { x: 0.78, y: 0.34 },
@@ -103,14 +104,13 @@ function createInitialLayers() {
     {
       id: 'control',
       nameKey: 'layers.demo.layers.control.name',
-      tagKey: 'layers.demo.tags.local',
-      tagKind: 'local',
-      adjustmentsKey: 'layers.demo.layers.control.adj',
       hintKey: 'layers.demo.layers.control.hint',
       tool: 'controlPoint',
       enabled: true,
-      opacity: 78,
-      grade: { exposure: 1.2, warmth: 24, contrast: 1.1, sat: 1.22, blueShift: -8 },
+      opacity: 80,
+      expEV: 0.35,
+      satShift: 20,
+      grade: { warmth: 22, contrast: 1.1, blueShift: -8 },
       components: [
         {
           id: 'cp-1',
@@ -118,9 +118,10 @@ function createInitialLayers() {
           labelKey: 'layers.demo.shapes.controlPoint',
           mode: 'add',
           inverted: false,
-          feather: 60,
-          center: { x: 0.34, y: 0.74 },
-          radius: 0.27,
+          feather: 55,
+          falloff: 'bell',
+          center: { x: 0.36, y: 0.72 },
+          radius: 0.22,
           tone: 55,
           color: 58,
         },
@@ -129,14 +130,13 @@ function createInitialLayers() {
     {
       id: 'luma',
       nameKey: 'layers.demo.layers.luma.name',
-      tagKey: 'layers.demo.tags.range',
-      tagKind: 'range',
-      adjustmentsKey: 'layers.demo.layers.luma.adj',
       hintKey: 'layers.demo.layers.luma.hint',
       tool: 'range',
       enabled: false,
-      opacity: 72,
-      grade: { exposure: 0.84, warmth: 12, contrast: 1.06, sat: 1.08, blueShift: -6 },
+      opacity: 75,
+      expEV: -0.38,
+      satShift: 8,
+      grade: { warmth: 10, contrast: 1.06, blueShift: -4 },
       components: [
         {
           id: 'luma-1',
@@ -154,23 +154,30 @@ function createInitialLayers() {
   ];
 }
 
+// SF-style clean stroke icons matching Mirume's actual LayersPanel toolbar
 const TOOL_ICONS = {
   brush: `<path d="M18.5 3.5a2.12 2.12 0 0 1 3 3L12 16l-4 1 1-4 9.5-9.5z" /><path d="M7.5 16.5c-1.5 0-3 1-3.5 3 2 .5 4.2-.2 5-1.5" />`,
-  linear: `<rect x="3.5" y="4.5" width="17" height="15" rx="2" /><line x1="3.5" y1="10" x2="20.5" y2="10" /><line x1="3.5" y1="14" x2="20.5" y2="14" opacity="0.55" /><line x1="12" y1="4.5" x2="12" y2="19.5" stroke-dasharray="2 2" />`,
-  radial: `<circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3.5" stroke-dasharray="2 2" />`,
-  controlPoint: `<circle cx="12" cy="12" r="7.5" /><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none" /><line x1="12" y1="2.5" x2="12" y2="6" /><line x1="12" y1="18" x2="12" y2="21.5" /><line x1="2.5" y1="12" x2="6" y2="12" /><line x1="18" y1="12" x2="21.5" y2="12" />`,
-  ai: `<path d="M12 3l1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6L12 3z" /><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z" />`,
+  linear: `<rect x="4" y="4.5" width="16" height="15" rx="2" /><path d="M4 11.5h16" /><rect x="4" y="4.5" width="16" height="7" rx="1.5" fill="currentColor" stroke="none" opacity="0.32" />`,
+  radial: `<circle cx="12" cy="12" r="7.5" stroke-dasharray="3.2 2.4" />`,
+  controlPoint: `<circle cx="12" cy="12" r="6.5" /><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" /><line x1="12" y1="3" x2="12" y2="6.2" /><line x1="12" y1="17.8" x2="12" y2="21" /><line x1="3" y1="12" x2="6.2" y2="12" /><line x1="17.8" y1="12" x2="21" y2="12" />`,
+  ai: `<line x1="4.5" y1="19.5" x2="15.5" y2="8.5" /><path d="M16 4v3M14.5 5.5h3" /><path d="M9.5 4.5v2M8.5 5.5h2" /><path d="M19 11v2.5M17.75 12.25h2.5" />`,
   erase: `<path d="M7 20h13" /><path d="M5.2 15.8 14.3 6.7a2 2 0 0 1 2.8 0l2.2 2.2a2 2 0 0 1 0 2.8L11 20H7.5L5.2 17.7a1.35 1.35 0 0 1 0-1.9z" /><line x1="11" y1="10" x2="16" y2="15" />`,
 };
 
 const SHAPE_ICONS = {
   subject: `<rect x="4" y="4" width="16" height="16" rx="2.5" /><circle cx="12" cy="9.5" r="2.6" /><path d="M7.5 18a4.5 4.5 0 0 1 9 0" />`,
-  background: `<rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M4 16l4.5-4.5 3.5 3.5 2.5-2.5L20 17" /><circle cx="15.5" cy="8.5" r="1.4" />`,
+  background: `<rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M4 16l4.5-4.5 3.5 3.5 2.5-2.5L20 17" /><circle cx="15.5" cy="8.5" r="1.3" />`,
   linear: TOOL_ICONS.linear,
   select: TOOL_ICONS.ai,
   controlPoint: TOOL_ICONS.controlPoint,
-  luminance: `<circle cx="12" cy="12" r="8" /><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" stroke="none" opacity="0.8" />`,
+  luminance: `<circle cx="12" cy="12" r="7.5" /><path d="M12 4.5a7.5 7.5 0 0 1 0 15z" fill="currentColor" stroke="none" opacity="0.85" />`,
   brush: TOOL_ICONS.brush,
+};
+
+const MODE_ICONS = {
+  add: `<circle cx="12" cy="12" r="8" /><line x1="8.5" y1="12" x2="15.5" y2="12" /><line x1="12" y1="8.5" x2="12" y2="15.5" />`,
+  subtract: `<circle cx="12" cy="12" r="8" /><line x1="8.5" y1="12" x2="15.5" y2="12" />`,
+  intersect: `<rect x="4" y="4" width="10.5" height="10.5" rx="1.6" stroke-dasharray="2.4 1.8" /><rect x="9.5" y="9.5" width="10.5" height="10.5" rx="1.6" stroke-dasharray="2.4 1.8" /><rect x="9.5" y="9.5" width="5" height="5" fill="currentColor" stroke="none" opacity="0.85" />`,
 };
 
 function iconSvg(path, cls = '') {
@@ -178,7 +185,7 @@ function iconSvg(path, cls = '') {
 }
 
 /**
- * Separable box blur on a Float32Array [0..1] mask buffer (2 passes ~ Gaussian).
+ * Separable 2-pass box blur on a Float32Array [0..1] mask buffer.
  */
 function blurMask(src, w, h, radius) {
   const r = Math.round(radius);
@@ -189,7 +196,6 @@ function blurMask(src, w, h, radius) {
 
   for (let pass = 0; pass < 2; pass++) {
     const input = pass === 0 ? src : dst;
-    // Horizontal
     for (let y = 0; y < h; y++) {
       const row = y * w;
       let sum = input[row] * (r + 1);
@@ -201,7 +207,6 @@ function blurMask(src, w, h, radius) {
         sum += input[row + xAdd] - input[row + xSub];
       }
     }
-    // Vertical
     for (let x = 0; x < w; x++) {
       let sum = tmp[x] * (r + 1);
       for (let y = 1; y <= r; y++) sum += tmp[Math.min(y, h - 1) * w + x];
@@ -216,11 +221,6 @@ function blurMask(src, w, h, radius) {
   return dst;
 }
 
-/**
- * Precomputes a natural pixel-accurate foreground Subject mask for the summer meadow RAW:
- * isolates the golden foreground meadow + rising backlit grass/seed stalks against the
- * blue sky and distant dark treeline.
- */
 function buildSubjectBaseMask(rgba, w, h) {
   const raw = new Float32Array(w * h);
   for (let y = 0; y < h; y++) {
@@ -233,15 +233,11 @@ function buildSubjectBaseMask(rgba, w, h) {
       const b = rgba[i + 2] / 255;
       const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
-      // Sky detector: cool bright blue/cyan/white clouds
       const blueness = b - Math.max(r, g) * 0.92;
       const isSky = ny < 0.56 && (blueness > 0.04 || (luma > 0.68 && b > r * 0.95));
-
-      // Warm golden meadow detector: R > B strongly in lower half
       const warmth = r - b;
       const meadowBase = clamp01((ny - (0.36 + 0.09 * Math.sin(nx * 3.8 + 0.4))) * 6.5);
 
-      // Foreground tall silhouetted stalks rising through left/center into sky
       const stalkRegion =
         (nx > 0.04 && nx < 0.31 && ny > 0.05 && ny < 0.52) ||
         (nx > 0.5 && nx < 0.63 && ny > 0.03 && ny < 0.65);
@@ -253,7 +249,6 @@ function buildSubjectBaseMask(rgba, w, h) {
       if (warmth > 0.12 && ny > 0.34) v = Math.max(v, clamp01((warmth - 0.09) * 5.2));
       if (isForegroundStalk) v = Math.max(v, 0.92);
 
-      // Exclude dark cool forest belt along upper-mid horizon unless warm meadow
       const isDistantTree = ny > 0.14 && ny < 0.5 && g > r * 0.96 && warmth < 0.06 && !isForegroundStalk;
       if (isDistantTree) v *= 0.15;
 
@@ -263,9 +258,6 @@ function buildSubjectBaseMask(rgba, w, h) {
   return blurMask(raw, w, h, 3);
 }
 
-/**
- * Sample mean RGB & luma in a small patch around a normalized point (same idea as MaskBuilder.swift).
- */
 function samplePatch(rgba, w, h, nx, ny) {
   const cx = Math.round(clamp01(nx) * (w - 1));
   const cy = Math.round(clamp01(ny) * (h - 1));
@@ -291,48 +283,109 @@ function samplePatch(rgba, w, h, nx, ny) {
   return { r, g, b, luma, cr: r - mean, cg: g - mean, cb: b - mean };
 }
 
+function applySelectivity(mask, rgba, baseLuma, w, h, refPt, tone, color) {
+  if (tone <= 0 && color <= 0) return;
+  const ref = samplePatch(rgba, w, h, refPt.x, refPt.y);
+  const toneHalf = Math.exp(6.36 - 3.79 * (tone / 100)) / 255;
+  const toneExp = 1.17 + 1.13 * (tone / 100);
+  const colHalf = Math.exp(0.94 - 5.54 * (color / 100));
+  const tBlend = clamp01(tone / 10);
+  const cBlend = clamp01(color / 10);
+  const total = w * h;
+
+  for (let i = 0; i < total; i++) {
+    const m = mask[i];
+    if (m < 0.002) continue;
+    let wFactor = 1;
+    if (tBlend > 0) {
+      const dl = Math.abs(baseLuma[i] - ref.luma);
+      const tw = 1 / (1 + Math.pow(dl / Math.max(toneHalf, 0.008), toneExp));
+      wFactor *= 1 - tBlend + tBlend * tw;
+    }
+    if (cBlend > 0) {
+      const pi = i * 4;
+      const r = rgba[pi] / 255;
+      const g = rgba[pi + 1] / 255;
+      const b = rgba[pi + 2] / 255;
+      const mean = (r + g + b) / 3;
+      const dcr = r - mean - ref.cr;
+      const dcg = g - mean - ref.cg;
+      const dcb = b - mean - ref.cb;
+      const cd = Math.sqrt(dcr * dcr + dcg * dcg + dcb * dcb);
+      const cw = 1 / (1 + Math.pow(cd / Math.max(colHalf, 0.008), 2.0));
+      wFactor *= 1 - cBlend + cBlend * cw;
+    }
+    mask[i] = m * wFactor;
+  }
+}
+
 export function initLayersDemo(t) {
   const deck = document.getElementById('layers-deck');
   if (!deck) return { rerender: () => {} };
 
   const canvas = document.getElementById('layers-canvas');
   const overlaySvg = document.getElementById('layers-handles');
+  const viewport = document.getElementById('layers-viewport');
   const presetsEl = document.getElementById('layers-presets');
   const paletteEl = document.getElementById('layers-palette');
+  const aiMenuEl = document.getElementById('layers-ai-menu');
   const outlineEl = document.getElementById('layers-outline');
+  const maskSecEl = document.getElementById('layers-mask-sec');
+  const expSecEl = document.getElementById('layers-exp-sec');
   const opacityInput = document.getElementById('layers-opacity');
   const opacityValEl = document.getElementById('layers-opacity-val');
   const featherInput = document.getElementById('layers-feather');
   const featherValEl = document.getElementById('layers-feather-val');
+  const expInput = document.getElementById('layers-exp');
+  const expValEl = document.getElementById('layers-exp-val');
+  const satInput = document.getElementById('layers-sat');
+  const satValEl = document.getElementById('layers-sat-val');
   const showMaskBtn = document.getElementById('layers-show-mask');
+  const editOnPicBtn = document.getElementById('layers-edit-btn');
   const compareBtn = document.getElementById('layers-compare-btn');
-  const hudTitleEl = document.getElementById('layers-hud-title');
-  const hudFormulaEl = document.getElementById('layers-hud-formula');
+  const addLayerBtn = document.getElementById('layers-add-btn');
   const hudHintEl = document.getElementById('layers-hud-hint');
-  const adjSummaryEl = document.getElementById('layers-adj-summary');
-  const selectModeBar = document.getElementById('layers-select-bar');
-  const selectIncludeBtn = document.getElementById('layers-sel-inc');
-  const selectExcludeBtn = document.getElementById('layers-sel-exc');
-  const selectResetBtn = document.getElementById('layers-sel-reset');
+  const scribbleEl = document.getElementById('layers-scribble');
+  const scribbleLine1El = document.getElementById('layers-scribble-line1');
+  const scribbleLine2El = document.getElementById('layers-scribble-line2');
 
   if (!canvas) return { rerender: () => {} };
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   canvas.width = CANVAS_W;
   canvas.height = CANVAS_H;
 
-  // State
   let layers = createInitialLayers();
   let activeLayerId = 'subject';
   let activeComponentId = 'subj-ai';
   let showMask = true;
+  let editOnPicture = true;
   let showBefore = false;
-  let selectPinMode = 'include'; // 'include' | 'exclude'
+  let aiMenuOpen = false;
+  let selectPinMode = 'include';
   let brushMode = null; // null | 'paint' | 'erase'
-  let brushRadius = 0.065;
+  let brushRadius = 0.06;
+  let brushFlow = 80;
   let draggingHandle = null;
   let paintingStroke = false;
+  let userInteracted = false;
 
-  // Cached source image pixels & base AI subject mask
+  function updateScribble() {
+    if (!scribbleEl) return;
+    scribbleEl.classList.toggle('is-discovered', userInteracted);
+    if (scribbleLine1El) {
+      scribbleLine1El.textContent = t(userInteracted ? 'layers.demo.scribbleDone1' : 'layers.demo.scribble1');
+    }
+    if (scribbleLine2El) {
+      scribbleLine2El.textContent = t(userInteracted ? 'layers.demo.scribbleDone2' : 'layers.demo.scribble2');
+    }
+  }
+
+  function markInteracted() {
+    if (userInteracted) return;
+    userInteracted = true;
+    updateScribble();
+  }
+
   let baseImageData = null;
   let baseLuma = null;
   let subjectBaseMask = null;
@@ -378,6 +431,7 @@ export function initLayersDemo(t) {
     const y0 = Math.max(0, Math.floor(cy - radPx));
     const y1 = Math.min(CANVAS_H - 1, Math.ceil(cy + radPx));
     const buf = comp.buffer;
+    const strength = (brushFlow / 100) * 0.65;
 
     for (let y = y0; y <= y1; y++) {
       const dy = y - cy;
@@ -388,9 +442,8 @@ export function initLayersDemo(t) {
         if (d2 >= r2) continue;
         const dist = Math.sqrt(d2) / radPx;
         const falloff = 1 - dist * dist;
-        const dab = falloff * falloff;
         const idx = row + x;
-        buf[idx] = Math.min(1, buf[idx] + dab * 0.55);
+        buf[idx] = Math.min(1, buf[idx] + falloff * falloff * strength);
       }
     }
   }
@@ -416,20 +469,19 @@ export function initLayersDemo(t) {
         const row = y * CANVAS_W;
         for (let x = 0; x < CANVAS_W; x++) {
           const proj = ((x - sx) * vx + (y - sy) * vy) / len2;
-          // Smoothstep ramp from start (1) to end (0)
           const u = clamp01(1 - proj);
           out[row + x] = u * u * (3 - 2 * u);
         }
       }
+      applySelectivity(out, rgba, baseLuma, CANVAS_W, CANVAS_H, comp.start, comp.tone || 0, comp.color || 0);
     } else if (comp.type === 'controlPoint') {
-      // Mirume's Silver Efex bell falloff + Tone & Color Selectivity (MaskBuilder.swift)
       const cx = comp.center.x * CANVAS_W;
       const cy = comp.center.y * CANVAS_H;
       const rx = Math.max(comp.radius * CANVAS_W, 12);
-      const ref = samplePatch(rgba, CANVAS_W, CANVAS_H, comp.center.x, comp.center.y);
-      const toneHalf = Math.exp(6.36 - 3.79 * (comp.tone / 100)) / 255;
-      const toneExp = 1.17 + 1.13 * (comp.tone / 100);
-      const colHalf = Math.exp(0.94 - 5.54 * (comp.color / 100));
+      const isBell = comp.falloff !== 'even';
+      const f = clamp01((comp.feather || 0) / 100);
+      const a = 1 + 0.068 * f;
+      const p = 2.95 / Math.max(f, 0.07);
 
       for (let y = 0; y < CANVAS_H; y++) {
         const dy = (y - cy) / rx;
@@ -437,29 +489,20 @@ export function initLayersDemo(t) {
         for (let x = 0; x < CANVAS_W; x++) {
           const dx = (x - cx) / rx;
           const dist = Math.sqrt(dx * dx + dy * dy);
-          if (dist > 2.5) continue;
-          const bell = 1 / (1 + Math.pow(dist / 1.05, 2.95));
-
-          const idx = row + x;
-          const pi = idx * 4;
-          const r = rgba[pi] / 255;
-          const g = rgba[pi + 1] / 255;
-          const b = rgba[pi + 2] / 255;
-          const luma = baseLuma[idx];
-          const mean = (r + g + b) / 3;
-
-          const dl = Math.abs(luma - ref.luma);
-          const toneW = 1 / (1 + Math.pow(dl / Math.max(toneHalf, 0.01), toneExp));
-
-          const dcr = r - mean - ref.cr;
-          const dcg = g - mean - ref.cg;
-          const dcb = b - mean - ref.cb;
-          const colDist = Math.sqrt(dcr * dcr + dcg * dcg + dcb * dcb);
-          const colW = 1 / (1 + Math.pow(colDist / Math.max(colHalf, 0.01), 2.0));
-
-          out[idx] = clamp01(bell * toneW * colW);
+          if (isBell) {
+            if (dist > 3.2) continue;
+            out[row + x] = 1 / (1 + Math.pow(dist / a, p));
+          } else {
+            const inner = 1 - f;
+            if (dist <= inner) out[row + x] = 1;
+            else if (dist < 1) {
+              const u = (1 - dist) / Math.max(f, 0.001);
+              out[row + x] = u * u * (3 - 2 * u);
+            }
+          }
         }
       }
+      applySelectivity(out, rgba, baseLuma, CANVAS_W, CANVAS_H, comp.center, comp.tone || 0, comp.color || 0);
     } else if (comp.type === 'select') {
       const includes = (comp.include || []).map((p) => ({
         ...p,
@@ -494,11 +537,8 @@ export function initLayersDemo(t) {
               const dy = ny - s.y;
               const sp = Math.exp(-(dx * dx + dy * dy) / 0.16);
               const dl = Math.abs(luma - s.ref.luma);
-              const dc = Math.sqrt(
-                (cr - s.ref.cr) ** 2 + (cg - s.ref.cg) ** 2 + (cb - s.ref.cb) ** 2
-              );
-              const sim = Math.exp(-(dl * dl) / 0.022 - (dc * dc) / 0.0085);
-              const val = sim * (0.38 + 0.62 * sp);
+              const dc = Math.sqrt((cr - s.ref.cr) ** 2 + (cg - s.ref.cg) ** 2 + (cb - s.ref.cb) ** 2);
+              const val = Math.exp(-(dl * dl) / 0.022 - (dc * dc) / 0.0085) * (0.38 + 0.62 * sp);
               if (val > incScore) incScore = val;
             }
 
@@ -509,15 +549,11 @@ export function initLayersDemo(t) {
               const dy = ny - s.y;
               const sp = Math.exp(-(dx * dx + dy * dy) / 0.18);
               const dl = Math.abs(luma - s.ref.luma);
-              const dc = Math.sqrt(
-                (cr - s.ref.cr) ** 2 + (cg - s.ref.cg) ** 2 + (cb - s.ref.cb) ** 2
-              );
-              const sim = Math.exp(-(dl * dl) / 0.028 - (dc * dc) / 0.011);
-              const val = sim * (0.45 + 0.55 * sp);
+              const dc = Math.sqrt((cr - s.ref.cr) ** 2 + (cg - s.ref.cg) ** 2 + (cb - s.ref.cb) ** 2);
+              const val = Math.exp(-(dl * dl) / 0.028 - (dc * dc) / 0.011) * (0.45 + 0.55 * sp);
               if (val > excScore) excScore = val;
             }
 
-            // Crisp segmentation threshold with clean edge rolloff
             const raw = incScore * (1 - clamp01(excScore * 1.45));
             const crisp = clamp01((raw - 0.24) * 3.8);
             out[idx] = crisp * crisp * (3 - 2 * crisp);
@@ -533,15 +569,13 @@ export function initLayersDemo(t) {
         const l = baseLuma[i];
         const up = clamp01((l - (low - soft)) / (2 * soft));
         const down = clamp01((high + soft - l) / (2 * soft));
-        const u = up * up * (3 - 2 * up);
-        const d = down * down * (3 - 2 * down);
-        out[i] = u * d;
+        out[i] = up * up * (3 - 2 * up) * (down * down * (3 - 2 * down));
       }
     } else if (comp.type === 'brush' && comp.buffer) {
       out.set(comp.buffer);
     }
 
-    if (comp.feather > 0) {
+    if (comp.feather > 0 && comp.type !== 'controlPoint') {
       out = blurMask(out, CANVAS_W, CANVAS_H, (comp.feather / 100) * 14);
     }
 
@@ -558,40 +592,30 @@ export function initLayersDemo(t) {
     for (const comp of layer.components) {
       const shape = computeComponentMask(comp);
       if (!combined) {
-        if (comp.mode === 'add') {
-          combined = shape;
-        } else {
-          combined = new Float32Array(total);
-        }
+        combined = comp.mode === 'add' ? shape : new Float32Array(total);
         continue;
       }
       if (comp.mode === 'add') {
-        for (let i = 0; i < total; i++) {
-          if (shape[i] > combined[i]) combined[i] = shape[i];
-        }
+        for (let i = 0; i < total; i++) if (shape[i] > combined[i]) combined[i] = shape[i];
       } else if (comp.mode === 'intersect') {
-        for (let i = 0; i < total; i++) {
-          combined[i] *= shape[i];
-        }
+        for (let i = 0; i < total; i++) combined[i] *= shape[i];
       } else if (comp.mode === 'subtract') {
-        for (let i = 0; i < total; i++) {
-          combined[i] *= 1 - shape[i];
-        }
+        for (let i = 0; i < total; i++) combined[i] *= 1 - shape[i];
       }
     }
     return combined || new Float32Array(total);
   }
 
-  function applyLocalGrade(outData, mask, opacity, grade) {
-    const op = opacity / 100;
+  function applyLocalGrade(outData, mask, layer) {
+    const op = layer.opacity / 100;
     if (op <= 0) return;
     const total = CANVAS_W * CANVAS_H;
-    const exp = grade.exposure || 1;
-    const warm = grade.warmth || 0;
-    const contrast = grade.contrast || 1;
-    const sat = grade.sat || 1;
-    const blueShift = grade.blueShift || 0;
-    const greenShift = grade.greenShift || 0;
+    const expGain = Math.pow(2, (layer.expEV || 0) * 0.72);
+    const sat = 1 + (layer.satShift || 0) / 70;
+    const warm = layer.grade?.warmth || 0;
+    const contrast = layer.grade?.contrast || 1;
+    const blueShift = layer.grade?.blueShift || 0;
+    const greenShift = layer.grade?.greenShift || 0;
 
     for (let i = 0; i < total; i++) {
       const m = mask[i] * op;
@@ -601,9 +625,9 @@ export function initLayersDemo(t) {
       const g0 = outData[p + 1];
       const b0 = outData[p + 2];
 
-      let r = (r0 * exp - 128) * contrast + 128 + warm;
-      let g = (g0 * exp - 128) * contrast + 128 + warm * 0.22 + greenShift;
-      let b = (b0 * exp - 128) * contrast + 128 - warm * 0.72 + blueShift;
+      let r = (r0 * expGain - 128) * contrast + 128 + warm;
+      let g = (g0 * expGain - 128) * contrast + 128 + warm * 0.22 + greenShift;
+      let b = (b0 * expGain - 128) * contrast + 128 - warm * 0.72 + blueShift;
 
       const gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
       r = gray + (r - gray) * sat;
@@ -625,7 +649,6 @@ export function initLayersDemo(t) {
     let activeMask = null;
     const activeLayer = getActiveLayer();
 
-    // Composite enabled layers bottom-to-top
     if (!showBefore) {
       for (let idx = layers.length - 1; idx >= 0; idx--) {
         const layer = layers[idx];
@@ -633,26 +656,23 @@ export function initLayersDemo(t) {
         if (!layer.enabled && !isActive) continue;
         const mask = computeLayerMask(layer);
         if (isActive) activeMask = mask;
-        if (layer.enabled) {
-          applyLocalGrade(out, mask, layer.opacity, layer.grade);
-        }
+        if (layer.enabled) applyLocalGrade(out, mask, layer);
       }
     } else if (activeLayer) {
       activeMask = computeLayerMask(activeLayer);
     }
 
-    // Rubylith red mask overlay (Mirume's Show Mask — M)
+    // Authentic Mirume mask preview red: rgb(255, 38, 25) at 0.55 alpha (`DevelopMaskPreview.swift`)
     if (showMask && activeLayer && activeMask && !showBefore) {
-      const op = Math.max(0.28, (activeLayer.opacity / 100) * 0.56);
+      const alphaScale = 0.55 * Math.max(0.3, activeLayer.opacity / 100);
       const total = CANVAS_W * CANVAS_H;
       for (let i = 0; i < total; i++) {
-        const a = activeMask[i] * op;
+        const a = activeMask[i] * alphaScale;
         if (a < 0.008) continue;
         const p = i * 4;
-        // Classic darkroom rubylith crimson
-        out[p] = clamp255(out[p] * (1 - a) + 228 * a);
-        out[p + 1] = clamp255(out[p + 1] * (1 - a) + 46 * a);
-        out[p + 2] = clamp255(out[p + 2] * (1 - a) + 58 * a);
+        out[p] = clamp255(out[p] * (1 - a) + 255 * a);
+        out[p + 1] = clamp255(out[p + 1] * (1 - a) + 38 * a);
+        out[p + 2] = clamp255(out[p + 2] * (1 - a) + 25 * a);
       }
     }
 
@@ -660,11 +680,12 @@ export function initLayersDemo(t) {
     renderHandles();
   }
 
+  // Exact Mirume handle rendering (`DevelopMaskOverlay.swift`)
   function renderHandles() {
     if (!overlaySvg) return;
     const layer = getActiveLayer();
     const comp = getActiveComponent();
-    if (!layer || !comp || showBefore) {
+    if (!layer || !comp || showBefore || !editOnPicture) {
       overlaySvg.innerHTML = '';
       return;
     }
@@ -680,47 +701,57 @@ export function initLayersDemo(t) {
       const dx = x2 - x1;
       const dy = y2 - y1;
       const len = Math.hypot(dx, dy) || 1;
-      const px = (-dy / len) * 38;
-      const py = (dx / len) * 38;
+      const px = (-dy / len) * 48;
+      const py = (dx / len) * 48;
 
       svg = `
-        <line x1="${x1 - px}" y1="${y1 - py}" x2="${x1 + px}" y2="${y1 + py}" class="lh-guide lh-guide--dash" />
-        <line x1="${mx - px}" y1="${my - py}" x2="${mx + px}" y2="${my + py}" class="lh-guide lh-guide--mid" />
-        <line x1="${x2 - px}" y1="${y2 - py}" x2="${x2 + px}" y2="${y2 + py}" class="lh-guide lh-guide--dash" />
-        <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" class="lh-axis" />
-        <circle cx="${x1}" cy="${y1}" r="2.2" class="lh-pin lh-pin--start" data-handle="linear-start" />
-        <circle cx="${x2}" cy="${y2}" r="2.2" class="lh-pin lh-pin--end" data-handle="linear-end" />
+        <line x1="${x1 - px}" y1="${y1 - py}" x2="${x1 + px}" y2="${y1 + py}" class="mh-halo" />
+        <line x1="${x1 - px}" y1="${y1 - py}" x2="${x1 + px}" y2="${y1 + py}" class="mh-line" />
+        <line x1="${mx - px}" y1="${my - py}" x2="${mx + px}" y2="${my + py}" class="mh-halo" />
+        <line x1="${mx - px}" y1="${my - py}" x2="${mx + px}" y2="${my + py}" class="mh-line mh-line--dash" />
+        <line x1="${x2 - px}" y1="${y2 - py}" x2="${x2 + px}" y2="${y2 + py}" class="mh-halo" />
+        <line x1="${x2 - px}" y1="${y2 - py}" x2="${x2 + px}" y2="${y2 + py}" class="mh-line" />
+        <circle cx="${x1}" cy="${y1}" r="1.45" class="mh-dot" />
+        <circle cx="${mx}" cy="${my}" r="1.0" class="mh-dot" />
+        <circle cx="${x2}" cy="${y2}" r="1.45" class="mh-dot" />
       `;
     } else if (comp.type === 'controlPoint') {
       const cx = comp.center.x * 150;
       const cy = comp.center.y * 100;
       const r = comp.radius * 150;
+      const f = clamp01((comp.feather || 0) / 100);
+      const outerR = r * (1 + f * 0.55);
+      const knobX = cx + r + 5.8;
+      const diag = Math.SQRT1_2;
+      const fDotX = cx + outerR * diag;
+      const fDotY = cy + outerR * diag;
+
       svg = `
-        <circle cx="${cx}" cy="${cy}" r="${r}" class="lh-ring" />
-        <circle cx="${cx}" cy="${cy}" r="${r * 0.45}" class="lh-ring lh-ring--inner" />
-        <line x1="${cx}" y1="${cy}" x2="${cx + r}" y2="${cy}" class="lh-axis" />
-        <circle cx="${cx}" cy="${cy}" r="2.5" class="lh-pin lh-pin--cp" data-handle="cp-center" />
-        <circle cx="${cx + r}" cy="${cy}" r="1.8" class="lh-pin lh-pin--end" data-handle="cp-radius" />
+        ${
+          f > 0
+            ? `<circle cx="${cx}" cy="${cy}" r="${outerR}" class="mh-halo" />
+               <circle cx="${cx}" cy="${cy}" r="${outerR}" class="mh-line mh-line--dash" />`
+            : ''
+        }
+        <circle cx="${cx}" cy="${cy}" r="${r}" class="mh-halo" />
+        <circle cx="${cx}" cy="${cy}" r="${r}" class="mh-line" />
+        <line x1="${cx + r}" y1="${cy}" x2="${knobX}" y2="${cy}" class="mh-halo" />
+        <line x1="${cx + r}" y1="${cy}" x2="${knobX}" y2="${cy}" class="mh-line" />
+        <circle cx="${cx + r}" cy="${cy}" r="1.05" class="mh-dot" />
+        <circle cx="${cx - r}" cy="${cy}" r="1.05" class="mh-dot" />
+        <circle cx="${cx}" cy="${cy - r}" r="1.05" class="mh-dot" />
+        <circle cx="${cx}" cy="${cy + r}" r="1.05" class="mh-dot" />
+        <circle cx="${cx}" cy="${cy}" r="1.35" class="mh-dot" />
+        <circle cx="${knobX}" cy="${cy}" r="1.35" class="mh-dot mh-dot--yellow" />
+        <circle cx="${fDotX}" cy="${fDotY}" r="1.2" class="mh-dot mh-dot--teal" />
       `;
     } else if (comp.type === 'select') {
+      // Exact Apple Vision AI Select dots: systemGreen for include, systemRed for exclude
       const incHtml = (comp.include || [])
-        .map(
-          (p) => `
-          <g transform="translate(${p.x * 150}, ${p.y * 100})" class="lh-seed lh-seed--inc">
-            <circle r="2.7" />
-            <line x1="-1.25" y1="0" x2="1.25" y2="0" />
-            <line x1="0" y1="-1.25" x2="0" y2="1.25" />
-          </g>`
-        )
+        .map((p) => `<circle cx="${p.x * 150}" cy="${p.y * 100}" r="1.65" class="mh-dot mh-dot--green" />`)
         .join('');
       const excHtml = (comp.exclude || [])
-        .map(
-          (p) => `
-          <g transform="translate(${p.x * 150}, ${p.y * 100})" class="lh-seed lh-seed--exc">
-            <circle r="2.7" />
-            <line x1="-1.25" y1="0" x2="1.25" y2="0" />
-          </g>`
-        )
+        .map((p) => `<circle cx="${p.x * 150}" cy="${p.y * 100}" r="1.65" class="mh-dot mh-dot--red" />`)
         .join('');
       svg = incHtml + excHtml;
     }
@@ -728,61 +759,192 @@ export function initLayersDemo(t) {
     overlaySvg.innerHTML = svg;
   }
 
-  function formatModeBadge(mode) {
-    if (mode === 'subtract') return { sym: '−', label: t('layers.demo.modes.subtract'), cls: 'is-sub' };
-    if (mode === 'intersect') return { sym: '∩', label: t('layers.demo.modes.intersect'), cls: 'is-int' };
-    return { sym: '+', label: t('layers.demo.modes.add'), cls: 'is-add' };
-  }
+  function renderMaskSection() {
+    if (!maskSecEl) return;
+    const layer = getActiveLayer();
+    const comp = getActiveComponent();
 
-  function buildFormulaText(layer) {
-    if (!layer) return t('layers.demo.imageLayerFormula');
-    return layer.components
-      .map((c, idx) => {
-        const name = `${t(c.labelKey)}${c.inverted ? ` (${t('layers.demo.invertedShort')})` : ''}`;
-        if (idx === 0) return name;
-        const sym = c.mode === 'intersect' ? '∩' : c.mode === 'subtract' ? '−' : '+';
-        return `${sym} ${name}`;
-      })
-      .join(' ');
+    if (!layer || !comp || comp.type === 'subject' || comp.type === 'background') {
+      maskSecEl.hidden = true;
+      maskSecEl.innerHTML = '';
+      return;
+    }
+
+    maskSecEl.hidden = false;
+    const titlePrefix = t('layers.demo.maskSecPrefix') || 'Mask';
+    const header = `
+      <div class="mw-sec-head">
+        <span><i class="mw-chev">⌄</i> ${titlePrefix}: ${t(layer.nameKey)}</span>
+      </div>
+      <div class="mw-mask-subhead">
+        ${iconSvg(SHAPE_ICONS[comp.type] || SHAPE_ICONS.subject)}
+        <span>${t(comp.labelKey)}</span>
+      </div>
+    `;
+
+    if (comp.type === 'controlPoint') {
+      const isBell = comp.falloff !== 'even';
+      maskSecEl.innerHTML = `
+        ${header}
+        <div class="mw-seg" role="group" aria-label="Falloff">
+          <button type="button" class="mw-seg-btn${!isBell ? ' is-on' : ''}" data-cp-falloff="even">${t('layers.demo.falloffEven')}</button>
+          <button type="button" class="mw-seg-btn${isBell ? ' is-on' : ''}" data-cp-falloff="bell">${t('layers.demo.falloffBell')}</button>
+        </div>
+        <div class="mw-sliders">
+          <label class="mw-slider-row">
+            <span class="mw-slider-label">${t('layers.demo.toneSel')}</span>
+            <input class="mw-range" type="range" min="0" max="100" value="${comp.tone}" data-comp-prop="tone" />
+            <span class="mw-num" data-comp-val="tone">${comp.tone}</span>
+          </label>
+          <label class="mw-slider-row">
+            <span class="mw-slider-label">${t('layers.demo.colorSel')}</span>
+            <input class="mw-range" type="range" min="0" max="100" value="${comp.color}" data-comp-prop="color" />
+            <span class="mw-num" data-comp-val="color">${comp.color}</span>
+          </label>
+        </div>
+      `;
+
+      maskSecEl.querySelectorAll('[data-cp-falloff]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          comp.falloff = btn.dataset.cpFalloff;
+          renderAll();
+        });
+      });
+    } else if (comp.type === 'linear') {
+      maskSecEl.innerHTML = `
+        ${header}
+        <div class="mw-sliders">
+          <label class="mw-slider-row">
+            <span class="mw-slider-label">${t('layers.demo.toneSel')}</span>
+            <input class="mw-range" type="range" min="0" max="100" value="${comp.tone || 0}" data-comp-prop="tone" />
+            <span class="mw-num" data-comp-val="tone">${comp.tone || 0}</span>
+          </label>
+          <label class="mw-slider-row">
+            <span class="mw-slider-label">${t('layers.demo.colorSel')}</span>
+            <input class="mw-range" type="range" min="0" max="100" value="${comp.color || 0}" data-comp-prop="color" />
+            <span class="mw-num" data-comp-val="color">${comp.color || 0}</span>
+          </label>
+        </div>
+      `;
+    } else if (comp.type === 'select') {
+      maskSecEl.innerHTML = `
+        ${header}
+        <p class="mw-hint-copy">${t('layers.demo.selectDesc')}</p>
+        <div class="mw-seg" role="group" aria-label="AI Select mode">
+          <button type="button" class="mw-seg-btn${selectPinMode === 'include' ? ' is-on' : ''}" data-sel-mode="include">${t('layers.demo.selInclude')}</button>
+          <button type="button" class="mw-seg-btn${selectPinMode === 'exclude' ? ' is-on' : ''}" data-sel-mode="exclude">${t('layers.demo.selExclude')}</button>
+        </div>
+        <div class="mw-btn-row">
+          <button type="button" class="mw-mac-btn" data-sel-reset="1">${t('layers.demo.selReset')}</button>
+        </div>
+      `;
+
+      maskSecEl.querySelectorAll('[data-sel-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          selectPinMode = btn.dataset.selMode;
+          renderMaskSection();
+        });
+      });
+      maskSecEl.querySelector('[data-sel-reset]')?.addEventListener('click', () => {
+        comp.include = [
+          { x: 0.22, y: 0.28 },
+          { x: 0.78, y: 0.34 },
+        ];
+        comp.exclude = [{ x: 0.42, y: 0.14 }];
+        selectPinMode = 'include';
+        renderAll();
+      });
+    } else if (comp.type === 'luminance') {
+      const lowPct = Math.round(comp.low * 100);
+      const highPct = Math.round(comp.high * 100);
+      const softPct = Math.round(comp.softness * 100);
+      maskSecEl.innerHTML = `
+        ${header}
+        <div class="mw-luma-bar" aria-hidden="true">
+          <div class="mw-luma-band" style="left:${lowPct}%;width:${Math.max(2, highPct - lowPct)}%"></div>
+          <span class="mw-luma-thumb" style="left:${lowPct}%"></span>
+          <span class="mw-luma-thumb" style="left:${highPct}%"></span>
+        </div>
+        <div class="mw-sliders">
+          <label class="mw-slider-row">
+            <span class="mw-slider-label">${t('layers.demo.lumaLow')}</span>
+            <input class="mw-range" type="range" min="0" max="95" value="${lowPct}" data-luma-prop="low" />
+            <span class="mw-num" data-luma-val="low">${lowPct}</span>
+          </label>
+          <label class="mw-slider-row">
+            <span class="mw-slider-label">${t('layers.demo.lumaSoft')}</span>
+            <input class="mw-range" type="range" min="0" max="40" value="${softPct}" data-luma-prop="softness" />
+            <span class="mw-num" data-luma-val="softness">${softPct}</span>
+          </label>
+        </div>
+      `;
+
+      maskSecEl.querySelectorAll('[data-luma-prop]').forEach((inp) => {
+        inp.addEventListener('input', () => {
+          const prop = inp.dataset.lumaProp;
+          const v = Number(inp.value);
+          comp[prop] = v / 100;
+          const valEl = maskSecEl.querySelector(`[data-luma-val="${prop}"]`);
+          if (valEl) valEl.textContent = String(v);
+          const lowP = Math.round(comp.low * 100);
+          const highP = Math.round(comp.high * 100);
+          const band = maskSecEl.querySelector('.mw-luma-band');
+          const thumbs = maskSecEl.querySelectorAll('.mw-luma-thumb');
+          if (band) {
+            band.style.left = `${lowP}%`;
+            band.style.width = `${Math.max(2, highP - lowP)}%`;
+          }
+          if (thumbs[0]) thumbs[0].style.left = `${lowP}%`;
+          renderCanvas();
+        });
+      });
+    } else if (comp.type === 'brush') {
+      const sizeVal = Math.round(brushRadius * 100);
+      maskSecEl.innerHTML = `
+        ${header}
+        <div class="mw-sliders">
+          <label class="mw-slider-row">
+            <span class="mw-slider-label">${t('layers.demo.brushSize')}</span>
+            <input class="mw-range" type="range" min="2" max="15" value="${sizeVal}" data-brush-prop="size" />
+            <span class="mw-num" data-brush-val="size">${sizeVal}</span>
+          </label>
+          <label class="mw-slider-row">
+            <span class="mw-slider-label">${t('layers.demo.brushFlow')}</span>
+            <input class="mw-range" type="range" min="15" max="100" value="${brushFlow}" data-brush-prop="flow" />
+            <span class="mw-num" data-brush-val="flow">${brushFlow}</span>
+          </label>
+        </div>
+      `;
+
+      maskSecEl.querySelectorAll('[data-brush-prop]').forEach((inp) => {
+        inp.addEventListener('input', () => {
+          const v = Number(inp.value);
+          if (inp.dataset.brushProp === 'size') brushRadius = v / 100;
+          else brushFlow = v;
+          const valEl = maskSecEl.querySelector(`[data-brush-val="${inp.dataset.brushProp}"]`);
+          if (valEl) valEl.textContent = String(v);
+        });
+      });
+    }
+
+    // Bind generic tone/color selectivity sliders
+    maskSecEl.querySelectorAll('[data-comp-prop]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const prop = inp.dataset.compProp;
+        const v = Number(inp.value);
+        comp[prop] = v;
+        const valEl = maskSecEl.querySelector(`[data-comp-val="${prop}"]`);
+        if (valEl) valEl.textContent = String(v);
+        renderCanvas();
+      });
+    });
   }
 
   function renderUI() {
     const activeLayer = getActiveLayer();
     const activeComp = getActiveComponent();
 
-    // Top quick preset chips
-    if (presetsEl) {
-      presetsEl.innerHTML = layers
-        .map(
-          (l) => `
-          <button
-            type="button"
-            class="cull-device-chip${l.id === activeLayerId ? ' is-active' : ''}"
-            data-layer-preset="${l.id}"
-          >
-            <span class="cull-device-dot" aria-hidden="true"></span>
-            <span>${t(l.nameKey)}</span>
-          </button>`
-        )
-        .join('');
-
-      presetsEl.querySelectorAll('[data-layer-preset]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const id = btn.dataset.layerPreset;
-          const target = layers.find((l) => l.id === id);
-          if (!target) return;
-          target.enabled = true;
-          activeLayerId = id;
-          activeComponentId = target.components[target.components.length - 1]?.id || null;
-          brushMode = null;
-          showBefore = false;
-          showMask = true;
-          renderAll();
-        });
-      });
-    }
-
-    // Tool palette row (Mirume's real 6-tool Layers & Masks bar)
+    // 6-icon Mirume toolbar (Brush | Linear | Radial | ControlPoint | AI | divider | Erase)
     if (paletteEl) {
       const activeTool = brushMode === 'erase'
         ? 'erase'
@@ -791,41 +953,47 @@ export function initLayersDemo(t) {
           : activeComp?.type === 'linear'
             ? 'linear'
             : activeComp?.type === 'controlPoint'
-              ? 'controlPoint'
+              ? (activeComp.falloff === 'even' ? 'radial' : 'controlPoint')
               : activeComp?.type === 'brush'
                 ? (activeComp.mode === 'subtract' ? 'erase' : 'brush')
                 : activeLayer?.tool || null;
 
-      const tools = [
+      const leftTools = [
         { id: 'brush', label: t('layers.demo.tools.brush') },
         { id: 'linear', label: t('layers.demo.tools.linear') },
         { id: 'radial', label: t('layers.demo.tools.radial') },
         { id: 'controlPoint', label: t('layers.demo.tools.controlPoint') },
         { id: 'ai', label: t('layers.demo.tools.ai') },
-        { id: 'erase', label: t('layers.demo.tools.erase') },
       ];
 
-      paletteEl.innerHTML = tools
-        .map(
-          (tool) => `
-          <button
-            type="button"
-            class="lp-tool${activeTool === tool.id ? ' is-active' : ''}"
-            data-lp-tool="${tool.id}"
-            title="${tool.label}"
-            aria-label="${tool.label}"
-            aria-pressed="${String(activeTool === tool.id)}"
-          >
-            ${iconSvg(TOOL_ICONS[tool.id])}
-            <span class="lp-tool-label">${tool.label}</span>
-          </button>`
-        )
-        .join('');
+      const btnHtml = (tool) => `
+        <button
+          type="button"
+          class="mw-tool${activeTool === tool.id ? ' is-active' : ''}"
+          data-lp-tool="${tool.id}"
+          title="${tool.label}"
+          aria-label="${tool.label}"
+          aria-pressed="${String(activeTool === tool.id)}"
+        >${iconSvg(TOOL_ICONS[tool.id])}</button>`;
+
+      paletteEl.innerHTML =
+        leftTools.map(btnHtml).join('') +
+        `<span class="mw-palette-sep" aria-hidden="true"></span>` +
+        btnHtml({ id: 'erase', label: t('layers.demo.tools.erase') });
 
       paletteEl.querySelectorAll('[data-lp-tool]').forEach((btn) => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
           const toolId = btn.dataset.lpTool;
           showBefore = false;
+          if (toolId === 'ai') {
+            aiMenuOpen = !aiMenuOpen;
+            if (aiMenuEl) aiMenuEl.hidden = !aiMenuOpen;
+            return;
+          }
+          aiMenuOpen = false;
+          if (aiMenuEl) aiMenuEl.hidden = true;
+
           if (toolId === 'brush') {
             if (!activeLayerId) activeLayerId = 'subject';
             const l = getActiveLayer();
@@ -834,6 +1002,7 @@ export function initLayersDemo(t) {
             if (brushMode === 'paint') {
               ensureBrushComponent(l, false);
               showMask = true;
+              editOnPicture = true;
             }
           } else if (toolId === 'erase') {
             if (!activeLayerId) activeLayerId = 'subject';
@@ -843,6 +1012,7 @@ export function initLayersDemo(t) {
             if (brushMode === 'erase') {
               ensureBrushComponent(l, true);
               showMask = true;
+              editOnPicture = true;
             }
           } else if (toolId === 'linear') {
             brushMode = null;
@@ -851,28 +1021,26 @@ export function initLayersDemo(t) {
             l.enabled = true;
             activeComponentId = 'sky-grad';
             showMask = true;
+            editOnPicture = true;
           } else if (toolId === 'controlPoint' || toolId === 'radial') {
             brushMode = null;
             activeLayerId = 'control';
             const l = getActiveLayer();
             l.enabled = true;
             activeComponentId = 'cp-1';
+            const c = l.components.find((item) => item.id === 'cp-1');
+            if (c) c.falloff = toolId === 'radial' ? 'even' : 'bell';
             showMask = true;
-          } else if (toolId === 'ai') {
-            brushMode = null;
-            const nextAi = activeLayerId === 'subject' ? 'select' : 'subject';
-            activeLayerId = nextAi;
-            const l = getActiveLayer();
-            l.enabled = true;
-            activeComponentId = l.components[0]?.id || null;
-            showMask = true;
+            editOnPicture = true;
           }
           renderAll();
         });
       });
     }
 
-    // Layers & Masks Outline Stack
+    if (aiMenuEl) aiMenuEl.hidden = !aiMenuOpen;
+
+    // Layers & Masks Outline Box (mirrors `LayersPanel.swift` rows)
     if (outlineEl) {
       const rowsHtml = layers
         .map((layer) => {
@@ -880,21 +1048,28 @@ export function initLayersDemo(t) {
           const compsHtml = layer.components
             .map((comp, idx) => {
               const isCompSel = isSelected && activeComp?.id === comp.id;
-              const modeInfo = formatModeBadge(comp.mode);
-              const canCycleMode = idx > 0;
+              const isNonAdd = comp.mode !== 'add';
+              const modeTitle =
+                comp.mode === 'intersect'
+                  ? t('layers.demo.modes.intersect')
+                  : comp.mode === 'subtract'
+                    ? t('layers.demo.modes.subtract')
+                    : t('layers.demo.modes.add');
               return `
-                <div class="lp-mask-row${isCompSel ? ' is-selected' : ''}" data-select-comp="${layer.id}:${comp.id}">
-                  <span class="lp-mask-icon">${iconSvg(SHAPE_ICONS[comp.type] || SHAPE_ICONS.subject)}</span>
-                  <span class="lp-mask-name">${t(comp.labelKey)}</span>
-                  <div class="lp-mask-actions">
-                    ${
-                      canCycleMode
-                        ? `<button type="button" class="lp-mode-btn ${modeInfo.cls}" data-cycle-mode="${layer.id}:${comp.id}" title="${t('layers.demo.cycleModeTip')}">${modeInfo.sym} ${modeInfo.label}</button>`
-                        : `<span class="lp-mode-static">${modeInfo.sym}</span>`
-                    }
+                <div class="mw-row mw-row--mask${isCompSel ? ' is-selected' : ''}" data-select-comp="${layer.id}:${comp.id}">
+                  <span class="mw-row-icon">${iconSvg(SHAPE_ICONS[comp.type] || SHAPE_ICONS.subject)}</span>
+                  <span class="mw-row-name">${t(comp.labelKey)}</span>
+                  <span class="mw-row-actions">
                     <button
                       type="button"
-                      class="lp-icon-btn${comp.inverted ? ' is-on' : ''}"
+                      class="mw-row-btn${isNonAdd ? ' is-orange' : ''}${idx === 0 ? ' is-muted' : ''}"
+                      data-cycle-mode="${layer.id}:${comp.id}"
+                      title="${idx > 0 ? t('layers.demo.cycleModeTip') : modeTitle}"
+                      aria-label="${modeTitle}"
+                    >${iconSvg(MODE_ICONS[comp.mode] || MODE_ICONS.add)}</button>
+                    <button
+                      type="button"
+                      class="mw-row-btn${comp.inverted ? ' is-plum' : ''}"
                       data-invert-comp="${layer.id}:${comp.id}"
                       title="${t('layers.demo.invertTip')}"
                       aria-label="${t('layers.demo.invertTip')}"
@@ -902,20 +1077,20 @@ export function initLayersDemo(t) {
                     >◐</button>
                     ${
                       comp.type === 'brush'
-                        ? `<button type="button" class="lp-icon-btn" data-remove-comp="${layer.id}:${comp.id}" title="Remove brush mask" aria-label="Remove brush mask">&times;</button>`
-                        : ''
+                        ? `<button type="button" class="mw-row-btn" data-remove-comp="${layer.id}:${comp.id}" title="Delete mask" aria-label="Delete mask">&times;</button>`
+                        : `<span class="mw-row-btn is-dim" aria-hidden="true">&times;</span>`
                     }
-                  </div>
+                  </span>
                 </div>`;
             })
             .join('');
 
           return `
-            <div class="lp-layer-group${layer.enabled ? '' : ' is-disabled'}">
-              <div class="lp-layer-row${isSelected ? ' is-selected' : ''}" data-select-layer="${layer.id}">
+            <div class="mw-layer-group${layer.enabled ? '' : ' is-disabled'}">
+              <div class="mw-row mw-row--layer${isSelected ? ' is-selected' : ''}" data-select-layer="${layer.id}">
                 <button
                   type="button"
-                  class="lp-eye-btn${layer.enabled ? ' is-on' : ''}"
+                  class="mw-eye${layer.enabled ? ' is-on' : ''}"
                   data-toggle-layer="${layer.id}"
                   aria-label="${t('layers.demo.toggleLayer')}"
                   aria-pressed="${String(layer.enabled)}"
@@ -926,25 +1101,22 @@ export function initLayersDemo(t) {
                       : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 10.6a3 3 0 0 0 4.2 4.2"/><path d="M9.9 5.2A10.7 10.7 0 0 1 12 5.5c6.2 0 10 6.5 10 6.5a17.6 17.6 0 0 1-3.2 4"/><path d="M6.4 6.5C3.9 8.3 2 12 2 12s3.8 6.5 10 6.5a10.4 10.4 0 0 0 3.7-.7"/></svg>`
                   }
                 </button>
-                <span class="lp-layer-name">${t(layer.nameKey)}</span>
-                <span class="lp-layer-tag lp-layer-tag--${layer.tagKind}">${t(layer.tagKey)}</span>
-                <span class="lp-layer-op">${layer.opacity}%</span>
+                <span class="mw-row-name">${t(layer.nameKey)}</span>
+                <span class="mw-row-plus" aria-hidden="true">${iconSvg(MODE_ICONS.add)}</span>
               </div>
-              ${isSelected ? `<div class="lp-mask-children">${compsHtml}</div>` : ''}
+              ${isSelected ? compsHtml : ''}
             </div>`;
         })
         .join('');
 
       const imageRowHtml = `
-        <div class="lp-layer-row lp-layer-row--base${activeLayerId === null ? ' is-selected' : ''}" data-select-base="1">
-          <span class="lp-base-icon">${iconSvg(SHAPE_ICONS.background)}</span>
-          <span class="lp-layer-name">${t('layers.demo.imageLayer')}</span>
-          <span class="lp-layer-op">RAW</span>
+        <div class="mw-row mw-row--base${activeLayerId === null ? ' is-selected' : ''}" data-select-base="1">
+          <span class="mw-row-icon">${iconSvg(SHAPE_ICONS.background)}</span>
+          <span class="mw-row-name">${t('layers.demo.imageLayer')}</span>
         </div>`;
 
       outlineEl.innerHTML = rowsHtml + imageRowHtml;
 
-      // Wire layer clicks & eye toggles
       outlineEl.querySelectorAll('[data-toggle-layer]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -985,8 +1157,9 @@ export function initLayersDemo(t) {
           e.stopPropagation();
           const [lid, cid] = btn.dataset.cycleMode.split(':');
           const l = layers.find((item) => item.id === lid);
-          const c = l?.components.find((item) => item.id === cid);
-          if (!c) return;
+          const idx = l?.components.findIndex((item) => item.id === cid) ?? -1;
+          if (idx <= 0) return;
+          const c = l.components[idx];
           const order = ['intersect', 'add', 'subtract'];
           c.mode = order[(order.indexOf(c.mode) + 1) % order.length];
           activeLayerId = lid;
@@ -1035,66 +1208,103 @@ export function initLayersDemo(t) {
       });
     }
 
-    // Opacity & Feather sliders
+    // Opacity & Feather
     if (opacityInput && opacityValEl) {
       opacityInput.disabled = !activeLayer;
       opacityInput.value = String(activeLayer ? activeLayer.opacity : 100);
-      opacityValEl.textContent = `${activeLayer ? activeLayer.opacity : 100}%`;
+      opacityValEl.textContent = String(activeLayer ? activeLayer.opacity : 100);
     }
     if (featherInput && featherValEl) {
       featherInput.disabled = !activeComp;
       featherInput.value = String(activeComp ? activeComp.feather : 0);
-      featherValEl.textContent = `${activeComp ? activeComp.feather : 0}`;
+      featherValEl.textContent = String(activeComp ? activeComp.feather : 0);
     }
 
-    // AI Select Include/Exclude bar
-    if (selectModeBar) {
-      const isSelect = activeComp?.type === 'select' && !brushMode;
-      selectModeBar.hidden = !isSelect;
-      if (isSelect) {
-        selectIncludeBtn?.classList.toggle('is-active', selectPinMode === 'include');
-        selectExcludeBtn?.classList.toggle('is-active', selectPinMode === 'exclude');
-      }
+    // Local Exposure & Saturation section
+    if (expSecEl && expInput && expValEl && satInput && satValEl) {
+      expSecEl.classList.toggle('is-dim', !activeLayer);
+      expInput.disabled = !activeLayer;
+      satInput.disabled = !activeLayer;
+      const ev = activeLayer ? activeLayer.expEV : 0;
+      const sat = activeLayer ? activeLayer.satShift : 0;
+      expInput.value = String(Math.round(ev * 100));
+      expValEl.textContent = `${ev > 0 ? '+' : ''}${ev.toFixed(2)}`;
+      satInput.value = String(Math.round(sat));
+      satValEl.textContent = String(Math.round(sat));
     }
 
-    // Canvas HUD pills
-    if (hudTitleEl) {
-      hudTitleEl.textContent = activeLayer ? t(activeLayer.nameKey) : t('layers.demo.imageLayer');
-    }
-    if (hudFormulaEl) {
-      hudFormulaEl.textContent = buildFormulaText(activeLayer);
-    }
-    if (hudHintEl) {
-      if (brushMode === 'paint') {
-        hudHintEl.textContent = t('layers.demo.brushPaintHint');
-      } else if (brushMode === 'erase') {
-        hudHintEl.textContent = t('layers.demo.brushEraseHint');
-      } else if (activeLayer) {
-        hudHintEl.textContent = t(activeLayer.hintKey);
-      } else {
-        hudHintEl.textContent = t('layers.demo.imageLayerHint');
-      }
-    }
+    // Status buttons
     if (showMaskBtn) {
-      showMaskBtn.classList.toggle('is-rubylith', showMask && !showBefore && activeLayer !== null);
+      showMaskBtn.classList.toggle('is-on', showMask && !showBefore && activeLayer !== null);
       showMaskBtn.setAttribute('aria-pressed', String(showMask));
     }
+    if (editOnPicBtn) {
+      editOnPicBtn.classList.toggle('is-on', editOnPicture && !showBefore && activeLayer !== null);
+      editOnPicBtn.setAttribute('aria-pressed', String(editOnPicture));
+    }
     if (compareBtn) {
-      compareBtn.classList.toggle('is-enhanced', showBefore);
+      compareBtn.classList.toggle('is-on', showBefore);
       compareBtn.setAttribute('aria-pressed', String(showBefore));
     }
-    if (adjSummaryEl) {
-      adjSummaryEl.textContent = activeLayer ? t(activeLayer.adjustmentsKey) : t('layers.demo.imageLayerAdj');
+
+    // Dynamic Mask: section
+    renderMaskSection();
+
+    // Quiet preset bar below the macOS window
+    if (presetsEl) {
+      presetsEl.innerHTML =
+        layers
+          .map(
+            (l) => `
+            <button type="button" class="mw-preset${l.id === activeLayerId && !showBefore ? ' is-active' : ''}" data-layer-preset="${l.id}">
+              ${t(l.nameKey)}
+            </button>`
+          )
+          .join('') +
+        `<button type="button" class="mw-preset mw-preset--mask${showMask && !showBefore ? ' is-rubylith' : ''}" data-quick-mask="1">${t('layers.demo.showMask')} (M)</button>` +
+        `<button type="button" class="mw-preset${showBefore ? ' is-active' : ''}" data-quick-orig="1">${t('layers.demo.beforeAfter')} (\\)</button>`;
+
+      presetsEl.querySelectorAll('[data-layer-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.layerPreset;
+          const target = layers.find((l) => l.id === id);
+          if (!target) return;
+          target.enabled = true;
+          activeLayerId = id;
+          activeComponentId = target.components[target.components.length - 1]?.id || null;
+          brushMode = null;
+          showBefore = false;
+          showMask = true;
+          editOnPicture = true;
+          renderAll();
+        });
+      });
+
+      presetsEl.querySelector('[data-quick-mask]')?.addEventListener('click', () => {
+        showBefore = false;
+        showMask = !showMask;
+        renderAll();
+      });
+
+      presetsEl.querySelector('[data-quick-orig]')?.addEventListener('click', () => {
+        showBefore = !showBefore;
+        renderAll();
+      });
     }
 
-    // Cursor cue on canvas stage
-    const viewport = document.getElementById('layers-viewport');
+    if (hudHintEl) {
+      if (brushMode === 'paint') hudHintEl.textContent = t('layers.demo.brushPaintHint');
+      else if (brushMode === 'erase') hudHintEl.textContent = t('layers.demo.brushEraseHint');
+      else if (activeLayer) hudHintEl.textContent = t(activeLayer.hintKey);
+      else hudHintEl.textContent = t('layers.demo.imageLayerHint');
+    }
+
     if (viewport) {
-      viewport.classList.toggle('is-brush', brushMode !== null);
-      viewport.classList.toggle('is-select', activeComp?.type === 'select' && !brushMode);
+      viewport.classList.toggle('is-brush', brushMode !== null && editOnPicture);
+      viewport.classList.toggle('is-select', activeComp?.type === 'select' && !brushMode && editOnPicture);
       viewport.classList.toggle(
         'is-draggable',
-        (activeComp?.type === 'controlPoint' || activeComp?.type === 'linear') && !brushMode
+        (activeComp?.type === 'controlPoint' || activeComp?.type === 'linear') && !brushMode && editOnPicture
       );
     }
   }
@@ -1102,9 +1312,9 @@ export function initLayersDemo(t) {
   function renderAll() {
     renderUI();
     renderCanvas();
+    updateScribble();
   }
 
-  // Pointer coordinates normalized 0..1 on the canvas
   function getNormPoint(e) {
     const rect = canvas.getBoundingClientRect();
     return {
@@ -1113,15 +1323,60 @@ export function initLayersDemo(t) {
     };
   }
 
-  // Interactive canvas events (drag Control Point / Linear Gradient, click AI Select pins, paint Brush/Erase)
-  const viewport = document.getElementById('layers-viewport');
+  // Mark discovered on first real interaction inside the Mirume window or preset bar
+  deck.addEventListener('pointerdown', markInteracted);
+  presetsEl?.addEventListener('pointerdown', markInteracted);
+  scribbleEl?.addEventListener('click', () => {
+    markInteracted();
+    deck.focus({ preventScroll: true });
+    // Cycle to AI Select or toggle mask so clicking the scribble itself rewards the user immediately
+    const target = layers.find((l) => l.id === 'control');
+    if (target) {
+      target.enabled = true;
+      activeLayerId = 'control';
+      activeComponentId = 'cp-1';
+      brushMode = null;
+      showBefore = false;
+      showMask = true;
+      editOnPicture = true;
+      renderAll();
+    }
+  });
+
+  // AI menu picks
+  aiMenuEl?.querySelectorAll('[data-ai-pick]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.aiPick;
+      aiMenuOpen = false;
+      const target = layers.find((l) => l.id === id);
+      if (!target) return;
+      target.enabled = true;
+      activeLayerId = id;
+      activeComponentId = target.components[0]?.id || null;
+      brushMode = null;
+      showBefore = false;
+      showMask = true;
+      editOnPicture = true;
+      renderAll();
+    });
+  });
+
+  document.addEventListener('click', () => {
+    if (aiMenuOpen) {
+      aiMenuOpen = false;
+      if (aiMenuEl) aiMenuEl.hidden = true;
+    }
+  });
+
+  // Canvas pointer interactions
   if (viewport) {
     viewport.addEventListener('pointerdown', (e) => {
-      if (e.target.closest('button')) return;
       if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (!editOnPicture || showBefore) return;
       const layer = getActiveLayer();
       const comp = getActiveComponent();
-      if (!layer || !comp || showBefore) return;
+      if (!layer || !comp) return;
 
       const pt = getNormPoint(e);
 
@@ -1139,15 +1394,18 @@ export function initLayersDemo(t) {
         const dCenter = Math.hypot((pt.x - comp.center.x) * 1.5, pt.y - comp.center.y);
         const edgeX = comp.center.x + comp.radius;
         const dEdge = Math.hypot((pt.x - edgeX) * 1.5, pt.y - comp.center.y);
-        draggingHandle = dEdge < 0.08 && dEdge < dCenter ? 'cp-radius' : 'cp-center';
+        const f = clamp01((comp.feather || 0) / 100);
+        const outerR = comp.radius * (1 + f * 0.55);
+        const fX = comp.center.x + outerR * Math.SQRT1_2;
+        const fY = comp.center.y + outerR * Math.SQRT1_2 * (CANVAS_W / CANVAS_H);
+        const dFeather = Math.hypot((pt.x - fX) * 1.5, pt.y - fY);
+
+        if (dFeather < 0.08 && dFeather < dEdge) draggingHandle = 'cp-feather';
+        else if (dEdge < 0.08 && dEdge < dCenter) draggingHandle = 'cp-radius';
+        else draggingHandle = 'cp-center';
+
         viewport.setPointerCapture?.(e.pointerId);
-        if (draggingHandle === 'cp-center') {
-          comp.center = pt;
-        } else {
-          const dx = pt.x - comp.center.x;
-          const dy = (pt.y - comp.center.y) * (CANVAS_H / CANVAS_W);
-          comp.radius = Math.max(0.08, Math.min(0.45, Math.hypot(dx, dy)));
-        }
+        if (draggingHandle === 'cp-center') comp.center = pt;
         renderCanvas();
         return;
       }
@@ -1165,11 +1423,8 @@ export function initLayersDemo(t) {
 
       if (comp.type === 'select') {
         const isExclude = e.altKey || selectPinMode === 'exclude';
-        if (isExclude) {
-          comp.exclude = [...(comp.exclude || []).slice(-3), pt];
-        } else {
-          comp.include = [...(comp.include || []).slice(-3), pt];
-        }
+        if (isExclude) comp.exclude = [...(comp.exclude || []).slice(-3), pt];
+        else comp.include = [...(comp.include || []).slice(-3), pt];
         showMask = true;
         renderAll();
       }
@@ -1195,7 +1450,16 @@ export function initLayersDemo(t) {
       } else if (draggingHandle === 'cp-radius' && comp.type === 'controlPoint') {
         const dx = pt.x - comp.center.x;
         const dy = (pt.y - comp.center.y) * (CANVAS_H / CANVAS_W);
-        comp.radius = Math.max(0.08, Math.min(0.45, Math.hypot(dx, dy)));
+        comp.radius = Math.max(0.08, Math.min(0.42, Math.hypot(dx, dy)));
+        renderCanvas();
+      } else if (draggingHandle === 'cp-feather' && comp.type === 'controlPoint') {
+        const dx = pt.x - comp.center.x;
+        const dy = (pt.y - comp.center.y) * (CANVAS_H / CANVAS_W);
+        const dist = Math.hypot(dx, dy);
+        const nextF = Math.round(clamp01((dist / Math.max(comp.radius, 0.05) - 1) / 0.55) * 100);
+        comp.feather = nextF;
+        if (featherInput) featherInput.value = String(nextF);
+        if (featherValEl) featherValEl.textContent = String(nextF);
         renderCanvas();
       } else if (draggingHandle === 'linear-start' && comp.type === 'linear') {
         comp.start = pt;
@@ -1207,9 +1471,7 @@ export function initLayersDemo(t) {
     });
 
     const endPointer = (e) => {
-      if (draggingHandle || paintingStroke) {
-        viewport.releasePointerCapture?.(e.pointerId);
-      }
+      if (draggingHandle || paintingStroke) viewport.releasePointerCapture?.(e.pointerId);
       draggingHandle = null;
       paintingStroke = false;
     };
@@ -1217,14 +1479,12 @@ export function initLayersDemo(t) {
     viewport.addEventListener('pointercancel', endPointer);
   }
 
-  // Slider & button controls
+  // Inspector controls
   opacityInput?.addEventListener('input', () => {
     const l = getActiveLayer();
     if (!l) return;
     l.opacity = Number(opacityInput.value);
-    if (opacityValEl) opacityValEl.textContent = `${l.opacity}%`;
-    const activeOpEl = outlineEl?.querySelector(`[data-select-layer="${l.id}"] .lp-layer-op`);
-    if (activeOpEl) activeOpEl.textContent = `${l.opacity}%`;
+    if (opacityValEl) opacityValEl.textContent = String(l.opacity);
     renderCanvas();
   });
 
@@ -1232,7 +1492,23 @@ export function initLayersDemo(t) {
     const c = getActiveComponent();
     if (!c) return;
     c.feather = Number(featherInput.value);
-    if (featherValEl) featherValEl.textContent = `${c.feather}`;
+    if (featherValEl) featherValEl.textContent = String(c.feather);
+    renderCanvas();
+  });
+
+  expInput?.addEventListener('input', () => {
+    const l = getActiveLayer();
+    if (!l) return;
+    l.expEV = Number(expInput.value) / 100;
+    if (expValEl) expValEl.textContent = `${l.expEV > 0 ? '+' : ''}${l.expEV.toFixed(2)}`;
+    renderCanvas();
+  });
+
+  satInput?.addEventListener('input', () => {
+    const l = getActiveLayer();
+    if (!l) return;
+    l.satShift = Number(satInput.value);
+    if (satValEl) satValEl.textContent = String(Math.round(l.satShift));
     renderCanvas();
   });
 
@@ -1242,35 +1518,30 @@ export function initLayersDemo(t) {
     renderAll();
   });
 
+  editOnPicBtn?.addEventListener('click', () => {
+    showBefore = false;
+    editOnPicture = !editOnPicture;
+    renderAll();
+  });
+
   compareBtn?.addEventListener('click', () => {
     showBefore = !showBefore;
     renderAll();
   });
 
-  selectIncludeBtn?.addEventListener('click', () => {
-    selectPinMode = 'include';
-    renderUI();
+  addLayerBtn?.addEventListener('click', () => {
+    const idx = layers.findIndex((l) => l.id === activeLayerId);
+    const next = layers[(idx + 1) % layers.length];
+    next.enabled = true;
+    activeLayerId = next.id;
+    activeComponentId = next.components[next.components.length - 1]?.id || null;
+    brushMode = null;
+    showBefore = false;
+    showMask = true;
+    editOnPicture = true;
+    renderAll();
   });
 
-  selectExcludeBtn?.addEventListener('click', () => {
-    selectPinMode = 'exclude';
-    renderUI();
-  });
-
-  selectResetBtn?.addEventListener('click', () => {
-    const comp = getActiveComponent();
-    if (comp?.type === 'select') {
-      comp.include = [
-        { x: 0.22, y: 0.28 },
-        { x: 0.78, y: 0.34 },
-      ];
-      comp.exclude = [{ x: 0.42, y: 0.14 }];
-      selectPinMode = 'include';
-      renderAll();
-    }
-  });
-
-  // Keyboard shortcuts when deck is focused: M (Show Mask), \ (Before/After), [ / ] (Brush size)
   deck.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT') return;
     if (e.key === 'm' || e.key === 'M') {
@@ -1283,28 +1554,17 @@ export function initLayersDemo(t) {
       showBefore = !showBefore;
       renderAll();
     } else if (e.key === '[') {
-      brushRadius = Math.max(0.025, brushRadius - 0.012);
+      brushRadius = Math.max(0.02, brushRadius - 0.01);
     } else if (e.key === ']') {
-      brushRadius = Math.min(0.16, brushRadius + 0.012);
+      brushRadius = Math.min(0.15, brushRadius + 0.01);
     }
   });
 
-  // Load local screenshot once and extract the exact 3000x2000 3:2 photograph
   const img = new Image();
   img.decoding = 'async';
   img.src = PHOTO_SRC;
   img.onload = () => {
-    ctx.drawImage(
-      img,
-      PHOTO_CROP.sx,
-      PHOTO_CROP.sy,
-      PHOTO_CROP.sw,
-      PHOTO_CROP.sh,
-      0,
-      0,
-      CANVAS_W,
-      CANVAS_H
-    );
+    ctx.drawImage(img, PHOTO_CROP.sx, PHOTO_CROP.sy, PHOTO_CROP.sw, PHOTO_CROP.sh, 0, 0, CANVAS_W, CANVAS_H);
     baseImageData = ctx.getImageData(0, 0, CANVAS_W, CANVAS_H);
     const total = CANVAS_W * CANVAS_H;
     baseLuma = new Float32Array(total);
