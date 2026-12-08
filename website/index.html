@@ -49,11 +49,11 @@
 
         <nav class="nav-links" aria-label="Sections">
           <a href="#why" data-i18n="nav.why">Why</a>
+          <a href="#workflow" data-i18n="nav.workflow">Workflow</a>
           <a href="#library" data-i18n="nav.library">Library</a>
           <a href="#develop" data-i18n="nav.develop">Develop</a>
           <a href="#film" data-i18n="nav.film">Film</a>
           <a href="#workspace" data-i18n="nav.workspace">Workspace</a>
-          <a href="#workflow" data-i18n="nav.workflow">Workflow</a>
           <a href="#shortcuts" data-i18n="nav.shortcuts">Shortcuts</a>
           <a href="#faq" data-i18n="nav.faq">FAQ</a>
         </nav>
@@ -280,13 +280,234 @@
       </section>
 
       <!-- ==================================================================
-           01 — Library & Culling
+           01 — Envisioned Shoot Workflow (Drop · Four-Key Cull · Project)
+           ================================================================== -->
+      <section id="workflow" class="feat workflow-sec">
+        <hr class="rule" />
+        <div class="wrap feat-head">
+          <div>
+            <p class="eyebrow" data-i18n="workflow.eyebrow">01 — Workflow</p>
+            <h2 class="feat-title" data-i18n-html="workflow.title">
+              Drop every card. Cull with <span class="serif-i">four keys</span>.
+            </h2>
+          </div>
+          <div class="feat-body">
+            <p class="lede" data-i18n="workflow.lede">
+              Back from a shoot with multiple cameras, a drone, and a phone? Drag every card straight into Mirume, cull the entire day in full view with just the arrow keys, then pull your keepers into a fresh project.
+            </p>
+          </div>
+        </div>
+
+        <!-- 3-Step Shoot Narrative -->
+        <div class="wrap">
+          <ol class="wf-steps">
+            <!-- Step 01: Multi-card drop -->
+            <li class="wf-step reveal">
+              <div class="wf-step-head">
+                <span class="eyebrow" data-i18n="workflow.s1.kicker">Step 01 · Drop</span>
+              </div>
+              <svg class="wf-art" viewBox="0 0 240 120" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round">
+                <!-- Three device cards: SD, CFx, microSD -->
+                <path d="M16 20h26l8 8v34H16V20z" />
+                <line x1="22" y1="30" x2="22" y2="37" opacity="0.7" />
+                <line x1="27" y1="30" x2="27" y2="37" opacity="0.7" />
+                <line x1="32" y1="30" x2="32" y2="37" opacity="0.7" />
+                <text x="24" y="54" fill="currentColor" stroke="none" font-family="ui-monospace, monospace" font-size="8.5" opacity="0.8">SD</text>
+
+                <rect x="64" y="16" width="38" height="46" rx="3" />
+                <line x1="70" y1="26" x2="96" y2="26" opacity="0.45" />
+                <text x="73" y="53" fill="currentColor" stroke="none" font-family="ui-monospace, monospace" font-size="8.5" opacity="0.8">CFx</text>
+
+                <path d="M118 24h22l6 6v32h-28V24z" />
+                <text x="123" y="53" fill="currentColor" stroke="none" font-family="ui-monospace, monospace" font-size="8" opacity="0.8">µSD</text>
+
+                <!-- Converging paths into unified Mirume timeline -->
+                <path d="M33 62v14c0 8 10 10 40 10h86" opacity="0.55" />
+                <path d="M83 62v24" opacity="0.55" />
+                <path d="M132 62v14c0 8-8 10-32 10" opacity="0.55" />
+                <path d="M159 86h16" stroke="var(--accent)" />
+                <path d="M171 82l5 4-5 4" stroke="var(--accent)" />
+
+                <!-- Unified chronological filmstrip -->
+                <rect x="182" y="24" width="44" height="72" rx="4" />
+                <rect x="188" y="31" width="32" height="16" rx="1.5" opacity="0.85" />
+                <rect x="188" y="52" width="32" height="16" rx="1.5" stroke="var(--accent)" />
+                <rect x="188" y="73" width="32" height="16" rx="1.5" opacity="0.6" />
+              </svg>
+              <h3 data-i18n="workflow.s1.title">Every card, every device, one timeline</h3>
+              <p data-i18n="workflow.s1.body">
+                Drag SD cards, CFexpress cards, or folders from your cameras, drone, and phone straight into Mirume. Everything lines up chronologically in one session — cards stay read-only with zero upfront copying.
+              </p>
+              <p class="wf-meta" data-i18n="workflow.s1.meta">SD · CFexpress · Drone · Phone · Read-only</p>
+            </li>
+
+            <!-- Step 02: Four-key full-view cull (hero selling point) -->
+            <li class="wf-step wf-step--hero reveal">
+              <div class="wf-step-head">
+                <span class="eyebrow wf-eyebrow-accent" data-i18n="workflow.s2.kicker">Step 02 · Cull</span>
+                <span class="wf-badge" data-i18n="workflow.s2.badge">One hand</span>
+              </div>
+              <svg class="wf-art" viewBox="0 0 240 120" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round">
+                <!-- Up arrow keycap (Rate) -->
+                <rect x="100" y="26" width="40" height="32" rx="5" />
+                <path d="M120 47V37m0 0l-4.5 4.5M120 37l4.5 4.5" />
+                <!-- Stars above Up -->
+                <text x="120" y="17" text-anchor="middle" fill="var(--accent)" stroke="none" font-family="ui-monospace, monospace" font-size="9.5" letter-spacing="2">★★★</text>
+
+                <!-- Left arrow keycap (Prev) -->
+                <rect x="52" y="64" width="40" height="32" rx="5" />
+                <path d="M77 80H67m0 0l4.5-4.5M67 80l4.5 4.5" />
+
+                <!-- Down arrow keycap (RAW/JPG · LOG/709) highlighted in Kodak amber -->
+                <rect x="100" y="64" width="40" height="32" rx="5" stroke="var(--accent)" />
+                <path d="M120 75v10m0 0l-4.5-4.5M120 85l4.5-4.5" stroke="var(--accent)" />
+
+                <!-- Right arrow keycap (Next) -->
+                <rect x="148" y="64" width="40" height="32" rx="5" />
+                <path d="M163 80h10m0 0l-4.5-4.5M173 80l-4.5 4.5" />
+
+                <!-- Rendition label under Down -->
+                <text x="120" y="112" text-anchor="middle" fill="var(--accent)" stroke="none" font-family="ui-monospace, monospace" font-size="8.5" letter-spacing="0.5">RAW↔JPG · LOG↔709</text>
+              </svg>
+              <h3 data-i18n="workflow.s2.title">Full-view culling with just the arrow keys</h3>
+              <p data-i18n="workflow.s2.body">
+                Step through full-resolution stills and clips with ← and →, bump ratings with ↑, and press ↓ to toggle JPEG vs. RAW or switch flat LOG footage to natural Rec.709 — one hand, zero mouse.
+              </p>
+              <p class="wf-meta" data-i18n="workflow.s2.meta">← → Step · ↑ Raise rating · ↓ RAW↔JPG &amp; LOG↔Rec.709</p>
+            </li>
+
+            <!-- Step 03: Import into project & start working -->
+            <li class="wf-step reveal">
+              <div class="wf-step-head">
+                <span class="eyebrow" data-i18n="workflow.s3.kicker">Step 03 · Project</span>
+              </div>
+              <svg class="wf-art" viewBox="0 0 240 120" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round">
+                <!-- Rated keeper frames on left -->
+                <rect x="18" y="24" width="42" height="30" rx="3" stroke="var(--accent)" />
+                <text x="24" y="42" fill="var(--accent)" stroke="none" font-family="ui-monospace, monospace" font-size="8">★★★★</text>
+                <rect x="18" y="62" width="42" height="30" rx="3" opacity="0.45" stroke-dasharray="3 3" />
+
+                <!-- Verified arrow -->
+                <path d="M70 58h36" stroke="var(--accent)" />
+                <path d="M101 53l6 5-6 5" stroke="var(--accent)" />
+
+                <!-- Project folder & darkroom sliders -->
+                <path d="M118 32h28l8 9h62a4 4 0 0 1 4 4v47a4 4 0 0 1-4 4h-98a4 4 0 0 1-4-4V36a4 4 0 0 1 4-4z" />
+                <line x1="132" y1="60" x2="188" y2="60" opacity="0.65" />
+                <circle cx="152" cy="60" r="3" fill="var(--accent)" stroke="none" />
+                <line x1="132" y1="73" x2="188" y2="73" opacity="0.65" />
+                <circle cx="171" cy="73" r="3" fill="currentColor" stroke="none" />
+                <line x1="132" y1="86" x2="188" y2="86" opacity="0.65" />
+                <circle cx="144" cy="86" r="3" fill="currentColor" stroke="none" />
+                <circle cx="204" cy="48" r="6" stroke="var(--accent)" />
+                <path d="M201.5 48l1.8 1.8 3.4-3.6" stroke="var(--accent)" />
+              </svg>
+              <h3 data-i18n="workflow.s3.title">Import into a project &amp; start grading</h3>
+              <p data-i18n="workflow.s3.body">
+                When your picks are ready, pull everything — or only your rated keepers — into a new project with verified copy, or keep editing right in place. Every star rating carries straight into the darkroom.
+              </p>
+              <p class="wf-meta" data-i18n="workflow.s3.meta">Verified copy · New .mirume project · Ready to grade</p>
+            </li>
+          </ol>
+        </div>
+
+        <!-- Interactive Four-Key Cull Deck -->
+        <div class="wrap-wide feat-media">
+          <div id="cull-deck" class="cull-deck" tabindex="0" aria-label="Interactive four-key culling demo">
+            <div class="cull-deck-bar">
+              <div class="cull-deck-bar-left">
+                <span class="cull-live-dot" aria-hidden="true"></span>
+                <span class="eyebrow" data-i18n="workflow.demo.eyebrow">Interactive Demo · Try the four arrow keys</span>
+              </div>
+              <div id="cull-devices" class="cull-devices" aria-label="Connected cards in session"></div>
+            </div>
+
+            <div class="cull-deck-body">
+              <!-- Full-view loupe frame -->
+              <div class="cull-loupe">
+                <div id="cull-viewport" class="cull-viewport">
+                  <img id="cull-img" class="cull-img" src="./screenshots/workspace-focus.webp" alt="" loading="lazy" />
+
+                  <div class="cull-hud-top">
+                    <div class="cull-pill cull-pill--file">
+                      <span id="cull-source" class="cull-source">SD · Sony A7 III</span>
+                      <span class="cull-sep" aria-hidden="true">·</span>
+                      <span id="cull-filename" class="cull-filename">_DSC5979.ARW</span>
+                      <span id="cull-timecode" class="cull-timecode" hidden></span>
+                    </div>
+
+                    <button type="button" id="cull-rendition-pill" class="cull-pill cull-pill--rendition" title="Toggle rendition (↓)">
+                      <span id="cull-rendition-dot" class="cull-rendition-dot" aria-hidden="true"></span>
+                      <span id="cull-rendition-label">RAW · 16-bit</span>
+                      <kbd>↓</kbd>
+                    </button>
+                  </div>
+
+                  <div class="cull-hud-bottom">
+                    <div id="cull-stars" class="cull-stars" aria-live="polite"></div>
+                    <div class="cull-hud-right">
+                      <span id="cull-rendition-note" class="cull-rendition-note"></span>
+                      <span id="cull-counter" class="cull-counter">01 / 04</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Machined Arrow Keycap Cluster + Session + Project Import -->
+              <div class="cull-panel">
+                <div class="cull-session-head">
+                  <span class="eyebrow" data-i18n="workflow.demo.sessionLabel">Merged Session · 4 Devices</span>
+                  <span class="cull-focus-hint" data-i18n="workflow.demo.hint">Click keys or use ← → ↑ ↓</span>
+                </div>
+
+                <div id="cull-strip" class="cull-strip" role="listbox" aria-label="Session frames"></div>
+
+                <div class="cull-keypad" role="group" aria-label="Arrow key controls">
+                  <div class="cull-keypad-row cull-keypad-row--top">
+                    <button type="button" class="cull-key" data-cull-key="up" aria-label="Raise rating (Up arrow)">
+                      <span class="cull-key-glyph" aria-hidden="true">↑</span>
+                      <span class="cull-key-sub" data-i18n="workflow.demo.kUp">Rate +1★</span>
+                    </button>
+                  </div>
+                  <div class="cull-keypad-row cull-keypad-row--bottom">
+                    <button type="button" class="cull-key" data-cull-key="left" aria-label="Previous frame (Left arrow)">
+                      <span class="cull-key-glyph" aria-hidden="true">←</span>
+                      <span class="cull-key-sub" data-i18n="workflow.demo.kLeft">Prev</span>
+                    </button>
+                    <button type="button" class="cull-key cull-key--accent" data-cull-key="down" aria-label="Switch RAW/JPG or LOG/Rec.709 (Down arrow)">
+                      <span class="cull-key-glyph" aria-hidden="true">↓</span>
+                      <span id="cull-down-label" class="cull-key-sub">RAW ↔ JPG</span>
+                    </button>
+                    <button type="button" class="cull-key" data-cull-key="right" aria-label="Next frame (Right arrow)">
+                      <span class="cull-key-glyph" aria-hidden="true">→</span>
+                      <span class="cull-key-sub" data-i18n="workflow.demo.kRight">Next</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="cull-import">
+                  <div class="cull-import-info">
+                    <span id="cull-import-count" class="cull-import-count"></span>
+                    <span id="cull-import-sub" class="cull-import-sub" data-i18n="workflow.demo.importSub">Cards stay read-only · copy verified</span>
+                  </div>
+                  <button type="button" id="cull-import-btn" class="btn btn-ghost btn-sm" data-i18n="workflow.demo.importBtn">
+                    Import to Project
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           02 — Library & Culling
            ================================================================== -->
       <section id="library" class="feat">
         <hr class="rule" />
         <div class="wrap feat-head">
           <div>
-            <p class="eyebrow" data-i18n="library.eyebrow">01 — Library</p>
+            <p class="eyebrow" data-i18n="library.eyebrow">02 — Library</p>
             <h2 class="feat-title" data-i18n="library.title">Find the keeper without waiting.</h2>
           </div>
           <div class="feat-body">
@@ -382,13 +603,13 @@
       </section>
 
       <!-- ==================================================================
-           02 — Non-Destructive Develop Workbench (Three.js Camera Wheel)
+           03 — Non-Destructive Develop Workbench (Camera Mode Dial)
            ================================================================== -->
       <section id="develop" class="feat">
         <hr class="rule" />
         <div class="wrap feat-head">
           <div>
-            <p class="eyebrow" data-i18n="develop.eyebrow">02 — Develop</p>
+            <p class="eyebrow" data-i18n="develop.eyebrow">03 — Develop</p>
             <h2 class="feat-title" data-i18n="develop.title">Easy when you’re fast. Deep when it counts.</h2>
           </div>
           <div class="feat-body">
@@ -453,7 +674,7 @@
       </section>
 
       <!-- ==================================================================
-           03 — Film Stocks & Fine-Art Monochrome
+           04 — Film Stocks & Fine-Art Monochrome
            ================================================================== -->
       <section id="film" class="feat film-band">
         <hr class="rule" />
@@ -461,7 +682,7 @@
 
         <div class="wrap feat-head">
           <div>
-            <p class="eyebrow" data-i18n="film.eyebrow">03 — Film &amp; Monochrome</p>
+            <p class="eyebrow" data-i18n="film.eyebrow">04 — Film &amp; Monochrome</p>
             <h2 class="feat-title" data-i18n-html="film.title">Analog soul, <span class="serif-i">spectral</span> craft.</h2>
           </div>
           <div class="feat-body">
@@ -600,13 +821,13 @@
       </section>
 
       <!-- ==================================================================
-           04 — Flexible Workspace: Tabs, Splits & Multi-Window (Camera Wheel)
+           05 — Flexible Workspace: Tabs, Splits & Multi-Window (Camera Dial)
            ================================================================== -->
       <section id="workspace" class="feat">
         <hr class="rule" />
         <div class="wrap feat-head">
           <div>
-            <p class="eyebrow" data-i18n="workspace.eyebrow">04 — Workspace</p>
+            <p class="eyebrow" data-i18n="workspace.eyebrow">05 — Workspace</p>
             <h2 class="feat-title" data-i18n-html="workspace.title">Tabs, splits, and windows that <span class="serif-i">move</span> with you.</h2>
           </div>
           <div class="feat-body">
@@ -671,22 +892,22 @@
       </section>
 
       <!-- ==================================================================
-           05 — Workflow Vignettes
+           Storage, Video & Ecosystem Vignettes
            ================================================================== -->
-      <section id="workflow">
+      <section id="ecosystem">
         <hr class="rule" />
         <div class="wrap section">
-          <p class="eyebrow" data-i18n="workflow.eyebrow">05 — Workflow</p>
-          <h2 class="h-section" data-i18n="workflow.title">From camera card to timeline.</h2>
-          <p class="lede" data-i18n="workflow.lede">
-            Built for photographers and filmmakers who keep their own storage — local drives, a home NAS, or Immich.
+          <p class="eyebrow" data-i18n="ecosystem.eyebrow">Storage &amp; Formats</p>
+          <h2 class="h-section" data-i18n="ecosystem.title">Built for the archive you already own.</h2>
+          <p class="lede" data-i18n="ecosystem.lede">
+            Stills, LOG video, local drives, a home NAS, or self-hosted Immich — Mirume fits into your existing storage without locking you in.
           </p>
 
           <div class="vig">
             <article class="vig-col reveal">
               <span class="eyebrow">01 / Video</span>
-              <h3 data-i18n="workflow.video.title">Stills &amp; LOG video, side by side</h3>
-              <p data-i18n="workflow.video.body">
+              <h3 data-i18n="ecosystem.video.title">Stills &amp; LOG video, side by side</h3>
+              <p data-i18n="ecosystem.video.body">
                 Shuttle clips with J/K/L and step single frames with &lt; and &gt;. LOG footage previews in natural Rec.709 automatically — grade video with the same darkroom tools and export HEVC or ProRes 422.
               </p>
               <p class="vig-meta">Apple Log · Apple Log 2 · S-Log3 · S-Log2 · V-Log · C-Log3 · N-Log · F-Log2 · D-Log / M · .cube LUT</p>
@@ -694,20 +915,20 @@
 
             <article class="vig-col reveal">
               <span class="eyebrow">02 / Immich</span>
-              <h3 data-i18n="workflow.immich.title">Native Immich support</h3>
-              <p data-i18n="workflow.immich.body">
+              <h3 data-i18n="ecosystem.immich.title">Native Immich support</h3>
+              <p data-i18n="ecosystem.immich.body">
                 Connect your self-hosted Immich server to browse albums, load fast previews over slow NAS connections, and automatically stack finished edits alongside your originals in the timeline.
               </p>
-              <p class="vig-meta" data-i18n="workflow.immich.meta">Immich Albums · Fast remote previews · Auto render &amp; stack</p>
+              <p class="vig-meta" data-i18n="ecosystem.immich.meta">Immich Albums · Fast remote previews · Auto render &amp; stack</p>
             </article>
 
             <article class="vig-col reveal">
-              <span class="eyebrow">03 / Ingest</span>
-              <h3 data-i18n="workflow.ingest.title">Read-only cards &amp; zero lock-in</h3>
-              <p data-i18n="workflow.ingest.body">
-                Cull straight off an SD or CFexpress card without importing junk, then copy only your keepers with verification. Cards stay strictly read-only. Optional .xmp sidecars keep edits from other apps intact, and Capture One catalogs import in one step.
+              <span class="eyebrow">03 / Open Archive</span>
+              <h3 data-i18n="ecosystem.ingest.title">Read-only cards &amp; zero lock-in</h3>
+              <p data-i18n="ecosystem.ingest.body">
+                Camera cards stay strictly read-only, and verified copies protect every transfer. Optional .xmp sidecars keep edits from other apps intact, and Capture One catalogs import in one step.
               </p>
-              <p class="vig-meta" data-i18n="workflow.ingest.meta">Read-only cards · Verified copy · .xmp sidecars · Capture One import</p>
+              <p class="vig-meta" data-i18n="ecosystem.ingest.meta">Read-only cards · Verified copy · .xmp sidecars · Capture One import</p>
             </article>
           </div>
         </div>
@@ -906,11 +1127,11 @@
       <div class="wrap foot-row">
         <nav class="fl" aria-label="Footer">
           <a href="#why" data-i18n="nav.why">Why</a>
+          <a href="#workflow" data-i18n="nav.workflow">Workflow</a>
           <a href="#library" data-i18n="nav.library">Library</a>
           <a href="#develop" data-i18n="nav.develop">Develop</a>
           <a href="#film" data-i18n="nav.film">Film</a>
           <a href="#workspace" data-i18n="nav.workspace">Workspace</a>
-          <a href="#workflow" data-i18n="nav.workflow">Workflow</a>
           <a href="#shortcuts" data-i18n="nav.shortcuts">Shortcuts</a>
           <a href="https://github.com/marcolaux/mirume" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://github.com/marcolaux/mirume/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT</a>

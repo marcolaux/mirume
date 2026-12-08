@@ -93,6 +93,66 @@ const ZONE_META = [
   { label: 'X', range: '91–100%', bg: '#f4eee4', fg: '#110f0d' },
 ];
 
+const CULL_INITIAL_FRAMES = [
+  {
+    id: 'sony-a7',
+    card: 'SD',
+    device: 'Sony A7 III',
+    filename: '_DSC5979.ARW',
+    kind: 'photo',
+    pairBadge: 'RAW+JPG',
+    baseSrc: './screenshots/workspace-focus.webp',
+    altSrc: './screenshots/develop-looks.webp',
+    crop: { cw: 123, cx: 0, cy: -6.8 },
+    rating: 3,
+    altView: false, // false = RAW, true = JPG
+  },
+  {
+    id: 'sony-fx3',
+    card: 'CFx',
+    device: 'Sony FX3',
+    filename: 'C0142.MP4',
+    timecode: '00:14',
+    kind: 'video',
+    pairBadge: 'S-Log3',
+    logName: 'S-Log3',
+    baseSrc: './screenshots/develop-looks.webp',
+    altSrc: './screenshots/develop-looks.webp',
+    crop: { cw: 132, cx: -4, cy: -8.5 },
+    rating: 4,
+    altView: true, // false = flat LOG, true = Rec.709
+  },
+  {
+    id: 'fuji-xt5',
+    card: 'SD',
+    device: 'Fujifilm X-T5',
+    filename: 'DSCF4108.RAF',
+    kind: 'photo',
+    pairBadge: 'RAW+JPG',
+    baseSrc: './screenshots/develop-easy.webp',
+    altSrc: './screenshots/develop-easy.webp',
+    crop: { cw: 123, cx: 0, cy: -6.8 },
+    useFilterPair: true,
+    rating: 0,
+    altView: false,
+  },
+  {
+    id: 'dji-mini',
+    card: 'µSD',
+    device: 'DJI Mini 4',
+    filename: 'DJI_0284.MOV',
+    timecode: '00:22',
+    kind: 'video',
+    pairBadge: 'D-Log M',
+    logName: 'D-Log M',
+    baseSrc: './screenshots/develop-looks.webp',
+    altSrc: './screenshots/develop-looks.webp',
+    crop: { cw: 158, cx: -14, cy: -10 },
+    rating: 2,
+    altView: false,
+  },
+];
+
 // ============================================================================
 // State & Three.js Camera Dial Instances
 // ============================================================================
@@ -102,6 +162,9 @@ let activeDevelopTab = 'easy';
 let activeWorkspaceView = 'splits';
 let activeShortcutCat = 'culling';
 let activeZone = 5;
+let cullFrames = CULL_INITIAL_FRAMES.map((f) => ({ ...f }));
+let activeCullIndex = 0;
+let cullImportedCount = null;
 
 let heroDial = null;
 let developDial = null;
@@ -398,6 +461,282 @@ function renderShortcuts(cat) {
 }
 
 // ============================================================================
+// Interactive Four-Key Workflow Cull Deck
+// ============================================================================
+function flashCullKey(keyName) {
+  const btn = document.querySelector(`[data-cull-key="${keyName}"]`);
+  if (!btn) return;
+  btn.classList.add('is-pressed');
+  clearTimeout(btn._pressTimer);
+  btn._pressTimer = setTimeout(() => btn.classList.remove('is-pressed'), 140);
+}
+
+function getFrameRenditionMeta(frame) {
+  if (frame.kind === 'video') {
+    if (frame.altView) {
+      return {
+        label: 'Rec.709',
+        short: 'Rec.709',
+        note: t('workflow.demo.recNote'),
+        enhanced: true,
+        filterClass: '',
+      };
+    }
+    return {
+      label: frame.logName,
+      short: frame.logName,
+      note: t('workflow.demo.logNote'),
+      enhanced: false,
+      filterClass: 'is-flat-log',
+    };
+  }
+
+  if (frame.altView) {
+    return {
+      label: t('workflow.demo.jpgState'),
+      short: 'JPG',
+      note: t('workflow.demo.jpgNote'),
+      enhanced: true,
+      filterClass: frame.useFilterPair ? 'is-jpg-punch' : '',
+    };
+  }
+  return {
+    label: t('workflow.demo.rawState'),
+    short: 'RAW',
+    note: t('workflow.demo.rawNote'),
+    enhanced: false,
+    filterClass: frame.useFilterPair ? 'is-raw-neutral' : '',
+  };
+}
+
+function renderCullDeck() {
+  const deck = document.getElementById('cull-deck');
+  if (!deck) return;
+
+  const frame = cullFrames[activeCullIndex];
+  const rendition = getFrameRenditionMeta(frame);
+
+  // Connected device chips
+  const devicesEl = document.getElementById('cull-devices');
+  if (devicesEl) {
+    devicesEl.innerHTML = cullFrames
+      .map(
+        (item, idx) => `
+          <button
+            type="button"
+            class="cull-device-chip${idx === activeCullIndex ? ' is-active' : ''}"
+            data-cull-select="${idx}"
+          >
+            <span class="cull-device-dot" aria-hidden="true"></span>
+            <span>${item.card} · ${item.device}</span>
+          </button>
+        `
+      )
+      .join('');
+    devicesEl.querySelectorAll('[data-cull-select]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeCullIndex = Number(btn.dataset.cullSelect);
+        renderCullDeck();
+        deck.focus({ preventScroll: true });
+      });
+    });
+  }
+
+  // Loupe image & crop
+  const viewport = document.getElementById('cull-viewport');
+  const img = document.getElementById('cull-img');
+  if (viewport && img) {
+    viewport.classList.remove('is-flat-log', 'is-raw-neutral', 'is-jpg-punch');
+    if (rendition.filterClass) viewport.classList.add(rendition.filterClass);
+
+    const nextSrc = frame.altView ? frame.altSrc : frame.baseSrc;
+    if (img.getAttribute('src') !== nextSrc) {
+      img.src = nextSrc;
+    }
+    img.alt = `${frame.device} ${frame.filename} (${rendition.label})`;
+    img.style.setProperty('--cw', String(frame.crop.cw));
+    img.style.setProperty('--cx', String(frame.crop.cx));
+    img.style.setProperty('--cy', String(frame.crop.cy));
+  }
+
+  // Top HUD
+  const sourceEl = document.getElementById('cull-source');
+  const fileEl = document.getElementById('cull-filename');
+  const tcEl = document.getElementById('cull-timecode');
+  const rendPill = document.getElementById('cull-rendition-pill');
+  const rendLabel = document.getElementById('cull-rendition-label');
+
+  if (sourceEl) sourceEl.textContent = `${frame.card} · ${frame.device}`;
+  if (fileEl) fileEl.textContent = frame.filename;
+  if (tcEl) {
+    if (frame.timecode) {
+      tcEl.textContent = `● ${frame.timecode}`;
+      tcEl.hidden = false;
+    } else {
+      tcEl.textContent = '';
+      tcEl.hidden = true;
+    }
+  }
+  if (rendLabel) rendLabel.textContent = rendition.label;
+  if (rendPill) rendPill.classList.toggle('is-enhanced', rendition.enhanced);
+
+  // Bottom HUD
+  const starsEl = document.getElementById('cull-stars');
+  if (starsEl) {
+    if (frame.rating === 0) {
+      starsEl.innerHTML = `<span class="cull-stars-empty">${t('workflow.demo.unrated')}</span>`;
+    } else {
+      starsEl.innerHTML = Array.from({ length: 5 }, (_, i) =>
+        i < frame.rating ? '<span class="star-on">★</span>' : '<span>☆</span>'
+      ).join('');
+    }
+  }
+
+  const noteEl = document.getElementById('cull-rendition-note');
+  if (noteEl) noteEl.textContent = rendition.note;
+
+  const counterEl = document.getElementById('cull-counter');
+  if (counterEl) {
+    counterEl.textContent = `${String(activeCullIndex + 1).padStart(2, '0')} / ${String(cullFrames.length).padStart(2, '0')}`;
+  }
+
+  // Down-arrow keycap dynamic label
+  const downLabelEl = document.getElementById('cull-down-label');
+  if (downLabelEl) {
+    downLabelEl.textContent =
+      frame.kind === 'video' ? t('workflow.demo.kDownLog') : t('workflow.demo.kDownRaw');
+  }
+
+  // Merged session strip
+  const stripEl = document.getElementById('cull-strip');
+  if (stripEl) {
+    stripEl.innerHTML = cullFrames
+      .map((item, idx) => {
+        const meta = getFrameRenditionMeta(item);
+        const stars = item.rating > 0 ? '★'.repeat(item.rating) : '—';
+        return `
+          <button
+            type="button"
+            class="cull-item"
+            role="option"
+            aria-selected="${String(idx === activeCullIndex)}"
+            data-cull-row="${idx}"
+          >
+            <span class="cull-item-type">${item.card}</span>
+            <span class="cull-item-meta">
+              <span class="cull-item-name">${item.filename}</span>
+              <span class="cull-item-sub">${item.device}${item.timecode ? ` · ${item.timecode}` : ''}</span>
+            </span>
+            <span class="cull-item-right">
+              <span class="cull-item-stars">${stars}</span>
+              <span class="cull-item-state">${meta.short}</span>
+            </span>
+          </button>
+        `;
+      })
+      .join('');
+
+    stripEl.querySelectorAll('[data-cull-row]').forEach((row) => {
+      row.addEventListener('click', () => {
+        activeCullIndex = Number(row.dataset.cullRow);
+        renderCullDeck();
+        deck.focus({ preventScroll: true });
+      });
+    });
+  }
+
+  // Step 3: Live project import footer
+  const keepers = cullFrames.filter((f) => f.rating > 0).length;
+  const countEl = document.getElementById('cull-import-count');
+  const subEl = document.getElementById('cull-import-sub');
+  const importBtn = document.getElementById('cull-import-btn');
+
+  if (countEl && subEl && importBtn) {
+    if (cullImportedCount !== null) {
+      countEl.textContent = t('workflow.demo.importedTitle').replace('{n}', String(cullImportedCount));
+      countEl.classList.add('is-imported');
+      subEl.textContent = t('workflow.demo.importedSub');
+      importBtn.textContent = t('workflow.demo.resetBtn');
+    } else {
+      countEl.classList.remove('is-imported');
+      if (keepers === 0) {
+        countEl.textContent = t('workflow.demo.keepersNone');
+        importBtn.textContent = t('workflow.demo.importAllBtn');
+      } else {
+        countEl.textContent = t('workflow.demo.keepersSome')
+          .replace('{n}', String(keepers))
+          .replace('{total}', String(cullFrames.length));
+        importBtn.textContent = t('workflow.demo.importBtn');
+      }
+      subEl.textContent = t('workflow.demo.importSub');
+    }
+  }
+}
+
+function handleCullAction(action) {
+  const frame = cullFrames[activeCullIndex];
+  if (!frame) return;
+
+  if (action === 'left') {
+    activeCullIndex = (activeCullIndex - 1 + cullFrames.length) % cullFrames.length;
+  } else if (action === 'right') {
+    activeCullIndex = (activeCullIndex + 1) % cullFrames.length;
+  } else if (action === 'up') {
+    frame.rating = frame.rating >= 5 ? 0 : frame.rating + 1;
+    cullImportedCount = null;
+  } else if (action === 'down') {
+    frame.altView = !frame.altView;
+  }
+
+  flashCullKey(action);
+  renderCullDeck();
+}
+
+function initWorkflowDemo() {
+  const deck = document.getElementById('cull-deck');
+  if (!deck) return;
+
+  deck.querySelectorAll('[data-cull-key]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      handleCullAction(btn.dataset.cullKey);
+      deck.focus({ preventScroll: true });
+    });
+  });
+
+  const rendPill = document.getElementById('cull-rendition-pill');
+  rendPill?.addEventListener('click', () => {
+    handleCullAction('down');
+    deck.focus({ preventScroll: true });
+  });
+
+  const importBtn = document.getElementById('cull-import-btn');
+  importBtn?.addEventListener('click', () => {
+    if (cullImportedCount !== null) {
+      cullImportedCount = null;
+    } else {
+      const keepers = cullFrames.filter((f) => f.rating > 0).length;
+      cullImportedCount = keepers > 0 ? keepers : cullFrames.length;
+    }
+    renderCullDeck();
+  });
+
+  deck.addEventListener('keydown', (e) => {
+    const map = {
+      ArrowLeft: 'left',
+      ArrowRight: 'right',
+      ArrowUp: 'up',
+      ArrowDown: 'down',
+    };
+    const action = map[e.key];
+    if (!action) return;
+    e.preventDefault();
+    handleCullAction(action);
+  });
+
+  renderCullDeck();
+}
+
+// ============================================================================
 // Apply Language Across Static & Dynamic Elements
 // ============================================================================
 function applyLanguage(lang) {
@@ -434,6 +773,7 @@ function applyLanguage(lang) {
   renderWorkspaceView(activeWorkspaceView, { syncDial: false });
   renderZoneReadout(activeZone);
   renderShortcuts(activeShortcutCat);
+  renderCullDeck();
 }
 
 // ============================================================================
@@ -610,6 +950,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   initZoneSystem();
+  initWorkflowDemo();
   initLightbox();
   initCopyButton();
   initReveals();
