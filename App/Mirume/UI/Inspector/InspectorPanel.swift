@@ -23,6 +23,9 @@ extension EnvironmentValues {
 struct InspectorPanel<Header: View, Footer: View>: View {
     let model: LibraryProjectModel
     let item: Asset?
+    /// Full selection in grid order when multiple items are selected, for the
+    /// Finder-style summarized Info sidebar. Empty for single-item inspection.
+    var selectedItems: [Asset] = []
     let selectionCount: Int
     /// Total bytes of a multi-item selection, for its summary.
     var selectionSize: Int64 = 0
@@ -33,23 +36,28 @@ struct InspectorPanel<Header: View, Footer: View>: View {
     /// column where `WindowChromeController` places the inspector toggle.
     var headerTrailingInset: CGFloat = FootHousing.cornerPairWidth
     var onInteraction: () -> Void = {}
+    var onSetSelectionColorLabel: ((ColorLabel?) -> Void)? = nil
     @ViewBuilder var header: () -> Header
     @ViewBuilder var footer: () -> Footer
 
     init(
         model: LibraryProjectModel,
         item: Asset?,
+        selectedItems: [Asset] = [],
         selectionCount: Int,
         selectionSize: Int64 = 0,
         topPadding: CGFloat = 0,
-        onInteraction: @escaping () -> Void = {}
+        onInteraction: @escaping () -> Void = {},
+        onSetSelectionColorLabel: ((ColorLabel?) -> Void)? = nil
     ) where Header == EmptyView, Footer == EmptyView {
         self.model = model
         self.item = item
+        self.selectedItems = selectedItems
         self.selectionCount = selectionCount
         self.selectionSize = selectionSize
         self.topPadding = topPadding
         self.onInteraction = onInteraction
+        self.onSetSelectionColorLabel = onSetSelectionColorLabel
         self.header = { EmptyView() }
         self.footer = { EmptyView() }
     }
@@ -57,21 +65,25 @@ struct InspectorPanel<Header: View, Footer: View>: View {
     init(
         model: LibraryProjectModel,
         item: Asset?,
+        selectedItems: [Asset] = [],
         selectionCount: Int,
         selectionSize: Int64 = 0,
         topPadding: CGFloat = 0,
         headerTrailingInset: CGFloat = FootHousing.cornerPairWidth,
         onInteraction: @escaping () -> Void = {},
+        onSetSelectionColorLabel: ((ColorLabel?) -> Void)? = nil,
         @ViewBuilder header: @escaping () -> Header,
         @ViewBuilder footer: @escaping () -> Footer
     ) {
         self.model = model
         self.item = item
+        self.selectedItems = selectedItems
         self.selectionCount = selectionCount
         self.selectionSize = selectionSize
         self.topPadding = topPadding
         self.headerTrailingInset = headerTrailingInset
         self.onInteraction = onInteraction
+        self.onSetSelectionColorLabel = onSetSelectionColorLabel
         self.header = header
         self.footer = footer
     }
@@ -112,12 +124,14 @@ struct InspectorPanel<Header: View, Footer: View>: View {
                     MetadataInspectorView(
                         model: model,
                         item: item,
+                        selectedItems: selectedItems,
                         selectionCount: selectionCount,
                         selectionSize: selectionSize,
                         topPadding: hasHeader ? 0 : topPadding,
                         bottomPadding: faceBottomPadding,
                         showsRating: !hasHeader,
-                        onInteraction: onInteraction
+                        onInteraction: onInteraction,
+                        onSetSelectionColorLabel: onSetSelectionColorLabel
                     )
                 case .edit:
                     EditPanel(item: item, selectionCount: selectionCount, onInteraction: onInteraction,

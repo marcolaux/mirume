@@ -331,3 +331,68 @@ private func strip(tagsKeyFrom object: inout Any) {
         object = array
     }
 }
+
+@Test func tagSummaryCountsSharedAndPartialTagsDeduplicatingFileIDs() async throws {
+    try await withLibrary { library in
+        let ids = try await resolveFiles(
+            inLibrary: library,
+            root: library.rootA,
+            paths: ["A.JPG", "B.JPG", "C.JPG"]
+        )
+        try await library.database.setTags(["Trip", "Sunset"], for: ids[0])
+        try await library.database.setTags(["trip", "Beach"], for: ids[1])
+        try await library.database.setTags(["TRIP"], for: ids[2])
+
+        // Duplicate fileID (as from a virtual copy) must not double-count.
+        let summary = try await library.database.tagSummary(for: [ids[0], ids[0], ids[1], ids[2]])
+        #expect(summary.map(\.tag.name) == ["Beach", "Sunset", "Trip"])
+        #expect(summary.map(\.count) == [1, 1, 3])
+    }
+}
+
+@Test func addTagsAndRemoveTagModifyMultipleFilesAndCleanOrphans() async throws {
+    try await withLibrary { library in
+        let ids = try await resolveFiles(
+            inLibrary: library,
+            root: library.rootA,
+            paths: ["A.JPG", "B.JPG", "C.JPG"]
+        )
+        try await library.database.setTags(["Existing"], for: ids[0])
+        try await library.database.setTags(["Keep"], for: ids[1])
+
+        // Add "Summer" and "Existing" to all three files; ids[0] already had "Existing".
+        let added = try await library.database.addTags(["Summer", "existing"], to: ids)
+        #expect(Set(added) == Set(ids))
+
+        let afterAdd = try await library.database.tagSummary(for: ids)
+        #expect(afterAdd.map(\.tag.name) == ["Existing", "Keep", "Summer"])
+        #expect(afterAdd.map(\.count) == [3, 1, 3])
+
+        // Adding an already-present tag changes nothing.
+        let addedAgain = try await library.database.addTags(["summer"], to: ids)
+        #expect(addedAgain.isEmpty)
+
+        // Removing "Summer" clears it from all three and deletes the orphan tag row.
+        let removed = try await library.database.removeTag("SUMMER", from: ids)
+        #expect(Set(removed) == Set(ids))
+
+        let afterRemove = try await library.database.tagSummary(for: ids)
+        #expect(afterRemove.map(\.tag.name) == ["Existing", "Keep"])
+        #expect(try await library.database.allTags().map(\.name) == ["Existing", "Keep"])
+    }
+}
+
+@Test func metadataReadHandlesMoreThan400FilesChunked() async throws {
+    try await withLibrary { library in
+        let paths = (0..<420).map { String(format: "IMG_%04d.JPG", $0) }
+        let ids = try await resolveFiles(inLibrary: library, root: library.rootA, paths: paths)
+        var meta = FileMetadata()
+        meta.iso = 400
+        try await library.database.storeMetadata([(fileID: ids[0], metadata: meta), (fileID: ids[419], metadata: meta)])
+
+        let fetched = try await library.database.metadata(for: ids)
+        #expect(fetched.count == 2)
+        #expect(fetched[ids[0]]?.iso == 400)
+        #expect(fetched[ids[419]]?.iso == 400)
+    }
+}

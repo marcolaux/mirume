@@ -92,7 +92,22 @@ struct GridHeaderBar: View {
                 }
 
                 if currentLayout.showsItemCount {
-                    Text("\(tab.items.count) items")
+                    Group {
+                        if tab.selection.count > 1 {
+                            Text("\(tab.selection.count) of \(tab.items.count) selected")
+                                .foregroundStyle(.primary)
+                        } else {
+                            Text("\(tab.items.count) items")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.trailing, 4)
+                } else if tab.selection.count > 1, currentLayout.tier <= .compactSizeAndSearch {
+                    Text("\(tab.selection.count) selected")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()

@@ -14,6 +14,21 @@ import MirumeCore
 /// `.sidecar`-sourced tag deletes its row, and if the sidecar still carries
 /// the keyword when it is rewritten, the scan re-imports it as `.sidecar` —
 /// the sidecar freshly says so, and that is honest. No tombstones.
+/// A tag across a multi-file selection, with how many distinct selected files
+/// carry it. `count == totalFiles` means shared by all; `0 < count < totalFiles`
+/// means partial.
+public struct TagSummary: Sendable, Hashable, Identifiable {
+    public var tag: LibraryTag
+    public var count: Int
+
+    public var id: TagID { tag.id }
+
+    public init(tag: LibraryTag, count: Int) {
+        self.tag = tag
+        self.count = count
+    }
+}
+
 extension LibraryDatabase {
 
     // MARK: - Reading
@@ -27,6 +42,61 @@ extension LibraryDatabase {
 
     public func tags(for fileID: FileID) async throws -> [FileTag] {
         try await pool.read { db in try Self.tags(for: fileID, in: db) }
+    }
+
+    /// Live tag counts across a set of files, for the multi-selection inspector.
+    /// Deduplicates `fileIDs` so virtual copies of one file count once.
+    public func observeTagSummary(for fileIDs: [FileID]) -> AsyncValueObservation<[TagSummary]> {
+        let unique = Array(Set(fileIDs))
+        return ValueObservation
+            .trackingConstantRegion { db in try Self.tagSummary(for: unique, in: db) }
+            .values(in: pool)
+    }
+
+    public func tagSummary(for fileIDs: [FileID]) async throws -> [TagSummary] {
+        let unique = Array(Set(fileIDs))
+        return try await pool.read { db in try Self.tagSummary(for: unique, in: db) }
+    }
+
+    private static func tagSummary(for uniqueFileIDs: [FileID], in db: Database) throws -> [TagSummary] {
+        guard !uniqueFileIDs.isEmpty else { return [] }
+        var counts: [TagID: (tag: LibraryTag, nameKey: String, count: Int)] = [:]
+        for chunk in stride(from: 0, to: uniqueFileIDs.count, by: 400)
+            .map({ uniqueFileIDs[$0..<min($0 + 400, uniqueFileIDs.count)] })
+        {
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT t.id, t.name, t.name_key, COUNT(DISTINCT ft.file_key) AS file_count
+                    FROM file_tag ft
+                    JOIN file f ON f.key = ft.file_key
+                    JOIN tag t ON t.key = ft.tag_key
+                    WHERE f.id IN (\(databaseQuestionMarks(count: chunk.count)))
+                    GROUP BY t.key
+                    """,
+                arguments: StatementArguments(chunk.map { $0.databaseValue })
+            )
+            for row in rows {
+                guard
+                    let id: TagID = row["id"],
+                    let name: String = row["name"],
+                    let nameKey: String = row["name_key"],
+                    let count: Int = row["file_count"]
+                else { continue }
+                if var existing = counts[id] {
+                    existing.count += count
+                    counts[id] = existing
+                } else {
+                    counts[id] = (LibraryTag(id: id, name: name), nameKey, count)
+                }
+            }
+        }
+        return counts.values
+            .sorted { lhs, rhs in
+                if lhs.nameKey != rhs.nameKey { return lhs.nameKey < rhs.nameKey }
+                return lhs.tag.name < rhs.tag.name
+            }
+            .map { TagSummary(tag: $0.tag, count: $0.count) }
     }
 
     /// Read with the `name_key` alongside: identity checks key on the stored
@@ -198,6 +268,102 @@ extension LibraryDatabase {
 
             try Self.deleteOrphanTags(in: db)
             return try Self.tags(for: fileID, in: db)
+        }
+    }
+
+    /// Adds tags to every file in `fileIDs` without disturbing each file's other
+    /// tags. Existing rows keep their provenance (`INSERT OR IGNORE`). Returns
+    /// the distinct `FileID`s that gained at least one tag, for sidecar
+    /// write-back scheduling.
+    @discardableResult
+    public func addTags(_ names: [String], to fileIDs: [FileID]) async throws -> [FileID] {
+        let uniqueFiles = Array(Set(fileIDs))
+        guard !uniqueFiles.isEmpty else { return [] }
+        var spellings: [String: String] = [:]
+        for name in names {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = Self.nameKey(trimmed)
+            if !key.isEmpty, spellings[key] == nil { spellings[key] = trimmed }
+        }
+        guard !spellings.isEmpty else { return [] }
+        let resolvedSpellings = spellings
+
+        return try await pool.write { db in
+            let now = clock()
+            let tagKeys = try Self.resolveTags(resolvedSpellings, in: db, createdAt: now)
+            let orderedTagKeys = resolvedSpellings.keys.sorted().compactMap { tagKeys[$0] }
+            guard !orderedTagKeys.isEmpty else { return [] }
+
+            var affected: [FileID] = []
+            let insert = try db.cachedStatement(
+                sql: "INSERT OR IGNORE INTO file_tag (file_key, tag_key, source, updated_at) VALUES (?, ?, ?, ?)"
+            )
+            for fileID in uniqueFiles {
+                guard let fileKey = try Self.fileKey(fileID, in: db) else { continue }
+                var changed = false
+                for tagKey in orderedTagKeys {
+                    try insert.execute(arguments: [fileKey, tagKey, TagSource.user.rawValue, now])
+                    if db.changesCount > 0 { changed = true }
+                }
+                if changed { affected.append(fileID) }
+            }
+            return affected
+        }
+    }
+
+    /// Removes one tag (matched case-insensitively on `name_key`) from every
+    /// file in `fileIDs`, cleaning up orphan tags afterwards. Returns the
+    /// distinct `FileID`s from which the tag was actually removed.
+    @discardableResult
+    public func removeTag(_ name: String, from fileIDs: [FileID]) async throws -> [FileID] {
+        let key = Self.nameKey(name)
+        let uniqueFiles = Array(Set(fileIDs))
+        guard !key.isEmpty, !uniqueFiles.isEmpty else { return [] }
+
+        return try await pool.write { db in
+            guard let tagKey = try Int64.fetchOne(
+                db,
+                sql: "SELECT key FROM tag WHERE name_key = ?",
+                arguments: [key]
+            ) else { return [] }
+
+            var affected: [FileID] = []
+            for chunk in stride(from: 0, to: uniqueFiles.count, by: 400)
+                .map({ uniqueFiles[$0..<min($0 + 400, uniqueFiles.count)] })
+            {
+                let matchingRows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT f.id, f.key
+                        FROM file f
+                        JOIN file_tag ft ON ft.file_key = f.key
+                        WHERE ft.tag_key = ?
+                          AND f.id IN (\(databaseQuestionMarks(count: chunk.count)))
+                        """,
+                    arguments: StatementArguments([tagKey.databaseValue] + chunk.map { $0.databaseValue })
+                )
+                guard !matchingRows.isEmpty else { continue }
+                var fileKeys: [Int64] = []
+                fileKeys.reserveCapacity(matchingRows.count)
+                for row in matchingRows {
+                    if let id: FileID = row["id"], let fileKey: Int64 = row["key"] {
+                        affected.append(id)
+                        fileKeys.append(fileKey)
+                    }
+                }
+                try db.execute(
+                    sql: """
+                        DELETE FROM file_tag
+                        WHERE tag_key = ?
+                          AND file_key IN (\(databaseQuestionMarks(count: fileKeys.count)))
+                        """,
+                    arguments: StatementArguments([tagKey.databaseValue] + fileKeys.map { $0.databaseValue })
+                )
+            }
+            if !affected.isEmpty {
+                try Self.deleteOrphanTags(in: db)
+            }
+            return affected
         }
     }
 

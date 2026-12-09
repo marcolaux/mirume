@@ -11,6 +11,26 @@
         }
       }
     },
+    "%@ (%lld files)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ (%2$lld Dateien)"
+          }
+        }
+      }
+    },
+    "%@ (%lld rated)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ (%2$lld bewertet)"
+          }
+        }
+      }
+    },
     "%@ (%lld)": {
       "localizations": {
         "de": {
@@ -27,6 +47,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$@ (der Look „%2$@“ konnte nicht geladen werden)"
+          }
+        }
+      }
+    },
+    "%@ +%lld": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ +%2$lld"
           }
         }
       }
@@ -257,6 +287,96 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@: Klicke, um die Maske dieser Art in der Ebene zu bearbeiten oder eine hinzuzufügen. ⌥-Klick fügt immer eine weitere hinzu."
+          }
+        }
+      }
+    },
+    "%lld Archived": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld archiviert"
+          }
+        }
+      }
+    },
+    "%lld Favorite": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Favoriten"
+          }
+        }
+      }
+    },
+    "%lld Items": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Objekte"
+          }
+        }
+      }
+    },
+    "%lld Missing": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld fehlen"
+          }
+        }
+      }
+    },
+    "%lld Other": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld weitere"
+          }
+        }
+      }
+    },
+    "%lld Photos": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Fotos"
+          }
+        }
+      }
+    },
+    "%lld RAW": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld RAW"
+          }
+        }
+      }
+    },
+    "%lld Videos": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Videos"
+          }
+        }
+      }
+    },
+    "%lld Virtual Copies": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld virtuelle Kopien"
           }
         }
       }
@@ -821,6 +941,16 @@
         }
       }
     },
+    "%lld of %lld selected": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld von %2$lld ausgewählt"
+          }
+        }
+      }
+    },
     "%lld on a card or not yours in Immich stay where they are.": {
       "localizations": {
         "de": {
@@ -1167,6 +1297,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld px kurze Kante"
+          }
+        }
+      }
+    },
+    "%lld rejected": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld abgelehnt"
           }
         }
       }
@@ -1543,6 +1683,16 @@
         }
       }
     },
+    "%lld–%lld bit": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld–%2$lld Bit"
+          }
+        }
+      }
+    },
     "/Volumes/NAS/Photos": {
       "shouldTranslate": false
     },
@@ -1585,6 +1735,56 @@
           "stringUnit": {
             "state": "translated",
             "value": "0 wählt jeden Tonwert aus. Höhere Werte behalten nur Töne nahe dem unter dem Punkt."
+          }
+        }
+      }
+    },
+    "1 Other": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 weiteres"
+          }
+        }
+      }
+    },
+    "1 Photo": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 Foto"
+          }
+        }
+      }
+    },
+    "1 RAW": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 RAW"
+          }
+        }
+      }
+    },
+    "1 Video": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 Video"
+          }
+        }
+      }
+    },
+    "1 Virtual Copy": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 virtuelle Kopie"
           }
         }
       }
@@ -2615,6 +2815,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Alle Medien"
+          }
+        }
+      }
+    },
+    "All rated the same": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alle gleich bewertet"
+          }
+        }
+      }
+    },
+    "All rejected": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alle abgelehnt"
           }
         }
       }
@@ -7651,6 +7871,16 @@
         }
       }
     },
+    "From": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Von"
+          }
+        }
+      }
+    },
     "From Immich ▸ Account Settings ▸ API Keys": {
       "localizations": {
         "de": {
@@ -10291,6 +10521,16 @@
         }
       }
     },
+    "Mixed": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemischt"
+          }
+        }
+      }
+    },
     "Mode": {
       "localizations": {
         "de": {
@@ -10807,6 +11047,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Viel schneller auf einem NAS. Die Vollansicht liest immer das Original."
+          }
+        }
+      }
+    },
+    "Multiple (%lld)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mehrere (%lld)"
+          }
+        }
+      }
+    },
+    "Multiple folders (%lld)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mehrere Ordner (%lld)"
           }
         }
       }
@@ -11887,6 +12147,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Aus"
+          }
+        }
+      }
+    },
+    "On %lld of %lld items — click to apply to all": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auf %1$lld von %2$lld Objekten – klicken, um auf alle anzuwenden"
           }
         }
       }
@@ -14183,6 +14453,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "„%@“ entfernen"
+          }
+        }
+      }
+    },
+    "Remove “%@” from all selected items": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%@“ von allen ausgewählten Objekten entfernen"
           }
         }
       }
@@ -17903,6 +18183,16 @@
         }
       }
     },
+    "To": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bis"
+          }
+        }
+      }
+    },
     "Toggle Edit": {
       "localizations": {
         "de": {
@@ -18009,6 +18299,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Oben"
+          }
+        }
+      }
+    },
+    "Total Duration": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gesamtdauer"
+          }
+        }
+      }
+    },
+    "Total Size": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gesamtgröße"
           }
         }
       }

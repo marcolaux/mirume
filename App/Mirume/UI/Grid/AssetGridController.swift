@@ -2042,6 +2042,19 @@ final class ContextMenuCollectionView: NSCollectionView {
         super.keyDown(with: event)
     }
 
+    /// `NSCollectionView.selectAll` / `deselectAll` mutate `selectionIndexPaths`
+    /// without invoking `NSCollectionViewDelegate`, so publish the change here
+    /// to keep the model, selection count, and Inspector sidebar in sync.
+    override func selectAll(_ sender: Any?) {
+        super.selectAll(sender)
+        onSelectionChanged?()
+    }
+
+    override func deselectAll(_ sender: Any?) {
+        super.deselectAll(sender)
+        onSelectionChanged?()
+    }
+
     // MARK: - Marquee
 
     private let marquee: NSView = {

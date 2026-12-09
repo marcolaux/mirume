@@ -510,9 +510,16 @@ struct InspectorPaneRoot: View {
                 }
             )
         } else {
+            let selectedItems = shown.count > 1 ? tab.contents.assets(in: shown.selectionIDs) : []
             InspectorPanel(
-                model: workspace.project, item: shown.item,
-                selectionCount: shown.count, selectionSize: shown.size
+                model: workspace.project,
+                item: shown.item,
+                selectedItems: selectedItems,
+                selectionCount: shown.count,
+                selectionSize: shown.size,
+                onSetSelectionColorLabel: { label in
+                    tab.setColorLabel(label, forSelection: shown.selectionIDs)
+                }
             )
         }
     }
@@ -522,6 +529,8 @@ struct InspectorPaneRoot: View {
         var item: Asset?
         var count = 0
         var size: Int64 = 0
+        var selectionIDs: Set<AssetID> = []
+        var itemsVersion = 0
         /// The tab's viewer is up in its pane: the panel describes its frame
         /// and carries its strip and transport.
         var isViewer = false
@@ -537,9 +546,13 @@ struct InspectorPaneRoot: View {
         }
         let count = tab.selection.count
         return Shown(
-            tabID: tab.id, item: tab.inspectedItem, count: count,
+            tabID: tab.id,
+            item: tab.inspectedItem,
+            count: count,
             // The sum walks the selection; one item's panel never shows it.
-            size: count > 1 ? tab.selectionSize : 0
+            size: count > 1 ? tab.selectionSize : 0,
+            selectionIDs: count > 1 ? tab.selection : [],
+            itemsVersion: count > 1 ? tab.itemsVersion : 0
         )
     }
 }

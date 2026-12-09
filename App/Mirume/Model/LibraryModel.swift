@@ -1220,6 +1220,37 @@ final class LibraryProjectModel {
         invalidateCounts()
     }
 
+    /// Tag counts across a multi-item selection, for the Finder-style summary
+    /// inspector. Deduplicates by `fileID` so virtual copies count once.
+    func tagSummary(for ids: [AssetID]) async -> [TagSummary] {
+        (try? await services.library.tagSummary(for: ids.map(\.fileID))) ?? []
+    }
+
+    /// Live tag counts across a multi-item selection, updating as tags change.
+    func tagSummaryChanges(for ids: [AssetID]) -> AsyncValueObservation<[TagSummary]> {
+        services.library.observeTagSummary(for: ids.map(\.fileID))
+    }
+
+    /// Adds one or more tags to every item in a selection without disturbing
+    /// each file's other tags, then schedules sidecar write-back for modified files.
+    func addTags(_ names: [String], to ids: [AssetID]) async throws {
+        let affected = try await services.library.addTags(names, to: ids.map(\.fileID))
+        for fileID in affected {
+            services.tagSidecars.schedule(for: fileID)
+        }
+        if !affected.isEmpty { invalidateCounts() }
+    }
+
+    /// Removes one tag from every item in a selection, then schedules sidecar
+    /// write-back for modified files.
+    func removeTag(_ name: String, from ids: [AssetID]) async throws {
+        let affected = try await services.library.removeTag(name, from: ids.map(\.fileID))
+        for fileID in affected {
+            services.tagSidecars.schedule(for: fileID)
+        }
+        if !affected.isEmpty { invalidateCounts() }
+    }
+
     // MARK: - Prefetch
 
     /// The grid is about to show these. While a scan is reading headers, the

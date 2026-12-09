@@ -16,6 +16,9 @@ struct MetadataInspectorView: View {
     /// What to describe. The viewer passes the frame on screen; the grid passes
     /// the first item of its selection.
     let item: Asset?
+    /// Full selection in grid order when multiple items are selected; renders
+    /// the Finder-style summarized view instead of the single-frame inspector.
+    var selectedItems: [Asset] = []
     /// How many items the grid has selected, so a multi-selection can say so
     /// instead of silently describing one of them.
     let selectionCount: Int
@@ -38,6 +41,8 @@ struct MetadataInspectorView: View {
     /// pressing a button here otherwise leaves the arrows and `Esc` dead — and
     /// the grid, which has no such trouble, leaves it at its default.
     var onInteraction: () -> Void = {}
+    /// Applies or clears a color label across the entire multi-selection.
+    var onSetSelectionColorLabel: ((ColorLabel?) -> Void)? = nil
 
     @State private var stored: FileMetadata?
     @State private var full: FullMetadata?
@@ -63,10 +68,27 @@ struct MetadataInspectorView: View {
     /// ever put in a group name is not a bet worth taking.
     @AppStorage("collapsedInspectorSections") private var collapsedRaw = "[]"
 
+    private var isMultiSelection: Bool {
+        selectedItems.count > 1
+    }
+
+    private var singleItemTaskID: AssetID? {
+        isMultiSelection ? nil : item?.id
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if let item {
+                if isMultiSelection {
+                    MultiSelectionInspectorView(
+                        model: model,
+                        items: selectedItems,
+                        showsRating: showsRating,
+                        onInteraction: onInteraction,
+                        onSetColorLabel: onSetSelectionColorLabel,
+                        isEditingTags: $isEditingTags
+                    )
+                } else if let item {
                     header(for: item)
                     if selectionCount > 1 { selectionSummary }
                     // Above the readings, below the filename. It is the only
@@ -118,10 +140,10 @@ struct MetadataInspectorView: View {
         .onChange(of: isEditingTags) { _, _ in
             if isEditingNote || isEditingTags { model.isEditingText = true }
         }
-        // Keyed on the item, so arrowing through the viewer cancels the read in
-        // flight rather than queueing one behind it. A held-down arrow key must
-        // not leave a trail of file reads for frames nobody stopped on.
-        .task(id: item?.id) { await load() }
+        // Keyed on the single item, so arrowing through the viewer cancels the
+        // read in flight rather than queueing one behind it, and a multi-item
+        // selection runs no single-file NAS read.
+        .task(id: singleItemTaskID) { await load() }
     }
 
     // MARK: - Header
@@ -418,7 +440,7 @@ struct MetadataInspectorView: View {
         full = nil
         treatment = nil
         isReadingFile = false
-        guard let item else { return }
+        guard !isMultiSelection, let item else { return }
 
         // The library first, and unconditionally: it is a local query, it is
         // what fills the summary, and it must not be held up behind a read of a
@@ -466,8 +488,12 @@ struct MetadataInspectorView: View {
 
     // MARK: - Formatting
 
-    private func byteCount(_ size: Int64) -> String {
+    static func byteCount(_ size: Int64) -> String {
         size.formatted(.byteCount(style: .file))
+    }
+
+    private func byteCount(_ size: Int64) -> String {
+        Self.byteCount(size)
     }
 
     private static func offset(_ seconds: Int) -> String {
@@ -478,13 +504,13 @@ struct MetadataInspectorView: View {
 
     /// `1/250` below a second, `2.5 s` above it — the way a shutter speed is
     /// written on a dial rather than the way EXIF stores it.
-    private static func shutter(_ seconds: Double) -> String {
+    static func shutter(_ seconds: Double) -> String {
         guard seconds > 0 else { return "—" }
         if seconds >= 1 { return String(format: "%g s", seconds) }
         return "1/\(Int((1 / seconds).rounded()))"
     }
 
-    private static func duration(_ seconds: Double) -> String {
+    static func duration(_ seconds: Double) -> String {
         let total = Int(seconds.rounded())
         let hours = total / 3600
         let minutes = (total % 3600) / 60
@@ -519,7 +545,7 @@ struct MetadataInspectorView: View {
 /// has decided it is worth showing at all never ends up as a heading over eight
 /// dashes — which is what a phone JPEG next to a RAW frame would otherwise
 /// look like.
-private struct InspectorSection<Content: View>: View {
+struct InspectorSection<Content: View>: View {
     let title: Text
     @ViewBuilder let content: Content
 
@@ -533,7 +559,7 @@ private struct InspectorSection<Content: View>: View {
 
 /// One label/value pair. A nil or empty value draws nothing at all rather than
 /// a placeholder: a panel of dashes is harder to read than a short panel.
-private struct InspectorRow: View {
+struct InspectorRow: View {
     let label: Text
     let value: String?
     /// The key the file actually uses, when the label is a prettified version

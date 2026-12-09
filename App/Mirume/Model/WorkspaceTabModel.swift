@@ -154,6 +154,12 @@ final class WorkspaceTabModel {
         }
     }
 
+    /// Selected items in grid order, for the multi-selection inspector summary
+    /// and its stacked thumbnail preview.
+    var selectedAssets: [Asset] {
+        contents.assets(in: selection)
+    }
+
     // MARK: - Scope and filter
 
     private(set) var sidebarSelection: Set<SidebarRow> = [.allMedia]

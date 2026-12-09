@@ -330,23 +330,8 @@ extension LibraryDatabase {
     /// never see metadata belonging to superseded content.
     public func metadata(for ids: [FileID]) async throws -> [FileID: FileMetadata] {
         guard !ids.isEmpty else { return [:] }
+        let unique = Array(Set(ids))
         return try await pool.read { db in
-            let placeholders = databaseQuestionMarks(count: ids.count)
-            let arguments = StatementArguments(ids.map { $0.databaseValue })
-
-            let rows = try Row.fetchAll(
-                db,
-                sql: """
-                    SELECT f.id AS file_uuid, m.* FROM file f
-                    JOIN file_metadata m
-                        ON m.file_key = f.key
-                        AND m.source_size = f.size
-                        AND m.source_modification_date IS f.modification_date
-                    WHERE f.id IN (\(placeholders))
-                    """,
-                arguments: arguments
-            )
-
             // No log detection is attached here, deliberately. A gamma
             // conclusion is not metadata read off the file — it is a judgement
             // with its own precedence, its own writer and three states, and
@@ -354,9 +339,26 @@ extension LibraryDatabase {
             // is the read that can. Leaving a half-answer on `FileMetadata` is
             // how the "not log" / "not looked" ambiguity gets reintroduced.
             var result: [FileID: FileMetadata] = [:]
-            for row in rows {
-                guard let id: FileID = row["file_uuid"], result[id] == nil else { continue }
-                result[id] = try FileMetadataRecord(row: row).metadata
+            result.reserveCapacity(unique.count)
+            for chunk in stride(from: 0, to: unique.count, by: 400).map({ unique[$0..<min($0 + 400, unique.count)] }) {
+                let placeholders = databaseQuestionMarks(count: chunk.count)
+                let arguments = StatementArguments(chunk.map { $0.databaseValue })
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT f.id AS file_uuid, m.* FROM file f
+                        JOIN file_metadata m
+                            ON m.file_key = f.key
+                            AND m.source_size = f.size
+                            AND m.source_modification_date IS f.modification_date
+                        WHERE f.id IN (\(placeholders))
+                        """,
+                    arguments: arguments
+                )
+                for row in rows {
+                    guard let id: FileID = row["file_uuid"], result[id] == nil else { continue }
+                    result[id] = try FileMetadataRecord(row: row).metadata
+                }
             }
             return result
         }
