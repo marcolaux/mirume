@@ -170,7 +170,11 @@ public actor TeamSync {
     public func addRoot(localPath: String, name: String) async throws -> TeamRootID {
         guard let membership = try await library.teamMembership() else { throw TeamFolder.Failure.notATeam }
         let folder = TeamFolder(url: URL(filePath: membership.folderPath, directoryHint: .isDirectory))
-        let anchor = TeamPath.anchor(of: localPath, from: folder.url.path)
+        let localPath = try await librarySpelling(of: localPath)
+        // From the real places, so a link on this Mac does not end up in
+        // the anchor every other device follows.
+        let anchor = TeamPath.anchor(of: Self.realPath(localPath) ?? localPath,
+                                     from: Self.realPath(folder.url.path) ?? folder.url.path)
         let record = TeamRootRecord(
             name: name, anchor: anchor,
             immichServerPath: try await library.immichServerPath(forLocalPath: localPath),
@@ -195,7 +199,9 @@ public actor TeamSync {
 
     /// Places (or with nil, un-places) a root on this device by hand.
     public func mapRoot(_ root: TeamRootID, to localPath: String?) async throws {
-        try await library.mapTeamRoot(root, to: localPath, by: .user)
+        var spelled: String?
+        if let localPath { spelled = try await librarySpelling(of: localPath) }
+        try await library.mapTeamRoot(root, to: spelled, by: .user)
         parkedRetryWatermark = -1
         _ = await sync()
     }
@@ -296,20 +302,42 @@ public actor TeamSync {
             (id: $0.id, name: $0.name, anchor: $0.anchor, immichServerPath: $0.immichServerPath)
         })
         var placed = false
-        for root in try await library.teamRoots() where root.localPath == nil {
-            if let anchor = root.anchor,
-               let path = TeamPath.resolve(anchor: anchor, from: folder.url.path),
-               Self.isDirectory(path) {
-                try await library.mapTeamRoot(root.id, to: path, by: .anchor)
+        let spelling = try await LibrarySpelling(roots: library.libraryRootPaths())
+        let bases = [Self.realPath(folder.url.path), folder.url.path].compactMap(\.self)
+        for root in try await library.teamRoots() {
+            if let current = root.localPath {
+                // Already placed: keep it spelled as the library reads the
+                // folder, which changes when a library folder is added.
+                let spelled = spelling.spell(current)
+                if spelled != current {
+                    try await library.mapTeamRoot(root.id, to: spelled, by: root.mappedBy ?? .user)
+                    placed = true
+                }
+            } else if let anchor = root.anchor,
+                      let path = bases.lazy.compactMap({ TeamPath.resolve(anchor: anchor, from: $0) })
+                          .first(where: Self.isDirectory) {
+                try await library.mapTeamRoot(root.id, to: spelling.spell(path), by: .anchor)
                 placed = true
             } else if let server = root.immichServerPath,
                       let path = try await immichLocalPath(forServerPath: server),
                       Self.isDirectory(path) {
-                try await library.mapTeamRoot(root.id, to: path, by: .immich)
+                try await library.mapTeamRoot(root.id, to: spelling.spell(path), by: .immich)
                 placed = true
             }
         }
         return placed
+    }
+
+    private func librarySpelling(of path: String) async throws -> String {
+        try await LibrarySpelling(roots: library.libraryRootPaths()).spell(path)
+    }
+
+    /// `path` with every link resolved (`realpath(3)`); nil when it is not
+    /// there.
+    static func realPath(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     private func immichLocalPath(forServerPath server: String) async throws -> String? {
@@ -455,5 +483,62 @@ public actor TeamSync {
     private static func isDirectory(_ path: String) -> Bool {
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+}
+
+/// Spells a place the way this library spells the same folder. The team finds
+/// a file by comparing path text, so a root placed through a link (`/nas` →
+/// `/System/Volumes/Data/nas`, a second mount name) would match nothing in a
+/// library that read the folder by its other name. Both sides are resolved
+/// to their real places and compared there; the answer keeps the library's
+/// words.
+struct LibrarySpelling {
+    private let roots: [(literal: [String], real: [String])]
+
+    init(roots: [String]) {
+        self.roots = roots
+            .sorted { $0.count > $1.count }
+            .compactMap { root in
+                TeamSync.realPath(root).map { (literal: Self.parts(root), real: Self.parts($0)) }
+            }
+    }
+
+    /// `path` respelled from the library folder it lies on or in, or from
+    /// one inside it; unchanged when none matches or it is not reachable.
+    func spell(_ path: String) -> String {
+        guard !roots.isEmpty, let resolved = TeamSync.realPath(path) else { return path }
+        let real = Self.parts(resolved)
+        var above: String?
+        for root in roots {
+            if Self.starts(real, with: root.real) {
+                return Self.join(root.literal + real[root.real.count...])
+            }
+            if above == nil, Self.starts(root.real, with: real) {
+                // A library folder inside it: drop that folder's own tail.
+                let tail = root.real[real.count...]
+                if root.literal.count >= tail.count, Self.same(root.literal.suffix(tail.count), tail) {
+                    above = Self.join(root.literal.dropLast(tail.count))
+                }
+            }
+        }
+        return above ?? path
+    }
+
+    private static func parts(_ path: String) -> [String] {
+        path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    }
+
+    private static func join(_ parts: some Sequence<String>) -> String {
+        "/" + parts.joined(separator: "/")
+    }
+
+    private static func starts(_ path: [String], with prefix: [String]) -> Bool {
+        path.count >= prefix.count && same(path.prefix(prefix.count), prefix[...])
+    }
+
+    private static func same(_ lhs: ArraySlice<String>, _ rhs: ArraySlice<String>) -> Bool {
+        lhs.count == rhs.count && zip(lhs, rhs).allSatisfy {
+            TeamPath.canonicalComponent($0) == TeamPath.canonicalComponent($1)
+        }
     }
 }

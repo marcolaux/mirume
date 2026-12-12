@@ -804,6 +804,12 @@ extension LibraryDatabase {
         }
     }
 
+    /// The paths of the library's own folders, spelled as the library reads
+    /// them — what a team root's place has to be spelled like to match.
+    public func libraryRootPaths() async throws -> [String] {
+        try await pool.read { db in try String.fetchAll(db, sql: "SELECT path FROM root") }
+    }
+
     /// The local side of an Immich path mapping for a server prefix, for
     /// placing an Immich root without asking.
     public func immichLocalPrefix(forServerPath serverPath: String) async throws -> String? {

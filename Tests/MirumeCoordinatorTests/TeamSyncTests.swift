@@ -190,3 +190,46 @@ private final class TeamFixture {
     await anna.setEditing([])
     #expect(await ben.sync().presences.isEmpty)
 }
+
+@Test func aRootReachedThroughALinkIsSpelledAsTheLibraryReadsIt() async throws {
+    let fixture = try TeamFixture()
+    let (annaLibrary, anna, annaFile, _) = try await fixture.mac(mount: fixture.share, name: "anna")
+    // Ben's library reads the share as Media-1, but he picks the team
+    // folder by its other name: the anchor lands on Media/Shoots.
+    let (benLibrary, ben, benFile, _) = try await fixture.mac(mount: fixture.alias, name: "ben")
+
+    try await annaLibrary.setRating(Rating(stars: 4), for: annaFile)
+    try await anna.createTeam(in: fixture.share, name: "Studio", author: "Anna")
+    let root = try await anna.addRoot(localPath: fixture.share.appending(path: "Shoots").path, name: "Shoots")
+    try await ben.joinTeam(at: fixture.share, author: "Ben")
+
+    let placed = await ben.currentStatus.roots.first { $0.id == root }
+    #expect(placed?.localPath == fixture.alias.appending(path: "Shoots").path)
+    #expect(placed?.mappedBy == .anchor)
+    #expect(try await benLibrary.ratings(for: [benFile])[benFile]?.stars == 4)
+
+    // Placing it by hand through the link is respelled the same way, and a
+    // parent of the library's folder keeps the library's words too.
+    try await ben.mapRoot(root, to: fixture.share.appending(path: "Shoots/Hochzeit").path)
+    #expect(await ben.currentStatus.roots.first?.localPath == fixture.alias.appending(path: "Shoots/Hochzeit").path)
+    try await ben.mapRoot(root, to: fixture.share.path)
+    #expect(await ben.currentStatus.roots.first?.localPath == fixture.alias.path)
+}
+
+@Test func libraryRespellingLeavesAPlaceOutsideTheLibraryAlone() throws {
+    let base = FileManager.default.temporaryDirectory
+        .appending(path: "mirume-spelling-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let real = base.appending(path: "Real/Kunden", directoryHint: .isDirectory)
+    let other = base.appending(path: "Other", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+    let link = base.appending(path: "Link", directoryHint: .isDirectory)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: base.appending(path: "Real"))
+
+    let spelling = LibrarySpelling(roots: [link.appending(path: "Kunden").path])
+    #expect(spelling.spell(real.path) == link.appending(path: "Kunden").path)
+    #expect(spelling.spell(other.path) == other.path)
+    #expect(spelling.spell(base.appending(path: "Missing").path) == base.appending(path: "Missing").path)
+    #expect(LibrarySpelling(roots: []).spell(real.path) == real.path)
+}

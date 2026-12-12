@@ -92,6 +92,18 @@ Where a root lives is a fact about one device, kept in that device's library
 A mount whose name changes is a local relink of the mapping; the journal does
 not change.
 
+**Links.** Matching a file to a root compares path text, so a root's place
+must be spelled the way the library spells the folder (`/Volumes/nas/Fotos`
+and a link `/nas/Fotos` to it are the same folder but share no text). Every
+place — by anchor, Immich or by hand — is resolved with `realpath(3)` and
+compared with the library's folders resolved the same way; when it lies on,
+in or above one, it is stored in the library's words (`LibrarySpelling` in
+`TeamSync`). Each pass re-checks placed roots, so adding a library folder
+later fixes a root placed before it. Anchors are computed between the real
+places too, so a link on one Mac never ends up in what the others follow.
+An NFS export mounted anywhere (`/Volumes/…`, `~/nas`, an autofs path) is
+therefore fine, per device.
+
 ### Path canonical form (the wire format's, all platforms)
 
 | Problem | Rule |
