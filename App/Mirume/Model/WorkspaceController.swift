@@ -45,6 +45,16 @@ final class WorkspaceController {
     /// stops being true: the viewer closed, the tab closed or lost focus, or
     /// the project changed.
     private(set) var focusedOverlayTabID: TabID?
+    /// Full-view panes linked to a grid pane (the chain button, ⌥⌘L): the
+    /// viewer's tab → the grid's tab. A click in the grid opens the photo in
+    /// the linked full view. At most one full view per grid, so a click
+    /// always has one destination; `settleLinks` drops a link the moment its
+    /// two panes stop being a visible grid and a visible full view side by
+    /// side. Not saved with the layout.
+    private(set) var viewerLinks: [TabID: TabID] = [:]
+    /// The grid pane focused last, which a new link goes to when the window
+    /// has more than one.
+    @ObservationIgnored private var lastFocusedGridTabID: TabID?
     /// The focused pane's selected tab. Kept in step with `tree` by
     /// `syncLifecycles`; after `teardown` it is the last one, torn down.
     private(set) var activeTab: WorkspaceTabModel
@@ -142,6 +152,7 @@ final class WorkspaceController {
         guard !isTornDown else { return }
         closedTabsHistory.removeAll()
         focusedOverlayTabID = nil
+        viewerLinks.removeAll()
         if initialView == nil, let layout = projectLayout() {
             rebuild(from: layout)
         } else {
@@ -195,6 +206,7 @@ final class WorkspaceController {
         // Fresh identifiers: a tab id is an app-wide key, and another window
         // may have restored the same layout.
         let fresh = layout.withFreshIdentifiers()
+        viewerLinks.removeAll()
         for tab in Array(tabs.values) { retire(tab) }
         focusedOverlayTabID = nil
         for id in fresh.tree.allTabIDs {
@@ -550,6 +562,173 @@ final class WorkspaceController {
         }
     }
 
+    // MARK: - Linked full view
+
+    /// The grid tab `viewerTabID`'s full view follows, if it is linked.
+    func linkedGrid(forViewer viewerTabID: TabID) -> TabID? { viewerLinks[viewerTabID] }
+
+    /// The full-view tab following `gridTabID`, if one is linked to it.
+    func linkedViewer(forGrid gridTabID: TabID) -> TabID? {
+        viewerLinks.first { $0.value == gridTabID }?.key
+    }
+
+    /// Whether `id` is either end of a link: its tab pill wears the chain.
+    func isLinked(_ id: TabID) -> Bool {
+        viewerLinks[id] != nil || viewerLinks.values.contains(id)
+    }
+
+    /// The grid tabs `viewerTabID`'s full view could link to: the selected
+    /// tab of every other pane that shows its grid, in tree order.
+    func linkableGrids(forViewer viewerTabID: TabID) -> [TabID] {
+        guard let viewer = tabs[viewerTabID], viewer.viewer.isOpen,
+              let viewerLeaf = tree.leaf(containing: viewerTabID),
+              viewerLeaf.activeTabID == viewerTabID
+        else { return [] }
+        let visible = tree.visibleTabIDs
+        return tree.allTabIDs.filter { id in
+            guard id != viewerTabID, visible.contains(id), let tab = tabs[id], !tab.viewer.isOpen,
+                  tree.leaf(containing: id)?.id != viewerLeaf.id
+            else { return false }
+            return true
+        }
+    }
+
+    /// Whether `viewerTabID`'s full view shows the chain button: it is
+    /// linked, or there is a grid pane to link it to.
+    func canLink(viewer viewerTabID: TabID) -> Bool {
+        viewerLinks[viewerTabID] != nil || !linkableGrids(forViewer: viewerTabID).isEmpty
+    }
+
+    /// The chain button and ⌥⌘L: links `viewerTabID`'s full view (the
+    /// focused pane's when nil) to the grid focused last, or unlinks it.
+    func toggleLink(viewer viewerTabID: TabID? = nil) {
+        let id = viewerTabID ?? linkCommandTarget
+        guard let id else { return }
+        if viewerLinks[id] != nil {
+            unlink(viewer: id)
+            return
+        }
+        let grids = linkableGrids(forViewer: id)
+        let grid = grids.first { $0 == lastFocusedGridTabID } ?? grids.first
+        guard let grid else { return }
+        link(viewer: id, toGrid: grid)
+    }
+
+    /// Which full view ⌥⌘L acts on: the focused pane's if it is a full view
+    /// that can link; otherwise, from a focused grid, the full view linked
+    /// to it, or the only one that could be.
+    var linkCommandTarget: TabID? {
+        guard !isTornDown, tree.leafCount > 1 else { return nil }
+        let active = activeTab.id
+        if activeTab.viewer.isOpen {
+            return canLink(viewer: active) ? active : nil
+        }
+        if let linked = linkedViewer(forGrid: active) { return linked }
+        let candidates = tree.visibleTabIDs.filter { id in
+            id != active && tabs[id]?.viewer.isOpen == true
+                && linkableGrids(forViewer: id).contains(active)
+        }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
+    /// Links `viewerTabID`'s full view to `gridTabID`'s grid. A full view
+    /// already linked to that grid lets go first: one per grid. The photo on
+    /// screen becomes the grid's selection when the grid has it; otherwise
+    /// the full view shows what the grid has selected.
+    func link(viewer viewerTabID: TabID, toGrid gridTabID: TabID) {
+        guard !isTornDown, let viewerTab = tabs[viewerTabID], let gridTab = tabs[gridTabID],
+              linkableGrids(forViewer: viewerTabID).contains(gridTabID)
+        else { return }
+        if let previous = linkedViewer(forGrid: gridTabID), previous != viewerTabID {
+            unlink(viewer: previous)
+        }
+        if viewerLinks[viewerTabID] != nil { unlink(viewer: viewerTabID) }
+        viewerLinks[viewerTabID] = gridTabID
+        lastFocusedGridTabID = gridTabID
+        viewerTab.viewer.link(to: gridTab)
+        if let current = viewerTab.viewer.currentID, gridTab.contents.index(of: current) != nil {
+            gridTab.scrollToItem(current)
+        } else if let first = gridTab.inspectedItem?.id {
+            viewerTab.viewer.showLinked(first)
+        }
+    }
+
+    /// Ends `viewerTabID`'s link. Its full view keeps the photo on screen;
+    /// when its own tab's list does not have it, the tab takes the grid's
+    /// scope, so the filmstrip that comes back walks what was being browsed.
+    func unlink(viewer viewerTabID: TabID) {
+        guard let gridTabID = viewerLinks.removeValue(forKey: viewerTabID) else { return }
+        guard let viewerTab = tabs[viewerTabID] else { return }
+        viewerTab.viewer.unlink()
+        if viewerTab.viewer.isOpen, let current = viewerTab.viewer.currentID,
+           viewerTab.contents.index(of: current) == nil,
+           let gridTab = tabs[gridTabID] {
+            viewerTab.adoptScope(of: gridTab, showing: current)
+        }
+    }
+
+    /// Drops every link whose panes are no longer a visible grid beside a
+    /// visible full view: a pane closed or switched to another tab, the full
+    /// view closed (`Esc`), the grid opened a viewer of its own, a tab moved
+    /// into the other's pane or out of the window.
+    private func settleLinks() {
+        guard !viewerLinks.isEmpty else { return }
+        let visible = tree.visibleTabIDs
+        for (viewerID, gridID) in viewerLinks {
+            let valid = tabs[viewerID]?.viewer.isOpen == true
+                && tabs[gridID]?.viewer.isOpen == false
+                && visible.contains(viewerID) && visible.contains(gridID)
+                && tree.leaf(containing: viewerID)?.id != tree.leaf(containing: gridID)?.id
+            guard !valid else { continue }
+            // A full view still in the window keeps its photo and gets its
+            // filmstrip back; one closed or leaving only lets go.
+            if tree.allTabIDs.contains(viewerID), tabs[viewerID]?.viewer.isOpen == true {
+                unlink(viewer: viewerID)
+            } else {
+                viewerLinks[viewerID] = nil
+                tabs[viewerID]?.viewer.unlink()
+            }
+        }
+    }
+
+    /// A grid's selection changed: its linked full view shows the item just
+    /// added to it (a click, ⌘-click, arrow key), or the first one selected
+    /// when that is not one item. A selection that still holds what is on
+    /// screen leaves it there.
+    private func gridSelectionChanged(_ gridTabID: TabID, from old: Set<AssetID>, to new: Set<AssetID>) {
+        guard let viewerID = linkedViewer(forGrid: gridTabID), let viewer = tabs[viewerID]?.viewer,
+              let grid = tabs[gridTabID], !new.isEmpty
+        else { return }
+        let added = new.subtracting(old)
+        let target: AssetID?
+        if added.count == 1 {
+            target = added.first
+        } else if let current = viewer.currentID, new.contains(current) {
+            target = nil
+        } else {
+            target = grid.inspectedItem?.id
+        }
+        if let target { viewer.showLinked(target) }
+    }
+
+    /// A double-click, Return or Space in a linked grid: the photo goes to
+    /// the linked full view instead of opening over the grid. False when the
+    /// grid is not linked.
+    func openInLinkedViewer(fromGrid gridTabID: TabID, item id: AssetID) -> Bool {
+        guard let viewerID = linkedViewer(forGrid: gridTabID), let viewer = tabs[viewerID]?.viewer else {
+            return false
+        }
+        viewer.showLinked(id)
+        return true
+    }
+
+    /// Arrows inside a linked full view: the grid's selection follows, and
+    /// the grid scrolls to it without taking the keys.
+    private func linkedViewerNavigated(_ viewerTabID: TabID, to id: AssetID) {
+        guard let gridID = viewerLinks[viewerTabID], let grid = tabs[gridID] else { return }
+        grid.scrollToItem(id)
+    }
+
     // MARK: - Tabs coming and going
 
     @discardableResult
@@ -575,6 +754,17 @@ final class WorkspaceController {
         }
         tab.viewer.onPlaybackStarted = { [weak self] in
             self?.playbackStarted(in: id)
+        }
+        tab.viewer.onOpenStateChanged = { [weak self] in
+            guard let self, !self.isTornDown else { return }
+            if self.tabs[id]?.viewer.isOpen == false, self.activeTab.id == id { self.lastFocusedGridTabID = id }
+            self.settleLinks()
+        }
+        tab.viewer.onLinkedNavigation = { [weak self] item in
+            self?.linkedViewerNavigated(id, to: item)
+        }
+        tab.onSelectionChanged = { [weak self] old, new in
+            self?.gridSelectionChanged(id, from: old, to: new)
         }
     }
 
@@ -605,8 +795,11 @@ final class WorkspaceController {
 
     /// A closed tab: out of the map, torn down, its last write tracked.
     private func retire(_ tab: WorkspaceTabModel) {
+        // Before it leaves the map: a full view linked to it adopts its scope.
+        settleLinks()
         tabs[tab.id] = nil
         if focusedOverlayTabID == tab.id { focusedOverlayTabID = nil }
+        tab.onSelectionChanged = nil
         track(tab.teardown())
     }
 
@@ -676,8 +869,10 @@ final class WorkspaceController {
             tab.setLifecycle(visible.contains(tab.id) ? .inactiveVisible : .hidden)
         }
         tabs[activeID]?.setLifecycle(.activeVisible)
+        if let active = tabs[activeID], !active.viewer.isOpen { lastFocusedGridTabID = activeID }
         // Another tab selected: Focus Mode belonged to the one left.
         settleFocusMode()
+        settleLinks()
         enforceHiddenBudget()
     }
 

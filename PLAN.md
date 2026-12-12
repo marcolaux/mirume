@@ -119,6 +119,13 @@ LazyVGrid doesn't recycle views → stutters at thousands of items. Stack:
 - Layout: `NavigationSplitView` (sidebar/detail) + bucket pane as `.inspector(isPresented:)` or `HSplitView`/NSSplitViewController for grid‖bucket split with drag&drop between panes.
 - Known bug: AppKit sidebar clipped at top in fullscreen with `.fullSizeContentView` — test early.
 
+### Linked full view (decided 2026-12-12)
+- With a grid pane and a full-view pane in one window, the full view has a chain button at its **top-left** (View ▸ Link Full View to Grid, **⌥⌘L**). Linked, a click, double-click or arrow key in the grid shows that photo in the full view; arrows in the full view move the grid's selection. The grid keeps its own viewer closed.
+- **No filmstrip** in a linked full view, pinned or peeked: the grid is the navigation. Focus Mode (⇧F) keeps its filmstrip.
+- One full view per grid. With several grids the link goes to the one focused last; the button's right-click menu picks another. Both tabs show a chain icon; the button stays visible while linked.
+- The link ends with the button, Esc/closing the full view, closing or switching away from either tab, the grid opening a viewer of its own, or a tab leaving the window. Unlinking keeps the photo; if the full view's own tab doesn't contain it, the tab takes the grid's scope, filter and sort.
+- Not saved: a relaunch restores the panes unlinked. `WorkspaceController.viewerLinks` owns the state; `ViewerModel.link(to:)` makes the viewer walk the grid tab's contents.
+
 ### Drag & drop
 - In from Finder: `.dropDestination(for: URL.self)`; bracket with start/stopAccessingSecurityScopedResource (harmless when redundant; non-sandboxed mostly moot but keep it).
 - Multi-select out: macOS 26 `.dragContainer(for:selection:)` + `.draggable(containerItemID:)` (items materialized lazily at drop), `.onDragSessionUpdated` for session awareness.

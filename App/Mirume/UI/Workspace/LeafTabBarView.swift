@@ -63,7 +63,7 @@ struct LeafTabBarView: View {
     }
 
     /// The words the formatter supplies itself, in the app's language.
-    private static var labels: TabTitleFormatter.Labels {
+    static var labels: TabTitleFormatter.Labels {
         TabTitleFormatter.Labels(
             allMedia: String(localized: "All Media"),
             unknownCamera: String(localized: "Unknown Camera"),
@@ -158,6 +158,7 @@ struct LeafTabBarView: View {
             isActiveLeaf: isActiveLeaf,
             width: tabWidth,
             spokenState: spokenState(of: id, presentation),
+            isLinked: workspace.isLinked(id),
             select: { workspace.activateTab(id) },
             close: { workspace.closeTab(id) }
         )
@@ -180,6 +181,7 @@ struct LeafTabBarView: View {
     /// star badge is put in words, so it is not read as "black star".
     private func spokenState(of id: TabID, _ presentation: TabTitlePresentation) -> String {
         var parts: [String] = []
+        if workspace.isLinked(id) { parts.append(String(localized: "Linked")) }
         if presentation.isEdited { parts.append(String(localized: "Edited")) }
         if presentation.hasActiveFilter {
             parts.append(String(localized: "Filtered"))
@@ -274,6 +276,9 @@ private struct TabPill: View {
     let isActiveLeaf: Bool
     let width: CGFloat
     let spokenState: String
+    /// One end of a linked grid and full view: the chain replaces the
+    /// tab's icon, so the pair reads as one after the viewer's chrome fades.
+    var isLinked = false
     let select: () -> Void
     let close: () -> Void
 
@@ -286,8 +291,9 @@ private struct TabPill: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: presentation.systemImage)
-                .font(.system(size: 12))
+            Image(systemName: isLinked ? "link" : presentation.systemImage)
+                .font(.system(size: 12, weight: isLinked ? .semibold : .regular))
+                .foregroundStyle(isLinked ? AnyShapeStyle(.tint) : AnyShapeStyle(.foreground))
             Text(presentation.title)
                 .font(.system(size: 11, weight: isSelected ? .medium : .regular))
                 .lineLimit(1)

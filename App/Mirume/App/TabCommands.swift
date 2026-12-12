@@ -114,6 +114,27 @@ struct FocusModeCommand: View {
     }
 }
 
+/// `View ▸ Link Full View to Grid` (⌥⌘L): the focused full-view pane follows
+/// the grid pane beside it — a click there opens the photo here — or lets go.
+/// From a focused grid it acts on the full view linked to it, or the only
+/// one that could be.
+struct LinkFullViewCommand: View {
+    let commands: CommandSource
+    private var workspace: WorkspaceController? { commands.workspace }
+
+    private var target: TabID? { workspace?.linkCommandTarget }
+
+    var body: some View {
+        Button(target.flatMap { workspace?.linkedGrid(forViewer: $0) } != nil
+            ? String(localized: "Unlink Full View from Grid")
+            : String(localized: "Link Full View to Grid")) {
+            workspace?.toggleLink()
+        }
+        .keyboardShortcut("l", modifiers: [.option, .command])
+        .disabled(target == nil || !commands.libraryWindowIsKey)
+    }
+}
+
 /// `View ▸ Split Right`, `Split Down` and `Focus Pane …` (§4.3).
 struct SplitCommands: View {
     let commands: CommandSource

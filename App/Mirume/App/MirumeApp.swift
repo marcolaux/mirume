@@ -81,6 +81,7 @@ struct MirumeApp: App {
                 CompareCommands(commands: delegate.launch.commands)
                 Divider()
                 FocusModeCommand(commands: delegate.launch.commands)
+                LinkFullViewCommand(commands: delegate.launch.commands)
                 FilmstripEdgeCommand(commands: delegate.launch.commands)
                 FilmstripPinCommand(commands: delegate.launch.commands)
                 Divider()

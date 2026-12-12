@@ -112,8 +112,12 @@ final class WorkspaceTabModel {
             guard selection != oldValue else { return }
             persistViewState()
             refreshTrashability()
+            onSelectionChanged?(oldValue, selection)
         }
     }
+    /// The grid's selection changed, with what it was. A full-view pane
+    /// linked to this grid follows it (`WorkspaceController`).
+    @ObservationIgnored var onSelectionChanged: ((_ old: Set<AssetID>, _ new: Set<AssetID>) -> Void)?
     /// The first visible item, reported by the grid as it scrolls. Saved with
     /// the view state so reopening lands where the user left off.
     private(set) var scrollAnchor: AssetID?
@@ -1492,6 +1496,23 @@ final class WorkspaceTabModel {
     }
 
     // MARK: - Viewer and scrolling
+
+    /// After a linked full view lets go: this tab takes the grid's scope,
+    /// filter and sort, so the frame on screen is in its own list and the
+    /// filmstrip that comes back walks what the user was browsing.
+    func adoptScope(of other: WorkspaceTabModel, showing id: AssetID) {
+        rememberPlace()
+        let rows = other.sidebarSelection
+        sidebarSelection = rows
+        scope = scope(for: rows)
+        resolveAlbumMembership(for: rows)
+        filter = other.filter
+        sort = other.sort
+        selection = [id]
+        scrollAnchor = nil
+        scrollTarget = nil
+        queryChanged()
+    }
 
     func scrollToItem(_ id: AssetID?) {
         guard let id else { return }

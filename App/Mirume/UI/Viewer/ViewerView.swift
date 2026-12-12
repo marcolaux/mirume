@@ -77,6 +77,10 @@ struct ViewerView: View {
     var onNewTab: ((_ duplicate: Bool) -> Void)? = nil
     /// Into Focus Mode from a pane, back out of it from the overlay.
     var onToggleFocusMode: (() -> Void)? = nil
+    /// The chain button in the pane's top-left corner: link this full view to
+    /// a grid pane beside it, so a click there opens the photo here. Nil
+    /// hides it — no grid pane to link to, or not in a pane.
+    var link: ViewerLinkControl? = nil
 
     @AppStorage(AppSettings.Key.viewerMuted) private var isMuted = false
     @AppStorage(AppSettings.Key.volume) private var volume = 1.0
@@ -239,6 +243,7 @@ struct ViewerView: View {
                     // home follows the panel, so the same facts are stated in
                     // one place at a time.
                     .overlay(alignment: .top) { statusStrip }
+                    .overlay(alignment: .topLeading) { linkControl }
                     // The pinned panel's column, reserved rather than drawn:
                     // the panel itself is the one in the layer above, in
                     // both of its forms. Pinning only makes room for it.
@@ -257,7 +262,7 @@ struct ViewerView: View {
                 // — which is the whole distinction the pin makes. The peeked
                 // left column takes the same full-height material, its tiles
                 // inset clear of the corner the same way.
-                if peek.filmstrip, !stripPinned {
+                if peek.filmstrip, !stripPinned, !hidesFilmstripForLink {
                     if stripOnLeft {
                         VStack(spacing: 0) {
                             filmstrip
@@ -316,6 +321,9 @@ struct ViewerView: View {
         .motionAnimation(.snappy(duration: ChromeTiming.panelSlide), value: stripPinned)
         .motionAnimation(.snappy(duration: ChromeTiming.panelSlide), value: stripOnLeft)
         .motionAnimation(.snappy(duration: ChromeTiming.panelSlide), value: peek)
+        .onChange(of: hidesFilmstripForLink) { _, hides in
+            if hides { peek.filmstrip = false }
+        }
         .background {
             GeometryReader { proxy in
                 Color.clear
@@ -593,7 +601,15 @@ struct ViewerView: View {
     /// the pane brings the pinned strip back.
     private var stripPinned: Bool {
         filmstripPinned
+            && !hidesFilmstripForLink
             && !(presentation == .pane && viewport.width > 0 && viewport.width < Self.crampedPaneWidth)
+    }
+
+    /// A full view linked to a grid pane has no filmstrip at all, pinned or
+    /// peeked: the grid beside it is the navigation (the user's call,
+    /// 2026-12-12). Focus Mode, where the grid is out of sight, keeps it.
+    private var hidesFilmstripForLink: Bool {
+        model.isLinked && presentation == .pane
     }
 
     /// The edge in effect: a pinned strip in a narrow pane runs along the
@@ -1123,6 +1139,7 @@ struct ViewerView: View {
         // below, the left from the left. The bands are the same width; only
         // the axis differs.
         let wantsFilmstrip = !stripPinned
+            && !hidesFilmstripForLink
             && !cropBusy
             && !isOverInspector(point)
             && (stripOnLeft
@@ -1468,6 +1485,50 @@ struct ViewerView: View {
     /// call, 2026-10-14): the panel's header row now starts *below* the pair
     /// rather than beside it, and a button that keeps its place never slides
     /// a sidebar control across the picture.
+    /// The chain button, top-left over the picture: links this full view to
+    /// the grid pane beside it, or lets go. Unlinked, it rises and fades with
+    /// the corner buttons; linked, it stays. With more than one grid to link
+    /// to, its menu (right-click) picks one.
+    @ViewBuilder
+    private var linkControl: some View {
+        if let link, presentation == .pane {
+            LinkChainButton(control: link)
+                .contextMenu {
+                    if link.grids.count > 1 {
+                        ForEach(link.grids, id: \.id) { grid in
+                            Button {
+                                link.linkTo(grid.id)
+                                focusViewer()
+                            } label: {
+                                if grid.id == link.linkedGridID {
+                                    Label(grid.title, systemImage: "checkmark")
+                                } else {
+                                    Text(verbatim: grid.title)
+                                }
+                            }
+                        }
+                    }
+                    if link.isLinked {
+                        Divider()
+                        Button("Unlink from Grid") {
+                            link.toggle()
+                            focusViewer()
+                        }
+                    }
+                }
+                .simultaneousGesture(TapGesture().onEnded { focusViewer() })
+                .padding(.top, leadingCornerInset > 0 ? 1 : 10)
+                .padding(.leading, 10 + leadingCornerInset)
+                // Linked, it stays: with one tab per pane the strips that
+                // would carry the chain are hidden, and this is then the
+                // only sign that a click in the grid lands here.
+                .opacity(headerVisible || link.isLinked ? 1 : 0)
+                .animation(.easeOut(duration: ChromeTiming.quickFade), value: headerVisible)
+                .allowsHitTesting(headerVisible || link.isLinked)
+                .environment(\.colorScheme, background.isLight ? .light : .dark)
+        }
+    }
+
     @ViewBuilder
     private var cornerControls: some View {
         switch presentation {
@@ -2289,6 +2350,54 @@ private struct ChromeButton: View {
 
 
 
+
+/// What a pane's full view needs for its chain button.
+struct ViewerLinkControl {
+    struct Grid {
+        let id: TabID
+        let title: String
+    }
+    /// The grid this full view follows, nil while unlinked.
+    let linkedGridID: TabID?
+    /// The grid panes it could follow, for the button's menu.
+    let grids: [Grid]
+    /// Link to the grid focused last, or unlink.
+    let toggle: () -> Void
+    /// Link to this grid.
+    let linkTo: (TabID) -> Void
+
+    var isLinked: Bool { linkedGridID != nil }
+}
+
+/// The chain button: a corner capsule like `ChromeButton`, filled with the
+/// accent while linked.
+private struct LinkChainButton: View {
+    let control: ViewerLinkControl
+
+    var body: some View {
+        Button(action: control.toggle) {
+            Image(systemName: "link")
+                .font(.system(size: 13, weight: control.isLinked ? .semibold : .medium))
+                .foregroundStyle(control.isLinked ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+                .frame(width: 26, height: 22)
+                .padding(3)
+                .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        // Linked, a solid accent capsule: a tinted glass all but vanished
+        // over a dark surround, and "on" has to read at a glance.
+        .background {
+            if control.isLinked { Capsule().fill(Color.accentColor) }
+        }
+        .glassEffect(control.isLinked ? Glass.identity : Glass.regular.interactive(), in: .capsule)
+        .help(control.isLinked
+            ? String(localized: "Unlink from Grid — ⌥⌘L")
+            : String(localized: "Link to Grid — ⌥⌘L"))
+        .accessibilityLabel(control.isLinked ? Text("Unlink from Grid") : Text("Link to Grid"))
+        .accessibilityAddTraits(control.isLinked ? .isSelected : [])
+    }
+}
 
 /// The chrome's on-screen rhythms, named once.
 ///

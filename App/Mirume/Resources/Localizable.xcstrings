@@ -9821,6 +9821,46 @@
         }
       }
     },
+    "Link Full View to Grid": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vollansicht mit Übersicht verknüpfen"
+          }
+        }
+      }
+    },
+    "Link to Grid": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mit Übersicht verknüpfen"
+          }
+        }
+      }
+    },
+    "Link to Grid — ⌥⌘L": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mit Übersicht verknüpfen — ⌥⌘L"
+          }
+        }
+      }
+    },
+    "Linked": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verknüpft"
+          }
+        }
+      }
+    },
     "Linked folders": {
       "localizations": {
         "de": {
@@ -18449,6 +18489,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "Unbekannte Kamera"
+          }
+        }
+      }
+    },
+    "Unlink Full View from Grid": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verknüpfung der Vollansicht lösen"
+          }
+        }
+      }
+    },
+    "Unlink from Grid": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verknüpfung mit Übersicht lösen"
+          }
+        }
+      }
+    },
+    "Unlink from Grid — ⌥⌘L": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verknüpfung mit Übersicht lösen — ⌥⌘L"
           }
         }
       }

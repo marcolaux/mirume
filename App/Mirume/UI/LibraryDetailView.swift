@@ -185,7 +185,11 @@ struct LibraryDetailView: View {
                 showsTimeline: showsTimeline,
                 onAnchorChange: tab.noteScrollAnchor,
                 onPrefetch: model.notePrefetch,
-                onOpen: { viewer.open($0, within: tab.selection) },
+                onOpen: { id in
+                    // A grid linked to a full view beside it opens there.
+                    guard !workspace.openInLinkedViewer(fromGrid: tab.id, item: id) else { return }
+                    viewer.open(id, within: tab.selection)
+                },
                 onOpenInNewWindow: { tab.openInNewWindow(item: $0, within: $1) },
                 onOpenInNewTab: { workspace.openTab(config: tab.viewerConfig(item: $0, within: $1)) },
                 places: places,

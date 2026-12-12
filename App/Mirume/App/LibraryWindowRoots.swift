@@ -249,10 +249,28 @@ struct TabViewerRoot: View {
                     workspace.openNewTab(in: leafID)
                 }
             },
-            onToggleFocusMode: { [weak workspace, id = tab.id] in workspace?.enterFocusMode(for: id) }
+            onToggleFocusMode: { [weak workspace, id = tab.id] in workspace?.enterFocusMode(for: id) },
+            link: linkControl
         )
         .environment(workspace)
         .modifier(WindowModelsInjection(models: models, tab: tab))
+    }
+}
+
+extension TabViewerRoot {
+    /// The chain button's state, or nil when there is no grid pane to link
+    /// this full view to.
+    fileprivate var linkControl: ViewerLinkControl? {
+        let id = tab.id
+        guard workspace.canLink(viewer: id) else { return nil }
+        let grids = workspace.linkableGrids(forViewer: id)
+        let titles = grids.count > 1 ? workspace.tabTitlePresentations(labels: LeafTabBarView.labels) : [:]
+        return ViewerLinkControl(
+            linkedGridID: workspace.linkedGrid(forViewer: id),
+            grids: grids.map { ViewerLinkControl.Grid(id: $0, title: titles[$0]?.title ?? "") },
+            toggle: { [weak workspace] in workspace?.toggleLink(viewer: id) },
+            linkTo: { [weak workspace] grid in workspace?.link(viewer: id, toGrid: grid) }
+        )
     }
 }
 

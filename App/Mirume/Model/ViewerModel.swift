@@ -30,9 +30,77 @@ final class ViewerModel {
     /// demands are withdrawn under it even while the tab is being torn down.
     let tabID: TabID
 
-    /// The tab's grid contents, or nothing once the tab is gone.
-    private var tabContents: GridContents { tab?.contents ?? .empty }
-    private var tabItems: [Asset] { tab?.items ?? [] }
+    /// The grid the viewer walks: the linked grid's tab while linked
+    /// (`link(to:)`), its own tab otherwise. Nil only once the tab is gone.
+    private var sourceTab: WorkspaceTabModel? {
+        // Read for observation: the weak reference below is not tracked, and
+        // views reading `items` must hear the source change.
+        _ = linkedSourceID
+        return linkedSource ?? tab
+    }
+    /// The walked grid's contents, or nothing once the tab is gone.
+    private var tabContents: GridContents { sourceTab?.contents ?? .empty }
+    private var tabItems: [Asset] { sourceTab?.items ?? [] }
+
+    // MARK: - Linked to a grid pane
+
+    /// The grid tab this viewer follows, while its pane is linked to one
+    /// (the chain button, ⌥⌘L). `WorkspaceController` owns the link; this is
+    /// the viewer's side of it.
+    private(set) var linkedSourceID: TabID?
+    @ObservationIgnored private weak var linkedSource: WorkspaceTabModel?
+    /// The frame on screen, as last seen in the linked grid. A filter or a
+    /// scope change in that grid can take it out of the list; the view keeps
+    /// showing it until the next click there rather than jumping to a
+    /// neighbour or closing — and after unlinking, until this viewer's own
+    /// tab has it.
+    private var heldItem: Asset?
+    /// A frame chosen from inside the viewer while linked (arrows, ⌥↑/⌥↓,
+    /// a click): the grid's selection follows. Set by `WorkspaceController`.
+    @ObservationIgnored var onLinkedNavigation: ((AssetID) -> Void)?
+    /// The viewer opened or closed. `WorkspaceController` settles its links.
+    @ObservationIgnored var onOpenStateChanged: (() -> Void)?
+
+    var isLinked: Bool { linkedSourceID != nil }
+
+    /// Follows `source`'s grid: its list is what the arrows walk, and no
+    /// selection confines it.
+    func link(to source: WorkspaceTabModel) {
+        restriction = nil
+        linkedSource = source
+        linkedSourceID = source.id
+        if let currentID, let item = source.contents.item(currentID) { heldItem = item }
+        lastIndex = currentIndex
+    }
+
+    /// Back to this viewer's own tab. The frame on screen stays (`heldItem`)
+    /// until the tab's own list has it.
+    func unlink() {
+        guard linkedSourceID != nil else { return }
+        if let item = current { heldItem = item }
+        linkedSource = nil
+        linkedSourceID = nil
+        lastIndex = currentIndex
+    }
+
+    /// The linked grid picked `id`: show it, opening the viewer if needed.
+    func showLinked(_ id: AssetID) {
+        guard isLinked, id != currentID, let item = tabContents.item(id) else { return }
+        direction = (tabContents.index(of: id) ?? 0) >= (currentIndex ?? 0) ? 1 : -1
+        heldItem = item
+        currentID = id
+        if !isOpen {
+            isOpen = true
+            onOpenStateChanged?()
+        }
+        show()
+    }
+
+    /// Navigation from inside the viewer, reported to the linked grid.
+    private func reportLinkedNavigation() {
+        guard isLinked, let currentID else { return }
+        onLinkedNavigation?(currentID)
+    }
     /// Not private: the filmstrip draws the same cached thumbnails the grid
     /// does, and going through a second cache to avoid touching this one would
     /// decode every visible frame twice.
@@ -72,7 +140,7 @@ final class ViewerModel {
     /// with the develop target's id, which for a pair is one half of it.
     func releaseHold(for developID: AssetID?) {
         guard let held = heldID, let developID else { return }
-        let pair = tab?.pair(for: held)
+        let pair = sourceTab?.pair(for: held)
         guard held == developID || pair?.raw.id == developID || pair?.jpeg.id == developID
         else { return }
         heldID = nil
@@ -687,8 +755,11 @@ final class ViewerModel {
 
     var current: Asset? {
         guard let currentID else { return nil }
-        guard restriction != nil else { return tabContents.item(currentID) }
-        return items.first { $0.id == currentID }
+        let found = restriction != nil
+            ? items.first { $0.id == currentID }
+            : tabContents.item(currentID)
+        if let found { return found }
+        return heldItem?.id == currentID ? heldItem : nil
     }
 
     var currentIndex: Int? {
@@ -702,7 +773,7 @@ final class ViewerModel {
     private var lastIndex: Int?
 
     /// Changes whenever the grid's list is replaced.
-    var itemsVersion: Int { tab?.itemsVersion ?? 0 }
+    var itemsVersion: Int { sourceTab?.itemsVersion ?? 0 }
 
     /// Keeps the viewer on something real when that list changes underneath it.
     ///
@@ -715,13 +786,19 @@ final class ViewerModel {
     func itemsChanged() {
         // A hidden tab's contents evicted under the memory budget say nothing
         // about where the frame went: they are fetched again on return.
-        guard tab?.isEvicted != true else { return }
+        guard sourceTab?.isEvicted != true else { return }
         revealIfArrived()
         guard isOpen, let currentID else { return }
         if let index = items.firstIndex(where: { $0.id == currentID }) {
             lastIndex = index
+            // Back in the walked list: unlinked, nothing to hold any more.
+            if !isLinked { heldItem = nil }
             return
         }
+        // Linked, or just unlinked and waiting for this tab's own list: the
+        // frame stays on screen until a click in the grid (or the list)
+        // brings another.
+        if let heldItem, heldItem.id == currentID { return }
         // A frame that left a picked set is followed by the set's next. With
         // it gone `items` is the whole grid, where the position it held in the
         // set points at some unrelated frame.
@@ -747,9 +824,11 @@ final class ViewerModel {
     ///   single item (or none) means the viewer navigates the whole scope; two
     ///   or more confine it to those.
     func open(_ id: AssetID, within selection: Set<AssetID> = []) {
-        restriction = selection.count > 1 ? selection : nil
+        restriction = selection.count > 1 && !isLinked ? selection : nil
         currentID = id
+        let opened = !isOpen
         isOpen = true
+        if opened { onOpenStateChanged?() }
         show()
     }
 
@@ -784,11 +863,17 @@ final class ViewerModel {
         // The grid returns to whichever item you ended on, not the one you
         // opened. Arrowing 200 frames forward and pressing Esc must not dump
         // you back where you started.
-        tab?.scrollToItem(currentID)
+        // A linked viewer walked another pane's grid; its own has nothing to
+        // return to.
+        if !isLinked { tab?.scrollToItem(currentID) }
         restriction = nil
         currentID = nil
         pairSideFrame = nil
+        let wasOpen = isOpen
         isOpen = false
+        heldItem = nil
+        linkedSource = nil
+        linkedSourceID = nil
         heldID = nil
         parked = nil
         image = nil
@@ -810,6 +895,7 @@ final class ViewerModel {
         provider.cancelFullLoads(for: tabID)
         trimWarmed(keeping: [])
         holdVolumeForPlayback()
+        if wasOpen { onOpenStateChanged?() }
     }
 
     /// Tears down this viewer when its tab closes: stops playback, cancels
@@ -833,6 +919,8 @@ final class ViewerModel {
         playback.invalidate()
         watchesPlayback = false
         onPlaybackStarted = nil
+        onLinkedNavigation = nil
+        onOpenStateChanged = nil
     }
 
     // MARK: - The link, for a clip
@@ -876,6 +964,7 @@ final class ViewerModel {
         direction = target > (currentIndex ?? target) ? 1 : -1
         currentID = id
         show()
+        reportLinkedNavigation()
     }
 
     func step(_ delta: Int) {
@@ -885,6 +974,7 @@ final class ViewerModel {
         direction = delta > 0 ? 1 : -1
         currentID = items[next].id
         show()
+        reportLinkedNavigation()
     }
 
     /// The one toggle the frame in front of you has.
@@ -929,6 +1019,7 @@ final class ViewerModel {
         direction = delta > 0 ? 1 : -1
         currentID = items[target].id
         show()
+        reportLinkedNavigation()
     }
 
     private func day(of item: Asset) -> DateComponents? {
@@ -1098,7 +1189,7 @@ final class ViewerModel {
     private var pairSideFrame: AssetID?
 
     /// The pair the current item stands for, if it stands for one.
-    var currentPair: AssetPair? { tab?.pair(for: currentID) }
+    var currentPair: AssetPair? { sourceTab?.pair(for: currentID) }
 
     /// Which halves of the pair on screen carry an edit, live, for the strip
     /// to mark: the edit stays findable after ↓ to the other side.
@@ -1156,7 +1247,7 @@ final class ViewerModel {
     /// unless the user has asked for the JPEG. For everything else it is simply
     /// the item.
     private func fullRenderTarget(for item: Asset) -> Asset {
-        guard let pair = tab?.pair(for: item.id) else { return item }
+        guard let pair = sourceTab?.pair(for: item.id) else { return item }
         return pairSide == .raw ? pair.raw : pair.jpeg
     }
 
