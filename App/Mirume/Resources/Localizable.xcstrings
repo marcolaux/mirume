@@ -51,6 +51,16 @@
         }
       }
     },
+    "%@ (this Mac)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (dieser Mac)"
+          }
+        }
+      }
+    },
     "%@ +%lld": {
       "localizations": {
         "de": {
@@ -117,6 +127,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@ insgesamt"
+          }
+        }
+      }
+    },
+    "%@ is already reviewing this folder": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ sichtet diesen Ordner bereits"
+          }
+        }
+      }
+    },
+    "%@ is editing this photo too": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ bearbeitet dieses Foto gerade auch"
+          }
+        }
+      }
+    },
+    "%@ is reviewing %@ since %@.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ sichtet %2$@ seit %3$@."
+          }
+        }
+      }
+    },
+    "%@ is reviewing this": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ sichtet das gerade"
           }
         }
       }
@@ -454,6 +504,86 @@
                 "stringUnit": {
                   "state": "translated",
                   "value": "%lld bytes"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld changes not sent yet": {
+      "localizations": {
+        "de": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld Änderung noch nicht gesendet"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld Änderungen noch nicht gesendet"
+                }
+              }
+            }
+          }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld change not sent yet"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld changes not sent yet"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld changes wait for pictures not in this library": {
+      "localizations": {
+        "de": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld Änderung wartet auf ein Bild, das nicht in dieser Mediathek ist"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld Änderungen warten auf Bilder, die nicht in dieser Mediathek sind"
+                }
+              }
+            }
+          }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld change waits for a picture not in this library"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld changes wait for pictures not in this library"
                 }
               }
             }
@@ -2139,6 +2269,16 @@
         }
       }
     },
+    "A team folder cannot be on a camera card or inside Immich’s media folder.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ein Teamordner kann nicht auf einer Speicherkarte oder in Immichs Medienordner liegen."
+          }
+        }
+      }
+    },
     "AI Masks": {
       "localizations": {
         "de": {
@@ -2405,6 +2545,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Regel hinzufügen"
+          }
+        }
+      }
+    },
+    "Add Shared Folder…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geteilten Ordner hinzufügen …"
           }
         }
       }
@@ -4171,6 +4321,36 @@
         }
       }
     },
+    "Choose a folder of pictures to share with the team.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wähle einen Bilderordner, den du mit dem Team teilen möchtest."
+          }
+        }
+      }
+    },
+    "Choose a folder on the shared drive that holds the pictures, or the folder above them.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wähle einen Ordner auf dem gemeinsamen Laufwerk, der die Bilder enthält, oder den Ordner darüber."
+          }
+        }
+      }
+    },
+    "Choose a folder on the shared drive. The team’s folder is created inside it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wähle einen Ordner auf dem gemeinsamen Laufwerk. Der Teamordner wird darin angelegt."
+          }
+        }
+      }
+    },
     "Choose a folder outside Immich’s media folder.": {
       "localizations": {
         "de": {
@@ -4281,6 +4461,26 @@
         }
       }
     },
+    "Choose the folder on the shared drive where a colleague created the team.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wähle den Ordner auf dem gemeinsamen Laufwerk, in dem jemand aus deinem Team es angelegt hat."
+          }
+        }
+      }
+    },
+    "Choose the folder that holds the team (“.mirume-team”).": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wähle den Ordner, der das Team enthält („.mirume-team“)."
+          }
+        }
+      }
+    },
     "Choose the folder this preset saves to.": {
       "localizations": {
         "de": {
@@ -4317,6 +4517,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Wähle, wohin die importierten Fotos kopiert werden."
+          }
+        }
+      }
+    },
+    "Choose where the team’s folder is now.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wähle, wo der Teamordner jetzt liegt."
           }
         }
       }
@@ -5461,12 +5671,32 @@
         }
       }
     },
+    "Create Team…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Team erstellen …"
+          }
+        }
+      }
+    },
     "Create Virtual Copy": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Virtuelle Kopie erstellen"
+          }
+        }
+      }
+    },
+    "Create a Team": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ein Team erstellen"
           }
         }
       }
@@ -6291,6 +6521,16 @@
         }
       }
     },
+    "Each Mac may reach the shared drive under another name. Mirume finds a folder by itself when it sits beside the team folder; otherwise choose where it is on this Mac once.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jeder Mac kann das gemeinsame Laufwerk unter einem anderen Namen erreichen. Liegt ein Ordner neben dem Teamordner, findet Mirume ihn selbst; sonst wähle einmal, wo er auf diesem Mac liegt."
+          }
+        }
+      }
+    },
     "Each change you make to this picture is listed here. Click one to go back to it.": {
       "localizations": {
         "de": {
@@ -6607,6 +6847,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Aktiviert"
+          }
+        }
+      }
+    },
+    "End Review": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sichtung beenden"
           }
         }
       }
@@ -7827,6 +8077,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Ordner, die Immich an ihrem Ort indiziert, außerhalb seines Medienordners. Jede Zeile verbindet den Ordner, wie der Server ihn sieht, mit demselben Ordner, wie er hier verbunden ist. Angeboten werden nur Mediatheken, die dir gehören."
+          }
+        }
+      }
+    },
+    "For a folder you removed from the library and added back. Nothing newer is overwritten.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Für einen Ordner, den du aus der Mediathek entfernt und wieder hinzugefügt hast. Neueres wird nicht überschrieben."
           }
         }
       }
@@ -9381,12 +9641,42 @@
         }
       }
     },
+    "Its pictures’ ratings, labels, tags, notes, edits, virtual copies and album memberships are shared from now on, including what you already did.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bewertungen, Markierungen, Tags, Notizen, Bearbeitungen, virtuelle Kopien und Albenzugehörigkeit seiner Bilder werden ab jetzt geteilt, auch was du schon gemacht hast."
+          }
+        }
+      }
+    },
     "JPEG": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "JPEG"
+          }
+        }
+      }
+    },
+    "Join Team…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Team beitreten …"
+          }
+        }
+      }
+    },
+    "Join a Team": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Einem Team beitreten"
           }
         }
       }
@@ -9581,6 +9871,16 @@
         }
       }
     },
+    "Last sync failed: %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Letzter Abgleich fehlgeschlagen: %@"
+          }
+        }
+      }
+    },
     "Layer": {
       "localizations": {
         "de": {
@@ -9627,6 +9927,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "Ebenen & Masken"
+          }
+        }
+      }
+    },
+    "Leave Team": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Team verlassen"
+          }
+        }
+      }
+    },
+    "Leave Team…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Team verlassen …"
+          }
+        }
+      }
+    },
+    "Leave the team “%@”?": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Team „%@“ verlassen?"
           }
         }
       }
@@ -11871,6 +12201,16 @@
         }
       }
     },
+    "Not on this Mac yet": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Noch nicht auf diesem Mac"
+          }
+        }
+      }
+    },
     "Not photos or videos — documents, camera index files and the like.": {
       "localizations": {
         "de": {
@@ -13518,6 +13858,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Bewertungen & Markierungen"
+          }
+        }
+      }
+    },
+    "Read Again": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neu einlesen"
+          }
+        }
+      }
+    },
+    "Read Colleagues’ Changes Again": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Änderungen der anderen neu einlesen"
           }
         }
       }
@@ -15177,6 +15537,16 @@
         }
       }
     },
+    "Reviews in Progress": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Laufende Sichtungen"
+          }
+        }
+      }
+    },
     "Right": {
       "localizations": {
         "de": {
@@ -15723,6 +16093,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Tiefen"
+          }
+        }
+      }
+    },
+    "Share a Folder": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Einen Ordner teilen"
+          }
+        }
+      }
+    },
+    "Shared Folders": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geteilte Ordner"
           }
         }
       }
@@ -16543,6 +16933,16 @@
         }
       }
     },
+    "Some changes come from a newer Mirume and were skipped": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Einige Änderungen stammen aus einer neueren Mirume-Version und wurden übersprungen"
+          }
+        }
+      }
+    },
     "Sony S-Log2": {
       "localizations": {
         "de": {
@@ -16703,6 +17103,16 @@
         }
       }
     },
+    "Start Review": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sichtung beginnen"
+          }
+        }
+      }
+    },
     "Start from Lightroom Settings": {
       "localizations": {
         "de": {
@@ -16719,6 +17129,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Mit diesen Einstellungen beginnen"
+          }
+        }
+      }
+    },
+    "Started at %@. You can still look; changes from both of you are kept.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Begonnen um %@. Du kannst trotzdem hineinsehen; Änderungen von euch beiden bleiben erhalten."
+          }
+        }
+      }
+    },
+    "Status": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Status"
           }
         }
       }
@@ -16893,6 +17323,16 @@
         }
       }
     },
+    "Studio": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Studio"
+          }
+        }
+      }
+    },
     "Styles & Adjustments": {
       "localizations": {
         "de": {
@@ -17043,6 +17483,16 @@
         }
       }
     },
+    "Synced %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abgeglichen um %@"
+          }
+        }
+      }
+    },
     "Synced at %@": {
       "localizations": {
         "de": {
@@ -17143,12 +17593,52 @@
         }
       }
     },
+    "Take Over Review from %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sichtung von %@ übernehmen"
+          }
+        }
+      }
+    },
     "Target": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Ziel"
+          }
+        }
+      }
+    },
+    "Team": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Team"
+          }
+        }
+      }
+    },
+    "Team Folder": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Teamordner"
+          }
+        }
+      }
+    },
+    "Team Name": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Teamname"
           }
         }
       }
@@ -17199,6 +17689,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Diese Datei ist kein Stil"
+          }
+        }
+      }
+    },
+    "That folder already holds a team. Join it instead.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In diesem Ordner gibt es schon ein Team. Tritt ihm stattdessen bei."
           }
         }
       }
@@ -17773,6 +18273,66 @@
         }
       }
     },
+    "The team folder is not reachable. Changes wait until it is.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Teamordner ist nicht erreichbar. Änderungen warten, bis er es wieder ist."
+          }
+        }
+      }
+    },
+    "The team names %lld files in this shared folder; none of them are in the folder you chose. Its pictures may be somewhere else on this Mac.": {
+      "localizations": {
+        "de": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Das Team nennt %lld Datei in diesem geteilten Ordner; sie liegt nicht in dem gewählten Ordner. Seine Bilder liegen auf diesem Mac vielleicht woanders."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Das Team nennt %lld Dateien in diesem geteilten Ordner; keine davon liegt in dem gewählten Ordner. Seine Bilder liegen auf diesem Mac vielleicht woanders."
+                }
+              }
+            }
+          }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "The team names %lld file in this shared folder; it is not in the folder you chose. Its pictures may be somewhere else on this Mac."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "The team names %lld files in this shared folder; none of them are in the folder you chose. Its pictures may be somewhere else on this Mac."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "The team’s file at %@ could not be read.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Teamdatei unter %@ konnte nicht gelesen werden."
+          }
+        }
+      }
+    },
     "The tools the other app set replace yours. Anything it has no equivalent for stays. You can undo this.": {
       "localizations": {
         "de": {
@@ -17809,6 +18369,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Das Volume lehnte das schnelle Auflisten ab; langsam gelesen"
+          }
+        }
+      }
+    },
+    "There is no team in that folder.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In diesem Ordner gibt es kein Team."
           }
         }
       }
@@ -18139,6 +18709,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Dieses Projekt ist an anderer Stelle geöffnet und hier schreibgeschützt. Nichts wurde entfernt."
+          }
+        }
+      }
+    },
+    "This team was set up by a newer version of Mirume. Update Mirume to join it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dieses Team wurde mit einer neueren Version von Mirume eingerichtet. Aktualisiere Mirume, um beizutreten."
           }
         }
       }
@@ -18683,6 +19263,16 @@
         }
       }
     },
+    "Use Anyway": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trotzdem verwenden"
+          }
+        }
+      }
+    },
     "Use Immich Previews for Thumbnails": {
       "localizations": {
         "de": {
@@ -18729,6 +19319,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Die von Mirume verstandenen Einstellungen als Ausgangspunkt für dieses Foto verwenden"
+          }
+        }
+      }
+    },
+    "Use this folder for “%@”?": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diesen Ordner für „%@“ verwenden?"
           }
         }
       }
@@ -18993,6 +19593,16 @@
         }
       }
     },
+    "Where is “%@” on this Mac?": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wo liegt „%@“ auf diesem Mac?"
+          }
+        }
+      }
+    },
     "Where the vignette starts, from the centre to the corner": {
       "localizations": {
         "de": {
@@ -19099,6 +19709,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Ohne Metadaten (%lld)"
+          }
+        }
+      }
+    },
+    "Work on the same pictures with other people. Everyone keeps their own library; ratings, color labels, tags, notes, edits, virtual copies, albums, bins and styles travel through a small folder on the shared drive, “.mirume-team”, which Mirume writes beside your pictures. Nothing else on the drive is changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arbeite mit anderen an denselben Bildern. Alle behalten ihre eigene Mediathek; Bewertungen, Farbmarkierungen, Tags, Notizen, Bearbeitungen, virtuelle Kopien, Alben, Aussortiertes und Stile werden über einen kleinen Ordner auf dem gemeinsamen Laufwerk ausgetauscht, „.mirume-team“, den Mirume neben deine Bilder schreibt. Sonst wird auf dem Laufwerk nichts verändert."
           }
         }
       }
@@ -19243,6 +19863,26 @@
         }
       }
     },
+    "You are reviewing this": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Du sichtest das gerade"
+          }
+        }
+      }
+    },
+    "You can both work on it. Changes to different tools are combined; for the same tool, the later change wins.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ihr könnt beide daran arbeiten. Änderungen an verschiedenen Werkzeugen werden zusammengeführt, beim selben Werkzeug gilt die spätere."
+          }
+        }
+      }
+    },
     "You can map Capture One’s top-level folders to folders already scanned in Mirume before anything is imported.": {
       "localizations": {
         "de": {
@@ -19253,12 +19893,32 @@
         }
       }
     },
+    "Your Name": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dein Name"
+          }
+        }
+      }
+    },
     "Your photos": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Deine Fotos"
+          }
+        }
+      }
+    },
+    "Your ratings, tags, notes, edits and albums stay in your library. Changes not yet sent to the team are dropped, and you no longer receive your colleagues’ changes.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deine Bewertungen, Tags, Notizen, Bearbeitungen und Alben bleiben in deiner Mediathek. Noch nicht ans Team gesendete Änderungen werden verworfen, und du erhältst keine Änderungen deiner Kolleg:innen mehr."
           }
         }
       }

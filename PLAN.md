@@ -40,6 +40,7 @@ Mirume is a new, native macOS app: "The image viewer for freelancers and couples
 | Develop recipes and edited tiles | `library.sqlite` and the thumbnail cache above | Non-destructive edits (docs/DEVELOP.md). Never beside the media. |
 | Imported copies | A folder the user picks per import: a library folder, a new folder, any disk or the NAS. **Never on a card, never inside Immich's media root, never inside a folder the import session reads from** | Only on the user's explicit Import command, from a card or the import session. Always *new* files (temp file, then an exclusive rename), never over any existing file, verified against the card. Naming presets apply to the copy; the card is only ever read. |
 | Moved files | A library folder or other folder the user picks per move. **Never on a card, never inside Immich's media root** | Only on the user's explicit Move command. Written like an imported copy; the old file then goes to the Trash, never a permanent delete. The one case where the app removes source media (invariant 1). |
+| Team folder (`.mirume-team/`) | A folder on the shared drive the user picks when creating or joining a team (docs/TEAM-SYNC.md). **Never on a card, never inside Immich's media root, never a picture or beside one** | Approved by the user 2026-12-12. Only while the library is in a team: this device's own journal segments (immutable, written once), its device file, its editing file (what it has open in Develop), claims it holds (removed when it ends a review), roots and `team.json` written once, and copies of `.cube` files an edit names (`luts/`). No file there is written by two devices. Hidden, so a scan never enters it. |
 | Debug logs | `~/Library/Logs/` (`Mirume-trace.log`, and `-trace-old` at most one previous file of 50 MB) | Only with Settings ▸ General ▸ Write Debug Logs on, off by default. Text about what the app is doing; can include file names. Never beside the media. |
 | Exported stills and clips | Where each ticked export preset says: a folder the user picks per export, a folder the preset keeps, or a subfolder next to the original (`<shoot>/export/`, approved by the user 2026-11-16), each with an optional subfolder template. **Never on a card, inside an Immich library (media root, external library path, Immich-owned source), or in our own data.** Inside a library source only into a folder the export creates — or an existing one holding nothing the library or a scan reads — which is recorded first (`export_folder`, v16) and never scanned, so exports never come back in as photos; card import and Move refuse those folders | Only on the user's explicit Export command. Always *new* files (temp file, then an exclusive rename: `name-2`, `name-3`…), never over any existing file (`ExportFileWriter`). A clip carries its edit and its log interpretation baked in (invariant 2's one exception, decided 2026-10-11). |
 
@@ -520,6 +521,21 @@ Where: a Finder drag over a window's panes shows two large zones over the whole 
 - **Writes nothing new:** library rows and fingerprints in `library.sqlite`, the list in preferences, and an import's copies under the existing "Imported copies" rule.
 
 Not built: a session per window or several named sessions; Open With asking which way.
+
+## Team sync: several people, one set of pictures (designed and built 2026-12-12, with the user; not yet tried with two Macs on the NAS)
+
+Several people work on the same pictures on the NAS — never the same review at the same time. **Every Mac keeps its own `library.sqlite`**; ratings, colour labels, notes, user tags, edits (and the LUTs they name), virtual copies, snapshots, the bin, albums, groups, smart albums, styles, log answers and export folders travel through a per-device journal in a `.mirume-team` folder on the share. A shared library file was ruled out (SQLite's WAL cannot work across hosts; see "Never place a DB on the NAS"), and so was a JSON sidecar per picture (a new file type beside originals, a stat per file to notice changes, whole-file last-writer-wins).
+
+- **No file is written by two devices.** Each device appends immutable segments to its own journal directory and reads the others' past a cursor; no locks, nothing SMB can corrupt.
+- **No absolute path in the journal.** A file is a team root plus an NFC, `/`-separated path inside it, with SMB's private-use characters mapped back; where a root lives is each device's own fact (placed by anchor beside the team folder, by the Immich path mapping, or by asking once). The partial content hash finds renamed files. A cross-platform client reads and writes the same format.
+- **Last writer wins per field**, ordered by a hybrid logical clock; rating and label are separate fields, each tag is its own, and **an edit merges per tool**, so two people in Develop on one picture keep both their work. A value is stamped with its own `updated_at` when it has one, never "now" for an old decision.
+- **Reviews are advisory claims** with a heartbeat: Start Review on a folder, a badge and a band for colleagues, Take Over on purpose.
+- **SQLite triggers mark every change** to a shared table in the same transaction, whoever makes it; a converter turns the marks into operations each pass. Colleagues' changes are applied without echo; operations for files not here wait in `team_parked`.
+- **One writer per develop sidecar**: the Mac with the newest change to that picture's edit. A colleague with the same picture open in Develop is shown in the edit panel — a hint, not a lock.
+
+**Full design, wire format and what is not built: `docs/TEAM-SYNC.md`.**
+
+---
 
 # Implementation Plan
 

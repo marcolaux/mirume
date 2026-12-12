@@ -71,6 +71,8 @@ targets:
         product: MirumeImmich
       - package: Mirume
         product: MirumeDevelop
+      - package: Mirume
+        product: MirumeTeam
       - package: Sparkle
         product: Sparkle
     settings:
@@ -80,8 +82,8 @@ targets:
         INFOPLIST_FILE: Mirume/Info.plist
         CODE_SIGN_ENTITLEMENTS: Mirume/Mirume.entitlements
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "0.1.2"
-        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "0.1.3"
+        CURRENT_PROJECT_VERSION: "4"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         COMBINE_HIDPI_IMAGES: YES

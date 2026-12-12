@@ -160,6 +160,14 @@ final class DevelopModel {
         }
     }
 
+    /// A colleague who has this picture open in Develop on their own Mac
+    /// right now (team sync), by name. Advisory: both may edit; different
+    /// tools merge, the same tool's later change wins (docs/TEAM-SYNC.md).
+    var teamEditor: String? {
+        guard let id = target?.id else { return nil }
+        return project.services.team.editingElsewhere[id]
+    }
+
     var canEditTarget: Bool {
         guard let id = target?.id, !isTornDown else { return false }
         if isEditFaceShown {

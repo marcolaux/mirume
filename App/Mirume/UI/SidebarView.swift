@@ -781,6 +781,7 @@ private struct SourceNode: View {
             Label(label, systemImage: offline ? "externaldrive.badge.xmark" : "folder")
                 .lineLimit(1)
             Spacer(minLength: 4)
+            TeamClaimBadge(team: model.services.team, folderURL: source.url)
             if model.scanningRoots.contains(source.id) {
                 ProgressView().controlSize(.mini)
             } else if offline {
@@ -820,6 +821,7 @@ private struct SourceNode: View {
                 Button("Rescan Folder") { model.rescanSource(source) }
                     .disabled(!model.canRescan(source))
             }
+            TeamReviewMenuItems(team: model.services.team, folderURL: source.url)
             Divider()
             // Two removals, and the order is the safety mechanism. The first
             // takes the folder out of this project and is what people mean
@@ -1043,6 +1045,8 @@ private struct FolderNodeRow: View {
             Label(node.name, systemImage: "folder")
                 .lineLimit(1)
             Spacer(minLength: 4)
+            TeamClaimBadge(team: model.services.team,
+                           folderURL: rootURL.appending(path: node.relativePath, directoryHint: .isDirectory))
             count(node.fileCount)
         }
         .tag(SidebarRow.folder(scope))
@@ -1058,6 +1062,8 @@ private struct FolderNodeRow: View {
                     rootURL.appending(path: node.relativePath, directoryHint: .isDirectory)
                 ])
             }
+            TeamReviewMenuItems(team: model.services.team,
+                                folderURL: rootURL.appending(path: node.relativePath, directoryHint: .isDirectory))
         }
     }
 

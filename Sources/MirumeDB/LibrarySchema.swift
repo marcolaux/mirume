@@ -36,6 +36,7 @@ enum LibrarySchema {
         registerV19(in: &migrator)
         registerV20(in: &migrator)
         registerV21(in: &migrator)
+        registerV22(in: &migrator)
         return migrator
     }
 

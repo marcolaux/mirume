@@ -173,7 +173,7 @@ extension LibraryDatabase {
     /// must be settled against the whole `tag` table — not just one file's
     /// rows, where a tag that lives on other files would be re-minted and the
     /// links would name a row that does not exist.
-    private static func resolveTags(
+    static func resolveTags(
         _ spellings: [String: String], in db: Database, createdAt: Date
     ) throws -> [String: Int64] {
         guard !spellings.isEmpty else { return [:] }
@@ -448,7 +448,7 @@ extension LibraryDatabase {
 
     /// Tags nothing points at anymore go. Once per command, not per file —
     /// the batch is the cleanup's unit.
-    private static func deleteOrphanTags(in db: Database) throws {
+    static func deleteOrphanTags(in db: Database) throws {
         try db.execute(
             sql: "DELETE FROM tag WHERE NOT EXISTS (SELECT 1 FROM file_tag WHERE tag_key = tag.key)"
         )
