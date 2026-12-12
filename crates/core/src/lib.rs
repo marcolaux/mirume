@@ -1,0 +1,12 @@
+//! Shared vocabulary for every Mirume crate.
+//!
+//! Nothing here touches the disk, the GPU or a window. The other crates meet
+//! in these types.
+
+pub mod command;
+pub mod media;
+pub mod path;
+
+pub use command::{CommandError, CommandId, CommandSpec, Key, Outcome, Registry, Scope, Shortcut, catalog, parse_line};
+pub use media::MediaKind;
+pub use path::NeutralPath;

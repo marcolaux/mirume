@@ -1,0 +1,54 @@
+# The Rust rewrite (docs/RUST-REWRITE-PLAN.md). One workspace; engine crates
+# never depend on the UI crate. The spikes under spikes/ are separate
+# workspaces and are not part of this one.
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "LicenseRef-Proprietary"
+
+[workspace.dependencies]
+mirume-core = { path = "crates/core" }
+mirume-fsio = { path = "crates/fsio" }
+mirume-gpu = { path = "crates/gpu" }
+mirume-session = { path = "crates/session" }
+mirume-ui = { path = "crates/ui" }
+
+# wgpu is pinned to egui-wgpu's version (30) until egui moves to 31; the
+# engine spikes on 31 port with the changes listed in the handover.
+wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "dx12", "vulkan", "std"] }
+egui = { version = "=0.38.0", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "=0.38.0", default-features = false, features = ["clipboard", "accesskit", "wayland", "x11"] }
+egui-wgpu = { version = "=0.38.0", default-features = false }
+winit = "0.30"
+muda = "0.22"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+unicode-normalization = "0.1"
+fluent-bundle = "0.16"
+unic-langid = "0.9"
+sys-locale = "0.3"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+[profile.release]
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 2

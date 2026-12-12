@@ -1,9 +1,11 @@
 # Rust rewrite: handover (2026-12-12)
 
-This is where the Rust rewrite stands and how to pick it up. The research and
-six spikes and a toolkit comparison are done; no product code exists yet. The video and RAW spikes were
-added later the same day; the video spike was started by another agent and
-finished in this session.
+This is where the Rust rewrite stands and how to pick it up. The research, the
+spikes and the toolkit comparison are done, and **milestone 0 is built**: the
+Cargo workspace, CI, the read-only test, the command registry and headless
+runner, and the egui shell with the photo on its own render thread. It waits
+for the owner's Mac-feel go/no-go (the checklist is below). Nothing from M0 is
+committed yet.
 
 **The plan is [`docs/RUST-REWRITE-PLAN.md`](RUST-REWRITE-PLAN.md)**: decisions re-evaluated after the
 toolkit comparison, the architecture, design rules and milestones M0–M5.
@@ -19,15 +21,20 @@ The detail lives in:
   `/Users/marco/Projects/mirume-rust`. The main checkout at
   `/Users/marco/Projects/mirume` stays on `main`, because other sessions share
   it. Work on the rewrite only in this worktree.
-- **Committed on 2026-12-12** (research, spikes, plan and this handover).
-  Commit further work when the user asks, using the CLAUDE.md form
+- **Committed on 2026-12-12** as `00b6c8b`: research, spikes, plan and the
+  first handover. **Milestone 0 is not committed**: the files are untracked or
+  modified in this worktree (the list is in "Next steps"). Commit when the user
+  asks, using the CLAUDE.md form
   `git add <paths> && git commit -m "…" -- <paths>`.
 - **Build output and results** all live under `build/`, which is git-ignored:
+  - `build/target`: the workspace's Cargo target (`.cargo/config.toml`).
+  - `build/m0-results`: the M0 benchmark logs.
+  - `build/m0-library`: a synthetic 2,000-file library for screenshots and benches.
   - `build/spike-target`: the shared Cargo target. Each spike's `.cargo/config.toml` points there.
   - `build/spike-results/<spike>`: result files and screenshots.
   - `build/grid-library`: the 15 GB synthetic library.
 
-  All three are on the `SAFE-TO-DELETE.txt` list. Every number that matters is
+  All of them are on the `SAFE-TO-DELETE.txt` list. Every number that matters is
   copied into the READMEs, so losing them costs only a rerun.
 - **Cargo is not on PATH:** run `export PATH="$HOME/.cargo/bin:$PATH"` first.
 
@@ -59,7 +66,7 @@ These come from the user, and the CLAUDE.md invariants apply unchanged.
 - **Settled by measurement:**
   - The grid, the viewer and the edit canvas are our own wgpu renderers in crates that do not depend on the UI toolkit.
   - The display surface is `Rgba16Float` with `ExtendedSrgbLinear`. 8-bit is a no-go for a professional tool; the user said so.
-  - wgpu is 31.0.1.
+  - The spikes use wgpu 31.0.1; **the app uses wgpu 30**, because egui-wgpu 0.38 is on 30 (settled in M0).
 - **Decided by the owner on 2026-12-12: yes to every recommendation.** The
   reasons are in the plan, section 1.
   1. **UI toolkit:** the recommendation is now **egui, direct layout**, with
@@ -71,9 +78,175 @@ These come from the user, and the CLAUDE.md invariants apply unchanged.
      The milestone 0 gate still checks Mac feel and frame pacing. If the
      gate fails, GPUI takes over.
   2. **HEVC:** OS decoders first, then an LGPL FFmpeg build.
-  3. **RAW:** one pipeline everywhere.
+  3. **RAW:** one pipeline everywhere, with **LibRaw as the decoder**
+     (confirmed after a four-engine comparison; relayed from the RAW
+     side-chat session). LibRaw only decodes (`unpack()` and metadata) in the
+     sandboxed worker; demosaic, colour, highlights and tone are our own GPU
+     pipeline. rawler as a fallback decoder is an open option, not decided.
   4. **Swift-era libraries:** upgrade them in place.
   5. **Mobile:** not now, answered by the user.
+
+## Milestone 0 (2026-12-12)
+
+### What is built
+
+The workspace root is this worktree (`Cargo.toml`, `members = ["crates/*"]`).
+The spikes stay separate workspaces.
+
+| Crate | State |
+|---|---|
+| `core` | `MediaKind` by extension; `NeutralPath` (NFC, `/`); the command registry: `CommandId`, `CommandSpec` with shortcut and scope, `Registry`, the catalogue of 25 commands, `parse_line`. |
+| `fsio` | `SourceFs` with read-only `SourceFile` (Read + Seek only); `LocalFs`; `walk()`; `WriteGate`, the single write allow-list (protected roots win, no overwrite, symlink escape refused). |
+| `session` | Library roots, scan (64 KiB head read per file, sorted by mtime), selection, viewing. Every Session-scope command has a handler. |
+| `cli` | `mirume-cli commands` and `mirume-cli run (<script>\|-\|-e '<cmd>'…)`, printing JSON lines. Its `WriteGate` allows nothing. |
+| `cli/tests/read_only.rs` | The fixture test: nested folders, NFD names, a 12 MB DNG, sidecars, hidden files, symlinks (file, folder, dangling), a 0444 file. Size, SHA-256, mode, link target, mtime and ctime in ns, before and after a full scripted session. A second test proves the snapshot catches a rewrite with restored mtime and an `xattr -w`. |
+| `gpu` | `GpuContext` (made headless on a background thread at launch); `WindowRenderer`, one render thread per window with an `Rgba16Float` + `ExtendedSrgbLinear` swapchain; the `Layer` trait; the chrome compose pass; frame stats; the spike's test pattern. |
+| `ui` | egui chrome: unified toolbar band, sidebar, inspector, item list, viewer strip, empty state, drop overlay, Settings and About; macOS palette and SF Pro; Fluent English and German; a `muda` menu bar built from the catalogue. |
+| `app` | The `mirume` binary: windows, menus, drag in (folders) and out (copy-only `NSDraggingSession`), AccessKit, benchmarks. |
+| `db`, `ingest`, `media`, `raw`, `video`, `grid`, `viewer`, `develop` | Empty shells. |
+
+Also new:
+- `.github/workflows/rust.yml`: build, test and clippy on macOS; build and
+  compile tests on Windows and Linux. Not yet run on GitHub (nothing pushed).
+- `scripts/rust/m0-bench.py`: the startup, idle and pacing measurements.
+- `scripts/rust/bundle-mac.sh`: builds `build/Mirume Rust Preview.app`.
+- `clippy.toml`: allows `unwrap` in tests.
+
+**Checked here:** `cargo test --workspace` passes; clippy is clean; `cargo
+check --all-targets` passes for `x86_64-pc-windows-msvc` and
+`x86_64-unknown-linux-gnu` (compile only; Mac-only evidence otherwise).
+
+### Running and debugging
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --release -p mirume-app -p mirume-cli
+build/target/release/mirume --open build/m0-library      # a window with a library
+build/target/release/mirume-cli commands                  # the catalogue as JSON lines
+build/target/release/mirume-cli run -e 'library.add-folder build/m0-library' -e library.scan -e library.status
+```
+
+App arguments:
+- `--open <folder>` adds a folder and scans it.
+- `--exec '<command line>'` runs a command at launch.
+- `--sdr` forces an 8-bit surface; `--test-image` opens the viewer on the test pattern.
+- `--screen hdr|sdr` picks the display with the most or least EDR headroom.
+- `--bench startup|idle|pacing --seconds S --warmup W [--chrome anim]` prints
+  one `RESULT {json}` line and quits.
+
+Environment switches, all off by default:
+
+| Switch | Does |
+|---|---|
+| `MIRUME_TRACE_STARTUP` | Startup stage timings from `main`. |
+| `MIRUME_DEBUG_REPAINT` | Every chrome frame, the window event or egui cause behind it, and timed repaints. |
+| `MIRUME_DEBUG_LAYOUT` | Chrome layout rectangles. |
+| `MIRUME_PROBE_HITTEST` | Which AppKit view receives clicks in the toolbar band. |
+| `MIRUME_NO_TOOLBAR` | Leave out the empty unified `NSToolbar`. |
+| `MIRUME_DIAG_NO_CHROME_PASS` | Draw the photo without composing the chrome (pacing diagnosis). |
+
+Screenshots: the app prints `window_number N` on stderr; capture only that
+window with `screencapture -x -o -l N`.
+
+### How the frame loop works
+
+- The render thread sleeps on a condvar unless something changed or the layer
+  animates. It draws the layer into the content rect, then composes the chrome
+  texture over the window, and presents.
+- The main thread runs egui only when the chrome is dirty. It renders into an
+  `Rgba8Unorm` texture and hands it over with a ticket. It renders at most one
+  chrome frame per presented frame: a present hook wakes the event loop when
+  the ticket is shown.
+- A resize draws the chrome at once and waits up to 40 ms for its present, so
+  the window edge and its contents move together.
+- The main thread never blocks on the first present. Metal reports `Occluded`
+  until AppKit has updated the window's occlusion state on the main thread.
+
+### Results (M2 Max, macOS 27.2, built-in XDR display at 120 Hz)
+
+Run with `scripts/rust/m0-bench.py startup|idle|pacing` after
+`cargo build --release -p mirume-app`. All numbers are Mac-only evidence.
+
+- **Idle: pass.** 0 frames and 0.007–0.011 % CPU over 20 s, with an empty
+  window and with the 2,000-item library listed.
+- **Startup: pass.** The window appears 133–154 ms after spawn (median 137 ms
+  of 8); the first frame is on screen 200–320 ms after `main`. The first
+  launch of a freshly built binary takes about 0.55 s while macOS checks it.
+- **Frame pacing against the GPUI host, interleaved, 18 rounds:**
+  - **Quiet machine: pass.** With a still toolbar, 9–15 late frames in 20–30 s
+    against GPUI's 11–15. With animated chrome, 1–19 against 5–11.
+  - **Under background load (other processes at about 100 % CPU): mixed.**
+    - Late-frame count: ours misses more single refreshes, 100–314 against
+      59–148 with a still toolbar and 140–347 against 119–257 with animated
+      chrome.
+    - Worst gaps: our longest was 27 ms after the priority fix; GPUI stalled
+      for 45–84 ms in 7 of 18 runs.
+  - **Ruled out:** the chrome pass. Without it the counts were the same:
+    154 and 169 against 100 and 227 with it.
+  - **Fixed along the way:** the render thread now runs at user-interactive
+    QoS.
+  - **Not yet tested:** wgpu 30 (ours) against 31 (the GPUI host).
+- **Chrome cost on the main thread:** p50 0.2–0.3 ms per frame quiet, about
+  1.2 ms under load; animated chrome runs at 54–60 fps.
+
+### Lessons from M0
+
+- **`Surface::configure` fails if another thread submits meanwhile.** wgpu
+  waits for the queue to drain; a chrome submission from the main thread
+  during a resize made it fail ("Failed to wait for GPU to come idle") and
+  panicked the render thread. `gpu::configure` catches it with an error scope
+  and retries.
+- **A frame-rate readout can keep itself alive.** Its own redraw is a
+  presented frame, so at a low threshold it re-triggered every half second
+  at idle. It now shows only at ≥10 fps.
+- **AppKit menus take ⌘ keys before winit**: winit's view has no
+  `performKeyEquivalent`. The Edit menu therefore injects egui's Copy, Cut,
+  Paste and ⌘A/⌘Z events itself.
+- **egui's `show_rows` adds the item spacing to the row height.** Set it to 0
+  before the ScrollArea, or the list draws too few rows.
+- **Cargo does not track `clippy.toml`.** After changing it, touch the sources
+  or clippy reports stale results.
+- **An empty unified `NSToolbar`** centres the window buttons in a 52 pt band;
+  clicks in the band still reach winit's view (checked with
+  `MIRUME_PROBE_HITTEST`).
+
+### The owner's Mac-feel trial (the go/no-go)
+
+Build and open it:
+
+```sh
+cd /Users/marco/Projects/mirume-rust
+scripts/rust/bundle-mac.sh
+open "build/Mirume Rust Preview.app"
+```
+
+It reads only what it is given and writes nothing. Use a folder of test
+pictures, not client work.
+
+**Checked here:** startup, idle, pacing, the layout in English and German,
+the toolbar hit test, AccessKit attached. **Not checked here** (it needs real
+input on your desktop):
+1. **Menus:** File, Edit, View, Go, Window, Help, with shortcuts shown. Switch
+   the language in Settings (⌘,) and the menus follow.
+2. **Folders:** ⌘O and drag a folder onto the window; the list fills, sorted
+   oldest first.
+3. **Keys:** ← → Home End select; Space opens the viewer; Esc returns;
+   ⌃⌘S and ⌥⌘I toggle the sidebar and inspector.
+4. **Drag out** a file from the list to Finder: it copies, never moves; the
+   Trash refuses it.
+5. **Text:** the search field and the inspector notes. Try copy, paste, undo,
+   ⌘A, and an IME (Japanese or the ⌥ dead keys, e.g. ⌥U then u for ü).
+6. **Look:** switch Dark and Light, and the accent colour, while it runs.
+7. **Windows:** ⌘N for more windows, ⌃⌘F full screen, double-click the
+   toolbar to zoom, resize by the edges.
+8. **VoiceOver** (⌘F5): the toolbar buttons, the list and the inspector
+   should be read out.
+9. **The viewer** shows the spike's test pattern, not your picture: nothing is
+   decoded until M2. ⌥⌘T animates it under the chrome, and the readout shows
+   the frame rate.
+
+**Go:** M1 starts on egui. **No-go:** GPUI takes over with the same engine
+crates (plan, section 1).
 
 ## Spikes done (M2 Max, macOS 27.2)
 
@@ -85,7 +258,8 @@ These come from the user, and the CLAUDE.md invariants apply unchanged.
 | `spikes/edit` | Local contrast on 100 MP inside one frame | Guided base on a 728×546 proxy with full-resolution moments: halo 0.03 stops (blur: 2.4), p99 error 0.003 stops. Pointwise sliders cost 0.2–0.4 ms; radius 0.7 ms; white balance about 6 ms. Export apply 4.1 ms GPU. 1.45 GB. | See "Next steps" |
 | `spikes/video` | Hardware-decoded 4K 10-bit into wgpu with no CPU copy | Yes, through public wgpu API (`texture_from_raw`): 0.02–0.04 ms per frame against 3–5 ms copied. HEVC 4:2:0 and 4:2:2 and ProRes 422 HQ decode at 110–270 fps, play 4K60 with 1 drop in 1,201, exact to 1 LSB on the bars. 180 MB. | A real PQ clip (the test clip is only tagged PQ); camera footage; seeking; an LGPL FFmpeg build (Homebrew's is GPL) |
 | `spikes/surface-host` (round 2) | GPUI vs Slint vs egui under the same chrome, over the same surface | Idle free in all three. Per frame, GPUI and egui spend 0.3 / 0.7–1.1 ms (light / worst case) and Slint 1.9–3.0 ms worst case. Only egui ran its chrome at 120 Hz. GPUI is leanest (77 MB, 0.17 s to window). The surface held 115–120 fps under all. | Frame pacing in the direct layout (photo on a render thread); Mac-feel prototype; wgpu 30 vs 31 |
-| `spikes/raw` | LibRaw against Apple's engine | On the debug library's 7 reachable RAWs, LibRaw with the camera matrix is within ΔE 1 (median) of Apple's bare decode on a Sony ARW and one S9 RW2. Other files differ by 2.6–7.9 because of highlight clipping, DNG profiles LibRaw ignores, and tone on mono DNGs. LibRaw takes 0.44–0.71 s, Apple 0.51–1.43 s. | The 749 card files; our own look; detail at 100%; lens corrections; rawler |
+| `spikes/raw` | LibRaw against Apple's engine | On the debug library's 7 reachable RAWs, LibRaw with the camera matrix is within ΔE 1 (median) of Apple's bare decode on a Sony ARW and one S9 RW2. Other files differ by 2.6–7.9 because of highlight clipping, DNG profiles LibRaw ignores, and tone on mono DNGs. LibRaw takes 0.44–0.71 s, Apple 0.51–1.43 s. | The 762 card files; our own look; lens corrections. **The ΔE numbers were too high** (margins not cropped before aligning); see the correction in its README and the four-engine comparison below |
+| `spikes/raw-engines` (worktree `mirume-rawcmp`, branch `raw-engine-compare`, uncommitted) | Apple, LibRaw, rawler and LightCraft's craft-raw side by side | Aligned to the full-resolution pixel, LibRaw against Apple's neutral decode: ΔE 0.46 (A7 III), 0.82–1.19 (S9), 1.48 (GR III DNG); the GR IV Monochrome is pixel-identical. At 100 %: equal edge sharpness; Apple keeps 35–45 % less fine noise (it smooths grain); AHD (LibRaw, craft-raw) has the least false colour, rawler's PPG 10–20 % more, Apple most; LibRaw's clipped highlights are neutral, the others tinted. LibRaw and rawler decode about equally fast, craft-raw fastest. Apple cannot open the K-3 III Monochrome PEF. | The S9 card; LightCraft's GPU develop pipeline (judge before M1) |
 
 Run commands are in each spike's README.
 
@@ -146,41 +320,43 @@ Run commands are in each spike's README.
 
 ## Next steps, in order
 
-**Milestone 0 of the plan is next; the toolkit is decided**:
-the workspace, CI, the read-only test, the command registry, the direct-layout
-shell with a render thread, and the Mac-feel prototype. The items below are
-spike follow-ups that fold into milestones 1–4.
-
-1. **RAW follow-ups** (`spikes/raw/README.md`). These settle owner decision 3.
-   - Rerun on the debug library's card (749 S9 RW2) once it is mounted.
-   - Apply DNG camera profiles (forward matrices, HueSatMap, LookTable) and rerun the Ricoh DNG.
-   - Highlight reconstruction with a defined clip point.
-   - The monochrome DNG tone.
-   - Try rawler.
-2. **Video follow-ups** (`spikes/video/README.md`):
-   - A PQ/HLG clip that is really encoded (`zscale`).
-   - Seeking and scrubbing with a warm decoder session.
-   - An LGPL FFmpeg build.
-3. **Edit engine follow-ups** (`spikes/edit/README.md`):
-   - Moments from mip level 1 while white balance is dragged, then one full-resolution refinement on release.
-   - Local Laplacian, the other half of report 02's spike 2.
-   - A better downsampling filter for the fit-view mips: the zone plate aliases.
-   - eps and radius defaults, which need real photographs. The debug-library approval covers RAW numbers, not viewing, so ask first.
-   - Pipeline-compile stutter and CPU/GPU parity (spikes 4 and 5 in report 02).
-4. **Grid follow-ups:**
-   - Fix the slot-size hitch: keep each size's array and switch with hysteresis.
-   - Text: date headers and badges.
-   - Host the grid inside the chosen toolkit once the owner picks one.
-5. **Surface-host retest** with only the built-in display connected: chrome at 120 Hz and EDR headroom above 1.0.
-6. **Then the owner decisions**, above all the UI toolkit, before any product crate is started.
+1. **The owner's M0 go/no-go** on the Mac feel (checklist above).
+2. **Commit M0** when the user asks, with the CLAUDE.md form. The paths:
+   `Cargo.toml Cargo.lock .cargo clippy.toml crates .github/workflows/rust.yml
+   scripts/rust docs/RUST-REWRITE-PLAN.md docs/RUST-REWRITE-HANDOVER.md
+   spikes/raw/README.md`. Then the first CI run on GitHub needs a push, which
+   the user must approve.
+3. **Frame pacing under load:** try wgpu 31 with a patched egui-wgpu, and
+   compare with `m0-bench.py pacing --diag` on the same loaded machine. Only
+   if the owner finds the M0 shell stutters in use.
+4. **Judge LightCraft before M1** (`storytold/lightcraft`, Apache-2.0): its GPU
+   develop pipeline might replace months of `develop` work.
+5. **Milestone 1** (plan, section 3): the grid spike grown into `grid`, Pass A
+   and B in `ingest`, the database in `db`.
+6. **Spike follow-ups** that fold into M1–M4:
+   - **RAW:** rerun the four-engine comparison on the S9 card (762 files) when
+     it is mounted; DNG profiles (wanted, not urgent); highlight reconstruction
+     with a defined clip point; our GPU demosaic against the bar in the plan.
+   - **Video:** a PQ/HLG clip that is really encoded (`zscale`); seeking and
+     scrubbing with a warm decoder session; an LGPL FFmpeg build.
+   - **Edit engine:** moments from mip level 1 during a white-balance drag;
+     Local Laplacian; a better downsampling filter for the fit-view mips;
+     eps and radius defaults (they need real photographs: ask first);
+     pipeline-compile stutter and CPU/GPU parity.
+   - **Grid:** the slot-size hitch (keep each size's array, switch with
+     hysteresis); date headers and badges.
+   - **Surface-host retest** with only the built-in display: EDR headroom
+     above 1.0. (M0's benches read a potential of 16 on the built-in XDR, but
+     a current value of 1.0 because the test pattern is SDR.)
 
 ## Leftovers
 
-`SAFE-TO-DELETE.txt` at the worktree root lists 12 paths, about 25.8 GB in all:
+`SAFE-TO-DELETE.txt` at the worktree root lists 16 paths, about 34.2 GB in all:
 - `build/spike-target`
 - `build/spike-results` and five superseded quality folders inside it
 - `build/grid-library`
 - `build/video-clips` (514 MB of synthetic clips)
+- `build/target`, `build/m0-library`, `build/m0-results` and `build/Mirume Rust Preview.app` (M0)
 - three scratchpad items under `/private/tmp`, one of them the RAW path list
 
 Homebrew's `libraw` (0.22.3) was installed for the RAW spike. Remove it with `brew uninstall libraw` if it is no longer wanted.

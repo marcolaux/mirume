@@ -1,0 +1,13 @@
+[package]
+name = "mirume-raw"
+description = "RAW rendering: LibRaw in a sandboxed worker, DNG profiles, highlight reconstruction."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

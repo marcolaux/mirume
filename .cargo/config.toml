@@ -1,0 +1,3 @@
+# Build output stays under the git-ignored build/ folder, like the spikes'.
+[build]
+target-dir = "build/target"

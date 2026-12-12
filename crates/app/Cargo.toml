@@ -1,0 +1,36 @@
+[package]
+name = "mirume-app"
+description = "The Mirume app: wiring, windows, menus, settings (M0 shell of the Rust rewrite)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mirume"
+path = "src/main.rs"
+
+[dependencies]
+mirume-core.workspace = true
+mirume-fsio.workspace = true
+mirume-session.workspace = true
+mirume-gpu.workspace = true
+mirume-ui.workspace = true
+egui.workspace = true
+egui-winit.workspace = true
+egui-wgpu.workspace = true
+winit.workspace = true
+rfd = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+
+[lints]
+workspace = true

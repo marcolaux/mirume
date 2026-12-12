@@ -1,0 +1,19 @@
+[package]
+name = "mirume-session"
+description = "The model behind a window (library folders, items, selection) and the handlers of every session command. No UI, no GPU: runs headless."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+mirume-core.workspace = true
+mirume-fsio.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

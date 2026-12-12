@@ -67,6 +67,24 @@ sandbox-exec -p '(version 1)(allow default)(deny file-write*)(allow file-write* 
 
 ## Results (M2 Max, macOS 27.2, 2026-12-12)
 
+> **Correction (later on 2026-12-12): the ΔE numbers below are too high.** This
+> spike compared LibRaw's slightly larger picture (LibRaw keeps the sensor
+> margins) with Apple's after aspect-cropping and scaling, without cropping the
+> margins first. Fine detail was misaligned and counted as colour error. The
+> four-engine comparison (`spikes/raw-engines`, worktree
+> `/Users/marco/Projects/mirume-rawcmp`, branch `raw-engine-compare`) aligns
+> the framing to the full-resolution pixel. LibRaw against Apple's neutral
+> decode, measured that way:
+> - GR III DNG: 7.88 → **1.48**. The DNG-profile explanation below mostly falls
+>   away; profiles are still wanted but not urgent.
+> - S9 RW2: 2.58 / 3.09 / 0.96 → **0.95 / 1.19 / 0.82**.
+> - Sony A7 III: 0.97 → **0.46**.
+> - GR IV Monochrome: 2.9–4.5 → **pixel-identical** at full resolution (grain
+>   correlation 1.000, the same clipping and shadow levels).
+>
+> The owner then chose LibRaw as the decoder (decode only; our own GPU
+> pipeline does the rest). The table is kept as the record of this run.
+
 From `build/spike-results/raw/compare-ahd-apple-neutral.txt`. "Stops" is how much LibRaw must be brightened to match Apple.
 
 | # | Format, camera | Apple WB | Stops | ΔE median | ΔE p95 | % > 3 | \|ΔL\*\| | Δa\*b\* | ΔE shadows / mid / highlights | Neutral a\*, b\* bias | LibRaw ms | Apple ms |

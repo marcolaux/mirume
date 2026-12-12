@@ -1,0 +1,13 @@
+[package]
+name = "mirume-develop"
+description = "The edit engine: edit graph, 256² copy-on-write tiles, GPU/CPU kernel pairs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

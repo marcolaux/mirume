@@ -1,0 +1,13 @@
+[package]
+name = "mirume-ingest"
+description = "Pass A listing and Pass B metadata, scheduled per volume."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

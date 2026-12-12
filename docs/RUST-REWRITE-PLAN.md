@@ -8,7 +8,8 @@ wait for beta testers.
 **Decided by the owner on 2026-12-12:** every recommendation in section 1 was
 accepted:
 - egui in the direct layout, with GPUI as the fallback;
-- one RAW pipeline everywhere;
+- one RAW pipeline everywhere, with **LibRaw as the decoder** (confirmed
+  after a four-engine comparison; relayed from the RAW side-chat session);
 - OS video decoders first, then an LGPL FFmpeg build;
 - open and upgrade Swift-era libraries in place;
 - no mobile for now.
@@ -62,10 +63,11 @@ GPUI, Slint and egui hosting the same chrome over the same float surface:
 
   If these look or feel wrong to the owner, fall back to GPUI and carry its
   Windows/Linux fork.
-- **wgpu 30.** egui-wgpu 0.38 is on wgpu 30, and our spikes on 31. Either the
-  whole app uses 30 until egui moves, or we carry a small egui-wgpu patch for
-  31. The spike code ports either way; the API differences are listed in the
-  handover.
+- **wgpu 30 (settled in M0).** egui-wgpu 0.38, the latest egui, is on wgpu
+  30; the spikes are on 31. The app uses 30 until egui moves, rather than
+  carrying an egui-wgpu patch. The spike code ported with small changes (listed
+  in the handover). Moving to 31 is the first thing to try if frame pacing
+  under load needs work (see M0).
 
 **What changes if the owner picks differently:**
 - **GPUI:** the same engine crates, hosted through `NativeView` on the Mac,
@@ -77,7 +79,7 @@ GPUI, Slint and egui hosting the same chrome over the same float surface:
 
 | Decision | Decision | Basis |
 |---|---|---|
-| RAW rendering | One pipeline everywhere (LibRaw in a sandboxed worker, our colour and look) | LibRaw is as fast as Apple's engine and within ΔE 1 on plain profiles. The gaps are known work (DNG profiles, highlights). |
+| RAW rendering | One pipeline everywhere. **LibRaw decodes only** (`unpack()` and metadata) in a sandboxed worker; demosaic, colour, highlights and tone are our own GPU pipeline | The four-engine comparison (`spikes/raw-engines`, worktree `mirume-rawcmp`, branch `raw-engine-compare`), aligned to the full-resolution pixel: LibRaw against Apple's neutral decode is ΔE 0.46–1.48 on the debug library's colour RAWs and pixel-identical on the GR IV Monochrome. Open option, not decided: rawler as a fallback decoder in the same worker (if used, hand it the bytes with `RawSource::new_from_shared_vec`; memory-mapped reading was 2–5× slower on the NAS). |
 | HEVC | OS decoders first (VideoToolbox, Media Foundation, VA-API); FFmpeg LGPL build for the rest | Zero-copy VideoToolbox works through public wgpu API. FFmpeg's software HEVC carries patent exposure. |
 | Swift-era libraries | Open and upgrade them in place; same Sparkle feed | Fixes the schema from day one; users keep ratings, albums and edits. |
 | Mobile | Not now; keep it possible | egui and wgpu run on Android and iOS; nothing here rules it out. |
@@ -93,11 +95,12 @@ One Cargo workspace. Engine crates never depend on the UI crate.
 | `db` | rusqlite: one writer thread and a reader pool; schema, migrations, Swift-library upgrade; change notifications. |
 | `ingest` | Pass A (listing) and Pass B (metadata); per-volume scheduler; never requests the four costly NFS attributes. |
 | `media` | Embedded-preview locator, EXIF, XMP sidecars (new files only), thumbnails, LOG detection. |
-| `raw` | LibRaw in a sandboxed worker process; DNG profiles; highlight reconstruction. |
+| `raw` | LibRaw (decode only) in a sandboxed worker process; our demosaic, DNG profiles, highlight reconstruction. |
 | `video` | Decode (VideoToolbox zero-copy first), audio, A/V sync, seeking. |
 | `gpu` | The device, the swapchain, the render thread, frame pacing, HDR headroom, and composition of egui over our layers. |
 | `grid`, `viewer`, `develop` | The spike engines grown up. `develop` holds the edit graph, tiles and the GPU/CPU kernel pairs. |
 | `ui` | egui: chrome, panels, menus (`muda`), drag and drop, localisation (Fluent, English and German). |
+| `session` | The headless state the commands act on: library roots, the scanned items, the selection. Shared by `app` and `cli`, so every command runs without a window. Added in M0. |
 | `app` | Wiring, settings, Sparkle, single-instance, session restore. |
 | `cli` | `scanbench`, the benchmarks, and a headless runner that drives the app through commands. |
 
@@ -146,6 +149,21 @@ tested by hand.
   - late frames are no worse than in the GPUI host;
   - the window appears in ≤0.25 s;
   - the owner accepts the Mac feel.
+- **Status (2026-12-12): built; waiting for the owner's go/no-go.** Measured on
+  the M2 Max with `scripts/rust/m0-bench.py` (details in the handover):
+  - **Idle:** 0 frames and about 0.01 % CPU over 20 s, with an empty window
+    and with 2,000 items listed. Pass.
+  - **Startup:** the window appears 133–154 ms after launch (median 137 ms of
+    8). Pass. The first launch of a freshly built binary takes about 0.55 s
+    while macOS checks it.
+  - **Frame pacing:** pass on a quiet machine, mixed under background load.
+    - Quiet: as good as or better than the GPUI host.
+    - Under load: 1.2–2.5× as many single missed refreshes.
+    - Worst gaps under load: ours ≤27 ms; GPUI stalled for 45–84 ms in 7 of
+      18 runs.
+    - Not explained yet. The chrome pass is ruled out; the wgpu version (30
+      against GPUI's 31) is not.
+  - **Mac feel:** the owner's call; the checklist is in the handover.
 
 ### M1: browse
 
@@ -171,9 +189,16 @@ Drag folders in and see everything sorted by modification date, fast.
 
 ### M2: view
 
-- **RAW:** the LibRaw worker with DNG profiles and highlight
-  reconstruction; rerun the RAW comparison with the debug library's card
-  (749 files).
+- **RAW:** the LibRaw decode worker, our GPU demosaic, DNG profiles and
+  highlight reconstruction; rerun the RAW comparison with the debug library's
+  card (762 files). The bar for our pipeline, from the four-engine comparison:
+  - false colour at edges no worse than AHD (LibRaw's);
+  - no grain smoothing: on the GR IV Monochrome all engines give the same
+    pixels, so grain and detail depend entirely on us;
+  - clipped highlights come out neutral.
+- **Before M1, judge LightCraft** (`storytold/lightcraft`, Apache-2.0, Rust and
+  wgpu 30 WGSL): a GPU develop pipeline with 28 shaders and a CPU reference
+  with agreement tests. It could save months of pipeline work. Not decided.
 - **Video:** zero-copy playback, seeking and scrubbing with a warm decoder
   session, audio.
 - **HDR:** stills and video, once the EDR headroom is confirmed with only the
