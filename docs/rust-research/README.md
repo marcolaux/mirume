@@ -21,6 +21,7 @@ iPadOS/iOS/Android.
 | 07 | On-device ML | [07-on-device-ml.md](07-on-device-ml.md) | Opus |
 | 08 | Packaging, signing, updates | [08-packaging-distribution.md](08-packaging-distribution.md) | Sonnet |
 | 09 | Foundation crates | [09-foundation-crates.md](09-foundation-crates.md) | Haiku |
+| 10 | LightCraft's GPU develop pipeline, measured on synthetic images: vendor named parts, do not depend | [10-lightcraft.md](10-lightcraft.md) | Opus |
 
 ## Recommended stack
 

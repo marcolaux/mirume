@@ -1,6 +1,15 @@
-//! Scanning (M1): Pass A lists folders with the fast per-OS listing in
-//! `fsio`; Pass B reads dates and EXIF. A per-volume scheduler keeps a slow
-//! NAS from starving local disks. Never requests the four NFS attributes
-//! that cost 250–315× (spikes/scanbench).
+//! Ingest: Pass A (listing) and Pass B (metadata), scheduled per volume.
 //!
-//! An empty shell in M0.
+//! This crate knows nothing about the database (as in the Swift app, where
+//! `MirumeIngest` and `MirumeDB` meet only through Core). It emits facts —
+//! [`mirume_core::ObservedFile`] and [`mirume_core::FileMetadata`] — and the session writes them.
+//! Every read goes through the read-only `SourceFs`.
+
+pub mod fixtures;
+pub mod meta;
+pub mod pass_a;
+pub mod pass_b;
+pub mod scheduler;
+
+pub use pass_a::{ListOptions, ListStats, list_root};
+pub use scheduler::{CancelToken, Scheduler, VolumeQueue, priority};

@@ -4,29 +4,37 @@
 //! handler here, so the app, the headless runner (`mirume-cli`) and the tests
 //! drive exactly the same code.
 //!
-//! M0 keeps the items in memory and reads only the first bytes of each file
-//! (a stand-in for Pass B). M1 replaces both with `ingest` and `db`.
+//! The session is also where ingest and the library meet (the Swift app's
+//! `MirumeCoordinator`): a scan lists each root (Pass A), writes what changed
+//! to the library, marks what went missing, then reads metadata for new and
+//! changed files on the root's volume queue (Pass B). The items a window
+//! shows are the library's grid rows.
 
-use std::io::Read;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use mirume_core::{CommandError, MediaKind, Outcome, Registry, catalog};
+use mirume_core::{CommandError, MediaKind, ObservedFile, Outcome, Registry, catalog};
+use mirume_db::{DbError, Library};
+use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
-use mirume_fsio::{SourceFs, walk};
+use mirume_ingest::pass_b::{self, Job};
+use mirume_ingest::{ListOptions, Scheduler, priority};
 use serde_json::json;
 
-/// How many bytes the M0 scan reads from the start of each file, standing in
-/// for Pass B's metadata read.
-pub const HEAD_BYTES: usize = 64 * 1024;
+/// Listing and metadata batches written per transaction.
+const BATCH: usize = 2048;
 
 #[derive(Clone, Debug)]
 pub struct Item {
+    /// The library's `file.key`.
+    pub key: i64,
     pub path: PathBuf,
     pub kind: MediaKind,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub pixel_size: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -36,13 +44,23 @@ pub struct ScanStats {
     pub sidecars: usize,
     pub unreadable_dirs: usize,
     pub unreadable_files: usize,
+    pub new: usize,
+    pub changed: usize,
+    pub missing: usize,
+    pub metadata_read: usize,
     pub bytes_read: u64,
+    /// Pass A, including the library writes.
+    pub list_seconds: f64,
+    /// Pass B, including the library writes.
+    pub metadata_seconds: f64,
     pub seconds: f64,
 }
 
 pub struct Session {
     fs: Arc<dyn SourceFs>,
     gate: Arc<WriteGate>,
+    library: Library,
+    scheduler: Scheduler,
     roots: Vec<PathBuf>,
     items: Vec<Item>,
     selected: Option<usize>,
@@ -53,10 +71,40 @@ pub struct Session {
 }
 
 impl Session {
+    /// A session over a library that lives in memory only.
     pub fn new(fs: Arc<dyn SourceFs>, gate: Arc<WriteGate>) -> Self {
-        Self { fs, gate, roots: Vec::new(), items: Vec::new(), selected: None, viewing: false, last_scan: None, revision: 0 }
+        let library = Library::open_in_memory().unwrap_or_else(|e| panic!("an in-memory library cannot fail to open: {e}"));
+        Self::with_library(fs, gate, library)
     }
 
+    /// A session over an opened library. Its roots are protected at once,
+    /// and the items it already holds are shown before any scan.
+    pub fn with_library(fs: Arc<dyn SourceFs>, gate: Arc<WriteGate>, library: Library) -> Self {
+        let mut s = Self {
+            fs,
+            gate,
+            library,
+            scheduler: Scheduler::new(),
+            roots: Vec::new(),
+            items: Vec::new(),
+            selected: None,
+            viewing: false,
+            last_scan: None,
+            revision: 0,
+        };
+        for r in s.library.roots().unwrap_or_default() {
+            let path = PathBuf::from(&r.path);
+            if s.gate.protect(&path).is_ok() {
+                s.roots.push(path);
+            }
+        }
+        s.reload_items();
+        s
+    }
+
+    pub fn library(&self) -> &Library {
+        &self.library
+    }
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
     }
@@ -92,72 +140,170 @@ impl Session {
         if self.roots.iter().any(|r| folder.starts_with(r)) {
             return Ok(false);
         }
-        // A new root that holds existing ones replaces them.
-        self.roots.retain(|r| !r.starts_with(&folder));
+        if let Some(lib) = self.library.path() {
+            let lib_dir = lib.parent().unwrap_or(lib);
+            if lib.starts_with(&folder) || folder.starts_with(lib_dir) {
+                return Err(CommandError::BadArguments(format!(
+                    "{} holds the library, or lies inside its folder; pick another folder",
+                    folder.display()
+                )));
+            }
+        }
+        let path_text = folder
+            .to_str()
+            .ok_or_else(|| CommandError::BadArguments(format!("{} is not a Unicode path", folder.display())))?
+            .to_owned();
         // Protect before anything else touches it: nothing below may be written.
         self.gate.protect(&folder).map_err(|e| CommandError::Failed(e.to_string()))?;
+        let volume = mirume_fsio::probe(&folder).map_err(|e| CommandError::Failed(e.to_string()))?;
+        self.library.add_root(&path_text, &volume).map_err(db_error)?;
+        // Roots inside the new one stay roots of their own (their files keep
+        // their rows); the new root's listing skips them.
         self.roots.push(folder);
         self.revision += 1;
         Ok(true)
     }
 
-    fn remove_folder(&mut self, folder: &Path) -> bool {
+    fn remove_folder(&mut self, folder: &Path) -> Result<bool, CommandError> {
         let folder = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
-        let before = self.roots.len();
-        self.roots.retain(|r| *r != folder);
-        let removed = self.roots.len() != before;
-        if removed {
-            self.items.retain(|i| !i.path.starts_with(&folder));
-            self.selected = None;
-            self.revision += 1;
+        let Some(pos) = self.roots.iter().position(|r| *r == folder) else { return Ok(false) };
+        let text = folder.to_string_lossy();
+        for r in self.library.roots().map_err(db_error)? {
+            if r.path == text {
+                self.library.remove_root(r.key).map_err(db_error)?;
+            }
         }
-        removed
+        self.roots.remove(pos);
+        self.reload_items();
+        Ok(true)
     }
 
-    /// Lists every root, keeps media items sorted by modification date, and
-    /// reads the head of each file.
+    /// Rebuilds the item list from the library, keeping the selection on the
+    /// same file where it is still shown.
+    fn reload_items(&mut self) {
+        let previous = self.selected.and_then(|i| self.items.get(i)).map(|i| i.key);
+        let roots: std::collections::HashMap<i64, PathBuf> =
+            self.library.roots().unwrap_or_default().into_iter().map(|r| (r.key, PathBuf::from(r.path))).collect();
+        self.items = self
+            .library
+            .grid_rows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|r| {
+                let root = roots.get(&r.root_key)?;
+                Some(Item {
+                    key: r.key,
+                    path: root.join(&r.rel),
+                    kind: r.kind,
+                    size: r.size,
+                    modified: r.modified.and_then(to_system_time),
+                    pixel_size: r.pixel_width.zip(r.pixel_height),
+                })
+            })
+            .collect();
+        self.selected = previous.and_then(|k| self.items.iter().position(|i| i.key == k));
+        if self.selected.is_none() {
+            self.viewing = false;
+        }
+        self.revision += 1;
+    }
+
+    /// Scans every root: Pass A into the library, missing files marked,
+    /// then Pass B for new and changed files.
     pub fn scan(&mut self) -> ScanStats {
         let t0 = Instant::now();
         let mut stats = ScanStats::default();
-        let mut items = Vec::new();
-        let mut buf = vec![0u8; HEAD_BYTES];
-        for root in &self.roots {
-            let (found, unreadable) = match walk(self.fs.as_ref(), root) {
-                Ok(r) => r,
+        let roots = self.library.roots().unwrap_or_default();
+        for root in &roots {
+            let root_path = PathBuf::from(&root.path);
+            let Ok(volume) = mirume_fsio::probe(&root_path) else {
+                // Unreachable (an unmounted NAS): its files are offline, not missing.
+                stats.unreadable_dirs += 1;
+                continue;
+            };
+            let t_list = Instant::now();
+            let known = match self.library.known_files(root.key) {
+                Ok(k) => k,
+                Err(_) => continue,
+            };
+            let options = ListOptions {
+                threads: if volume.is_local { 8 } else { 16 },
+                excluded: self.roots.iter().filter(|r| **r != root_path && r.starts_with(&root_path)).cloned().collect(),
+                batch: BATCH,
+            };
+            let mut seen: HashSet<String> = HashSet::with_capacity(known.len());
+            let mut jobs: Vec<Job> = Vec::new();
+            let mut write_error = None;
+            let listed = mirume_ingest::list_root(Arc::clone(&self.fs), &root_path, &options, |batch| {
+                let mut inserts: Vec<ObservedFile> = Vec::new();
+                let mut updates = Vec::new();
+                for f in batch {
+                    match known.get(&f.rel) {
+                        None => inserts.push(f),
+                        Some(k) => {
+                            let changed = k.size != f.size || !mirume_db::dates_equal(k.modified, f.modified);
+                            if changed || k.missing {
+                                stats.changed += usize::from(changed);
+                                updates.push((k.key, f.clone()));
+                            }
+                            if changed || !k.metadata_current {
+                                jobs.push(Job { key: k.key, path: root_path.join(&f.rel), kind: f.kind });
+                            }
+                            seen.insert(f.rel);
+                        }
+                    }
+                }
+                match self.library.apply_listing(root.key, &root.volume_id, &inserts, &updates) {
+                    Ok(keys) => {
+                        stats.new += keys.len();
+                        for (key, f) in keys.into_iter().zip(inserts) {
+                            jobs.push(Job { key, path: root_path.join(&f.rel), kind: f.kind });
+                            seen.insert(f.rel);
+                        }
+                    }
+                    Err(e) => write_error = Some(e),
+                }
+            });
+            let listing = match listed {
+                Ok(l) => l,
                 Err(_) => {
                     stats.unreadable_dirs += 1;
                     continue;
                 }
             };
-            stats.unreadable_dirs += unreadable;
-            stats.files_seen += found.len();
-            for f in found {
-                let Some(kind) = f.path.file_name().and_then(|n| n.to_str()).and_then(MediaKind::from_name) else {
-                    continue;
-                };
-                match read_head(self.fs.as_ref(), &f.path, &mut buf) {
-                    Ok(n) => stats.bytes_read += n as u64,
-                    Err(_) => {
-                        stats.unreadable_files += 1;
-                        continue;
-                    }
-                }
-                if kind.is_item() {
-                    items.push(Item { path: f.path, kind, size: f.size, modified: f.modified });
-                } else {
-                    stats.sidecars += 1;
-                }
+            stats.files_seen += listing.files_seen as usize;
+            stats.sidecars += listing.sidecars as usize;
+            stats.unreadable_dirs += listing.unreadable_dirs as usize;
+            if write_error.is_some() {
+                continue;
             }
+            // Only a complete listing may mark files missing: a folder that
+            // could not be read is not evidence that its files are gone.
+            if listing.unreadable_dirs == 0 {
+                let gone: Vec<i64> =
+                    known.iter().filter(|(rel, k)| !k.missing && !seen.contains(*rel)).map(|(_, k)| k.key).collect();
+                stats.missing += gone.len();
+                let _ = self.library.mark_missing(&gone);
+            }
+            stats.list_seconds += t_list.elapsed().as_secs_f64();
+
+            let t_meta = Instant::now();
+            let queue = self.scheduler.queue(&volume);
+            let library = &self.library;
+            let b = pass_b::run(Arc::clone(&self.fs), &queue, jobs, priority::SCAN, None, BATCH, |done| {
+                let rows: Vec<_> = done.into_iter().filter_map(|d| Some((d.key, d.meta?))).collect();
+                let _ = library.write_metadata(&rows);
+            });
+            stats.metadata_read += (b.files - b.unreadable) as usize;
+            stats.unreadable_files += b.unreadable as usize;
+            stats.bytes_read += b.bytes_read;
+            stats.metadata_seconds += t_meta.elapsed().as_secs_f64();
+            let _ = self.library.mark_scanned(root.key, mirume_db::now());
         }
-        // Oldest first by modification date; the path breaks ties so the order is stable.
-        items.sort_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.path.cmp(&b.path)));
-        let previous = self.selected.and_then(|i| self.items.get(i)).map(|i| i.path.clone());
-        self.items = items;
-        self.selected = previous.and_then(|p| self.items.iter().position(|i| i.path == p));
+        self.reload_items();
         stats.items = self.items.len();
         stats.seconds = t0.elapsed().as_secs_f64();
         self.last_scan = Some(stats.clone());
-        self.revision += 1;
         stats
     }
 
@@ -182,17 +328,19 @@ impl Session {
     }
 }
 
-fn read_head(fs: &dyn SourceFs, path: &Path, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut file = fs.open(path)?;
-    let mut total = 0;
-    while total < buf.len() {
-        let n = file.read(&mut buf[total..])?;
-        if n == 0 {
-            break;
-        }
-        total += n;
+fn db_error(e: DbError) -> CommandError {
+    CommandError::Failed(e.to_string())
+}
+
+fn to_system_time(secs: f64) -> Option<SystemTime> {
+    if !secs.is_finite() {
+        return None;
     }
-    Ok(total)
+    if secs >= 0.0 {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs_f64(secs))
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs_f64(-secs))
+    }
 }
 
 fn one_path(args: &[String]) -> Result<PathBuf, CommandError> {
@@ -213,7 +361,13 @@ fn stats_json(s: &ScanStats) -> serde_json::Value {
         "sidecars": s.sidecars,
         "unreadable_dirs": s.unreadable_dirs,
         "unreadable_files": s.unreadable_files,
+        "new": s.new,
+        "changed": s.changed,
+        "missing": s.missing,
+        "metadata_read": s.metadata_read,
         "bytes_read": s.bytes_read,
+        "list_seconds": s.list_seconds,
+        "metadata_seconds": s.metadata_seconds,
         "seconds": s.seconds,
     })
 }
@@ -226,7 +380,7 @@ pub fn registry() -> Registry<Session> {
         Ok(Outcome::data(json!({ "added": added, "roots": s.roots.len() })))
     });
     r.on(catalog::LIBRARY_REMOVE_FOLDER, |s, a| {
-        let removed = s.remove_folder(&one_path(a)?);
+        let removed = s.remove_folder(&one_path(a)?)?;
         Ok(Outcome::data(json!({ "removed": removed, "roots": s.roots.len() })))
     });
     r.on(catalog::LIBRARY_SCAN, |s, a| {
@@ -239,6 +393,9 @@ pub fn registry() -> Registry<Session> {
         Ok(Outcome::data(json!({
             "roots": s.roots,
             "items": s.items.len(),
+            "library": s.library.counts().ok().map(|c| json!({
+                "roots": c.roots, "present": c.present, "missing": c.missing, "with_metadata": c.with_metadata,
+            })),
             "selection": s.selection_json(),
             "last_scan": s.last_scan.as_ref().map(stats_json),
         })))
@@ -286,6 +443,7 @@ mod tests {
     use super::*;
     use mirume_core::Scope;
     use mirume_fsio::LocalFs;
+    use std::time::Duration;
 
     #[test]
     fn every_session_command_has_a_handler() {
@@ -322,5 +480,59 @@ mod tests {
         std::fs::create_dir(root.join("sub")).unwrap();
         let sub = vec![root.join("sub").to_string_lossy().into_owned()];
         assert_eq!(r.run(&mut s, "library.add-folder", &sub).unwrap().data["added"], false);
+    }
+
+    fn set_mtime(p: &Path, secs: u64) {
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    }
+
+    #[test]
+    fn rescans_incrementally_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("photos");
+        let own = dir.path().join("own");
+        std::fs::create_dir_all(photos.join("day1")).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        for i in 0..5u64 {
+            let p = photos.join(format!("day1/{i}.jpg"));
+            let date = format!("2024:01:0{} 10:00:00", i + 1);
+            std::fs::write(&p, mirume_ingest::fixtures::jpeg_with_exif(&date, None, "Make", "Model", 4000, 3000, 1)).unwrap();
+            set_mtime(&p, 1_700_000_000 + i);
+        }
+        let gate = Arc::new(WriteGate::new());
+        gate.allow(&own).unwrap();
+        let lib_path = own.join("library.sqlite");
+        let r = registry();
+        let arg = vec![photos.to_string_lossy().into_owned()];
+        {
+            let lib = Library::open(&lib_path, &gate).unwrap();
+            let mut s = Session::with_library(Arc::new(LocalFs), Arc::clone(&gate), lib);
+            r.run(&mut s, "library.add-folder", &arg).unwrap();
+            let st = s.scan();
+            assert_eq!((st.new, st.changed, st.missing, st.metadata_read), (5, 0, 0, 5));
+            assert_eq!(s.items()[0].pixel_size, Some((4000, 3000)));
+            // Nothing changed: nothing written, nothing read.
+            let st = s.scan();
+            assert_eq!((st.new, st.changed, st.missing, st.metadata_read, st.bytes_read), (0, 0, 0, 0, 0));
+            // The library refuses to be a source, and a source cannot hold it.
+            let own_arg = vec![own.to_string_lossy().into_owned()];
+            assert!(r.run(&mut s, "library.add-folder", &own_arg).is_err());
+        }
+        // Change one, remove one, add one; reopen from disk.
+        set_mtime(&photos.join("day1/0.jpg"), 1_800_000_000);
+        std::fs::remove_file(photos.join("day1/1.jpg")).unwrap();
+        std::fs::write(photos.join("day1/new.mov"), mirume_ingest::fixtures::quicktime(1_600_000_000, 600, 600, 1920, 1080, b"avc1", true)).unwrap();
+        let lib = Library::open(&lib_path, &gate).unwrap();
+        let mut s = Session::with_library(Arc::new(LocalFs), Arc::clone(&gate), lib);
+        assert_eq!(s.roots().len(), 1);
+        assert_eq!(s.items().len(), 5, "shown from the library before any scan");
+        let st = s.scan();
+        assert_eq!((st.new, st.changed, st.missing, st.metadata_read), (1, 1, 1, 2));
+        assert_eq!(s.items().len(), 5);
+        let last = s.items().last().unwrap();
+        assert!(last.path.ends_with("day1/0.jpg"), "newest modification date last");
+        let c = s.library().counts().unwrap();
+        assert_eq!((c.present, c.missing, c.with_metadata), (5, 1, 6));
     }
 }

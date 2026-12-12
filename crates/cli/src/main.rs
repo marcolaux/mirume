@@ -5,24 +5,37 @@
 //! mirume-cli run <script>                 run a script, one command per line ('-' reads stdin)
 //! mirume-cli run -e '<command>' [-e …]    run commands given inline
 //!     --keep-going                        do not stop at the first failure
+//!     --library <file>                    use (or create) a library on disk;
+//!                                         without it the library is in memory
+//! mirume-cli scan <folder>… [--library <file>] [--repeat N]
+//!                                         scan folders and print counts and
+//!                                         timings only (safe for the NAS)
 //! ```
 //!
 //! Each command prints one JSON line: `{"command", "ok", "data" | "error", "ms"}`.
 //! The exit status is 0 only if every command succeeded.
+//!
+//! The only file this tool ever writes is the `--library` file (and SQLite's
+//! `-wal` and `-shm` beside it): the write gate allows that one folder, and
+//! every folder added as a source is protected.
 
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
 use mirume_core::{CommandError, Registry, parse_line};
+use mirume_db::Library;
 use mirume_fsio::LocalFs;
 use mirume_fsio::write::WriteGate;
 use mirume_session::{Session, registry};
 use serde_json::json;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: mirume-cli commands | mirume-cli run [--keep-going] (<script> | -e '<command>' …)");
+    eprintln!(
+        "usage: mirume-cli commands\n       mirume-cli run [--keep-going] [--library <file>] (<script> | -e '<command>' …)\n       mirume-cli scan <folder>… [--library <file>] [--repeat N]"
+    );
     ExitCode::from(2)
 }
 
@@ -38,18 +51,24 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("run") => run(&args[1..]),
+        Some("scan") => scan(&args[1..]),
         _ => usage(),
     }
 }
 
 fn run(args: &[String]) -> ExitCode {
     let mut keep_going = false;
+    let mut library = None;
     let mut inline = Vec::new();
     let mut script = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--keep-going" => keep_going = true,
+            "--library" => match it.next() {
+                Some(p) => library = Some(PathBuf::from(p)),
+                None => return usage(),
+            },
             "-e" => match it.next() {
                 Some(c) => inline.push(c.clone()),
                 None => return usage(),
@@ -71,9 +90,13 @@ fn run(args: &[String]) -> ExitCode {
         None => inline,
     };
 
-    // Headless runs write nothing: the gate allows no folder at all.
-    let gate = Arc::new(WriteGate::new());
-    let mut session = Session::new(Arc::new(LocalFs), gate);
+    let mut session = match open_session(library.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("mirume-cli: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let reg = registry();
     let mut failed = false;
     let mut out = std::io::stdout().lock();
@@ -105,4 +128,85 @@ fn run(args: &[String]) -> ExitCode {
         }
     }
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// A session whose write gate allows nothing but the library's own folder.
+fn open_session(library: Option<&Path>) -> Result<Session, String> {
+    let gate = Arc::new(WriteGate::new());
+    let Some(path) = library else {
+        return Ok(Session::new(Arc::new(LocalFs), gate));
+    };
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    gate.allow(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !dir.exists() {
+        gate.create_allowed_root(&dir).map_err(|e| e.to_string())?;
+    }
+    let lib = Library::open(path, &gate).map_err(|e| e.to_string())?;
+    Ok(Session::with_library(Arc::new(LocalFs), gate, lib))
+}
+
+/// Scans folders and prints numbers only: no file or folder name ever
+/// reaches the output, so it can run against confidential folders.
+fn scan(args: &[String]) -> ExitCode {
+    let mut folders = Vec::new();
+    let mut library = None;
+    let mut repeat = 1usize;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--library" => match it.next() {
+                Some(p) => library = Some(PathBuf::from(p)),
+                None => return usage(),
+            },
+            "--repeat" => match it.next().and_then(|n| n.parse().ok()) {
+                Some(n) => repeat = n,
+                None => return usage(),
+            },
+            f => folders.push(PathBuf::from(f)),
+        }
+    }
+    if folders.is_empty() {
+        return usage();
+    }
+    let t0 = Instant::now();
+    let mut session = match open_session(library.as_deref()) {
+        Ok(s) => s,
+        Err(_) => {
+            eprintln!("mirume-cli: the library could not be opened");
+            return ExitCode::from(2);
+        }
+    };
+    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let reg = registry();
+    for f in &folders {
+        if reg.run(&mut session, "library.add-folder", &[f.to_string_lossy().into_owned()]).is_err() {
+            eprintln!("mirume-cli: a folder could not be added");
+            return ExitCode::FAILURE;
+        }
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", json!({ "open_ms": open_ms, "items_before": session.items().len() }));
+    for run in 0..repeat {
+        let s = session.scan();
+        let t = Instant::now();
+        let rows = session.library().grid_rows().map(|r| r.len()).unwrap_or(0);
+        let grid_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let _ = writeln!(
+            out,
+            "{}",
+            json!({
+                "run": run,
+                "files_seen": s.files_seen, "items": s.items, "sidecars": s.sidecars,
+                "new": s.new, "changed": s.changed, "missing": s.missing,
+                "metadata_read": s.metadata_read, "bytes_read": s.bytes_read,
+                "unreadable_dirs": s.unreadable_dirs, "unreadable_files": s.unreadable_files,
+                "list_s": s.list_seconds, "metadata_s": s.metadata_seconds, "total_s": s.seconds,
+                "grid_rows": rows, "grid_query_ms": grid_ms,
+            })
+        );
+    }
+    ExitCode::SUCCESS
 }

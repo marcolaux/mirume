@@ -5,12 +5,18 @@
 //! renames or deletes source media). Every byte the app writes goes through
 //! [`write::WriteGate`], the allow-list.
 //!
-//! M0 lists with `std::fs`. M1 adds the per-OS fast listing measured in
-//! `spikes/scanbench` (`getattrlistbulk`, `FindFirstFileExW`,
-//! `getdents64` + `statx`), which never requests the four attributes that cost
-//! 250–315× on NFS (Finder info, access rights, total size, resource fork).
+//! Listing uses the per-OS fast path measured in `spikes/scanbench`:
+//! `getattrlistbulk` on macOS (M1). Windows (`FindFirstFileExW`) and Linux
+//! (`getdents64` + `statx`) use `std::fs` until M5. No path requests the four
+//! attributes that cost 250–315× on NFS (Finder info, access rights, total
+//! size, resource fork).
 
+#[cfg(target_os = "macos")]
+mod mac;
+pub mod volume;
 pub mod write;
+
+pub use volume::{Volume, probe};
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -77,7 +83,26 @@ impl Seek for SourceFile {
 pub struct LocalFs;
 
 impl SourceFs for LocalFs {
+    #[cfg(target_os = "macos")]
     fn list_dir(&self, dir: &Path) -> io::Result<Vec<Entry>> {
+        mac::list_dir(dir)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn list_dir(&self, dir: &Path) -> io::Result<Vec<Entry>> {
+        std_list_dir(dir)
+    }
+
+    fn open(&self, path: &Path) -> io::Result<SourceFile> {
+        let file = std::fs::OpenOptions::new().read(true).open(path)?;
+        Ok(SourceFile { file })
+    }
+}
+
+/// The portable listing: one `lstat` per entry. Used where no fast path exists
+/// yet, and as the reference the fast paths are tested against.
+pub fn std_list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
+    {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -97,11 +122,22 @@ impl SourceFs for LocalFs {
         }
         Ok(out)
     }
+}
 
-    fn open(&self, path: &Path) -> io::Result<SourceFile> {
-        let file = std::fs::OpenOptions::new().read(true).open(path)?;
-        Ok(SourceFile { file })
+/// Reads up to `buf.len()` bytes from the start of a source file. Returns how
+/// many were read (fewer only at the end of the file).
+pub fn read_prefix(file: &mut SourceFile, buf: &mut [u8]) -> io::Result<usize> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
+    Ok(total)
 }
 
 /// A file found by [`walk`].
@@ -170,5 +206,40 @@ mod tests {
         let mut s = String::new();
         f.read_to_string(&mut s).unwrap();
         assert_eq!(s, "yy");
+    }
+
+    /// The fast listing must report exactly what the portable one does.
+    #[test]
+    fn fast_listing_matches_std() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        // NFD name, as macOS file systems may hand it over, a long name and an empty file.
+        std::fs::write(root.join("A\u{0308}pfel.jpg"), vec![7u8; 1234]).unwrap();
+        std::fs::write(root.join(format!("{}.arw", "x".repeat(200))), b"raw").unwrap();
+        std::fs::write(root.join("empty.mov"), b"").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("sub"), root.join("link")).unwrap();
+        for i in 0..600 {
+            std::fs::write(root.join("sub").join(format!("{i:04}.jpg")), [0u8; 3]).unwrap();
+        }
+        for d in [root.to_path_buf(), root.join("sub")] {
+            let key = |e: &Entry| (e.name.clone(), e.kind as u8, e.size, e.modified);
+            let mut fast: Vec<_> = LocalFs.list_dir(&d).unwrap().iter().map(key).collect();
+            let mut slow: Vec<_> = std_list_dir(&d).unwrap().iter().map(key).collect();
+            fast.sort();
+            slow.sort();
+            // Folder sizes differ by file system; compare them as 0.
+            let zero_dirs = |v: &mut Vec<(OsString, u8, u64, Option<SystemTime>)>| {
+                for e in v.iter_mut() {
+                    if e.1 != EntryKind::File as u8 {
+                        e.2 = 0;
+                    }
+                }
+            };
+            zero_dirs(&mut fast);
+            zero_dirs(&mut slow);
+            assert_eq!(fast, slow);
+        }
     }
 }

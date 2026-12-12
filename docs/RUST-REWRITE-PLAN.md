@@ -187,6 +187,14 @@ Drag folders in and see everything sorted by modification date, fast.
   - 300,000 items scroll without a hitch;
   - the read-only test green.
 
+- **Status (2026-12-12): engine under way.** `fsio` fast listing, `ingest`
+  Pass A/B with a per-volume scheduler, `db` (schema mirroring the Swift
+  library, change feed), the session as coordinator, the `cli scan` benchmark,
+  and the read-only test against an on-disk library are built and tested. On
+  a 300,000-file synthetic tree: first scan 8.2–9.0 s, unchanged rescan
+  0.76–0.81 s, reopen 0.23 s. `grid`: see the handover. Open: the NAS run,
+  `media`, `viewer`, app integration.
+
 ### M2: view
 
 - **RAW:** the LibRaw decode worker, our GPU demosaic, DNG profiles and
@@ -196,9 +204,13 @@ Drag folders in and see everything sorted by modification date, fast.
   - no grain smoothing: on the GR IV Monochrome all engines give the same
     pixels, so grain and detail depend entirely on us;
   - clipped highlights come out neutral.
-- **Before M1, judge LightCraft** (`storytold/lightcraft`, Apache-2.0, Rust and
-  wgpu 30 WGSL): a GPU develop pipeline with 28 shaders and a CPU reference
-  with agreement tests. It could save months of pipeline work. Not decided.
+- **LightCraft, judged 2026-12-12** (`docs/rust-research/10-lightcraft.md`;
+  `storytold/lightcraft`, MIT OR Apache-2.0, wgpu 30): recommended **vendor
+  named parts, do not depend** — its pipeline is a Lightroom clone with whole
+  f32 frames, no tiles, an 8-bit display texture and 5.1 GB at 100 MP. Worth
+  taking for M4: noise reduction, heal/remove, blur and median kernels, film
+  grain, the warp coverage mask, and its CPU/GPU agreement-test method. The
+  owner's call.
 - **Video:** zero-copy playback, seeking and scrubbing with a warm decoder
   session, audio.
 - **HDR:** stills and video, once the EDR headroom is confirmed with only the

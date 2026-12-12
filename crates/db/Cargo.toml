@@ -8,6 +8,13 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+mirume-core.workspace = true
+mirume-fsio.workspace = true
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

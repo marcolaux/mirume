@@ -1,11 +1,14 @@
 # Rust rewrite: handover (2026-12-12)
 
 This is where the Rust rewrite stands and how to pick it up. The research, the
-spikes and the toolkit comparison are done, and **milestone 0 is built**: the
-Cargo workspace, CI, the read-only test, the command registry and headless
-runner, and the egui shell with the photo on its own render thread. It waits
-for the owner's Mac-feel go/no-go (the checklist is below). Nothing from M0 is
-committed yet.
+spikes and the toolkit comparison are done. **Milestone 0 is built and
+committed** (`ad24055`): the Cargo workspace, CI, the read-only test, the
+command registry and headless runner, and the egui shell with the photo on its
+own render thread. It waits for the owner's Mac-feel go/no-go (the checklist
+is below). **Milestone 1's engine is under way** (section "Milestone 1"):
+fast listing, metadata, the library database and the grid crate. **LightCraft
+is judged** (`docs/rust-research/10-lightcraft.md`): vendor named parts, do
+not depend on it. That is the owner's call.
 
 **The plan is [`docs/RUST-REWRITE-PLAN.md`](RUST-REWRITE-PLAN.md)**: decisions re-evaluated after the
 toolkit comparison, the architecture, design rules and milestones M0–M5.
@@ -21,11 +24,11 @@ The detail lives in:
   `/Users/marco/Projects/mirume-rust`. The main checkout at
   `/Users/marco/Projects/mirume` stays on `main`, because other sessions share
   it. Work on the rewrite only in this worktree.
-- **Committed on 2026-12-12** as `00b6c8b`: research, spikes, plan and the
-  first handover. **Milestone 0 is not committed**: the files are untracked or
-  modified in this worktree (the list is in "Next steps"). Commit when the user
-  asks, using the CLAUDE.md form
-  `git add <paths> && git commit -m "…" -- <paths>`.
+- **Committed on 2026-12-12:** `00b6c8b` (research, spikes, plan, first
+  handover) and `ad24055` (milestone 0). Milestone 1 commits follow. Commit
+  with the CLAUDE.md form `git add <paths> && git commit -m "…" -- <paths>`.
+  Nothing is pushed: the first CI run on GitHub needs a push, which the user
+  must approve.
 - **Build output and results** all live under `build/`, which is git-ignored:
   - `build/target`: the workspace's Cargo target (`.cargo/config.toml`).
   - `build/m0-results`: the M0 benchmark logs.
@@ -33,6 +36,8 @@ The detail lives in:
   - `build/spike-target`: the shared Cargo target. Each spike's `.cargo/config.toml` points there.
   - `build/spike-results/<spike>`: result files and screenshots.
   - `build/grid-library`: the 15 GB synthetic library.
+  - `build/m1-tree`: a 300,000-file synthetic folder tree (1.8 GB) for the
+    scan benchmark; `build/m1-*` holds its libraries and results.
 
   All of them are on the `SAFE-TO-DELETE.txt` list. Every number that matters is
   copied into the READMEs, so losing them costs only a rerun.
@@ -248,6 +253,83 @@ input on your desktop):
 **Go:** M1 starts on egui. **No-go:** GPUI takes over with the same engine
 crates (plan, section 1).
 
+## Milestone 1 (2026-12-12, in progress)
+
+The engine parts, each checked by tests and the CLI; nothing in the app's
+window uses them yet except through the session (the app still keeps its
+library in memory).
+
+### What is built
+
+| Crate | State |
+|---|---|
+| `core` | `facts`: `ObservedFile` (Pass A) and `FileMetadata` (Pass B). Ingest and db meet only in these types, as Swift's Ingest and DB met in Core. |
+| `fsio` | macOS fast listing with `getattrlistbulk` (`mac.rs`; baseline keys only, checked against `std::fs` in a test, NFD names included). `volume::probe`: volume UUID (uppercase, as Swift stores it) or `mount:<path>`, local or network, file-system type. `WriteGate::create_allowed_root` for the library's own folder. Windows and Linux still list with `std::fs`. |
+| `ingest` | **Pass A** (`pass_a.rs`): parallel breadth-first listing, NFC `/` paths, skips hidden entries, symlinks, package bundles and excluded folders; counts unreadable folders. **Pass B** (`meta.rs`): a bounded-read container walker — JPEG APP1 and SOF, TIFF RAWs (Panasonic and Olympus magic fixed up), RAF's embedded JPEG, CR3's CMT boxes, HEIF through kamadak-exif, QuickTime/MP4 `moov` by seeking box headers — with kamadak-exif for the EXIF. Reads 256 KiB, then 1 MiB only if the EXIF did not fit. **Scheduler** (`scheduler.rs`): one queue per volume, sized by `Volume::read_budget` (cores locally, 16 on a NAS), priorities and cancel tokens. `fixtures.rs` builds synthetic JPEG/TIFF/QuickTime headers byte by byte. `examples/make_tree.rs` writes a synthetic benchmark tree (only inside `build/`). |
+| `db` | rusqlite 0.44 (bundled). Writer behind a mutex, four WAL reader connections; the update hook's rows are published to subscribers only after `COMMIT` succeeds. Schema `rust.v1.browse` mirrors the Swift library after `v13.integer-keys` column for column (`volume`, `root`, `file`, `file_metadata`), plus `rust_file_on_grid_order` (modification date, name, key; a test checks the plan has no sort step). Refuses a path the gate does not allow, a network volume, a Swift library (`grdb_migrations`; upgrading is M3) and a library with an unknown migration (newer build). |
+| `session` | The coordinator: a scan lists each root, diffs against the library (`known_files`), writes new and changed files in 2,048-row transactions, marks missing files (only after a complete listing), then runs Pass B on the volume's queue for new, changed and never-read files. Items come from the library's grid rows. A root inside another stays its own root (the outer listing skips it, nothing is deleted). A folder that holds the library, or lies inside its folder, is refused. |
+| `cli` | `run --library <file>` (else in memory) and `scan <folder>… [--library] [--repeat N]`, which prints counts and timings only, so it can run against confidential folders. The library's folder is the only one the gate allows. |
+| `cli/tests/read_only.rs` | Now runs the full session twice: library in memory and library on disk beside the fixture. The fixture files carry real headers (EXIF JPEG and RAWs, a clip with `moov` at the end), so Pass B reads deep into them; the test asserts every item's metadata was read and the rescan read none. |
+
+**Checked here:** tests and clippy clean for `core`, `fsio`, `ingest`, `db`,
+`session`, `cli`; the app builds. Cross-checking from the Mac now stops at the
+bundled SQLite's C build for Windows and Linux (it needs those platforms'
+C toolchains); `fsio` and `ingest` check clean for both. CI builds natively on
+each platform, so it covers this once pushed.
+
+### Decisions taken in M1 (reversible; say if you disagree)
+
+- **Sort key:** modification date, then lowercased name, then key (CLAUDE.md:
+  never creation date). Capture dates are stored but do not order the grid.
+- **Names that are not UTF-8** (possible only on Linux) are counted as
+  `unrepresentable` and not stored. Revisit with the Linux beta.
+- **`last_seen_at` changes only when a file changes**, so an unchanged rescan
+  writes nothing (0.52 s for 300,000 files). Swift updated it on every scan.
+- **Missing files stay in the library** with `missing_since` set, as in
+  Swift. An unreachable root marks nothing missing.
+- **Capture date without an EXIF offset is read as UTC**, as Swift's
+  `EXIFDateParsing` does; container dates are source 1, EXIF source 2.
+
+### Results (M2 Max, internal SSD, warm cache; Mac-only evidence)
+
+`build/target/release/mirume-cli scan build/m1-tree --library <new file> --repeat 2`,
+300,000 files (72 % JPEG, 20 % ARW, 8 % MOV) plus 6,093 sidecars in 1,255 folders:
+
+| | Time |
+|---|---|
+| First scan: listing and 300,000 inserts | 3.0–3.1 s |
+| First scan: Pass B (300,000 files read, written) | 5.0–5.7 s |
+| First scan, total | 8.2–9.0 s |
+| Rescan, nothing changed | 0.76–0.81 s (listing and diff 0.52–0.56 s) |
+| Reopen the library and show all 300,000 items | 0.23 s |
+| Grid rows query, 300,000 rows with paths | 0.18–0.20 s |
+| Same first scan with the library in memory | 6.3 s (listing 1.2 s, Pass B 4.9 s) |
+
+`wal_autocheckpoint = 10000` took the first-scan listing and inserts from
+5.3–6.8 s to 3.0–3.4 s; Pass B varied between 5 and 10 s across runs either
+way, so more runs are needed before tuning it.
+
+### Not done yet in M1
+
+- **The NAS run.** The pass criterion is listing within 2× of the spike
+  (0.45 s for 8,072 files cold). It needs the folder the owner names; then
+  `sandbox-exec -p '(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "<repo>/build/m1-nas"))' build/target/release/mirume-cli scan <folder> --library build/m1-nas/library.sqlite`
+  (numbers only). Not run in this session because no folder was named.
+- **`media`:** thumbnails from embedded previews into a thumbnail SQLite file
+  the grid's `ThumbnailSource` reads. Not started.
+- **`viewer`:** the embedded preview on the float surface. Not started.
+- **The app** still opens an in-memory library; a library file under
+  Application Support, the grid in the window and a scan off the main thread
+  with progress are the integration step.
+- **Pass B tuning:** the 5–10 s spread; read priority for what is on screen.
+- **Windows and Linux listing fast paths** (M5).
+
+### The grid
+
+Being grown from `spikes/grid` into `crates/grid` (wgpu 30, a `ThumbnailSource`
+trait, the slot-size hitch fix); its state and numbers go in
+`crates/grid/README.md` and here when it lands.
+
 ## Spikes done (M2 Max, macOS 27.2)
 
 | Spike | Question | Answer | Open |
@@ -259,6 +341,7 @@ crates (plan, section 1).
 | `spikes/video` | Hardware-decoded 4K 10-bit into wgpu with no CPU copy | Yes, through public wgpu API (`texture_from_raw`): 0.02–0.04 ms per frame against 3–5 ms copied. HEVC 4:2:0 and 4:2:2 and ProRes 422 HQ decode at 110–270 fps, play 4K60 with 1 drop in 1,201, exact to 1 LSB on the bars. 180 MB. | A real PQ clip (the test clip is only tagged PQ); camera footage; seeking; an LGPL FFmpeg build (Homebrew's is GPL) |
 | `spikes/surface-host` (round 2) | GPUI vs Slint vs egui under the same chrome, over the same surface | Idle free in all three. Per frame, GPUI and egui spend 0.3 / 0.7–1.1 ms (light / worst case) and Slint 1.9–3.0 ms worst case. Only egui ran its chrome at 120 Hz. GPUI is leanest (77 MB, 0.17 s to window). The surface held 115–120 fps under all. | Frame pacing in the direct layout (photo on a render thread); Mac-feel prototype; wgpu 30 vs 31 |
 | `spikes/raw` | LibRaw against Apple's engine | On the debug library's 7 reachable RAWs, LibRaw with the camera matrix is within ΔE 1 (median) of Apple's bare decode on a Sony ARW and one S9 RW2. Other files differ by 2.6–7.9 because of highlight clipping, DNG profiles LibRaw ignores, and tone on mono DNGs. LibRaw takes 0.44–0.71 s, Apple 0.51–1.43 s. | The 762 card files; our own look; lens corrections. **The ΔE numbers were too high** (margins not cropped before aligning); see the correction in its README and the four-engine comparison below |
+| LightCraft (`docs/rust-research/10-lightcraft.md`; clone in `build/lightcraft`) | Depend on its develop pipeline, vendor parts, or ignore it? | **Vendor named parts, do not depend.** It is a Lightroom clone (its look and process versions are Lightroom's), keeps whole frames in f32 with no tiles, draws an 8-bit display texture, and peaks at 5.1 GB at 100 MP (our bar 3 GB). Worth taking: noise reduction (joint colour NR, BM3D), heal/remove (PatchMatch), blur and median kernels, film grain, the warp coverage mask; its CPU fast local Laplacian as an oracle. Its CPU/GPU agreement suite (452 comparisons, max 1 LSB) is the method to copy. Halo at clarity +100: −0.25/+0.36 stops against our ±0.04. Full-size per-pixel pass ~19 ms at 100 MP against our 4.1 ms. Licence MIT OR Apache-2.0. | The owner's decision |
 | `spikes/raw-engines` (worktree `mirume-rawcmp`, branch `raw-engine-compare`, uncommitted) | Apple, LibRaw, rawler and LightCraft's craft-raw side by side | Aligned to the full-resolution pixel, LibRaw against Apple's neutral decode: ΔE 0.46 (A7 III), 0.82–1.19 (S9), 1.48 (GR III DNG); the GR IV Monochrome is pixel-identical. At 100 %: equal edge sharpness; Apple keeps 35–45 % less fine noise (it smooths grain); AHD (LibRaw, craft-raw) has the least false colour, rawler's PPG 10–20 % more, Apple most; LibRaw's clipped highlights are neutral, the others tinted. LibRaw and rawler decode about equally fast, craft-raw fastest. Apple cannot open the K-3 III Monochrome PEF. | The S9 card; LightCraft's GPU develop pipeline (judge before M1) |
 
 Run commands are in each spike's README.
@@ -321,18 +404,15 @@ Run commands are in each spike's README.
 ## Next steps, in order
 
 1. **The owner's M0 go/no-go** on the Mac feel (checklist above).
-2. **Commit M0** when the user asks, with the CLAUDE.md form. The paths:
-   `Cargo.toml Cargo.lock .cargo clippy.toml crates .github/workflows/rust.yml
-   scripts/rust docs/RUST-REWRITE-PLAN.md docs/RUST-REWRITE-HANDOVER.md
-   spikes/raw/README.md`. Then the first CI run on GitHub needs a push, which
-   the user must approve.
-3. **Frame pacing under load:** try wgpu 31 with a patched egui-wgpu, and
+2. **The owner's LightCraft call:** vendor the named parts as M4 needs them
+   (recommended), or ignore it.
+3. **Finish M1:** the NAS listing run (needs a folder named by the owner),
+   `media` thumbnails into the store the grid reads, `viewer`, then the app
+   integration (library file, grid in the window, background scan).
+4. **Push** for the first CI run on GitHub, when the owner approves.
+5. **Frame pacing under load:** try wgpu 31 with a patched egui-wgpu, and
    compare with `m0-bench.py pacing --diag` on the same loaded machine. Only
    if the owner finds the M0 shell stutters in use.
-4. **Judge LightCraft before M1** (`storytold/lightcraft`, Apache-2.0): its GPU
-   develop pipeline might replace months of `develop` work.
-5. **Milestone 1** (plan, section 3): the grid spike grown into `grid`, Pass A
-   and B in `ingest`, the database in `db`.
 6. **Spike follow-ups** that fold into M1–M4:
    - **RAW:** rerun the four-engine comparison on the S9 card (762 files) when
      it is mounted; DNG profiles (wanted, not urgent); highlight reconstruction

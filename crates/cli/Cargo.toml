@@ -15,9 +15,11 @@ path = "src/main.rs"
 mirume-core.workspace = true
 mirume-fsio.workspace = true
 mirume-session.workspace = true
+mirume-db.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+mirume-ingest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 

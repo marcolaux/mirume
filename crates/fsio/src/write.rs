@@ -87,6 +87,23 @@ impl WriteGate {
         Ok(std::fs::OpenOptions::new().write(true).create_new(true).open(path)?)
     }
 
+    /// Creates an allowed root itself (the library's folder on first launch).
+    /// Refused unless `root` is exactly one of the allowed roots and neither
+    /// is nor holds a protected source root.
+    pub fn create_allowed_root(&self, root: &Path) -> Result<(), WriteError> {
+        let resolved = resolve(root)?;
+        let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
+        if protected.iter().any(|p| resolved.starts_with(p) || p.starts_with(&resolved)) {
+            return Err(WriteError::Protected(resolved));
+        }
+        let allowed = self.allowed.read().unwrap_or_else(|e| e.into_inner());
+        if !allowed.contains(&resolved) {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        std::fs::create_dir_all(&resolved)?;
+        Ok(())
+    }
+
     /// Creates the folders leading to `path`'s parent, inside an allowed root.
     pub fn create_dirs(&self, dir: &Path) -> Result<(), WriteError> {
         let dir = self.check(dir)?;
@@ -163,6 +180,11 @@ mod tests {
         // A folder that holds a source root is refused too.
         assert!(matches!(gate.check(&own), Err(WriteError::Protected(_))));
         assert!(matches!(gate.create_new(&dir.path().join("elsewhere.db")), Err(WriteError::NotAllowed(_))));
+
+        assert!(matches!(gate.create_allowed_root(&dir.path().join("x")), Err(WriteError::NotAllowed(_))));
+        gate.allow(&dir.path().join("lib")).unwrap();
+        gate.create_allowed_root(&dir.path().join("lib")).unwrap();
+        assert!(dir.path().join("lib").is_dir());
 
         let cache = own.join("cache/thumbs.db");
         gate.create_dirs(cache.parent().unwrap()).unwrap();

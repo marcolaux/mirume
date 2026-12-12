@@ -15,7 +15,9 @@ license = "LicenseRef-Proprietary"
 [workspace.dependencies]
 mirume-core = { path = "crates/core" }
 mirume-fsio = { path = "crates/fsio" }
+mirume-db = { path = "crates/db" }
 mirume-gpu = { path = "crates/gpu" }
+mirume-ingest = { path = "crates/ingest" }
 mirume-session = { path = "crates/session" }
 mirume-ui = { path = "crates/ui" }
 

@@ -1,5 +1,612 @@
-//! The library database (M1): rusqlite with one writer thread and a reader
-//! pool, the schema and migrations, change notifications, and the in-place
-//! upgrade of Swift-era libraries (M3), with a backup first.
+//! The library database: rusqlite over one SQLite file.
 //!
-//! An empty shell in M0.
+//! - **One writer, several readers.** The writer connection sits behind a
+//!   mutex, so writes from any thread are serialised; reads go to a small
+//!   pool of WAL reader connections and never wait for a write.
+//! - **Change feed.** The writer's update hook collects `(table, op, rowid)`
+//!   while a transaction runs; only after `COMMIT` succeeds is the batch
+//!   published to subscribers (research report 05: never re-query from inside
+//!   the hook, never publish a rolled-back change).
+//! - **Read-only towards sources.** The library file is opened only after the
+//!   write gate has allowed its path, and never on a network volume (SQLite's
+//!   locking is not safe there, as in the Swift `DatabaseLocation`).
+//!
+//! The schema mirrors the Swift library (see [`schema`]).
+
+pub mod schema;
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mirume_core::{FileMetadata, MediaKind, ObservedFile};
+use mirume_fsio::write::WriteGate;
+use rusqlite::hooks::Action;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+
+#[derive(Debug)]
+pub enum DbError {
+    Sqlite(rusqlite::Error),
+    /// The write gate refused the library's path.
+    Refused(String),
+    /// The library is on a network volume.
+    NetworkVolume(PathBuf),
+    /// A Swift-era library: upgrading one is milestone 3.
+    SwiftLibrary,
+    /// Written by a newer build (an unknown migration is recorded).
+    Newer(String),
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(e) => write!(f, "{e}"),
+            Self::Refused(e) => write!(f, "{e}"),
+            Self::NetworkVolume(p) => write!(f, "{} is on a network volume; the library must be on a local disk", p.display()),
+            Self::SwiftLibrary => write!(f, "this is a library of the Swift app; opening one comes in a later milestone"),
+            Self::Newer(m) => write!(f, "this library was written by a newer Mirume ({m})"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, DbError>;
+
+/// Seconds since 1970, the library's date encoding.
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// An uppercase UUID, as Swift's `UUID().uuidString` writes them.
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().hyphenated().encode_upper(&mut uuid::Uuid::encode_buffer()).to_owned()
+}
+
+/// The text the Swift library stores in `file.kind`.
+pub fn kind_text(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "photo",
+        MediaKind::Raw => "raw",
+        MediaKind::Video => "video",
+        MediaKind::Sidecar => "companion",
+    }
+}
+
+pub fn kind_from_text(s: &str) -> Option<MediaKind> {
+    Some(match s {
+        "photo" => MediaKind::Image,
+        "raw" => MediaKind::Raw,
+        "video" => MediaKind::Video,
+        "companion" => MediaKind::Sidecar,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Op {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// The rows one committed transaction changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeBatch {
+    /// Increases by one per committed write transaction that changed rows.
+    pub revision: u64,
+    pub tables: BTreeSet<String>,
+    pub rows: Vec<(String, Op, i64)>,
+}
+
+type Pending = Arc<Mutex<Vec<(String, Op, i64)>>>;
+
+pub struct Library {
+    writer: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicU64,
+    pending: Pending,
+    subscribers: Mutex<Vec<mpsc::Sender<Arc<ChangeBatch>>>>,
+    revision: AtomicU64,
+    path: Option<PathBuf>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const READERS: usize = 4;
+
+impl Library {
+    /// Opens (or creates) the library at `path`. The path must be allowed by
+    /// the write gate and lie on a local volume.
+    pub fn open(path: &Path, gate: &WriteGate) -> Result<Self> {
+        let checked = gate.check(path).map_err(|e| DbError::Refused(e.to_string()))?;
+        let dir = checked.parent().unwrap_or(&checked);
+        if let Ok(v) = mirume_fsio::probe(dir)
+            && !v.is_local
+        {
+            return Err(DbError::NetworkVolume(checked));
+        }
+        // The -wal and -shm files sit next to the library; check them too.
+        for suffix in ["-wal", "-shm"] {
+            let mut p = checked.clone().into_os_string();
+            p.push(suffix);
+            gate.check(Path::new(&p)).map_err(|e| DbError::Refused(e.to_string()))?;
+        }
+        let mut writer = Connection::open(&checked)?;
+        configure(&writer, true)?;
+        writer.pragma_update(None, "journal_mode", "WAL")?;
+        schema::migrate(&mut writer)?;
+        let mut readers = Vec::with_capacity(READERS);
+        for _ in 0..READERS {
+            let r = Connection::open_with_flags(
+                &checked,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            configure(&r, false)?;
+            readers.push(Mutex::new(r));
+        }
+        Self::assemble(writer, readers, Some(checked))
+    }
+
+    /// A library that lives in memory only: headless runs and tests. Reads
+    /// share the writer's connection.
+    pub fn open_in_memory() -> Result<Self> {
+        let mut writer = Connection::open_in_memory()?;
+        configure(&writer, true)?;
+        schema::migrate(&mut writer)?;
+        Self::assemble(writer, Vec::new(), None)
+    }
+
+    fn assemble(mut writer: Connection, readers: Vec<Mutex<Connection>>, path: Option<PathBuf>) -> Result<Self> {
+        let pending: Pending = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&pending);
+        writer.update_hook(Some(move |action: Action, _db: &str, table: &str, rowid: i64| {
+            let op = match action {
+                Action::SQLITE_INSERT => Op::Insert,
+                Action::SQLITE_DELETE => Op::Delete,
+                _ => Op::Update,
+            };
+            lock(&sink).push((table.to_owned(), op, rowid));
+        }))?;
+        Ok(Self {
+            writer: Mutex::new(writer),
+            readers,
+            next_reader: AtomicU64::new(0),
+            pending,
+            subscribers: Mutex::new(Vec::new()),
+            revision: AtomicU64::new(0),
+            path,
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Receives every committed change from now on.
+    pub fn subscribe(&self) -> mpsc::Receiver<Arc<ChangeBatch>> {
+        let (tx, rx) = mpsc::channel();
+        lock(&self.subscribers).push(tx);
+        rx
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    /// Runs `f` in a write transaction. Changes are published after the
+    /// commit succeeds; on error the transaction rolls back and nothing is
+    /// published.
+    pub fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = lock(&self.writer);
+        lock(&self.pending).clear();
+        let tx = conn.transaction()?;
+        let out = match f(&tx) {
+            Ok(v) => v,
+            Err(e) => {
+                drop(tx);
+                lock(&self.pending).clear();
+                return Err(e);
+            }
+        };
+        if let Err(e) = tx.commit() {
+            lock(&self.pending).clear();
+            return Err(e.into());
+        }
+        let rows = std::mem::take(&mut *lock(&self.pending));
+        drop(conn);
+        if !rows.is_empty() {
+            let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+            let tables = rows.iter().map(|r| r.0.clone()).collect();
+            let batch = Arc::new(ChangeBatch { revision, tables, rows });
+            lock(&self.subscribers).retain(|s| s.send(Arc::clone(&batch)).is_ok());
+        }
+        Ok(out)
+    }
+
+    /// Runs `f` on a reader connection (the writer's for an in-memory library).
+    pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if self.readers.is_empty() {
+            return f(&lock(&self.writer));
+        }
+        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) as usize;
+        for i in 0..self.readers.len() {
+            if let Ok(conn) = self.readers[(start + i) % self.readers.len()].try_lock() {
+                return f(&conn);
+            }
+        }
+        f(&lock(&self.readers[start % self.readers.len()]))
+    }
+
+    // ---- Roots and volumes ----
+
+    /// Adds a root (or returns the existing one with the same path).
+    pub fn add_root(&self, path: &str, volume: &mirume_fsio::Volume) -> Result<Root> {
+        self.write(|tx| {
+            if let Some(r) = root_by_path(tx, path)? {
+                return Ok(r);
+            }
+            let t = now();
+            tx.execute(
+                "INSERT INTO volume (id, mount_point, name, is_local, supports_persistent_ids, first_seen_at, last_seen_at)
+                 VALUES (?1, ?2, NULL, ?3, 0, ?4, ?4)
+                 ON CONFLICT(id) DO UPDATE SET mount_point = excluded.mount_point, is_local = excluded.is_local,
+                   last_seen_at = excluded.last_seen_at",
+                params![volume.id, volume.mount_point.to_string_lossy(), volume.is_local, t],
+            )?;
+            tx.execute(
+                "INSERT INTO root (id, volume_id, path, added_at) VALUES (?1, ?2, ?3, ?4)",
+                params![new_id(), volume.id, path, t],
+            )?;
+            root_by_path(tx, path)?.ok_or(DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+        })
+    }
+
+    pub fn roots(&self) -> Result<Vec<Root>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT key, id, volume_id, path, last_scanned_at FROM root ORDER BY key")?;
+            let rows = st.query_map([], root_from_row)?.collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Removes a root and every file under it (metadata goes by cascade).
+    pub fn remove_root(&self, key: i64) -> Result<bool> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM file WHERE root_key = ?1", [key])?;
+            Ok(tx.execute("DELETE FROM root WHERE key = ?1", [key])? > 0)
+        })
+    }
+
+    pub fn mark_scanned(&self, root_key: i64, at: f64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE root SET last_scanned_at = ?2 WHERE key = ?1", params![root_key, at])?;
+            Ok(())
+        })
+    }
+
+    // ---- Scanning ----
+
+    /// What the library already knows about a root, keyed by relative path:
+    /// the base a scan compares its listing against.
+    pub fn known_files(&self, root_key: i64) -> Result<HashMap<String, Known>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT f.relative_path, f.key, f.size, f.modification_date, f.missing_since IS NOT NULL,
+                        m.source_size, m.source_modification_date
+                 FROM file f LEFT JOIN file_metadata m ON m.file_key = f.key
+                 WHERE f.root_key = ?1",
+            )?;
+            let mut out = HashMap::new();
+            let mut rows = st.query([root_key])?;
+            while let Some(r) = rows.next()? {
+                let size: i64 = r.get(2)?;
+                let modified: Option<f64> = r.get(3)?;
+                let msize: Option<i64> = r.get(5)?;
+                let mmod: Option<f64> = r.get(6)?;
+                let metadata_current = msize == Some(size) && same_date(mmod, modified);
+                out.insert(
+                    r.get::<_, String>(0)?,
+                    Known { key: r.get(1)?, size: size as u64, modified, missing: r.get(4)?, metadata_current },
+                );
+            }
+            Ok(out)
+        })
+    }
+
+    /// Writes one batch of a listing: new files are inserted, changed ones
+    /// updated (size, date; a missing file is present again). Returns the
+    /// keys of the inserted files, in the batch's order.
+    pub fn apply_listing(
+        &self,
+        root_key: i64,
+        volume_id: &str,
+        inserts: &[ObservedFile],
+        updates: &[(i64, ObservedFile)],
+    ) -> Result<Vec<i64>> {
+        if inserts.is_empty() && updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.write(|tx| {
+            let t = now();
+            let mut keys = Vec::with_capacity(inserts.len());
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT INTO file (id, root_key, relative_path, filename, filename_lower, file_extension, kind,
+                        volume_id, size, modification_date, first_seen_at, last_seen_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                )?;
+                for f in inserts {
+                    let name = f.name();
+                    ins.execute(params![
+                        new_id(),
+                        root_key,
+                        f.rel,
+                        name,
+                        name.to_lowercase(),
+                        f.extension(),
+                        kind_text(f.kind),
+                        volume_id,
+                        f.size as i64,
+                        f.modified,
+                        t
+                    ])?;
+                    keys.push(tx.last_insert_rowid());
+                }
+            }
+            let mut upd = tx.prepare_cached(
+                "UPDATE file SET size = ?2, modification_date = ?3, kind = ?4, last_seen_at = ?5, missing_since = NULL
+                 WHERE key = ?1",
+            )?;
+            for (key, f) in updates {
+                upd.execute(params![key, f.size as i64, f.modified, kind_text(f.kind), t])?;
+            }
+            Ok(keys)
+        })
+    }
+
+    /// Marks files the listing no longer found. They stay in the library
+    /// (ratings, albums) until the user removes them; an unmounted volume
+    /// never gets here, because its root cannot be listed.
+    pub fn mark_missing(&self, keys: &[i64]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let t = now();
+            let mut st = tx.prepare_cached("UPDATE file SET missing_since = ?2 WHERE key = ?1 AND missing_since IS NULL")?;
+            for k in keys {
+                st.execute(params![k, t])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Stores Pass B's results. `source` is the size and modification date
+    /// the file had when read: the row's validity key.
+    pub fn write_metadata(&self, rows: &[(i64, FileMetadata)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let t = now();
+            let mut st = tx.prepare_cached(
+                "INSERT INTO file_metadata (file_key, capture_date, capture_date_source, utc_offset_seconds, camera_make,
+                    camera_model, lens_model, pixel_width, pixel_height, orientation, iso, exposure_time_seconds,
+                    f_number, focal_length_mm, duration_seconds, codec_four_cc, source_size, source_modification_date,
+                    extracted_at, origin)
+                 SELECT key, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, size, modification_date, ?17, 0
+                 FROM file WHERE key = ?1
+                 ON CONFLICT(file_key) DO UPDATE SET
+                    capture_date = excluded.capture_date, capture_date_source = excluded.capture_date_source,
+                    utc_offset_seconds = excluded.utc_offset_seconds, camera_make = excluded.camera_make,
+                    camera_model = excluded.camera_model, lens_model = excluded.lens_model,
+                    pixel_width = excluded.pixel_width, pixel_height = excluded.pixel_height,
+                    orientation = excluded.orientation, iso = excluded.iso,
+                    exposure_time_seconds = excluded.exposure_time_seconds, f_number = excluded.f_number,
+                    focal_length_mm = excluded.focal_length_mm, duration_seconds = excluded.duration_seconds,
+                    codec_four_cc = excluded.codec_four_cc, source_size = excluded.source_size,
+                    source_modification_date = excluded.source_modification_date, extracted_at = excluded.extracted_at",
+            )?;
+            for (key, m) in rows {
+                st.execute(params![
+                    key,
+                    m.capture_date,
+                    m.capture_date_source,
+                    m.utc_offset_seconds,
+                    m.camera_make,
+                    m.camera_model,
+                    m.lens_model,
+                    m.pixel_width,
+                    m.pixel_height,
+                    m.orientation,
+                    m.iso,
+                    m.exposure_time_seconds,
+                    m.f_number,
+                    m.focal_length_mm,
+                    m.duration_seconds,
+                    m.codec_four_cc,
+                    t
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    // ---- The grid ----
+
+    /// Every present file, in grid order: modification date, then name, then
+    /// key. One walk of `rust_file_on_grid_order`.
+    pub fn grid_rows(&self) -> Result<Vec<GridRow>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT f.key, f.root_key, f.relative_path, f.kind, f.size, f.modification_date,
+                        m.capture_date, m.pixel_width, m.pixel_height, m.orientation
+                 FROM file f INDEXED BY rust_file_on_grid_order
+                 LEFT JOIN file_metadata m ON m.file_key = f.key
+                 WHERE f.missing_since IS NULL
+                 ORDER BY f.modification_date, f.filename_lower, f.key",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    let kind: String = r.get(3)?;
+                    Ok(GridRow {
+                        key: r.get(0)?,
+                        root_key: r.get(1)?,
+                        rel: r.get(2)?,
+                        kind: kind_from_text(&kind).unwrap_or(MediaKind::Image),
+                        size: r.get::<_, i64>(4)? as u64,
+                        modified: r.get(5)?,
+                        capture_date: r.get(6)?,
+                        pixel_width: r.get(7)?,
+                        pixel_height: r.get(8)?,
+                        orientation: r.get(9)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn metadata(&self, key: i64) -> Result<Option<FileMetadata>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT capture_date, capture_date_source, utc_offset_seconds, camera_make, camera_model, lens_model,
+                        pixel_width, pixel_height, orientation, iso, exposure_time_seconds, f_number, focal_length_mm,
+                        duration_seconds, codec_four_cc
+                 FROM file_metadata WHERE file_key = ?1",
+            )?;
+            Ok(st
+                .query_row([key], |r| {
+                    Ok(FileMetadata {
+                        capture_date: r.get(0)?,
+                        capture_date_source: r.get(1)?,
+                        utc_offset_seconds: r.get(2)?,
+                        camera_make: r.get(3)?,
+                        camera_model: r.get(4)?,
+                        lens_model: r.get(5)?,
+                        pixel_width: r.get(6)?,
+                        pixel_height: r.get(7)?,
+                        orientation: r.get(8)?,
+                        iso: r.get(9)?,
+                        exposure_time_seconds: r.get(10)?,
+                        f_number: r.get(11)?,
+                        focal_length_mm: r.get(12)?,
+                        duration_seconds: r.get(13)?,
+                        codec_four_cc: r.get(14)?,
+                    })
+                })
+                .optional()?)
+        })
+    }
+
+    pub fn counts(&self) -> Result<Counts> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT count(*) FROM root),
+                        (SELECT count(*) FROM file WHERE missing_since IS NULL),
+                        (SELECT count(*) FROM file WHERE missing_since IS NOT NULL),
+                        (SELECT count(*) FROM file_metadata)",
+                [],
+                |r| Ok(Counts { roots: r.get(0)?, present: r.get(1)?, missing: r.get(2)?, with_metadata: r.get(3)? }),
+            )?)
+        })
+    }
+}
+
+fn configure(c: &Connection, writer: bool) -> Result<()> {
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
+    c.pragma_update(None, "foreign_keys", "ON")?;
+    c.pragma_update(None, "cache_size", -20_000)?;
+    if writer {
+        c.pragma_update(None, "synchronous", "NORMAL")?;
+        // Checkpoint every ~40 MB of WAL instead of ~4 MB: a 300,000-file
+        // first scan spent 5.6–6.8 s listing and writing at the default,
+        // 3.1–3.4 s with this (M2 Max, SSD).
+        c.pragma_update(None, "wal_autocheckpoint", 10_000)?;
+    }
+    // A 1 GiB map made the Swift library's count pass about twice as fast;
+    // the library is always on a local disk.
+    c.pragma_update(None, "mmap_size", 1_073_741_824_i64)?;
+    c.set_prepared_statement_cache_capacity(64);
+    Ok(())
+}
+
+/// Dates from the listing and from a stored row agree to the microsecond
+/// (the `DOUBLE` encoding cannot hold nanoseconds at today's epoch).
+fn same_date(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() < 1e-6,
+        _ => false,
+    }
+}
+
+pub fn dates_equal(a: Option<f64>, b: Option<f64>) -> bool {
+    same_date(a, b)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Root {
+    pub key: i64,
+    pub id: String,
+    pub volume_id: String,
+    pub path: String,
+    pub last_scanned_at: Option<f64>,
+}
+
+fn root_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Root> {
+    Ok(Root { key: r.get(0)?, id: r.get(1)?, volume_id: r.get(2)?, path: r.get(3)?, last_scanned_at: r.get(4)? })
+}
+
+fn root_by_path(c: &Connection, path: &str) -> rusqlite::Result<Option<Root>> {
+    c.prepare_cached("SELECT key, id, volume_id, path, last_scanned_at FROM root WHERE path = ?1")?
+        .query_row([path], root_from_row)
+        .optional()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Known {
+    pub key: i64,
+    pub size: u64,
+    pub modified: Option<f64>,
+    pub missing: bool,
+    /// A metadata row exists and was read from this size and date.
+    pub metadata_current: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridRow {
+    pub key: i64,
+    pub root_key: i64,
+    pub rel: String,
+    pub kind: MediaKind,
+    pub size: u64,
+    pub modified: Option<f64>,
+    pub capture_date: Option<f64>,
+    pub pixel_width: Option<u32>,
+    pub pixel_height: Option<u32>,
+    pub orientation: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub roots: i64,
+    pub present: i64,
+    pub missing: i64,
+    pub with_metadata: i64,
+}
+
+#[cfg(test)]
+mod tests;

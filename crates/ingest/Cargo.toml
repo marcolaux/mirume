@@ -8,6 +8,13 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+mirume-core.workspace = true
+mirume-fsio.workspace = true
+unicode-normalization.workspace = true
+kamadak-exif = "0.6"
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

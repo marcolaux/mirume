@@ -129,6 +129,31 @@ fn bytes(seed: u32, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Real headers where Pass B looks (EXIF in the JPEG and the RAWs, `moov`
+/// at the end of the clip), so the session reads deep into the files; random
+/// bytes elsewhere.
+fn content(name: &str, seed: u32, len: usize) -> Vec<u8> {
+    use mirume_ingest::fixtures;
+    let mut head = if name.ends_with(".JPG") {
+        fixtures::jpeg_with_exif("2026:01:10 09:00:00", Some("+01:00"), "Sony", "ILCE-7M3", 6000, 4000, 6)
+    } else if name.ends_with(".ARW") || name.ends_with(".dng") {
+        fixtures::tiff_with_exif("2026:01:10 09:00:01", "Sony", "ILCE-7M3", b"II*\0")
+    } else if name.ends_with(".RW2") {
+        fixtures::tiff_with_exif("2026:02:01 12:00:00", "Panasonic", "DC-S9", b"IIU\0")
+    } else if name.ends_with(".MP4") || name.ends_with(".mov") {
+        fixtures::quicktime(1_768_000_000, 6000, 600, 3840, 2160, b"hvc1", true)
+    } else {
+        Vec::new()
+    };
+    if len == 0 {
+        return Vec::new();
+    }
+    head.truncate(len);
+    let rest = bytes(seed, len - head.len());
+    head.extend(rest);
+    head
+}
+
 fn build_fixture(root: &Path) -> PathBuf {
     let files: &[(&str, usize)] = &[
         ("2026/01 Winter/IMG_0001.JPG", 40_000),
@@ -149,7 +174,7 @@ fn build_fixture(root: &Path) -> PathBuf {
     for (i, (name, len)) in files.iter().enumerate() {
         let path = root.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, bytes(i as u32 + 1, *len)).unwrap();
+        std::fs::write(&path, content(name, i as u32 + 1, *len)).unwrap();
         let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_760_000_000 + 3_600 * i as u64);
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
     }
@@ -167,6 +192,14 @@ fn build_fixture(root: &Path) -> PathBuf {
 
 #[test]
 fn a_full_session_leaves_every_source_file_untouched() {
+    // Once with the library in memory, once with it on disk next to the
+    // fixture (the case where a stray write would land closest).
+    for on_disk in [false, true] {
+        full_session(on_disk);
+    }
+}
+
+fn full_session(on_disk: bool) {
     let dir = tempfile::tempdir().unwrap();
     // Canonical, so /var and /private/var do not differ in what the runner sees.
     let root = dir.path().canonicalize().unwrap().join("Library");
@@ -182,16 +215,27 @@ fn a_full_session_leaves_every_source_file_untouched() {
     let script = SESSION.replace("{root}", root.to_str().unwrap()).replace("{sub}", sub.to_str().unwrap());
     let script_path = dir.path().join("session.txt");
     std::fs::write(&script_path, script).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_mirume-cli")).arg("run").arg(&script_path).output().unwrap();
+    let library = dir.path().canonicalize().unwrap().join("own/library.sqlite");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mirume-cli"));
+    cmd.arg("run");
+    if on_disk {
+        cmd.arg("--library").arg(&library);
+    }
+    let out = cmd.arg(&script_path).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "session failed:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
 
-    // The session really read the library: the first scan found every media item.
+    // The session really read the library: the first scan found every media
+    // item and read the metadata of each, the rescan read none again.
     let scans: Vec<serde_like::Scan> = stdout.lines().filter_map(serde_like::scan).collect();
     assert_eq!(scans.len(), 3, "{stdout}");
     assert_eq!(scans[0].items, 8, "{stdout}");
     assert_eq!(scans[0].sidecars, 2, "{stdout}");
+    assert_eq!(scans[0].metadata_read, 8, "{stdout}");
+    assert!(scans[0].bytes_read > 100_000, "{stdout}");
+    assert_eq!(scans[1].metadata_read, 0, "{stdout}");
     assert_eq!(scans[2].items, 4, "{stdout}");
+    assert_eq!(library.exists(), on_disk);
 
     let after = snapshot(&root);
     let changed: Vec<_> = before
@@ -200,7 +244,7 @@ fn a_full_session_leaves_every_source_file_untouched() {
         .map(|(p, s)| format!("{}: {s:?} -> {:?}", p.display(), after.get(p)))
         .chain(after.keys().filter(|p| !before.contains_key(*p)).map(|p| format!("new: {}", p.display())))
         .collect();
-    assert!(changed.is_empty(), "the session changed the library:\n{}", changed.join("\n"));
+    assert!(changed.is_empty(), "the session changed the library (on disk: {on_disk}):\n{}", changed.join("\n"));
 }
 
 /// Minimal parsing of the runner's scan lines, without a JSON dependency in
@@ -209,13 +253,20 @@ mod serde_like {
     pub struct Scan {
         pub items: u64,
         pub sidecars: u64,
+        pub metadata_read: u64,
+        pub bytes_read: u64,
     }
 
     pub fn scan(line: &str) -> Option<Scan> {
         if !line.contains(r#""command":"library.scan""#) {
             return None;
         }
-        Some(Scan { items: field(line, "items")?, sidecars: field(line, "sidecars")? })
+        Some(Scan {
+            items: field(line, "items")?,
+            sidecars: field(line, "sidecars")?,
+            metadata_read: field(line, "metadata_read")?,
+            bytes_read: field(line, "bytes_read")?,
+        })
     }
 
     fn field(line: &str, name: &str) -> Option<u64> {
