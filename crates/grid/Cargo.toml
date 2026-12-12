@@ -1,13 +1,45 @@
 [package]
 name = "mirume-grid"
-description = "The thumbnail grid renderer (wgpu)."
+description = "The thumbnail grid: layout, selection and keyboard navigation (pure logic), and a wgpu renderer with a GPU thumbnail cache fed by loader threads."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# libjpeg-turbo through pkg-config: 25–35 % faster than zune-jpeg and scales
+# in the DCT. Needs the system library, so it is off by default (CI and the
+# Windows/Linux cross checks build without it).
+turbojpeg = ["dep:turbojpeg"]
+
 [dependencies]
+mirume-core.workspace = true
+mirume-gpu.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+# The thumbnail cache file is read only; the `links = "sqlite3"` rule means
+# this must be the same rusqlite as the db crate's.
+rusqlite = { version = "0.44", features = ["bundled"] }
+zune-jpeg = "0.5"
+zune-core = "0.5"
+fast_image_resize = "6"
+turbojpeg = { version = "1.5", default-features = false, features = ["pkg-config"], optional = true }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+tempfile.workspace = true
+winit.workspace = true
+pollster.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2.workspace = true
+objc2-app-kit.workspace = true
+
+[[example]]
+name = "grid_host"
+path = "examples/grid_host/main.rs"
 
 [lints]
 workspace = true

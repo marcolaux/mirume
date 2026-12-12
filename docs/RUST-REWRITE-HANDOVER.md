@@ -36,6 +36,7 @@ The detail lives in:
   - `build/spike-target`: the shared Cargo target. Each spike's `.cargo/config.toml` points there.
   - `build/spike-results/<spike>`: result files and screenshots.
   - `build/grid-library`: the 15 GB synthetic library.
+  - `build/grid-results`: the M1 grid benchmark binary and logs.
   - `build/m1-tree`: a 300,000-file synthetic folder tree (1.8 GB) for the
     scan benchmark; `build/m1-*` holds its libraries and results.
 
@@ -326,9 +327,38 @@ way, so more runs are needed before tuning it.
 
 ### The grid
 
-Being grown from `spikes/grid` into `crates/grid` (wgpu 30, a `ThumbnailSource`
-trait, the slot-size hitch fix); its state and numbers go in
-`crates/grid/README.md` and here when it lands.
+Built and tested in `crates/grid` (wgpu 30; details and full tables in
+`crates/grid/README.md`):
+- **`GridModel`** (pure Rust, no GPU): day sections, filmstrip mode, sticky
+  centre anchor, hit-testing, single/range/toggle `Selection` (remaps across
+  scan re-deliveries), keyboard `Nav`, and immutable `View` publishing.
+- **`GridRenderer` / `GridLayer`** (`mirume_gpu::Layer`): one instanced draw
+  into the `Rgba16Float` surface, `ThumbnailSource` trait (`SqliteThumbnails`
+  read-only + `MemoryThumbnails`), and a single 256 MB texture array of
+  512 × 512 pages cut per size class (512 / 256 / 128 px) with 0.8× hysteresis
+  so crossing size classes never reallocates the texture array and keeps old
+  thumbnails drawable while sharp ones load.
+- **Checked here:** 37 unit tests + 1 headless GPU render integration test
+  (`tests/render.rs`) and `clippy --all-targets -D warnings` clean under both
+  default (`zune-jpeg`) and `--features turbojpeg`.
+- **Benchmarks (M2 Max, 120 Hz 2×, 301,000 items, load avg 5.4–18.4; Mac-only):**
+  - **Scroll 30 screens/s:** 119.7–120.0 fps, 0.0% placeholders, 0–1 late frames.
+  - **12 random jumps:** median screen full **16.6–17.0 ms** with `turbojpeg`
+    (passes the ≤17 ms bar; `zune` is 24.1 ms, so shipping builds should enable
+    `turbojpeg`).
+  - **Main-thread work (`model` p99):** ≤0.031 ms across every interactive
+    phase (bar: ≤0.1 ms). `set_items` on 300k items: 0.30–0.79 ms.
+  - **Sticky anchor:** 0.00 pt middle-item drift across zoom, class crossings,
+    size drag, width resize, scan ticks and filmstrip drag.
+  - **Slot-size hitch fix (`pages` vs spike's `rebuild`):** zoom across 96–320 pt
+    drops from 1 late frame (17.0–17.3 ms) and 34–35% placeholders to **0 late
+    frames** (9.1–10.7 ms) and 7–9% placeholders; continuous 50 ↔ 150 pt drag
+    drops placeholders from 5.7–6.0% to **0.0%** and worst present gap from
+    46.7 ms to 17.6–21.7 ms. (Light-load 2–8 screens/s scrolls still saw single
+    missed refreshes at ~15.5–15.8 ms under load, matching M0; `prepare` p99
+    was ≤0.60 ms.)
+  - **Still open for app integration:** drawing date header text labels (the
+    grid provides header rects/day info) and embedding `GridLayer` in the app.
 
 ## Spikes done (M2 Max, macOS 27.2)
 
@@ -423,8 +453,9 @@ Run commands are in each spike's README.
      Local Laplacian; a better downsampling filter for the fit-view mips;
      eps and radius defaults (they need real photographs: ask first);
      pipeline-compile stutter and CPU/GPU parity.
-   - **Grid:** the slot-size hitch (keep each size's array, switch with
-     hysteresis); date headers and badges.
+   - **Grid:** date header text labels and badges (drawn by chrome/app over the
+     grid's header rects); the slot-size hitch is fixed in `crates/grid` via
+     the 512² paged cache with hysteresis.
    - **Surface-host retest** with only the built-in display: EDR headroom
      above 1.0. (M0's benches read a potential of 16 on the built-in XDR, but
      a current value of 1.0 because the test pattern is SDR.)
