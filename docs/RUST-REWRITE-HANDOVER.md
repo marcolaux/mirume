@@ -1,22 +1,23 @@
-# Rust rewrite: handover (2026-12-12)
+# Rust rewrite: handover (2026-12-13)
 
 This is where the Rust rewrite stands and how to pick it up. The research, the
 spikes and the toolkit comparison are done. **Milestone 0 is built and
 committed** (`ad24055`): the Cargo workspace, CI, the read-only test, the
 command registry and headless runner, and the egui shell with the photo on its
 own render thread. It waits for the owner's Mac-feel go/no-go (the checklist
-is below). **Milestone 1's engine is under way** (section "Milestone 1"):
-fast listing, metadata, the library database and the grid crate. **LightCraft
-is judged** (`docs/rust-research/10-lightcraft.md`): vendor named parts, do
-not depend on it. That is the owner's call.
+is below). **Milestone 1's engine is halfway built and committed**
+(`2780131`, `de6f82a`): fast listing, metadata, the library database and the
+300,000-thumbnail grid crate. **LightCraft is judged**
+(`docs/rust-research/10-lightcraft.md`): vendor named parts, do not depend on
+it. That is the owner's call.
 
 **The plan is [`docs/RUST-REWRITE-PLAN.md`](RUST-REWRITE-PLAN.md)**: decisions re-evaluated after the
 toolkit comparison, the architecture, design rules and milestones M0–M5.
 
 The detail lives in:
 - [`docs/rust-research/README.md`](rust-research/README.md): the recommended stack, the owner decisions and a summary of every spike.
-- The nine area reports next to it.
-- Each spike's `README.md`.
+- The ten area reports next to it (including `10-lightcraft.md`).
+- Each spike's `README.md` and [`crates/grid/README.md`](../crates/grid/README.md).
 
 ## Where things are
 
@@ -24,11 +25,20 @@ The detail lives in:
   `/Users/marco/Projects/mirume-rust`. The main checkout at
   `/Users/marco/Projects/mirume` stays on `main`, because other sessions share
   it. Work on the rewrite only in this worktree.
-- **Committed on 2026-12-12:** `00b6c8b` (research, spikes, plan, first
-  handover) and `ad24055` (milestone 0). Milestone 1 commits follow. Commit
-  with the CLAUDE.md form `git add <paths> && git commit -m "…" -- <paths>`.
+- **Committed on `rust-rewrite`:**
+  - `00b6c8b`: research, spikes, plan, first handover
+  - `ad24055`: milestone 0 (workspace, CI, read-only test, commands, egui shell)
+  - `2780131`: milestone 1 part 1 (fast listing, Pass A/B ingest, library DB, session, CLI `scan`; LightCraft judged)
+  - `de6f82a`: milestone 1 part 2 (`crates/grid` with paged 512² GPU cache, 38 tests, 301k-item benchmarks)
+
+  Commit with the CLAUDE.md form `git add <paths> && git commit -m "…" -- <paths>`.
   Nothing is pushed: the first CI run on GitHub needs a push, which the user
   must approve.
+- **Quick commands** (run from `/Users/marco/Projects/mirume-rust`):
+  - Workspace tests: `export PATH="$HOME/.cargo/bin:$PATH" && cargo test --workspace`
+  - M0 preview app (already bundled): `open "build/Mirume Rust Preview.app"` (rebuild: `scripts/rust/bundle-mac.sh`)
+  - M1 grid host (301k synthetic items, `turbojpeg`): `build/grid-results/grid_host-turbo --library build/grid-library --decoder turbo`
+  - M1 read-only scan benchmark: `build/target/release/mirume-cli scan <folder> --library build/m1-test/library.sqlite --repeat 2`
 - **Build output and results** all live under `build/`, which is git-ignored:
   - `build/target`: the workspace's Cargo target (`.cargo/config.toml`).
   - `build/m0-results`: the M0 benchmark logs.
@@ -430,20 +440,51 @@ Run commands are in each spike's README.
   on the same panel, with the same external monitor attached.
 - **A tagged clip is not an encoded clip.** ffmpeg's `-color_trc smpte2084`
   only labels the stream. A real PQ test needs `zscale`.
+- **Guard GUI benchmarks with a per-run timeout.** On macOS, a `PresentMode::Fifo`
+  winit/wgpu benchmark window can sleep at 0% CPU indefinitely if the display
+  sleeps or the window is occluded (`grid_host` hung for 17 min on run 3 of 5
+  until re-run with a 120 s timeout).
 
 ## Next steps, in order
 
-1. **The owner's M0 go/no-go** on the Mac feel (checklist above).
-2. **The owner's LightCraft call:** vendor the named parts as M4 needs them
-   (recommended), or ignore it.
-3. **Finish M1:** the NAS listing run (needs a folder named by the owner),
-   `media` thumbnails into the store the grid reads, `viewer`, then the app
-   integration (library file, grid in the window, background scan).
-4. **Push** for the first CI run on GitHub, when the owner approves.
-5. **Frame pacing under load:** try wgpu 31 with a patched egui-wgpu, and
+### Waiting on the owner
+1. **M0 Mac-feel go/no-go** (`open "build/Mirume Rust Preview.app"`, 9-point
+   checklist above). Go keeps egui; no-go hands the same engine crates to GPUI.
+2. **LightCraft call** (`docs/rust-research/10-lightcraft.md`): vendor named
+   parts as M4 needs them (recommended), or ignore it.
+3. **NAS folder name** for the M1 NAS listing check (read-only, sandboxed,
+   numbers-only; pass bar ≤2× the 0.45 s spike for 8,072 files cold).
+4. **Push approval** for the first GitHub Actions CI run across macOS, Windows
+   and Linux (cross-checking Windows/Linux locally stops at bundled SQLite's C
+   compiler, so CI is what verifies those builds).
+
+### Ready to build next (finish M1)
+5. **`crates/media` (thumbnail extraction & store):** extract thumbnails from
+   embedded RAW previews, JPEGs/HEIFs and video frames into a second SQLite
+   file (`thumbs.sqlite`, matching `mirume_grid::SqliteThumbnails`:
+   `thumbnail(file_id INTEGER PRIMARY KEY, data BLOB NOT NULL)`), gated by
+   `WriteGate` and fed by the per-volume scheduler. Extend `cli/tests/read_only.rs`
+   to run thumbnail generation against the fixture and verify originals stay
+   byte-identical.
+6. **`crates/viewer` (embedded preview on the float surface):** implement
+   `mirume_gpu::Layer` to display an item's embedded preview (or JPEG) on the
+   `Rgba16Float` surface with aspect fit/zoom and neighbouring-image prefetch.
+   Pass bar: first preview ≤100 ms after a key press.
+7. **App integration (`crates/app`, `crates/ui`, `crates/session`):**
+   - Persist `library.sqlite` and `thumbs.sqlite` under Application Support
+     (only allowed root in `WriteGate`).
+   - Run scans and thumbnail generation off the main thread with progress and
+     live updates via `db`'s post-commit change feed.
+   - Embed `GridLayer` (plus date header text labels / badges in egui over
+     `GridModel`'s header rects) and `ViewerLayer` in the window.
+   - Enable `mirume-grid/turbojpeg` in macOS release builds (keeps jump fill
+     ≤17 ms; keep `zune` default for zero-dep CI).
+
+### Later / conditional
+8. **Frame pacing under load:** try wgpu 31 with a patched egui-wgpu, and
    compare with `m0-bench.py pacing --diag` on the same loaded machine. Only
    if the owner finds the M0 shell stutters in use.
-6. **Spike follow-ups** that fold into M1–M4:
+9. **Spike follow-ups** that fold into M1–M4:
    - **RAW:** rerun the four-engine comparison on the S9 card (762 files) when
      it is mounted; DNG profiles (wanted, not urgent); highlight reconstruction
      with a defined clip point; our GPU demosaic against the bar in the plan.
@@ -462,13 +503,12 @@ Run commands are in each spike's README.
 
 ## Leftovers
 
-`SAFE-TO-DELETE.txt` at the worktree root lists 16 paths, about 34.2 GB in all:
-- `build/spike-target`
-- `build/spike-results` and five superseded quality folders inside it
-- `build/grid-library`
-- `build/video-clips` (514 MB of synthetic clips)
-- `build/target`, `build/m0-library`, `build/m0-results` and `build/Mirume Rust Preview.app` (M0)
-- three scratchpad items under `/private/tmp`, one of them the RAW path list
+`SAFE-TO-DELETE.txt` at the worktree root lists 39 paths, about 43.6 GB in all:
+- `build/spike-target`, `build/spike-results` (plus five superseded edit quality folders), `build/grid-library`, `build/video-clips` (spikes)
+- `build/target`, `build/m0-library`, `build/m0-results`, `build/Mirume Rust Preview.app` (M0)
+- `build/lightcraft`, `build/lightcraft-target`, `build/lightcraft-results`, `build/lightcraft-*.log` (LightCraft evaluation)
+- `build/grid-results`, `build/m1-tree`, `build/m1-bench`, `build/m1-results`, `build/m1-exp*`, `build/m1-final*` (M1 benchmarks)
+- scratchpad files under `/private/tmp` (RAW path list, synthetic trees, LightCraft helper scripts)
 
 Homebrew's `libraw` (0.22.3) was installed for the RAW spike. Remove it with `brew uninstall libraw` if it is no longer wanted.
 
