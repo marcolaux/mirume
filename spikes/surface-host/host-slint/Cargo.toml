@@ -1,0 +1,23 @@
+[package]
+name = "host-slint"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+probe-engine = { path = "../probe-engine" }
+# Pinned: `unstable-winit-030` is exempt from semver, so the exact version matters.
+# No `unstable-wgpu-*`: the engine keeps its own wgpu 31 device and Slint draws
+# with its own renderer (Skia on Metal by default, FemtoVG on OpenGL as an option).
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-skia",
+    "unstable-winit-030",
+] }
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-quartz-core = "0.3"

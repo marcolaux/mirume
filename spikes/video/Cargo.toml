@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["video-engine", "video-host"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[profile.release]
+debug = 1

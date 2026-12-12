@@ -1,0 +1,12 @@
+[package]
+name = "edit-engine"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+wgpu = "31"
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }

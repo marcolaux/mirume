@@ -1,0 +1,11 @@
+[package]
+name = "scanbench-rs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+debug = 1

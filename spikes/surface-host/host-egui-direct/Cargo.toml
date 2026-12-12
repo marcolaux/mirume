@@ -1,0 +1,31 @@
+[package]
+name = "host-egui-direct"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Variant of host-egui with no compositor tricks: one window, one swapchain we
+# own (Rgba16Float, extended linear sRGB), one wgpu device. The photo is drawn
+# first; egui's chrome is rendered into an 8-bit offscreen texture only when it
+# changes and composited over the photo every frame.
+#
+# egui-wgpu 0.38 is on wgpu 30, so this host uses wgpu 30 for everything
+# (the engine spikes are on wgpu 31).
+
+[dependencies]
+probe-engine = { path = "../probe-engine" }
+egui = { version = "=0.38.0", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "=0.38.0", default-features = false }
+egui-wgpu = { version = "=0.38.0", default-features = false, features = ["macos-window-resize-jitter-fix"] }  # = wgpu/metal
+winit = "0.30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+
+# Its own workspace; see ../Cargo.toml.
+[workspace]
+
+[profile.release]
+debug = 1

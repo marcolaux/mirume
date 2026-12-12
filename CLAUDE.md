@@ -63,6 +63,8 @@ Message `mirume-48` for anything crossing a module boundary, and before changing
 
 ## Where to start
 
+Rust rewrite (this branch, `rust-rewrite`): read `docs/RUST-REWRITE-HANDOVER.md` — where the research and spikes stand, the NAS and testing rules, lessons learned, and next steps.
+
 Building the app: read `docs/APP-BRIEF.md` — current state, verified API signatures, settled design decisions, and suggested build order.
 
 Shell, grid scrolling or DB speed: read `docs/SHELL-PERF-HANDOVER.md` — the sidebar crash and its rule, the 300k-file benchmark recipe, how the grid keeps its place, and the ranked open work (filmstrip rebuild first).

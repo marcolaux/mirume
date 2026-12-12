@@ -1,0 +1,21 @@
+[package]
+name = "host-egui"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+probe-engine = { path = "../probe-engine" }
+# eframe 0.38 renders with its own wgpu 30 device; the engine keeps wgpu 31.
+eframe = { version = "=0.38.0", default-features = false, features = ["wgpu", "default_fonts"] }
+objc2 = "0.6"
+raw-window-handle = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-quartz-core = "0.3"
+
+# Its own workspace; see ../Cargo.toml.
+[workspace]
+
+[profile.release]
+debug = 1

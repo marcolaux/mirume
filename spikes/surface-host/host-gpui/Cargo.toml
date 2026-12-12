@@ -1,0 +1,22 @@
+[package]
+name = "host-gpui"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+probe-engine = { path = "../probe-engine" }
+# The standalone zed-industries/gpui release. `gpui` is the toolkit itself;
+# `gpui_platform` picks the backend (gpui_platform_macos here) and is what
+# upstream's own examples start the app with.
+gpui = "=0.3.0"
+# Without `font-kit` the macOS backend has no text system and draws no text at
+# all, saying so only through `log`.
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+# GPUI only exposes its own NSView (and through it the NSWindow) this way.
+raw-window-handle = "0.6"
+# GPUI reports its problems through `log`; main.rs prints warnings to stderr.
+log = "0.4"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"

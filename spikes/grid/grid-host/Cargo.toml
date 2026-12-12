@@ -1,0 +1,16 @@
+[package]
+name = "grid-host"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+grid-engine = { path = "../grid-engine" }
+probe-engine = { path = "../../surface-host/probe-engine" }
+wgpu = "31"
+pollster = "0.4"
+winit = "0.30"
+rusqlite.workspace = true
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"

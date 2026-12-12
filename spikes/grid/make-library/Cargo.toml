@@ -1,0 +1,9 @@
+[package]
+name = "make-library"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+turbojpeg.workspace = true

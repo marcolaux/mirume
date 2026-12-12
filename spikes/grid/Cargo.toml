@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["make-library", "grid-engine", "grid-host"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+turbojpeg = { version = "1.5", default-features = false, features = ["pkg-config"] }
+
+[profile.release]
+debug = 1

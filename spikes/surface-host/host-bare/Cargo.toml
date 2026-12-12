@@ -1,0 +1,12 @@
+[package]
+name = "host-bare"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+probe-engine = { path = "../probe-engine" }
+winit = "0.30"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
