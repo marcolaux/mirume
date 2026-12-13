@@ -49,6 +49,14 @@ const VERIFIED_TABLES: &[&str] = &[
     "log_detection",
     "camera_log_override",
     "export_folder",
+    "immich_account",
+    "immich_path_mapping",
+    "immich_library",
+    "immich_asset",
+    "immich_album",
+    "immich_album_asset",
+    "immich_source",
+    "published_render",
 ];
 
 /// Inspects `path` read-only and, if it is an un-upgraded Swift-era GRDB
@@ -117,9 +125,11 @@ pub fn upgrade_if_needed(path: &Path, gate: &WriteGate) -> Result<Option<Upgrade
         "CREATE TABLE IF NOT EXISTS mirume_migrations (identifier TEXT PRIMARY KEY NOT NULL, applied_at DOUBLE NOT NULL)",
     )?;
     schema::v2_compat(&tx)?;
+    schema::v3_immich(&tx)?;
     let t = crate::now();
     tx.execute("INSERT OR IGNORE INTO mirume_migrations (identifier, applied_at) VALUES ('rust.v1.browse', ?1)", [t])?;
     tx.execute("INSERT OR IGNORE INTO mirume_migrations (identifier, applied_at) VALUES ('rust.v2.compat', ?1)", [t])?;
+    tx.execute("INSERT OR IGNORE INTO mirume_migrations (identifier, applied_at) VALUES ('rust.v3.immich', ?1)", [t])?;
     tx.execute(
         "INSERT OR IGNORE INTO grdb_migrations (identifier) VALUES (?1)",
         [schema::RUST_CUTOVER_SENTINEL],

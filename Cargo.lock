@@ -2258,6 +2258,7 @@ version = "0.0.0"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
+ "mirume-fsio",
  "mirume-gpu",
  "mirume-media",
  "naga",
@@ -2270,6 +2271,7 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
+ "tempfile",
  "wgpu",
 ]
 

@@ -7,6 +7,7 @@ pub mod command;
 pub mod facts;
 pub mod media;
 pub mod path;
+pub mod smart_album;
 pub mod team;
 
 pub use command::{CommandError, CommandId, CommandSpec, Key, Outcome, Registry, Scope, Shortcut, catalog, parse_line};

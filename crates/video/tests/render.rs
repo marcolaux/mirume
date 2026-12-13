@@ -150,6 +150,7 @@ fn nv12_bt709_renders_neutral_white() {
             alignment: BitAlignment::Unorm8,
             width: w,
             height: h,
+            orientation: 1,
         },
         plane_y: vec![235u8; (w * h) as usize],
         stride_y: w,
@@ -199,6 +200,7 @@ fn p010_pq_hdr_preserves_unclipped_edr_headroom() {
             alignment: BitAlignment::Bits10Msb,
             width: w,
             height: h,
+            orientation: 1,
         },
         plane_y,
         stride_y: w * 2,
@@ -245,6 +247,7 @@ fn display_only_log_3d_lut_maps_middle_grey() {
                 alignment: BitAlignment::Unorm8,
                 width: w,
                 height: h,
+                orientation: 1,
             },
             plane_y: rgba,
             stride_y: w * 4,
@@ -341,6 +344,7 @@ fn macos_iosurface_cvpixelbuffer_imports_zero_copy() {
         alignment: BitAlignment::Bits10Msb,
         width: w as u32,
         height: h as u32,
+        orientation: 1,
     };
     let imported = importer.import_pixel_buffer(&gpu.device, pb, desc).expect("zero-copy import");
     assert!(imported.iosurface_backed, "expected IOSurface-backed zero-copy CVPixelBuffer");

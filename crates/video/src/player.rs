@@ -1,8 +1,78 @@
-//! Cross-platform video playback facade (`VideoPlayer` + `VideoFrameSource`).
+//! Cross-platform video playback facade (`VideoPlayer`, `VideoFrameSource`,
+//! and the pure-Rust `J / K / L` shuttle state machine).
 
 use std::path::Path;
 
 use mirume_media::log_color::LogProfile;
+
+/// Platform playback capabilities queried before raising shuttle speed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShuttleCapabilities {
+    /// True when the clip supports forward playback faster than `2.0×`.
+    pub can_play_fast_forward: bool,
+    /// True when the clip supports `-1.0×` reverse playback.
+    pub can_play_reverse: bool,
+    /// True when the clip supports reverse playback faster than `-1.0×`.
+    pub can_play_fast_reverse: bool,
+}
+
+impl Default for ShuttleCapabilities {
+    fn default() -> Self {
+        Self {
+            can_play_fast_forward: true,
+            can_play_reverse: true,
+            can_play_fast_reverse: true,
+        }
+    }
+}
+
+/// Output of the pure-Rust `J / K / L` shuttle state machine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShuttleAction {
+    /// Play at the given non-zero speed (`±1, ±2, ±4, ±8`).
+    SetRate(f32),
+    /// Pause and reset shuttle rate to `0.0`.
+    Pause,
+    /// Reverse playback unsupported by this media; jump backward by `delta_secs`.
+    FallbackSeekDelta(f64),
+}
+
+impl ShuttleAction {
+    /// `L` key transition:
+    /// - If paused or moving in reverse (`rate <= 0`), start at `+1.0×`.
+    /// - Otherwise double `+1 -> +2 -> +4 -> +8×`, clamping to `+2.0×` when
+    ///   `can_play_fast_forward` is false.
+    pub fn from_forward(current_rate: f32, playing: bool, caps: ShuttleCapabilities) -> Self {
+        if !playing || current_rate <= 0.0 {
+            return Self::SetRate(1.0);
+        }
+        let next = (current_rate * 2.0).min(8.0);
+        let max_rate = if caps.can_play_fast_forward { 8.0 } else { 2.0 };
+        Self::SetRate(next.min(max_rate))
+    }
+
+    /// `J` key transition:
+    /// - If paused or moving forward (`rate >= 0`), start at `-1.0×` when
+    ///   `can_play_reverse` is true, or fall back to a `-0.5 s` jump.
+    /// - Otherwise double `-1 -> -2 -> -4 -> -8×`, clamping to `-1.0×` when
+    ///   `can_play_fast_reverse` is false.
+    pub fn from_reverse(current_rate: f32, playing: bool, caps: ShuttleCapabilities) -> Self {
+        if !caps.can_play_reverse {
+            return Self::FallbackSeekDelta(-0.5);
+        }
+        if !playing || current_rate >= 0.0 {
+            return Self::SetRate(-1.0);
+        }
+        let next = (current_rate * 2.0).max(-8.0);
+        let min_rate = if caps.can_play_fast_reverse { -8.0 } else { -1.0 };
+        Self::SetRate(next.max(min_rate))
+    }
+
+    /// `K` key transition: pause and reset shuttle rate to `0.0`.
+    pub fn from_pause() -> Self {
+        Self::Pause
+    }
+}
 
 /// Snapshot of video transport state for UI chrome and viewer HUD.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -12,6 +82,8 @@ pub struct VideoTransportState {
     pub duration_secs: f64,
     pub muted: bool,
     pub log_profile: Option<LogProfile>,
+    pub shuttle_rate: f32,
+    pub reached_end: bool,
 }
 
 /// Thread-safe frame puller passed to the GPU render thread.
@@ -69,6 +141,35 @@ impl VideoPlayer {
         }
     }
 
+    /// Upright presentation dimensions `(width, height)` after `preferredTransform`.
+    pub fn display_dimensions(&self) -> Option<(u32, u32)> {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac.display_dimensions()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// Alias for [`Self::display_dimensions`].
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        self.display_dimensions()
+    }
+
+    /// Track EXIF orientation `1..=8` derived from `preferredTransform`.
+    pub fn orientation(&self) -> u16 {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac.orientation()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            1
+        }
+    }
+
     pub fn play(&mut self) {
         #[cfg(target_os = "macos")]
         self.mac.play();
@@ -98,6 +199,46 @@ impl VideoPlayer {
         }
     }
 
+    /// `L` shuttle: play at `+1×` or double forward speed (`+1 -> +2 -> +4 -> +8×`).
+    pub fn shuttle_forward(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.mac.shuttle_forward();
+    }
+
+    /// `J` shuttle: play at `-1×` or double reverse speed (`-1 -> -2 -> -4 -> -8×`),
+    /// falling back to a `-0.5 s` seek if reverse playback is unsupported.
+    pub fn shuttle_reverse(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.mac.shuttle_reverse();
+    }
+
+    /// `K` shuttle: pause and reset `shuttle_rate` to `0.0`.
+    pub fn shuttle_pause(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.mac.shuttle_pause();
+    }
+
+    /// Current shuttle rate (`0.0` when paused, `±1, ±2, ±4, ±8` while playing/shuttling).
+    pub fn shuttle_rate(&self) -> f32 {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac.shuttle_rate()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0.0
+        }
+    }
+
+    /// `<` / `>` single-frame step (pauses, clears EOF, uses `stepByCount` or
+    /// nominal-FPS seek fallback).
+    pub fn step_frames(&mut self, count: i32) {
+        #[cfg(target_os = "macos")]
+        self.mac.step_frames(count);
+        #[cfg(not(target_os = "macos"))]
+        let _ = count;
+    }
+
     pub fn seek_secs(&mut self, secs: f64) {
         #[cfg(target_os = "macos")]
         self.mac.seek_secs(secs);
@@ -124,9 +265,14 @@ impl VideoPlayer {
 
     pub fn state(&self) -> VideoTransportState {
         #[cfg(target_os = "macos")]
-        let (position_secs, duration_secs) = (self.mac.current_time_secs(), self.mac.duration_secs());
+        let (position_secs, duration_secs, shuttle_rate, reached_end) = (
+            self.mac.current_time_secs(),
+            self.mac.duration_secs(),
+            self.mac.shuttle_rate(),
+            self.mac.reached_end(),
+        );
         #[cfg(not(target_os = "macos"))]
-        let (position_secs, duration_secs) = (0.0, 0.0);
+        let (position_secs, duration_secs, shuttle_rate, reached_end) = (0.0, 0.0, 0.0, false);
 
         VideoTransportState {
             playing: self.is_playing(),
@@ -134,6 +280,8 @@ impl VideoPlayer {
             duration_secs,
             muted: self.muted,
             log_profile: self.log_profile,
+            shuttle_rate,
+            reached_end,
         }
     }
 }

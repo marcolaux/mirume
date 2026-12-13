@@ -13,10 +13,28 @@
 //!
 //! The schema mirrors the Swift library (see [`schema`]).
 
+pub mod capture_one;
+pub mod duplicates;
+pub mod immich;
+pub mod project;
+pub mod relink;
 pub mod schema;
+pub mod smart_album;
 pub mod team;
 pub mod upgrade;
 
+pub use capture_one::{
+    CaptureOneCatalogImporter, CaptureOneImportOptions, CaptureOneImportReport, CaptureOneInspection,
+    CaptureOneMappingPreview, CatalogAlbum, CatalogGroup, CatalogRoot, CatalogSmartAlbum,
+};
+pub use duplicates::{DuplicateFile, DuplicateGroup};
+pub use immich::{
+    ImmichAccountRecord, ImmichAlbumRecord, ImmichAssetRecord, ImmichLibraryRecord, ImmichPathMappingRecord,
+    ImmichSourceRecord, PublishedRenderRecord,
+};
+pub use project::{CanvasItemRecord, ProjectCollectionRecord, ProjectDocument, ProjectLockHolder, ProjectRootRecord};
+pub use relink::{RelinkAssessment, RelinkEvidence, RelinkMatch, RelinkReport};
+pub use smart_album::{CompiledSql, SmartAlbumSqlCompiler};
 pub use team::{TeamApplyReport, TeamMembership, TeamRootMappedBy, TeamRootState};
 pub use upgrade::UpgradeReport;
 
@@ -890,20 +908,25 @@ impl Library {
     }
 
     pub fn create_edit_style(&self, name: &str, kind: &str, recipe: &[u8]) -> Result<EditStyleRecord> {
+        self.create_edit_style_typed(name, EditStyleKind::normalize(kind), recipe)
+    }
+
+    pub fn create_edit_style_typed(&self, name: &str, kind: EditStyleKind, recipe: &[u8]) -> Result<EditStyleRecord> {
         let id = new_id();
         let created_at = now();
+        let kind_str = kind.as_str();
         self.write(|tx| {
             let sort_index: i64 =
                 tx.query_row("SELECT COALESCE(MAX(sort_index) + 1, 0) FROM edit_style", [], |r| r.get(0))?;
             tx.execute(
                 "INSERT INTO edit_style (id, name, kind, recipe, sort_index, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, name, kind, recipe, sort_index, created_at],
+                params![id, name, kind_str, recipe, sort_index, created_at],
             )?;
             Ok(EditStyleRecord {
                 id,
                 name: name.to_owned(),
-                kind: kind.to_owned(),
+                kind: kind_str.to_owned(),
                 recipe: recipe.to_vec(),
                 sort_index,
                 created_at,
@@ -1061,6 +1084,201 @@ impl Library {
         })
     }
 
+    // ---- Log detection & per-camera log overrides ----
+
+    /// Stores a clip's log detection (user choice or automatic). Always overwrites.
+    pub fn set_log_detection(
+        &self,
+        file_key: i64,
+        profile: Option<&str>,
+        confidence: i64,
+        origin: &str,
+    ) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO log_detection (file_key, profile, confidence, origin, detected_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(file_key) DO UPDATE SET
+                     profile = excluded.profile,
+                     confidence = excluded.confidence,
+                     origin = excluded.origin,
+                     detected_at = excluded.detected_at",
+                params![file_key, profile, confidence, origin, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Stores an automatic log detection result without overwriting any user
+    /// choice (`origin IN ('userPerClip', 'userPerCameraModel')`).
+    pub fn record_auto_log_detection(
+        &self,
+        file_key: i64,
+        profile: Option<&str>,
+        confidence: i64,
+        origin: &str,
+    ) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO log_detection (file_key, profile, confidence, origin, detected_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(file_key) DO UPDATE SET
+                     profile = excluded.profile,
+                     confidence = excluded.confidence,
+                     origin = excluded.origin,
+                     detected_at = excluded.detected_at
+                 WHERE log_detection.origin NOT IN ('userPerClip', 'userPerCameraModel')",
+                params![file_key, profile, confidence, origin, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn log_detection(&self, file_key: i64) -> Result<Option<LogDetectionRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT file_key, profile, confidence, origin, detected_at FROM log_detection WHERE file_key = ?1",
+            )?;
+            Ok(st
+                .query_row([file_key], |r| {
+                    Ok(LogDetectionRecord {
+                        file_key: r.get(0)?,
+                        profile: r.get(1)?,
+                        confidence: r.get(2)?,
+                        origin: r.get(3)?,
+                        detected_at: r.get(4)?,
+                    })
+                })
+                .optional()?)
+        })
+    }
+
+    pub fn clear_log_detection(&self, file_key: i64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM log_detection WHERE file_key = ?1", [file_key])?;
+            Ok(())
+        })
+    }
+
+    /// Sets a per-camera-model log override (`profile = None` explicitly records
+    /// "this camera body is not log", distinct from removing the override).
+    pub fn set_camera_log_override(
+        &self,
+        camera_model: &str,
+        camera_make: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO camera_log_override (camera_model, camera_make, profile, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(camera_model) DO UPDATE SET
+                     camera_make = COALESCE(excluded.camera_make, camera_log_override.camera_make),
+                     profile = excluded.profile,
+                     updated_at = excluded.updated_at",
+                params![camera_model, camera_make, profile, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn camera_log_overrides(&self) -> Result<Vec<CameraLogOverrideRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT camera_model, camera_make, profile, updated_at
+                 FROM camera_log_override ORDER BY camera_model COLLATE NOCASE",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(CameraLogOverrideRecord {
+                        camera_model: r.get(0)?,
+                        camera_make: r.get(1)?,
+                        profile: r.get(2)?,
+                        updated_at: r.get(3)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn clear_camera_log_override(&self, camera_model: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM camera_log_override WHERE camera_model = ?1", [camera_model])?;
+            Ok(())
+        })
+    }
+
+    // ---- Export folders ----
+
+    /// Registers an export subfolder under `root_key` so scans skip it and
+    /// exports never re-enter the library as source media.
+    pub fn register_export_folder(&self, root_key: i64, relative_path: &str) -> Result<ExportFolderRecord> {
+        let rel = relative_path.replace('\\', "/").trim_matches('/').to_owned();
+        if rel.is_empty() {
+            return Err(DbError::Refused("export folder relative path cannot be empty".into()));
+        }
+        let created_at = now();
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO export_folder (root_key, relative_path, created_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(root_key, relative_path) DO NOTHING",
+                params![root_key, rel, created_at],
+            )?;
+            let stored_at: f64 = tx.query_row(
+                "SELECT created_at FROM export_folder WHERE root_key = ?1 AND relative_path = ?2",
+                params![root_key, rel],
+                |r| r.get(0),
+            )?;
+            Ok(ExportFolderRecord { root_key, relative_path: rel, created_at: stored_at })
+        })
+    }
+
+    pub fn unregister_export_folder(&self, root_key: i64, relative_path: &str) -> Result<bool> {
+        let rel = relative_path.replace('\\', "/").trim_matches('/').to_owned();
+        self.write(|tx| {
+            Ok(tx.execute(
+                "DELETE FROM export_folder WHERE root_key = ?1 AND relative_path = ?2",
+                params![root_key, rel],
+            )? > 0)
+        })
+    }
+
+    pub fn export_folders(&self) -> Result<Vec<ExportFolderRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT root_key, relative_path, created_at FROM export_folder ORDER BY root_key, relative_path",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(ExportFolderRecord {
+                        root_key: r.get(0)?,
+                        relative_path: r.get(1)?,
+                        created_at: r.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn export_folder_paths(&self) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT r.path, e.relative_path FROM export_folder e JOIN root r ON r.key = e.root_key
+                 ORDER BY r.path, e.relative_path",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    let base: String = r.get(0)?;
+                    let rel: String = r.get(1)?;
+                    Ok(format!("{}/{}", base.trim_end_matches('/'), rel.trim_start_matches('/')))
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn compat_counts(&self) -> Result<CompatCounts> {
         self.read(|c| {
             Ok(c.query_row(
@@ -1119,33 +1337,36 @@ impl Library {
                  WHERE f.missing_since IS NULL
                  ORDER BY f.modification_date, f.filename_lower, f.key",
             )?;
-            let rows = st
-                .query_map([], |r| {
-                    let kind: String = r.get(3)?;
-                    let rating: Option<i64> = r.get(10)?;
-                    Ok(GridRow {
-                        key: r.get(0)?,
-                        root_key: r.get(1)?,
-                        rel: r.get(2)?,
-                        kind: kind_from_text(&kind).unwrap_or(MediaKind::Image),
-                        size: r.get::<_, i64>(4)? as u64,
-                        modified: r.get(5)?,
-                        capture_date: r.get(6)?,
-                        pixel_width: r.get(7)?,
-                        pixel_height: r.get(8)?,
-                        orientation: r.get(9)?,
-                        rating: rating.and_then(|v| (1..=5).contains(&v).then_some(v as u8)),
-                        is_rejected: r.get(11)?,
-                        label: r.get(12)?,
-                        camera_make: r.get(13)?,
-                        camera_model: r.get(14)?,
-                        has_edit: r.get(15)?,
-                        has_note: r.get(16)?,
-                        is_binned: r.get(17)?,
-                        duration_seconds: r.get(18)?,
-                    })
-                })?
-                .collect::<std::result::Result<_, _>>()?;
+            let rows = st.query_map([], grid_row_from_row)?.collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Every missing file (`missing_since IS NOT NULL`), using the same
+    /// enriched [`GridRow`] projection as [`Self::grid_rows`].
+    pub fn missing_rows(&self) -> Result<Vec<GridRow>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT f.key, f.root_key, f.relative_path, f.kind, f.size, f.modification_date,
+                        m.capture_date, m.pixel_width, m.pixel_height, m.orientation,
+                        COALESCE(r.stars, m.external_rating),
+                        COALESCE(r.is_rejected, 0),
+                        COALESCE(r.label, m.external_label),
+                        m.camera_make, m.camera_model,
+                        (e.file_key IS NOT NULL),
+                        (n.file_key IS NOT NULL),
+                        (b.file_key IS NOT NULL),
+                        m.duration_seconds
+                 FROM file f
+                 LEFT JOIN file_metadata m ON m.file_key = f.key
+                 LEFT JOIN rating r ON r.file_key = f.key
+                 LEFT JOIN file_edit e ON e.file_key = f.key
+                 LEFT JOIN file_note n ON n.file_key = f.key
+                 LEFT JOIN file_bin b ON b.file_key = f.key
+                 WHERE f.missing_since IS NOT NULL
+                 ORDER BY f.missing_since DESC, f.filename_lower, f.key",
+            )?;
+            let rows = st.query_map([], grid_row_from_row)?.collect::<std::result::Result<_, _>>()?;
             Ok(rows)
         })
     }
@@ -1397,6 +1618,54 @@ pub struct EditSnapshotRecord {
     pub created_at: f64,
 }
 
+fn grid_row_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GridRow> {
+    let kind: String = r.get(3)?;
+    let rating: Option<i64> = r.get(10)?;
+    Ok(GridRow {
+        key: r.get(0)?,
+        root_key: r.get(1)?,
+        rel: r.get(2)?,
+        kind: kind_from_text(&kind).unwrap_or(MediaKind::Image),
+        size: r.get::<_, i64>(4)? as u64,
+        modified: r.get(5)?,
+        capture_date: r.get(6)?,
+        pixel_width: r.get(7)?,
+        pixel_height: r.get(8)?,
+        orientation: r.get(9)?,
+        rating: rating.and_then(|v| (1..=5).contains(&v).then_some(v as u8)),
+        is_rejected: r.get(11)?,
+        label: r.get(12)?,
+        camera_make: r.get(13)?,
+        camera_model: r.get(14)?,
+        has_edit: r.get(15)?,
+        has_note: r.get(16)?,
+        is_binned: r.get(17)?,
+        duration_seconds: r.get(18)?,
+    })
+}
+
+/// Typed `edit_style.kind` matching SQLite `CHECK (kind IN ('style', 'preset'))`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EditStyleKind {
+    Style,
+    Preset,
+}
+
+impl EditStyleKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Style => "style",
+            Self::Preset => "preset",
+        }
+    }
+
+    /// Normalizes legacy/UI labels (`"user"`, `"style"`) safely to [`Self::Style`]
+    /// so the SQLite `CHECK (kind IN ('style', 'preset'))` constraint never fails.
+    pub fn normalize(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("preset") { Self::Preset } else { Self::Style }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditStyleRecord {
     pub id: String,
@@ -1404,6 +1673,30 @@ pub struct EditStyleRecord {
     pub kind: String,
     pub recipe: Vec<u8>,
     pub sort_index: i64,
+    pub created_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogDetectionRecord {
+    pub file_key: i64,
+    pub profile: Option<String>,
+    pub confidence: i64,
+    pub origin: String,
+    pub detected_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraLogOverrideRecord {
+    pub camera_model: String,
+    pub camera_make: Option<String>,
+    pub profile: Option<String>,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportFolderRecord {
+    pub root_key: i64,
+    pub relative_path: String,
     pub created_at: f64,
 }
 

@@ -18,6 +18,10 @@ pub enum CfaPattern {
     /// Monochrome sensor (Leica M Monochrom, Ricoh GR IV Monochrome, Pentax K-3 III Monochrome).
     /// Direct 1:1 passthrough with zero demosaic smoothing.
     Monochrome,
+    /// Pre-demosaiced 3-channel interleaved linear RGB (Apple ProRAW, Lightroom
+    /// Enhance/Denoise DNGs, PhotometricInterpretation = 34892 with 3 samples/pixel).
+    /// `RawFrame::pixels` stores `width * height * 3` interleaved `[R, G, B]` `u16` values.
+    LinearRgb,
 }
 
 impl CfaPattern {
@@ -26,13 +30,22 @@ impl CfaPattern {
     pub const GRBG: Self = Self::Bayer([CH_G, CH_R, CH_B, CH_G]);
     pub const GBRG: Self = Self::Bayer([CH_G, CH_B, CH_R, CH_G]);
 
+    /// Number of `u16` samples stored per pixel in `RawFrame::pixels`.
+    #[inline]
+    pub fn samples_per_pixel(&self) -> usize {
+        match self {
+            Self::LinearRgb => 3,
+            Self::Bayer(_) | Self::XTrans(_) | Self::Monochrome => 1,
+        }
+    }
+
     /// Returns the channel (`CH_R`/`CH_G`/`CH_B`) at sensor coordinate `(x, y)`.
     #[inline]
     pub fn channel_at(&self, x: u32, y: u32) -> u8 {
         match self {
             Self::Bayer(p) => p[((y & 1) * 2 + (x & 1)) as usize],
             Self::XTrans(p) if p.len() == 36 => p[((y % 6) * 6 + (x % 6)) as usize],
-            Self::XTrans(_) | Self::Monochrome => CH_G,
+            Self::XTrans(_) | Self::Monochrome | Self::LinearRgb => CH_G,
         }
     }
 
@@ -43,6 +56,35 @@ impl CfaPattern {
     }
 }
 
+/// Per-plane radial (`kr0..kr3`) and tangential (`kt0, kt1`) polynomial
+/// coefficients from a DNG `WarpRectilinear` opcode (ID 1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DngWarpPlane {
+    /// Radial polynomial `[kr0, kr1, kr2, kr3]`: `f(r) = kr0 + kr1*r^2 + kr2*r^4 + kr3*r^6`.
+    pub radial: [f64; 4],
+    /// Tangential decentering coefficients `[kt0, kt1]`.
+    pub tangential: [f64; 2],
+}
+
+/// DNG `WarpRectilinear` (opcode ID 1) lens distortion + lateral CA model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DngWarpRectilinear {
+    /// Per-plane polynomials (`1` = shared across RGB; `3` = separate R, G, B planes).
+    pub planes: Vec<DngWarpPlane>,
+    /// Normalised optical centre `[cx, cy]` in `[0.0, 1.0]` (typically `[0.5, 0.5]`).
+    pub center: [f64; 2],
+}
+
+/// DNG `FixVignetteRadial` (opcode ID 3) radial light-falloff correction model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DngFixVignetteRadial {
+    /// Radial polynomial `[k0, k1, k2, k3, k4]`:
+    /// `gain(r) = 1 + k0*r^2 + k1*r^4 + k2*r^6 + k3*r^8 + k4*r^10`.
+    pub coeffs: [f64; 5],
+    /// Normalised optical centre `[cx, cy]` in `[0.0, 1.0]` (typically `[0.5, 0.5]`).
+    pub center: [f64; 2],
+}
+
 /// Camera and sensor metadata extracted during unpack (LibRaw `unpack()` or DNG).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawMeta {
@@ -51,9 +93,9 @@ pub struct RawMeta {
     /// Active image crop `[left, top, width, height]` inside `(width, height)`.
     pub active_rect: [u32; 4],
     pub cfa: CfaPattern,
-    /// Per-2×2-phase black levels (in sensor ADU).
+    /// Per-2×2-phase black levels (in sensor ADU), or `[R, G, B, 0]` for `LinearRgb`.
     pub black_level: [f32; 4],
-    /// Per-2×2-phase saturation / white levels (in sensor ADU).
+    /// Per-2×2-phase saturation / white levels (in sensor ADU), or `[R, G, B, G]` for `LinearRgb`.
     pub white_level: [f32; 4],
     /// As-shot white balance multipliers `[R, G, B]`, normalised to `G = 1.0`.
     /// Applied **before** the colour matrix.
@@ -67,6 +109,18 @@ pub struct RawMeta {
     pub orientation: u16,
     pub make: String,
     pub model: String,
+    /// Estimated as-shot correlated colour temperature in Kelvin (when derivable).
+    #[serde(default)]
+    pub as_shot_kelvin: Option<f32>,
+    /// Estimated as-shot green–magenta tint (negative = green, positive = magenta).
+    #[serde(default)]
+    pub as_shot_tint: Option<f32>,
+    /// Embedded DNG `WarpRectilinear` (opcode ID 1) lens distortion model.
+    #[serde(default)]
+    pub dng_warp: Option<DngWarpRectilinear>,
+    /// Embedded DNG `FixVignetteRadial` (opcode ID 3) radial vignetting model.
+    #[serde(default)]
+    pub dng_vignette: Option<DngFixVignetteRadial>,
 }
 
 impl RawMeta {

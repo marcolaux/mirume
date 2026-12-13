@@ -7,7 +7,9 @@
 //! its WAL siblings) inside a folder allowed by [`mirume_fsio::write::WriteGate`].
 
 pub mod decode;
+pub mod full_meta;
 pub mod log_color;
+pub mod log_detect;
 #[cfg(target_os = "macos")]
 mod mac;
 pub mod orient;
@@ -19,6 +21,11 @@ pub mod xmp;
 pub use decode::{
     DecodedImage, DecoderScratch, EncodedThumbnail, GRID_JPEG_QUALITY, GRID_MAX_EDGE, MediaError, VIEWER_MAX_EDGE,
     load_preview, make_thumbnail,
+};
+pub use full_meta::{FullMetadata, MetadataEntry, MetadataGroup, MetadataReader};
+pub use log_detect::{
+    ClipColorEvidence, LogConfidence, LogDetection, LogDetectionOutcome, LogDetector, LogProfileOrigin, LumaFlatness,
+    SonyClipMetadata, SonyGamma,
 };
 pub use pipeline::{ThumbJob, ThumbOptions, ThumbStats, generate_into_store, generate_into_store_with_progress};
 pub use preview::{Container, EmbeddedJpeg, PreviewPurpose, PreviewSpan, ReadCost, extract_raw_preview};

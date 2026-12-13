@@ -316,6 +316,10 @@ fn progressive_raw_upgrade_renders_full_res_rgba16float() {
                     orientation: 1,
                     make: "Test".into(),
                     model: "SyntheticRaw".into(),
+                    as_shot_kelvin: None,
+                    as_shot_tint: None,
+                    dng_warp: None,
+                    dng_vignette: None,
                 },
                 pixels,
             })

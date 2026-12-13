@@ -17,6 +17,18 @@ pub struct GpuVideoFrame {
     pub pixel_format_fourcc: String,
 }
 
+impl GpuVideoFrame {
+    /// Upright presentation dimensions `(width, height)` after applying EXIF orientation.
+    pub fn display_dimensions(&self) -> (u32, u32) {
+        self.color.display_dimensions()
+    }
+
+    /// Alias for [`Self::display_dimensions`].
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.display_dimensions()
+    }
+}
+
 /// CPU-side planar or semi-planar video frame for software decoders and tests.
 #[derive(Clone, Debug)]
 pub struct CpuVideoFrame {
@@ -31,6 +43,13 @@ pub struct CpuVideoFrame {
     /// Plane 2 bytes (Cr for `Planar3`).
     pub plane_v: Option<Vec<u8>>,
     pub stride_v: u32,
+}
+
+impl CpuVideoFrame {
+    /// Upright presentation dimensions `(width, height)` after applying EXIF orientation.
+    pub fn display_dimensions(&self) -> (u32, u32) {
+        self.color.display_dimensions()
+    }
 }
 
 impl CpuVideoFrame {

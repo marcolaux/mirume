@@ -22,8 +22,13 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use mirume_fsio::SourceFs;
 
-use crate::color::{cam_to_srgb_from_dng, lerp_matrix, Mat3};
-use crate::meta::{CfaPattern, RawFrame, RawMeta, CH_B, CH_G, CH_R};
+use crate::color::{
+    cam_to_srgb_from_dng, cct_tint_from_matrix, interpolate_dual_illuminant, Mat3,
+};
+use crate::meta::{
+    CfaPattern, DngFixVignetteRadial, DngWarpPlane, DngWarpRectilinear, RawFrame, RawMeta, CH_B,
+    CH_G, CH_R,
+};
 
 /// Maximum accepted raw file size (256 MiB) to guard IPC framing against OOM.
 pub const MAX_RAW_BYTES: usize = 256 * 1024 * 1024;
@@ -218,7 +223,8 @@ pub fn read_response<R: Read>(r: &mut R) -> Result<RawFrame, RawError> {
 
             r.read_exact(&mut len_buf)?;
             let px_count = u32::from_le_bytes(len_buf) as usize;
-            if px_count > MAX_PIXELS {
+            let max_samples = MAX_PIXELS.saturating_mul(meta.cfa.samples_per_pixel());
+            if px_count > max_samples {
                 return Err(RawError::Protocol("pixel count exceeds limit".into()));
             }
             let mut raw_bytes = vec![0u8; px_count * 2];
@@ -414,19 +420,25 @@ mod libraw_ffi {
     use std::ffi::{c_char, c_int, c_void, CStr};
 
     use crate::color::{
-        cam_to_srgb_from_dng, cam_to_srgb_from_libraw_rgb_cam, cam_to_srgb_from_xyz_d65, lerp_matrix, Mat3,
+        cam_to_srgb_from_dng, cam_to_srgb_from_libraw_rgb_cam, cam_to_srgb_from_xyz_d65,
+        cct_tint_from_matrix, interpolate_dual_illuminant, Mat3,
     };
     use crate::meta::{CfaPattern, RawFrame, RawMeta};
 
-    use super::{RawError, MAX_PIXELS};
+    use super::{extract_dng_opcodes_from_tiff, RawError, MAX_PIXELS};
 
     #[repr(C)]
     struct LrUnpackResult {
         raw_image: *const u16,
+        color3_image: *const u16,
+        color4_image: *const u16,
+        float3_image: *const f32,
+        float4_image: *const f32,
         processor: *mut c_void,
         raw_width: u32,
         raw_height: u32,
         raw_stride: u32,
+        raw_pitch_bytes: u32,
         left_margin: u32,
         top_margin: u32,
         width: u32,
@@ -474,11 +486,85 @@ mod libraw_ffi {
         cstr.to_string_lossy().trim().to_owned()
     }
 
+    struct FloatRgbPacked {
+        pixels: Vec<u16>,
+        black_level: [f32; 4],
+        white_level: [f32; 4],
+    }
+
+    fn copy_float_rgb_to_u16(
+        src_ptr: *const f32,
+        rw: usize,
+        rh: usize,
+        ch_per_px: usize,
+        pitch_bytes: u32,
+        black_level: [f32; 4],
+        white_level: [f32; 4],
+    ) -> Result<FloatRgbPacked, RawError> {
+        let min_row_elems = rw
+            .checked_mul(ch_per_px)
+            .ok_or_else(|| RawError::Decode("raw dimensions overflow".into()))?;
+        let pitch_elems =
+            if pitch_bytes as usize >= min_row_elems * 4 && pitch_bytes.is_multiple_of(4) {
+                (pitch_bytes / 4) as usize
+            } else {
+                min_row_elems
+            };
+        let total_src = pitch_elems
+            .checked_mul(rh)
+            .ok_or_else(|| RawError::Decode("raw float stride overflow".into()))?;
+        // SAFETY: LibRaw allocated `pitch_elems * rh` `f32` elements owned by `processor`.
+        let src = unsafe { std::slice::from_raw_parts(src_ptr, total_src) };
+
+        let mut spans = [1.0f32; 3];
+        for c in 0..3 {
+            spans[c] = (white_level[c] - black_level[c]).max(1e-6);
+        }
+
+        // First pass: determine peak normalised value so HDR floats (> 1.0) are preserved.
+        let mut max_norm = 1.0f32;
+        for row in 0..rh {
+            let row_base = row * pitch_elems;
+            for x in 0..rw {
+                let px_base = row_base + x * ch_per_px;
+                for c in 0..3 {
+                    let s = src[px_base + c];
+                    if s.is_finite() {
+                        let v = ((s - black_level[c]) / spans[c]).max(0.0);
+                        if v > max_norm {
+                            max_norm = v;
+                        }
+                    }
+                }
+            }
+        }
+
+        let scale = 65535.0 / max_norm;
+        let mut out = Vec::with_capacity(rw * rh * 3);
+        for row in 0..rh {
+            let row_base = row * pitch_elems;
+            for x in 0..rw {
+                let px_base = row_base + x * ch_per_px;
+                for c in 0..3 {
+                    let s = src[px_base + c];
+                    let v = if s.is_finite() { ((s - black_level[c]) / spans[c]).max(0.0) } else { 0.0 };
+                    out.push((v * scale).round().clamp(0.0, 65535.0) as u16);
+                }
+            }
+        }
+        Ok(FloatRgbPacked { pixels: out, black_level: [0.0; 4], white_level: [scale; 4] })
+    }
+
     pub(super) fn unpack(bytes: &[u8]) -> Result<RawFrame, RawError> {
         // SAFETY: `bytes` is a valid contiguous buffer for the duration of the call.
         let r = unsafe { lr_unpack_buffer(bytes.as_ptr(), bytes.len()) };
         let _guard = Guard(r.processor);
-        if r.error != 0 || r.raw_image.is_null() {
+        let has_any_img = !r.raw_image.is_null()
+            || !r.color3_image.is_null()
+            || !r.color4_image.is_null()
+            || !r.float3_image.is_null()
+            || !r.float4_image.is_null();
+        if r.error != 0 || !has_any_img {
             return Err(RawError::Decode(format!("LibRaw unpack error {}", r.error)));
         }
 
@@ -486,33 +572,116 @@ mod libraw_ffi {
             .checked_mul(r.raw_height as usize)
             .ok_or_else(|| RawError::Decode("raw dimensions overflow".into()))?;
         if px_count == 0 || px_count > MAX_PIXELS {
-            return Err(RawError::Decode(format!("invalid raw dimensions {}x{}", r.raw_width, r.raw_height)));
+            return Err(RawError::Decode(format!(
+                "invalid raw dimensions {}x{}",
+                r.raw_width, r.raw_height
+            )));
         }
 
-        // Copy sensor mosaic tightly into `raw_width * raw_height` `u16`s, honoring
-        // `raw_stride` (`raw_pitch / 2`) for stride-padded sensors such as Panasonic RW2.
         let rw = r.raw_width as usize;
         let rh = r.raw_height as usize;
-        let stride = (r.raw_stride as usize).max(rw);
-        let src_len = stride
-            .checked_mul(rh)
-            .ok_or_else(|| RawError::Decode("raw stride overflow".into()))?;
-        // SAFETY: LibRaw allocated `stride * rh` `u16` elements owned by `r.processor`.
-        let src = unsafe { std::slice::from_raw_parts(r.raw_image, src_len) };
-        let pixels = if stride == rw {
-            src.to_vec()
-        } else {
-            let mut out = Vec::with_capacity(px_count);
+        let mut black_level = r.black_level;
+        let mut white_level = r.white_level;
+
+        let pixels = if !r.raw_image.is_null() {
+            // Single-channel CFA or Monochrome mosaic, honoring `raw_stride` (`raw_pitch / 2`).
+            let stride = (r.raw_stride as usize).max(rw);
+            let src_len = stride
+                .checked_mul(rh)
+                .ok_or_else(|| RawError::Decode("raw stride overflow".into()))?;
+            // SAFETY: LibRaw allocated `stride * rh` `u16` elements owned by `r.processor`.
+            let src = unsafe { std::slice::from_raw_parts(r.raw_image, src_len) };
+            if stride == rw {
+                src.to_vec()
+            } else {
+                let mut out = Vec::with_capacity(px_count);
+                for row in 0..rh {
+                    let start = row * stride;
+                    out.extend_from_slice(&src[start..start + rw]);
+                }
+                out
+            }
+        } else if !r.color3_image.is_null() {
+            let min_row = rw * 3;
+            let stride =
+                if r.raw_pitch_bytes as usize >= min_row * 2 && r.raw_pitch_bytes.is_multiple_of(2)
+                {
+                    (r.raw_pitch_bytes / 2) as usize
+                } else {
+                    min_row
+                };
+            let src_len = stride
+                .checked_mul(rh)
+                .ok_or_else(|| RawError::Decode("color3 stride overflow".into()))?;
+            // SAFETY: LibRaw allocated `stride * rh` `u16` elements owned by `r.processor`.
+            let src = unsafe { std::slice::from_raw_parts(r.color3_image, src_len) };
+            if stride == min_row {
+                src.to_vec()
+            } else {
+                let mut out = Vec::with_capacity(px_count * 3);
+                for row in 0..rh {
+                    let start = row * stride;
+                    out.extend_from_slice(&src[start..start + min_row]);
+                }
+                out
+            }
+        } else if !r.color4_image.is_null() {
+            let min_row = rw * 4;
+            let stride =
+                if r.raw_pitch_bytes as usize >= min_row * 2 && r.raw_pitch_bytes.is_multiple_of(2)
+                {
+                    (r.raw_pitch_bytes / 2) as usize
+                } else {
+                    min_row
+                };
+            let src_len = stride
+                .checked_mul(rh)
+                .ok_or_else(|| RawError::Decode("color4 stride overflow".into()))?;
+            // SAFETY: LibRaw allocated `stride * rh` `u16` elements owned by `r.processor`.
+            let src = unsafe { std::slice::from_raw_parts(r.color4_image, src_len) };
+            let mut out = Vec::with_capacity(px_count * 3);
             for row in 0..rh {
-                let start = row * stride;
-                out.extend_from_slice(&src[start..start + rw]);
+                let row_base = row * stride;
+                for x in 0..rw {
+                    let base = row_base + x * 4;
+                    out.push(src[base]);
+                    out.push(src[base + 1]);
+                    out.push(src[base + 2]);
+                }
             }
             out
+        } else if !r.float3_image.is_null() {
+            let packed = copy_float_rgb_to_u16(
+                r.float3_image,
+                rw,
+                rh,
+                3,
+                r.raw_pitch_bytes,
+                black_level,
+                white_level,
+            )?;
+            black_level = packed.black_level;
+            white_level = packed.white_level;
+            packed.pixels
+        } else {
+            let packed = copy_float_rgb_to_u16(
+                r.float4_image,
+                rw,
+                rh,
+                4,
+                r.raw_pitch_bytes,
+                black_level,
+                white_level,
+            )?;
+            black_level = packed.black_level;
+            white_level = packed.white_level;
+            packed.pixels
         };
 
         let cfa = match r.cfa_kind {
             0 => CfaPattern::Bayer(r.bayer),
             1 => CfaPattern::XTrans(r.xtrans.to_vec()),
+            3 => CfaPattern::LinearRgb,
             _ => CfaPattern::Monochrome,
         };
 
@@ -523,13 +692,15 @@ mod libraw_ffi {
             if r.cam_mul[2] > 0.0 { r.cam_mul[2] / g_mul } else { 1.0 },
         ];
 
-        // Prefer DNG ColorMatrix1/2 (interpolated toward D65 if dual-illuminant)
+        // Prefer DNG ColorMatrix1/2 (dual-illuminant mired CCT interpolated at as_shot_wb)
         // when present, otherwise use LibRaw's camera->sRGB table.
-        let cam_to_srgb = if matches!(cfa, CfaPattern::Monochrome) {
-            Mat3::IDENTITY.to_f32()
+        let (cam_to_srgb, as_shot_kelvin, as_shot_tint) = if matches!(cfa, CfaPattern::Monochrome) {
+            (Mat3::IDENTITY.to_f32(), None, None)
         } else {
-            dng_matrix_or_rgb_cam(&r)
+            dng_matrix_and_cct(&r, as_shot_wb)
         };
+
+        let (dng_warp, dng_vignette) = extract_dng_opcodes_from_tiff(bytes);
 
         let meta = RawMeta {
             width: r.raw_width,
@@ -541,8 +712,8 @@ mod libraw_ffi {
                 r.height.max(1),
             ],
             cfa,
-            black_level: r.black_level,
-            white_level: r.white_level,
+            black_level,
+            white_level,
             as_shot_wb,
             cam_to_srgb,
             baseline_exposure_ev: if r.baseline_exposure.is_finite()
@@ -555,6 +726,10 @@ mod libraw_ffi {
             orientation: r.orientation.clamp(1, 8),
             make: c_str_buf(&r.make),
             model: c_str_buf(&r.model),
+            as_shot_kelvin,
+            as_shot_tint,
+            dng_warp,
+            dng_vignette,
         };
         Ok(RawFrame { meta, pixels })
     }
@@ -567,55 +742,334 @@ mod libraw_ffi {
         ]
     }
 
-    fn dng_matrix_or_rgb_cam(r: &LrUnpackResult) -> [[f32; 3]; 3] {
-        let has_cm1 = r.dng_illum1 != 0 && r.dng_cm1.iter().flatten().any(|&v| v != 0.0);
-        let has_cm2 = r.dng_illum2 != 0 && r.dng_cm2.iter().flatten().any(|&v| v != 0.0);
+    fn dng_matrix_and_cct(
+        r: &LrUnpackResult,
+        as_shot_wb: [f32; 3],
+    ) -> ([[f32; 3]; 3], Option<f32>, Option<f32>) {
+        let has_cm1 = r.dng_cm1.iter().flatten().any(|&v| v != 0.0);
+        let has_cm2 = r.dng_cm2.iter().flatten().any(|&v| v != 0.0);
         let has_fm1 = r.dng_fm1.iter().flatten().any(|&v| v.abs() > 1e-6);
         let has_fm2 = r.dng_fm2.iter().flatten().any(|&v| v.abs() > 1e-6);
         if has_cm1 {
             let cm1 = f32_mat_to_f64(r.dng_cm1);
-            let (cm, fm) = if has_cm2 {
+            let fm1 = has_fm1.then(|| f32_mat_to_f64(r.dng_fm1));
+            if has_cm2 {
                 let cm2 = f32_mat_to_f64(r.dng_cm2);
-                // D65 is EXIF LightSource 21; pick D65 directly or midpoint.
-                if r.dng_illum2 == 21 {
-                    (cm2, has_fm2.then(|| f32_mat_to_f64(r.dng_fm2)))
-                } else if r.dng_illum1 == 21 {
-                    (cm1, has_fm1.then(|| f32_mat_to_f64(r.dng_fm1)))
-                } else {
-                    let fm = if has_fm1 && has_fm2 {
-                        Some(lerp_matrix(f32_mat_to_f64(r.dng_fm1), f32_mat_to_f64(r.dng_fm2), 0.5))
-                    } else if has_fm1 {
-                        Some(f32_mat_to_f64(r.dng_fm1))
-                    } else if has_fm2 {
-                        Some(f32_mat_to_f64(r.dng_fm2))
-                    } else {
-                        None
-                    };
-                    (lerp_matrix(cm1, cm2, 0.5), fm)
-                }
-            } else {
-                (cm1, has_fm1.then(|| f32_mat_to_f64(r.dng_fm1)))
+                let fm2 = has_fm2.then(|| f32_mat_to_f64(r.dng_fm2));
+                let interp = interpolate_dual_illuminant(
+                    as_shot_wb,
+                    cm1,
+                    r.dng_illum1 as u16,
+                    cm2,
+                    r.dng_illum2 as u16,
+                    fm1,
+                    fm2,
+                );
+                return (
+                    cam_to_srgb_from_dng(interp.color_matrix, interp.forward_matrix),
+                    interp.kelvin,
+                    interp.tint,
+                );
+            }
+            let (k, t) = match cct_tint_from_matrix(as_shot_wb, cm1) {
+                Some((k, t)) => (Some(k), Some(t)),
+                None => (None, None),
             };
-            return cam_to_srgb_from_dng(cm, fm);
-        }
-        let rgb_nonzero = r.rgb_cam.iter().flatten().any(|&v| v.abs() > 1e-6);
-        if rgb_nonzero {
-            return cam_to_srgb_from_libraw_rgb_cam(r.rgb_cam);
+            return (cam_to_srgb_from_dng(cm1, fm1), k, t);
         }
         let cam_xyz_nonzero = r.cam_xyz.iter().flatten().any(|&v| v.abs() > 1e-6);
-        if cam_xyz_nonzero {
-            return cam_to_srgb_from_xyz_d65(f32_mat_to_f64(r.cam_xyz));
+        let (k, t) = if cam_xyz_nonzero {
+            match cct_tint_from_matrix(as_shot_wb, f32_mat_to_f64(r.cam_xyz)) {
+                Some((k, t)) => (Some(k), Some(t)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let rgb_nonzero = r.rgb_cam.iter().flatten().any(|&v| v.abs() > 1e-6);
+        if rgb_nonzero {
+            return (cam_to_srgb_from_libraw_rgb_cam(r.rgb_cam), k, t);
         }
-        Mat3::IDENTITY.to_f32()
+        if cam_xyz_nonzero {
+            return (cam_to_srgb_from_xyz_d65(f32_mat_to_f64(r.cam_xyz)), k, t);
+        }
+        (Mat3::IDENTITY.to_f32(), None, None)
     }
 }
 
 // ---------------------------------------------------------------------------
-// Zero-dependency uncompressed 16-bit TIFF/DNG CFA unpacker + writer (for tests)
+// DNG OpcodeList1/2/3 binary big-endian parser (WarpRectilinear & FixVignetteRadial)
 // ---------------------------------------------------------------------------
 
-/// Unpacks a standard uncompressed 16-bit TIFF/DNG CFA or monochrome image.
-/// Used in default (zero-C-dep) builds and as a clean fallback for minimal DNGs.
+/// Parses a single DNG binary big-endian `OpcodeList` payload (`51008`, `51009`,
+/// or `51022`) and extracts any [`DngWarpRectilinear`] (opcode ID `1`) and
+/// [`DngFixVignetteRadial`] (opcode ID `3`). Unknown opcodes are skipped cleanly.
+pub fn parse_dng_opcode_list(
+    bytes: &[u8],
+) -> (Option<DngWarpRectilinear>, Option<DngFixVignetteRadial>) {
+    let read_u32_be = |off: usize| -> Option<u32> {
+        let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(s))
+    };
+    let read_f64_be = |off: usize| -> Option<f64> {
+        let s: [u8; 8] = bytes.get(off..off + 8)?.try_into().ok()?;
+        let v = f64::from_be_bytes(s);
+        v.is_finite().then_some(v)
+    };
+
+    let Some(count) = read_u32_be(0) else {
+        return (None, None);
+    };
+    let mut cursor = 4usize;
+    let mut warp = None;
+    let mut vignette = None;
+
+    // Cap opcode count to prevent malformed headers from looping excessively.
+    for _ in 0..count.min(256) {
+        let Some(opcode_id) = read_u32_be(cursor) else { break };
+        let Some(_dng_version) = read_u32_be(cursor + 4) else { break };
+        let Some(_flags) = read_u32_be(cursor + 8) else { break };
+        let Some(param_bytes) = read_u32_be(cursor + 12) else { break };
+        cursor += 16;
+        let param_len = param_bytes as usize;
+        let Some(next_cursor) = cursor.checked_add(param_len) else { break };
+        if next_cursor > bytes.len() {
+            break;
+        }
+
+        match opcode_id {
+            // WarpRectilinear: u32 num_planes, num_planes × 6 f64, center (cx, cy) f64
+            1 => {
+                if let Some(num_planes) = read_u32_be(cursor) {
+                    let np = num_planes as usize;
+                    let needed = 4 + np.saturating_mul(48) + 16;
+                    if (1..=4).contains(&np) && param_len >= needed {
+                        let mut planes = Vec::with_capacity(np);
+                        let mut ok = true;
+                        let mut pcur = cursor + 4;
+                        for _ in 0..np {
+                            let vals = [
+                                read_f64_be(pcur),
+                                read_f64_be(pcur + 8),
+                                read_f64_be(pcur + 16),
+                                read_f64_be(pcur + 24),
+                                read_f64_be(pcur + 32),
+                                read_f64_be(pcur + 40),
+                            ];
+                            pcur += 48;
+                            if let [Some(r0), Some(r1), Some(r2), Some(r3), Some(t0), Some(t1)] =
+                                vals
+                            {
+                                planes.push(DngWarpPlane {
+                                    radial: [r0, r1, r2, r3],
+                                    tangential: [t0, t1],
+                                });
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok
+                            && let (Some(cx), Some(cy)) =
+                                (read_f64_be(pcur), read_f64_be(pcur + 8))
+                        {
+                            warp = Some(DngWarpRectilinear { planes, center: [cx, cy] });
+                        }
+                    }
+                }
+            }
+            // FixVignetteRadial: 5 f64 radial coeffs + 2 f64 optical center (56 bytes)
+            3 if param_len >= 56 => {
+                let vals = [
+                    read_f64_be(cursor),
+                    read_f64_be(cursor + 8),
+                    read_f64_be(cursor + 16),
+                    read_f64_be(cursor + 24),
+                    read_f64_be(cursor + 32),
+                    read_f64_be(cursor + 40),
+                    read_f64_be(cursor + 48),
+                ];
+                if let [Some(k0), Some(k1), Some(k2), Some(k3), Some(k4), Some(cx), Some(cy)] = vals
+                {
+                    vignette =
+                        Some(DngFixVignetteRadial { coeffs: [k0, k1, k2, k3, k4], center: [cx, cy] });
+                }
+            }
+            _ => {}
+        }
+
+        cursor = next_cursor;
+    }
+
+    (warp, vignette)
+}
+
+/// Encodes optional [`DngWarpRectilinear`] and [`DngFixVignetteRadial`] into a
+/// DNG spec-compliant big-endian `OpcodeList` binary payload.
+pub fn encode_dng_opcode_list(
+    warp: Option<&DngWarpRectilinear>,
+    vignette: Option<&DngFixVignetteRadial>,
+) -> Vec<u8> {
+    let count = u32::from(warp.is_some()) + u32::from(vignette.is_some());
+    let mut out = Vec::new();
+    out.extend_from_slice(&count.to_be_bytes());
+    const DNG_V1_3: u32 = 0x0103_0000;
+
+    if let Some(w) = warp {
+        let param_len = (4 + w.planes.len() * 48 + 16) as u32;
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&DNG_V1_3.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&param_len.to_be_bytes());
+        out.extend_from_slice(&(w.planes.len() as u32).to_be_bytes());
+        for p in &w.planes {
+            for &c in &p.radial {
+                out.extend_from_slice(&c.to_be_bytes());
+            }
+            for &c in &p.tangential {
+                out.extend_from_slice(&c.to_be_bytes());
+            }
+        }
+        out.extend_from_slice(&w.center[0].to_be_bytes());
+        out.extend_from_slice(&w.center[1].to_be_bytes());
+    }
+
+    if let Some(v) = vignette {
+        out.extend_from_slice(&3u32.to_be_bytes());
+        out.extend_from_slice(&DNG_V1_3.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&56u32.to_be_bytes());
+        for &c in &v.coeffs {
+            out.extend_from_slice(&c.to_be_bytes());
+        }
+        out.extend_from_slice(&v.center[0].to_be_bytes());
+        out.extend_from_slice(&v.center[1].to_be_bytes());
+    }
+
+    out
+}
+
+/// Scans a TIFF/DNG file's IFD chain and SubIFDs (`330`) for `OpcodeList1`
+/// (`51008`), `OpcodeList2` (`51009`), and `OpcodeList3` (`51022`), extracting
+/// any embedded `WarpRectilinear` and `FixVignetteRadial` opcodes.
+pub fn extract_dng_opcodes_from_tiff(
+    bytes: &[u8],
+) -> (Option<DngWarpRectilinear>, Option<DngFixVignetteRadial>) {
+    if bytes.len() < 8 {
+        return (None, None);
+    }
+    let le = match &bytes[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return (None, None),
+    };
+    let r16 = |off: usize| -> Option<u16> {
+        let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        Some(if le { u16::from_le_bytes(s) } else { u16::from_be_bytes(s) })
+    };
+    let r32 = |off: usize| -> Option<u32> {
+        let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
+    };
+    if r16(2) != Some(42) {
+        return (None, None);
+    }
+    let Some(first_ifd) = r32(4) else {
+        return (None, None);
+    };
+
+    let mut queue = vec![first_ifd as usize];
+    let mut visited = Vec::with_capacity(16);
+    let mut lists: [Option<&[u8]>; 3] = [None; 3];
+
+    while let Some(ifd_off) = queue.pop() {
+        if ifd_off == 0 || visited.len() >= 32 || visited.contains(&ifd_off) {
+            continue;
+        }
+        visited.push(ifd_off);
+        let Some(count) = r16(ifd_off).map(usize::from) else {
+            continue;
+        };
+        let Some(entries_end) = ifd_off.checked_add(2).and_then(|v| v.checked_add(count * 12))
+        else {
+            continue;
+        };
+        if entries_end > bytes.len() {
+            continue;
+        }
+        for i in 0..count {
+            let e = ifd_off + 2 + i * 12;
+            let (Some(tag), Some(ty), Some(cnt)) = (r16(e), r16(e + 2), r32(e + 4)) else {
+                continue;
+            };
+            let cnt = cnt as usize;
+            let val_off = e + 8;
+            match tag {
+                // SubIFDs
+                330 if (ty == 4 || ty == 13) && cnt >= 1 => {
+                    let total = cnt.saturating_mul(4);
+                    let data_off = if total <= 4 {
+                        val_off
+                    } else {
+                        let Some(o) = r32(val_off) else { continue };
+                        o as usize
+                    };
+                    for s_idx in 0..cnt.min(16) {
+                        if let Some(sub_off) = r32(data_off + s_idx * 4) {
+                            queue.push(sub_off as usize);
+                        }
+                    }
+                }
+                // OpcodeList1 / OpcodeList2 / OpcodeList3
+                51008 | 51009 | 51022 if cnt >= 4 => {
+                    let slot = match tag {
+                        51008 => 0,
+                        51009 => 1,
+                        _ => 2,
+                    };
+                    let data_off = if cnt <= 4 {
+                        val_off
+                    } else {
+                        let Some(o) = r32(val_off) else { continue };
+                        o as usize
+                    };
+                    if let Some(slice) =
+                        data_off.checked_add(cnt).and_then(|end| bytes.get(data_off..end))
+                    {
+                        lists[slot] = Some(slice);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(next_ifd) = r32(entries_end)
+            && next_ifd != 0
+        {
+            queue.push(next_ifd as usize);
+        }
+    }
+
+    let mut warp = None;
+    let mut vignette = None;
+    for payload in lists.into_iter().flatten() {
+        let (w, v) = parse_dng_opcode_list(payload);
+        if w.is_some() {
+            warp = w;
+        }
+        if v.is_some() {
+            vignette = v;
+        }
+    }
+    (warp, vignette)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency uncompressed 16-bit TIFF/DNG CFA/Linear unpacker + writer
+// ---------------------------------------------------------------------------
+
+/// Unpacks a standard uncompressed 16-bit TIFF/DNG CFA, monochrome, or 3-channel
+/// LinearRaw image. Used in default (zero-C-dep) builds and as a clean fallback
+/// for minimal DNGs.
 pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
     if bytes.len() < 8 {
         return Err(RawError::Decode("buffer shorter than TIFF header".into()));
@@ -654,6 +1108,7 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
     let mut bps = 16u16;
     let mut compression = 1u16;
     let mut photometric = 32803u16;
+    let mut samples_per_pixel = 1u16;
     let mut strip_off = 0usize;
     let mut strip_len = 0usize;
     let mut cfa_dim = [2u16, 2u16];
@@ -663,6 +1118,8 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
     let mut as_shot_wb = [1.0f32; 3];
     let mut cm1: Option<[[f64; 3]; 3]> = None;
     let mut cm2: Option<[[f64; 3]; 3]> = None;
+    let mut fm1: Option<[[f64; 3]; 3]> = None;
+    let mut fm2: Option<[[f64; 3]; 3]> = None;
     let mut illum1 = 0u16;
     let mut illum2 = 0u16;
     let mut baseline_ev = 0.0f32;
@@ -737,6 +1194,7 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
             }
             273 => strip_off = read_u32_val(0)? as usize,
             274 => orientation = (read_u32_val(0)? as u16).clamp(1, 8),
+            277 => samples_per_pixel = (read_u32_val(0)? as u16).max(1),
             279 => strip_len = read_u32_val(0)? as usize,
             33421 if cnt >= 2 => {
                 cfa_dim = [read_u32_val(0)? as u16, read_u32_val(1)? as u16];
@@ -771,6 +1229,24 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
                     }
                 }
                 cm2 = Some(m);
+            }
+            50964 if cnt >= 9 => {
+                let mut m = [[0.0f64; 3]; 3];
+                for (r, row) in m.iter_mut().enumerate() {
+                    for (c, cell) in row.iter_mut().enumerate() {
+                        *cell = f64::from(read_f32_val(r * 3 + c)?);
+                    }
+                }
+                fm1 = Some(m);
+            }
+            50965 if cnt >= 9 => {
+                let mut m = [[0.0f64; 3]; 3];
+                for (r, row) in m.iter_mut().enumerate() {
+                    for (c, cell) in row.iter_mut().enumerate() {
+                        *cell = f64::from(read_f32_val(r * 3 + c)?);
+                    }
+                }
+                fm2 = Some(m);
             }
             50728 if cnt >= 3 => {
                 let nr = read_f32_val(0)?.max(1e-6);
@@ -807,24 +1283,38 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
         return Err(RawError::Decode(format!("unsupported bit depth {bps} (expected 16)")));
     }
 
+    let is_linear_rgb = photometric == 34892 && samples_per_pixel == 3;
+    if !is_linear_rgb && samples_per_pixel != 1 {
+        return Err(RawError::Decode(format!(
+            "unsupported SamplesPerPixel={samples_per_pixel} for PhotometricInterpretation={photometric}"
+        )));
+    }
+
     let px_count = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| RawError::Decode("dimensions overflow".into()))?;
     if px_count > MAX_PIXELS {
         return Err(RawError::Decode("image exceeds pixel limit".into()));
     }
-    let need_bytes = px_count * 2;
+    let sample_count = px_count
+        .checked_mul(usize::from(samples_per_pixel))
+        .ok_or_else(|| RawError::Decode("sample count overflow".into()))?;
+    let need_bytes = sample_count
+        .checked_mul(2)
+        .ok_or_else(|| RawError::Decode("byte count overflow".into()))?;
     let end = strip_off.saturating_add(need_bytes);
     if strip_len < need_bytes || end > bytes.len() {
         return Err(RawError::Decode("truncated raw pixel strip".into()));
     }
 
-    let mut pixels = Vec::with_capacity(px_count);
+    let mut pixels = Vec::with_capacity(sample_count);
     for pair in bytes[strip_off..end].as_chunks::<2>().0 {
         pixels.push(if le { u16::from_le_bytes(*pair) } else { u16::from_be_bytes(*pair) });
     }
 
-    let cfa = if photometric == 1 || photometric == 34892 || cfa_bytes.is_empty() {
+    let cfa = if is_linear_rgb {
+        CfaPattern::LinearRgb
+    } else if photometric == 1 || photometric == 34892 || cfa_bytes.is_empty() {
         CfaPattern::Monochrome
     } else if cfa_dim == [6, 6] && cfa_bytes.len() == 36 {
         CfaPattern::XTrans(cfa_bytes.into_iter().map(|c| c.min(CH_B)).collect())
@@ -839,19 +1329,29 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
         CfaPattern::Bayer([CH_R, CH_G, CH_G, CH_B])
     };
 
-    let cam_to_srgb = if matches!(cfa, CfaPattern::Monochrome) {
-        Mat3::IDENTITY.to_f32()
+    let (cam_to_srgb, as_shot_kelvin, as_shot_tint) = if matches!(cfa, CfaPattern::Monochrome) {
+        (Mat3::IDENTITY.to_f32(), None, None)
     } else if let Some(m1) = cm1 {
-        let chosen = match cm2 {
-            Some(m2) if illum2 == 21 => m2,
-            Some(_) if illum1 == 21 => m1,
-            Some(m2) => lerp_matrix(m1, m2, 0.5),
-            None => m1,
-        };
-        cam_to_srgb_from_dng(chosen, None)
+        if let Some(m2) = cm2 {
+            let interp =
+                interpolate_dual_illuminant(as_shot_wb, m1, illum1, m2, illum2, fm1, fm2);
+            (
+                cam_to_srgb_from_dng(interp.color_matrix, interp.forward_matrix),
+                interp.kelvin,
+                interp.tint,
+            )
+        } else {
+            let (k, t) = match cct_tint_from_matrix(as_shot_wb, m1) {
+                Some((k, t)) => (Some(k), Some(t)),
+                None => (None, None),
+            };
+            (cam_to_srgb_from_dng(m1, fm1), k, t)
+        }
     } else {
-        Mat3::IDENTITY.to_f32()
+        (Mat3::IDENTITY.to_f32(), None, None)
     };
+
+    let (dng_warp, dng_vignette) = extract_dng_opcodes_from_tiff(bytes);
 
     let meta = RawMeta {
         width,
@@ -866,15 +1366,22 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
         orientation,
         make,
         model,
+        as_shot_kelvin,
+        as_shot_tint,
+        dng_warp,
+        dng_vignette,
     };
     Ok(RawFrame { meta, pixels })
 }
 
 /// Encodes a [`RawFrame`] into a minimal, valid uncompressed 16-bit little-endian
-/// DNG byte buffer (readable by both [`unpack_basic_dng`] and LibRaw).
+/// DNG byte buffer (readable by both [`unpack_basic_dng`] and LibRaw). Supports
+/// Bayer, X-Trans, Monochrome, and 3-channel `LinearRgb` frames plus embedded
+/// `WarpRectilinear` / `FixVignetteRadial` opcodes.
 pub fn encode_uncompressed_dng(frame: &RawFrame) -> Vec<u8> {
     let meta = &frame.meta;
     let is_mono = matches!(meta.cfa, CfaPattern::Monochrome);
+    let is_linear_rgb = matches!(meta.cfa, CfaPattern::LinearRgb);
 
     // Build payload blobs after the IFD so offsets are exact.
     struct Entry {
@@ -907,13 +1414,21 @@ pub fn encode_uncompressed_dng(frame: &RawFrame) -> Vec<u8> {
     entries.push(Entry { tag: 254, ty: 4, cnt: 1, inline_or_blob: u32_le(0) }); // NewSubfileType
     entries.push(Entry { tag: 256, ty: 4, cnt: 1, inline_or_blob: u32_le(meta.width) });
     entries.push(Entry { tag: 257, ty: 4, cnt: 1, inline_or_blob: u32_le(meta.height) });
-    entries.push(Entry { tag: 258, ty: 3, cnt: 1, inline_or_blob: u16_le(16) });
+    if is_linear_rgb {
+        let mut bps = Vec::with_capacity(6);
+        for _ in 0..3 {
+            bps.extend_from_slice(&16u16.to_le_bytes());
+        }
+        entries.push(Entry { tag: 258, ty: 3, cnt: 3, inline_or_blob: bps });
+    } else {
+        entries.push(Entry { tag: 258, ty: 3, cnt: 1, inline_or_blob: u16_le(16) });
+    }
     entries.push(Entry { tag: 259, ty: 3, cnt: 1, inline_or_blob: u16_le(1) }); // Uncompressed
     entries.push(Entry {
         tag: 262,
         ty: 3,
         cnt: 1,
-        inline_or_blob: u16_le(if is_mono { 34892 } else { 32803 }), // LinearRaw vs CFA
+        inline_or_blob: u16_le(if is_mono || is_linear_rgb { 34892 } else { 32803 }), // LinearRaw vs CFA
     });
     if !meta.make.is_empty() {
         let mut b = meta.make.as_bytes().to_vec();
@@ -929,10 +1444,18 @@ pub fn encode_uncompressed_dng(frame: &RawFrame) -> Vec<u8> {
     let strip_off_idx = entries.len();
     entries.push(Entry { tag: 273, ty: 4, cnt: 1, inline_or_blob: u32_le(0) });
     entries.push(Entry { tag: 274, ty: 3, cnt: 1, inline_or_blob: u16_le(meta.orientation) });
-    entries.push(Entry { tag: 277, ty: 3, cnt: 1, inline_or_blob: u16_le(1) }); // SamplesPerPixel
+    entries.push(Entry {
+        tag: 277,
+        ty: 3,
+        cnt: 1,
+        inline_or_blob: u16_le(if is_linear_rgb { 3 } else { 1 }),
+    }); // SamplesPerPixel
     entries.push(Entry { tag: 278, ty: 4, cnt: 1, inline_or_blob: u32_le(meta.height) }); // RowsPerStrip
     let strip_bytes = (frame.pixels.len() * 2) as u32;
     entries.push(Entry { tag: 279, ty: 4, cnt: 1, inline_or_blob: u32_le(strip_bytes) });
+    if is_linear_rgb {
+        entries.push(Entry { tag: 284, ty: 3, cnt: 1, inline_or_blob: u16_le(1) }); // PlanarConfiguration = Chunky
+    }
 
     match &meta.cfa {
         CfaPattern::Bayer(b) => {
@@ -954,21 +1477,39 @@ pub fn encode_uncompressed_dng(frame: &RawFrame) -> Vec<u8> {
 
     // DNGVersion = 1.4.0.0
     entries.push(Entry { tag: 50706, ty: 1, cnt: 4, inline_or_blob: vec![1, 4, 0, 0] });
-    // BlackLevelRepeatDim = [2, 2], BlackLevel (4 RATIONALs), WhiteLevel (4 LONGs)
-    let mut bdim = Vec::with_capacity(4);
-    bdim.extend_from_slice(&2u16.to_le_bytes());
-    bdim.extend_from_slice(&2u16.to_le_bytes());
-    entries.push(Entry { tag: 50713, ty: 3, cnt: 2, inline_or_blob: bdim });
-    let mut blk_blob = Vec::with_capacity(32);
-    for v in meta.black_level {
-        blk_blob.extend_from_slice(&rat_u(v));
+    if is_linear_rgb {
+        // 3-sample LinearRaw: BlackLevelRepeatDim = [1, 1], 3 RATIONALs, 3 LONGs.
+        let mut bdim = Vec::with_capacity(4);
+        bdim.extend_from_slice(&1u16.to_le_bytes());
+        bdim.extend_from_slice(&1u16.to_le_bytes());
+        entries.push(Entry { tag: 50713, ty: 3, cnt: 2, inline_or_blob: bdim });
+        let mut blk_blob = Vec::with_capacity(24);
+        for &v in &meta.black_level[..3] {
+            blk_blob.extend_from_slice(&rat_u(v));
+        }
+        entries.push(Entry { tag: 50714, ty: 5, cnt: 3, inline_or_blob: blk_blob });
+        let mut wht_blob = Vec::with_capacity(12);
+        for &v in &meta.white_level[..3] {
+            wht_blob.extend_from_slice(&(v.round() as u32).to_le_bytes());
+        }
+        entries.push(Entry { tag: 50717, ty: 4, cnt: 3, inline_or_blob: wht_blob });
+    } else {
+        // BlackLevelRepeatDim = [2, 2], BlackLevel (4 RATIONALs), WhiteLevel (4 LONGs)
+        let mut bdim = Vec::with_capacity(4);
+        bdim.extend_from_slice(&2u16.to_le_bytes());
+        bdim.extend_from_slice(&2u16.to_le_bytes());
+        entries.push(Entry { tag: 50713, ty: 3, cnt: 2, inline_or_blob: bdim });
+        let mut blk_blob = Vec::with_capacity(32);
+        for v in meta.black_level {
+            blk_blob.extend_from_slice(&rat_u(v));
+        }
+        entries.push(Entry { tag: 50714, ty: 5, cnt: 4, inline_or_blob: blk_blob });
+        let mut wht_blob = Vec::with_capacity(16);
+        for v in meta.white_level {
+            wht_blob.extend_from_slice(&(v.round() as u32).to_le_bytes());
+        }
+        entries.push(Entry { tag: 50717, ty: 4, cnt: 4, inline_or_blob: wht_blob });
     }
-    entries.push(Entry { tag: 50714, ty: 5, cnt: 4, inline_or_blob: blk_blob });
-    let mut wht_blob = Vec::with_capacity(16);
-    for v in meta.white_level {
-        wht_blob.extend_from_slice(&(v.round() as u32).to_le_bytes());
-    }
-    entries.push(Entry { tag: 50717, ty: 4, cnt: 4, inline_or_blob: wht_blob });
 
     // AsShotNeutral = [1/wb_r, 1/wb_g, 1/wb_b]
     if !is_mono {
@@ -994,6 +1535,17 @@ pub fn encode_uncompressed_dng(frame: &RawFrame) -> Vec<u8> {
         aa.extend_from_slice(&v.to_le_bytes());
     }
     entries.push(Entry { tag: 50829, ty: 4, cnt: 4, inline_or_blob: aa });
+
+    // Embedded OpcodeList3 (WarpRectilinear / FixVignetteRadial) when present.
+    if meta.dng_warp.is_some() || meta.dng_vignette.is_some() {
+        let op_blob = encode_dng_opcode_list(meta.dng_warp.as_ref(), meta.dng_vignette.as_ref());
+        entries.push(Entry {
+            tag: 51022,
+            ty: 7, // UNDEFINED
+            cnt: op_blob.len() as u32,
+            inline_or_blob: op_blob,
+        });
+    }
 
     entries.sort_by_key(|e| e.tag);
     // Find where StripOffsets landed after sort.
@@ -1068,6 +1620,10 @@ mod tests {
             orientation: 1,
             make: "Synthetic".into(),
             model: "TestCam".into(),
+            as_shot_kelvin: None,
+            as_shot_tint: None,
+            dng_warp: None,
+            dng_vignette: None,
         };
         let pixels = (0..48u16).map(|i| 1000 + i * 200).collect();
         RawFrame { meta, pixels }
@@ -1099,6 +1655,98 @@ mod tests {
         assert_eq!(got_frame.pixels, decoded.pixels);
     }
 
+    #[test]
+    fn dng_opcode_list_warp_and_vignette_roundtrip() {
+        let warp = DngWarpRectilinear {
+            planes: vec![
+                DngWarpPlane {
+                    radial: [1.001, -0.045, 0.012, -0.002],
+                    tangential: [0.0003, -0.0004],
+                },
+                DngWarpPlane {
+                    radial: [1.0, -0.044, 0.011, -0.001],
+                    tangential: [0.0002, -0.0003],
+                },
+                DngWarpPlane {
+                    radial: [0.999, -0.043, 0.010, -0.001],
+                    tangential: [0.0001, -0.0002],
+                },
+            ],
+            center: [0.502, 0.498],
+        };
+        let vignette = DngFixVignetteRadial {
+            coeffs: [0.35, -0.18, 0.09, -0.02, 0.005],
+            center: [0.5, 0.5],
+        };
+
+        // Test standalone binary OpcodeList parser including an unknown opcode in between.
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&3u32.to_be_bytes());
+        // Unknown opcode ID 99 (8 bytes payload) to confirm clean skipping.
+        blob.extend_from_slice(&99u32.to_be_bytes());
+        blob.extend_from_slice(&0x0104_0000u32.to_be_bytes());
+        blob.extend_from_slice(&1u32.to_be_bytes());
+        blob.extend_from_slice(&8u32.to_be_bytes());
+        blob.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4]);
+        // Append encoded WarpRectilinear and FixVignetteRadial payloads (stripping their 4-byte count).
+        let enc = encode_dng_opcode_list(Some(&warp), Some(&vignette));
+        blob.extend_from_slice(&enc[4..]);
+
+        let (parsed_w, parsed_v) = parse_dng_opcode_list(&blob);
+        assert_eq!(parsed_w.as_ref(), Some(&warp));
+        assert_eq!(parsed_v.as_ref(), Some(&vignette));
+
+        // Full DNG embedding + TIFF extraction roundtrip.
+        let mut frame = sample_bayer_frame();
+        frame.meta.dng_warp = Some(warp.clone());
+        frame.meta.dng_vignette = Some(vignette.clone());
+        let dng = encode_uncompressed_dng(&frame);
+        let decoded = unpack_basic_dng(&dng).expect("unpack dng with opcodes");
+        assert_eq!(decoded.meta.dng_warp, Some(warp));
+        assert_eq!(decoded.meta.dng_vignette, Some(vignette));
+    }
+
+    #[test]
+    fn linear_rgb_dng_basic_roundtrip() {
+        let w = 16u32;
+        let h = 12u32;
+        let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push(1000 + (x * 400) as u16);
+                pixels.push(2000 + (y * 500) as u16);
+                pixels.push(3000 + ((x + y) * 250) as u16);
+            }
+        }
+        let orig = RawFrame {
+            meta: RawMeta {
+                width: w,
+                height: h,
+                active_rect: [0, 0, w, h],
+                cfa: CfaPattern::LinearRgb,
+                black_level: [512.0, 512.0, 512.0, 0.0],
+                white_level: [16383.0, 16383.0, 16383.0, 16383.0],
+                as_shot_wb: [1.8, 1.0, 1.4],
+                cam_to_srgb: Mat3::IDENTITY.to_f32(),
+                baseline_exposure_ev: 0.0,
+                orientation: 1,
+                make: "Apple".into(),
+                model: "ProRAW-Synth".into(),
+                as_shot_kelvin: None,
+                as_shot_tint: None,
+                dng_warp: None,
+                dng_vignette: None,
+            },
+            pixels,
+        };
+        let dng = encode_uncompressed_dng(&orig);
+        let decoded = unpack_basic_dng(&dng).expect("unpack 3-channel Linear DNG");
+        assert_eq!(decoded.meta.cfa, CfaPattern::LinearRgb);
+        assert_eq!(decoded.meta.width, w);
+        assert_eq!(decoded.meta.height, h);
+        assert_eq!(decoded.pixels, orig.pixels);
+    }
+
     #[cfg(feature = "libraw")]
     #[test]
     fn libraw_unpacks_synthetic_dng_directly() {
@@ -1122,6 +1770,10 @@ mod tests {
                 orientation: 1,
                 make: "Synthetic".into(),
                 model: "LibRawTest".into(),
+                as_shot_kelvin: None,
+                as_shot_tint: None,
+                dng_warp: None,
+                dng_vignette: None,
             },
             pixels,
         };
@@ -1139,8 +1791,8 @@ mod tests {
             "black_level must not be double-subtracted after adjust_bl()"
         );
         assert!(
-            (-20.0..=20.0).contains(&decoded.meta.baseline_exposure_ev),
-            "baseline_exposure_ev must never leak LibRaw's -999 sentinel: {}",
+            (decoded.meta.baseline_exposure_ev - 0.25).abs() < 1e-3,
+            "baseline_exposure_ev should match DNG tag when LIBRAW_DNGFM_BASELINEEXPOSURE is set: {}",
             decoded.meta.baseline_exposure_ev
         );
 
@@ -1152,5 +1804,52 @@ mod tests {
         let decoded_nu = libraw_ffi::unpack(&dng_nu).expect("LibRaw non-uniform black");
         assert_eq!(decoded_nu.meta.black_level, [100.0, 120.0, 140.0, 160.0]);
         eprintln!("LibRaw {ver} unpacked synthetic DNG directly (no dcraw_process)");
+    }
+
+    #[cfg(feature = "libraw")]
+    #[test]
+    fn libraw_unpacks_3ch_linear_dng_and_opcodes() {
+        let w = 32u32;
+        let h = 24u32;
+        let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push(800 + (x * 300) as u16);
+                pixels.push(1200 + (y * 350) as u16);
+                pixels.push(1600 + ((x + y) * 200) as u16);
+            }
+        }
+        let vignette = DngFixVignetteRadial {
+            coeffs: [0.25, -0.1, 0.04, 0.0, 0.0],
+            center: [0.5, 0.5],
+        };
+        let orig = RawFrame {
+            meta: RawMeta {
+                width: w,
+                height: h,
+                active_rect: [0, 0, w, h],
+                cfa: CfaPattern::LinearRgb,
+                black_level: [512.0, 512.0, 512.0, 0.0],
+                white_level: [16383.0, 16383.0, 16383.0, 16383.0],
+                as_shot_wb: [1.5, 1.0, 1.3],
+                cam_to_srgb: Mat3::IDENTITY.to_f32(),
+                baseline_exposure_ev: 0.0,
+                orientation: 1,
+                make: "Apple".into(),
+                model: "LinearDngLibRaw".into(),
+                as_shot_kelvin: None,
+                as_shot_tint: None,
+                dng_warp: None,
+                dng_vignette: Some(vignette.clone()),
+            },
+            pixels,
+        };
+        let dng = encode_uncompressed_dng(&orig);
+        let decoded = libraw_ffi::unpack(&dng).expect("LibRaw unpack on 3-ch Linear DNG");
+        assert_eq!(decoded.meta.cfa, CfaPattern::LinearRgb);
+        assert_eq!(decoded.meta.width, w);
+        assert_eq!(decoded.meta.height, h);
+        assert_eq!(decoded.pixels, orig.pixels);
+        assert_eq!(decoded.meta.dng_vignette, Some(vignette));
     }
 }

@@ -4,9 +4,9 @@
 //! GPU tests skip cleanly when no GPU adapter is available.
 
 use mirume_develop::{
-    BlackAndWhite, Clarity, ClarityMode, CurvePoint, Dehaze, DevelopEngine, DevelopView, EditRecipe,
-    ExportFormat, ExportOptions, Exposure, Grain, HighDynamicRange, Layer, LayerAdjustments, Levels, Mask,
-    MomentsQuality, TileImage, ToneCurve, Vignette, WhiteBalance, compute_histogram_cpu,
+    BlackAndWhite, Clarity, ClarityMode, CurvePoint, Curves, Dehaze, DevelopEngine, DevelopView, EditRecipe,
+    ExportFormat, ExportOptions, Exposure, Grain, HighDynamicRange, Layer, LayerAdjustments, Levels, LevelsChannel,
+    Mask, MomentsQuality, TileImage, ToneCurve, Vignette, WhiteBalance, compute_histogram_cpu,
     export_tiled_image, generate_synthetic_target, render_cpu, render_cpu_tiled,
 };
 use mirume_develop::gpu::f32_to_f16;
@@ -102,6 +102,7 @@ fn recipe_cases() -> Vec<(&'static str, EditRecipe)> {
                     eps: 0.05,
                     sigma_r: 1.2,
                     mode: ClarityMode::Guided,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -118,6 +119,7 @@ fn recipe_cases() -> Vec<(&'static str, EditRecipe)> {
                     eps: 0.05,
                     sigma_r: 1.2,
                     mode: ClarityMode::LocalLaplacian,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -126,7 +128,14 @@ fn recipe_cases() -> Vec<(&'static str, EditRecipe)> {
         (
             "levels_curves_dehaze",
             EditRecipe {
-                levels: Some(Levels { input_black: 0.04, input_white: 0.94, midtone: 1.15, output_black: 0.02, output_white: 0.98 }),
+                levels: Some(Levels {
+                    input_black: 0.04,
+                    input_white: 0.94,
+                    midtone: 1.15,
+                    output_black: 0.02,
+                    output_white: 0.98,
+                    ..Default::default()
+                }),
                 curves: Some(ToneCurve {
                     points: vec![
                         CurvePoint { x: 0.0, y: 0.0 },
@@ -153,6 +162,7 @@ fn recipe_cases() -> Vec<(&'static str, EditRecipe)> {
                     magenta: 20.0,
                     tone_hue: 42.0,
                     tone_strength: 30.0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -214,6 +224,7 @@ fn recipe_cases() -> Vec<(&'static str, EditRecipe)> {
                     eps: 0.06,
                     sigma_r: 1.1,
                     mode: ClarityMode::LocalLaplacian,
+                    ..Default::default()
                 }),
                 dehaze: Some(Dehaze { amount: 20.0 }),
                 vignette: Some(Vignette { amount: -30.0, midpoint: 55.0, feather: 50.0 }),
@@ -227,6 +238,51 @@ fn recipe_cases() -> Vec<(&'static str, EditRecipe)> {
                     adjustments: LayerAdjustments { exposure: -0.35, saturation: 15.0, ..Default::default() },
                 }]),
                 ..Default::default()
+            },
+        ),
+        // 12. Multi-channel Levels (RGB + R + G + B) + 5-channel Curves (RGB + Luma + R + G + B)
+        (
+            "multichannel_levels_and_curves",
+            {
+                let mut r = EditRecipe {
+                    levels: Some(Levels::from_channels(
+                        LevelsChannel { input_black: 0.03, input_white: 0.96, midtone: 1.08, output_black: 0.01, output_white: 0.99 },
+                        LevelsChannel { input_black: 0.02, input_white: 0.95, midtone: 1.12, output_black: 0.0, output_white: 1.0 },
+                        LevelsChannel { input_black: 0.0, input_white: 1.0, midtone: 0.95, output_black: 0.01, output_white: 0.98 },
+                        LevelsChannel { input_black: 0.04, input_white: 0.92, midtone: 0.90, output_black: 0.03, output_white: 0.96 },
+                    )),
+                    ..Default::default()
+                };
+                r.set_curves(Some(Curves {
+                    rgb: vec![
+                        CurvePoint::new(0.0, 0.0),
+                        CurvePoint::new(0.25, 0.21),
+                        CurvePoint::new(0.75, 0.81),
+                        CurvePoint::new(1.0, 1.0),
+                    ],
+                    luma: vec![
+                        CurvePoint::new(0.0, 0.02),
+                        CurvePoint::new(0.3, 0.24),
+                        CurvePoint::new(0.7, 0.78),
+                        CurvePoint::new(1.0, 0.98),
+                    ],
+                    red: vec![
+                        CurvePoint::new(0.0, 0.0),
+                        CurvePoint::new(0.5, 0.56),
+                        CurvePoint::new(1.0, 1.0),
+                    ],
+                    green: vec![
+                        CurvePoint::new(0.0, 0.0),
+                        CurvePoint::new(0.5, 0.48),
+                        CurvePoint::new(1.0, 1.0),
+                    ],
+                    blue: vec![
+                        CurvePoint::new(0.0, 0.04),
+                        CurvePoint::new(0.5, 0.45),
+                        CurvePoint::new(1.0, 0.94),
+                    ],
+                }));
+                r
             },
         ),
     ]
@@ -289,6 +345,7 @@ fn guided_and_local_laplacian_prevent_halos_unlike_blur() {
                 eps: 0.05,
                 sigma_r: 1.0,
                 mode,
+                ..Default::default()
             }),
             ..Default::default()
         };

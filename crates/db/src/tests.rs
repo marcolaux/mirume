@@ -689,3 +689,546 @@ fn snapshots_styles_and_virtual_copies_crud() {
     assert_eq!(lib.virtual_copies(k1).unwrap().len(), 1);
     assert_eq!(lib.all_virtual_copies().unwrap().len(), 2);
 }
+
+fn obs(rel: &str, kind: MediaKind, size: u64, modified: Option<f64>) -> ObservedFile {
+    ObservedFile { rel: rel.into(), kind, size, modified }
+}
+
+#[test]
+fn edit_style_kind_normalizes_user_and_team_ignores_process_version() {
+    let lib = Library::open_in_memory().expect("open");
+    let st = lib.create_edit_style("Legacy User Style", "user", br#"{"schema":1}"#).expect("user style");
+    assert_eq!(st.kind, "style");
+    let preset = lib
+        .create_edit_style_typed("B&W Preset", EditStyleKind::Preset, br#"{"schema":1,"bw":true}"#)
+        .expect("preset");
+    assert_eq!(preset.kind, "preset");
+
+    // Team sync must ignore `processVersion` alongside `schema` so it is never broadcast as an unknown tool key.
+    let vol = volume();
+    let root = lib.add_root("/photos", &vol).expect("add root");
+    let keys = lib
+        .apply_listing(root.key, &vol.id, &[obs("a.arw", MediaKind::Raw, 100, Some(10.0))], &[])
+        .expect("list");
+    let k1 = keys[0];
+    lib.join_team(&TeamMembership {
+        team_id: "t1".into(),
+        team_name: "Studio".into(),
+        folder_path: "/photos/.mirume-team".into(),
+        device: mirume_core::team::TeamDeviceId::new("d-1"),
+        author: "Alice".into(),
+        joined_at: 100.0,
+    })
+    .expect("join team");
+    let tr_id = mirume_core::team::TeamRootId::new("r-1");
+    lib.update_team_roots(&[(tr_id.clone(), "Photos".into(), None, None)]).expect("team root");
+    lib.map_team_root(&tr_id, Some("/photos"), TeamRootMappedBy::User).expect("map root");
+    lib.set_file_edit(
+        k1,
+        br#"{"schema":1,"processVersion":2,"exposure":{"exposure":0.75}}"#,
+        "hash-1",
+    )
+    .expect("set edit");
+    lib.publish_team_changes().expect("publish");
+    let outbox = lib.pending_team_operations(100).expect("peek");
+    let fields: Vec<String> = outbox.into_iter().map(|(_, op)| op.field).collect();
+    assert!(fields.iter().any(|f| f == "recipe:exposure"), "fields={fields:?}");
+    assert!(!fields.iter().any(|f| f.contains("processVersion")), "processVersion leaked: {fields:?}");
+}
+
+#[test]
+fn missing_rows_and_smart_album_compiler_and_crud() {
+    use mirume_core::smart_album::{
+        MatchKind, SmartAlbumField, SmartAlbumOperator, SmartAlbumPredicate, SmartAlbumRule, SmartAlbumValue,
+    };
+
+    let lib = Library::open_in_memory().expect("open");
+    let vol = volume();
+    let root = lib.add_root("/shoot", &vol).expect("root");
+    let keys = lib
+        .apply_listing(
+            root.key,
+            &vol.id,
+            &[
+                obs("2026/IMG_0001.ARW", MediaKind::Raw, 40_000, Some(1_700_000_000.0)),
+                obs("2026/IMG_0002.JPG", MediaKind::Image, 5_000, Some(1_700_050_000.0)),
+                obs("2026/IMG_0003.ARW", MediaKind::Raw, 42_000, Some(1_600_000_000.0)),
+                obs("2026/GONE.ARW", MediaKind::Raw, 30_000, Some(1_700_000_000.0)),
+            ],
+            &[],
+        )
+        .expect("list");
+    let (k1, k2, k3, k4) = (keys[0], keys[1], keys[2], keys[3]);
+
+    lib.mark_missing(&[k4]).expect("mark missing");
+    let missing = lib.missing_rows().expect("missing rows");
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].key, k4);
+    assert_eq!(lib.roots_with_missing_files().expect("roots missing").get(&root.key), Some(&1));
+
+    lib.write_metadata(&[
+        (
+            k1,
+            FileMetadata {
+                capture_date: Some(1_700_000_000.0),
+                camera_model: Some("ILCE-7M4".into()),
+                lens_model: Some("FE 35mm F1.4 GM".into()),
+                iso: Some(800),
+                f_number: Some(1.4),
+                focal_length_mm: Some(35.0),
+                ..FileMetadata::default()
+            },
+        ),
+        (
+            k2,
+            FileMetadata {
+                capture_date: Some(1_700_050_000.0),
+                camera_model: Some("DC-S9".into()),
+                lens_model: Some("LUMIX S 50mm".into()),
+                iso: Some(100),
+                f_number: Some(2.8),
+                focal_length_mm: Some(50.0),
+                ..FileMetadata::default()
+            },
+        ),
+        (
+            k3,
+            FileMetadata {
+                capture_date: Some(1_600_000_000.0),
+                camera_model: Some("ILCE-7M4".into()),
+                iso: Some(3200),
+                f_number: Some(4.0),
+                focal_length_mm: Some(85.0),
+                ..FileMetadata::default()
+            },
+        ),
+    ])
+    .expect("meta");
+
+    lib.set_rating(k1, Some(5)).expect("rate 1");
+    lib.set_label(k1, Some("Red")).expect("label 1");
+    lib.set_user_tag(k1, "Portfolio", true).expect("tag 1");
+    lib.set_file_edit(k1, br#"{"schema":1,"exposure":{"exposure":0.5}}"#, "h1").expect("edit 1");
+
+    lib.set_rating(k2, Some(4)).expect("rate 2");
+    lib.set_user_tag(k2, "Portfolio", true).expect("tag 2");
+    lib.set_rejected(k3, true).expect("reject 3");
+
+    // Album group + move_album + smart album CRUD.
+    let grp = lib.create_album_group("Selects", None).expect("group");
+    let alb = lib.create_album("Prints", None).expect("album");
+    lib.move_album(alb.key, Some(grp.key)).expect("move album");
+    assert_eq!(lib.albums().expect("albums")[0].parent_key, Some(grp.key));
+
+    let pred = SmartAlbumPredicate::all([
+        SmartAlbumRule::new(SmartAlbumField::Tag, SmartAlbumOperator::Contains, SmartAlbumValue::Text("port".into())),
+        SmartAlbumRule::new(SmartAlbumField::Rating, SmartAlbumOperator::GreaterThanOrEqual, SmartAlbumValue::Int(4)),
+        SmartAlbumRule::new(SmartAlbumField::FileExtension, SmartAlbumOperator::NotEquals, SmartAlbumValue::Text("jpeg".into())),
+        SmartAlbumRule::new(SmartAlbumField::ColorLabel, SmartAlbumOperator::Equals, SmartAlbumValue::Text("Rot".into())),
+        SmartAlbumRule::new(SmartAlbumField::IsEdited, SmartAlbumOperator::Equals, SmartAlbumValue::Bool(true)),
+        SmartAlbumRule::new(SmartAlbumField::Iso, SmartAlbumOperator::GreaterThanOrEqual, SmartAlbumValue::Int(400)),
+        SmartAlbumRule::new(SmartAlbumField::FNumber, SmartAlbumOperator::LessThanOrEqual, SmartAlbumValue::Double(2.0)),
+        SmartAlbumRule::new(SmartAlbumField::FocalLengthMm, SmartAlbumOperator::Equals, SmartAlbumValue::Double(35.0)),
+        SmartAlbumRule::new(SmartAlbumField::CameraModel, SmartAlbumOperator::Contains, SmartAlbumValue::Text("7m4".into())),
+        SmartAlbumRule::new(SmartAlbumField::LensModel, SmartAlbumOperator::StartsWith, SmartAlbumValue::Text("fe 35".into())),
+        SmartAlbumRule::new(SmartAlbumField::MediaKind, SmartAlbumOperator::Equals, SmartAlbumValue::Text("raw".into())),
+        SmartAlbumRule::new(SmartAlbumField::Filename, SmartAlbumOperator::StartsWith, SmartAlbumValue::Text("img_0001".into())),
+        SmartAlbumRule::new(SmartAlbumField::AnyText, SmartAlbumOperator::Contains, SmartAlbumValue::Text("gm".into())),
+        SmartAlbumRule::new(SmartAlbumField::CaptureDate, SmartAlbumOperator::InLastDays, SmartAlbumValue::Int(7)),
+    ]);
+
+    let now_ref = 1_700_100_000.0;
+    let matched = lib.smart_album_file_keys_at(&pred, now_ref).expect("eval");
+    assert_eq!(matched, vec![k1]);
+
+    // Rejected rule (`rating == -1`) finds k3.
+    let rej_pred = SmartAlbumPredicate::Group {
+        match_kind: MatchKind::Any,
+        children: vec![SmartAlbumPredicate::Rule(SmartAlbumRule::new(
+            SmartAlbumField::Rating,
+            SmartAlbumOperator::Equals,
+            SmartAlbumValue::Int(-1),
+        ))],
+    };
+    assert_eq!(lib.smart_album_file_keys_at(&rej_pred, now_ref).expect("rej"), vec![k3]);
+
+    let smart = lib.create_smart_album("Hero RAWs", &pred, Some(grp.key)).expect("create smart");
+    let counts = lib.smart_album_counts_at(now_ref).expect("counts");
+    assert_eq!(counts.get(&smart.key), Some(&1));
+
+    lib.rename_smart_album(smart.key, "Top Selects").expect("rename smart");
+    lib.delete_smart_album(smart.key).expect("delete smart");
+    assert!(lib.smart_albums().expect("list smart").is_empty());
+}
+
+#[test]
+fn immich_log_and_export_folder_tables_work() {
+    let lib = Library::open_in_memory().expect("open");
+    let vol = volume();
+    let root = lib.add_root("/nas/photos", &vol).expect("root");
+    let keys = lib
+        .apply_listing(root.key, &vol.id, &[obs("2026/A.ARW", MediaKind::Raw, 500, Some(1.0))], &[])
+        .expect("list");
+    let k1 = keys[0];
+
+    // Immich account, path mapping, library, asset linking, album, source, published render.
+    lib.upsert_immich_account(&ImmichAccountRecord {
+        id: "acc-1".into(),
+        server_url: "https://immich.example".into(),
+        user_id: "u-1".into(),
+        display_name: "Alice".into(),
+        is_admin: true,
+        last_sync_at: Some(10.0),
+        last_asset_updated_at: None,
+    })
+    .expect("acc");
+    assert_eq!(lib.immich_accounts().expect("accs").len(), 1);
+
+    lib.upsert_immich_path_mapping(&ImmichPathMappingRecord {
+        account_id: "acc-1".into(),
+        server_prefix: "/data/photos".into(),
+        local_prefix: "/nas/photos".into(),
+        library_id: None,
+        kind: "external".into(),
+    })
+    .expect("mapping");
+    assert_eq!(lib.immich_path_mappings("acc-1").expect("maps").len(), 1);
+
+    lib.upsert_immich_library(&ImmichLibraryRecord {
+        id: "lib-1".into(),
+        account_id: "acc-1".into(),
+        owner_id: "u-1".into(),
+        name: "External".into(),
+        import_paths_json: r#"["/data/photos"]"#.into(),
+        refreshed_at: 10.0,
+    })
+    .expect("immich lib");
+    assert_eq!(lib.immich_libraries("acc-1").expect("libs").len(), 1);
+
+    lib.upsert_immich_assets(&[ImmichAssetRecord {
+        asset_id: "asset-1".into(),
+        account_id: "acc-1".into(),
+        owner_id: "u-1".into(),
+        library_id: Some("lib-1".into()),
+        original_path: "/data/photos/2026/A.ARW".into(),
+        local_path: Some("/nas/photos/2026/A.ARW".into()),
+        checksum: None,
+        asset_type: "IMAGE".into(),
+        is_trashed: false,
+        is_favorite: true,
+        rating: Some(5),
+        description: None,
+        width: Some(6000),
+        height: Some(4000),
+        make: Some("Sony".into()),
+        model: Some("ILCE-7M4".into()),
+        lens_model: None,
+        date_time_original: Some(100.0),
+        time_zone: None,
+        iso: Some(100),
+        f_number: Some(2.8),
+        exposure_time_s: Some(0.01),
+        focal_length_mm: Some(50.0),
+        duration_ms: None,
+        file_created_at: 100.0,
+        file_modified_at: 100.0,
+        updated_at: 100.0,
+        file_key: None,
+        visibility: Some("timeline".into()),
+    }])
+    .expect("upsert asset");
+    assert_eq!(lib.link_immich_assets().expect("link"), 1);
+    assert_eq!(lib.immich_asset("asset-1").expect("get").expect("some").file_key, Some(k1));
+
+    lib.upsert_immich_album(&ImmichAlbumRecord {
+        id: "ialb-1".into(),
+        account_id: "acc-1".into(),
+        name: "Trip".into(),
+        owner_user_id: "u-1".into(),
+        owner_name: "Alice".into(),
+        role: "owner".into(),
+        is_shared: false,
+        asset_count: 1,
+        updated_at: 100.0,
+        last_modified_asset_at: None,
+    })
+    .expect("ialb");
+    lib.set_immich_album_assets("ialb-1", &["asset-1".into()]).expect("album assets");
+    assert_eq!(lib.immich_album_assets("ialb-1").expect("get assets"), vec!["asset-1"]);
+
+    lib.upsert_immich_source(&ImmichSourceRecord {
+        root_key: root.key,
+        account_id: "acc-1".into(),
+        owner_id: "u-1".into(),
+        kind: "external".into(),
+    })
+    .expect("immich source");
+    assert_eq!(lib.immich_sources().expect("sources").len(), 1);
+
+    lib.upsert_published_render(&PublishedRenderRecord {
+        path: "/edits/A__edit.heic".into(),
+        account_id: "acc-1".into(),
+        file_id: "fid-1".into(),
+        copy_id: String::new(),
+        asset_id: Some("asset-1".into()),
+        stack_id: None,
+        stack_state: "pending".into(),
+        recipe_hash: "abc".into(),
+        format: "heic".into(),
+        written_at: 100.0,
+        last_error: None,
+    })
+    .expect("render");
+    assert_eq!(lib.published_renders_for_file("fid-1").expect("renders").len(), 1);
+
+    // Log detection & camera log override (auto detection must never overwrite userPerClip).
+    lib.set_log_detection(k1, Some("sonySLog3"), 2, "userPerClip").expect("user log");
+    lib.record_auto_log_detection(k1, None, 1, "heuristic").expect("auto log ignored");
+    assert_eq!(lib.log_detection(k1).expect("get log").expect("some").profile.as_deref(), Some("sonySLog3"));
+
+    lib.set_camera_log_override("DC-S9", Some("Panasonic"), Some("panasonicVLog")).expect("cam override");
+    assert_eq!(lib.camera_log_overrides().expect("cam overrides").len(), 1);
+
+    // Export folders.
+    lib.register_export_folder(root.key, "2026/export/").expect("register export");
+    assert_eq!(lib.export_folder_paths().expect("export paths"), vec!["/nas/photos/2026/export"]);
+}
+
+#[test]
+fn mirume_project_document_uses_delete_journal_advisory_lock_and_save_as() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let proj_path = dir.path().join("shoot.mirume");
+    let copy_path = dir.path().join("shoot-copy.mirume");
+
+    let gate = WriteGate::new();
+    gate.allow_project_document(&proj_path).expect("allow proj");
+    gate.allow_project_document(&copy_path).expect("allow copy");
+
+    let doc = ProjectDocument::open_at(&proj_path, &gate, 1000.0, 60.0).expect("open doc");
+    assert!(!doc.is_read_only());
+    assert_eq!(doc.journal_mode().expect("journal").to_lowercase(), "delete");
+    let orig_id = doc.project_id().expect("project_id").to_owned();
+
+    doc.add_membership(&["f1".into(), "f2".into()]).expect("membership");
+    let col = doc.create_collection("Selects", "grid").expect("collection");
+    doc.add_to_collection(&col.id, "f1", "").expect("add to col");
+    doc.upsert_canvas_item(&CanvasItemRecord {
+        scope_id: String::new(),
+        file_id: "f1".into(),
+        x: 10.0,
+        y: 20.0,
+        width: 300.0,
+        height: 200.0,
+        z: 1,
+        rotation: 0.0,
+    })
+    .expect("canvas");
+    doc.set_workspace_layout_json(r#"{"version":1}"#).expect("layout");
+
+    // Second open while live lock is held must open read-only and refuse writes.
+    let ro = ProjectDocument::open_at(&proj_path, &gate, 1010.0, 60.0).expect("open ro");
+    assert!(ro.is_read_only());
+    assert!(ro.blocked_by().is_some());
+    assert!(ro.add_membership(&["f3".into()]).is_err());
+    assert_eq!(ro.membership().expect("ro membership"), vec!["f1", "f2"]);
+    drop(ro);
+
+    // Heartbeat extends lock; save_as creates a writable copy with a fresh project_id.
+    doc.refresh_lock_at(1030.0).expect("heartbeat");
+    let saved = doc.save_as(&copy_path, &gate).expect("save_as");
+    assert!(!saved.is_read_only());
+    assert_eq!(saved.membership().expect("copy membership"), vec!["f1", "f2"]);
+    assert_ne!(saved.project_id(), Some(orig_id.as_str()));
+    saved.release_lock().expect("release saved");
+
+    // Release lock -> reopen writably.
+    doc.release_lock().expect("release");
+    drop(doc);
+    let reopened = ProjectDocument::open_at(&proj_path, &gate, 1035.0, 60.0).expect("reopen");
+    assert!(!reopened.is_read_only());
+    assert_eq!(reopened.workspace_layout_json().expect("layout").as_deref(), Some(r#"{"version":1}"#));
+    reopened.release_lock().expect("release reopened");
+
+    // Simulate stale lock (> 60s old) from another host: must be taken over automatically.
+    {
+        let conn = rusqlite::Connection::open(&proj_path).expect("raw open");
+        conn.execute(
+            "INSERT OR REPLACE INTO access_lock (id, host, process_id, owner_token, taken_at, heartbeat_at)
+             VALUES (1, 'other-mac.local', 99999, 'stale-tok', 100.0, 100.0)",
+            [],
+        )
+        .expect("seed stale lock");
+    }
+    let blocked_fresh = ProjectDocument::open_at(&proj_path, &gate, 140.0, 60.0).expect("fresh remote lock");
+    assert!(blocked_fresh.is_read_only());
+    drop(blocked_fresh);
+
+    let taken_over = ProjectDocument::open_at(&proj_path, &gate, 165.0, 60.0).expect("stale takeover");
+    assert!(!taken_over.is_read_only());
+    taken_over.release_lock().expect("release taken over");
+}
+
+#[test]
+fn relink_engine_and_duplicates_match_swift() {
+    let lib = Library::open_in_memory().expect("open");
+    let vol = volume();
+    let root = lib.add_root("/old/trip", &vol).expect("root");
+    let keys = lib
+        .apply_listing(
+            root.key,
+            &vol.id,
+            &[
+                obs("day1/A.ARW", MediaKind::Raw, 1000, Some(1.0)),
+                obs("day1/B.ARW", MediaKind::Raw, 2000, Some(2.0)),
+                obs("day1/C.ARW", MediaKind::Raw, 3000, Some(3.0)),
+            ],
+            &[],
+        )
+        .expect("list");
+    let (ka, kb, kc) = (keys[0], keys[1], keys[2]);
+    lib.mark_missing(&[ka, kb, kc]).expect("missing");
+
+    let candidates = vec![
+        obs("day1/A.ARW", MediaKind::Raw, 1000, Some(1.0)),   // RelativePathAndSize
+        obs("renamed/B.ARW", MediaKind::Raw, 2000, Some(2.0)), // FilenameAndSize
+        obs("other/C.ARW", MediaKind::Raw, 9999, Some(3.0)),   // FilenameOnly (different size)
+    ];
+    let assess = lib.assess_relink(root.key, "/new/trip", &vol.id, &candidates).expect("assess");
+    assert_eq!(assess.total_missing, 3);
+    assert!((assess.coverage() - 1.0).abs() < 1e-6);
+    assert_eq!(assess.matches[0].evidence, RelinkEvidence::RelativePathAndSize);
+    assert_eq!(assess.matches[1].evidence, RelinkEvidence::FilenameAndSize);
+    assert_eq!(assess.matches[2].evidence, RelinkEvidence::FilenameOnly);
+
+    // Apply with default bulk threshold `FilenameAndSize`: A and B relink, C stays missing.
+    let rep = lib.apply_relink(&assess, RelinkEvidence::FilenameAndSize).expect("apply");
+    assert_eq!(rep.relinked, vec![ka, kb]);
+    assert_eq!(rep.still_missing, vec![kc]);
+    assert_eq!(lib.roots().expect("roots")[0].path, "/new/trip");
+
+    // Duplicates: add a twin of A.ARW with identical byte size.
+    let dup_keys = lib
+        .apply_listing(root.key, &vol.id, &[obs("copy/A_copy.ARW", MediaKind::Raw, 1000, Some(10.0))], &[])
+        .expect("add dup");
+    let k_dup = dup_keys[0];
+    let unhashed = lib.unhashed_duplicate_candidates().expect("unhashed");
+    assert_eq!(unhashed.len(), 2);
+
+    let digest = [0xABu8; 32];
+    assert_eq!(lib.store_content_hashes_if_missing(&[(ka, 2, &digest), (k_dup, 2, &digest)]).expect("store"), 2);
+    lib.set_rating(k_dup, Some(5)).expect("rate copy");
+
+    let groups = lib.duplicate_groups().expect("groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].redundant_bytes(), 1000);
+    // Rated copy wins suggested_keep.
+    assert_eq!(groups[0].suggested_keep(), Some(k_dup));
+}
+
+#[test]
+fn capture_one_catalog_importer_reads_catalog_and_smart_criteria() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let c1_db = dir.path().join("Studio.cocatalogdb");
+    {
+        let conn = rusqlite::Connection::open(&c1_db).expect("create c1");
+        conn.execute_batch(
+            "
+            CREATE TABLE ZENTITIES (Z_ENT INTEGER, ZNAME TEXT);
+            INSERT INTO ZENTITIES VALUES (2, 'AlbumCollection'), (5, 'SmartCollection'), (7, 'ProjectCollection'), (8, 'VirtualFolderCollection');
+
+            CREATE TABLE ZPATHLOCATION (Z_PK INTEGER PRIMARY KEY, ZWINROOT TEXT, ZMACROOT TEXT, ZRELATIVEPATH TEXT, ZISRELATIVE INTEGER);
+            INSERT INTO ZPATHLOCATION VALUES (1, 'X:/Photos', NULL, '2025/Shoot', 0);
+
+            CREATE TABLE ZIMAGE (Z_PK INTEGER PRIMARY KEY, ZIMAGELOCATION INTEGER, ZIMAGEFILENAME TEXT, ZISINSIDECATALOG INTEGER, ZISTRASHED INTEGER);
+            INSERT INTO ZIMAGE VALUES (10, 1, 'A1.ARW', 0, 0);
+            INSERT INTO ZIMAGE VALUES (11, 1, 'A2.JPG', 0, 0);
+            INSERT INTO ZIMAGE VALUES (12, 1, 'TRASHED.ARW', 0, 1);
+
+            CREATE TABLE ZVARIANT (Z_PK INTEGER PRIMARY KEY, ZIMAGE INTEGER, ZINDEX INTEGER, ZCOMBINEDSETTINGS INTEGER, ZADJUSTMENTLAYER INTEGER);
+            INSERT INTO ZVARIANT VALUES (100, 10, 0, 200, NULL);
+            INSERT INTO ZVARIANT VALUES (101, 11, 0, 201, NULL);
+
+            CREATE TABLE ZVARIANTLAYER (Z_PK INTEGER PRIMARY KEY, ZMETADATA INTEGER);
+            INSERT INTO ZVARIANTLAYER VALUES (200, 300), (201, 301);
+
+            CREATE TABLE ZVARIANTMETADATA (Z_PK INTEGER PRIMARY KEY, ZBASIC_RATING INTEGER, ZCOLOR_TAG_INDEX INTEGER, ZBASIC_LABEL TEXT, ZCONTENT_KEYWORDS TEXT);
+            INSERT INTO ZVARIANTMETADATA VALUES (300, 5, 4, NULL, 'Portfolio, Street');
+            INSERT INTO ZVARIANTMETADATA VALUES (301, 3, 1, NULL, 'Portfolio');
+
+            CREATE TABLE ZCOLLECTION (
+                Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, ZUUID TEXT, ZNAME TEXT, ZPARENT INTEGER,
+                ZCOLLECTIONINDEX INTEGER, ZSMARTCRITERIA TEXT,
+                ZLASTCAPTURESCOLLECTION INTEGER, ZLASTIMPORTSCOLLECTION INTEGER, ZTRASHCOLLECTION INTEGER, ZALLIMAGESCOLLECTION INTEGER
+            );
+            INSERT INTO ZCOLLECTION (Z_PK, Z_ENT, ZUUID, ZNAME, ZPARENT, ZCOLLECTIONINDEX) VALUES (1, 8, 'grp-1', 'Client Work', NULL, 0);
+            INSERT INTO ZCOLLECTION (Z_PK, Z_ENT, ZUUID, ZNAME, ZPARENT, ZCOLLECTIONINDEX) VALUES (2, 2, 'alb-1', 'Hero Picks', 1, 1);
+            INSERT INTO ZCOLLECTION (Z_PK, Z_ENT, ZUUID, ZNAME, ZPARENT, ZCOLLECTIONINDEX, ZSMARTCRITERIA) VALUES (
+                3, 5, 'smt-1', '5-Star RAWs', 1, 2,
+                '<MatchOperator Kind=\"AND\"><Condition Enabled=\"YES\"><Key>IB_I_BASIC_RATING</Key><Operator>5</Operator><Criterion>4</Criterion></Condition><Condition Enabled=\"YES\"><Key>IB_S_EXP_FORMAT</Key><Operator>8</Operator><Criterion>jpg</Criterion></Condition></MatchOperator>'
+            );
+
+            CREATE TABLE ZVARIANTINCOLLECTION (ZCOLLECTION INTEGER, ZVARIANT INTEGER);
+            INSERT INTO ZVARIANTINCOLLECTION VALUES (2, 100);
+            ",
+        )
+        .expect("seed c1");
+    }
+
+    let lib = Library::open_in_memory().expect("open lib");
+    let vol = volume();
+    let root = lib.add_root("/Volumes/NAS/Photos", &vol).expect("add root");
+    let keys = lib
+        .apply_listing(
+            root.key,
+            &vol.id,
+            &[
+                obs("2025/Shoot/A1.ARW", MediaKind::Raw, 40_000, Some(1.0)),
+                obs("2025/Shoot/A2.JPG", MediaKind::Image, 5_000, Some(2.0)),
+            ],
+            &[],
+        )
+        .expect("list");
+    let (k1, k2) = (keys[0], keys[1]);
+
+    let insp = CaptureOneCatalogImporter::inspect(&c1_db, &lib).expect("inspect");
+    assert_eq!(insp.total_images, 2);
+    assert_eq!(insp.roots.len(), 1);
+    assert_eq!(insp.roots[0].prefix, "X:/Photos");
+    assert_eq!(insp.roots[0].suggested_local_path.as_deref(), Some("/Volumes/NAS/Photos"));
+    assert_eq!(insp.smart_albums.len(), 1);
+
+    let mut mappings = std::collections::HashMap::new();
+    mappings.insert("X:/Photos".to_owned(), "/Volumes/NAS/Photos".to_owned());
+    let preview = CaptureOneCatalogImporter::evaluate_mappings(&mappings, &c1_db, &lib).expect("preview");
+    assert_eq!(preview.total_matched_images, 2);
+    assert_eq!(preview.total_matched_album_members, 1);
+
+    let opts = CaptureOneImportOptions::default();
+    let report = CaptureOneCatalogImporter::perform_import(&c1_db, &mappings, &opts, &lib).expect("import");
+    assert_eq!(report.matched_images, 2);
+    assert_eq!(report.groups_created, 1);
+    assert_eq!(report.albums_created, 1);
+    assert_eq!(report.album_memberships_added, 1);
+    assert_eq!(report.smart_albums_created, 1);
+    assert_eq!(report.ratings_applied, 2);
+    assert_eq!(report.keyword_links_added, 3);
+
+    assert_eq!(lib.rating(k1).expect("r1").expect("some").stars, Some(5));
+    assert_eq!(lib.rating(k1).expect("r1").expect("some").label.as_deref(), Some("Green"));
+    assert_eq!(lib.rating(k2).expect("r2").expect("some").label.as_deref(), Some("Red"));
+    assert_eq!(lib.user_tags(k1).expect("tags1"), vec!["Portfolio", "Street"]);
+
+    // Imported smart album evaluates live against Mirume's library and finds only k1 (RAW, >=4 stars, !=jpg).
+    let smart_counts = lib.smart_album_counts().expect("smart counts");
+    let smt = &lib.smart_albums().expect("smts")[0];
+    assert_eq!(smart_counts.get(&smt.key), Some(&1));
+
+    // Re-importing is idempotent (updates rather than duplicating groups/albums/smart albums).
+    let report2 = CaptureOneCatalogImporter::perform_import(&c1_db, &mappings, &opts, &lib).expect("reimport");
+    assert_eq!(report2.groups_created, 0);
+    assert_eq!(report2.groups_updated, 1);
+    assert_eq!(report2.albums_created, 0);
+    assert_eq!(report2.albums_updated, 1);
+    assert_eq!(report2.smart_albums_created, 0);
+    assert_eq!(report2.smart_albums_updated, 1);
+}

@@ -3,11 +3,14 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::recipe::{ClarityMode, CurvePoint, EditRecipe, Layer, Mask, ProcessVersion, WhiteBalance};
+use crate::recipe::{
+    ClarityMode, CurvePoint, Curves, EditRecipe, Layer, Levels, LevelsChannel, Mask, MaskLayer, MaskShape,
+    ProcessVersion, WhiteBalance, curve_points_are_identity,
+};
 
 /// Maximum local adjustment layers evaluated in one fused pass.
 pub const MAX_LAYERS: usize = 8;
-/// Number of samples in the baked 1D tone curve LUT (`64 * vec4<f32>`).
+/// Number of samples in the baked 1D tone LUT (`256 * vec4<f32>` for `[R, G, B, Luma]`).
 pub const CURVE_LUT_LEN: usize = 256;
 /// Number of reference intensities `K` in Fast Local Laplacian (Aubry et al. 2014).
 pub const LLAP_SAMPLES: usize = 9;
@@ -46,9 +49,9 @@ pub struct DevelopUniforms {
     pub tone1: [f32; 4],
     /// `[highlights, shadows, whites, blacks]` (each normalised `-1..=1`)
     pub hdr: [f32; 4],
-    /// `[input_black, input_white, midtone_gamma, output_black]`
+    /// Reserved / master levels preview `[input_black, input_white, midtone_gamma, output_black]`
     pub levels0: [f32; 4],
-    /// `[output_white, levels_enabled (0/1), curve_enabled (0/1), bw_enabled (0/1)]`
+    /// `[output_white, tone_lut_rgb_enabled (0/1), tone_lut_luma_enabled (0/1), bw_enabled (0/1)]`
     pub levels1: [f32; 4],
     /// `[red, yellow, green, cyan]` B&W channel tweaks (`-1..=1`)
     pub bw0: [f32; 4],
@@ -68,17 +71,18 @@ pub struct DevelopUniforms {
     pub dest: [f32; 4],
     /// Up to 8 local adjustment layers.
     pub layers: [GpuLayer; MAX_LAYERS],
-    /// 256-entry monotone tone curve LUT packed as `64 * vec4<f32>`.
-    pub curve_lut: [[f32; 4]; CURVE_LUT_LEN / 4],
+    /// 256-entry 4-channel tone LUT (`[R, G, B, Luma]`) baking all 4 `Levels`
+    /// channels (`rgb`, `red`, `green`, `blue`) and all 5 `Curves` channels
+    /// (`rgb`, `luma`, `red`, `green`, `blue`).
+    pub tone_lut: [[f32; 4]; CURVE_LUT_LEN],
 }
 
 impl Default for DevelopUniforms {
     fn default() -> Self {
-        let mut lut = [[0.0f32; 4]; CURVE_LUT_LEN / 4];
-        for (i, chunk) in lut.iter_mut().enumerate() {
-            for (j, slot) in chunk.iter_mut().enumerate() {
-                *slot = (i * 4 + j) as f32 / (CURVE_LUT_LEN - 1) as f32;
-            }
+        let mut lut = [[0.0f32; 4]; CURVE_LUT_LEN];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let v = i as f32 / (CURVE_LUT_LEN - 1) as f32;
+            *slot = [v, v, v, v];
         }
         Self {
             wb: [1.0, 1.0, 1.0, ProcessVersion::CURRENT.as_u32() as f32],
@@ -96,7 +100,7 @@ impl Default for DevelopUniforms {
             view: [0.0, 0.0, 1.0, 0.0],
             dest: [1.0, 1.0, 1.0, 1.0],
             layers: [GpuLayer::default(); MAX_LAYERS],
-            curve_lut: lut,
+            tone_lut: lut,
         }
     }
 }
@@ -184,22 +188,23 @@ impl DevelopPlan {
             ..DevelopUniforms::default()
         };
 
+        let curves_all = norm.curves_all();
+        let (tone_lut, rgb_active, luma_active) = bake_tone_lut(norm.levels.as_ref(), curves_all.as_ref());
+        u.tone_lut = tone_lut;
         if let Some(lv) = norm.levels {
-            let ib = lv.input_black.clamp(0.0, 0.99) as f32;
-            let iw = lv.input_white.clamp(f64::from(ib) + 0.01, 1.0) as f32;
-            let mid = lv.midtone.clamp(0.1, 10.0) as f32;
-            let ob = lv.output_black.clamp(0.0, 1.0) as f32;
-            let ow = lv.output_white.clamp(0.0, 1.0) as f32;
+            let rgb = lv.effective_rgb();
+            let ib = rgb.input_black.clamp(0.0, 0.99) as f32;
+            let iw = rgb.input_white.clamp(f64::from(ib) + 0.01, 1.0) as f32;
+            let mid = rgb.midtone.clamp(0.1, 10.0) as f32;
+            let ob = rgb.output_black.clamp(0.0, 1.0) as f32;
+            let ow = rgb.output_white.clamp(0.0, 1.0) as f32;
             u.levels0 = [ib, iw, mid, ob];
             u.levels1[0] = ow;
+        }
+        if rgb_active {
             u.levels1[1] = 1.0;
         }
-
-        if let Some(curve) = &norm.curves {
-            let lut = bake_curve_lut(&curve.points);
-            for i in 0..(CURVE_LUT_LEN / 4) {
-                u.curve_lut[i] = [lut[i * 4], lut[i * 4 + 1], lut[i * 4 + 2], lut[i * 4 + 3]];
-            }
+        if luma_active {
             u.levels1[2] = 1.0;
         }
 
@@ -213,13 +218,22 @@ impl DevelopPlan {
                 (bw.green / 100.0).clamp(-1.0, 1.0) as f32,
                 (bw.cyan / 100.0).clamp(-1.0, 1.0) as f32,
             ];
+            let (tint_hue, tint_strength) = if bw.tone_strength > 1e-5 {
+                (bw.tone_hue as f32, (bw.tone_strength / 100.0).clamp(0.0, 1.0) as f32)
+            } else if bw.highlight_saturation > 1e-5 {
+                (bw.highlight_hue as f32, (bw.highlight_saturation / 100.0).clamp(0.0, 1.0) as f32)
+            } else if bw.shadow_saturation > 1e-5 {
+                (bw.shadow_hue as f32, (bw.shadow_saturation / 100.0).clamp(0.0, 1.0) as f32)
+            } else {
+                (0.0, 0.0)
+            };
             u.bw1 = [
                 (bw.blue / 100.0).clamp(-1.0, 1.0) as f32,
                 (bw.magenta / 100.0).clamp(-1.0, 1.0) as f32,
-                (bw.tone_strength / 100.0).clamp(0.0, 1.0) as f32,
+                tint_strength,
                 0.0,
             ];
-            let tint = hue_to_rgb_tint(bw.tone_hue as f32);
+            let tint = hue_to_rgb_tint(tint_hue);
             u.bw_tint = [tint[0], tint[1], tint[2], 0.0];
         }
 
@@ -235,6 +249,19 @@ impl DevelopPlan {
             for layer in layers.iter().filter(|l| !l.is_identity()).take(MAX_LAYERS) {
                 u.layers[layer_count] = pack_layer(layer);
                 layer_count += 1;
+            }
+        }
+        if layer_count == 0
+            && let Some(mask_layers) = &norm.mask_layers
+        {
+            for layer in mask_layers.iter().filter(|l| l.is_effective()) {
+                if layer_count >= MAX_LAYERS {
+                    break;
+                }
+                if let Some(packed) = pack_mask_layer(layer) {
+                    u.layers[layer_count] = packed;
+                    layer_count += 1;
+                }
             }
         }
 
@@ -311,6 +338,131 @@ fn pack_layer(layer: &Layer) -> GpuLayer {
     }
 }
 
+fn pack_mask_layer(layer: &MaskLayer) -> Option<GpuLayer> {
+    let comp = layer.mask.components.first()?;
+    let opacity = (layer.opacity / 100.0).clamp(0.0, 1.0) as f32;
+    let invert = comp.is_inverted;
+    let (kind, feather, geom) = match &comp.shape {
+        MaskShape::Linear(g) => (
+            1.0,
+            0.0,
+            [g.start.x as f32, g.start.y as f32, g.end.x as f32, g.end.y as f32],
+        ),
+        MaskShape::Radial(g) => (
+            2.0,
+            ((g.feather / 100.0) as f32).clamp(0.01, 1.0),
+            [
+                g.center.x as f32,
+                g.center.y as f32,
+                (g.radius_x as f32).max(1e-3),
+                (g.radius_y as f32).max(1e-3),
+            ],
+        ),
+        MaskShape::LuminanceRange(r) => (
+            3.0,
+            (r.softness as f32).clamp(0.01, 0.5),
+            [(r.low as f32).clamp(0.0, 1.0), (r.high as f32).clamp(0.0, 1.0), 0.0, 0.0],
+        ),
+        _ => return None,
+    };
+    let adj = &layer.adjustments;
+    let exp = adj.exposure.unwrap_or_default();
+    let cl = adj.clarity.unwrap_or_default();
+    let lwb = match adj.white_balance {
+        Some(w) => wb_multipliers(w.temperature, w.tint),
+        None => [1.0, 1.0, 1.0],
+    };
+    Some(GpuLayer {
+        meta: [kind, opacity, if invert { 1.0 } else { 0.0 }, feather],
+        geom,
+        adj0: [
+            exp.exposure.clamp(-4.0, 4.0) as f32,
+            (1.0 + exp.contrast / 100.0 * 0.75).clamp(0.25, 2.0) as f32,
+            (1.0 + exp.saturation / 100.0).clamp(0.0, 2.0) as f32,
+            (cl.amount / 100.0).clamp(-1.0, 1.0) as f32,
+        ],
+        adj1: [lwb[0], lwb[1], lwb[2], 0.0],
+    })
+}
+
+/// Evaluates one [`LevelsChannel`] on a display-referred `x` in `[0, 1]`.
+pub fn apply_levels_channel(ch: &LevelsChannel, x: f64) -> f64 {
+    if ch.is_identity() {
+        return x;
+    }
+    let ib = ch.input_black.clamp(0.0, 0.99);
+    let iw = ch.input_white.clamp(ib + 1e-4, 1.0);
+    let mid = ch.midtone.clamp(0.05, 10.0);
+    let ob = ch.output_black.clamp(0.0, 1.0);
+    let ow = ch.output_white.clamp(0.0, 1.0);
+    let norm = ((x - ib) / (iw - ib)).clamp(0.0, 1.0);
+    let shaped = norm.powf(1.0 / mid);
+    ob + shaped * (ow - ob)
+}
+
+/// Bakes all 4 `Levels` channels (`rgb`, `red`, `green`, `blue`) and all 5
+/// `Curves` channels (`rgb`, `luma`, `red`, `green`, `blue`) into one 256×4
+/// `[R, G, B, Luma]` LUT in Capture One / Swift `ToneLUT` order:
+/// `levels.rgb -> levels.<ch> -> curves.rgb -> curves.<ch>`, with `curves.luma`
+/// in slot 3. Returns `(lut, rgb_active, luma_active)`.
+pub fn bake_tone_lut(
+    levels: Option<&Levels>,
+    curves: Option<&Curves>,
+) -> ([[f32; 4]; CURVE_LUT_LEN], bool, bool) {
+    let lv = levels.copied().unwrap_or_default().normalized();
+    let cv = curves.cloned().unwrap_or_default();
+
+    let rgb_active = !lv.is_identity()
+        || !curve_points_are_identity(&cv.rgb)
+        || !curve_points_are_identity(&cv.red)
+        || !curve_points_are_identity(&cv.green)
+        || !curve_points_are_identity(&cv.blue);
+    let luma_active = !curve_points_are_identity(&cv.luma);
+
+    let mut out = [[0.0f32; 4]; CURVE_LUT_LEN];
+    if !rgb_active && !luma_active {
+        for (i, slot) in out.iter_mut().enumerate() {
+            let v = i as f32 / (CURVE_LUT_LEN - 1) as f32;
+            *slot = [v, v, v, v];
+        }
+        return (out, false, false);
+    }
+
+    let rgb_spline = MonotoneSpline::new(&cv.rgb);
+    let ch_splines = [
+        MonotoneSpline::new(&cv.red),
+        MonotoneSpline::new(&cv.green),
+        MonotoneSpline::new(&cv.blue),
+    ];
+    let ch_levels = [lv.red, lv.green, lv.blue];
+    let luma_spline = MonotoneSpline::new(&cv.luma);
+
+    for (i, slot) in out.iter_mut().enumerate() {
+        let x = i as f64 / (CURVE_LUT_LEN - 1) as f64;
+        if rgb_active {
+            let shared = apply_levels_channel(&lv.rgb, x);
+            for c in 0..3 {
+                let leveled = apply_levels_channel(&ch_levels[c], shared);
+                let after_rgb = rgb_spline.eval(leveled);
+                let after_ch = ch_splines[c].eval(after_rgb);
+                slot[c] = after_ch.clamp(0.0, 1.0) as f32;
+            }
+        } else {
+            let v = x as f32;
+            slot[0] = v;
+            slot[1] = v;
+            slot[2] = v;
+        }
+        slot[3] = if luma_active {
+            luma_spline.eval(x).clamp(0.0, 1.0) as f32
+        } else {
+            x as f32
+        };
+    }
+
+    (out, rgb_active, luma_active)
+}
+
 /// Converts Kelvin temperature (`2000..=50000`, D65 = 6500) and green–magenta
 /// tint (`-150..=150`) to smooth, luminance-normalised linear RGB multipliers.
 ///
@@ -321,17 +473,14 @@ pub fn wb_multipliers(temperature: Option<f64>, tint: Option<f64>) -> [f32; 3] {
     if (temp - WhiteBalance::NEUTRAL_TEMP).abs() < 1e-4 && tint.abs() < 1e-4 {
         return [1.0, 1.0, 1.0];
     }
-    // Mired shift relative to D65 (1e6 / 6500 ≈ 153.846 mireds).
-    // Higher Kelvin = warmer scene correction (more R, less B) in photographic WB sliders.
     let mired_ref = 1_000_000.0 / WhiteBalance::NEUTRAL_TEMP;
     let mired = 1_000_000.0 / temp;
-    let warm = (mired_ref - mired) / 250.0; // positive when temp > 6500 K
-    let magenta = tint / 150.0; // positive = more magenta (less green)
+    let warm = (mired_ref - mired) / 250.0;
+    let magenta = tint / 150.0;
 
     let r = (2.0_f64.powf(warm * 0.55 + magenta * 0.15)) as f32;
     let g = (2.0_f64.powf(-magenta * 0.35)) as f32;
     let b = (2.0_f64.powf(-warm * 0.65 + magenta * 0.15)) as f32;
-    // Normalise luminance so WB shifts colour without changing mid-grey brightness.
     let y = (r * LUMA[0] + g * LUMA[1] + b * LUMA[2]).max(1e-4);
     [r / y, g / y, b / y]
 }
@@ -361,84 +510,94 @@ fn hue_to_rgb_tint(hue_deg: f32) -> [f32; 3] {
         4 => (x, 0.0, 1.0),
         _ => (1.0, 0.0, x),
     };
-    // Mix halfway toward neutral white and luminance-normalise for pleasing monochrome toning.
     let rgb = [0.5 + 0.5 * r, 0.5 + 0.5 * g, 0.5 + 0.5 * b];
     let y = (rgb[0] * LUMA[0] + rgb[1] * LUMA[1] + rgb[2] * LUMA[2]).max(1e-4);
     [rgb[0] / y, rgb[1] / y, rgb[2] / y]
 }
 
-/// Bakes a Fritsch-Carlson monotone cubic Hermite spline from control points
-/// into a 256-entry `[0, 1]` LUT. Shared identically by GPU and CPU.
-pub fn bake_curve_lut(raw_points: &[CurvePoint]) -> [f32; CURVE_LUT_LEN] {
-    let mut out = [0.0f32; CURVE_LUT_LEN];
-    let mut pts: Vec<(f64, f64)> = raw_points
-        .iter()
-        .map(|p| (p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)))
-        .collect();
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    pts.dedup_by(|b, a| (b.0 - a.0).abs() < 1e-6);
-    if pts.len() < 2 {
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = i as f32 / (CURVE_LUT_LEN - 1) as f32;
-        }
-        return out;
-    }
+/// Fritsch-Carlson monotone cubic Hermite spline (matches Swift `MonotoneCurve`).
+struct MonotoneSpline {
+    pts: Vec<(f64, f64)>,
+    dx: Vec<f64>,
+    m: Vec<f64>,
+}
 
-    let n = pts.len();
-    let mut dx = vec![0.0; n - 1];
-    let mut delta = vec![0.0; n - 1];
-    for i in 0..(n - 1) {
-        dx[i] = (pts[i + 1].0 - pts[i].0).max(1e-9);
-        delta[i] = (pts[i + 1].1 - pts[i].1) / dx[i];
-    }
-
-    let mut m = vec![0.0; n];
-    m[0] = delta[0];
-    m[n - 1] = delta[n - 2];
-    for i in 1..(n - 1) {
-        if delta[i - 1] * delta[i] <= 0.0 {
-            m[i] = 0.0;
-        } else {
-            m[i] = 0.5 * (delta[i - 1] + delta[i]);
+impl MonotoneSpline {
+    fn new(raw_points: &[CurvePoint]) -> Self {
+        let mut pts: Vec<(f64, f64)> = raw_points
+            .iter()
+            .map(|p| (p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)))
+            .collect();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pts.dedup_by(|b, a| (b.0 - a.0).abs() < 1e-6);
+        if pts.len() < 2 {
+            pts = vec![(0.0, 0.0), (1.0, 1.0)];
         }
-    }
-    for i in 0..(n - 1) {
-        if delta[i].abs() < 1e-12 {
-            m[i] = 0.0;
-            m[i + 1] = 0.0;
-        } else {
-            let alpha = m[i] / delta[i];
-            let beta = m[i + 1] / delta[i];
-            let r = alpha.hypot(beta);
-            if r > 3.0 {
-                let tau = 3.0 / r;
-                m[i] = tau * alpha * delta[i];
-                m[i + 1] = tau * beta * delta[i];
+        let n = pts.len();
+        let mut dx = vec![0.0; n - 1];
+        let mut delta = vec![0.0; n - 1];
+        for i in 0..(n - 1) {
+            dx[i] = (pts[i + 1].0 - pts[i].0).max(1e-9);
+            delta[i] = (pts[i + 1].1 - pts[i].1) / dx[i];
+        }
+        let mut m = vec![0.0; n];
+        m[0] = delta[0];
+        m[n - 1] = delta[n - 2];
+        for i in 1..(n - 1) {
+            if delta[i - 1] * delta[i] <= 0.0 {
+                m[i] = 0.0;
+            } else {
+                m[i] = 0.5 * (delta[i - 1] + delta[i]);
             }
         }
+        for i in 0..(n - 1) {
+            if delta[i].abs() < 1e-12 {
+                m[i] = 0.0;
+                m[i + 1] = 0.0;
+            } else {
+                let alpha = m[i] / delta[i];
+                let beta = m[i + 1] / delta[i];
+                let r = alpha.hypot(beta);
+                if r > 3.0 {
+                    let tau = 3.0 / r;
+                    m[i] = tau * alpha * delta[i];
+                    m[i + 1] = tau * beta * delta[i];
+                }
+            }
+        }
+        Self { pts, dx, m }
     }
 
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let x = idx as f64 / (CURVE_LUT_LEN - 1) as f64;
-        if x <= pts[0].0 {
-            *slot = pts[0].1 as f32;
-            continue;
+    fn eval(&self, x: f64) -> f64 {
+        let n = self.pts.len();
+        if x <= self.pts[0].0 {
+            return self.pts[0].1;
         }
-        if x >= pts[n - 1].0 {
-            *slot = pts[n - 1].1 as f32;
-            continue;
+        if x >= self.pts[n - 1].0 {
+            return self.pts[n - 1].1;
         }
-        let seg = pts.partition_point(|p| p.0 <= x).saturating_sub(1).min(n - 2);
-        let h = dx[seg];
-        let t = ((x - pts[seg].0) / h).clamp(0.0, 1.0);
+        let seg = self.pts.partition_point(|p| p.0 <= x).saturating_sub(1).min(n - 2);
+        let h = self.dx[seg];
+        let t = ((x - self.pts[seg].0) / h).clamp(0.0, 1.0);
         let t2 = t * t;
         let t3 = t2 * t;
         let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
         let h10 = t3 - 2.0 * t2 + t;
         let h01 = -2.0 * t3 + 3.0 * t2;
         let h11 = t3 - t2;
-        let y = h00 * pts[seg].1 + h10 * h * m[seg] + h01 * pts[seg + 1].1 + h11 * h * m[seg + 1];
-        *slot = y.clamp(0.0, 1.0) as f32;
+        (h00 * self.pts[seg].1 + h10 * h * self.m[seg] + h01 * self.pts[seg + 1].1 + h11 * h * self.m[seg + 1])
+            .clamp(0.0, 1.0)
+    }
+}
+
+/// Bakes a Fritsch-Carlson monotone cubic Hermite spline from control points
+/// into a 256-entry `[0, 1]` LUT. Shared identically by GPU, CPU, and UI preview.
+pub fn bake_curve_lut(raw_points: &[CurvePoint]) -> [f32; CURVE_LUT_LEN] {
+    let spline = MonotoneSpline::new(raw_points);
+    let mut out = [0.0f32; CURVE_LUT_LEN];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let x = idx as f64 / (CURVE_LUT_LEN - 1) as f64;
+        *slot = spline.eval(x) as f32;
     }
     out
 }

@@ -1,30 +1,75 @@
 //! Native macOS hardware video playback (`AVPlayer` + `AVPlayerItemVideoOutput`).
 //!
 //! Uses VideoToolbox hardware decoding, native CoreAudio A/V sync, warm-session
-//! frame-accurate seeking (`seekToTime:toleranceBefore:toleranceAfter:`), and
-//! zero-copy `CVPixelBuffer` (`IOSurface`) handoff to the GPU render thread.
+//! frame-accurate seeking (`seekToTime:toleranceBefore:toleranceAfter:`),
+//! `preferredTransform` portrait orientation, EOF idle notification observer,
+//! `J/K/L` shuttle, exact single-frame stepping, and zero-copy `CVPixelBuffer`
+//! (`IOSurface`) handoff to the GPU render thread.
 
 #![cfg(target_os = "macos")]
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker};
-use objc2_av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
+use objc2_av_foundation::{
+    AVAsset, AVMediaTypeVideo, AVPlayer, AVPlayerActionAtItemEnd, AVPlayerItem,
+    AVPlayerItemDidPlayToEndTimeNotification, AVPlayerItemVideoOutput,
+};
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::CMTime;
 use objc2_core_video::{
-    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
-    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-    CVAttachmentMode, CVPixelBuffer,
+    kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_P3_D65,
+    kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrixKey,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr8PlanarFullRange, CVAttachmentMode, CVPixelBuffer,
+    CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
 };
-use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use objc2_foundation::{
+    NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSObjectProtocol, NSString,
+    NSURL,
+};
 use objc2_quartz_core::CACurrentMediaTime;
 
-use crate::color::{ColorDesc, ColorMatrix, ColorPrimaries, ColorTransfer};
+use crate::color::{
+    orientation_from_affine, ColorDesc, ColorMatrix, ColorPrimaries, ColorRange, ColorTransfer,
+};
+use crate::player::{ShuttleAction, ShuttleCapabilities};
+
+const FOURCC_420F: u32 = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+const FOURCC_XF20: u32 = kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+const FOURCC_F420: u32 = kCVPixelFormatType_420YpCbCr8PlanarFullRange;
+const FOURCC_422F: u32 = u32::from_be_bytes(*b"422f");
+const FOURCC_XF22: u32 = u32::from_be_bytes(*b"xf22");
+const FOURCC_XF44: u32 = u32::from_be_bytes(*b"xf44");
+const FOURCC_LOSSLESS_8F: u32 = u32::from_be_bytes(*b"&8f0");
+const FOURCC_LOSSLESS_10F: u32 = u32::from_be_bytes(*b"&xf0");
+const FOURCC_LOSSY_8F: u32 = u32::from_be_bytes(*b"-8f0");
+const FOURCC_LOSSY_10F: u32 = u32::from_be_bytes(*b"-xf0");
+
+/// Returns true when a CoreVideo pixel format `OSType` carries full-range YCbCr (`0..255` / `0..1023`).
+pub(crate) fn is_full_range_pixel_format(pix_fmt: u32) -> bool {
+    matches!(
+        pix_fmt,
+        FOURCC_420F
+            | FOURCC_XF20
+            | FOURCC_F420
+            | FOURCC_422F
+            | FOURCC_XF22
+            | FOURCC_XF44
+            | FOURCC_LOSSLESS_8F
+            | FOURCC_LOSSLESS_10F
+            | FOURCC_LOSSY_8F
+            | FOURCC_LOSSY_10F
+    )
+}
 
 /// Thread-safe handle polled by the GPU render thread to acquire zero-copy
 /// `CVPixelBuffer` frames from the active `AVPlayer`.
@@ -32,6 +77,8 @@ use crate::color::{ColorDesc, ColorMatrix, ColorPrimaries, ColorTransfer};
 pub struct MacFramePuller {
     output: Retained<AVPlayerItemVideoOutput>,
     playing: Arc<AtomicBool>,
+    shuttle_rate_bits: Arc<AtomicU32>,
+    orientation: Arc<AtomicU16>,
 }
 
 // SAFETY: `AVPlayerItemVideoOutput` is explicitly documented by Apple for
@@ -41,9 +88,11 @@ unsafe impl Send for MacFramePuller {}
 unsafe impl Sync for MacFramePuller {}
 
 impl MacFramePuller {
-    /// True while playback is running (so the render thread stays awake at display cadence).
+    /// True while playback or forward/reverse shuttle is active (so the render
+    /// thread stays awake at display cadence; drops to `false` at pause or EOF).
     pub fn is_playing(&self) -> bool {
         self.playing.load(Ordering::Acquire)
+            || f32::from_bits(self.shuttle_rate_bits.load(Ordering::Acquire)) != 0.0
     }
 
     /// Polls for a new zero-copy `CVPixelBuffer` at the current media host time.
@@ -58,16 +107,62 @@ impl MacFramePuller {
             self.output
                 .copyPixelBufferForItemTime_itemTimeForDisplay(item_time, std::ptr::null_mut())
         }?;
-        let color = color_desc_from_attachments(&pb);
+        let orient = self.orientation.load(Ordering::Acquire);
+        let color = color_desc_from_attachments(&pb, orient);
         Some((pb.into(), color))
     }
 }
 
-/// Main-thread owner of an `AVPlayer` session (transport, audio, warm seeking).
+/// Video track geometry and timing metadata extracted from an `AVAsset`.
+pub(crate) struct TrackInfo {
+    pub orientation: u16,
+    pub coded_dimensions: Option<(u32, u32)>,
+    pub nominal_fps: f32,
+}
+
+/// Reads orientation (`preferredTransform`), coded natural size, and nominal
+/// frame rate from the first video track of `asset`.
+#[allow(deprecated)]
+pub(crate) fn inspect_video_track(asset: &AVAsset) -> TrackInfo {
+    let mut info = TrackInfo { orientation: 1, coded_dimensions: None, nominal_fps: 0.0 };
+    // SAFETY: `AVMediaTypeVideo` is a static Foundation string constant.
+    let Some(video_type) = (unsafe { AVMediaTypeVideo }) else {
+        return info;
+    };
+    // SAFETY: `asset` is a valid `AVAsset` and `video_type` is a valid media type.
+    let tracks = unsafe { asset.tracksWithMediaType(video_type) };
+    if let Some(track) = tracks.firstObject() {
+        // SAFETY: `track` is a live `AVAssetTrack`.
+        let tf = unsafe { track.preferredTransform() };
+        info.orientation = orientation_from_affine(tf.a, tf.b, tf.c, tf.d);
+        let nat = unsafe { track.naturalSize() };
+        let w = nat.width.abs().round();
+        let h = nat.height.abs().round();
+        if w >= 1.0 && h >= 1.0 {
+            info.coded_dimensions = Some((w as u32, h as u32));
+        }
+        let fps = unsafe { track.nominalFrameRate() };
+        if fps.is_finite() && fps > 0.0 {
+            info.nominal_fps = fps;
+        }
+    } else {
+        // Fallback to asset-level preferredTransform if tracks are not yet populated.
+        let tf = unsafe { asset.preferredTransform() };
+        info.orientation = orientation_from_affine(tf.a, tf.b, tf.c, tf.d);
+    }
+    info
+}
+
+/// Main-thread owner of an `AVPlayer` session (transport, audio, warm seeking,
+/// EOF notification, J/K/L shuttle, and single-frame stepping).
 pub struct MacVideoPlayer {
     player: Retained<AVPlayer>,
     item: Retained<AVPlayerItem>,
     puller: MacFramePuller,
+    reached_end: Arc<AtomicBool>,
+    eof_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    coded_dimensions: Option<(u32, u32)>,
+    nominal_fps: f32,
 }
 
 impl MacVideoPlayer {
@@ -100,32 +195,215 @@ impl MacVideoPlayer {
         // SAFETY: `url` is a valid file URL; `output` is a live `AVPlayerItemVideoOutput`.
         let item = unsafe { AVPlayerItem::playerItemWithURL(&url, mtm) };
         unsafe { item.addOutput(&output) };
+
+        let asset = unsafe { item.asset() };
+        let track_info = inspect_video_track(&asset);
+
         let player = unsafe { AVPlayer::playerWithPlayerItem(Some(&item), mtm) };
-        unsafe { player.pause() };
+        unsafe {
+            player.setActionAtItemEnd(AVPlayerActionAtItemEnd::Pause);
+            player.pause();
+        }
 
         let playing = Arc::new(AtomicBool::new(false));
-        let puller = MacFramePuller { output, playing };
-        Ok(Self { player, item, puller })
+        let reached_end = Arc::new(AtomicBool::new(false));
+        let shuttle_rate_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let orientation = Arc::new(AtomicU16::new(track_info.orientation));
+
+        let playing_eof = Arc::clone(&playing);
+        let reached_eof = Arc::clone(&reached_end);
+        let rate_eof = Arc::clone(&shuttle_rate_bits);
+        let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+            playing_eof.store(false, Ordering::Release);
+            reached_eof.store(true, Ordering::Release);
+            rate_eof.store(0.0f32.to_bits(), Ordering::Release);
+        });
+
+        let center = NSNotificationCenter::defaultCenter();
+        let item_obj: &AnyObject = item.as_ref();
+        // SAFETY: `AVPlayerItemDidPlayToEndTimeNotification` is a static name,
+        // `item_obj` scopes notifications to this item only, and `block` only
+        // mutates thread-safe atomics.
+        let eof_observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(AVPlayerItemDidPlayToEndTimeNotification),
+                Some(item_obj),
+                None,
+                &block,
+            )
+        };
+
+        let puller = MacFramePuller { output, playing, shuttle_rate_bits, orientation };
+        Ok(Self {
+            player,
+            item,
+            puller,
+            reached_end,
+            eof_observer,
+            coded_dimensions: track_info.coded_dimensions,
+            nominal_fps: track_info.nominal_fps,
+        })
     }
 
     pub fn frame_puller(&self) -> MacFramePuller {
         self.puller.clone()
     }
 
+    /// Upright presentation dimensions `(width, height)` after `preferredTransform`.
+    pub fn display_dimensions(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.coded_dimensions?;
+        let orient = self.puller.orientation.load(Ordering::Acquire);
+        if (5..=8).contains(&orient) {
+            Some((h, w))
+        } else {
+            Some((w, h))
+        }
+    }
+
+    /// Track orientation (`1..=8`) derived from `preferredTransform`.
+    pub fn orientation(&self) -> u16 {
+        self.puller.orientation.load(Ordering::Acquire)
+    }
+
+    /// Belt-and-suspenders EOF check in addition to `AVPlayerItemDidPlayToEndTimeNotification`:
+    /// if the player reached the end and stopped with `rate == 0.0`, mark idle.
+    fn sync_eof(&self) {
+        let rate = self.shuttle_rate();
+        if !self.puller.playing.load(Ordering::Acquire) && rate == 0.0 {
+            return;
+        }
+        // SAFETY: `player` and `item` are owned on the main thread.
+        let native_rate = unsafe { self.player.rate() };
+        if native_rate != 0.0 {
+            return;
+        }
+        let duration = self.duration_secs();
+        let current = self.current_time_secs();
+        if rate > 0.0 && duration > 0.05 && current >= duration - 0.01 {
+            self.puller.playing.store(false, Ordering::Release);
+            self.puller.shuttle_rate_bits.store(0.0f32.to_bits(), Ordering::Release);
+            self.reached_end.store(true, Ordering::Release);
+        } else if rate < 0.0 && current <= 0.01 {
+            // Reversed all the way to the beginning of the clip.
+            self.puller.playing.store(false, Ordering::Release);
+            self.puller.shuttle_rate_bits.store(0.0f32.to_bits(), Ordering::Release);
+        }
+    }
+
     pub fn play(&mut self) {
-        // SAFETY: `player` is owned on the main thread.
-        unsafe { self.player.play() };
+        if self.reached_end.swap(false, Ordering::AcqRel) {
+            self.seek_secs(0.0);
+        }
+        self.puller.shuttle_rate_bits.store(1.0f32.to_bits(), Ordering::Release);
         self.puller.playing.store(true, Ordering::Release);
+        // SAFETY: `player` is owned on the main thread.
+        unsafe { self.player.setRate(1.0) };
     }
 
     pub fn pause(&mut self) {
         // SAFETY: `player` is owned on the main thread.
         unsafe { self.player.pause() };
+        self.puller.shuttle_rate_bits.store(0.0f32.to_bits(), Ordering::Release);
         self.puller.playing.store(false, Ordering::Release);
     }
 
     pub fn is_playing(&self) -> bool {
+        self.sync_eof();
         self.puller.is_playing()
+    }
+
+    pub fn reached_end(&self) -> bool {
+        self.sync_eof();
+        self.reached_end.load(Ordering::Acquire)
+    }
+
+    pub fn shuttle_rate(&self) -> f32 {
+        f32::from_bits(self.puller.shuttle_rate_bits.load(Ordering::Acquire))
+    }
+
+    fn shuttle_capabilities(&self) -> ShuttleCapabilities {
+        // SAFETY: `item` is owned on the main thread.
+        unsafe {
+            ShuttleCapabilities {
+                can_play_fast_forward: self.item.canPlayFastForward(),
+                can_play_reverse: self.item.canPlayReverse(),
+                can_play_fast_reverse: self.item.canPlayFastReverse(),
+            }
+        }
+    }
+
+    /// `L` key: start at `+1×` or double forward speed (`+1 -> +2 -> +4 -> +8×`).
+    pub fn shuttle_forward(&mut self) {
+        self.sync_eof();
+        if self.reached_end.swap(false, Ordering::AcqRel) {
+            self.seek_secs(0.0);
+        }
+        let caps = self.shuttle_capabilities();
+        let action = ShuttleAction::from_forward(self.shuttle_rate(), self.puller.is_playing(), caps);
+        self.apply_shuttle_action(action);
+    }
+
+    /// `J` key: start at `-1×` or double reverse speed (`-1 -> -2 -> -4 -> -8×`).
+    /// Falls back to a `-0.5 s` step when long-GOP media cannot play in reverse.
+    pub fn shuttle_reverse(&mut self) {
+        self.sync_eof();
+        self.reached_end.store(false, Ordering::Release);
+        let caps = self.shuttle_capabilities();
+        let action = ShuttleAction::from_reverse(self.shuttle_rate(), self.puller.is_playing(), caps);
+        self.apply_shuttle_action(action);
+    }
+
+    /// `K` key: pause and reset shuttle rate to `0.0`.
+    pub fn shuttle_pause(&mut self) {
+        self.pause();
+    }
+
+    fn apply_shuttle_action(&mut self, action: ShuttleAction) {
+        match action {
+            ShuttleAction::SetRate(rate) => {
+                self.puller.shuttle_rate_bits.store(rate.to_bits(), Ordering::Release);
+                self.puller.playing.store(true, Ordering::Release);
+                // SAFETY: `player` is owned on the main thread.
+                unsafe { self.player.setRate(rate) };
+            }
+            ShuttleAction::Pause => {
+                self.pause();
+            }
+            ShuttleAction::FallbackSeekDelta(delta) => {
+                self.pause();
+                let next = (self.current_time_secs() + delta).max(0.0);
+                self.seek_secs(next);
+            }
+        }
+    }
+
+    /// `<` / `>` single-frame (or multi-frame) step. Pauses playback, clears EOF,
+    /// and uses `AVPlayerItem::stepByCount` when supported, falling back to an
+    /// exact seek by `count / nominal_fps.max(24.0)`.
+    pub fn step_frames(&mut self, count: i32) {
+        if count == 0 {
+            return;
+        }
+        self.pause();
+        self.reached_end.store(false, Ordering::Release);
+        // SAFETY: `item` is owned on the main thread.
+        let can_step = unsafe {
+            if count > 0 {
+                self.item.canStepForward()
+            } else {
+                self.item.canStepBackward()
+            }
+        };
+        if can_step {
+            // SAFETY: `item` is paused and supports stepping in this direction.
+            unsafe { self.item.stepByCount(count as isize) };
+        } else {
+            let fps = f64::from(self.nominal_fps).max(24.0);
+            let duration = self.duration_secs();
+            let target = self.current_time_secs() + f64::from(count) / fps;
+            let clamped = if duration > 0.0 { target.clamp(0.0, duration) } else { target.max(0.0) };
+            self.seek_secs(clamped);
+        }
     }
 
     pub fn set_muted(&mut self, muted: bool) {
@@ -140,6 +418,7 @@ impl MacVideoPlayer {
 
     /// Frame-accurate seek reusing the warm decoder session.
     pub fn seek_secs(&mut self, secs: f64) {
+        self.reached_end.store(false, Ordering::Release);
         // SAFETY: `CMTime::with_seconds` constructs a value type; `seekToTime` runs on main thread.
         let target = unsafe { CMTime::with_seconds(secs.max(0.0), 600) };
         let zero = unsafe { CMTime::with_seconds(0.0, 600) };
@@ -167,12 +446,29 @@ impl MacVideoPlayer {
 impl Drop for MacVideoPlayer {
     fn drop(&mut self) {
         self.pause();
+        let center = NSNotificationCenter::defaultCenter();
+        let obs: &AnyObject = self.eof_observer.as_ref();
+        // SAFETY: `eof_observer` is the opaque observer token returned by `NSNotificationCenter`.
+        unsafe { center.removeObserver(obs) };
     }
 }
 
-/// Inspects CoreVideo's color matrix, transfer function, and primaries attachments.
-fn color_desc_from_attachments(pb: &CVPixelBuffer) -> ColorDesc {
-    let mut desc = ColorDesc::default();
+/// Inspects CoreVideo's color matrix, transfer function, primaries, and
+/// full-vs-video range attachments on `pb`, preserving `orientation`.
+pub(crate) fn color_desc_from_attachments(pb: &CVPixelBuffer, orientation: u16) -> ColorDesc {
+    let mut desc = ColorDesc {
+        width: CVPixelBufferGetWidth(pb) as u32,
+        height: CVPixelBufferGetHeight(pb) as u32,
+        orientation: orientation.clamp(1, 8),
+        ..ColorDesc::default()
+    };
+
+    let pix_fmt = CVPixelBufferGetPixelFormatType(pb);
+    desc.range = if is_full_range_pixel_format(pix_fmt) {
+        ColorRange::Full
+    } else {
+        ColorRange::Limited
+    };
 
     let read_str = |key: &objc2_core_foundation::CFString| -> Option<String> {
         let mut mode = CVAttachmentMode(0);
@@ -202,7 +498,10 @@ fn color_desc_from_attachments(pb: &CVPixelBuffer) -> ColorDesc {
         }
     }
     if let Some(p) = read_str(unsafe { kCVImageBufferColorPrimariesKey }) {
-        if p.contains("2020") {
+        let p3_d65 = unsafe { kCVImageBufferColorPrimaries_P3_D65 }.to_string();
+        if p == p3_d65 || p.contains("P3_D65") || p.contains("P3") {
+            desc.primaries = ColorPrimaries::DisplayP3;
+        } else if p.contains("2020") {
             desc.primaries = ColorPrimaries::Bt2020;
         } else {
             desc.primaries = ColorPrimaries::Bt709;

@@ -19,9 +19,58 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
     let meta = &frame.meta;
     let w = meta.width as usize;
     let h = meta.height as usize;
+    let spp = meta.cfa.samples_per_pixel();
     let total = w.checked_mul(h).ok_or("raw dimensions overflow")?;
-    if frame.pixels.len() < total || total == 0 {
-        return Err("raw pixel buffer shorter than width * height".into());
+    let sample_count = total.checked_mul(spp).ok_or("raw sample count overflow")?;
+    if frame.pixels.len() < sample_count || total == 0 {
+        return Err("raw pixel buffer shorter than width * height * samples_per_pixel".into());
+    }
+
+    let (out_w, out_h) = meta.output_size();
+    let (ax, ay) = meta.active_origin();
+    let base_ev = if meta.baseline_exposure_ev.is_finite()
+        && (-20.0..=20.0).contains(&meta.baseline_exposure_ev)
+    {
+        meta.baseline_exposure_ev
+    } else {
+        0.0
+    };
+    let gain = (base_ev + params.exposure_ev).exp2();
+    let m = meta.cam_to_srgb;
+    let ceil = params.wb[0].min(params.wb[1]).min(params.wb[2]);
+
+    // 3-channel LinearRgb: exact 1:1 passthrough with per-channel black/white/WB.
+    if matches!(meta.cfa, CfaPattern::LinearRgb) {
+        let mut out = vec![0.0f32; (out_w as usize) * (out_h as usize) * 4];
+        for oy in 0..out_h {
+            let sy = (ay + oy) as usize;
+            for ox in 0..out_w {
+                let sx = (ax + ox) as usize;
+                let base = (sy * w + sx) * 3;
+                let mut cam = [0.0f32; 3];
+                let mut clipped = false;
+                for c in 0..3 {
+                    let raw = f32::from(frame.pixels[base + c]);
+                    let blk = meta.black_level[c];
+                    let wht = meta.white_level[c];
+                    let span = (wht - blk).max(1.0);
+                    let v = ((raw - blk) / span).max(0.0);
+                    if raw >= wht - 2.0 {
+                        clipped = true;
+                    }
+                    cam[c] = v * params.wb[c];
+                }
+                cam = handle_highlights_cpu(cam, clipped, ceil, params.highlights);
+                let dst = (oy as usize * out_w as usize + ox as usize) * 4;
+                out[dst] = (m[0][0] * cam[0] + m[0][1] * cam[1] + m[0][2] * cam[2]).max(0.0) * gain;
+                out[dst + 1] =
+                    (m[1][0] * cam[0] + m[1][1] * cam[1] + m[1][2] * cam[2]).max(0.0) * gain;
+                out[dst + 2] =
+                    (m[2][0] * cam[0] + m[2][1] * cam[1] + m[2][2] * cam[2]).max(0.0) * gain;
+                out[dst + 3] = 1.0;
+            }
+        }
+        return Ok(LinearImage { width: out_w, height: out_h, rgba_f32: out });
     }
 
     let is_mono = matches!(meta.cfa, CfaPattern::Monochrome);
@@ -42,9 +91,14 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
         }
     }
 
+    let clamp_x = |x: i32| -> i32 { x.clamp(0, meta.width as i32 - 1) };
+    let clamp_y = |y: i32| -> i32 { y.clamp(0, meta.height as i32 - 1) };
+    let cfa_at = |x: i32, y: i32| -> u8 {
+        meta.cfa.channel_at(clamp_x(x) as u32, clamp_y(y) as u32)
+    };
     let sample = |x: i32, y: i32| -> (f32, bool) {
-        let cx = x.clamp(0, meta.width as i32 - 1) as usize;
-        let cy = y.clamp(0, meta.height as i32 - 1) as usize;
+        let cx = clamp_x(x) as usize;
+        let cy = clamp_y(y) as usize;
         norm[cy * w + cx]
     };
     let sval = |x: i32, y: i32| -> f32 { sample(x, y).0 };
@@ -74,16 +128,82 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
         g.clamp(lo * 0.5, hi * 1.5)
     };
 
-    let (out_w, out_h) = meta.output_size();
-    let (ax, ay) = meta.active_origin();
-    let base_ev = if meta.baseline_exposure_ev.is_finite() && (-20.0..=20.0).contains(&meta.baseline_exposure_ev) {
-        meta.baseline_exposure_ev
-    } else {
-        0.0
+    let interp_green_xtrans = |sx: i32, sy: i32| -> f32 {
+        let own_ch = cfa_at(sx, sy);
+        if own_ch == 1 {
+            return sval(sx, sy);
+        }
+        let c = sval(sx, sy);
+        let dirs = [(1, 0), (0, 1), (1, 1), (1, -1)];
+        let perps = [(0, 1), (1, 0), (1, -1), (1, 1)];
+        let base_dist = [1.0f32, 1.0, std::f32::consts::SQRT_2, std::f32::consts::SQRT_2];
+
+        let mut g_sum = 0.0f32;
+        let mut w_sum = 0.0f32;
+        let mut g_min = 1e9f32;
+        let mut g_max = -1e9f32;
+
+        for d in 0..4 {
+            let (dx, dy) = dirs[d];
+            let (px, py) = perps[d];
+
+            let mut kn = 1.0f32;
+            let mut gn = sval(sx - dx, sy - dy);
+            if cfa_at(sx - dx, sy - dy) != 1 {
+                kn = 2.0;
+                gn = sval(sx - 2 * dx, sy - 2 * dy);
+            }
+            let mut kp = 1.0f32;
+            let mut gp = sval(sx + dx, sy + dy);
+            if cfa_at(sx + dx, sy + dy) != 1 {
+                kp = 2.0;
+                gp = sval(sx + 2 * dx, sy + 2 * dy);
+            }
+
+            g_min = g_min.min(gn.min(gp));
+            g_max = g_max.max(gn.max(gp));
+
+            let mut g_est = (kp * gn + kn * gp) / (kn + kp);
+            if kn == 1.0
+                && kp == 1.0
+                && cfa_at(sx - 2 * dx, sy - 2 * dy) == own_ch
+                && cfa_at(sx + 2 * dx, sy + 2 * dy) == own_ch
+            {
+                let s2n = sval(sx - 2 * dx, sy - 2 * dy);
+                let s2p = sval(sx + 2 * dx, sy + 2 * dy);
+                g_est += 0.25 * (2.0 * c - s2n - s2p);
+            }
+
+            let mut grad = (gn - gp).abs();
+            if cfa_at(sx - dx, sy - dy) == own_ch {
+                grad += (c - sval(sx - dx, sy - dy)).abs();
+            }
+            if cfa_at(sx + dx, sy + dy) == own_ch {
+                grad += (c - sval(sx + dx, sy + dy)).abs();
+            }
+            if cfa_at(sx - 2 * dx, sy - 2 * dy) == own_ch {
+                grad += 0.5 * (c - sval(sx - 2 * dx, sy - 2 * dy)).abs();
+            }
+            if cfa_at(sx + 2 * dx, sy + 2 * dy) == own_ch {
+                grad += 0.5 * (c - sval(sx + 2 * dx, sy + 2 * dy)).abs();
+            }
+            if cfa_at(sx + px - dx, sy + py - dy) == cfa_at(sx + px + dx, sy + py + dy) {
+                grad += 0.5
+                    * (sval(sx + px - dx, sy + py - dy) - sval(sx + px + dx, sy + py + dy)).abs();
+            }
+            if cfa_at(sx - px - dx, sy - py - dy) == cfa_at(sx - px + dx, sy - py + dy) {
+                grad += 0.5
+                    * (sval(sx - px - dx, sy - py - dy) - sval(sx - px + dx, sy - py + dy)).abs();
+            }
+
+            let span_scale = base_dist[d] * 0.5 * (kn + kp);
+            let w = (1.0 / span_scale) / (grad * grad + 1e-6);
+            g_sum += g_est * w;
+            w_sum += w;
+        }
+
+        (g_sum / w_sum.max(1e-6)).clamp(g_min, g_max)
     };
-    let gain = (base_ev + params.exposure_ev).exp2();
-    let m = meta.cam_to_srgb;
-    let ceil = params.wb[0].min(params.wb[1]).min(params.wb[2]);
 
     let mut out = vec![0.0f32; (out_w as usize) * (out_h as usize) * 4];
     for oy in 0..out_h {
@@ -123,34 +243,81 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
                             let eps = 1e-6;
                             let wp = 1.0 / (dp * dp + eps);
                             let wn = 1.0 / (dn * dn + eps);
-                            let opp = (g + (wp * 0.5 * (cd_nw + cd_se) + wn * 0.5 * (cd_ne + cd_sw)) / (wp + wn)).max(0.0);
+                            let opp = (g
+                                + (wp * 0.5 * (cd_nw + cd_se) + wn * 0.5 * (cd_ne + cd_sw))
+                                    / (wp + wn))
+                                .max(0.0);
                             if ch == 0 { [own, g, opp] } else { [opp, g, own] }
                         }
                     }
                     CfaPattern::XTrans(_) => {
-                        let mut sum = [0.0f32; 3];
-                        let mut wsum = [0.0f32; 3];
+                        let own_ch = cfa_at(sx, sy);
+                        let g = interp_green_xtrans(sx, sy);
+
+                        let mut cd_sum_r = 0.0f32;
+                        let mut w_sum_r = 0.0f32;
+                        let mut cd_min_r = 1e9f32;
+                        let mut cd_max_r = -1e9f32;
+
+                        let mut cd_sum_b = 0.0f32;
+                        let mut w_sum_b = 0.0f32;
+                        let mut cd_min_b = 1e9f32;
+                        let mut cd_max_b = -1e9f32;
+
                         for dy in -2..=2 {
                             for dx in -2..=2 {
-                                let nx = (sx + dx).clamp(0, meta.width as i32 - 1);
-                                let ny = (sy + dy).clamp(0, meta.height as i32 - 1);
-                                let ch = meta.cfa.channel_at(nx as u32, ny as u32) as usize;
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let nx = clamp_x(sx + dx);
+                                let ny = clamp_y(sy + dy);
+                                let ch = cfa_at(nx, ny);
+                                if ch == 1 {
+                                    continue;
+                                }
+                                let gn = interp_green_xtrans(nx, ny);
+                                let cd = sval(nx, ny) - gn;
                                 let d2 = (dx * dx + dy * dy) as f32;
-                                let wt = 1.0 / (1.0 + d2 * 1.5);
-                                sum[ch] += sval(nx, ny) * wt;
-                                wsum[ch] += wt;
+
+                                let mut dg = (g - gn).abs();
+                                if dx.abs() == 2 || dy.abs() == 2 {
+                                    let mx = clamp_x(sx + dx / 2);
+                                    let my = clamp_y(sy + dy / 2);
+                                    dg += (g - interp_green_xtrans(mx, my)).abs();
+                                }
+                                let w = (1.0 / d2) / (dg * dg + 1e-4);
+
+                                if ch == 0 {
+                                    cd_sum_r += cd * w;
+                                    w_sum_r += w;
+                                    cd_min_r = cd_min_r.min(cd);
+                                    cd_max_r = cd_max_r.max(cd);
+                                } else {
+                                    cd_sum_b += cd * w;
+                                    w_sum_b += w;
+                                    cd_min_b = cd_min_b.min(cd);
+                                    cd_max_b = cd_max_b.max(cd);
+                                }
                             }
                         }
-                        let mut rgb = [
-                            sum[0] / wsum[0].max(1e-6),
-                            sum[1] / wsum[1].max(1e-6),
-                            sum[2] / wsum[2].max(1e-6),
-                        ];
-                        let ch = meta.cfa.channel_at(sx as u32, sy as u32) as usize;
-                        rgb[ch] = sval(sx, sy);
-                        rgb
+
+                        let r = if own_ch == 0 {
+                            sval(sx, sy)
+                        } else if w_sum_r > 0.0 {
+                            (g + (cd_sum_r / w_sum_r).clamp(cd_min_r, cd_max_r)).max(0.0)
+                        } else {
+                            g
+                        };
+                        let b = if own_ch == 2 {
+                            sval(sx, sy)
+                        } else if w_sum_b > 0.0 {
+                            (g + (cd_sum_b / w_sum_b).clamp(cd_min_b, cd_max_b)).max(0.0)
+                        } else {
+                            g
+                        };
+                        [r, g, b]
                     }
-                    CfaPattern::Monochrome => unreachable!(),
+                    CfaPattern::Monochrome | CfaPattern::LinearRgb => unreachable!(),
                 };
 
                 let mut clipped = false;

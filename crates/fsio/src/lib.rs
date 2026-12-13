@@ -11,14 +11,53 @@
 //! attributes that cost 250–315× on NFS (Finder info, access rights, total
 //! size, resource fork).
 
+pub mod copier;
 pub mod hash;
 #[cfg(target_os = "macos")]
 mod mac;
+pub mod trash;
 pub mod volume;
 pub mod write;
 
+pub use copier::{CopyError, ImportCopier, ImportFile, ImportFolderScheme, ImportGroup, ImportNameScheme, ImportPreset, VerifiedCopy};
 pub use hash::content_hash_v2;
-pub use volume::{Volume, probe};
+pub use trash::{SystemTrashBackend, TrashBackend, TrashCandidate, TrashGate, TrashOutcome, TrashedMove};
+pub use volume::{Volume, VolumeEntry, VolumeEvent, VolumeRegistry, VolumeWatcher, eject_volume, mounted_volumes, probe};
+
+/// Returns the local machine's hostname for advisory lock attribution.
+pub fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: valid buffer and length for `gethostname`.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) } == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(s) = std::str::from_utf8(&buf[..end])
+                && !s.is_empty()
+            {
+                return s.to_owned();
+            }
+        }
+    }
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_owned())
+}
+
+/// Checks whether a process ID is currently alive on this host (`kill(pid, 0)` on Unix).
+pub fn is_process_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 checks process existence without delivering a signal.
+        let r = unsafe { libc::kill(pid, 0) };
+        r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
 
 use std::ffi::OsString;
 use std::fs::File;

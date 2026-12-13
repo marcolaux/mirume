@@ -49,6 +49,18 @@ pub struct WriteGate {
     /// root), so it has its own narrow allow-list that permits only files
     /// strictly inside `.mirume-team` and never touches media originals.
     team_roots: RwLock<Vec<PathBuf>>,
+    /// Explicitly chosen `.mirume` project document paths (and their SQLite
+    /// rollback `-journal` sibling). May sit beside source media without
+    /// opening source media for writing.
+    project_docs: RwLock<Vec<PathBuf>>,
+    /// Explicitly chosen `.mirumestyle` export targets.
+    style_exports: RwLock<Vec<PathBuf>>,
+    /// Explicitly registered `export_folder` subdirectories (e.g. `<shoot>/export`)
+    /// verified not to equal a source root or contain non-export source media.
+    export_folders: RwLock<Vec<PathBuf>>,
+    /// Explicitly registered Immich `edits_root` directories. Permits only
+    /// `*__edit*.{heic,jpg}` renders strictly inside these roots.
+    immich_edits_roots: RwLock<Vec<PathBuf>>,
 }
 
 impl WriteGate {
@@ -310,6 +322,279 @@ impl WriteGate {
             Err(e) => Err(WriteError::Io(e)),
         }
     }
+
+    // ---- Narrow explicit rules: .mirume projects, .mirumestyle, export_folder, Immich edits_root ----
+
+    /// Registers a user-chosen `.mirume` project document path.
+    ///
+    /// Refuses non-`.mirume` extensions, symlinks, and existing directories.
+    /// A project document may live beside source media (e.g. on a NAS) while
+    /// keeping every source media file untouchable.
+    pub fn allow_project_document(&self, path: &Path) -> Result<PathBuf, WriteError> {
+        if !has_extension_ignore_ascii(path, "mirume") {
+            return Err(WriteError::NotAllowed(path.to_path_buf()));
+        }
+        if is_symlink(path) {
+            return Err(WriteError::NotAllowed(path.to_path_buf()));
+        }
+        let resolved = resolve(path)?;
+        if !has_extension_ignore_ascii(&resolved, "mirume") || resolved.is_dir() {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        let mut guard = write_lock(&self.project_docs);
+        if !guard.contains(&resolved) {
+            guard.push(resolved.clone());
+        }
+        Ok(resolved)
+    }
+
+    /// Verifies `path` is an explicitly registered `.mirume` project document
+    /// (or its SQLite rollback journal sibling `<doc>.mirume-journal`).
+    pub fn check_project_document(&self, path: &Path) -> Result<PathBuf, WriteError> {
+        if is_symlink(path) {
+            return Err(WriteError::NotAllowed(path.to_path_buf()));
+        }
+        let resolved = resolve(path)?;
+        let docs = self.project_docs.read().unwrap_or_else(|e| e.into_inner());
+        let ok = docs.iter().any(|doc| {
+            if resolved == *doc {
+                return true;
+            }
+            let mut journal = doc.as_os_str().to_os_string();
+            journal.push("-journal");
+            resolved.as_os_str() == journal.as_os_str()
+        });
+        if !ok {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        Ok(resolved)
+    }
+
+    /// Registers a user-chosen `.mirumestyle` export target file.
+    pub fn allow_style_export(&self, path: &Path) -> Result<PathBuf, WriteError> {
+        if !has_extension_ignore_ascii(path, "mirumestyle") || is_symlink(path) {
+            return Err(WriteError::NotAllowed(path.to_path_buf()));
+        }
+        let resolved = resolve(path)?;
+        if !has_extension_ignore_ascii(&resolved, "mirumestyle") || resolved.is_dir() {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        let mut guard = write_lock(&self.style_exports);
+        if !guard.contains(&resolved) {
+            guard.push(resolved.clone());
+        }
+        Ok(resolved)
+    }
+
+    /// Atomically writes a registered `.mirumestyle` export file without
+    /// touching any source media.
+    pub fn write_style_export(&self, path: &Path, bytes: &[u8]) -> Result<PathBuf, WriteError> {
+        if is_symlink(path) {
+            return Err(WriteError::NotAllowed(path.to_path_buf()));
+        }
+        let resolved = resolve(path)?;
+        let allowed = self.style_exports.read().unwrap_or_else(|e| e.into_inner());
+        if !allowed.contains(&resolved) {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        if let Some(parent) = resolved.parent()
+            && !parent.exists()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        atomic_write_sibling(&resolved, ".mirumestyle-tmp", bytes)?;
+        Ok(resolved)
+    }
+
+    /// Registers an explicit `export_folder` subdirectory (such as `<shoot>/export`).
+    ///
+    /// Refuses:
+    /// - symlinks,
+    /// - any path equal to or above a protected source root (only strict
+    ///   subdirectories of a source root or outside folders may be registered),
+    /// - any existing directory that already contains source library media
+    ///   (RAW/video/sidecar files or when `has_existing_source_files` is true).
+    pub fn allow_export_folder(&self, dir: &Path) -> Result<PathBuf, WriteError> {
+        self.allow_export_folder_checked(dir, false)
+    }
+
+    /// Like [`Self::allow_export_folder`], also allowing the caller (e.g.
+    /// library DB) to declare that `dir` already contains tracked non-export
+    /// source files.
+    pub fn allow_export_folder_checked(
+        &self,
+        dir: &Path,
+        has_existing_source_files: bool,
+    ) -> Result<PathBuf, WriteError> {
+        if is_symlink(dir) {
+            return Err(WriteError::NotAllowed(dir.to_path_buf()));
+        }
+        let resolved = resolve(dir)?;
+        let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
+        // Cannot register a protected source root itself or an ancestor of one.
+        if protected.iter().any(|p| *p == resolved || p.starts_with(&resolved)) {
+            return Err(WriteError::Protected(resolved));
+        }
+        if has_existing_source_files {
+            return Err(WriteError::Protected(resolved));
+        }
+        // If the folder already exists on disk and sits inside a protected source
+        // root, verify it contains no non-export source media files.
+        let inside_protected = protected.iter().any(|p| resolved.starts_with(p));
+        if inside_protected && resolved.is_dir() && dir_contains_source_media(&resolved)? {
+            return Err(WriteError::Protected(resolved));
+        }
+        let mut guard = write_lock(&self.export_folders);
+        if !guard.contains(&resolved) {
+            guard.push(resolved.clone());
+        }
+        Ok(resolved)
+    }
+
+    /// Verifies `path` sits strictly inside a registered `export_folder` and is
+    /// not a symlink.
+    pub fn check_export_path(&self, path: &Path) -> Result<PathBuf, WriteError> {
+        if is_symlink(path) {
+            return Err(WriteError::NotAllowed(path.to_path_buf()));
+        }
+        let resolved = resolve(path)?;
+        let folders = self.export_folders.read().unwrap_or_else(|e| e.into_inner());
+        if !folders.iter().any(|f| resolved.starts_with(f) && resolved != *f) {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        Ok(resolved)
+    }
+
+    /// Creates a new file strictly inside a registered `export_folder`. Never
+    /// overwrites an existing file (`create_new`).
+    pub fn create_export_file(&self, path: &Path) -> Result<File, WriteError> {
+        let resolved = self.check_export_path(path)?;
+        if let Some(parent) = resolved.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Ok(std::fs::OpenOptions::new().write(true).create_new(true).open(resolved)?)
+    }
+
+    /// Registers an Immich `edits_root` folder. Only `*__edit*.{heic,jpg}`
+    /// renders may be written or removed inside this root.
+    pub fn allow_immich_edits_root(&self, root: &Path) -> Result<PathBuf, WriteError> {
+        if is_symlink(root) {
+            return Err(WriteError::NotAllowed(root.to_path_buf()));
+        }
+        let resolved = resolve(root)?;
+        let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
+        if protected.iter().any(|p| resolved.starts_with(p) || p.starts_with(&resolved)) {
+            return Err(WriteError::Protected(resolved));
+        }
+        let mut guard = write_lock(&self.immich_edits_roots);
+        if !guard.contains(&resolved) {
+            guard.push(resolved.clone());
+        }
+        Ok(resolved)
+    }
+
+    /// Verifies `path` lies strictly inside a registered Immich `edits_root`
+    /// and its filename matches `*__edit*.{heic,jpg}` (case-insensitive).
+    pub fn check_immich_edit_path(&self, path: &Path) -> Result<PathBuf, WriteError> {
+        if is_symlink(path) {
+            return Err(WriteError::NotAllowed(path.to_path_buf()));
+        }
+        let resolved = resolve(path)?;
+        let roots = self.immich_edits_roots.read().unwrap_or_else(|e| e.into_inner());
+        let under_root = roots.iter().any(|r| resolved.starts_with(r) && resolved != *r);
+        if !under_root || !is_immich_edit_filename(&resolved) {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        Ok(resolved)
+    }
+
+    /// Writes a published render (`*__edit*.{heic,jpg}`) atomically inside a
+    /// registered Immich `edits_root`.
+    pub fn write_immich_edit(&self, path: &Path, bytes: &[u8]) -> Result<PathBuf, WriteError> {
+        let resolved = self.check_immich_edit_path(path)?;
+        if let Some(parent) = resolved.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        atomic_write_sibling(&resolved, ".mirume-edit-tmp", bytes)?;
+        Ok(resolved)
+    }
+
+    /// Removes a previously published render (`*__edit*.{heic,jpg}`) inside a
+    /// registered Immich `edits_root`. Refuses any non-`__edit` file.
+    pub fn remove_immich_edit(&self, path: &Path) -> Result<(), WriteError> {
+        let resolved = self.check_immich_edit_path(path)?;
+        match std::fs::remove_file(&resolved) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(WriteError::Io(e)),
+        }
+    }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn has_extension_ignore_ascii(path: &Path, ext: &str) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn is_immich_edit_filename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let ext_ok = ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("jpg");
+    ext_ok && !stem.starts_with("__edit") && stem.contains("__edit")
+}
+
+fn dir_contains_source_media(dir: &Path) -> io::Result<bool> {
+    const SOURCE_EXTS: &[&str] = &[
+        "arw", "cr2", "cr3", "crw", "nef", "nrw", "orf", "raf", "rw2", "dng", "pef", "srw", "3fr", "iiq", "fff", "x3f",
+        "erf", "mos", "mrw", "rwl", "sr2", "srf", "kdc", "dcr", "mov", "mp4", "m4v", "mts", "m2ts", "avi", "mkv", "mxf",
+        "insv", "3gp", "webm", "braw", "r3d", "xmp", "jpg", "jpeg", "heic", "heif", "png", "tif", "tiff", "webp",
+    ];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in std::fs::read_dir(&cur)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.file_type().is_dir() {
+                stack.push(entry.path());
+            } else if meta.file_type().is_file() {
+                let p = entry.path();
+                if let Some(ext) = p.extension().and_then(|e| e.to_str())
+                    && SOURCE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn atomic_write_sibling(target: &Path, suffix: &str, bytes: &[u8]) -> Result<(), WriteError> {
+    let parent = target.parent().ok_or_else(|| WriteError::NotAllowed(target.to_path_buf()))?;
+    let fname = target.file_name().and_then(|n| n.to_str()).ok_or_else(|| WriteError::NotAllowed(target.to_path_buf()))?;
+    let tmp = parent.join(format!(".{fname}.{}{suffix}", uuid::Uuid::new_v4().hyphenated()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(WriteError::Io(e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(WriteError::Io(e));
+    }
+    Ok(())
 }
 
 fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
@@ -437,5 +722,59 @@ mod tests {
         gate.remove_team_claim(&claim).unwrap();
         assert!(!claim.exists());
         assert_eq!(std::fs::read(share.join("photo.jpg")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn narrow_rules_for_projects_styles_export_folders_and_immich_edits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("shoot");
+        let edits = dir.path().join("immich-edits");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        std::fs::create_dir_all(&edits).expect("mkdir edits");
+        std::fs::write(src.join("DSC0001.ARW"), b"raw").expect("write raw");
+
+        let gate = WriteGate::new();
+        gate.protect(&src).expect("protect");
+
+        // 1. User-chosen `.mirume` project document may sit beside source media.
+        let proj = src.join("client.mirume");
+        assert!(matches!(gate.allow_project_document(&src.join("client.db")), Err(WriteError::NotAllowed(_))));
+        gate.allow_project_document(&proj).expect("allow .mirume");
+        gate.check_project_document(&proj).expect("check .mirume");
+        gate.check_project_document(&src.join("client.mirume-journal")).expect("check journal");
+        assert!(matches!(gate.check_project_document(&src.join("DSC0001.ARW")), Err(WriteError::NotAllowed(_))));
+
+        // 2. `.mirumestyle` export file.
+        let style = dir.path().join("film.mirumestyle");
+        assert!(matches!(gate.allow_style_export(&dir.path().join("film.json")), Err(WriteError::NotAllowed(_))));
+        gate.allow_style_export(&style).expect("allow .mirumestyle");
+        gate.write_style_export(&style, br#"{"schema":1}"#).expect("write style");
+        assert_eq!(std::fs::read(&style).expect("read style"), br#"{"schema":1}"#);
+
+        // 3. `export_folder`: refuses protected root itself and folders holding existing source media.
+        assert!(matches!(gate.allow_export_folder(&src), Err(WriteError::Protected(_))));
+        let existing_sub = src.join("day1");
+        std::fs::create_dir_all(&existing_sub).expect("mkdir day1");
+        std::fs::write(existing_sub.join("IMG_0001.JPG"), b"jpg").expect("write jpg");
+        assert!(matches!(gate.allow_export_folder(&existing_sub), Err(WriteError::Protected(_))));
+
+        let export_sub = src.join("export");
+        gate.allow_export_folder(&export_sub).expect("allow clean export subfolder");
+        let mut f = gate.create_export_file(&export_sub.join("out.jpg")).expect("create export");
+        f.write_all(b"rendered").expect("write export");
+        assert!(matches!(gate.create_export_file(&export_sub.join("out.jpg")), Err(WriteError::Io(_))));
+
+        // 4. Immich `edits_root`: only `*__edit*.{heic,jpg}` allowed.
+        gate.allow_immich_edits_root(&edits).expect("allow edits root");
+        assert!(matches!(gate.write_immich_edit(&edits.join("DSC0001.jpg"), b"x"), Err(WriteError::NotAllowed(_))));
+        assert!(matches!(gate.write_immich_edit(&edits.join("DSC0001__edit.png"), b"x"), Err(WriteError::NotAllowed(_))));
+        let ok_edit = edits.join("2026/DSC0001__edit.heic");
+        gate.write_immich_edit(&ok_edit, b"heic-render").expect("write heic edit");
+        assert_eq!(std::fs::read(&ok_edit).expect("read edit"), b"heic-render");
+        gate.remove_immich_edit(&ok_edit).expect("remove edit");
+        assert!(!ok_edit.exists());
+
+        // Original RAW untouched.
+        assert_eq!(std::fs::read(src.join("DSC0001.ARW")).expect("read raw"), b"raw");
     }
 }

@@ -30,8 +30,9 @@ playground.xcworkspace
 # A pbxproj is the worst file to merge, and multiple sessions share this worktree.
 App/*.xcodeproj
 
-# Build products dropped here by `xcodebuild`; the .app is a product, not a source.
+# Build products dropped here by `xcodebuild` / `cargo`; not sources.
 build/
+/target/
 
 # Mirume project/style/database scratch files
 *.mirume

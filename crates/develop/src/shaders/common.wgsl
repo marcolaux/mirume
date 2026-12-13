@@ -24,7 +24,7 @@ struct DevelopUniforms {
     view: vec4<f32>,
     dest: vec4<f32>,
     layers: array<GpuLayer, 8>,
-    curve_lut: array<vec4<f32>, 64>,
+    tone_lut: array<vec4<f32>, 256>,
 };
 
 @group(0) @binding(0) var<uniform> u: DevelopUniforms;
@@ -84,21 +84,12 @@ fn sample_llap(llap: texture_2d<f32>, src_px: vec2<f32>) -> f32 {
     return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
 }
 
-fn curve_at(idx: u32) -> f32 {
-    let v = u.curve_lut[idx >> 2u];
-    let lane = idx & 3u;
-    if (lane == 0u) { return v.x; }
-    if (lane == 1u) { return v.y; }
-    if (lane == 2u) { return v.z; }
-    return v.w;
-}
-
-fn sample_curve_lut(x: f32) -> f32 {
+fn sample_tone_lut(x: f32) -> vec4<f32> {
     let t = clamp(x, 0.0, 1.0) * 255.0;
     let i0 = min(u32(floor(t)), 255u);
     let i1 = min(i0 + 1u, 255u);
     let frac = t - floor(t);
-    return mix(curve_at(i0), curve_at(i1), frac);
+    return mix(u.tone_lut[i0], u.tone_lut[i1], frac);
 }
 
 fn eval_mask(layer: GpuLayer, uv: vec2<f32>, y_linear: f32) -> f32 {
@@ -190,25 +181,30 @@ fn develop(rgb_in: vec3<f32>, ab: vec2<f32>, llap_delta: f32, src_px: vec2<f32>)
         }
     }
 
-    // Levels (preserves chromaticity & HDR headroom above 1.0).
+    // Multi-channel Levels (RGB, R, G, B) + Curves (RGB, R, G, B) baked 1D LUT
+    // (preserves HDR headroom above 1.0 per channel).
     if (u.levels1.y > 0.5) {
-        let y = max(dot(c, LUMA3), 1e-6);
-        let yd = linear_to_srgb_scalar(min(y, 1.0));
-        let denom = max(u.levels0.y - u.levels0.x, 1e-4);
-        let norm = clamp((yd - u.levels0.x) / denom, 0.0, 1.0);
-        let shaped = pow(norm, 1.0 / max(u.levels0.z, 0.05));
-        let mapped_d = mix(u.levels0.w, u.levels1.x, shaped);
-        let mapped_lin = srgb_to_linear_scalar(mapped_d);
-        let hdr_extra = max(y - 1.0, 0.0);
-        let scale = (mapped_lin + hdr_extra) / y;
-        c = c * scale;
+        let hdr_r = max(c.r - 1.0, 0.0);
+        let hdr_g = max(c.g - 1.0, 0.0);
+        let hdr_b = max(c.b - 1.0, 0.0);
+        let dr = linear_to_srgb_scalar(clamp(c.r, 0.0, 1.0));
+        let dg = linear_to_srgb_scalar(clamp(c.g, 0.0, 1.0));
+        let db = linear_to_srgb_scalar(clamp(c.b, 0.0, 1.0));
+        let mr = sample_tone_lut(dr).r;
+        let mg = sample_tone_lut(dg).g;
+        let mb = sample_tone_lut(db).b;
+        c = vec3<f32>(
+            srgb_to_linear_scalar(mr) + hdr_r,
+            srgb_to_linear_scalar(mg) + hdr_g,
+            srgb_to_linear_scalar(mb) + hdr_b,
+        );
     }
 
-    // Tone curve 1D LUT.
+    // Luma Curve 1D LUT (luminance only, preserves hue, saturation, and HDR headroom).
     if (u.levels1.z > 0.5) {
         let y = max(dot(c, LUMA3), 1e-6);
         let yd = linear_to_srgb_scalar(min(y, 1.0));
-        let mapped_d = sample_curve_lut(yd);
+        let mapped_d = sample_tone_lut(yd).a;
         let mapped_lin = srgb_to_linear_scalar(mapped_d);
         let hdr_extra = max(y - 1.0, 0.0);
         let scale = (mapped_lin + hdr_extra) / y;

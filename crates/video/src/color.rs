@@ -26,6 +26,7 @@ pub enum ColorTransfer {
 pub enum ColorPrimaries {
     Bt709,
     Bt2020,
+    DisplayP3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +59,8 @@ pub struct ColorDesc {
     pub alignment: BitAlignment,
     pub width: u32,
     pub height: u32,
+    /// EXIF orientation `1..=8` derived from the track's `preferredTransform`.
+    pub orientation: u16,
 }
 
 impl Default for ColorDesc {
@@ -71,6 +74,54 @@ impl Default for ColorDesc {
             alignment: BitAlignment::Bits10Msb,
             width: 1920,
             height: 1080,
+            orientation: 1,
+        }
+    }
+}
+
+impl ColorDesc {
+    /// Returns `(w, h)` swapped when `self.orientation` is in `5..=8`
+    /// (90°/270° rotated or transposed).
+    pub fn oriented_dimensions(&self, w: u32, h: u32) -> (u32, u32) {
+        if (5..=8).contains(&self.orientation) {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// Returns this frame's upright presentation dimensions `(width, height)`.
+    pub fn display_dimensions(&self) -> (u32, u32) {
+        self.oriented_dimensions(self.width, self.height)
+    }
+}
+
+/// Maps a QuickTime / CoreGraphics `CGAffineTransform` linear 2×2 matrix
+/// (`x' = a*x + c*y + tx`, `y' = b*x + d*y + ty` in top-left-origin pixel
+/// coordinates) to standard EXIF orientation `1..=8`.
+///
+/// - `1`: 0° (identity)
+/// - `2`: horizontal flip
+/// - `3`: 180° rotation
+/// - `4`: vertical flip
+/// - `5`: transpose (90° CW + horizontal flip)
+/// - `6`: 90° CW rotation (typical upright portrait phone recording)
+/// - `7`: transverse (270° CW + horizontal flip)
+/// - `8`: 270° CW / 90° CCW rotation
+pub fn orientation_from_affine(a: f64, b: f64, c: f64, d: f64) -> u16 {
+    if a.abs() + d.abs() >= b.abs() + c.abs() {
+        match (a >= 0.0, d >= 0.0) {
+            (true, true) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+            (true, false) => 4,
+        }
+    } else {
+        match (b >= 0.0, c >= 0.0) {
+            (true, true) => 5,
+            (true, false) => 6,
+            (false, false) => 7,
+            (false, true) => 8,
         }
     }
 }
@@ -107,21 +158,24 @@ pub(crate) struct ShaderUniforms {
     pub fit: [f32; 4],
     /// [layout (0=semi2,1=planar3,2=rgba), matrix (0=601,1=709,2=2020), range (0=lim,1=full), alignment (0=8b,1=10msb,2=10lsb)]
     pub format: [u32; 4],
-    /// [transfer (0=709,1=pq,2=hlg), primaries (0=709,1=2020), tone_map_sdr (0/1), lut_size (0=off, else N)]
+    /// [transfer (0=709,1=pq,2=hlg), primaries (0=709,1=2020,2=display_p3), tone_map_sdr (0/1), lut_size (0=off, else N)]
     pub color: [u32; 4],
     /// [exposure_gain, contrast, saturation, pad]
     pub hook: [f32; 4],
     /// Letterbox background colour in linear sRGB.
     pub background: [f32; 4],
+    /// [orientation (EXIF 1..=8), 0, 0, 0]
+    pub transform: [u32; 4],
 }
 
 impl ShaderUniforms {
-    /// Computes aspect-fit mapping for `(desc.width, desc.height)` inside `viewport`.
+    /// Computes aspect-fit mapping for `desc`'s upright oriented dimensions inside `viewport`.
     pub fn fit_for_viewport(desc: &ColorDesc, viewport: (u32, u32)) -> [f32; 4] {
         let vw = viewport.0.max(1) as f32;
         let vh = viewport.1.max(1) as f32;
-        let vid_w = desc.width.max(1) as f32;
-        let vid_h = desc.height.max(1) as f32;
+        let (dw, dh) = desc.display_dimensions();
+        let vid_w = dw.max(1) as f32;
+        let vid_h = dh.max(1) as f32;
         let view_aspect = vw / vh;
         let vid_aspect = vid_w / vid_h;
 
@@ -181,7 +235,9 @@ impl ShaderUniforms {
         let primaries = match desc.primaries {
             ColorPrimaries::Bt709 => 0,
             ColorPrimaries::Bt2020 => 1,
+            ColorPrimaries::DisplayP3 => 2,
         };
+        let orientation = u32::from(desc.orientation.clamp(1, 8));
 
         Self {
             fit,
@@ -189,8 +245,35 @@ impl ShaderUniforms {
             color: [transfer, primaries, u32::from(hook.tone_map_sdr), lut_size],
             hook: [hook.exposure_ev.exp2(), hook.contrast, hook.saturation, 0.0],
             background,
+            transform: [orientation, 0, 0, 0],
         }
     }
+}
+
+/// Converts IEEE-754 binary16 (`f16`) bits back to `f32`.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xff << 23) | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
 }
 
 /// Converts a finite `f32` to IEEE-754 binary16 (`f16`) bits for uploading

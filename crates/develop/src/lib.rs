@@ -1,4 +1,5 @@
-//! Develop (M4): non-destructive scene-linear edit engine.
+//! Develop: non-destructive scene-linear edit engine with 100% Swift-compatible
+//! [`EditRecipe`] schema, `.mirumestyle` codec, and Lightroom `crs:` importer.
 //!
 //! - **Guided-base + Fast Local Laplacian clarity:** self-guided filter
 //!   (He, Sun & Tang 2013 / He & Sun 2015) plus Aubry et al. 2014 Fast Local
@@ -14,22 +15,39 @@
 //!   within `1/255`.
 
 pub mod cpu;
+pub mod crs_import;
 pub mod export;
 pub mod gpu;
 pub mod params;
 pub mod recipe;
+pub mod style_file;
 pub mod tiles;
 
 pub use cpu::{
     Histogram, MomentsQuality, choose_proxy_level, compute_histogram_cpu, generate_synthetic_target,
     render_cpu, render_cpu_tiled,
 };
+pub use crs_import::{
+    CrsValues, DevelopState, XmpValue, canonical_crs, crs_hash, crs_values_from_recipe, develop_state,
+    extract_crs_settings, hsl_hue_from_oklch, oklch_hue_from_hsl, recipe_from_crs,
+};
 pub use export::{ExportError, ExportFormat, ExportOptions, ExportOutcome, export_tiled_image};
 pub use gpu::{DevelopEngine, DevelopPipelines, DevelopView, ExportStats, PrepareStats};
-pub use params::{DevelopPlan, DevelopUniforms, GpuLayer, GuidedUniforms, LaplacianUniforms, wb_multipliers};
-pub use recipe::{
-    BlackAndWhite, Clarity, ClarityMode, CurvePoint, Dehaze, EditHistory, EditRecipe, Exposure, Grain,
-    HighDynamicRange, Layer, LayerAdjustments, Levels, Mask, ProcessVersion, ToneCurve, Vignette,
-    WhiteBalance,
+pub use params::{
+    DevelopPlan, DevelopUniforms, GpuLayer, GuidedUniforms, LaplacianUniforms, apply_levels_channel, bake_curve_lut,
+    bake_tone_lut, wb_multipliers,
 };
+pub use recipe::{
+    AdaptiveTone, AiSelection, BaseCharacteristics, BaseToneCurve, BlackAndWhite, BrushPressure, BrushStroke,
+    BrushStrokes, BurnEdge, BurnEdges, Clarity, ClarityMethod, ClarityMode, ColorAdjustment, ColorBalance,
+    ColorBalanceZone, ColorBand, ColorEditor, ColorEditorRange, ColorFilter, ColorRange, CurvePoint, Curves,
+    CurvesExtra, Dehaze, EditHistory, EditRecipe, Exposure, FacePart, FaceRegion, Geometry, Grain, GrainFull,
+    GrainKind, GrainStyle, HighDynamicRange, Keystone, Layer, LayerAdjustments, LensCorrection, Levels,
+    LevelsChannel, LinearGradient, LogInterpretation, LookMatch, LookMatchProvenance, LuminanceRange, Lut,
+    LutDomain, LutEntry, Mask, MaskComponent, MaskComponentMode, MaskLayer, MaskShape, Moire, Monochrome,
+    MonochromeStyle, NoiseReduction, NormalizedPoint, NormalizedRect, ProcessVersion, PurpleFringe, RadialFalloff,
+    RadialGradient, Retouch, RetouchMode, Sharpening, SkinTone, Smoothing, SwiftMask, TonalityProtection,
+    ToneCurve, Toning, ToningPreset, Tool, Vignette, VignetteFull, VignetteGeometry, WhiteBalance,
+};
+pub use style_file::{EditStyle, StyleFile, StyleFileError, StyleKind};
 pub use tiles::{MaskTile, RgbaTile, TILE_SIZE, TileImage, TileMask, TileRect};

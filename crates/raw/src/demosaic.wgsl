@@ -1,21 +1,26 @@
-// 2-pass RAW compute pipeline:
-//   Pass 1 (`cs_normalize_wb`): unpack u16 CFA -> subtract black -> normalise
-//     to [0, 1+] -> record saturation clip -> apply pre-matrix white balance.
+// 2-pass RAW compute pipeline (with tiled 2048² + 16 px halo support):
+//   Pass 1 (`cs_normalize_wb`): unpack u16 CFA or 3-channel LinearRgb -> subtract
+//     black -> normalise to [0, 1+] -> record saturation clip -> apply pre-matrix WB.
 //   Pass 2 (`cs_demosaic_color`): Monochrome (exact 1:1, zero smoothing),
-//     Bayer (clean-room edge-directed RCD/colour-difference), or X-Trans (6×6)
-//     -> neutral highlight reconstruction -> camera-to-linear-sRGB 3×3 matrix
-//     -> exposure gain -> unclipped scene-linear Rgba16Float output.
+//     LinearRgb (exact 1:1 3-channel passthrough), Bayer (clean-room edge-directed
+//     RCD/colour-difference), or X-Trans (4-direction edge-directed green +
+//     directional colour-difference) -> neutral highlight reconstruction ->
+//     camera-to-linear-sRGB 3×3 matrix -> exposure gain -> unclipped scene-linear
+//     Rgba16Float output at `(tile_origin.z + gid.x, tile_origin.w + gid.y)`.
 
 struct Params {
-    // [raw_w, raw_h, out_w, out_h]
+    // [tile_tex_w, tile_raw_h, tile_out_w, tile_out_h]
+    // For LinearRgb, tile_tex_w == tile_raw_w * 3.
     dims: vec4<u32>,
-    // [active_x, active_y, cfa_mode (0=Bayer,1=XTrans,2=Mono), highlight_mode (0=Clip,1=NeutralReconstruct)]
+    // [local_active_x, local_active_y, cfa_mode (0=Bayer,1=XTrans,2=Mono,3=LinearRgb), highlight_mode (0=Clip,1=NeutralReconstruct)]
     mode: vec4<u32>,
+    // [src_x0, src_y0, out_x0, out_y0] (global sensor tile origin + output texture offset)
+    tile_origin: vec4<u32>,
     // Bayer 2×2 channels [tl, tr, bl, br] (0=R, 1=G, 2=B)
     bayer: vec4<u32>,
-    // Per-2×2-phase black level
+    // Per-2×2-phase black level (or [R, G, B, 0] for LinearRgb)
     black: vec4<f32>,
-    // Per-2×2-phase white level
+    // Per-2×2-phase white level (or [R, G, B, G] for LinearRgb)
     white: vec4<f32>,
     // [wb_r, wb_g, wb_b, exposure_gain]
     wb_gain: vec4<f32>,
@@ -28,7 +33,7 @@ struct Params {
 };
 
 @group(0) @binding(0) var<uniform> p: Params;
-// Pass 1 input: raw u16 sensor mosaic (R16Uint, zero CPU repacking).
+// Pass 1 input: raw u16 sensor mosaic or interleaved RGB (R16Uint, zero CPU repacking).
 @group(0) @binding(1) var raw_tex: texture_2d<u32>;
 // Pass 1 output: signed WB-normalised value (negative sign bit encodes sensor clip).
 @group(0) @binding(2) var norm_out: texture_storage_2d<r32float, write>;
@@ -37,15 +42,15 @@ struct Params {
 // Pass 2 output: unclipped scene-linear sRGB texture (Rgba16Float).
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
 
-fn cfa_channel(x: u32, y: u32) -> u32 {
+fn cfa_channel(gx: u32, gy: u32) -> u32 {
     if p.mode.z == 2u {
         return 1u;
     }
     if p.mode.z == 0u {
-        let q = ((y & 1u) << 1u) | (x & 1u);
+        let q = ((gy & 1u) << 1u) | (gx & 1u);
         return p.bayer[q];
     }
-    let idx = (y % 6u) * 6u + (x % 6u);
+    let idx = (gy % 6u) * 6u + (gx % 6u);
     return p.xtrans[idx >> 2u][idx & 3u];
 }
 
@@ -66,22 +71,51 @@ fn cs_normalize_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let raw = f32(textureLoad(raw_tex, coord, 0).r);
-    let q = ((gid.y & 1u) << 1u) | (gid.x & 1u);
-    let blk = p.black[q];
-    let wht = p.white[q];
+
+    var blk: f32;
+    var wht: f32;
+    var wb: f32;
+    if p.mode.z == 3u {
+        // LinearRgb: interleaved [R, G, B] across X.
+        let ch = gid.x % 3u;
+        blk = p.black[ch];
+        wht = p.white[ch];
+        wb = wb_for(ch);
+    } else {
+        let gx = p.tile_origin.x + gid.x;
+        let gy = p.tile_origin.y + gid.y;
+        let q = ((gy & 1u) << 1u) | (gx & 1u);
+        blk = p.black[q];
+        wht = p.white[q];
+        let ch = cfa_channel(gx, gy);
+        wb = select(wb_for(ch), 1.0, p.mode.z == 2u);
+    }
+
     let span = max(wht - blk, 1.0);
     let norm = max((raw - blk) / span, 0.0);
     let clipped = raw >= wht - 2.0;
-    let ch = cfa_channel(gid.x, gid.y);
-    let wb = select(wb_for(ch), 1.0, p.mode.z == 2u);
     let val = norm * wb;
     let enc = select(val, -max(val, 1e-4), clipped);
     textureStore(norm_out, coord, vec4<f32>(enc, 0.0, 0.0, 0.0));
 }
 
+fn clamp_x(x: i32) -> i32 {
+    return clamp(x, 0, i32(p.dims.x) - 1);
+}
+
+fn clamp_y(y: i32) -> i32 {
+    return clamp(y, 0, i32(p.dims.y) - 1);
+}
+
+fn cfa_at(x: i32, y: i32) -> u32 {
+    let cx = clamp_x(x);
+    let cy = clamp_y(y);
+    return cfa_channel(p.tile_origin.x + u32(cx), p.tile_origin.y + u32(cy));
+}
+
 fn sample_cfa(x: i32, y: i32) -> vec2<f32> {
-    let cx = clamp(x, 0, i32(p.dims.x) - 1);
-    let cy = clamp(y, 0, i32(p.dims.y) - 1);
+    let cx = clamp_x(x);
+    let cy = clamp_y(y);
     let enc = textureLoad(norm_in, vec2<i32>(cx, cy), 0).r;
     return vec2<f32>(abs(enc), select(0.0, 1.0, enc < 0.0));
 }
@@ -118,11 +152,13 @@ fn interp_green_bayer(x: i32, y: i32) -> f32 {
 }
 
 fn demosaic_bayer(sx: i32, sy: i32) -> vec3<f32> {
-    let ch = cfa_channel(u32(sx), u32(sy));
+    let gx = p.tile_origin.x + u32(sx);
+    let gy = p.tile_origin.y + u32(sy);
+    let ch = cfa_channel(gx, gy);
     if ch == 1u {
         // Green site: horizontal neighbours share one chroma channel, vertical the other.
         let g = sval(sx, sy);
-        let ch_h = cfa_channel(u32(sx + 1), u32(sy));
+        let ch_h = cfa_channel(gx + 1u, gy);
         let cd_l = sval(sx - 1, sy) - interp_green_bayer(sx - 1, sy);
         let cd_r = sval(sx + 1, sy) - interp_green_bayer(sx + 1, sy);
         let cd_t = sval(sx, sy - 1) - interp_green_bayer(sx, sy - 1);
@@ -160,45 +196,169 @@ fn demosaic_bayer(sx: i32, sy: i32) -> vec3<f32> {
     return vec3<f32>(opp, g, own);
 }
 
-// 5×5 neighbourhood interpolation for 6×6 X-Trans sensors.
+// Edge-directed 4-direction (H, V, D+45, D-45) green interpolator for 6×6 X-Trans,
+// clamped to local Green neighbour [min, max] to eliminate ringing/zipper artifacts.
+fn interp_green_xtrans(sx: i32, sy: i32) -> f32 {
+    let own_ch = cfa_at(sx, sy);
+    if own_ch == 1u {
+        return sval(sx, sy);
+    }
+    let c = sval(sx, sy);
+
+    let dirs = array<vec2<i32>, 4>(
+        vec2<i32>(1, 0),
+        vec2<i32>(0, 1),
+        vec2<i32>(1, 1),
+        vec2<i32>(1, -1),
+    );
+    let perps = array<vec2<i32>, 4>(
+        vec2<i32>(0, 1),
+        vec2<i32>(1, 0),
+        vec2<i32>(1, -1),
+        vec2<i32>(1, 1),
+    );
+    let base_dist = array<f32, 4>(1.0, 1.0, 1.4142135, 1.4142135);
+
+    var g_sum = 0.0;
+    var w_sum = 0.0;
+    var g_min = 1e9;
+    var g_max = -1e9;
+
+    for (var d: u32 = 0u; d < 4u; d = d + 1u) {
+        let dx = dirs[d].x;
+        let dy = dirs[d].y;
+        let px = perps[d].x;
+        let py = perps[d].y;
+
+        var kn = 1.0;
+        var gn = sval(sx - dx, sy - dy);
+        if cfa_at(sx - dx, sy - dy) != 1u {
+            kn = 2.0;
+            gn = sval(sx - 2 * dx, sy - 2 * dy);
+        }
+        var kp = 1.0;
+        var gp = sval(sx + dx, sy + dy);
+        if cfa_at(sx + dx, sy + dy) != 1u {
+            kp = 2.0;
+            gp = sval(sx + 2 * dx, sy + 2 * dy);
+        }
+
+        g_min = min(g_min, min(gn, gp));
+        g_max = max(g_max, max(gn, gp));
+
+        var g_est = (kp * gn + kn * gp) / (kn + kp);
+        if kn == 1.0
+            && kp == 1.0
+            && cfa_at(sx - 2 * dx, sy - 2 * dy) == own_ch
+            && cfa_at(sx + 2 * dx, sy + 2 * dy) == own_ch
+        {
+            let s2n = sval(sx - 2 * dx, sy - 2 * dy);
+            let s2p = sval(sx + 2 * dx, sy + 2 * dy);
+            g_est += 0.25 * (2.0 * c - s2n - s2p);
+        }
+
+        // Pure same-channel directional gradient (zero false response on flat saturated colours).
+        var grad = abs(gn - gp);
+        if cfa_at(sx - dx, sy - dy) == own_ch {
+            grad += abs(c - sval(sx - dx, sy - dy));
+        }
+        if cfa_at(sx + dx, sy + dy) == own_ch {
+            grad += abs(c - sval(sx + dx, sy + dy));
+        }
+        if cfa_at(sx - 2 * dx, sy - 2 * dy) == own_ch {
+            grad += 0.5 * abs(c - sval(sx - 2 * dx, sy - 2 * dy));
+        }
+        if cfa_at(sx + 2 * dx, sy + 2 * dy) == own_ch {
+            grad += 0.5 * abs(c - sval(sx + 2 * dx, sy + 2 * dy));
+        }
+        if cfa_at(sx + px - dx, sy + py - dy) == cfa_at(sx + px + dx, sy + py + dy) {
+            grad += 0.5 * abs(sval(sx + px - dx, sy + py - dy) - sval(sx + px + dx, sy + py + dy));
+        }
+        if cfa_at(sx - px - dx, sy - py - dy) == cfa_at(sx - px + dx, sy - py + dy) {
+            grad += 0.5 * abs(sval(sx - px - dx, sy - py - dy) - sval(sx - px + dx, sy - py + dy));
+        }
+
+        let span_scale = base_dist[d] * 0.5 * (kn + kp);
+        let w = (1.0 / span_scale) / (grad * grad + 1e-6);
+        g_sum += g_est * w;
+        w_sum += w;
+    }
+
+    return clamp(g_sum / max(w_sum, 1e-6), g_min, g_max);
+}
+
+// 2-stage edge-directed X-Trans demosaic: 4-direction green + Green-edge-weighted
+// colour-difference interpolation (clamped to local colour-difference [min, max]).
 fn demosaic_xtrans(sx: i32, sy: i32) -> vec3<f32> {
-    var sum = vec3<f32>(0.0);
-    var wsum = vec3<f32>(0.0);
+    let own_ch = cfa_at(sx, sy);
+    let g = interp_green_xtrans(sx, sy);
+
+    var cd_sum_r = 0.0;
+    var w_sum_r = 0.0;
+    var cd_min_r = 1e9;
+    var cd_max_r = -1e9;
+
+    var cd_sum_b = 0.0;
+    var w_sum_b = 0.0;
+    var cd_min_b = 1e9;
+    var cd_max_b = -1e9;
+
     for (var dy: i32 = -2; dy <= 2; dy = dy + 1) {
         for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
-            let nx = clamp(sx + dx, 0, i32(p.dims.x) - 1);
-            let ny = clamp(sy + dy, 0, i32(p.dims.y) - 1);
-            let ch = cfa_channel(u32(nx), u32(ny));
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = clamp_x(sx + dx);
+            let ny = clamp_y(sy + dy);
+            let ch = cfa_at(nx, ny);
+            if ch == 1u {
+                continue;
+            }
+            let gn = interp_green_xtrans(nx, ny);
+            let cd = sval(nx, ny) - gn;
             let d2 = f32(dx * dx + dy * dy);
-            let w = 1.0 / (1.0 + d2 * 1.5);
-            let v = sval(nx, ny);
+
+            var dg = abs(g - gn);
+            if abs(dx) == 2 || abs(dy) == 2 {
+                let mx = clamp_x(sx + dx / 2);
+                let my = clamp_y(sy + dy / 2);
+                dg += abs(g - interp_green_xtrans(mx, my));
+            }
+            let w = (1.0 / d2) / (dg * dg + 1e-4);
+
             if ch == 0u {
-                sum.x += v * w;
-                wsum.x += w;
-            } else if ch == 1u {
-                sum.y += v * w;
-                wsum.y += w;
+                cd_sum_r += cd * w;
+                w_sum_r += w;
+                cd_min_r = min(cd_min_r, cd);
+                cd_max_r = max(cd_max_r, cd);
             } else {
-                sum.z += v * w;
-                wsum.z += w;
+                cd_sum_b += cd * w;
+                w_sum_b += w;
+                cd_min_b = min(cd_min_b, cd);
+                cd_max_b = max(cd_max_b, cd);
             }
         }
     }
-    var rgb = vec3<f32>(
-        sum.x / max(wsum.x, 1e-6),
-        sum.y / max(wsum.y, 1e-6),
-        sum.z / max(wsum.z, 1e-6),
-    );
-    let ch = cfa_channel(u32(sx), u32(sy));
-    let own = sval(sx, sy);
-    if ch == 0u {
-        rgb.x = own;
-    } else if ch == 1u {
-        rgb.y = own;
+
+    var r: f32;
+    if own_ch == 0u {
+        r = sval(sx, sy);
+    } else if w_sum_r > 0.0 {
+        r = max(g + clamp(cd_sum_r / w_sum_r, cd_min_r, cd_max_r), 0.0);
     } else {
-        rgb.z = own;
+        r = g;
     }
-    return rgb;
+
+    var b: f32;
+    if own_ch == 2u {
+        b = sval(sx, sy);
+    } else if w_sum_b > 0.0 {
+        b = max(g + clamp(cd_sum_b / w_sum_b, cd_min_b, cd_max_b), 0.0);
+    } else {
+        b = g;
+    }
+
+    return vec3<f32>(r, g, b);
 }
 
 fn any_clipped_3x3(sx: i32, sy: i32) -> bool {
@@ -250,6 +410,18 @@ fn cs_demosaic_color(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Monochrome: exact 1:1 sensor value, zero smoothing.
         let v = sval(sx, sy);
         srgb = vec3<f32>(v, v, v) * p.wb_gain.w;
+    } else if p.mode.z == 3u {
+        // 3-channel LinearRgb: exact 1:1 per-pixel RGB without demosaicing.
+        let r_s = sample_cfa(sx * 3, sy);
+        let g_s = sample_cfa(sx * 3 + 1, sy);
+        let b_s = sample_cfa(sx * 3 + 2, sy);
+        var cam = vec3<f32>(r_s.x, g_s.x, b_s.x);
+        let clipped = (r_s.y > 0.5) || (g_s.y > 0.5) || (b_s.y > 0.5);
+        cam = handle_highlights(cam, clipped);
+        let r = dot(p.mat_r.xyz, cam);
+        let g = dot(p.mat_g.xyz, cam);
+        let b = dot(p.mat_b.xyz, cam);
+        srgb = max(vec3<f32>(r, g, b), vec3<f32>(0.0)) * p.wb_gain.w;
     } else {
         var cam: vec3<f32>;
         if p.mode.z == 0u {
@@ -264,5 +436,6 @@ fn cs_demosaic_color(@builtin(global_invocation_id) gid: vec3<u32>) {
         let b = dot(p.mat_b.xyz, cam);
         srgb = max(vec3<f32>(r, g, b), vec3<f32>(0.0)) * p.wb_gain.w;
     }
-    textureStore(out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(srgb, 1.0));
+    let out_coord = vec2<i32>(i32(p.tile_origin.z + gid.x), i32(p.tile_origin.w + gid.y));
+    textureStore(out_tex, out_coord, vec4<f32>(srgb, 1.0));
 }

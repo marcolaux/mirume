@@ -100,19 +100,23 @@ fn secs_from_value(v: Option<&Value>) -> Option<f64> {
     v.and_then(|val| val.as_f64().or_else(|| val.as_i64().map(|i| i as f64))).map(|ms| ms / 1000.0)
 }
 
+fn is_recipe_meta_key(key: &str) -> bool {
+    key == "schema" || key == "processVersion"
+}
+
 fn recipe_parts(blob: Option<&[u8]>) -> BTreeMap<String, Value> {
     let Some(bytes) = blob else { return BTreeMap::new() };
     let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) else {
         return BTreeMap::new();
     };
-    map.into_iter().filter(|(k, _)| k != "schema").collect()
+    map.into_iter().filter(|(k, _)| !is_recipe_meta_key(k)).collect()
 }
 
 fn recipe_value(blob: Option<&[u8]>) -> Option<Value> {
     let bytes = blob?;
     let val: Value = serde_json::from_slice(bytes).ok()?;
     let obj = val.as_object()?;
-    let has_tools = obj.keys().any(|k| k != "schema");
+    let has_tools = obj.keys().any(|k| !is_recipe_meta_key(k));
     if has_tools { Some(val) } else { None }
 }
 
@@ -130,7 +134,7 @@ fn merge_recipe_part(existing: Option<&[u8]>, part: &str, value: Option<&Value>)
             obj.remove(part);
         }
     }
-    let has_tools = obj.keys().any(|k| k != "schema");
+    let has_tools = obj.keys().any(|k| !is_recipe_meta_key(k));
     if !has_tools {
         return None;
     }

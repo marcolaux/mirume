@@ -5,9 +5,10 @@
 struct Uniforms {
     fit: vec4<f32>,
     format: vec4<u32>,     // x=layout, y=matrix, z=range, w=alignment
-    color: vec4<u32>,      // x=transfer, y=primaries, z=tone_map_sdr, w=lut_size (0=off)
+    color: vec4<u32>,      // x=transfer, y=primaries (0=709,1=2020,2=display_p3), z=tone_map_sdr, w=lut_size (0=off)
     hook: vec4<f32>,       // x=exposure_gain, y=contrast, z=saturation, w=pad
     background: vec4<f32>, // letterbox background in linear sRGB
+    transform: vec4<u32>,  // x=orientation (EXIF 1..=8), yzw=reserved
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -144,6 +145,28 @@ fn bt2020_to_bt709(rgb: vec3<f32>) -> vec3<f32> {
     );
 }
 
+fn display_p3_to_bt709(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        1.2249401 * rgb.r - 0.2249401 * rgb.g,
+        -0.0420569 * rgb.r + 1.0420569 * rgb.g,
+        -0.0196376 * rgb.r - 0.0786361 * rgb.g + 1.0982737 * rgb.b,
+    );
+}
+
+// Inverse EXIF orientation mapping from upright display UV [0, 1]^2 to coded texture UV [0, 1]^2.
+fn orient_uv(uv: vec2<f32>, orient: u32) -> vec2<f32> {
+    switch orient {
+        case 2u: { return vec2<f32>(1.0 - uv.x, uv.y); }
+        case 3u: { return vec2<f32>(1.0 - uv.x, 1.0 - uv.y); }
+        case 4u: { return vec2<f32>(uv.x, 1.0 - uv.y); }
+        case 5u: { return vec2<f32>(uv.y, uv.x); }
+        case 6u: { return vec2<f32>(uv.y, 1.0 - uv.x); }
+        case 7u: { return vec2<f32>(1.0 - uv.y, 1.0 - uv.x); }
+        case 8u: { return vec2<f32>(1.0 - uv.y, uv.x); }
+        default: { return uv; }
+    }
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv = in.uv * u.fit.xy + u.fit.zw;
@@ -151,22 +174,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return u.background;
     }
 
+    let sample_uv = orient_uv(uv, u.transform.x);
     let plane_layout = u.format.x;
     var rgb_prime: vec3<f32>;
 
     if plane_layout == 2u {
-        rgb_prime = textureSample(tex_y, samp, uv).rgb;
+        rgb_prime = textureSample(tex_y, samp, sample_uv).rgb;
     } else {
-        let y_raw = textureSample(tex_y, samp, uv).r;
+        let y_raw = textureSample(tex_y, samp, sample_uv).r;
         var cb_raw: f32;
         var cr_raw: f32;
         if plane_layout == 0u {
-            let cbcr = textureSample(tex_u, samp, uv).rg;
+            let cbcr = textureSample(tex_u, samp, sample_uv).rg;
             cb_raw = cbcr.x;
             cr_raw = cbcr.y;
         } else {
-            cb_raw = textureSample(tex_u, samp, uv).r;
-            cr_raw = textureSample(tex_v, samp, uv).r;
+            cb_raw = textureSample(tex_u, samp, sample_uv).r;
+            cr_raw = textureSample(tex_v, samp, sample_uv).r;
         }
         let ycc = decode_ycbcr(vec3<f32>(y_raw, cb_raw, cr_raw), u.format.z, u.format.w);
         rgb_prime = ycbcr_to_rgb(ycc, u.format.y);
@@ -183,6 +207,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         lin = to_linear(rgb_prime, u.color.x);
         if u.color.y == 1u {
             lin = bt2020_to_bt709(lin);
+        } else if u.color.y == 2u {
+            lin = display_p3_to_bt709(lin);
         }
     }
 

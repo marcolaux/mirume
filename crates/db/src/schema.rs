@@ -26,6 +26,7 @@ pub struct Migration {
 pub const MIGRATIONS: &[Migration] = &[
     Migration { id: "rust.v1.browse", run: v1_browse },
     Migration { id: "rust.v2.compat", run: v2_compat },
+    Migration { id: "rust.v3.immich", run: v3_immich },
 ];
 
 /// Every GRDB migration identifier shipped by the Swift app (`v1` through `v22`).
@@ -395,6 +396,131 @@ pub(crate) fn v2_compat(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 
     // Team sync dirty-marking triggers (idempotent via IF NOT EXISTS, matching v22.team).
     install_team_triggers(tx)?;
+    Ok(())
+}
+
+/// Additive schema for the Immich mirror and published-render ledger, matching
+/// Swift post-`v13.integer-keys` column names while avoiding `WITHOUT ROWID`
+/// so SQLite's update hook sees every write.
+pub(crate) fn v3_immich(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS immich_account (
+            id                    TEXT    PRIMARY KEY NOT NULL,
+            server_url            TEXT    NOT NULL,
+            user_id               TEXT    NOT NULL,
+            display_name          TEXT    NOT NULL,
+            is_admin              BOOLEAN NOT NULL DEFAULT 0,
+            last_sync_at          DOUBLE,
+            last_asset_updated_at DOUBLE
+        );
+
+        CREATE TABLE IF NOT EXISTS immich_path_mapping (
+            account_id    TEXT NOT NULL REFERENCES immich_account(id) ON DELETE CASCADE,
+            server_prefix TEXT NOT NULL,
+            local_prefix  TEXT NOT NULL,
+            library_id    TEXT,
+            kind          TEXT NOT NULL DEFAULT 'external',
+            PRIMARY KEY (account_id, server_prefix)
+        );
+
+        CREATE TABLE IF NOT EXISTS immich_library (
+            id                TEXT   PRIMARY KEY NOT NULL,
+            account_id        TEXT   NOT NULL REFERENCES immich_account(id) ON DELETE CASCADE,
+            owner_id          TEXT   NOT NULL,
+            name              TEXT   NOT NULL,
+            import_paths_json TEXT   NOT NULL,
+            refreshed_at      DOUBLE NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS immich_asset (
+            asset_id           TEXT    PRIMARY KEY NOT NULL,
+            account_id         TEXT    NOT NULL REFERENCES immich_account(id) ON DELETE CASCADE,
+            owner_id           TEXT    NOT NULL,
+            library_id         TEXT,
+            original_path      TEXT    NOT NULL,
+            local_path         TEXT,
+            checksum           BLOB,
+            type               TEXT    NOT NULL,
+            is_trashed         BOOLEAN NOT NULL DEFAULT 0,
+            is_favorite        BOOLEAN NOT NULL DEFAULT 0,
+            rating             INTEGER,
+            description        TEXT,
+            width              INTEGER,
+            height             INTEGER,
+            make               TEXT,
+            model              TEXT,
+            lens_model         TEXT,
+            date_time_original DOUBLE,
+            time_zone          TEXT,
+            iso                INTEGER,
+            f_number           DOUBLE,
+            exposure_time_s    DOUBLE,
+            focal_length_mm    DOUBLE,
+            duration_ms        INTEGER,
+            file_created_at    DOUBLE  NOT NULL,
+            file_modified_at   DOUBLE  NOT NULL,
+            updated_at         DOUBLE  NOT NULL,
+            file_key           INTEGER REFERENCES file(key) ON DELETE SET NULL,
+            visibility         TEXT
+        );
+        CREATE INDEX IF NOT EXISTS immich_asset_on_account_updated ON immich_asset(account_id, updated_at);
+        CREATE INDEX IF NOT EXISTS immich_asset_on_local_path ON immich_asset(local_path)
+            WHERE local_path IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS immich_asset_on_file ON immich_asset(file_key)
+            WHERE file_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS immich_asset_on_account_trash ON immich_asset(account_id, owner_id)
+            WHERE is_trashed = 1;
+
+        CREATE TABLE IF NOT EXISTS immich_album (
+            id                     TEXT    PRIMARY KEY NOT NULL,
+            account_id             TEXT    NOT NULL REFERENCES immich_account(id) ON DELETE CASCADE,
+            name                   TEXT    NOT NULL,
+            owner_user_id          TEXT    NOT NULL,
+            owner_name             TEXT    NOT NULL,
+            role                   TEXT    NOT NULL,
+            is_shared              BOOLEAN NOT NULL DEFAULT 0,
+            asset_count            INTEGER NOT NULL DEFAULT 0,
+            updated_at             DOUBLE  NOT NULL,
+            last_modified_asset_at DOUBLE
+        );
+        CREATE INDEX IF NOT EXISTS immich_album_on_account ON immich_album(account_id);
+
+        CREATE TABLE IF NOT EXISTS immich_album_asset (
+            album_id TEXT NOT NULL REFERENCES immich_album(id) ON DELETE CASCADE,
+            asset_id TEXT NOT NULL,
+            PRIMARY KEY (album_id, asset_id)
+        );
+        CREATE INDEX IF NOT EXISTS immich_album_asset_on_asset ON immich_album_asset(asset_id);
+
+        CREATE TABLE IF NOT EXISTS immich_source (
+            root_key   INTEGER PRIMARY KEY REFERENCES root(key) ON DELETE CASCADE,
+            account_id TEXT    NOT NULL REFERENCES immich_account(id) ON DELETE CASCADE,
+            owner_id   TEXT    NOT NULL,
+            kind       TEXT    NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS published_render (
+            path        TEXT   PRIMARY KEY NOT NULL,
+            account_id  TEXT   NOT NULL,
+            file_id     TEXT   NOT NULL,
+            copy_id     TEXT   NOT NULL DEFAULT '',
+            asset_id    TEXT,
+            stack_id    TEXT,
+            stack_state TEXT   NOT NULL DEFAULT 'pending',
+            recipe_hash TEXT   NOT NULL,
+            format      TEXT   NOT NULL,
+            written_at  DOUBLE NOT NULL,
+            last_error  TEXT,
+            CHECK (stack_state IN ('pending', 'stacked', 'notStacked')),
+            UNIQUE (account_id, file_id, copy_id)
+        );
+        CREATE INDEX IF NOT EXISTS published_render_on_file ON published_render(file_id);
+        ",
+    )?;
+    // Ensure additive columns exist on upgraded Swift libraries.
+    ensure_column(tx, "immich_path_mapping", "kind", "TEXT NOT NULL DEFAULT 'external'")?;
+    ensure_column(tx, "immich_asset", "visibility", "TEXT")?;
     Ok(())
 }
 
