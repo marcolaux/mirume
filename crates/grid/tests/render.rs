@@ -141,3 +141,99 @@ fn draws_thumbnails_placeholders_and_rings_then_goes_idle() {
     let gap = px(252, 90);
     assert!(gap[0] < 6 && gap[2] < 6, "gap pixel {gap:?}");
 }
+
+/// Loader threads upload while the frame thread submits as fast as it can,
+/// scrolling through 20,000 items in all three size classes. On wgpu 30 the
+/// lazy zero-fill of the thumbnail array in `Queue::submit` deadlocked with
+/// `Queue::write_texture` on the loaders; the cache now clears the array at
+/// creation. A watchdog fails the test instead of hanging it.
+#[test]
+fn uploads_while_submitting_never_deadlock() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU, skipped: {e}");
+            return;
+        }
+    };
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch = done.clone();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        while !watch.load(std::sync::atomic::Ordering::Acquire) {
+            if started.elapsed() > Duration::from_secs(90) {
+                eprintln!("deadlock: frames stopped (uploads vs submit)");
+                std::process::exit(101);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    let n = 20_000i64;
+    let items: Vec<Item> =
+        (0..n).map(|id| Item { id, key: n - id, day: (id / 300) as i32, aspect: 4.0 / 3.0, kind: MediaKind::Image }).collect();
+    let thumbs: HashMap<i64, Vec<u8>> = (0..n).map(|id| (id, TINY.to_vec())).collect();
+    let source = MemoryThumbnails(Arc::new(thumbs));
+    let (w, h) = (800u32, 600u32);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let params = Params { viewport_w: w as f64, viewport_h: h as f64, tile: 40.0, ..Params::default() };
+    let mut model = GridModel::new(items, SortOrder::NewestFirst, params, 2.0);
+    let renderer = GridRenderer::new(&gpu.device, &gpu.queue, format, &source, RenderOptions { threads: 6, budget_mb: 64, ..Default::default() })
+        .expect("renderer");
+    let mut layer = GridLayer::new(renderer, model.view_slot());
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let started = Instant::now();
+    let mut frame = 0u32;
+    while started.elapsed() < Duration::from_secs(4) {
+        frame += 1;
+        // Scroll, and change the tile size now and then across 128 / 256 px.
+        model.scroll_by(150.0);
+        if model.scroll() >= model.max_scroll() {
+            model.set_scroll(0.0);
+        }
+        if frame.is_multiple_of(40) {
+            model.set_tile([40.0, 100.0, 160.0][(frame / 40 % 3) as usize]);
+        }
+        model.publish();
+        let info = FrameInfo {
+            gpu: &gpu,
+            format,
+            extended: false,
+            viewport: PxRect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 },
+            time: started.elapsed(),
+        };
+        layer.prepare(&info);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            layer.draw(&mut pass);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        if frame.is_multiple_of(8) {
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    let loader = layer.renderer().loader_stats();
+    eprintln!("{frame} frames, {} uploads", loader.uploaded);
+    assert!(loader.uploaded > 500, "{loader:?}");
+}

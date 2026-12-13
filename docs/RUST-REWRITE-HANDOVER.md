@@ -348,10 +348,23 @@ Built and tested in `crates/grid` (wgpu 30; details and full tables in
   512 × 512 pages cut per size class (512 / 256 / 128 px) with 0.8× hysteresis
   so crossing size classes never reallocates the texture array and keeps old
   thumbnails drawable while sharp ones load.
-- **Checked here:** 37 unit tests + 1 headless GPU render integration test
-  (`tests/render.rs`) and `clippy --all-targets -D warnings` clean under both
-  default (`zune-jpeg`) and `--features turbojpeg`.
-- **Benchmarks (M2 Max, 120 Hz 2×, 301,000 items, load avg 5.4–18.4; Mac-only):**
+- **Checked here:** 37 unit tests + 2 headless GPU render integration tests
+  (`tests/render.rs`), `clippy --all-targets -D warnings` clean under both
+  default (`zune-jpeg`) and `--features turbojpeg`, and Windows/Linux
+  type-checks clean via `crates/grid/tools/check-cross.sh` (stubs bundled
+  SQLite's C build for `cargo check`).
+- **Two concurrency bugs fixed after the first commit:**
+  - **wgpu 30 deadlock:** `Queue::submit`'s lazy texture zero-fill deadlocked
+    with loader-thread `Queue::write_texture` uploads. Fixed by clearing every
+    page once in a render pass inside `Cache::new`. A new 4 s watchdog stress
+    test (`uploads_while_submitting_never_deadlock`) hangs 5/5 without the fix
+    and passes with it.
+  - **Lost final frame:** `Loader` now bumps a `settled` counter after every
+    upload or final failure, and `prepare` snapshots it *before* reading the
+    cache so an arrival mid-prepare or a newly-failed hole never drops the
+    final redraw.
+- **Benchmarks (M2 Max, 120 Hz 2×, 301,000 items, load avg 5.4–18.4; Mac-only;
+  these runs predate both concurrency fixes):**
   - **Scroll 30 screens/s:** 119.7–120.0 fps, 0.0% placeholders, 0–1 late frames.
   - **12 random jumps:** median screen full **16.6–17.0 ms** with `turbojpeg`
     (passes the ≤17 ms bar; `zune` is 24.1 ms, so shipping builds should enable
@@ -364,11 +377,14 @@ Built and tested in `crates/grid` (wgpu 30; details and full tables in
     drops from 1 late frame (17.0–17.3 ms) and 34–35% placeholders to **0 late
     frames** (9.1–10.7 ms) and 7–9% placeholders; continuous 50 ↔ 150 pt drag
     drops placeholders from 5.7–6.0% to **0.0%** and worst present gap from
-    46.7 ms to 17.6–21.7 ms. (Light-load 2–8 screens/s scrolls still saw single
-    missed refreshes at ~15.5–15.8 ms under load, matching M0; `prepare` p99
-    was ≤0.60 ms.)
-  - **Still open for app integration:** drawing date header text labels (the
-    grid provides header rects/day info) and embedding `GridLayer` in the app.
+    46.7 ms to 17.6–21.7 ms.
+  - **Still open:** light-load 2–8 screens/s scrolls and drags saw 16–42 single
+    missed refreshes (~15.5 ms) in both cache modes (`prepare` p99 ≤0.60 ms).
+    An A/B rerun against `spikes/grid` on mains power with Low Power Mode off
+    is still needed (the 01:11 attempt ran on battery/60 Hz and was discarded).
+    Also open for app integration: date header text labels (UI draws from
+    `visible_headers`), video badges, and embedding `GridLayer` on the render
+    thread through `WindowRenderer`.
 
 ## Spikes done (M2 Max, macOS 27.2)
 
@@ -440,10 +456,15 @@ Run commands are in each spike's README.
   on the same panel, with the same external monitor attached.
 - **A tagged clip is not an encoded clip.** ffmpeg's `-color_trc smpte2084`
   only labels the stream. A real PQ test needs `zscale`.
-- **Guard GUI benchmarks with a per-run timeout.** On macOS, a `PresentMode::Fifo`
-  winit/wgpu benchmark window can sleep at 0% CPU indefinitely if the display
-  sleeps or the window is occluded (`grid_host` hung for 17 min on run 3 of 5
-  until re-run with a 120 s timeout).
+- **wgpu 30 deadlocks on concurrent lazy zero-fill + `Queue::write_texture`.**
+  When `Queue::submit` lazily zero-fills an untouched texture array while
+  loader threads upload with `Queue::write_texture`, the two lock in opposite
+  orders (`initialize_texture_memory` vs `write_texture`) and freeze at 0% CPU.
+  Clear every layer once in a render pass at creation (`Cache::new`) so lazy
+  zero-fill never runs against worker uploads.
+- **Run 120 Hz GPU benchmarks on mains power with Low Power Mode off.** Low
+  Power Mode or a dimmed display drops the built-in panel to 60 Hz, turning
+  every frame into a late frame (>12.5 ms) and invalidating the run.
 
 ## Next steps, in order
 
@@ -503,12 +524,12 @@ Run commands are in each spike's README.
 
 ## Leftovers
 
-`SAFE-TO-DELETE.txt` at the worktree root lists 39 paths, about 43.6 GB in all:
+`SAFE-TO-DELETE.txt` at the worktree root lists 41 paths, about 47.4 GB in all:
 - `build/spike-target`, `build/spike-results` (plus five superseded edit quality folders), `build/grid-library`, `build/video-clips` (spikes)
-- `build/target`, `build/m0-library`, `build/m0-results`, `build/Mirume Rust Preview.app` (M0)
+- `build/target`, `build/target-grid`, `build/m0-library`, `build/m0-results`, `build/Mirume Rust Preview.app` (M0 / grid)
 - `build/lightcraft`, `build/lightcraft-target`, `build/lightcraft-results`, `build/lightcraft-*.log` (LightCraft evaluation)
-- `build/grid-results`, `build/m1-tree`, `build/m1-bench`, `build/m1-results`, `build/m1-exp*`, `build/m1-final*` (M1 benchmarks)
-- scratchpad files under `/private/tmp` (RAW path list, synthetic trees, LightCraft helper scripts)
+- `build/grid-results` (keep until the mains-power rerun), `build/m1-tree`, `build/m1-bench`, `build/m1-results`, `build/m1-exp*`, `build/m1-final*` (M1 benchmarks)
+- scratchpad files under `/private/tmp` (RAW path list, synthetic trees, LightCraft helper scripts, grid delegate scratch)
 
 Homebrew's `libraw` (0.22.3) was installed for the RAW spike. Remove it with `brew uninstall libraw` if it is no longer wanted.
 

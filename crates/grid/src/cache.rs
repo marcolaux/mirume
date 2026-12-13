@@ -318,7 +318,18 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn new(device: &wgpu::Device, budget_mb: u32, class: Class, generation: u64) -> Cache {
+    /// Makes the array and zero-fills every page at once.
+    ///
+    /// The fill is not cosmetic. wgpu zero-fills a texture lazily: the
+    /// first `Queue::submit` that samples it initialises the pages not yet
+    /// written. On wgpu 30 that path takes a lock that `Queue::write_texture`
+    /// on a loader thread also takes, in the other order, and the two
+    /// deadlocked (seen in the bench: the main thread in
+    /// `initialize_texture_memory`, every loader in `write_texture`). Clearing
+    /// each page with a render pass here marks the whole array initialised,
+    /// so no lazy fill ever runs while loaders upload. It also puts the
+    /// 256 MB fill at creation instead of on the first frame.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, budget_mb: u32, class: Class, generation: u64) -> Cache {
         let per_page = (PAGE as u64) * (PAGE as u64) * 4;
         let pages = ((budget_mb as u64 * 1024 * 1024 / per_page) as u32).clamp(2, device.limits().max_texture_array_layers);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -328,9 +339,29 @@ impl Cache {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("clear thumbnail pages") });
+        for layer in 0..pages {
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+        }
+        queue.submit([encoder.finish()]);
         Cache { pool: Pool::new(pages, generation), texture, class }
     }
 

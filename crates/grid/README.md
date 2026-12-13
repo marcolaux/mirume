@@ -1,35 +1,164 @@
 # `mirume-grid`
 
-The M1 thumbnail grid, grown out of `spikes/grid` on wgpu 30.
+The M1 thumbnail grid: day-sectioned grid and filmstrip over hundreds of
+thousands of items, drawn with one instanced wgpu draw from a paged thumbnail
+texture cache that loader threads fill directly. Grown out of `spikes/grid`,
+ported back to the workspace's wgpu 30. Engine only: no app or UI wiring yet.
 
-## Architecture
+## Shape
 
-Split into two halves so logic is tested without a GPU and rendering runs on the window's render thread:
+Two halves, so all the logic runs and is tested without a GPU, and the main
+thread never touches one:
 
-- **`GridModel`** (pure Rust, no GPU): items in display order (`NewestFirst` / `OldestFirst`), day-section `Layout` or single-row filmstrip (`Mode::Strip`), sticky centre anchor that keeps the user's place through zoom, width resize, mode switch and scan re-deliveries, hit-testing, `Selection` (single, range, toggle, remap across re-deliveries) and keyboard navigation (`Nav`). Publishes an immutable `View` via `ViewSlot` only when something changed.
-- **`GridRenderer` / `GridLayer`** (wgpu 30, implements `mirume_gpu::Layer`): one instanced draw into an `Rgba16Float` extended-linear surface (tiles, aspect-matched placeholders, selection/focus rings, day header bands). Uses a single 256 MB texture array of 512 × 512 pages (`cache.rs`), cut per size class (1 × 512 px, 4 × 256 px, or 16 × 128 px) with 0.8× hysteresis (`CLASS_PX` / `HYSTERESIS`), so crossing a size-class boundary never reallocates the texture array and keeps old-class thumbnails drawable while sharp ones load.
-- **`ThumbnailSource` & loader** (`source.rs`, `loader.rs`): the grid does not depend on `mirume-db`. `SqliteThumbnails` opens `thumbs.sqlite` read-only (`SELECT data FROM thumbnail WHERE file_id = ?1`, one connection per loader thread). Loader threads decode with `zune-jpeg` (default, pure Rust) or `libjpeg-turbo` (`--features turbojpeg`, DCT scaling), resize with `fast_image_resize`, and upload directly via `Queue::write_texture`.
+- **`GridModel`** (main/input thread, pure Rust): items in display order
+  (`SortOrder::NewestFirst` / `OldestFirst`), `Layout` with day sections
+  (`Mode::Grid`) or one row (`Mode::Strip`) in `f64` points, the sticky
+  anchor that keeps the user's place through zoom, width resize, mode switch
+  and scan re-deliveries, hit-testing, `Selection` (single, Shift range,
+  ⌘ toggle, header click selects a day, remap by `(key, id)` on
+  re-delivery) and keyboard navigation (`Nav`: ← → ↑ ↓ Home End PageUp
+  PageDown, column-keeping across sections). `publish()` hands the render
+  thread an immutable `View` through a `ViewSlot` only when something changed.
+- **`GridRenderer` / `GridLayer`** (render thread, wgpu 30): `GridLayer`
+  implements `mirume_gpu::Layer` (`prepare` / `draw` / `animating`). One
+  instanced draw into the `Rgba16Float` extended-linear surface: tiles,
+  aspect-matched placeholders, selection and focus rings, day header bands.
+  `animating()` is true while the view changed or thumbnails for what is on
+  screen are still arriving, so an idle grid draws nothing.
+- **Thumbnail cache** (`cache.rs`): one `Rgba8UnormSrgb` texture array of
+  512 × 512 pages (budget 256 MB by default), each page cut for one size class
+  (1 × 512, 4 × 256 or 16 × 128 px cells). The class follows the slot size in
+  pixels with 0.8× hysteresis. LRU by frame stamp; nothing drawn this frame
+  and nothing being uploaded is evicted. Pages move between classes one at a
+  time, and a thumbnail of another class is drawn as a stand-in while the
+  sharp one loads, so a slot-size change neither reallocates the array nor
+  shows holes.
+- **Loader** (`loader.rs`): N threads (default 6), each with its own
+  `ThumbnailReader`. The renderer sends a wanted list each frame (on-screen
+  first, then 1.5 screens ahead and 0.5 behind). Threads read, decode
+  (`zune-jpeg` by default, `libjpeg-turbo` with `--features turbojpeg` using
+  DCT scaling), resize (`fast_image_resize`), claim a cell and upload with
+  `Queue::write_texture` themselves. Ids without a thumbnail, or with one that
+  does not decode, go on a failed list. Their placeholder is final and does
+  not keep the grid animating.
 
-## Running tests and the host
+## Data interface
+
+The grid depends only on `mirume-core` and `mirume-gpu`, not on `db` or
+`ingest`.
+
+```rust
+pub struct Item {
+    pub id: i64,        // stable file id; also the thumbnail key
+    pub key: i64,       // sort key: modification date, Unix seconds
+    pub day: i32,       // day number for sections (`day_number(key, utc_offset)`)
+    pub aspect: f32,    // width / height; 0 or non-finite = unknown (drawn square)
+    pub kind: MediaKind,
+}
+
+pub trait ThumbnailSource: Send + Sync {
+    /// One reader per loader thread.
+    fn open_reader(&self) -> Result<Box<dyn ThumbnailReader>, SourceError>;
+}
+pub trait ThumbnailReader: Send {
+    /// Encoded JPEG bytes for `id` into `out`; Ok(false) if there is none.
+    fn read(&mut self, id: i64, out: &mut Vec<u8>) -> Result<bool, SourceError>;
+}
+```
+
+Items arrive already sorted by `(key, id)` in the given order
+(`GridModel::new(items, order, params, scale)`, `set_items` on each scan
+delivery). Shipped sources:
+
+- `SqliteThumbnails::open(path)` reads the spike's `thumbs.sqlite`
+  (`SELECT data FROM thumbnail WHERE file_id = ?1`), read-only, one
+  connection per reader. `with_query(path, sql)` takes another schema's query.
+  Its `rusqlite` (0.44, bundled) must stay the same version as `mirume-db`'s
+  (`libsqlite3-sys` links `sqlite3` once per build).
+- `MemoryThumbnails` for tests.
+
+For the UI layer the model answers on the main thread: `hit(x, y)`,
+`click(x, y, mods)`, `navigate(nav, mods)`, `focus()`, `selected_ids()`, and
+`visible_headers(|day, rect| …)` for drawing the date labels (the grid draws
+header bands, not text).
+
+## Tests
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test -p mirume-grid
-cargo test -p mirume-grid --features turbojpeg
-
-# Interactive host against the spike's synthetic 300k-item library:
-cargo run --release -p mirume-grid --features turbojpeg --example grid_host -- --library build/grid-library
-
-# Scripted benchmark (pages vs spike's rebuild mode, turbo vs zune):
-cargo run --release -p mirume-grid --features turbojpeg --example grid_host -- \
-  --library build/grid-library --bench --decoder turbo --cache pages
+cargo test -p mirume-grid                       # zune decoder
+cargo test -p mirume-grid --features turbojpeg  # needs libjpeg-turbo via pkg-config
+cargo clippy -p mirume-grid --all-targets
 ```
 
-Tests: 37 unit tests (layout, sticky anchor, selection, navigation, paged cache allocation/eviction/hysteresis, read-only SQLite source, WGSL validation, vertex layout) plus 1 headless GPU integration test (`tests/render.rs`) checking rendered thumbnail, placeholder, selection ring, background pixels and idle transition.
+- 37 unit tests, no GPU: layout and hit-testing, sticky anchor through zoom,
+  resize, mode switch and re-delivery, selection (single, range, toggle,
+  remap), navigation across sections in both modes, cache allocation,
+  eviction and hysteresis, the SQLite source, WGSL validation (naga) and the
+  vertex layout.
+- 2 headless GPU tests (`tests/render.rs`, skipped when no adapter):
+  1. Draws a real thumbnail, a placeholder for a garbage blob, a placeholder
+     for a missing id, and rings. Checks the pixels, then that the grid goes
+     idle once both holes are known to be final.
+  2. A 4 s stress run: 20,000 items, 6 loader threads, a 64 MB cache, the
+     tile size cycling through all three classes, and submits interleaved
+     with uploads. A watchdog fails it on a hang.
 
-## Benchmark results (2026-12-12)
+Windows and Linux compile checks run without a C cross toolchain: bundled
+SQLite's C build is stubbed, which `cargo check` allows because it never links.
 
-M2 Max, 32 GB, built-in 120 Hz display at 2×, window 1400 × 900 pt, tile 160 pt, `Rgba16Float` extended-linear surface, `PresentMode::Fifo`, 6 loader threads, 256 MB cache, 301,000 synthetic items (1,267 day sections) from `build/grid-library`. Mac-only evidence; runs ran under background load averages of 5.4–18.4. Late = present interval > 12.5 ms (1.5 frames at 120 Hz). Raw logs live in `build/grid-results/`.
+```sh
+crates/grid/tools/check-cross.sh   # both targets; uses tools/fake-ar.sh
+```
+
+The same applies to `mirume-db`. CI on native Windows and Linux runners needs
+none of this.
+
+## Two concurrency bugs found and fixed
+
+- **Deadlock in wgpu 30 between `Queue::submit` and `Queue::write_texture`.**
+  wgpu zero-fills a texture lazily, on the first submit that uses it. That
+  path takes a texture lock exclusively while loader threads hold or wait on
+  it inside `write_texture`. A bench run froze at 0% CPU (sampled: main thread
+  in `initialize_texture_memory`, all six loaders parked in `write_texture`).
+  Fix: `Cache::new` clears every page with a render pass once, at creation,
+  so nothing is left to lazily initialise. Without the clear the stress test
+  hung 5 of 5 times; with it, it passes every time.
+- **A lost final frame.** `prepare` read the loader's upload count after
+  building the frame, and a thumbnail that turned out to be missing bumped no
+  counter. A thumbnail landing mid-prepare was marked seen but never drawn,
+  and a hole becoming final never triggered the frame that drops its
+  placeholder. The faster turbojpeg decoder made the first GPU test fail on
+  this. Fix: the loader counts every request that settles (uploaded or
+  failed) after its result is visible. `prepare` snapshots that count before
+  reading the cache, and `animating()` asks for one more frame if it moved.
+
+## Running the host and the bench
+
+`examples/grid_host` is a winit window with the grid, a 120 Hz-aware surface
+setup and the spike's scripted bench, plus phases for the slot-size fix.
+It wants the synthetic library from `spikes/grid/make-library`
+(`build/grid-library`: 301,000 items, `library.sqlite` + `thumbs.sqlite`).
+
+```sh
+cargo run --release -p mirume-grid --features turbojpeg --example grid_host -- \
+  --library build/grid-library                       # interactive
+cargo run --release -p mirume-grid --features turbojpeg --example grid_host -- \
+  --library build/grid-library --bench --decoder turbo --cache pages --label pages-turbo-1
+```
+
+Options: `--decoder zune|turbo`, `--threads N`, `--budget-mb N`,
+`--tile PT`, `--cache pages|rebuild` (`rebuild` is the spike's
+drop-everything-on-class-change behaviour, kept for comparison),
+`--sdr-surface`, `--select-demo`. The window opens on the display with the
+highest scale and refresh and prints its window number for
+`screencapture -x -o -l <n>`. Run benches on mains power with Low Power
+Mode off and the display awake. Low Power Mode or a dimmed display drops the
+panel to 60 Hz, and every frame then counts as late.
+
+## Benchmark results (2026-12-12, Mac-only evidence)
+
+M2 Max, 32 GB, built-in 120 Hz display at 2×, window 1400 × 900 pt, tile 160 pt, `Rgba16Float` extended-linear surface, `PresentMode::Fifo`, 6 loader threads, 256 MB cache, 301,000 synthetic items (1,267 day sections) from `build/grid-library`. Mac-only evidence; runs ran under background load averages of 5.4–18.4. Late = present interval > 12.5 ms (1.5 frames at 120 Hz). Raw logs live in `build/grid-results/`. These runs predate the two concurrency fixes above; neither touches the hot path (one clears the cache once at creation, the other can add one extra frame when a thumbnail settles), but they should be rerun.
 
 ### Paged cache with `libjpeg-turbo` (`pages-turbo-1` / `pages-turbo-2`)
 
@@ -68,10 +197,36 @@ One-off layout/model operations at 301,000 items:
 - Scroll 30 screens/s: both hold **119.7–120.0 fps** with **0.0% placeholders**.
 - 12 random jumps: `turbojpeg` reaches screen full in **16.6–17.0 ms** median (max 25.4–27.1 ms); pure-Rust `zune-jpeg` takes **24.1 ms** median (max 31.6 ms) because it decodes full size before resizing. Shipping builds should enable `turbojpeg`; `zune` remains the zero-native-dependency default for CI and cross-builds.
 
-### Against M1 pass criteria (`docs/RUST-REWRITE-PLAN.md`)
+### Against the M1 grid pass criteria
 
-- **Display rate with no placeholders at 30 screens/s:** pass (119.7–120.0 fps, 0.0% placeholders, 0–1 late frames).
-- **Screen full ≤17 ms after a jump (median):** pass with `turbojpeg` (16.6–17.0 ms; `zune` is 24.1 ms).
-- **≤0.1 ms main-thread work per frame:** pass (`model` p99 ≤ 0.031 ms across all interactive phases).
-- **300,000 items scroll without a hitch / slot-size hitch fixed:** pass for class-change hitches (0 late frames on zoom, 0.0% placeholders on continuous 50 ↔ 150 pt drag). Note: light-load scrolls (2–8 screens/s) showed single missed 120 Hz refreshes (~15.5–15.8 ms) on this loaded machine (load average 5.4–18.4), matching the M0 pacing observation under load; GPU/render `prepare` p99 stayed ≤ 0.60 ms.
-- **Not yet in `crates/grid`:** date header text labels (the grid exposes header rectangles and day metadata; text is drawn by the chrome/app layer) and app-window integration.
+| Criterion | Result | Status |
+|---|---|---|
+| Display rate with no placeholders at 30 screens/s | 119.7–120.0 fps, 0.0% placeholders, 0–1 late frames | **pass** |
+| Screen full ≤ 17 ms median after a jump | turbojpeg 16.6–17.0 ms (max 25–27); zune 24.1 ms | **pass with `turbojpeg`**, fail with zune |
+| ≤ 0.1 ms main-thread work per frame | `model` p99 ≤ 0.031 ms in every phase; `set_items` at 300k 0.30–0.79 ms (one-off per scan delivery) | **pass** |
+| Slot-size change without a late frame (spike: 17–26 ms) | 0 late frames on zoom; 50 ↔ 150 pt drag with 0.0% placeholders; class crossings 0–1 late | **fixed**; the paged cache removes the rebuild |
+| 300,000 items without a hitch | single missed refreshes (~15.5 ms) at 2–8 screens/s, fling, width and size drags (16–42 per phase); render `prepare` p99 ≤ 0.6 ms | **open**, see below |
+
+## Open
+
+- **Missed single refreshes at light scroll.** Not explained yet. The spike
+  had 0–1 late frames in the same phases, measured on a quieter machine.
+  These runs had load averages of 5.4–18.4, and the rebuild mode of this
+  crate shows the same pattern, so the cache is not the cause. Candidates:
+  machine load, the wgpu 31 → 30 difference, and the host's surface setup
+  (wgpu's own `CAMetalLayer` versus the spike's). The interleaved A/B run
+  (spike host / pages / rebuild) on a quiet machine is ready
+  (`build/grid-results`). The 2026-12-13 01:11 attempt is void: the panel was
+  at 60 Hz, and the spike scored 238 of 240 late too.
+- **Rerun the tables** after the two fixes, on mains power.
+- **Real host mode.** The bench drives `prepare`/`draw` on the main thread.
+  In the app, `GridLayer` runs on the render thread through
+  `mirume_gpu::WindowRenderer`, with the model on the main thread. Not
+  measured that way yet.
+- **Date header labels** are drawn by the UI layer from
+  `visible_headers`. Video badges and duration labels are not drawn.
+- **Cold disk / NAS-backed thumbnail store.** All numbers are from a warm
+  local `thumbs.sqlite`.
+- **HDR thumbnails.** The cache is 8-bit sRGB. Fine for JPEG thumbnails,
+  revisit with HDR previews.
+- **Windows and Linux**: compile-checked only.

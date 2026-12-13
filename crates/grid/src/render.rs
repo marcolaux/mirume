@@ -136,6 +136,8 @@ pub struct GridRenderer {
     last_scroll: f64,
     direction: f64,
     uploads_seen: u64,
+    /// The loader's settled count when the last frame started building.
+    settled_seen: u64,
     pending: bool,
     stats: FrameStats,
     visible: Vec<Placed>,
@@ -203,7 +205,7 @@ impl GridRenderer {
         });
         let instance_capacity = 4096;
         let instance_buffer = make_instance_buffer(device, instance_capacity);
-        let cache = Cache::new(device, options.budget_mb, 1, 0);
+        let cache = Cache::new(device, queue, options.budget_mb, 1, 0);
         let bind_group = make_bind_group(device, &pipeline, &uniforms, &sampler, &cache.texture);
         let cache = Arc::new(Mutex::new(cache));
         let clock = Arc::new(AtomicU64::new(0));
@@ -229,6 +231,7 @@ impl GridRenderer {
             last_scroll: 0.0,
             direction: 1.0,
             uploads_seen: 0,
+            settled_seen: 0,
             pending: false,
             stats: FrameStats::default(),
             visible: Vec::new(),
@@ -255,7 +258,7 @@ impl GridRenderer {
     /// Whether another frame would show something new: thumbnails are still
     /// arriving for what is on screen.
     pub fn needs_frame(&self) -> bool {
-        self.pending || self.loader.upload_count() != self.uploads_seen
+        self.pending || self.loader.settled_count() != self.settled_seen
     }
 
     /// Switches the size class; rebuilds the cache only in comparison mode.
@@ -266,7 +269,7 @@ impl GridRenderer {
         }
         if self.options.rebuild_on_class_change {
             let generation = cache.pool.generation + 1;
-            *cache = Cache::new(&self.device, self.options.budget_mb, class, generation);
+            *cache = Cache::new(&self.device, &self.queue, self.options.budget_mb, class, generation);
             self.bind_group = make_bind_group(&self.device, &self.pipeline, &self.uniforms, &self.sampler, &cache.texture);
         } else {
             cache.class = class;
@@ -280,6 +283,10 @@ impl GridRenderer {
     pub fn prepare(&mut self, view: &View, viewport_px: (f32, f32)) -> FrameStats {
         let started = Instant::now();
         let mut stats = FrameStats::default();
+        // Before reading the cache: anything settling after this point
+        // makes `needs_frame` ask for one more frame.
+        self.settled_seen = self.loader.settled_count();
+        let uploads = self.loader.upload_count();
         self.frame += 1;
         self.clock.store(self.frame, Ordering::Release);
         let base = self.frame * 4;
@@ -471,7 +478,6 @@ impl GridRenderer {
         self.queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&self.instances));
         self.drawn = self.instances.len() as u32;
 
-        let uploads = self.loader.upload_count();
         stats.uploads = (uploads - self.uploads_seen) as u32;
         self.uploads_seen = uploads;
         stats.class = class;

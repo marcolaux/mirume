@@ -193,10 +193,11 @@ Drag folders in and see everything sorted by modification date, fast.
   and the read-only test against an on-disk library are built and tested. On
   a 300,000-file synthetic tree: first scan 8.2–9.0 s, unchanged rescan
   0.76–0.81 s, reopen 0.23 s. `grid` (`crates/grid/README.md`): built, tested
-  (38 tests), paged 512² GPU cache eliminates the class-change hitch (120 fps
-  and 0% placeholders at 30 screens/s, 16.6–17.0 ms jump fill with `turbojpeg`,
-  ≤0.031 ms main-thread p99, 0.00 pt drift on 301k items). Open: the NAS run,
-  `media`, `viewer`, app integration.
+  (39 tests, Windows/Linux cross-checked), paged 512² GPU cache eliminates the
+  class-change hitch (120 fps and 0% placeholders at 30 screens/s, 16.6–17.0 ms
+  jump fill with `turbojpeg`, ≤0.031 ms main-thread p99, 0.00 pt drift on 301k
+  items; wgpu 30 deadlock and lost-frame race fixed; mains-power rerun open for
+  light-scroll pacing). Open: the NAS run, `media`, `viewer`, app integration.
 
 ### M2: view
 

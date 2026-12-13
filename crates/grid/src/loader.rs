@@ -95,8 +95,10 @@ struct Shared {
     ready: Condvar,
     stop: AtomicBool,
     counters: Counters,
-    /// Bumped on every upload, so the renderer knows to draw once more.
-    uploads: AtomicU64,
+    /// Bumped whenever a request settles for good (uploaded, or found to
+    /// have no usable thumbnail), after its result is visible to the
+    /// renderer, so the renderer knows to draw once more.
+    settled: AtomicU64,
 }
 
 /// Where a loader thread puts a finished thumbnail.
@@ -129,7 +131,7 @@ impl Loader {
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
             counters: Counters::default(),
-            uploads: AtomicU64::new(0),
+            settled: AtomicU64::new(0),
         });
         let mut handles = Vec::new();
         for n in 0..threads.max(1) {
@@ -181,7 +183,14 @@ impl Loader {
 
     /// Uploads so far.
     pub fn upload_count(&self) -> u64 {
-        self.shared.uploads.load(Ordering::Acquire)
+        self.shared.counters.uploaded.load(Ordering::Acquire)
+    }
+
+    /// Requests settled so far (uploads plus final failures). Read it before
+    /// building a frame: if it has moved by the time the frame is done,
+    /// something the frame could not show has arrived.
+    pub fn settled_count(&self) -> u64 {
+        self.shared.settled.load(Ordering::Acquire)
     }
 
     pub fn stats(&self) -> LoaderStats {
@@ -254,6 +263,8 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
             let mut want = lock(&shared.want);
             want.in_flight.remove(&request.id);
             want.failed.insert(request.id);
+            drop(want);
+            shared.settled.fetch_add(1, Ordering::AcqRel);
             continue;
         };
         c.done.fetch_add(1, Ordering::Relaxed);
@@ -275,8 +286,8 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
                 cache::write(&target.queue, &texture, r.page(), r.origin(request.class), width, height, &rgba);
                 let stamp = target.clock.load(Ordering::Acquire) * 4 + request.priority as u64;
                 lock(&target.cache).pool.finish(request.id, request.class, cell, width, height, generation, stamp);
-                c.uploaded.fetch_add(1, Ordering::Relaxed);
-                shared.uploads.fetch_add(1, Ordering::AcqRel);
+                c.uploaded.fetch_add(1, Ordering::AcqRel);
+                shared.settled.fetch_add(1, Ordering::AcqRel);
             }
             None => {
                 c.refused.fetch_add(1, Ordering::Relaxed);
