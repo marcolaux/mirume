@@ -46,9 +46,18 @@ unicode-normalization = "0.1"
 fluent-bundle = "0.16"
 unic-langid = "0.9"
 sys-locale = "0.3"
+half = { version = "2.7", features = ["bytemuck", "std"] }
+rayon = "1.12"
+moxcms = "0.8"
+quick-xml = "0.41"
+img-parts = "0.4"
+ureq = "3.6"
+keyring = "4.2"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
+objc2-vision = "0.3"
+objc2-avf-audio = "0.3"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

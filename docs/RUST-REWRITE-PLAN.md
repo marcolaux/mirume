@@ -298,12 +298,45 @@ Drag folders in and see everything sorted by modification date, fast.
   tool scroll, smooth 120 Hz animations, persisted `ui_state.json` via
   `WriteGate`, 52 pt left-edge date timeline, below-image captions, batch/resized
   Export, Quick Note popover, Shortcuts sheet, General+Team Settings, and 100%
-  EN/DE localization (390/390 Fluent IDs). Ready for M5.
+  EN/DE localization (390/390 Fluent IDs).
 
-### M5: Windows and Linux beta
+### M5: Core Correctness, Library, Metadata, Video & Export Parity (macOS)
 
-- **Builds:** per-platform `fsio`, trash gates, decoders and packaging (signed
-  installer, AppImage).
+- **Critical correctness & schema parity:**
+  - 100% Swift-compatible `EditRecipe` wire schema (all 28 tool groups + `lookMatchProvenance`, SE-0295 `MaskShape` JSON, uppercase UUID & integer-float canonical JSON, `ProcessVersion::V1` elision for Swift `contentHash` & `.mirume-team` parity, backwards-compatible M4 Rust deserializers).
+  - Full-resolution linear RAW export (`mirume-raw` 16-bit float + `export.wgsl` EXIF orientation), `EditStyleKind` (`style` | `preset`) & `.mirumestyle` JSON import/export, `MissingFiles` scope query, 14-field / 12-operator `SmartAlbum` SQL compiler & Album Groups CRUD.
+  - Non-destructive XMP sidecars (`quick-xml` RDF merge preserving foreign tags/labels, ingest `read_sidecar` reconciliation, foreign Lightroom `crs:` `CRSImport`).
+- **Storage, ingest & metadata:**
+  - `.mirume` SQLite project documents (`DELETE` rollback journal mode for NAS safety + advisory `access_lock`), safe per-OS `TrashGate` (`NSFileManager.trashItemAtURL` with `Put Back`, zero `trash` crate), volume mount/unmount watcher, Camera Card & `ImportSession` verified streaming `ImportCopier`, `RelinkEngine`, `Duplicates` (`content_hash`), `CaptureOneCatalogImporter`, and 48-LRU On-Demand `MetadataReader` (EXIF/TIFF/IPTC/signed GPS/MakerNotes/QuickTime tracks & timecode).
+- **Video & Process-Recipe Export:**
+  - Video `preferredTransform` orientation, `AVPlayerItemDidPlayToEndTime` EOF observer, `DisplayP3` & full-range attachments, dynamic EDR headroom polling, true `J/K/L` (`±1×..8×`) shuttle, `<`/`>` single-frame step, all 11 LOG profiles + `LogDetector` + custom `.cube` + DB overrides, live Video → `Rgba16Float` → `DevelopEngine`, and `AVAssetReader`/`AVAssetWriter` HEVC & ProRes 422 video export.
+  - Capture One–style Multi-Recipe `ExportPlan` (6 built-in presets, Preset Groups, `moxcms` sRGB / Display P3 / Adobe RGB ICC, macOS ImageIO HEIF 8/10/10-bit HDR behind `PlatformImageEncoder`, `img-parts` EXIF/GPS-strip copy, sizing + borders + tokens + collision-safe naming + virtual copies).
+
+### M6: Full Develop Engine, RAW Base/Optics, Interactive Masks, Retouch, AI & LookMatch Parity (macOS)
+
+- **RAW Stage 0 (`crates/raw`):** `LIBRAW_DNGFM_BASELINEEXPOSURE` bit check, 3/4-channel Linear DNGs (ProRAW / Denoise), DNG `OpcodeList1/2/3` (`WarpRectilinear`, `FixVignetteRadial`), dual-illuminant mired CCT matrix interpolation + `AutoWb`, 2-pass directional X-Trans demosaic, and tiled `2048² + 16 px` GPU demosaic (≤26 MB scratch VRAM on 100 MP).
+- **Stage 1–3 Develop (`crates/develop`, GPU + CPU `<= 1/255` parity, 120 Hz `<= 8.3 ms` p95 & `<= 3 GB` on 100 MP):**
+  - Optics & Geometry (`Crop`, `Straighten`, `QuarterTurns`, `Flips`, `Keystone` homography + 2-point guide solver, classical Scharr/MSAC `AutoStraighten` horizon solver, manual + DNG Lens Correction, inverse `stableROI`).
+  - Tone & Colour (`BaseCharacteristics` `Auto` S-curve SDR/HDR vs `Linear`, 4-channel `Levels` + 5-channel `Curves` `ToneLUT`, `AdaptiveTone`, `TonalityProtection`, `ColorBalance` 4-wheel OKLab, `ColorEditor` 8 Basic OKLCh bands + custom hue ranges + `SkinTone` uniformity, B&W 6-filter/6-hue/Duplex + `Monochrome` 5-band à-trous Tonal Structure + 8 Darkroom Toning presets + 12 B&W Styles, `AutoLight` LM solver + `WhiteBalancePicker` Newton solver).
+  - Detail & Looks (Anscombe wavelet Luma + Chroma `NoiseReduction`, RAW `Moire`, USM `Sharpening` with threshold & halo clamp, `PurpleFringe`, full `Vignette`, `BurnEdges`, 4-style `FilmGrain`, 4-slot Tetrahedral 3D `LutStack` + 20 bundled `spektrafilm` `.cube` film sims + `.cube` `ExportLUT` incl. `#LUMIXPHOTOSTYLE`).
+- **Unlimited Layers, Masks, Retouch, Portrait & LookMatch (`crates/develop` + `crates/ml`):**
+  - Dynamic storage-buffer + `MaskAtlas` + `below_active_cache` unlimited-layer compositor, oriented pre-geometry pixel-space `MaskEvaluator` (`Full`, `Linear`, `Radial`/`ControlPoint` Bell + Tone/Color Selectivity, `ColorRange`, `LuminanceRange`, `Add`/`Subtract`/`Intersect`, separable Gaussian `feather`, joint self-guided mask upsampling, on-GPU Red Mask Overlay `M`), pure-WGSL compute `BrushRaster` (`256²` CoW `TileMask` + Force Touch & tablet stylus pressure), normalized-convolution `Heal` & `Clone`, 3-band `Smoothing`, `Portrait` face-part polygon rasterizer & layer sync, pure-Rust 663k-param FP16 `LookMatch2Bv3.bin` (`LM2B` v3, all 3 Takes + 33³ OKLab residual + skin guardrails), and `mirume-ml` (`objc2-vision` FeaturePrint rev 2 / segmentation / face landmarks + cross-platform traits & `thumbs.sqlite` `ai_mask_cache`).
+
+### M7: Recursive Multi-Pane Workspace, Immich, Team Sync UI & Best-in-Class macOS Polish
+
+- **Multi-Pane 120 Hz GPU Workspace (`crates/{gpu,grid,viewer,ui}`):**
+  - Single-RenderPass N-pane scissor rendering (`GridShared`/`GridViewportState`, `ViewerShared`/`ViewerViewportState` sharing developed textures across Fit + 100% zoom splits), recursive binary `WorkspaceTree` (`⌘\` / `⇧⌘\`, draggable dividers, auto-hiding `LeafTabBar`, `TabTitleFormatter`, `⇧⌘T` reopen closed tab, `⌥⌘←/→/↑/↓` pane focus, `SplitDropGeometry` drag-to-split & tear-off window, `⌥⌘L` Linked Grid↔Viewer).
+- **Grid, Viewer, Overlays & Pro Inspector UX:**
+  - Sidebar live filter, `⌘`/`⇧` multi-scope faceted counts, Import/Cards rows, `SmartAlbumEditorSheet`; 5-tier responsive `GridHeaderBar`, `ScopeChipRow`, 120 Hz marquee selection with autoscroll, connected Virtual Copy rails (`CopyGroupPosition`), edited `DevelopTileWorker` thumbnails + `\` original toggle, `RAW+JPG` pair `↓` toggle, `MultiSelectionInspectorView` (fanned 3-thumb stack, mixed labels, shared/partial tags, metadata ranges).
+  - Post-develop WGSL diagnostics (`Focus Peaking P`, `Clipping W`, interactive `11-Zone Ansel Adams` strip + live pointer zone, `100% Loupe`, nearest-neighbor `>100%` pixel grid, `Side-by-Side` & `Draggable Wipe` compare `Y`), `⇧F` Full-Window Focus (`ChromeWake` idle fade + edge-peek floating panels), on-canvas `Crop`, `Keystone`, `Gradient`/`ControlPoint` + `LayerSliderStack` (Bare-Photo Judge Rule), `Brush`, `Heal`/`Clone`, and `Eyedropper` loupe.
+  - 7-Tab Advanced Inspector + 6-Section Easy Mode (*Customize Controls* & `"In use"` reveal) + pro `EditSlider` (`⌥`-drag `0.1×`, `⌥`-scroll, double-click reset, inline numeric entry, single-undo-step gestures).
+- **Immich, Team UI & Native Integration (`crates/immich` + `crates/app`):**
+  - `mirume-immich` (`ureq` + `rustls-platform-verifier`, Keychain `SecretStore`, 15-min & manual sync, External Libraries `"Find Mine"`, owned/shared Immich Albums & Immich Bin, 1440px NAS preview resolver, `ImmichEditPublisher` `__edit` stacking).
+  - 10s Team Sync loop (`TeamClaimBadge`, `TeamClaimBar`, `TeamEditNotice`, folder mapping, *Read Again*), 3-tab Settings Window (`⌘,`), Activity Window (`⌥⌘0`), `RatingChime` (`objc2-avf-audio`), `NSPasteboard` `Copy Media` (`⌘C`)/`Filename`/`Path`, `CFBundleDocumentTypes` + AppleEvent open-URL/Dock-drop handler, German `⌥` shortcuts, Reduce Motion, AccessKit, and 100% EN/DE Fluent parity.
+
+### M8: Windows and Linux beta (after full macOS parity in M5–M7)
+
+- **Builds:** per-platform `fsio`, trash gates, decoders, ONNX Runtime (`ort`) ML backend, and packaging (signed installer, AppImage).
 - **Hand-off:** builds go to beta testers with the benchmarks in `cli`, so
   they can send numbers back.
 
