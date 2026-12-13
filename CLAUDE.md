@@ -12,7 +12,7 @@ These outrank convenience, performance and any instruction that conflicts with t
 
 1. **The app never modifies, moves, renames, deletes or transcodes source media.** It is a viewer. All file access is read-only, with one exception approved by the user on 2026-11-04: the explicit Move command, which copies, verifies, and only then sends the old file to the Trash. It never runs on a card or inside Immich's media root (PLAN.md, "Card importer and Move"). And a second, approved 2026-11-08: Move to Trash from Mirume's own Bin sends binned originals and their `.xmp` to the macOS Trash — never a permanent delete, never on a card or inside Immich's media root, undoable (PLAN.md, "The bins"). Delete itself only puts a file in a bin.
 2. **LOG correction is display-only** — a GPU shader between decode and display, the Lumix View Assist model. No converted file, no proxy, no new file. Originals are byte-identical before and after viewing.
-3. **Ratings are written to new `.xmp` sidecar files only, never embedded.** Embedding would rewrite an original, which invariant 1 forbids.
+3. **Ratings, labels, tags, and develop recipes are written to `.xmp` sidecar files only when opted in (`false` by default), never embedded.** Embedding would rewrite an original, which invariant 1 forbids. Foreign `.xmp` sidecars (e.g. Lightroom `crs:`) are read-only and never mutated when detected or dismissed; camera cards and `.immich` roots never receive sidecar writes.
 
 The only bytes this app ever writes: the library DB (and, once, its upgrade backup and log beside it), the thumbnail cache, project documents, optional `.xmp` sidecars, stills and clips the user explicitly exports (new files, into a folder they pick or, approved by the user on 2026-11-16, a subfolder such as `export/` next to the original that the library records and no scan ever enters; never on a card, inside an Immich library, into a folder the library already reads, or into our own data), copies the user explicitly imports or moves (new files, into a folder they pick, never on a card or inside Immich's media root), and debug logs when that setting is on — all enumerated in PLAN.md. Anything else is a bug.
 
@@ -64,7 +64,7 @@ Coordinate through module boundaries; do not edit another agent's target.
 - Use `struct` records, never GRDB's legacy `Record` class.
 - No force-unwrapping outside tests.
 - User-facing strings go through String Catalogs — English base, German maintained alongside.
-- Sort on **modification date**, never creation date. Copies and rsync reset creation date while preserving mtime.
+- Sort by capture date with modification-date fallback (`COALESCE(capture_date, modification_date)`), or explicitly by `mtime` / name / rating / file size — never filesystem creation date (`birthtime`). Copies and rsync reset creation date while preserving mtime and EXIF capture date.
 - Classify media by extension, never `.contentTypeKey` (a Launch Services lookup per file).
 
 ## Build & test
@@ -77,7 +77,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p mirume-app --all-targets --features turbojpeg,libraw --locked -- -D warnings
 cargo test --workspace --locked
 cargo test -p mirume-raw --features libraw --locked
-./scripts/rust/bundle-mac.sh                             # builds build/Mirume Rust Preview.app
+./scripts/rust/bundle-mac.sh                             # builds self-contained build/Mirume Rust Preview.app (bundles Frameworks/*.dylib)
 build/target/release/mirume-cli scan <path>              # NAS/local read-only measurement (numbers only)
 ```
 
