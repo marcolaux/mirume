@@ -359,6 +359,19 @@ impl GridModel {
         self.dirty = true;
     }
 
+    /// Selects a single item by index (or clears selection) and reveals it.
+    pub fn select_single(&mut self, index: Option<u32>) {
+        let sel = Arc::make_mut(&mut self.selection);
+        match index.filter(|&i| (i as usize) < self.items.len()) {
+            Some(i) => {
+                sel.apply(i, Modifiers::NONE);
+                self.reveal(i);
+            }
+            None => sel.clear(),
+        }
+        self.dirty = true;
+    }
+
     pub fn clear_selection(&mut self) {
         Arc::make_mut(&mut self.selection).clear();
         self.dirty = true;

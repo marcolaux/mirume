@@ -10,7 +10,11 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo build --release -p mirume-app --manifest-path "$ROOT/Cargo.toml"
+FEATURES=""
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libturbojpeg; then
+  FEATURES="--features turbojpeg"
+fi
+(cd "$ROOT" && cargo build --release -p mirume-app $FEATURES)
 
 APP="$ROOT/build/Mirume Rust Preview.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

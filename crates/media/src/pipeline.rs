@@ -133,6 +133,23 @@ pub fn generate_into_store(
     token: Option<CancelToken>,
     options: ThumbOptions,
 ) -> StoreResult<ThumbStats> {
+    generate_into_store_with_progress(fs, queue, store, jobs, priority, token, options, |_, _| {})
+}
+
+/// Like [`generate_into_store`], invoking `on_batch(done_so_far, total_pending)`
+/// right after each batch commits to `store` so a live grid can refresh newly
+/// available thumbnails immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_into_store_with_progress(
+    fs: Arc<dyn SourceFs>,
+    queue: &VolumeQueue,
+    store: &ThumbnailStore,
+    jobs: Vec<ThumbJob>,
+    priority: u8,
+    token: Option<CancelToken>,
+    options: ThumbOptions,
+    mut on_batch: impl FnMut(u64, u64),
+) -> StoreResult<ThumbStats> {
     let known = store.known()?;
     let mut pending = Vec::with_capacity(jobs.len());
     let mut skipped = 0u64;
@@ -143,12 +160,16 @@ pub fn generate_into_store(
             pending.push(job);
         }
     }
+    let total_pending = pending.len() as u64;
+    let mut done_so_far = 0u64;
     let mut write_err: Option<crate::StoreError> = None;
     let mut stats = run(fs, queue, pending, priority, token, options, |batch| {
-        if write_err.is_none()
-            && let Err(e) = store.put_batch(&batch)
-        {
-            write_err = Some(e);
+        done_so_far += batch.len() as u64;
+        if write_err.is_none() {
+            match store.put_batch(&batch) {
+                Ok(()) => on_batch(done_so_far, total_pending),
+                Err(e) => write_err = Some(e),
+            }
         }
     });
     stats.skipped = skipped;

@@ -1,14 +1,15 @@
-//! The window's chrome: toolbar, sidebar, item list, inspector, status bar,
-//! the drop overlay and the small Settings and About windows.
+//! The window's chrome: toolbar, sidebar, transparent GPU grid overlay (date
+//! header labels + pointer/scroll routing), viewer HUD strip, inspector, status
+//! bar, drop overlay, and the small Settings and About windows.
 //!
 //! The chrome never acts directly. It returns [`Action`]s, and every action
 //! that changes the session is a command (plan, design rule 1).
 
 use std::path::PathBuf;
 
-use egui::{Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use mirume_core::{CommandId, MediaKind, catalog};
-use mirume_session::Session;
+use mirume_session::{Item as SessionItem, ScanStats};
 
 use crate::i18n::{Language, Tr};
 use crate::theme::{Palette, semibold};
@@ -18,8 +19,30 @@ pub const STATUS_HEIGHT: f32 = 24.0;
 /// Room for the window buttons (close, minimise, zoom) on macOS when the
 /// platform cannot say.
 pub const TRAFFIC_LIGHT_INSET: f32 = 92.0;
-const ROW_HEIGHT: f32 = 22.0;
 const VIEWER_STRIP: f32 = 34.0;
+
+/// One visible day header rectangle from `GridModel::visible_headers`, in
+/// content-relative points.
+#[derive(Clone, Copy, Debug)]
+pub struct GridHeader {
+    /// Days since 1970-01-01 (`mirume_grid::day_number`).
+    pub day: i32,
+    /// `[x, y, w, h]` relative to the grid content rect, in points.
+    pub rect: [f32; 4],
+}
+
+/// 2D grid navigation key pressed while browsing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridKey {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
 
 /// Per-window chrome state.
 pub struct WindowUi {
@@ -40,7 +63,6 @@ pub struct WindowUi {
     /// Animate a panel over the photo every frame, like the toolkit
     /// comparison's "light" chrome (benchmarks).
     pub animate_overlay: bool,
-    last_selected: Option<usize>,
     epoch: Option<std::time::Instant>,
 }
 
@@ -59,7 +81,6 @@ impl Default for WindowUi {
             hovered_files: 0,
             force_viewer: false,
             animate_overlay: false,
-            last_selected: None,
             epoch: None,
         }
     }
@@ -74,13 +95,23 @@ pub struct Settings {
     pub animate: bool,
 }
 
-/// What this frame of the chrome is drawn from.
+/// What this frame of the chrome is drawn from. All reads are non-blocking
+/// snapshots so the UI never freezes behind a running scan.
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {
     pub tr: &'a Tr,
     pub palette: &'a Palette,
-    /// `None` while a scan holds the session.
-    pub session: Option<&'a Session>,
+    pub roots: &'a [PathBuf],
+    pub total_items: usize,
+    pub selected_index: Option<usize>,
+    pub selected_item: Option<&'a SessionItem>,
+    pub viewing: bool,
+    pub last_scan: Option<&'a ScanStats>,
+    /// Non-blocking background activity text (scan or thumbnail generation).
+    pub progress: Option<&'a str>,
+    pub grid_headers: &'a [GridHeader],
+    pub grid_tile: f32,
+    pub viewer_zoom_pct: Option<u32>,
     pub full_screen: bool,
     pub mac: bool,
     /// Room for the window buttons at the toolbar's left, in points.
@@ -100,12 +131,22 @@ pub enum Action {
     ZoomWindow,
     Reveal(PathBuf),
     Settings(Settings),
+    SearchChanged(String),
+    GridClick { pos: [f32; 2], shift: bool, toggle: bool, double: bool },
+    GridDragStart { pos: [f32; 2] },
+    GridContextReveal { pos: [f32; 2] },
+    GridScroll { delta_y: f32, zoom: bool },
+    GridTileSize(f32),
+    GridNav { key: GridKey, shift: bool, toggle: bool },
+    ViewerToggleZoom { pos: [f32; 2] },
+    ViewerZoom { factor: f32, pos: [f32; 2] },
+    ViewerPan { delta: [f32; 2] },
 }
 
 #[derive(Default)]
 pub struct Output {
-    /// Where the content layer draws (the photo), in points; `None` when the
-    /// chrome covers the whole window.
+    /// Where the GPU content layer draws (grid, viewer, or test pattern), in
+    /// points; `None` when the chrome covers the whole window (empty state).
     pub content: Option<Rect>,
     pub actions: Vec<Action>,
 }
@@ -118,7 +159,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     let mut out = Output::default();
     let p = f.palette;
     toolbar(ui, st, &f, &mut out);
-    status_bar(ui, &f);
+    status_bar(ui, &f, &mut out);
     if st.sidebar {
         sidebar(ui, &f, &mut out);
     }
@@ -127,31 +168,39 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     }
     egui::CentralPanel::no_frame().show(ui, |ui| {
         let rect = ui.max_rect();
-        match f.session {
-            _ if st.force_viewer => {
-                out.content = Some(rect);
-                if st.animate_overlay {
-                    moving_panel(ui, rect, st, &f);
-                }
+        if st.force_viewer {
+            out.content = Some(rect);
+            if st.animate_overlay {
+                moving_panel(ui, rect, st, &f);
             }
-            None => {
+        } else if f.roots.is_empty() {
+            if f.progress.is_some() {
                 ui.painter().rect_filled(rect, 0.0, p.content);
-                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::centered_and_justified(egui::Direction::TopDown)), |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0).color(p.secondary));
-                        ui.label(RichText::new(f.tr.t("status-scanning")).color(p.secondary));
-                    });
-                });
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
+                    |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.add(egui::Spinner::new().size(14.0).color(p.secondary));
+                            ui.label(RichText::new(f.progress.unwrap_or_default()).color(p.secondary));
+                        });
+                    },
+                );
+            } else {
+                empty_state(ui, rect, &f, &mut out);
             }
-            Some(s) if s.roots().is_empty() => empty_state(ui, rect, &f, &mut out),
-            Some(s) if s.viewing() && s.selected().is_some() => {
-                // The name strip sits below the photo, not over it: a
-                // translucent strip cannot dim HDR highlights enough to be read.
-                let photo = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - VIEWER_STRIP));
-                out.content = Some(photo);
-                viewer_hud(ui, rect, s, &f, &mut out);
-            }
-            Some(s) => item_list(ui, rect, st, s, &f, &mut out),
+        } else if f.viewing && f.selected_item.is_some() {
+            // The name strip sits below the photo, not over it: a translucent
+            // strip cannot dim HDR highlights enough to be read.
+            let photo = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, (rect.max.y - VIEWER_STRIP).max(rect.min.y)));
+            out.content = Some(photo);
+            viewer_hud(ui, rect, photo, &f, &mut out);
+        } else {
+            // Transparent central area: `GridLayer` draws thumbnails underneath,
+            // while egui draws date header labels and routes pointer/scroll input.
+            out.content = Some(rect);
+            grid_overlay(ui, rect, &f, &mut out);
         }
         if st.hovered_files > 0 {
             drop_overlay(ui, rect, st.hovered_files, &f);
@@ -200,16 +249,20 @@ fn toolbar(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output
                     if icon_button(ui, p, Icon::Inspector, st.inspector).on_hover_text(f.tr.t("toolbar-inspector-tip")).clicked() {
                         out.actions.push(cmd(catalog::VIEW_TOGGLE_INSPECTOR));
                     }
-                    ui.add(
+                    let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut st.search)
                             .hint_text(f.tr.t("toolbar-search"))
                             .desired_width(180.0)
                             .margin(egui::Margin::symmetric(8, 4)),
                     );
-                    let viewing = f.session.is_some_and(|s| s.viewing());
-                    let can_view = f.session.is_some_and(|s| s.selected().is_some());
+                    if search_resp.changed() {
+                        out.actions.push(Action::SearchChanged(st.search.clone()));
+                    }
+                    let viewing = f.viewing;
+                    let can_view = f.selected_item.is_some();
                     // A two-segment control: Browse | View.
-                    let (view_clicked, browse_clicked) = segmented(ui, p, [&f.tr.t("toolbar-view"), &f.tr.t("toolbar-browse")], viewing, can_view);
+                    let (view_clicked, browse_clicked) =
+                        segmented(ui, p, [&f.tr.t("toolbar-view"), &f.tr.t("toolbar-browse")], viewing, can_view);
                     if (view_clicked && !viewing) || (browse_clicked && viewing) {
                         out.actions.push(cmd(catalog::VIEW_OPEN_SELECTED));
                     }
@@ -297,11 +350,10 @@ fn sidebar(ui: &mut egui::Ui, f: &Frame<'_>, out: &mut Output) {
             ui.painter().vline(rect.max.x - 0.5, rect.y_range(), Stroke::new(1.0, p.separator));
             ui.label(RichText::new(f.tr.t("sidebar-library")).font(FontId::new(11.0, semibold())).color(p.secondary));
             ui.add_space(2.0);
-            let roots = f.session.map(|s| s.roots().to_vec()).unwrap_or_default();
-            if roots.is_empty() {
+            if f.roots.is_empty() {
                 ui.label(RichText::new(f.tr.t("sidebar-no-folders")).color(p.tertiary));
             }
-            for root in roots {
+            for root in f.roots {
                 let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
                 let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
                 if resp.hovered() {
@@ -366,10 +418,9 @@ fn inspector(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>) {
             }
             egui::ScrollArea::vertical().id_salt("inspector").auto_shrink([false, false]).show(ui, |ui| {
                 section(ui, p, &f.tr.t("inspector-image"));
-                let selected = f.session.and_then(|s| s.selected().map(|i| &s.items()[i]));
                 egui::Grid::new("image-info").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                     let dim = |t: String| RichText::new(t).color(p.secondary);
-                    if let Some(item) = selected {
+                    if let Some(item) = f.selected_item {
                         ui.label(dim(f.tr.t("column-name")));
                         ui.label(item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
                         ui.end_row();
@@ -379,6 +430,11 @@ fn inspector(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>) {
                         ui.label(dim(f.tr.t("column-size")));
                         ui.label(format_size(item.size));
                         ui.end_row();
+                        if let Some((w, h)) = item.pixel_size {
+                            ui.label(dim("Pixels".into()));
+                            ui.label(format!("{w} × {h}"));
+                            ui.end_row();
+                        }
                         ui.label(dim(f.tr.t("column-date")));
                         ui.label(item.modified.map(format_time).unwrap_or_default());
                         ui.end_row();
@@ -452,7 +508,6 @@ fn empty_state(ui: &mut egui::Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
 }
 
 fn dashed_round_rect(painter: &egui::Painter, rect: Rect, radius: f32, stroke: Stroke) {
-    // Straight edges dashed, corners as short arcs.
     let r = radius;
     let edges = [
         (Pos2::new(rect.min.x + r, rect.min.y), Pos2::new(rect.max.x - r, rect.min.y)),
@@ -480,120 +535,134 @@ fn dashed_round_rect(painter: &egui::Painter, rect: Rect, radius: f32, stroke: S
     }
 }
 
-fn item_list(ui: &mut egui::Ui, rect: Rect, st: &mut WindowUi, s: &Session, f: &Frame<'_>, out: &mut Output) {
-    let p = f.palette;
-    ui.painter().rect_filled(rect, 0.0, p.window);
-    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 26.0));
-    let cols = columns(header);
-    let head_font = FontId::new(11.5, semibold());
-    for (x, key) in [(cols[0], "column-name"), (cols[1], "column-kind"), (cols[2], "column-size"), (cols[3], "column-date")] {
-        ui.painter().text(Pos2::new(x, header.center().y), Align2::LEFT_CENTER, f.tr.t(key), head_font.clone(), p.secondary);
+/// Transparent overlay over `GridLayer`: draws crisp date header text labels
+/// inside the GPU header bands and routes clicks, drags, scroll/zoom and 2D
+/// navigation keys back to `GridModel`.
+fn grid_overlay(ui: &mut egui::Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let head_font = FontId::new(12.0, semibold());
+    let head_color = Color32::from_rgb(0xC8, 0xC8, 0xCE);
+    for h in f.grid_headers {
+        let x = rect.min.x + h.rect[0] + 10.0;
+        let y = rect.min.y + h.rect[1] + h.rect[3] * 0.5;
+        painter.text(Pos2::new(x, y), Align2::LEFT_CENTER, format_day(h.day), head_font.clone(), head_color);
     }
-    ui.painter().hline(header.x_range(), header.max.y - 0.5, Stroke::new(1.0, p.separator));
 
-    let body = Rect::from_min_max(Pos2::new(rect.min.x, header.max.y), rect.max);
-    let selected = s.selected();
-    let scroll_to = (selected != st.last_selected).then_some(selected).flatten();
-    st.last_selected = selected;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-        // `show_rows` adds the item spacing to the row height; rows touch.
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let mut area = egui::ScrollArea::vertical().id_salt("item-list").auto_shrink([false, false]);
-        if let Some(i) = scroll_to {
-            // Keep the selection in view when the keyboard moves it.
-            let offset = ui.ctx().memory(|m| m.data.get_temp::<f32>(Id::NULL.with("mirume-list-offset"))).unwrap_or(0.0);
-            let top = i as f32 * ROW_HEIGHT;
-            let visible = body.height() - ROW_HEIGHT;
-            if top < offset {
-                area = area.vertical_scroll_offset(top);
-            } else if top > offset + visible {
-                area = area.vertical_scroll_offset(top - visible);
-            }
-        }
-        let shown = area.show_rows(ui, ROW_HEIGHT, s.items().len(), |ui, range| {
-            for i in range {
-                let item = &s.items()[i];
-                let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click_and_drag());
-                let is_sel = selected == Some(i);
-                let painter = ui.painter();
-                if is_sel {
-                    painter.rect_filled(row.shrink2(Vec2::new(6.0, 0.0)), 5.0, p.accent);
-                } else if i % 2 == 1 {
-                    painter.rect_filled(row.shrink2(Vec2::new(6.0, 0.0)), 5.0, p.row_alt);
-                }
-                let (fg, dim) = if is_sel { (p.on_accent, p.on_accent.gamma_multiply(0.85)) } else { (p.text, p.secondary) };
-                let c = columns(row);
-                let font = FontId::proportional(13.0);
-                let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let name_clip = Rect::from_x_y_ranges(c[0]..=c[1] - 12.0, row.y_range());
-                painter.with_clip_rect(name_clip).text(Pos2::new(c[0], row.center().y), Align2::LEFT_CENTER, name, font.clone(), fg);
-                painter.text(Pos2::new(c[1], row.center().y), Align2::LEFT_CENTER, kind_label(f.tr, item.kind), font.clone(), dim);
-                painter.text(Pos2::new(c[2], row.center().y), Align2::LEFT_CENTER, format_size(item.size), font.clone(), dim);
-                painter.text(
-                    Pos2::new(c[3], row.center().y),
-                    Align2::LEFT_CENTER,
-                    item.modified.map(format_time).unwrap_or_default(),
-                    font,
-                    dim,
-                );
-                if resp.clicked() || resp.drag_started() {
-                    out.actions.push(Action::Command(catalog::SELECT_INDEX, vec![i.to_string()]));
-                }
-                if resp.double_clicked() {
-                    out.actions.push(cmd(catalog::VIEW_OPEN_SELECTED));
-                }
-                if resp.drag_started() {
-                    out.actions.push(Action::DragOut(vec![item.path.clone()]));
-                }
-                resp.context_menu(|ui| {
-                    if ui.button(f.tr.t("sidebar-reveal")).clicked() {
-                        out.actions.push(Action::Reveal(item.path.clone()));
-                        ui.close();
-                    }
-                });
-            }
+    let resp = ui.interact(rect, ui.make_persistent_id("gpu-grid"), Sense::click_and_drag());
+    let modifiers = ui.ctx().input(|i| i.modifiers);
+    let to_local = |p: Pos2| [p.x - rect.min.x, p.y - rect.min.y];
+
+    if resp.double_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        out.actions.push(Action::GridClick {
+            pos: to_local(pos),
+            shift: modifiers.shift,
+            toggle: modifiers.command,
+            double: true,
         });
-        ui.ctx().memory_mut(|m| m.data.insert_temp(Id::NULL.with("mirume-list-offset"), shown.state.clamped_offset().y));
-        if std::env::var_os("MIRUME_DEBUG_LAYOUT").is_some() {
-            eprintln!("list: rect {rect:?} body {body:?} scroll inner {:?} content {:?} screen {:?}", shown.inner_rect, shown.content_size, ui.ctx().content_rect());
+    } else if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        out.actions.push(Action::GridClick {
+            pos: to_local(pos),
+            shift: modifiers.shift,
+            toggle: modifiers.command,
+            double: false,
+        });
+    }
+
+    if resp.drag_started()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        out.actions.push(Action::GridDragStart { pos: to_local(pos) });
+    }
+
+    let ctx_pos = ui.ctx().input(|i| i.pointer.interact_pos());
+    resp.context_menu(|ui| {
+        if ui.button(f.tr.t("sidebar-reveal")).clicked() {
+            if let Some(pos) = ctx_pos {
+                out.actions.push(Action::GridContextReveal { pos: to_local(pos) });
+            }
+            ui.close();
         }
     });
+
+    // Scroll wheel & trackpad scroll / Cmd+scroll tile zoom over the grid.
+    if resp.hovered() {
+        let (scroll_y, zoom_delta, cmd_down) = ui.ctx().input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.modifiers.command));
+        if (zoom_delta - 1.0).abs() > 0.001 {
+            out.actions.push(Action::GridScroll { delta_y: (zoom_delta - 1.0) * 120.0, zoom: true });
+        } else if scroll_y.abs() > 0.1 {
+            out.actions.push(Action::GridScroll { delta_y: scroll_y, zoom: cmd_down });
+        }
+    }
+
+    // 2D grid keyboard navigation when not typing in a text field.
+    if !ui.ctx().egui_wants_keyboard_input() {
+        ui.ctx().input_mut(|input| {
+            let m = input.modifiers;
+            for (egui_k, grid_k) in [
+                (egui::Key::ArrowLeft, GridKey::Left),
+                (egui::Key::ArrowRight, GridKey::Right),
+                (egui::Key::ArrowUp, GridKey::Up),
+                (egui::Key::ArrowDown, GridKey::Down),
+                (egui::Key::Home, GridKey::Home),
+                (egui::Key::End, GridKey::End),
+                (egui::Key::PageUp, GridKey::PageUp),
+                (egui::Key::PageDown, GridKey::PageDown),
+            ] {
+                if input.consume_key(m, egui_k) {
+                    out.actions.push(Action::GridNav { key: grid_k, shift: m.shift, toggle: m.command });
+                }
+            }
+        });
+    }
 }
 
-fn columns(row: Rect) -> [f32; 4] {
-    let w = row.width();
-    let x = row.min.x + 16.0;
-    [x, x + (w * 0.5).max(180.0), x + (w * 0.62).max(260.0), x + (w * 0.74).max(340.0)]
-}
-
-fn viewer_hud(ui: &mut egui::Ui, rect: Rect, s: &Session, f: &Frame<'_>, out: &mut Output) {
+fn viewer_hud(ui: &mut egui::Ui, rect: Rect, photo: Rect, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
-    let Some(i) = s.selected() else { return };
-    let item = &s.items()[i];
+    let Some(item) = f.selected_item else { return };
     let painter = ui.painter();
-    let note = f.tr.t("viewer-standin");
-    let pill_font = FontId::proportional(12.0);
-    let galley = painter.layout_no_wrap(note, pill_font, Color32::WHITE);
-    let pill = Rect::from_center_size(Pos2::new(rect.center().x, rect.min.y + 24.0), galley.size() + Vec2::new(24.0, 10.0));
-    painter.rect_filled(pill, 11.0, Color32::from_black_alpha(220));
-    painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
 
     let strip = Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - VIEWER_STRIP), rect.max);
     painter.rect_filled(strip, CornerRadius::ZERO, p.toolbar);
     painter.hline(strip.x_range(), strip.min.y + 0.5, Stroke::new(1.0, p.separator));
     let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     painter.text(strip.left_center() + Vec2::new(14.0, 0.0), Align2::LEFT_CENTER, name, FontId::new(13.0, semibold()), p.text);
-    painter.text(
-        strip.right_center() - Vec2::new(14.0, 0.0),
-        Align2::RIGHT_CENTER,
-        format!("{} / {} · {}", i + 1, s.items().len(), f.tr.t("viewer-back")),
-        FontId::proportional(12.0),
-        p.secondary,
-    );
-    // A click on the photo does nothing yet; a double-click goes back.
-    let resp = ui.interact(rect, ui.make_persistent_id("viewer"), Sense::click());
-    if resp.double_clicked() {
-        out.actions.push(cmd(catalog::VIEW_OPEN_SELECTED));
+
+    let zoom_suffix = match f.viewer_zoom_pct {
+        Some(pct) => format!(" · {pct}%"),
+        None => String::new(),
+    };
+    let pos_text = match f.selected_index {
+        Some(i) => format!("{} / {}{zoom_suffix} · {}", i + 1, f.total_items, f.tr.t("viewer-back")),
+        None => format!("{}{zoom_suffix}", f.tr.t("viewer-back")),
+    };
+    painter.text(strip.right_center() - Vec2::new(14.0, 0.0), Align2::RIGHT_CENTER, pos_text, FontId::proportional(12.0), p.secondary);
+
+    let resp = ui.interact(photo, ui.make_persistent_id("viewer"), Sense::click_and_drag());
+    let to_local = |pos: Pos2| [pos.x - photo.min.x, pos.y - photo.min.y];
+    if resp.double_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        out.actions.push(Action::ViewerToggleZoom { pos: to_local(pos) });
+    }
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        if d.x.abs() > 0.01 || d.y.abs() > 0.01 {
+            out.actions.push(Action::ViewerPan { delta: [d.x, d.y] });
+        }
+    }
+    if resp.hovered() {
+        let (zoom_delta, scroll_y, pointer) = ui.ctx().input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y, i.pointer.hover_pos()));
+        let anchor = pointer.map(to_local).unwrap_or([photo.width() * 0.5, photo.height() * 0.5]);
+        if (zoom_delta - 1.0).abs() > 0.001 {
+            out.actions.push(Action::ViewerZoom { factor: zoom_delta, pos: anchor });
+        } else if scroll_y.abs() > 0.5 {
+            let factor = (1.0 + scroll_y * 0.004).clamp(0.5, 2.0);
+            out.actions.push(Action::ViewerZoom { factor, pos: anchor });
+        }
     }
 }
 
@@ -608,8 +677,20 @@ fn moving_panel(ui: &mut egui::Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>)
     let panel = Rect::from_min_size(Pos2::new(x, y), size);
     let painter = ui.painter();
     painter.rect(panel, 12.0, f.palette.hud, Stroke::new(1.0, Color32::from_white_alpha(0x40)), StrokeKind::Inside);
-    painter.text(panel.min + Vec2::new(16.0, 22.0), Align2::LEFT_CENTER, "egui over the photo, one swapchain", FontId::proportional(14.0), Color32::WHITE);
-    painter.text(panel.min + Vec2::new(16.0, 48.0), Align2::LEFT_CENTER, format!("t = {t:6.2} s"), FontId::proportional(11.0), Color32::from_white_alpha(0xb0));
+    painter.text(
+        panel.min + Vec2::new(16.0, 22.0),
+        Align2::LEFT_CENTER,
+        "egui over the photo, one swapchain",
+        FontId::proportional(14.0),
+        Color32::WHITE,
+    );
+    painter.text(
+        panel.min + Vec2::new(16.0, 48.0),
+        Align2::LEFT_CENTER,
+        format!("t = {t:6.2} s"),
+        FontId::proportional(11.0),
+        Color32::from_white_alpha(0xb0),
+    );
     ui.ctx().request_repaint();
 }
 
@@ -620,10 +701,16 @@ fn drop_overlay(ui: &mut egui::Ui, rect: Rect, count: usize, f: &Frame<'_>) {
     painter.rect_filled(inner, 12.0, p.accent.gamma_multiply(0.18));
     painter.rect_stroke(inner, 12.0, Stroke::new(2.5, p.accent), StrokeKind::Inside);
     painter.text(inner.center() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, f.tr.t("drop-title"), FontId::new(20.0, semibold()), p.text);
-    painter.text(inner.center() + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, f.tr.count("drop-body", count), FontId::proportional(13.0), p.secondary);
+    painter.text(
+        inner.center() + Vec2::new(0.0, 14.0),
+        Align2::CENTER_CENTER,
+        f.tr.count("drop-body", count),
+        FontId::proportional(13.0),
+        p.secondary,
+    );
 }
 
-fn status_bar(ui: &mut egui::Ui, f: &Frame<'_>) {
+fn status_bar(ui: &mut egui::Ui, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
     egui::Panel::bottom("status")
         .exact_size(STATUS_HEIGHT)
@@ -635,29 +722,33 @@ fn status_bar(ui: &mut egui::Ui, f: &Frame<'_>) {
             ui.painter().hline(rect.x_range(), rect.min.y + 0.5, Stroke::new(1.0, p.separator));
             ui.horizontal_centered(|ui| {
                 let small = |t: String| RichText::new(t).size(11.5).color(p.secondary);
-                match f.session {
-                    None => {
-                        ui.label(small(f.tr.t("status-scanning")));
-                    }
-                    Some(s) => {
-                        ui.label(small(f.tr.count("status-items", s.items().len())));
-                        if let Some(scan) = s.last_scan() {
-                            ui.label(small("·".into()));
-                            ui.label(small(f.tr.t_args(
-                                "status-scanned",
-                                &[("files", scan.files_seen.into()), ("seconds", format!("{:.2}", scan.seconds).into())],
-                            )));
-                            let unreadable = scan.unreadable_dirs + scan.unreadable_files;
-                            if unreadable > 0 {
-                                ui.label(small("·".into()));
-                                ui.label(small(f.tr.count("status-unreadable", unreadable)));
-                            }
-                        }
+                ui.label(small(f.tr.count("status-items", f.total_items)));
+                if let Some(progress) = f.progress {
+                    ui.label(small("·".into()));
+                    ui.add(egui::Spinner::new().size(11.0).color(p.secondary));
+                    ui.label(small(progress.to_owned()));
+                } else if let Some(scan) = f.last_scan {
+                    ui.label(small("·".into()));
+                    ui.label(small(f.tr.t_args(
+                        "status-scanned",
+                        &[("files", scan.files_seen.into()), ("seconds", format!("{:.2}", scan.seconds).into())],
+                    )));
+                    let unreadable = scan.unreadable_dirs + scan.unreadable_files;
+                    if unreadable > 0 {
+                        ui.label(small("·".into()));
+                        ui.label(small(f.tr.count("status-unreadable", unreadable)));
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(fps) = f.fps {
                         ui.label(small(format!("{fps:.0} fps")));
+                    }
+                    if !f.viewing && !f.roots.is_empty() {
+                        let mut tile = f.grid_tile;
+                        ui.spacing_mut().slider_width = 90.0;
+                        if ui.add(egui::Slider::new(&mut tile, 64.0..=320.0).show_value(false)).changed() {
+                            out.actions.push(Action::GridTileSize(tile));
+                        }
                     }
                 });
             });
@@ -719,7 +810,7 @@ fn about_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
             ui.vertical_centered(|ui| {
                 ui.add_space(10.0);
                 ui.label(RichText::new(f.tr.t("app-name")).font(FontId::new(22.0, semibold())));
-                ui.label(RichText::new(format!("{} (rust-rewrite, M0)", env!("CARGO_PKG_VERSION"))).color(f.palette.secondary));
+                ui.label(RichText::new(format!("{} (rust-rewrite, M1)", env!("CARGO_PKG_VERSION"))).color(f.palette.secondary));
                 ui.add_space(8.0);
                 ui.label(f.tr.t("about-body"));
                 ui.add_space(10.0);
@@ -754,16 +845,9 @@ pub fn format_size(bytes: u64) -> String {
     if u == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
-/// `YYYY-MM-DD HH:MM` in UTC. Local time and locale formats come with M1.
-pub fn format_time(t: std::time::SystemTime) -> String {
-    let secs = match t.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => d.as_secs() as i64,
-        Err(_) => return String::new(),
-    };
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    // Civil-from-days (Howard Hinnant's algorithm).
-    let z = days + 719_468;
+/// Formats a day number (days since 1970-01-01) as `YYYY-MM-DD`.
+pub fn format_day(days: i32) -> String {
+    let z = i64::from(days) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -772,7 +856,18 @@ pub fn format_time(t: std::time::SystemTime) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, (rem % 3600) / 60)
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// `YYYY-MM-DD HH:MM` in UTC.
+pub fn format_time(t: std::time::SystemTime) -> String {
+    let secs = match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(_) => return String::new(),
+    };
+    let days = secs.div_euclid(86_400) as i32;
+    let rem = secs.rem_euclid(86_400);
+    format!("{} {:02}:{:02}", format_day(days), rem / 3600, (rem % 3600) / 60)
 }
 
 #[cfg(test)]
@@ -785,5 +880,6 @@ mod tests {
         assert_eq!(format_size(1_500_000), "1.5 MB");
         let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_765_548_000);
         assert_eq!(format_time(t), "2025-12-12 14:00");
+        assert_eq!(format_day(0), "1970-01-01");
     }
 }

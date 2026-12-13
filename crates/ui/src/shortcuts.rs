@@ -35,6 +35,11 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
             if (bare && typing) || (!bare && menus_own_modified) {
                 continue;
             }
+            // In Browse mode, `grid_overlay` handles 2D arrow/Home/End navigation
+            // (with Shift/Cmd selection modifiers) directly on `GridModel`.
+            if !viewing && matches!(s.key, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End) {
+                continue;
+            }
             let Some(key) = egui_key(s.key) else { continue };
             let mods = egui::Modifiers { alt: s.alt, ctrl: s.ctrl, shift: s.shift, mac_cmd: false, command: s.primary };
             if input.consume_key(mods, key) {
@@ -42,14 +47,10 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
             }
         }
         if !typing {
-            // List navigation and leaving the viewer, beyond the catalogue's keys.
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                out.push(catalog::SELECT_NEXT);
-            }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                out.push(catalog::SELECT_PREVIOUS);
-            }
             if viewing && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                out.push(catalog::VIEW_OPEN_SELECTED);
+            }
+            if !viewing && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
                 out.push(catalog::VIEW_OPEN_SELECTED);
             }
         }

@@ -35,7 +35,10 @@ pub struct Item {
     pub kind: MediaKind,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// Modification date in seconds since 1970 (matches `file.modification_date`).
+    pub modified_secs: Option<f64>,
     pub pixel_size: Option<(u32, u32)>,
+    pub orientation: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -60,8 +63,8 @@ pub struct ScanStats {
 pub struct Session {
     fs: Arc<dyn SourceFs>,
     gate: Arc<WriteGate>,
-    library: Library,
-    thumbs: ThumbnailStore,
+    library: Arc<Library>,
+    thumbs: Arc<ThumbnailStore>,
     scheduler: Scheduler,
     roots: Vec<PathBuf>,
     items: Vec<Item>,
@@ -95,6 +98,17 @@ impl Session {
         library: Library,
         thumbs: ThumbnailStore,
     ) -> Self {
+        Self::with_shared(fs, gate, Arc::new(library), Arc::new(thumbs))
+    }
+
+    /// A session sharing `Arc<Library>` and `Arc<ThumbnailStore>` so the UI
+    /// thread can read via WAL readers without blocking on a running scan.
+    pub fn with_shared(
+        fs: Arc<dyn SourceFs>,
+        gate: Arc<WriteGate>,
+        library: Arc<Library>,
+        thumbs: Arc<ThumbnailStore>,
+    ) -> Self {
         let mut s = Self {
             fs,
             gate,
@@ -121,8 +135,14 @@ impl Session {
     pub fn library(&self) -> &Library {
         &self.library
     }
+    pub fn library_arc(&self) -> Arc<Library> {
+        Arc::clone(&self.library)
+    }
     pub fn thumbnails(&self) -> &ThumbnailStore {
         &self.thumbs
+    }
+    pub fn thumbnails_arc(&self) -> Arc<ThumbnailStore> {
+        Arc::clone(&self.thumbs)
     }
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
@@ -216,7 +236,9 @@ impl Session {
                     kind: r.kind,
                     size: r.size,
                     modified: r.modified.and_then(to_system_time),
+                    modified_secs: r.modified,
                     pixel_size: r.pixel_width.zip(r.pixel_height),
+                    orientation: r.orientation,
                 })
             })
             .collect();
@@ -329,6 +351,15 @@ impl Session {
     /// Generates thumbnails for every present library item whose thumbnail is
     /// missing or stale, scheduled per volume and stored in `thumbs.sqlite`.
     pub fn generate_thumbnails(&mut self) -> Result<ThumbStats, CommandError> {
+        self.generate_thumbnails_with_progress(|_, _| {})
+    }
+
+    /// Like [`Self::generate_thumbnails`], calling `on_batch(done, total)`
+    /// right after each batch commits to `thumbs.sqlite`.
+    pub fn generate_thumbnails_with_progress(
+        &mut self,
+        mut on_batch: impl FnMut(u64, u64),
+    ) -> Result<ThumbStats, CommandError> {
         let roots = self.library.roots().map_err(db_error)?;
         let rows = self.library.grid_rows().map_err(db_error)?;
         let mut by_root: HashMap<i64, Vec<ThumbJob>> = HashMap::new();
@@ -350,7 +381,7 @@ impl Session {
             let root_path = PathBuf::from(&root.path);
             let Ok(volume) = mirume_fsio::probe(&root_path) else { continue };
             let queue = self.scheduler.queue(&volume);
-            let st = mirume_media::generate_into_store(
+            let st = mirume_media::generate_into_store_with_progress(
                 Arc::clone(&self.fs),
                 &queue,
                 &self.thumbs,
@@ -358,6 +389,7 @@ impl Session {
                 priority::SCAN,
                 None,
                 ThumbOptions::default(),
+                &mut on_batch,
             )
             .map_err(|e| CommandError::Failed(e.to_string()))?;
             total.requested += st.requested;

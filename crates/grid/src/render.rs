@@ -248,6 +248,13 @@ impl GridRenderer {
         self.stats
     }
 
+    /// Forgets previously missing thumbnail ids and requests a redraw so
+    /// thumbnails newly written into `thumbs.sqlite` appear right away.
+    pub fn refresh_thumbnails(&mut self) {
+        self.loader.clear_failed();
+        self.pending = true;
+    }
+
     /// Cell edge of the current class, cells it could hold, thumbnails held,
     /// bytes of texture.
     pub fn cache_info(&self) -> (u32, u32, usize, u64) {
@@ -560,6 +567,10 @@ impl GridLayer {
 
     pub fn renderer(&self) -> &GridRenderer {
         &self.renderer
+    }
+
+    pub fn renderer_mut(&mut self) -> &mut GridRenderer {
+        &mut self.renderer
     }
 }
 

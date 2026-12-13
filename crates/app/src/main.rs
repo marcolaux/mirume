@@ -1,39 +1,48 @@
-//! Mirume, the Rust rewrite: milestone 0 shell.
+//! Mirume, the Rust rewrite: M1 app shell.
 //!
 //! The "direct" layout (plan, section 1): we own each window, its wgpu
 //! surface (`Rgba16Float`, extended linear sRGB) and a render thread
 //! (`mirume-gpu`). egui is only the widget layer: the main thread runs it
 //! when the chrome changes, renders it into an 8-bit texture and hands that
-//! over; the render thread composites it over the content layer.
+//! over; the render thread composites it over `GridLayer`, `ViewerLayer`, or
+//! `TestPattern`.
 //!
 //! ```text
-//! mirume [--open <folder>]… [--exec '<command>']… [--sdr] [--test-image]
+//! mirume [--open <folder>]… [--library <file> | --memory] [--exec '<command>']… [--sdr] [--test-image]
 //! mirume --bench startup|idle|pacing [--seconds S] [--warmup W] [--chrome still|anim]
 //! ```
 
+mod layer;
 #[cfg(target_os = "macos")]
 mod mac;
+mod storage;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui_winit::accesskit_winit;
 use mirume_core::{CommandId, Registry, Scope, catalog};
-use mirume_fsio::LocalFs;
+use mirume_db::Library;
+use mirume_fsio::{LocalFs, SourceFs};
 use mirume_fsio::write::WriteGate;
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{CHROME_FORMAT, FrameUpdate, GpuContext, PxRect, SurfaceOptions, WindowRenderer, wgpu};
-use mirume_session::Session;
-use mirume_ui::chrome::{self, Action, Settings, WindowUi};
+use mirume_grid::{GridModel, Hit, Item as GridItem, Modifiers as GridModifiers, Nav, Params, SortOrder, day_number};
+use mirume_media::ThumbnailStore;
+use mirume_session::{Item as SessionItem, ScanStats, Session};
+use mirume_ui::chrome::{self, Action, GridHeader, GridKey, Settings, WindowUi};
 use mirume_ui::i18n::{Language, Tr};
 use mirume_ui::theme::{self, Palette, SystemFonts, SystemLook};
+use mirume_viewer::{ViewerItem, ViewerModel, ZoomMode};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
+
+use crate::layer::{ActiveMode, ContentConfig, ContentLayer, LayerHandle};
 
 // ---- arguments -------------------------------------------------------------------
 
@@ -47,6 +56,8 @@ enum BenchMode {
 #[derive(Clone, Debug)]
 struct Args {
     open: Vec<PathBuf>,
+    library: Option<PathBuf>,
+    memory: bool,
     /// Commands to run at start, after the folders are scanned.
     exec: Vec<String>,
     sdr: bool,
@@ -61,11 +72,25 @@ struct Args {
 
 impl Args {
     fn parse() -> Self {
-        let mut a = Args { open: vec![], exec: vec![], sdr: false, test_image: false, bench: None, seconds: 10.0, warmup: 3.0, chrome_anim: false, screen: None };
+        let mut a = Args {
+            open: vec![],
+            library: None,
+            memory: false,
+            exec: vec![],
+            sdr: false,
+            test_image: false,
+            bench: None,
+            seconds: 10.0,
+            warmup: 3.0,
+            chrome_anim: false,
+            screen: None,
+        };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "--open" => a.open.extend(it.next().map(PathBuf::from)),
+                "--library" => a.library = it.next().map(PathBuf::from),
+                "--memory" => a.memory = true,
                 "--sdr" => a.sdr = true,
                 "--exec" => a.exec.extend(it.next()),
                 "--test-image" => a.test_image = true,
@@ -92,6 +117,10 @@ impl Args {
         if a.bench == Some(BenchMode::Pacing) {
             a.test_image = true;
         }
+        // Benchmarks stay clean and isolated in memory unless `--library` is explicit.
+        if a.bench.is_some() && a.library.is_none() {
+            a.memory = true;
+        }
         a
     }
 }
@@ -103,18 +132,92 @@ enum UserEvent {
     #[cfg(target_os = "macos")]
     Menu(muda::MenuId),
     AccessKit(accesskit_winit::Event),
+    /// A background library commit landed (Pass A / Pass B).
+    DbChanged,
+    /// A batch of thumbnails committed to `thumbs.sqlite`.
+    ThumbnailsUpdated,
+    /// Background scan or thumbnail progress update.
+    Progress(Option<ProgressState>),
     /// A session job finished.
-    SessionChanged,
+    SessionChanged(Option<ScanStats>),
     /// A window's render thread presented its first frame.
     FirstPresent,
     /// A window presented the frame the main thread was waiting for.
     Presented,
 }
 
+#[derive(Clone, Debug)]
+enum ProgressState {
+    Scanning,
+    Thumbnails { done: u64, total: u64 },
+}
+
 impl From<accesskit_winit::Event> for UserEvent {
     fn from(e: accesskit_winit::Event) -> Self {
         Self::AccessKit(e)
     }
+}
+
+// ---- non-blocking library snapshot -----------------------------------------------
+
+#[derive(Default)]
+struct LibrarySnapshot {
+    roots: Vec<PathBuf>,
+    items: Vec<SessionItem>,
+    last_scan: Option<ScanStats>,
+}
+
+fn read_snapshot(library: &Library, last_scan: Option<ScanStats>) -> LibrarySnapshot {
+    let db_roots = library.roots().unwrap_or_default();
+    let root_paths: HashMap<i64, PathBuf> = db_roots.iter().map(|r| (r.key, PathBuf::from(&r.path))).collect();
+    let roots: Vec<PathBuf> = db_roots.iter().map(|r| PathBuf::from(&r.path)).collect();
+    let items: Vec<SessionItem> = library
+        .grid_rows()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            let root = root_paths.get(&r.root_key)?;
+            Some(SessionItem {
+                key: r.key,
+                path: root.join(&r.rel),
+                kind: r.kind,
+                size: r.size,
+                modified: r.modified.and_then(to_system_time),
+                modified_secs: r.modified,
+                pixel_size: r.pixel_width.zip(r.pixel_height),
+                orientation: r.orientation,
+            })
+        })
+        .collect();
+    LibrarySnapshot { roots, items, last_scan }
+}
+
+fn to_system_time(secs: f64) -> Option<SystemTime> {
+    if !secs.is_finite() {
+        return None;
+    }
+    if secs >= 0.0 {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs_f64(secs))
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs_f64(-secs))
+    }
+}
+
+fn to_grid_item(item: &SessionItem) -> GridItem {
+    let key = item.modified_secs.map(|s| s.floor() as i64).unwrap_or(0);
+    let day = day_number(key, 0);
+    let aspect = match item.pixel_size {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let rotated = matches!(item.orientation, Some(5..=8));
+            if rotated { h as f32 / w as f32 } else { w as f32 / h as f32 }
+        }
+        _ => 1.5,
+    };
+    GridItem { id: item.key, key, day, aspect, kind: item.kind }
+}
+
+fn to_viewer_item(item: &SessionItem) -> ViewerItem {
+    ViewerItem { id: item.key, path: item.path.clone(), kind: item.kind, orientation: item.orientation }
 }
 
 // ---- per-window state ------------------------------------------------------------
@@ -128,6 +231,14 @@ struct ChromeTarget {
 struct Win {
     window: Arc<Window>,
     renderer: WindowRenderer,
+    layer: LayerHandle,
+    grid: GridModel,
+    viewer: ViewerModel,
+    /// Filtered view of `App::snapshot.items` shown in this window.
+    items: Vec<SessionItem>,
+    selected: Option<usize>,
+    viewing: bool,
+    content_rect_pts: Option<egui::Rect>,
     ctx: egui::Context,
     state: egui_winit::State,
     egui: egui_wgpu::Renderer,
@@ -151,6 +262,100 @@ struct Win {
     want_present: Arc<AtomicBool>,
 }
 
+impl Win {
+    fn sync_items(&mut self, all_items: &[SessionItem]) {
+        let prev_key = self.selected.and_then(|i| self.items.get(i)).map(|i| i.key);
+        let q = self.ui.search.trim().to_ascii_lowercase();
+        self.items = if q.is_empty() {
+            all_items.to_vec()
+        } else {
+            all_items
+                .iter()
+                .filter(|it| {
+                    it.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase().contains(&q))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        };
+        let grid_items: Vec<GridItem> = self.items.iter().map(to_grid_item).collect();
+        self.grid.set_items(grid_items, SortOrder::OldestFirst);
+        let viewer_items: Arc<Vec<ViewerItem>> = Arc::new(self.items.iter().map(to_viewer_item).collect());
+        self.viewer.set_items(viewer_items);
+
+        self.selected = prev_key.and_then(|k| self.items.iter().position(|it| it.key == k));
+        if self.selected.is_none() {
+            self.viewing = false;
+        }
+        self.viewer.set_current(self.selected);
+        if self.grid.publish() | self.viewer.publish() {
+            self.renderer.request_frame();
+        }
+        self.dirty = true;
+    }
+
+    fn set_selected(&mut self, index: Option<usize>, reveal_grid: bool) {
+        let next = index.filter(|&i| i < self.items.len());
+        self.selected = next;
+        if self.selected.is_none() {
+            self.viewing = false;
+        }
+        if reveal_grid {
+            self.grid.select_single(next.map(|i| i as u32));
+        }
+        self.viewer.set_current(next);
+        if self.grid.publish() | self.viewer.publish() {
+            self.renderer.request_frame();
+        }
+        self.dirty = true;
+    }
+
+    fn step_selection(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let last = self.items.len() as isize - 1;
+        let next = match self.selected {
+            None if delta >= 0 => 0,
+            None => last,
+            Some(i) => (i as isize + delta).clamp(0, last),
+        };
+        self.set_selected(Some(next as usize), true);
+    }
+
+    fn desired_mode(&self, roots_empty: bool) -> ActiveMode {
+        if self.ui.force_viewer {
+            ActiveMode::TestPattern
+        } else if roots_empty {
+            ActiveMode::Empty
+        } else if self.viewing && self.selected.is_some() {
+            ActiveMode::Viewer
+        } else {
+            ActiveMode::Grid
+        }
+    }
+
+    fn viewer_image_px(&self) -> [f32; 2] {
+        self.selected
+            .and_then(|i| self.items.get(i))
+            .and_then(|it| {
+                let (w, h) = it.pixel_size?;
+                let rotated = matches!(it.orientation, Some(5..=8));
+                Some(if rotated { [h as f32, w as f32] } else { [w as f32, h as f32] })
+            })
+            .unwrap_or([1616.0, 1080.0])
+    }
+
+    fn viewer_zoom_pct(&self) -> Option<u32> {
+        match self.viewer.zoom() {
+            ZoomMode::Fit => None,
+            ZoomMode::Custom { scale, .. } => Some((scale * 100.0).round().max(1.0) as u32),
+        }
+    }
+}
+
 // ---- the app ---------------------------------------------------------------------
 
 struct App {
@@ -163,6 +368,12 @@ struct App {
     windows: HashMap<WindowId, Win>,
     order: Vec<WindowId>,
     focused: Option<WindowId>,
+    fs: Arc<dyn SourceFs>,
+    library: Arc<Library>,
+    thumbs: Arc<ThumbnailStore>,
+    thumbs_path: Option<PathBuf>,
+    snapshot: LibrarySnapshot,
+    progress: Option<ProgressState>,
     session: Arc<Mutex<Session>>,
     registry: Arc<Registry<Session>>,
     busy: Arc<AtomicBool>,
@@ -224,6 +435,25 @@ impl App {
         self.settings.language.unwrap_or_else(Language::from_system)
     }
 
+    fn progress_text(&self) -> Option<String> {
+        match self.progress.as_ref()? {
+            ProgressState::Scanning => Some(self.tr.t("status-scanning")),
+            ProgressState::Thumbnails { done, total } => Some(self.tr.t_args(
+                "status-thumbnails",
+                &[("done", (*done).into()), ("total", (*total).into())],
+            )),
+        }
+    }
+
+    fn refresh_snapshot(&mut self, last_scan: Option<ScanStats>) {
+        let scan = last_scan.or_else(|| self.snapshot.last_scan.clone());
+        self.snapshot = read_snapshot(&self.library, scan);
+        let items = &self.snapshot.items;
+        for win in self.windows.values_mut() {
+            win.sync_items(items);
+        }
+    }
+
     fn open_window(&mut self, event_loop: &ActiveEventLoop) {
         let n = self.order.len();
         #[allow(unused_mut)]
@@ -242,7 +472,10 @@ impl App {
             && let Ok(pos) = prev.window.outer_position()
         {
             let scale = prev.window.scale_factor();
-            attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(pos.x + (28.0 * scale) as i32, pos.y + (28.0 * scale) as i32));
+            attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(
+                pos.x + (28.0 * scale) as i32,
+                pos.y + (28.0 * scale) as i32,
+            ));
         }
         trace(self.started, "open_window");
         let window = match event_loop.create_window(attrs) {
@@ -263,8 +496,6 @@ impl App {
             }
             trace(self.started, "device joined");
         }
-        // A device made without a surface may not suit it (a second GPU on
-        // Windows or Linux); then make one for this surface instead.
         if let Some(gpu) = &self.gpu
             && let Ok(surface) = gpu.create_surface(window.clone())
             && !gpu.supports(&surface)
@@ -294,15 +525,47 @@ impl App {
         };
         trace(self.started, "window + gpu");
         let size = window.inner_size();
-        let animate = self.settings.animate || self.args.bench == Some(BenchMode::Pacing);
-        let pattern_size = if self.args.bench.is_some() { TestPattern::SPIKE_SIZE } else { (4096, 2732) };
+        let scale = window.scale_factor();
+        let mut grid = GridModel::new(
+            self.snapshot.items.iter().map(to_grid_item).collect(),
+            SortOrder::OldestFirst,
+            Params { viewport_w: size.width as f64 / scale, viewport_h: size.height as f64 / scale, tile: 140.0, ..Params::default() },
+            scale,
+        );
+        grid.publish();
+        let mut viewer = ViewerModel::new();
+        viewer.set_items(Arc::new(self.snapshot.items.iter().map(to_viewer_item).collect()));
+        viewer.publish();
+
+        let initial_mode = if self.args.test_image {
+            ActiveMode::TestPattern
+        } else if self.snapshot.roots.is_empty() {
+            ActiveMode::Empty
+        } else {
+            ActiveMode::Grid
+        };
+        let layer_handle = LayerHandle::new(initial_mode);
+        let layer_cfg = ContentConfig {
+            handle: layer_handle.clone(),
+            grid_slot: grid.view_slot(),
+            viewer_slot: viewer.view_slot(),
+            fs: Arc::clone(&self.fs),
+            thumbs: Arc::clone(&self.thumbs),
+            thumbs_path: self.thumbs_path.clone(),
+            test_pattern: self.args.test_image.then(|| {
+                let animate = self.settings.animate || self.args.bench == Some(BenchMode::Pacing);
+                let pattern_size = if self.args.bench.is_some() { TestPattern::SPIKE_SIZE } else { (4096, 2732) };
+                (pattern_size, animate)
+            }),
+        };
+
         let options = SurfaceOptions { hdr: !self.args.sdr, present_mode: wgpu::PresentMode::Fifo };
         let renderer = match WindowRenderer::new(
             gpu.clone(),
             surface,
             (size.width, size.height),
             options,
-            |gpu, format, _| Box::new(TestPattern::new(gpu, format, pattern_size, animate)),
+            move |gpu, format, _| Box::new(ContentLayer::new(gpu, format, layer_cfg)),
             &n.to_string(),
         ) {
             Ok(r) => r,
@@ -376,6 +639,13 @@ impl App {
             Win {
                 window,
                 renderer,
+                layer: layer_handle,
+                grid,
+                viewer,
+                items: self.snapshot.items.clone(),
+                selected: None,
+                viewing: false,
+                content_rect_pts: None,
                 ctx,
                 state,
                 egui,
@@ -456,12 +726,19 @@ impl App {
     /// Runs the chrome of one window and hands its frame to the render
     /// thread. Returns the update ticket and what the chrome asked for.
     fn render_chrome(&mut self, id: WindowId) -> Option<(u64, Vec<Action>, Vec<CommandId>)> {
-        let busy = self.busy.load(Ordering::Acquire);
         let gpu = self.gpu.clone()?;
+        let progress_owned = self.progress_text();
+        let roots = &self.snapshot.roots;
+        let last_scan = self.snapshot.last_scan.as_ref();
         let win = self.windows.get_mut(&id)?;
         let t0 = Instant::now();
         if std::env::var_os("MIRUME_DEBUG_REPAINT").is_some() {
-            eprintln!("chrome frame at {:.3} s (dirty {}, timed {:?})", self.started.elapsed().as_secs_f64(), win.dirty, win.next_repaint.map(|t| t.saturating_duration_since(t0)));
+            eprintln!(
+                "chrome frame at {:.3} s (dirty {}, timed {:?})",
+                self.started.elapsed().as_secs_f64(),
+                win.dirty,
+                win.next_repaint.map(|t| t.saturating_duration_since(t0))
+            );
         }
         win.dirty = false;
         win.next_repaint = None;
@@ -482,13 +759,30 @@ impl App {
             raw.events.push(egui::Event::PointerGone);
         }
 
-        // While a scan holds the session, the chrome draws without it.
-        let guard = if busy { None } else { self.session.try_lock().ok() };
-        let viewing = guard.as_ref().is_some_and(|s| s.viewing());
+        let mut grid_headers = Vec::new();
+        if !win.viewing && !win.ui.force_viewer && !roots.is_empty() {
+            win.grid.visible_headers(|day, r| {
+                grid_headers.push(GridHeader { day, rect: [r.x as f32, r.y as f32, r.w as f32, r.h as f32] });
+            });
+        }
+        let selected_item = win.selected.and_then(|i| win.items.get(i));
+        let viewer_zoom_pct = win.viewer_zoom_pct();
+        let grid_tile = win.grid.params().tile as f32;
+        let viewing = win.viewing && selected_item.is_some();
+
         let frame = chrome::Frame {
             tr: &self.tr,
             palette: &self.palette,
-            session: guard.as_deref(),
+            roots,
+            total_items: win.items.len(),
+            selected_index: win.selected,
+            selected_item,
+            viewing,
+            last_scan,
+            progress: progress_owned.as_deref(),
+            grid_headers: &grid_headers,
+            grid_tile,
+            viewer_zoom_pct,
             full_screen: win.window.fullscreen().is_some(),
             mac: cfg!(target_os = "macos"),
             leading_inset: {
@@ -514,7 +808,6 @@ impl App {
             keys = mirume_ui::shortcuts::collect(ui.ctx(), cfg!(target_os = "macos"), viewing || ui_state.force_viewer);
             output = chrome::show(ui, ui_state, frame);
         });
-        drop(guard);
         if std::env::var_os("MIRUME_DEBUG_REPAINT").is_some() {
             let causes = win.ctx.repaint_causes();
             if !causes.is_empty() {
@@ -536,6 +829,17 @@ impl App {
                 win.next_repaint = Some(Instant::now() + vp.repaint_delay);
             }
         }
+
+        // Sync GPU grid viewport and active layer mode before submitting chrome.
+        let ppp = full.pixels_per_point;
+        win.content_rect_pts = output.content;
+        if let Some(rect) = output.content {
+            win.grid.set_viewport(rect.width() as f64, rect.height() as f64, ppp as f64);
+            win.grid.publish();
+            win.viewer.publish();
+        }
+        let desired = win.desired_mode(roots.is_empty());
+        win.layer.set_mode(desired);
 
         // Render the chrome into its texture, at the window's current size.
         let size = win.window.inner_size();
@@ -588,7 +892,6 @@ impl App {
         if !self.first_present {
             trace(self.started, "chrome rendered");
         }
-        let ppp = full.pixels_per_point;
         let content = output
             .content
             .map(|r| PxRect { x: r.min.x * ppp, y: r.min.y * ppp, w: r.width() * ppp, h: r.height() * ppp })
@@ -612,18 +915,7 @@ impl App {
         for action in actions {
             match action {
                 Action::Command(cmd, args) => self.dispatch(event_loop, Some(id), cmd, args),
-                Action::DragOut(paths) => {
-                    #[cfg(target_os = "macos")]
-                    if let Some(win) = self.windows.get_mut(&id)
-                        && mac::begin_file_drag(&win.window, &paths)
-                    {
-                        // AppKit runs the drag; the mouse-up never reaches egui.
-                        win.release_pointer = true;
-                        win.dirty = true;
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = paths;
-                }
+                Action::DragOut(paths) => self.begin_drag_out(id, &paths),
                 Action::StartWindowDrag => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         let _ = win.window.drag_window();
@@ -639,15 +931,154 @@ impl App {
                         win.window.set_maximized(!win.window.is_maximized());
                     }
                 }
-                Action::Reveal(path) => {
-                    #[cfg(target_os = "macos")]
-                    mac::reveal(&path);
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = path;
-                }
+                Action::Reveal(path) => reveal_path(&path),
                 Action::Settings(s) => self.apply_settings(s),
+                Action::SearchChanged(_) => {
+                    let all_items = &self.snapshot.items;
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.sync_items(all_items);
+                    }
+                }
+                Action::GridClick { pos, shift, toggle, double } => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let hit = win.grid.click(pos[0] as f64, pos[1] as f64, GridModifiers { extend: shift, toggle });
+                        let focus = win.grid.focus().map(|i| i as usize);
+                        win.set_selected(focus, false);
+                        if double && matches!(hit, Some(Hit::Tile(_))) && win.selected.is_some() {
+                            win.viewing = true;
+                            win.layer.set_mode(ActiveMode::Viewer);
+                            win.viewer.publish();
+                            win.renderer.request_frame();
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::GridDragStart { pos } => {
+                    let paths = self.windows.get_mut(&id).and_then(|win| {
+                        let Hit::Tile(idx) = win.grid.hit(pos[0] as f64, pos[1] as f64)? else { return None };
+                        if !win.grid.selection().contains(idx) {
+                            win.grid.click(pos[0] as f64, pos[1] as f64, GridModifiers::NONE);
+                            win.set_selected(Some(idx as usize), false);
+                        }
+                        let selected: Vec<PathBuf> = win
+                            .grid
+                            .selection()
+                            .iter()
+                            .filter_map(|i| win.items.get(i as usize).map(|it| it.path.clone()))
+                            .collect();
+                        (!selected.is_empty()).then_some(selected)
+                    });
+                    if let Some(paths) = paths {
+                        self.begin_drag_out(id, &paths);
+                    }
+                }
+                Action::GridContextReveal { pos } => {
+                    let path = self.windows.get(&id).and_then(|win| {
+                        let Hit::Tile(idx) = win.grid.hit(pos[0] as f64, pos[1] as f64)? else { return None };
+                        win.items.get(idx as usize).map(|it| it.path.clone())
+                    });
+                    if let Some(p) = path {
+                        reveal_path(&p);
+                    }
+                }
+                Action::GridScroll { delta_y, zoom } => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        if zoom {
+                            let cur = win.grid.params().tile;
+                            let next = (cur * (1.0 + delta_y as f64 * 0.005)).clamp(64.0, 320.0);
+                            win.grid.set_tile(next);
+                        } else {
+                            win.grid.scroll_by(-delta_y as f64);
+                        }
+                        if win.grid.publish() {
+                            win.renderer.request_frame();
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::GridTileSize(tile) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.grid.set_tile(f64::from(tile).clamp(64.0, 320.0));
+                        if win.grid.publish() {
+                            win.renderer.request_frame();
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::GridNav { key, shift, toggle } => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let nav = match key {
+                            GridKey::Left => Nav::Left,
+                            GridKey::Right => Nav::Right,
+                            GridKey::Up => Nav::Up,
+                            GridKey::Down => Nav::Down,
+                            GridKey::Home => Nav::Home,
+                            GridKey::End => Nav::End,
+                            GridKey::PageUp => Nav::PageUp,
+                            GridKey::PageDown => Nav::PageDown,
+                        };
+                        if let Some(target) = win.grid.navigate(nav, GridModifiers { extend: shift, toggle }) {
+                            win.set_selected(Some(target as usize), false);
+                        }
+                    }
+                }
+                Action::ViewerToggleZoom { pos } => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(rect) = win.content_rect_pts
+                    {
+                        let s = win.window.scale_factor() as f32;
+                        let vp = [rect.width() * s, rect.height() * s];
+                        let img = win.viewer_image_px();
+                        win.viewer.toggle_fit_or_actual([pos[0] * s, pos[1] * s], vp, img);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::ViewerZoom { factor, pos } => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(rect) = win.content_rect_pts
+                    {
+                        let s = win.window.scale_factor() as f32;
+                        let vp = [rect.width() * s, rect.height() * s];
+                        let img = win.viewer_image_px();
+                        win.viewer.zoom_by(factor, [pos[0] * s, pos[1] * s], vp, img);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::ViewerPan { delta } => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(rect) = win.content_rect_pts
+                    {
+                        let s = win.window.scale_factor() as f32;
+                        let vp = [rect.width() * s, rect.height() * s];
+                        let img = win.viewer_image_px();
+                        win.viewer.pan_by([delta[0] * s, delta[1] * s], vp, img);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                            win.dirty = true;
+                        }
+                    }
+                }
             }
         }
+    }
+
+    fn begin_drag_out(&mut self, id: WindowId, paths: &[PathBuf]) {
+        #[cfg(target_os = "macos")]
+        if let Some(win) = self.windows.get_mut(&id)
+            && mac::begin_file_drag(&win.window, paths)
+        {
+            // AppKit runs the drag; the mouse-up never reaches egui.
+            win.release_pointer = true;
+            win.dirty = true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (id, paths);
     }
 
     fn apply_settings(&mut self, s: Settings) {
@@ -674,7 +1105,7 @@ impl App {
         let Some(spec) = self.registry.spec(id.0).copied() else { return };
         let target = window.or(self.focused).filter(|w| self.windows.contains_key(w));
         if spec.scope == Scope::Session {
-            self.session_command(id, args);
+            self.session_command(target, id, args);
             return;
         }
         match id {
@@ -702,7 +1133,6 @@ impl App {
                     }
                     catalog::VIEW_TOGGLE_SIDEBAR => win.ui.sidebar = !win.ui.sidebar,
                     catalog::VIEW_TOGGLE_INSPECTOR => win.ui.inspector = !win.ui.inspector,
-                    // The menu bar owns ⌘C and friends; pass them to egui as its own events.
                     catalog::EDIT_COPY => win.injected.push(egui::Event::Copy),
                     catalog::EDIT_CUT => win.injected.push(egui::Event::Cut),
                     catalog::EDIT_PASTE => {
@@ -710,7 +1140,16 @@ impl App {
                             win.injected.push(egui::Event::Paste(text));
                         }
                     }
-                    catalog::EDIT_SELECT_ALL => win.injected.push(key(egui::Key::A, egui::Modifiers::COMMAND)),
+                    catalog::EDIT_SELECT_ALL => {
+                        if win.ctx.egui_wants_keyboard_input() {
+                            win.injected.push(key(egui::Key::A, egui::Modifiers::COMMAND));
+                        } else if !win.viewing {
+                            win.grid.select_all();
+                            if win.grid.publish() {
+                                win.renderer.request_frame();
+                            }
+                        }
+                    }
                     catalog::EDIT_UNDO => win.injected.push(key(egui::Key::Z, egui::Modifiers::COMMAND)),
                     catalog::EDIT_REDO => win.injected.push(key(egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)),
                     _ => eprintln!("mirume: {id} has no handler yet"),
@@ -719,7 +1158,7 @@ impl App {
         }
     }
 
-    fn session_command(&mut self, id: CommandId, args: Vec<String>) {
+    fn session_command(&mut self, target: Option<WindowId>, id: CommandId, args: Vec<String>) {
         match id {
             catalog::LIBRARY_ADD_FOLDER if args.is_empty() => {
                 let picked = rfd::FileDialog::new().set_title(self.tr.t("cmd-library-add-folder")).pick_folders();
@@ -729,13 +1168,63 @@ impl App {
                         .map(|f| (catalog::LIBRARY_ADD_FOLDER, vec![f.to_string_lossy().into_owned()]))
                         .collect();
                     jobs.push((catalog::LIBRARY_SCAN, vec![]));
+                    jobs.push((catalog::LIBRARY_THUMBNAILS, vec![]));
                     self.spawn_session_job(jobs);
                 }
             }
-            catalog::LIBRARY_ADD_FOLDER => self.spawn_session_job(vec![(id, args), (catalog::LIBRARY_SCAN, vec![])]),
-            catalog::LIBRARY_REMOVE_FOLDER | catalog::LIBRARY_SCAN => self.spawn_session_job(vec![(id, args)]),
+            catalog::LIBRARY_ADD_FOLDER => {
+                self.spawn_session_job(vec![(id, args), (catalog::LIBRARY_SCAN, vec![]), (catalog::LIBRARY_THUMBNAILS, vec![])])
+            }
+            catalog::LIBRARY_SCAN => self.spawn_session_job(vec![(id, args), (catalog::LIBRARY_THUMBNAILS, vec![])]),
+            catalog::LIBRARY_REMOVE_FOLDER | catalog::LIBRARY_THUMBNAILS => self.spawn_session_job(vec![(id, args)]),
+            // Per-window navigation and viewing commands work live even while a
+            // background scan or thumbnail job holds the session mutex.
+            catalog::SELECT_NEXT => {
+                if let Some(win) = target.and_then(|t| self.windows.get_mut(&t)) {
+                    win.step_selection(1);
+                }
+            }
+            catalog::SELECT_PREVIOUS => {
+                if let Some(win) = target.and_then(|t| self.windows.get_mut(&t)) {
+                    win.step_selection(-1);
+                }
+            }
+            catalog::SELECT_FIRST => {
+                if let Some(win) = target.and_then(|t| self.windows.get_mut(&t)) {
+                    win.set_selected((!win.items.is_empty()).then_some(0), true);
+                }
+            }
+            catalog::SELECT_LAST => {
+                if let Some(win) = target.and_then(|t| self.windows.get_mut(&t)) {
+                    win.set_selected(win.items.len().checked_sub(1), true);
+                }
+            }
+            catalog::SELECT_INDEX => {
+                if let Some(i) = args.first().and_then(|s| s.parse::<usize>().ok())
+                    && let Some(win) = target.and_then(|t| self.windows.get_mut(&t))
+                {
+                    win.set_selected(Some(i), true);
+                }
+            }
+            catalog::VIEW_OPEN_SELECTED => {
+                let roots_empty = self.snapshot.roots.is_empty();
+                if let Some(win) = target.and_then(|t| self.windows.get_mut(&t)) {
+                    if win.selected.is_none() && !win.items.is_empty() {
+                        win.set_selected(Some(0), true);
+                    }
+                    if win.selected.is_some() {
+                        win.viewing = !win.viewing;
+                        let mode = win.desired_mode(roots_empty);
+                        win.layer.set_mode(mode);
+                        win.viewer.set_current(win.selected);
+                        win.viewer.publish();
+                        win.grid.publish();
+                        win.renderer.request_frame();
+                        win.dirty = true;
+                    }
+                }
+            }
             _ => {
-                // Quick commands run inline; skipped while a scan holds the session.
                 if self.busy.load(Ordering::Acquire) {
                     return;
                 }
@@ -755,24 +1244,48 @@ impl App {
         }
     }
 
-    /// Runs slow session commands (adding folders, scanning) off the main thread.
+    /// Runs slow session commands (adding folders, scanning, thumbnailing) off
+    /// the main thread, streaming progress and thumbnail refreshes live.
     fn spawn_session_job(&mut self, jobs: Vec<(CommandId, Vec<String>)>) {
         if self.busy.swap(true, Ordering::AcqRel) {
             self.queued.extend(jobs);
             return;
         }
-        let (session, registry, busy, proxy) = (self.session.clone(), self.registry.clone(), self.busy.clone(), self.proxy.clone());
+        let (session, registry, busy, proxy) =
+            (self.session.clone(), self.registry.clone(), self.busy.clone(), self.proxy.clone());
         let spawned = std::thread::Builder::new().name("mirume-session".into()).spawn(move || {
+            let mut last_scan = None;
             {
                 let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
                 for (id, args) in jobs {
-                    if let Err(e) = registry.run(&mut s, id.0, &args) {
-                        eprintln!("mirume: {id}: {e}");
+                    if id == catalog::LIBRARY_THUMBNAILS {
+                        let p = proxy.clone();
+                        let res = s.generate_thumbnails_with_progress(move |done, total| {
+                            if total > 0 {
+                                let _ = p.send_event(UserEvent::Progress(Some(ProgressState::Thumbnails { done, total })));
+                            }
+                            let _ = p.send_event(UserEvent::ThumbnailsUpdated);
+                        });
+                        if let Err(e) = res {
+                            eprintln!("mirume: {id}: {e}");
+                        }
+                        let _ = proxy.send_event(UserEvent::ThumbnailsUpdated);
+                    } else {
+                        if id == catalog::LIBRARY_SCAN {
+                            let _ = proxy.send_event(UserEvent::Progress(Some(ProgressState::Scanning)));
+                        }
+                        if let Err(e) = registry.run(&mut s, id.0, &args) {
+                            eprintln!("mirume: {id}: {e}");
+                        }
+                        if id == catalog::LIBRARY_SCAN {
+                            last_scan = s.last_scan().cloned();
+                        }
                     }
                 }
             }
+            let _ = proxy.send_event(UserEvent::Progress(None));
             busy.store(false, Ordering::Release);
-            let _ = proxy.send_event(UserEvent::SessionChanged);
+            let _ = proxy.send_event(UserEvent::SessionChanged(last_scan));
         });
         if spawned.is_err() {
             self.busy.store(false, Ordering::Release);
@@ -831,6 +1344,13 @@ impl App {
     }
 }
 
+fn reveal_path(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    mac::reveal(path);
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !self.windows.is_empty() {
@@ -850,10 +1370,21 @@ impl ApplicationHandler<UserEvent> for App {
         trace(self.started, "menu");
         self.open_window(event_loop);
         if !self.args.open.is_empty() {
-            let mut jobs: Vec<_> =
-                self.args.open.iter().map(|p| (catalog::LIBRARY_ADD_FOLDER, vec![p.to_string_lossy().into_owned()])).collect();
+            let mut jobs: Vec<_> = self
+                .args
+                .open
+                .iter()
+                .map(|p| (catalog::LIBRARY_ADD_FOLDER, vec![p.to_string_lossy().into_owned()]))
+                .collect();
             jobs.push((catalog::LIBRARY_SCAN, vec![]));
+            if self.args.bench.is_none() {
+                jobs.push((catalog::LIBRARY_THUMBNAILS, vec![]));
+            }
             self.spawn_session_job(jobs);
+        } else if !self.snapshot.roots.is_empty() && self.args.bench.is_none() {
+            // Reopened persisted library: show cached items at once, then catch up
+            // on any changes and missing thumbnails in the background.
+            self.spawn_session_job(vec![(catalog::LIBRARY_SCAN, vec![]), (catalog::LIBRARY_THUMBNAILS, vec![])]);
         }
         let mut window_cmds = Vec::new();
         let mut session_cmds = Vec::new();
@@ -893,8 +1424,6 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(win) = self.windows.get_mut(&id) else { return };
-        // egui-winit asks for a repaint on every RedrawRequested; that is our
-        // own frame request, not a change to the chrome.
         if !matches!(event, WindowEvent::RedrawRequested) && win.state.on_window_event(&win.window, &event).repaint {
             if std::env::var_os("MIRUME_DEBUG_REPAINT").is_some() {
                 eprintln!("dirty from event: {event:?}");
@@ -917,9 +1446,6 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Resized(_) => {
-                // Draw the chrome at the new size now and wait (briefly) for
-                // the render thread to present it, so the window edge and its
-                // contents move together during a live resize.
                 if let Some((ticket, actions, keys)) = self.render_chrome(id) {
                     if let Some(win) = self.windows.get(&id) {
                         win.renderer.wait_presented(ticket, Duration::from_millis(40));
@@ -985,7 +1511,21 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Presented => {}
-            UserEvent::SessionChanged => {
+            UserEvent::DbChanged => {
+                self.refresh_snapshot(None);
+            }
+            UserEvent::ThumbnailsUpdated => {
+                for win in self.windows.values_mut() {
+                    win.layer.refresh_thumbnails();
+                    win.renderer.request_frame();
+                }
+            }
+            UserEvent::Progress(p) => {
+                self.progress = p;
+                self.mark_all_dirty();
+            }
+            UserEvent::SessionChanged(last_scan) => {
+                self.refresh_snapshot(last_scan);
                 if !self.queued.is_empty() {
                     let jobs = std::mem::take(&mut self.queued);
                     self.spawn_session_job(jobs);
@@ -1004,6 +1544,7 @@ impl ApplicationHandler<UserEvent> for App {
                 .collect();
             jobs.dedup();
             jobs.push((catalog::LIBRARY_SCAN, vec![]));
+            jobs.push((catalog::LIBRARY_THUMBNAILS, vec![]));
             self.spawn_session_job(jobs);
         }
         self.tick_bench(event_loop);
@@ -1011,14 +1552,10 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         let mut wake: Option<Instant> = self.bench.as_ref().map(|b| if b.recording { b.end_at } else { b.record_at });
         for win in self.windows.values_mut() {
-            // The frame-rate readout updates twice a second while the photo moves.
             let presents = win.renderer.presents();
             let (t, p) = win.fps_window;
             if now.duration_since(t) >= Duration::from_millis(500) {
                 let fps = (presents - p) as f32 / now.duration_since(t).as_secs_f32();
-                // Only a moving picture gets a readout. The readout's own
-                // redraws present a frame too, so a low threshold would keep
-                // re-triggering itself (a frame every half second at idle).
                 let shown = (fps >= 10.0).then_some(fps);
                 if shown.map(|v| v.round()) != win.fps.map(|v| v.round()) {
                     win.fps = shown;
@@ -1030,10 +1567,6 @@ impl ApplicationHandler<UserEvent> for App {
                 win.dirty = true;
             }
             if win.dirty {
-                // One chrome frame per presented frame: while the render
-                // thread has not shown the last one, wait for its signal.
-                // (Checked again after setting the flag, in case the present
-                // landed in between.)
                 if win.renderer.presented_ticket() >= win.last_ticket {
                     win.window.request_redraw();
                 } else {
@@ -1058,11 +1591,31 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// Forwards post-commit DB batches to the event loop, coalescing bursts so a
+/// 300k-file scan streams items into the grid smoothly without flooding the UI.
+fn spawn_db_watcher(library: &Library, proxy: EventLoopProxy<UserEvent>) {
+    let rx = library.subscribe();
+    let _ = std::thread::Builder::new().name("mirume-db-watch".into()).spawn(move || {
+        while rx.recv().is_ok() {
+            let deadline = Instant::now() + Duration::from_millis(120);
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                match rx.recv_timeout(rem) {
+                    Ok(_) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            if proxy.send_event(UserEvent::DbChanged).is_err() {
+                return;
+            }
+        }
+    });
+}
+
 fn main() {
     let started = Instant::now();
     let args = Args::parse();
     trace(started, "main");
-    // The device takes ~70 ms; make it while AppKit starts up.
     let gpu_init = std::thread::Builder::new().name("mirume-gpu-init".into()).spawn(GpuContext::new_headless).ok();
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(e) => e,
@@ -1074,7 +1627,17 @@ fn main() {
     trace(started, "event loop");
     let proxy = event_loop.create_proxy();
     let gate = Arc::new(WriteGate::new());
-    let session = Arc::new(Mutex::new(Session::new(Arc::new(LocalFs), gate)));
+    let fs: Arc<dyn SourceFs> = Arc::new(LocalFs);
+    let (library, thumbs, thumbs_path) = storage::open_storage(args.library.as_deref(), args.memory, &gate);
+    spawn_db_watcher(&library, proxy.clone());
+    let session = Arc::new(Mutex::new(Session::with_shared(
+        Arc::clone(&fs),
+        gate,
+        Arc::clone(&library),
+        Arc::clone(&thumbs),
+    )));
+    let snapshot = read_snapshot(&library, None);
+
     let settings = Settings { language: None, cap_60: false, animate: false };
     let language = Language::from_system();
     #[cfg(target_os = "macos")]
@@ -1094,6 +1657,12 @@ fn main() {
         windows: HashMap::new(),
         order: Vec::new(),
         focused: None,
+        fs,
+        library,
+        thumbs,
+        thumbs_path,
+        snapshot,
+        progress: None,
         session,
         registry: Arc::new(mirume_session::registry()),
         busy: Arc::new(AtomicBool::new(false)),

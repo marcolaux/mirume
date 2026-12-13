@@ -187,23 +187,26 @@ Drag folders in and see everything sorted by modification date, fast.
   - 300,000 items scroll without a hitch;
   - the read-only test green.
 
-- **Status (2026-12-13): engine built; app integration & NAS run open.**
+- **Status (2026-12-13): built and integrated; NAS run & owner trial open.**
   `fsio` fast listing, `ingest` Pass A/B with a per-volume scheduler, `db`
   (schema mirroring the Swift library, change feed), `media` (bounded embedded
   RAW preview extraction, EXIF orientation, SIMD resize/JPEG encode, macOS
   `ImageIO` HEIF + `AVAssetImageGenerator` video posters, `WriteGate`-gated
   `thumbs.sqlite` store, scheduled generation), `viewer` (pure fit/zoom/pan
   model, directional neighbour prefetch + RAM LRU, `Rgba16Float` `Layer` with
-  4-slot GPU cache), `session` + `cli` (`scan`, `library.thumbnails`), and the
-  extended `read_only.rs` test (verifying Pass B + bounded thumbnail extraction
-  into `thumbs.sqlite` leave every original byte-identical) are built and
-  tested (90 workspace tests, Windows/Linux cross-checked). On a 300,000-file
-  synthetic tree: first scan 8.2–9.0 s, unchanged rescan 0.76–0.81 s, reopen
-  0.23 s. `grid` (`crates/grid/README.md`): paged 512² GPU cache eliminates the
-  class-change hitch (120 fps and 0% placeholders at 30 screens/s, 16.6–17.0 ms
-  jump fill with `turbojpeg`, ≤0.031 ms main-thread p99, 0.00 pt drift on 301k
-  items; wgpu 30 deadlock and lost-frame race fixed; mains-power rerun open for
-  light-scroll pacing). Open: the NAS run and app integration.
+  4-slot GPU cache), `session` + `cli` (`scan`, `library.thumbnails`), the
+  extended `read_only.rs` test, and **app integration** (persisted
+  `library.sqlite` + `thumbs.sqlite` under Application Support, non-blocking
+  WAL reads + post-commit change feed, streaming background scan/thumbnails,
+  `GridLayer` + `ViewerLayer` in `Mirume Rust Preview.app` with `turbojpeg`)
+  are built and tested (90 workspace tests, full-workspace Windows/Linux
+  cross-checked). On a 300,000-file synthetic tree: first scan 8.2–9.0 s,
+  unchanged rescan 0.76–0.81 s, reopen 0.23 s. `grid` (`crates/grid/README.md`):
+  paged 512² GPU cache eliminates the class-change hitch (120 fps and 0%
+  placeholders at 30 screens/s, 16.6–17.0 ms jump fill with `turbojpeg`,
+  ≤0.031 ms main-thread p99, 0.00 pt drift on 301k items; wgpu 30 deadlock and
+  lost-frame race fixed; mains-power rerun open for light-scroll pacing). Open:
+  the NAS run and the owner's M0/M1 desktop trial.
 
 ### M2: view
 

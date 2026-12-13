@@ -68,6 +68,7 @@ status-items = { $count ->
    *[other] { $count } items
 }
 status-scanning = Scanning…
+status-thumbnails = Generating thumbnails ({ $done } / { $total })…
 status-scanned = Scanned { $files } files in { $seconds } s
 status-unreadable = { $count } unreadable
 viewer-back = Esc to go back
@@ -105,5 +106,5 @@ settings-frame-rate-display = Display rate
 settings-frame-rate-60 = 60 Hz
 settings-animate = Animate the test image
 about-title = About { app-name }
-about-body = Milestone 0 prototype of the Rust rewrite. Built with egui and wgpu.
+about-body = Milestone 1 prototype of the Rust rewrite. Built with egui and wgpu.
 about-close = Close

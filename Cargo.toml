@@ -22,6 +22,7 @@ mirume-ingest = { path = "crates/ingest" }
 mirume-media = { path = "crates/media" }
 mirume-session = { path = "crates/session" }
 mirume-ui = { path = "crates/ui" }
+mirume-viewer = { path = "crates/viewer" }
 
 # wgpu is pinned to egui-wgpu's version (30) until egui moves to 31; the
 # engine spikes on 31 port with the changes listed in the handover.

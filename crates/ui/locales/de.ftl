@@ -68,6 +68,7 @@ status-items = { $count ->
    *[other] { $count } Objekte
 }
 status-scanning = Wird eingelesen …
+status-thumbnails = Vorschaubilder ({ $done } / { $total }) …
 status-scanned = { $files } Dateien in { $seconds } s eingelesen
 status-unreadable = { $count } nicht lesbar
 viewer-back = Esc für zurück
@@ -105,5 +106,5 @@ settings-frame-rate-display = Wie Display
 settings-frame-rate-60 = 60 Hz
 settings-animate = Testbild animieren
 about-title = Über { app-name }
-about-body = Prototyp von Meilenstein 0 der Rust-Neufassung. Gebaut mit egui und wgpu.
+about-body = Prototyp von Meilenstein 1 der Rust-Neufassung. Gebaut mit egui und wgpu.
 about-close = Schließen

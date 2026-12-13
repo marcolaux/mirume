@@ -18,6 +18,6 @@ pub use decode::{
     DecodedImage, DecoderScratch, EncodedThumbnail, GRID_JPEG_QUALITY, GRID_MAX_EDGE, MediaError, VIEWER_MAX_EDGE,
     load_preview, make_thumbnail,
 };
-pub use pipeline::{ThumbJob, ThumbOptions, ThumbStats, generate_into_store};
+pub use pipeline::{ThumbJob, ThumbOptions, ThumbStats, generate_into_store, generate_into_store_with_progress};
 pub use preview::{Container, EmbeddedJpeg, PreviewPurpose, PreviewSpan, ReadCost, extract_raw_preview};
 pub use store::{KnownThumbnail, StoreError, StoreResult, ThumbnailRecord, ThumbnailStore};
