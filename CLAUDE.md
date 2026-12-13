@@ -2,7 +2,7 @@
 
 Native macOS image/video viewer for photographers and videographers. Drag folders in, see everything sorted by capture date, fast — 10,000+ files, often on a 100 Mbit NAS.
 
-**`PLAN.md` is the authoritative design document.** Read the section covering your area before writing code in it.
+**`PLAN.md` and `docs/RUST-REWRITE-PLAN.md` are the authoritative design documents.** On this branch (`rust-rewrite`, worktree `/Users/marco/Projects/mirume-rust`), Milestones M0–M7 (100% macOS Swift feature parity + 120 Hz Liquid Glass) are implemented across the 17-crate Rust workspace (`crates/*`). Read [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md) and [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md) before editing any crate.
 
 Target: macOS 27+ (retargeted 2026-10-11 so 27-only APIs need no availability checks), Xcode 27.0 (the machine's `/Applications/Xcode.app` since 2026-10; it was 26.6 and some comments still say so), Swift 6.3, strict concurrency. Non-sandboxed, Developer ID distribution.
 
@@ -33,7 +33,29 @@ Coordinate through module boundaries; do not edit another agent's target.
 | `MirumeCoordinator` | mirume-48 | The only target depending on both Ingest and DB; also on Media, so a scan turns Pass B's colour evidence into a stored log conclusion; and on Immich, where the mirror sync and the scan-time metadata provider live; and on Develop, for publishing edited photos to Immich (`ImmichEditPublisher`). Wires a scan end to end |
 | `App/Mirume` | mirume-48 | The app. Xcode project consuming this package; generated with `xcodegen`, never committed. Grid, sidebar, viewer, log correction. See `docs/APP-BRIEF.md` |
 
-`MirumeIngest` must not depend on `MirumeDB` or vice versa. They meet in `Core`, and an app-level coordinator wires them. This keeps the CLI and unit tests database-free and stops the two agents blocking each other.
+`MirumeIngest` (`crates/ingest`) must not depend on `MirumeDB` (`crates/db`) or vice versa. They meet in `Core` (`crates/core`), and `crates/session` wires them. Engine crates (`grid`, `viewer`, `develop`, `raw`, `video`, `ml`, `immich`, `gpu`, `media`, `ingest`, `db`, `fsio`, `core`) never depend on `crates/ui`.
+
+### Rust workspace crates (`crates/*`)
+
+| Crate | Scope |
+|---|---|
+| `crates/core` | Shared vocabulary, `CommandId`/`Registry`, `SmartAlbumPredicate`, `.mirume-team` wire types & HLC `TeamClock`. |
+| `crates/fsio` | Read-only `SourceFs` (`getattrlistbulk`), `WriteGate`, `TrashGate` (`put_back`), `VolumeWatcher`, verified `ImportCopier`. |
+| `crates/db` | Bundled `rusqlite` WAL pool, Swift GRDB `v13..v22` in-place upgrader, `.mirume` `ProjectDocument`, `SmartAlbumSqlCompiler`, `RelinkEngine`, `Duplicates`, `CaptureOneCatalogImporter`. |
+| `crates/ingest` | Pass A fast listing, bounded-read Pass B container/EXIF walker, `CameraCard`, per-volume `VolumeQueue` scheduler. |
+| `crates/media` | Embedded RAW preview locator, `ThumbnailStore` (`thumbs.sqlite`), 8-profile LOG math + `LogDetector`, `quick-xml` surgical `.xmp` merge, `MetadataReader`. |
+| `crates/raw` | `sandbox-exec` `mirume-raw-worker` (`LibRaw` unpack-only), Linear DNGs, DNG opcodes, dual-illuminant mired WB + `AutoWb`, tiled `2048² + 16 px` GPU + CPU demosaic. |
+| `crates/video` | Zero-copy VideoToolbox/`AVPlayer` → Metal `wgpu`, 10-bit HDR EDR + 3D LOG LUTs, `J/K/L` shuttle, `<`/`>` frame step, `WriteGate`-gated HEVC / ProRes 422 exporter. |
+| `crates/ml` | Cross-platform vision traits, `objc2-vision` macOS backend, deterministic mock fallback, PackBits `ai_mask_cache`. |
+| `crates/immich` | `ureq 3.6` Immich client, Keychain `SecretStore`, 15-min delta sync, `"Find Mine"`, 1440 px preview resolver, `__edit` publisher, soft-trash Bin (`force: false`). |
+| `crates/gpu` | Per-window 120 Hz render thread, `PreMultiplied` `Rgba16Float` + `ExtendedSrgbLinear` HDR swapchain, 3-mip Dual-Kawase blur + WGSL `LiquidGlassPass`, egui `Compose`. |
+| `crates/grid` | `GridModel` + 120 Hz `GridRenderer` (256 MB 512² paged texture array, multi-pane scissor viewports, `DualThumbnailSource` + `EditedThumbStore`). |
+| `crates/viewer` | `ViewerModel` + `ViewerRenderer` (multi-pane viewports, progressive RAW, live `DevelopEngine`, Focus Peaking, Clipping, 11-Zone hatching, 3×3 pointer sample, live graded video). |
+| `crates/develop` | 28-tool Swift-wire `EditRecipe`, `.mirumestyle`, `CRSImport`, 256² CoW tiles, 5-stage GPU + CPU engine (`<= 1/255`), 5-slot `.cube` `LutStack` + 20 `spektrafilm` LUTs, unlimited `LayerCompositor`, `MaskEvaluator`, WGSL `BrushRaster`, `Heal`/`Clone`/`Smoothing`, `Portrait`, `LookMatch2Bv3`, Multi-Recipe `ExportPlan`. |
+| `crates/session` | Headless coordinator shared by `mirume-app` and `mirume-cli`. |
+| `crates/ui` | Custom macOS-grade `egui 0.38` chrome, `LiquidGlass` emitters, recursive `WorkspaceTree`, 7-Tab Advanced & 6-Section Easy Inspector, 120 Hz canvas `overlays`, 9 modal `dialogs`, `muda` menus, 100% EN/DE Fluent. |
+| `crates/app` | `mirume` desktop binary: multi-window `winit`, macOS behind-window vibrancy (opaque photo/Inspector color-grading guardrail), `NSPasteboard`, `NSEvent.pressure`, `RatingChime`, Sparkle 2 bridge. |
+| `crates/cli` | Headless runner (`commands`, `run`, `scan`, `upgrade`, `develop-bench`) + `tests/read_only.rs`. |
 
 ## Conventions
 
@@ -46,6 +68,20 @@ Coordinate through module boundaries; do not edit another agent's target.
 - Classify media by extension, never `.contentTypeKey` (a Launch Services lookup per file).
 
 ## Build & test
+
+### Rust workspace (`rust-rewrite`, `/Users/marco/Projects/mirume-rust`)
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy -p mirume-app --all-targets --features turbojpeg,libraw --locked -- -D warnings
+cargo test --workspace --locked
+cargo test -p mirume-raw --features libraw --locked
+./scripts/rust/bundle-mac.sh                             # builds build/Mirume Rust Preview.app
+build/target/release/mirume-cli scan <path>              # NAS/local read-only measurement (numbers only)
+```
+
+### Legacy Swift baseline (`main`, read-only reference)
 
 ```sh
 swift build
@@ -63,7 +99,10 @@ Message `mirume-48` for anything crossing a module boundary, and before changing
 
 ## Where to start
 
-Rust rewrite (this branch, `rust-rewrite`): read `docs/RUST-REWRITE-HANDOVER.md` — where the research and spikes stand, the NAS and testing rules, lessons learned, and next steps.
+Rust rewrite (this branch, `rust-rewrite`):
+- [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md) — current milestone status (`M0–M7` complete, `M8` next), commit log, NAS & confidentiality rules, benchmark evidence, and lessons learned.
+- [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md) — 17-crate DAG, `SourceFs`/`WriteGate`/`TrashGate` invariants, 5-stage 16-bit float RAW & Develop pipeline, 120 Hz `LiquidGlassPass` & behind-window vibrancy guardrail, and M8 Windows/Linux porting seams.
+- [`docs/RUST-REWRITE-PLAN.md`](docs/RUST-REWRITE-PLAN.md) — toolkit & engine decisions, design rules, and Milestones `M0–M8`.
 
 Building the app: read `docs/APP-BRIEF.md` — current state, verified API signatures, settled design decisions, and suggested build order.
 

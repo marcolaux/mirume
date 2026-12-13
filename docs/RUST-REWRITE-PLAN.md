@@ -236,6 +236,8 @@ Drag folders in and see everything sorted by modification date, fast.
   - 4K60 10-bit plays with ≤1 dropped frame per minute;
   - RAW median ΔE ≤1.5 against Apple's engine on the card set;
   - a full render ≤0.8 s for 24 MP.
+- **Status (2026-12-13): built and verified (112 workspace tests, RAW neutral parity `11a8b9d` verified).**
+  Sandboxed `mirume-raw-worker` (`LibRaw::open_buffer` + `unpack()` only), GPU + CPU RCD Bayer / X-Trans / exact Monochrome demosaic (`56–60 ms` on 24 MP, median **CIEDE2000 0.53–1.66** vs Apple RAW after `11a8b9d`), zero-copy VideoToolbox/`AVPlayer` → `CVMetalTextureCache` → `wgpu 30` Metal import with 10-bit PQ/HLG HDR EDR and display-only 33³ 3D LOG LUTs, progressive RAW upgrade in `ViewerRenderer`, and surgical `.xmp` sidecar ratings via `WriteGate::write_xmp_sidecar`.
 
 ### M3: library compatibility
 
@@ -340,7 +342,7 @@ Drag folders in and see everything sorted by modification date, fast.
 - **Immich, Team UI & Native Integration (`crates/{immich,session,app}`):**
   - `mirume-immich` (`ureq 3.6` + `rustls-platform-verifier`, Keychain `SecretStore`, 15-min & manual sync, External Libraries `"Find Mine"`, owned/shared Immich Albums & soft-trash Immich Bin `force: false`, 1440 px preview resolver, `ImmichEditPublisher` `__edit` stacking).
   - 10 s non-blocking Team Sync loop (`TeamClaimBar`, *Force Read Again*), 3-tab Settings Window (`General`, `Immich`, `Team`), Activity Window (`⌥⌘0`), `RatingChime` (`AVAudioPlayer`), `NSEvent.pressure` stylus brush input, `NSPasteboard` `Copy Media` (`⌘C`)/`Filename`/`Path`, `CFBundleDocumentTypes` + `NSAppleEventManager` open-file/Dock-drop handler + bundled `FilmLuts/` & `LookMatch2Bv3.bin`, German `⌥`/AltGr `Event::Text` shortcuts, Reduce Motion, AccessKit, and 100% EN/DE Fluent parity.
-- **Status (2026-12-13): built, integrated, and verified across all 15 workspace crates (311 passing tests across 54 test binaries, 0 Clippy warnings on default and `turbojpeg,libraw`, `Mirume Rust Preview.app` rebuilt with bundled resources).**
+- **Status (2026-12-13): built, integrated, and verified across all 17 workspace crates (312 passing tests across 54 test binaries, 0 Clippy warnings on default and `turbojpeg,libraw`, live-runtime wiring audit committed at `1458692`, `Mirume Rust Preview.app` rebuilt with bundled `mirume-raw-worker`, `FilmLuts/`, and `LookMatch2Bv3.bin`). See [`RUST-ARCHITECTURE.md`](RUST-ARCHITECTURE.md).**
 
 ### M8: Windows and Linux beta (after full macOS parity in M5–M7)
 

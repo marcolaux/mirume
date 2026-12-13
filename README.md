@@ -1,6 +1,8 @@
 # Mirume
 
-**Mirume** is a fast, native macOS RAW/video viewer, culler, and non-destructive developer built with Swift, AppKit, SwiftUI, and Core Image.
+**Mirume** is a fast, non-destructive RAW/video viewer, culler, and developer for photographers and videographers.
+
+> **Branch note (`rust-rewrite`):** This branch hosts the 17-crate **Rust + `wgpu 30` + `egui 0.38`** rewrite (`crates/*`), with **100% macOS Swift feature parity (`M0–M7`) and 120 Hz Liquid Glass + behind-window vibrancy** complete and verified (312 tests passing). See [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md), [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md), and [`docs/RUST-REWRITE-PLAN.md`](docs/RUST-REWRITE-PLAN.md).
 
 Website: [mirume.miniml.net](https://mirume.miniml.net)
 
@@ -19,7 +21,54 @@ Website: [mirume.miniml.net](https://mirume.miniml.net)
 - **Requirements:** macOS 27.0+ on Apple Silicon (`arm64`)
 - **Install:** Open `Mirume-arm64.dmg` and drag **Mirume.app** into **Applications**. Builds are Developer ID–signed and Apple-notarized.
 
-## Building from Source
+## Building from Source (Rust Rewrite — `rust-rewrite`)
+
+Prerequisites on macOS (Apple Silicon, macOS 27+):
+- Rust stable toolchain (`~/.cargo/bin` on `PATH`)
+- Optional system libraries enabled automatically by `scripts/rust/bundle-mac.sh` when installed via Homebrew: `jpeg-turbo` (`turbojpeg` fast DCT thumbnails) and `libraw` (`libraw` unpack-only sandboxed RAW worker).
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+
+# Build & bundle Mirume Rust Preview.app (includes mirume-raw-worker, FilmLuts/, LookMatch2Bv3.bin)
+./scripts/rust/bundle-mac.sh
+open "build/Mirume Rust Preview.app"
+
+# Run lints & the full 312-test workspace suite
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy -p mirume-app --all-targets --features turbojpeg,libraw --locked -- -D warnings
+cargo test --workspace --locked
+cargo test -p mirume-raw --features libraw --locked
+
+# Headless CLI & 100 MP develop benchmark
+cargo build --release -p mirume-cli
+build/target/release/mirume-cli commands
+build/target/release/mirume-cli develop-bench --size 100mp --frames 60
+```
+
+### Rust Workspace Structure (`crates/*`)
+
+- `crates/core/` — shared vocabulary, command registry, smart-album predicates, `.mirume-team` wire format
+- `crates/fsio/` — read-only `SourceFs` (`getattrlistbulk`), `WriteGate`, `TrashGate`, `VolumeWatcher`, verified `ImportCopier`
+- `crates/db/` — bundled `rusqlite` WAL pool, Swift GRDB `v13..v22` in-place upgrader, `.mirume` `ProjectDocument`, `SmartAlbumSqlCompiler`, `RelinkEngine`, `Duplicates`, `CaptureOneCatalogImporter`
+- `crates/ingest/` — Pass A parallel listing, bounded-read Pass B EXIF/container walker, `CameraCard`, per-volume scheduler
+- `crates/media/` — embedded RAW previews, `thumbs.sqlite` pipeline, 8-profile LOG math & `LogDetector`, `quick-xml` surgical `.xmp` merge, `MetadataReader`
+- `crates/raw/` — `sandbox-exec` `mirume-raw-worker` (`LibRaw` unpack-only), Linear DNGs & opcodes, dual-illuminant mired WB, tiled `2048² + 16 px` GPU + CPU demosaic
+- `crates/video/` — zero-copy VideoToolbox/`AVPlayer` → Metal `wgpu`, 10-bit PQ/HLG HDR EDR + 3D LOG LUTs, `J/K/L` shuttle, HEVC / ProRes 422 exporter
+- `crates/ml/` — vision provider traits, `objc2-vision` macOS backend, PackBits `ai_mask_cache`
+- `crates/immich/` — `ureq 3.6` Immich client, Keychain store, delta sync, `"Find Mine"`, `__edit` publisher, soft-trash Bin
+- `crates/gpu/` — per-window 120 Hz render thread, `PreMultiplied` `Rgba16Float` HDR swapchain, 3-mip Dual-Kawase blur + WGSL `LiquidGlassPass`
+- `crates/grid/` — 300k-item 120 Hz GPU grid, multi-pane scissor viewports, connected virtual-copy rails, `DualThumbnailSource` + `EditedThumbStore`
+- `crates/viewer/` — multi-pane `Rgba16Float` viewer, progressive RAW, Focus Peaking, Clipping, 11-Zone hatching, 3×3 pointer sample, live graded video
+- `crates/develop/` — 28-tool Swift-wire `EditRecipe`, 5-stage GPU + CPU develop engine (`<= 1/255`), 5-slot `.cube` `LutStack` + 20 `spektrafilm` LUTs, unlimited `LayerCompositor`, `MaskEvaluator`, WGSL `BrushRaster`, `Heal`/`Clone`/`Smoothing`, `Portrait`, `LookMatch2Bv3`, Multi-Recipe `ExportPlan`
+- `crates/session/` — headless coordinator shared by `mirume-app` and `mirume-cli`
+- `crates/ui/` — custom `egui 0.38` chrome, `LiquidGlass` emitters, recursive `WorkspaceTree`, 7-Tab Advanced & 6-Section Easy Inspector, 120 Hz canvas `overlays`, 9 modal `dialogs`, `muda` menus, 100% EN/DE Fluent
+- `crates/app/` — `mirume` desktop app binary (macOS behind-window vibrancy with opaque photo/Inspector color-grading guardrail, Sparkle 2 runtime bridge)
+- `crates/cli/` — headless command runner, benchmarks, and `read_only.rs` invariant suite
+
+---
+
+## Building the Legacy Swift Baseline (`main`)
 
 If you prefer to build Mirume locally, you need Xcode (Swift 6.2 toolchain) and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
 

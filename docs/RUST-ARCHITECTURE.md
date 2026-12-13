@@ -1,0 +1,150 @@
+# Mirume Rust Architecture (`rust-rewrite`)
+
+This document describes the 17-crate Rust architecture of Mirume on the `rust-rewrite` branch, covering crate boundaries, non-destructive I/O enforcement, the 5-stage 16-bit float RAW & Develop pipeline, the 120 Hz multi-pane `wgpu` + `egui` compositor (`LiquidGlassPass` and macOS behind-window vibrancy), wire compatibility with the Swift app, and the platform seams prepared for Milestone 8 (Windows & Linux).
+
+For milestone history, benchmark numbers, and next steps, see [`RUST-REWRITE-HANDOVER.md`](RUST-REWRITE-HANDOVER.md) and [`RUST-REWRITE-PLAN.md`](RUST-REWRITE-PLAN.md).
+
+---
+
+## 1. Non-Negotiable Invariants & Enforcement by Construction
+
+1. **Source media is strictly read-only.**
+   - Every read of a user photo, RAW file, video, or sidecar goes through `mirume_fsio::SourceFs` (`crates/fsio/src/lib.rs`), returning a `SourceFile` wrapper whose underlying file descriptor is opened read-only (`Read + Seek` only, zero write methods).
+   - Every disk creation or mutation in production code goes through `mirume_fsio::write::WriteGate` (`crates/fsio/src/write.rs`) or `mirume_fsio::trash::TrashGate` (`crates/fsio/src/trash.rs`).
+   - `WriteGate` maintains protected source roots (which always win over allowed roots), refuses symlink escapes, refuses overwrites on export (`RENAME_EXCL` / `create_new`), and restricts writes to:
+     - Application Support (`library.sqlite`, `thumbs.sqlite`, upgrade backup/log, `ui_state.json`, reference looks, export presets);
+     - `.mirume` project documents (`DELETE` rollback journal + `-journal` + advisory lock);
+     - `.mirume-team` sync journals (`segments/`, `claims/c-*.json`, `editing/`);
+     - `.mirumestyle` style exports;
+     - `.xmp` sidecars (`WriteGate::write_xmp_sidecar` — ratings, colour labels, and tags never touch source media);
+     - user-chosen export/import destinations (or registered `export_folder` subdirectories verified to contain no source media) and Immich `edits_root` (`*__edit*.{heic,jpg}`).
+   - `TrashGate` moves binned originals (and optional `<stem>.xmp` siblings) exclusively to the macOS Trash via `NSFileManager::trashItemAtURL` with reversible `TrashedMove` (`put_back`), refusing camera cards, protected roots, volume mismatches, and Immich roots, and never falling back to `unlink`.
+   - `crates/cli/tests/read_only.rs` hashes an entire fixture tree (SHA-256, size, mode, symlink targets, nanosecond `mtime` and `ctime`) before and after full scan, thumbnail, rating, develop, export, upgrade, and team-sync sessions.
+2. **LOG correction and live video grading are display-only.**
+   - 8 vendor LOG profiles (`Apple Log`, `S-Log2`, `S-Log3`, `V-Log`, `C-Log3`, `D-Log`, `N-Log`, `F-Log2`) and custom `.cube` LUTs apply in `video.wgsl` / `DevelopEngine` on `Rgba16Float` textures during playback; edits are baked only when the user explicitly exports a new video clip.
+3. **Modification-date ordering & extension classification.**
+   - Assets sort by modification date (`mtime`), then lowercased filename, then integer key — never creation date. Media kinds classify by extension without per-file OS Launch Services queries.
+
+---
+
+## 2. Workspace Crate Map (17 Crates)
+
+Engine crates never depend on `mirume-ui`. `mirume-ingest` and `mirume-db` never depend on each other; they meet in `mirume-core` and are orchestrated by `mirume-session`.
+
+```text
+                       ┌───────────────────┐
+                       │    mirume-core    │
+                       └─────────┬─────────┘
+          ┌──────────────┬───────┼───────┬──────────────┐
+          ▼              ▼       ▼       ▼              ▼
+     mirume-fsio     mirume-ml   │  mirume-immich   mirume-gpu
+          │                      │                      │
+    ┌─────┴─────┬────────┬───────┴───────┐        ┌─────┼──────┐
+    ▼           ▼        ▼               ▼        ▼     ▼      ▼
+mirume-db mirume-ingest mirume-media mirume-raw  grid video develop
+    │           │        │               │        │     │      │
+    └───────────┴────────┴───────┬───────┴────────┴─────┼──────┘
+                                 ▼                      ▼
+                          mirume-session          mirume-viewer
+                                 │                      │
+                                 ▼                      │
+                            mirume-cli                  │
+                                                        │
+                     mirume-ui ◄────────────────────────┤
+                         │                              │
+                         └──────────────┬───────────────┘
+                                        ▼
+                                   mirume-app
+```
+
+| Crate | Path | Responsibility |
+|---|---|---|
+| `mirume-core` | `crates/core` | `MediaKind`, `NeutralPath` (NFC `/`), `ObservedFile` / `FileMetadata`, `CommandId` & `Registry`, `SmartAlbumPredicate` (14 fields, 12 operators, Swift `Codable` + Rust JSON), `.mirume-team` wire types & HLC `TeamClock`. |
+| `mirume-fsio` | `crates/fsio` | Read-only `SourceFs` (`getattrlistbulk` fast macOS listing), `WriteGate`, `TrashGate` (`put_back`), `VolumeRegistry` & `VolumeWatcher`, and 4 MiB streaming verified `ImportCopier` (`F_FULLFSYNC` + `F_NOCACHE` `Sha256` + `RENAME_EXCL`). |
+| `mirume-db` | `crates/db` | Bundled `rusqlite` WAL writer + 4-reader pool, post-commit change feed, Swift GRDB `v13..v22` in-place upgrader (`VACUUM INTO` backup + `zz.rust-owned` sentinel), `.mirume` `ProjectDocument` (`DELETE` journal), `SmartAlbumSqlCompiler`, `RelinkEngine`, `Duplicates`, `CaptureOneCatalogImporter`, albums/groups/tags/notes/snapshots/styles/virtual copies/team triggers. |
+| `mirume-ingest` | `crates/ingest` | Parallel BFS Pass A listing (skipping hidden/package/excluded entries, never requesting costly NFS attributes), bounded-read Pass B container/EXIF walker, `CameraCard` scanner, and per-volume `VolumeQueue` scheduler. |
+| `mirume-media` | `crates/media` | Embedded RAW preview locator (TIFF/ARW/CR2/CR3/NEF/DNG/RW2/ORF/PEF/RAF), SIMD/TurboJPEG thumbnail pipeline (`thumbs.sqlite`), macOS `ImageIO` HEIF & `AVAssetImageGenerator` posters, 8-profile LOG math + 3-tier `LogDetector`, `quick-xml` surgical `.xmp` merge, and 48-LRU on-demand `MetadataReader`. |
+| `mirume-raw` | `crates/raw` | Crash-isolated `sandbox-exec` `mirume-raw-worker` (`LibRaw::open_buffer` + `unpack()` only), 3/4-channel integer & float Linear DNGs, DNG `WarpRectilinear` & `FixVignetteRadial` opcodes, dual-illuminant mired WB + Gray-Edge `AutoWb`, and tiled `2048² + 16 px` GPU + CPU RCD Bayer / 2-stage X-Trans / exact Monochrome demosaic. |
+| `mirume-video` | `crates/video` | Zero-copy macOS VideoToolbox / `AVPlayer` -> `CVMetalTextureCache` -> `wgpu 30` Metal import, 8/10-bit YCbCr + BT.2020 PQ/HLG HDR EDR + 33³ 3D LOG LUT shader, `preferredTransform` `1..=8`, `J/K/L` shuttle, `<`/`>` frame step, and `WriteGate`-gated HEVC / ProRes 422 video exporter. |
+| `mirume-ml` | `crates/ml` | Cross-platform vision provider traits (`SegmentationProvider`, `FaceLandmarkProvider`, `FeaturePrintProvider`, `HorizonProvider`), native macOS `objc2-vision` backend, deterministic mock fallback, and PackBits-RLE `thumbs.sqlite` `ai_mask_cache`. |
+| `mirume-immich` | `crates/immich` | `ureq 3.6` + `rustls-platform-verifier` Immich client, macOS Keychain `SecretStore`, 15-min delta-sync mirror, NFC/NFD External Library `"Find Mine"` mapper, 1440 px preview resolver, `__edit` publisher, and soft-trash-only Bin (`force: false`). |
+| `mirume-gpu` | `crates/gpu` | Headless/windowed `wgpu 30` setup, user-interactive QoS per-window render thread, `PreMultiplied` `Rgba16Float` + `ExtendedSrgbLinear` HDR swapchain, offscreen scene target + 3-mip Dual-Kawase blur pyramid + instanced WGSL `LiquidGlassPass`, and egui `Compose` pass. |
+| `mirume-grid` | `crates/grid` | Pure `GridModel` (day sections, sticky anchor, filmstrip, connected virtual-copy rails, selection, keyboard nav) + 120 Hz `GridRenderer` (256 MB 512² paged texture array with hysteresis, multi-pane scissor viewports, `DualThumbnailSource` + `EditedThumbStore` for instant `\` original/edited toggle). |
+| `mirume-viewer` | `crates/viewer` | Pure `ViewerModel` + `PreviewLoader` + progressive `RawLoader` + `ViewerRenderer` (multi-pane viewports sharing developed `Rgba16Float` textures across Fit + 100% splits, live `DevelopEngine` integration, `Before`/`Split`/`SideBySide` compare, WGSL `Focus Peaking`, `Clipping`, `11-Zone` hatching, 3×3 non-blocking pointer readback, live graded video). |
+| `mirume-develop` | `crates/develop` | 28-tool Swift-wire `EditRecipe`, `.mirumestyle`, Lightroom `CRSImport`, 256² CoW `TileImage`/`TileMask`, 5-stage GPU + CPU engine (`<= 1/255` parity), pooled `Rgba16Float` stage caches, pure-GPU reductions & histogram, 5-slot `.cube` `LutStack` + 20 bundled `spektrafilm` LUTs, unlimited `LayerCompositor`, `MaskEvaluator`, WGSL `BrushRaster`, 2-scale `Heal`/`Clone`, 3-band `Smoothing`, `Portrait` masks, FP16 `LookMatch2Bv3` neural transfer, and Multi-Recipe `ExportPlan`. |
+| `mirume-session` | `crates/session` | Headless application coordinator wiring `ingest`, `db`, `media`, `develop`, `ml`, `immich`, `.mirume` projects, `.mirume-team` sync, and the command runner. |
+| `mirume-ui` | `crates/ui` | Custom macOS-grade `egui 0.38` widgets (`EditSlider` v2, vector icons), `LiquidGlass` primitive emitters & `SurroundScheme`, recursive multi-pane `WorkspaceTree` (`LeafTabBar`, `SplitDropGeometry`), multi-scope Sidebar, 6-tier `GridHeaderBar`, 7-Tab Advanced & 6-Section Easy Inspector, `Layers & Masks`, 120 Hz canvas `overlays`, 9 modal sheets (`dialogs`), `muda` menus, and 100% EN/DE Fluent localization. |
+| `mirume-app` | `crates/app` | `mirume` desktop binary: multi-window `winit` loop, macOS behind-window vibrancy (`NSVisualEffectView` / `NSGlassEffectView` probe), `NSPasteboard` & `NSDraggingSession`, `NSEvent.pressure` tablet input, `RatingChime`, AppleEvent open-file/Dock-drop handler, Sparkle 2 runtime bridge, live background workers, and benchmarks. |
+| `mirume-cli` | `crates/cli` | Headless command runner (`commands`, `run`, `scan`, `upgrade`, `develop-bench`) printing counts and timings only (safe on confidential libraries) + `tests/read_only.rs`. |
+
+---
+
+## 3. Five-Stage 16-Bit Linear Float RAW & Develop Pipeline
+
+Every stage runs in unclipped scene-linear / working-linear float (`Rgba16Float` on GPU, `f32` tiles on CPU) with shared parameter structs and automated GPU/CPU parity tests (`<= 1/255` single-stage, `<= 1.5/255` across 14 stacked layers + multi-scale heal):
+
+1. **Stage 0 — RAW Decode & Demosaic (`crates/raw`):**
+   - `mirume-raw-worker` unpacks raw sensor Bayer / X-Trans / Monochrome mosaic or 3/4-channel Linear DNG planes inside `sandbox-exec`.
+   - `RawGpuPipeline` tiles large sensors into `2048² + 16 px` apron tiles (bounding scratch VRAM to `<= 26 MB` even at 100 MP), applies per-channel black/white levels, pre-matrix WB, dual-illuminant mired-interpolated DNG colour matrices + Bradford D50→D65, neutral highlight reconstruction, and RCD Bayer / 2-stage edge-directed X-Trans / exact 1:1 Monochrome demosaic.
+2. **Stage 1 — Optics & Geometry (`crates/develop/src/optics.rs`):**
+   - DNG `WarpRectilinear` & `FixVignetteRadial` opcodes, manual radial distortion & chromatic aberration, `Keystone` perspective homography (`vertical`, `horizontal`, `aspect`, `scale` + `inscribed_crop_rect`), `Straighten` (with Scharr/Hough/MSAC `AutoStraighten`), `Crop`, `QuarterTurns`, and `Flips`.
+3. **Stage 2 — Spatial Filtering (`crates/develop/src/spatial.rs`):**
+   - Two-stage moments cache (`MomentsQuality::Drag` from mip 1 during WB drags, `MomentsQuality::Full` on release/export), self-guided base filter, Aubry 2014 Fast Local Laplacian `Clarity` (unit-strength delta cached so dragging clarity runs 0 compute passes), `Dehaze`, `AdaptiveTone`, 5-band à-trous `Monochrome` Tonal Structure, Anscombe wavelet Luma/Chroma `NoiseReduction`, RAW `Moire`, USM `Sharpening` with threshold & `tanh` halo clamp, and `PurpleFringe`.
+4. **Stage 3 — Pointwise Tone, Colour & Film Looks (`crates/develop/src/pointwise.rs`, `lut.rs`):**
+   - `BaseCharacteristics` (`Auto` SDR/HDR S-curve vs `Linear`), Exposure/Contrast/HDR Highlights/Shadows/Whites/Blacks, 2-pass pure-GPU `TonalityProtection`, `ToneLut1024` (4-channel `Levels` + 5-channel `Curves`), `ColorLut361` (8 Basic OKLCh bands + custom hue wedges + `SkinTone`), 4-wheel OKLab `ColorBalance`, B&W 6-hue mixer + Darkroom `Toning`, 5-slot Tetrahedral 3D `LutStack` (1 film base from 20 bundled `spektrafilm` LUTs + up to 4 custom `.cube` LUTs via `LutResolver`, plus `.cube` / `#LUMIXPHOTOSTYLE` export), `LookMatch` (60 coefficients + 33³ OKLab residual), 6-field `VignetteFull`, `BurnEdges`, and 4-style `GrainFull`.
+5. **Stage 4 — Unlimited Local Layers, Masks, Retouch & Portrait (`crates/develop/src/{compositor,masks,brush,retouch,portrait,look_match}.rs`):**
+   - Pre-geometry `MaskEvaluator` (`Full`, `Linear`, `Radial`/`ControlPoint` Bell + Tone/Color Selectivity, `ColorRange`, `LuminanceRange`, WGSL `BrushRaster` over 256² CoW `TileMask`, external `mirume-ml` R8 `Subject`/`People`/`Select`/`Face` masks, boolean `Add`/`Subtract`/`Intersect`, separable FIR Gaussian `feather`, joint self-guided mask upsampling).
+   - 2-scale proxy-membrane normalized-convolution `Heal` & `Clone`, 3-band frequency-separation `Smoothing`, `Portrait` face-part layer sync, `below_active_cache` fast interactive active-layer dragging, and on-GPU `M` Red Mask Overlay.
+   - `ViewerRenderer` caches developed output by `view_develop_hash` (incorporating the full 28-tool `EditRecipe::content_hash()`, `DevelopPlan` uniforms, `mask_overlay_layer`, `external_masks_serial`, and `lut_resolver_serial`).
+
+---
+
+## 4. 120 Hz Render Thread, Liquid Glass & Color-Grading Guardrail
+
+- **Per-window render thread (`crates/gpu`):**
+  - Sleeps at **0 fps / ~0.01% CPU** on a condvar when idle.
+  - Swapchain is `Rgba16Float` with `ExtendedSrgbLinear` HDR headroom and `CompositeAlphaMode::PreMultiplied`.
+  - When `GlassPrimitive` instances are present (and *Reduce Transparency* is off), the render loop draws `ContentLayer` (multi-pane `GridRenderer` and/or `ViewerRenderer`) into a reusable `Rgba16Float` offscreen scene texture, builds a 3-mip (`1/2`, `1/4`, `1/8`) Dual-Kawase blur pyramid, renders `LiquidGlassPass` (analytical Capsule & continuous Squircle SDF bevel refraction, `<= 0.55 px` chromatic dispersion, `1.18×` linear vibrancy, dark/light `SurroundScheme` frost, directional top-left Fresnel specular rim, and contact shadow), and composites the `egui` chrome texture over the scene.
+  - When zero glass primitives are visible, it renders directly to the swapchain with zero extra passes. Under *Reduce Transparency*, `LiquidGlassPass` skips all blur passes and emits high-contrast solid surfaces.
+- **Native macOS behind-window vibrancy & Color-Grading Guardrail (`crates/app/src/mac.rs`, `crates/ui/src/theme.rs`):**
+  - `mac::configure_window` attaches a behind-window `NSVisualEffectView` (and probes `NSGlassEffectView` on macOS 27+) under `winit`'s Metal view (`NSWindow.isOpaque = false`, `CAMetalLayer.isOpaque = false`).
+  - **Strict Color-Grading Guardrail:** Only the **Sidebar** background (`theme::sidebar_surface_fill`) emits translucent premultiplied `alpha < 1.0` so desktop wallpaper vibrancy shines subtly behind navigation. The **Photo/Video Surround** (`ViewerBackground` 5 neutral steps `0 / 51 / 128 / 204 / 255`) and the **Develop / Info Inspector** (`Palette::panel`, `alpha = 255`) remain strictly `alpha = 1.0` neutral opaque so desktop wallpaper hues never bias human chromatic adaptation while grading.
+
+---
+
+## 5. Build, Test, Bundle & Benchmark Commands
+
+Run from `/Users/marco/Projects/mirume-rust` with Cargo on `PATH`:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+
+# Lint (default workspace + full macOS app features)
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy -p mirume-app --all-targets --features turbojpeg,libraw --locked -- -D warnings
+
+# Run all 312 unit & headless-GPU integration tests
+cargo test --workspace --locked
+cargo test -p mirume-raw --features libraw --locked
+
+# Build & sign the macOS app bundle (includes mirume-raw-worker, FilmLuts/, LookMatch2Bv3.bin)
+./scripts/rust/bundle-mac.sh
+open "build/Mirume Rust Preview.app"
+
+# Headless CLI & benchmarks (prints counts and timings only)
+cargo build --release -p mirume-cli
+build/target/release/mirume-cli commands
+build/target/release/mirume-cli develop-bench --size 100mp --frames 60
+"build/Mirume Rust Preview.app/Contents/MacOS/mirume" --bench startup --seconds 1 --warmup 0
+```
+
+---
+
+## 6. Milestone 8 Porting Seams (Windows & Linux)
+
+All engine, database, develop, UI, and workspace crates are already cross-platform Rust + `wgpu 30` + `egui 0.38`. Milestone 8 fills the OS-specific adapter traits:
+
+1. **`crates/fsio`:** Add Windows `FindFirstFileExW` (`FindExInfoBasic`) and Linux `getdents64` + `statx` directory listers alongside `mac.rs` (`getattrlistbulk`), plus Windows `IFileOperation` Recycle Bin and Linux FreeDesktop Trash spec implementations in `trash.rs`.
+2. **`crates/video` & `crates/media`:** Add Windows Media Foundation / D3D11 and Linux VA-API / Vulkan hardware decode + LGPL FFmpeg software fallback, and non-macOS HEIF decode/encode backends.
+3. **`crates/ml`:** Add an ONNX Runtime (`ort`) implementation of `SegmentationProvider`, `FaceLandmarkProvider`, and `FeaturePrintProvider` alongside `objc2-vision`.
+4. **Packaging & Auto-Update:** Signed Windows `.msi`/`.exe` installer, Linux AppImage / `.deb`, and cross-platform release-feed updater check in `crates/app/src/updater.rs`.
