@@ -414,8 +414,7 @@ mod libraw_ffi {
     use std::ffi::{c_char, c_int, c_void, CStr};
 
     use crate::color::{
-        cam_to_srgb_from_dng, cam_to_srgb_from_libraw_rgb_cam, lerp_matrix, normalise_white_balance, Mat3,
-        XYZ_D65_TO_SRGB,
+        cam_to_srgb_from_dng, cam_to_srgb_from_libraw_rgb_cam, cam_to_srgb_from_xyz_d65, lerp_matrix, Mat3,
     };
     use crate::meta::{CfaPattern, RawFrame, RawMeta};
 
@@ -442,6 +441,8 @@ mod libraw_ffi {
         cam_xyz: [[f32; 3]; 3],
         dng_cm1: [[f32; 3]; 3],
         dng_cm2: [[f32; 3]; 3],
+        dng_fm1: [[f32; 3]; 3],
+        dng_fm2: [[f32; 3]; 3],
         dng_illum1: u32,
         dng_illum2: u32,
         baseline_exposure: f32,
@@ -569,22 +570,33 @@ mod libraw_ffi {
     fn dng_matrix_or_rgb_cam(r: &LrUnpackResult) -> [[f32; 3]; 3] {
         let has_cm1 = r.dng_illum1 != 0 && r.dng_cm1.iter().flatten().any(|&v| v != 0.0);
         let has_cm2 = r.dng_illum2 != 0 && r.dng_cm2.iter().flatten().any(|&v| v != 0.0);
+        let has_fm1 = r.dng_fm1.iter().flatten().any(|&v| v.abs() > 1e-6);
+        let has_fm2 = r.dng_fm2.iter().flatten().any(|&v| v.abs() > 1e-6);
         if has_cm1 {
             let cm1 = f32_mat_to_f64(r.dng_cm1);
-            let cm = if has_cm2 {
+            let (cm, fm) = if has_cm2 {
                 let cm2 = f32_mat_to_f64(r.dng_cm2);
                 // D65 is EXIF LightSource 21; pick D65 directly or midpoint.
                 if r.dng_illum2 == 21 {
-                    cm2
+                    (cm2, has_fm2.then(|| f32_mat_to_f64(r.dng_fm2)))
                 } else if r.dng_illum1 == 21 {
-                    cm1
+                    (cm1, has_fm1.then(|| f32_mat_to_f64(r.dng_fm1)))
                 } else {
-                    lerp_matrix(cm1, cm2, 0.5)
+                    let fm = if has_fm1 && has_fm2 {
+                        Some(lerp_matrix(f32_mat_to_f64(r.dng_fm1), f32_mat_to_f64(r.dng_fm2), 0.5))
+                    } else if has_fm1 {
+                        Some(f32_mat_to_f64(r.dng_fm1))
+                    } else if has_fm2 {
+                        Some(f32_mat_to_f64(r.dng_fm2))
+                    } else {
+                        None
+                    };
+                    (lerp_matrix(cm1, cm2, 0.5), fm)
                 }
             } else {
-                cm1
+                (cm1, has_fm1.then(|| f32_mat_to_f64(r.dng_fm1)))
             };
-            return cam_to_srgb_from_dng(cm, None);
+            return cam_to_srgb_from_dng(cm, fm);
         }
         let rgb_nonzero = r.rgb_cam.iter().flatten().any(|&v| v.abs() > 1e-6);
         if rgb_nonzero {
@@ -592,10 +604,7 @@ mod libraw_ffi {
         }
         let cam_xyz_nonzero = r.cam_xyz.iter().flatten().any(|&v| v.abs() > 1e-6);
         if cam_xyz_nonzero {
-            let xyz_to_cam = Mat3(f32_mat_to_f64(r.cam_xyz));
-            if let Some(cam_to_xyz) = xyz_to_cam.inverse() {
-                return normalise_white_balance(XYZ_D65_TO_SRGB.mul_mat(cam_to_xyz)).to_f32();
-            }
+            return cam_to_srgb_from_xyz_d65(f32_mat_to_f64(r.cam_xyz));
         }
         Mat3::IDENTITY.to_f32()
     }
@@ -1124,11 +1133,24 @@ mod tests {
         assert_eq!(decoded.pixels, orig.pixels);
         assert!((decoded.meta.as_shot_wb[0] - 2.1).abs() < 1e-2);
         assert!((decoded.meta.as_shot_wb[2] - 1.6).abs() < 1e-2);
+        assert_eq!(
+            decoded.meta.black_level,
+            [512.0; 4],
+            "black_level must not be double-subtracted after adjust_bl()"
+        );
         assert!(
             (-20.0..=20.0).contains(&decoded.meta.baseline_exposure_ev),
             "baseline_exposure_ev must never leak LibRaw's -999 sentinel: {}",
             decoded.meta.baseline_exposure_ev
         );
+
+        // Also verify non-uniform 2x2 per-channel black levels round-trip without
+        // double-adding `col.black`.
+        let mut non_uniform = orig.clone();
+        non_uniform.meta.black_level = [100.0, 120.0, 140.0, 160.0];
+        let dng_nu = encode_uncompressed_dng(&non_uniform);
+        let decoded_nu = libraw_ffi::unpack(&dng_nu).expect("LibRaw non-uniform black");
+        assert_eq!(decoded_nu.meta.black_level, [100.0, 120.0, 140.0, 160.0]);
         eprintln!("LibRaw {ver} unpacked synthetic DNG directly (no dcraw_process)");
     }
 }

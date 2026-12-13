@@ -448,7 +448,11 @@ impl ViewerRenderer {
                 )
             {
                 let (rw, rh) = raw_frame.meta.output_size();
-                let orient = active_item.orientation.unwrap_or(raw_frame.meta.orientation).clamp(1, 8);
+                let orient = if (2..=8).contains(&raw_frame.meta.orientation) {
+                    raw_frame.meta.orientation
+                } else {
+                    active_item.orientation.unwrap_or(1).clamp(1, 8)
+                };
                 let bind_group =
                     make_bind_group(&self.device, &self.pipeline, &self.uniforms, &self.sampler, &tex);
                 self.gpu_cache.insert(
