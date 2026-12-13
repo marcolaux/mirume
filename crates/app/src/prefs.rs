@@ -45,8 +45,10 @@ pub struct UiPrefs {
     pub language: Option<String>,
     pub cap_60: bool,
     pub write_xmp_ratings: bool,
+    pub write_xmp_tags: bool,
     pub write_xmp_edits: bool,
     pub read_foreign_xmp: bool,
+    pub applies_log_correction: bool,
     pub liquid_glass_transparency: bool,
     pub rating_chime: bool,
     pub default_surround_bg: String,
@@ -54,6 +56,7 @@ pub struct UiPrefs {
     pub workspace_tree: Option<WorkspaceTreeUi>,
     pub export_presets: Option<ExportPresetLibrary>,
     pub recent_projects: Vec<PathBuf>,
+    pub pinned_luts: Vec<String>,
 }
 
 impl Default for UiPrefs {
@@ -83,9 +86,11 @@ impl Default for UiPrefs {
             window_height: 860.0,
             language: None,
             cap_60: false,
-            write_xmp_ratings: true,
+            write_xmp_ratings: false,
+            write_xmp_tags: false,
             write_xmp_edits: false,
             read_foreign_xmp: true,
+            applies_log_correction: true,
             liquid_glass_transparency: true,
             rating_chime: true,
             default_surround_bg: "dark".into(),
@@ -93,6 +98,7 @@ impl Default for UiPrefs {
             workspace_tree: None,
             export_presets: None,
             recent_projects: Vec::new(),
+            pinned_luts: Vec::new(),
         }
     }
 }
@@ -228,6 +234,7 @@ impl UiPrefs {
                 SortMode::DateOldest => "date_oldest",
                 SortMode::DateNewest => "date_newest",
                 SortMode::Filename => "filename",
+                SortMode::Size => "size",
                 SortMode::Rating => "rating",
             }
             .into(),
@@ -241,8 +248,10 @@ impl UiPrefs {
             }),
             cap_60: settings.cap_60,
             write_xmp_ratings: settings.write_xmp_ratings,
+            write_xmp_tags: settings.write_xmp_tags,
             write_xmp_edits: settings.write_xmp_edits,
             read_foreign_xmp: settings.read_foreign_xmp,
+            applies_log_correction: settings.applies_log_correction,
             liquid_glass_transparency: settings.liquid_glass_transparency,
             rating_chime: settings.rating_chime,
             default_surround_bg: match settings.default_surround_bg {
@@ -266,6 +275,11 @@ impl UiPrefs {
             workspace_tree: Some(ui.extra.workspace_tree.clone()),
             export_presets: Some(ui.multi_export_sheet.library.clone()),
             recent_projects: ui.extra.recent_projects.clone(),
+            pinned_luts: {
+                let mut v: Vec<String> = ui.extra.pinned_luts.iter().cloned().collect();
+                v.sort();
+                v
+            },
         }
     }
 
@@ -273,6 +287,7 @@ impl UiPrefs {
         match self.grid_sort.as_str() {
             "date_newest" => SortMode::DateNewest,
             "filename" => SortMode::Filename,
+            "size" => SortMode::Size,
             "rating" => SortMode::Rating,
             _ => SortMode::DateOldest,
         }
@@ -309,8 +324,10 @@ impl UiPrefs {
             animate: false,
             auto_check_updates,
             write_xmp_ratings: self.write_xmp_ratings,
+            write_xmp_tags: self.write_xmp_tags,
             write_xmp_edits: self.write_xmp_edits,
             read_foreign_xmp: self.read_foreign_xmp,
+            applies_log_correction: self.applies_log_correction,
             liquid_glass_transparency: self.liquid_glass_transparency,
             rating_chime: self.rating_chime,
             default_surround_bg: match self.default_surround_bg.as_str() {

@@ -17,9 +17,9 @@ use mirume_media::{DecoderScratch, PreviewPurpose, ThumbnailStore};
 use mirume_session::{Item as SessionItem, ScanStats, smart_album_matching_keys};
 use mirume_ui::chrome::{
     AlbumEntry, AlbumGroupEntry, CompareChoice, CopyRailRole, ExportFormatChoice, ExportResizeChoice, FocusDirection,
-    FolderNode, GridFilter, ImmichAlbumUi, KindFilter, PaneContentKind, PasteEditsState, RatingFilter, RootEntry,
-    SidebarData, SidebarScope, SmartAlbumEntry, SortMode, StyleEntry, SurroundBg, TabHeader, TabKind, TeamStatusUi,
-    WorkspaceLeafTab, WorkspaceNodeUi, WorkspaceSplitAxis, WorkspaceTreeUi,
+    FolderNode, GridFilter, ImmichAlbumUi, KindFilter, PaneContentKind, PasteEditsState, PasteToolGroup, RatingFilter,
+    RootEntry, SidebarData, SidebarScope, SmartAlbumEntry, SortMode, StyleEntry, SurroundBg, TabHeader, TabKind,
+    TeamStatusUi, WorkspaceLeafTab, WorkspaceNodeUi, WorkspaceSplitAxis, WorkspaceTreeUi,
 };
 use mirume_ui::i18n::Tr;
 use mirume_viewer::{CompareMode, ViewerBackground};
@@ -645,6 +645,10 @@ pub fn filter_and_sort_items_multi(
             });
             SortOrder::OldestFirst
         }
+        SortMode::Size => {
+            out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.key.cmp(&b.key)));
+            SortOrder::OldestFirst
+        }
         SortMode::Rating => {
             out.sort_by(|a, b| {
                 b.rating
@@ -664,33 +668,105 @@ pub fn filter_and_sort_items_multi(
     (out, order)
 }
 
-/// Applies selected tool groups from `src` onto `dst`, returning the normalized merged recipe.
+/// Applies selected tool groups from `src` onto `dst` across all 28 tool groups,
+/// returning the normalized merged recipe.
 pub fn apply_selective_paste(dst: &EditRecipe, src: &EditRecipe, opts: &PasteEditsState) -> EditRecipe {
     let mut out = dst.clone();
-    if opts.include_wb {
-        out.white_balance = src.white_balance;
+    if !opts.use_tool_mask {
+        if opts.include_wb {
+            out.white_balance = src.white_balance;
+        }
+        if opts.include_tone {
+            out.exposure = src.exposure;
+        }
+        if opts.include_hdr {
+            out.high_dynamic_range = src.high_dynamic_range;
+        }
+        if opts.include_clarity {
+            out.clarity = src.clarity;
+        }
+        if opts.include_color_bw {
+            out.levels = src.levels;
+            out.curves = src.curves.clone();
+            out.black_and_white = src.black_and_white;
+        }
+        if opts.include_effects {
+            out.dehaze = src.dehaze;
+            out.vignette = src.vignette;
+            out.grain = src.grain;
+        }
+        if opts.include_masks {
+            out.layers = src.layers.clone();
+            out.mask_layers = src.mask_layers.clone();
+        }
+        return out.normalized();
     }
-    if opts.include_tone {
-        out.exposure = src.exposure;
-    }
-    if opts.include_hdr {
-        out.high_dynamic_range = src.high_dynamic_range;
-    }
-    if opts.include_clarity {
-        out.clarity = src.clarity;
-    }
-    if opts.include_color_bw {
-        out.levels = src.levels;
-        out.curves = src.curves.clone();
-        out.black_and_white = src.black_and_white;
-    }
-    if opts.include_effects {
-        out.dehaze = src.dehaze;
-        out.vignette = src.vignette;
-        out.grain = src.grain;
-    }
-    if opts.include_masks {
-        out.layers = src.layers.clone();
+
+    for group in PasteToolGroup::ALL {
+        if !opts.is_checked(group) {
+            continue;
+        }
+        match group {
+            PasteToolGroup::BaseCharacteristics => out.base = src.base,
+            PasteToolGroup::Crop => {
+                let src_crop = src.geometry.as_ref().and_then(|g| g.crop);
+                if src_crop.is_some() || out.geometry.is_some() {
+                    let mut geo = out.geometry.unwrap_or_default();
+                    geo.crop = src_crop;
+                    out.geometry = Some(geo);
+                }
+            }
+            PasteToolGroup::RotationFlip => {
+                let s = src.geometry.unwrap_or_default();
+                if s.angle.abs() > 1e-6
+                    || s.quarter_turns != 0
+                    || s.flip_horizontal
+                    || s.flip_vertical
+                    || out.geometry.is_some()
+                {
+                    let mut geo = out.geometry.unwrap_or_default();
+                    geo.angle = s.angle;
+                    geo.quarter_turns = s.quarter_turns;
+                    geo.flip_horizontal = s.flip_horizontal;
+                    geo.flip_vertical = s.flip_vertical;
+                    out.geometry = Some(geo);
+                }
+            }
+            PasteToolGroup::Keystone => out.keystone = src.keystone,
+            PasteToolGroup::LensCorrection => out.lens = src.lens,
+            PasteToolGroup::WhiteBalance => out.white_balance = src.white_balance,
+            PasteToolGroup::Exposure => out.exposure = src.exposure,
+            PasteToolGroup::Hdr => out.high_dynamic_range = src.high_dynamic_range,
+            PasteToolGroup::AdaptiveTone => out.adaptive_tone = src.adaptive_tone,
+            PasteToolGroup::Levels => out.levels = src.levels,
+            PasteToolGroup::ToneCurve => out.curves = src.curves.clone(),
+            PasteToolGroup::Clarity => out.clarity = src.clarity,
+            PasteToolGroup::Dehaze => out.dehaze = src.dehaze,
+            PasteToolGroup::ColorBalance => out.color_balance = src.color_balance,
+            PasteToolGroup::ColorEditor => out.color_editor = src.color_editor.clone(),
+            PasteToolGroup::BlackAndWhite => out.black_and_white = src.black_and_white,
+            PasteToolGroup::Monochrome => out.monochrome = src.monochrome,
+            PasteToolGroup::FilmLuts => out.luts = src.luts.clone(),
+            PasteToolGroup::Vignette => {
+                out.vignette = src.vignette;
+                out.vignette_geometry = src.vignette_geometry;
+            }
+            PasteToolGroup::BurnEdges => out.burn_edges = src.burn_edges,
+            PasteToolGroup::FilmGrain => {
+                out.grain = src.grain;
+                out.grain_style = src.grain_style;
+            }
+            PasteToolGroup::Sharpening => out.sharpening = src.sharpening,
+            PasteToolGroup::NoiseReduction => out.noise_reduction = src.noise_reduction,
+            PasteToolGroup::Smoothing => out.smoothing = src.smoothing,
+            PasteToolGroup::Defringe => out.purple_fringe = src.purple_fringe,
+            PasteToolGroup::Moire => out.moire = src.moire,
+            PasteToolGroup::HighlightProtection => out.protection = src.protection,
+            PasteToolGroup::MaskLayers => {
+                out.mask_layers = src.mask_layers.clone();
+                out.layers = src.layers.clone();
+            }
+        }
     }
     out.normalized()
 }
@@ -1657,6 +1733,7 @@ mod tests {
             include_color_bw: false,
             include_effects: false,
             include_masks: false,
+            ..PasteEditsState::default()
         };
         let merged = apply_selective_paste(&dst, &src, &opts);
         assert_eq!(merged.white_balance, src.white_balance);

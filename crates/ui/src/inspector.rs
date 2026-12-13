@@ -27,8 +27,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::epaint::{Mesh, PathShape, RectShape, Vertex};
 use egui::{
-    Align, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Popup, PopupCloseBehavior, Pos2,
-    Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Order, Popup,
+    PopupCloseBehavior, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use mirume_core::{FileMetadata, MediaKind, catalog};
 #[cfg(test)]
@@ -36,7 +36,7 @@ use mirume_develop::params::bake_curve_lut;
 #[cfg(test)]
 use mirume_develop::{CurvePoint, ToneCurve};
 use mirume_develop::{
-    AiSelection, BrushStrokes, ColorRange, EditRecipe, FacePart, FaceRegion, LinearGradient,
+    AiSelection, BrushStrokes, ColorRange, EditRecipe, FacePart, FaceRegion, Histogram, LinearGradient,
     LuminanceRange, MaskComponent, MaskComponentMode, MaskLayer, MaskShape, NormalizedPoint, RadialFalloff,
     RadialGradient, Retouch, RetouchMode, SwiftMask,
 };
@@ -47,7 +47,7 @@ use crate::inspector_tabs::{self, EditDelta};
 #[cfg(test)]
 use crate::state::CurveChannel;
 use crate::state::{
-    Action, AiMaskRequestKind, CopyEntry, EditMode, Frame, InspectorFace, Output, OverlayTool,
+    Action, AiMaskRequestKind, CopyEntry, EditMode, Frame, InspectorFace, MaskPreviewMode, Output, OverlayTool,
     SnapshotEntry, WindowUi,
 };
 use crate::theme::{Palette, semibold};
@@ -143,6 +143,9 @@ pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
 
 fn show_inspector_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, panel_rect: Rect) {
     let p = f.palette;
+    // Flush any unsaved NoteEditor draft for the previously selected item BEFORE switching selection!
+    sync_or_flush_notes_for_selection(ui.ctx(), st, f, out);
+
     // Crisp 1 px left hairline matching macOS split view divider.
     ui.painter().vline(panel_rect.min.x + 0.5, panel_rect.y_range(), Stroke::new(1.0, p.hairline));
 
@@ -793,6 +796,160 @@ fn show_single_item_info(
     show_virtual_copies_section(ui, f, out);
 }
 
+fn notes_baseline_id() -> egui::Id {
+    egui::Id::unique("inspector-notes-loaded-baseline")
+}
+
+/// Safely synchronizes `st.notes_item_key` and `st.notes_draft` with the active selection,
+/// emitting [`Action::SaveNoteForItem`] for the previous item whenever an unsaved draft exists
+/// **before** overwriting `st.notes_draft` with the newly selected item's note.
+pub fn sync_or_flush_notes_for_selection(
+    ctx: &egui::Context,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+) {
+    let baseline_id = notes_baseline_id();
+    let current_single_key: Option<i64> = if f.selected_count <= 1 {
+        f.selected_item.map(|it| it.key)
+    } else {
+        None
+    };
+
+    if st.notes_item_key != current_single_key {
+        if let Some(prev_key) = st.notes_item_key {
+            let stored: Option<(i64, String)> = ctx.data(|d| d.get_temp(baseline_id));
+            let was_dirty = match stored {
+                Some((k, ref base)) if k == prev_key => st.notes_draft != *base,
+                _ => st.notes_expanded || !st.notes_draft.is_empty(),
+            };
+            if was_dirty {
+                out.actions.push(Action::SaveNoteForItem {
+                    item_key: prev_key,
+                    text: st.notes_draft.clone(),
+                });
+            }
+        }
+
+        if let Some(new_key) = current_single_key {
+            let loaded = f.selected_note.unwrap_or("").to_owned();
+            st.notes_item_key = Some(new_key);
+            st.notes_draft = loaded.clone();
+            st.notes_expanded = !loaded.is_empty();
+            ctx.data_mut(|d| d.insert_temp(baseline_id, (new_key, loaded)));
+        } else {
+            st.notes_item_key = None;
+            st.notes_draft.clear();
+            st.notes_expanded = false;
+            ctx.data_mut(|d| d.remove_temp::<(i64, String)>(baseline_id));
+        }
+    } else if let Some(cur_key) = current_single_key {
+        let has_baseline = ctx
+            .data(|d| d.get_temp::<(i64, String)>(baseline_id))
+            .is_some_and(|(k, _)| k == cur_key);
+        if !has_baseline {
+            let persisted = f.selected_note.unwrap_or("").to_owned();
+            ctx.data_mut(|d| d.insert_temp(baseline_id, (cur_key, persisted)));
+        }
+    }
+}
+
+fn render_basic_markdown_note(ui: &mut Ui, p: &Palette, text: &str) {
+    if text.trim().is_empty() {
+        ui.label(RichText::new("Nothing to preview").size(11.5).color(p.tertiary));
+        return;
+    }
+    ui.spacing_mut().item_spacing.y = 3.0;
+    for raw_line in text.lines() {
+        let trimmed_end = raw_line.trim_end();
+        if trimmed_end.trim().is_empty() {
+            ui.add_space(3.0);
+            continue;
+        }
+        let trimmed_start = trimmed_end.trim_start();
+        let (prefix, content, base_size, force_bold) = if let Some(h1) = trimmed_start.strip_prefix("# ") {
+            ("", h1, 14.0, true)
+        } else if let Some(h2) = trimmed_start.strip_prefix("## ") {
+            ("", h2, 13.0, true)
+        } else if let Some(h3) = trimmed_start.strip_prefix("### ") {
+            ("", h3, 12.2, true)
+        } else if let Some(b) = trimmed_start.strip_prefix("- ").or_else(|| trimmed_start.strip_prefix("* ")) {
+            ("• ", b, 12.0, false)
+        } else {
+            ("", trimmed_end, 12.0, false)
+        };
+
+        let mut job = egui::text::LayoutJob::default();
+        if !prefix.is_empty() {
+            job.append(
+                prefix,
+                0.0,
+                egui::text::TextFormat {
+                    font_id: FontId::new(base_size, semibold()),
+                    color: p.accent,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Parse inline `**bold**` spans cleanly
+        let mut rest = content;
+        while let Some(open_idx) = rest.find("**") {
+            let before = &rest[..open_idx];
+            if !before.is_empty() {
+                job.append(
+                    before,
+                    0.0,
+                    egui::text::TextFormat {
+                        font_id: FontId::new(
+                            base_size,
+                            if force_bold { semibold() } else { FontFamily::Proportional },
+                        ),
+                        color: p.text,
+                        ..Default::default()
+                    },
+                );
+            }
+            let after_open = &rest[open_idx + 2..];
+            if let Some(close_idx) = after_open.find("**") {
+                let bold_span = &after_open[..close_idx];
+                if !bold_span.is_empty() {
+                    job.append(
+                        bold_span,
+                        0.0,
+                        egui::text::TextFormat {
+                            font_id: FontId::new(base_size, semibold()),
+                            color: p.text,
+                            ..Default::default()
+                        },
+                    );
+                }
+                rest = &after_open[close_idx + 2..];
+            } else {
+                // Unmatched `**`: emit remainder literally
+                rest = &rest[open_idx..];
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            job.append(
+                rest,
+                0.0,
+                egui::text::TextFormat {
+                    font_id: FontId::new(
+                        base_size,
+                        if force_bold { semibold() } else { FontFamily::Proportional },
+                    ),
+                    color: p.text,
+                    ..Default::default()
+                },
+            );
+        }
+
+        ui.add(egui::Label::new(job).wrap());
+    }
+}
+
 fn show_notes_section(
     ui: &mut Ui,
     st: &mut WindowUi,
@@ -801,11 +958,7 @@ fn show_notes_section(
     out: &mut Output,
 ) {
     let p = f.palette;
-    if st.notes_item_key != Some(item.key) {
-        st.notes_item_key = Some(item.key);
-        st.notes_draft = f.selected_note.unwrap_or("").to_owned();
-        st.notes_expanded = !st.notes_draft.is_empty();
-    }
+    sync_or_flush_notes_for_selection(ui.ctx(), st, f, out);
 
     let persisted = f.selected_note.unwrap_or("");
     let dirty = st.notes_draft != persisted;
@@ -815,58 +968,89 @@ fn show_notes_section(
         ui.add_space(2.0);
         if compact_action_button(ui, p, Some(Icon::Plus), &f.tr.t("inspector-add-note"), false).clicked() {
             st.notes_expanded = true;
+            st.notes_preview_markdown = false;
         }
         ui.add_space(6.0);
         return;
     }
 
     let badge = if dirty { Some("•") } else { None };
+    let baseline_id = notes_baseline_id();
     widgets::collapsible_section(ui, p, "inspector-notes-sec", &f.tr.t("inspector-notes"), true, badge, |ui| {
-        let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
-        let bg_idx = ui.painter().add(Shape::Noop);
-        let stroke_idx = ui.painter().add(Shape::Noop);
-
-        let frame_out = egui::Frame::NONE
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut st.notes_draft)
-                        .id_salt(("inspector-notes-edit", item.key))
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .hint_text(RichText::new(f.tr.t("inspector-notes-hint")).size(12.0).color(p.tertiary))
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY),
-                )
-            });
-
-        let edit_resp = frame_out.inner;
-        let rect = frame_out.response.rect;
-        let radius = CornerRadius::same(6);
-        let stroke = if edit_resp.has_focus() {
-            Stroke::new(1.2, p.accent.gamma_multiply(0.85))
-        } else {
-            Stroke::new(1.0, p.hairline)
-        };
-        ui.painter().set(bg_idx, Shape::rect_filled(rect, radius, fill));
-        ui.painter()
-            .set(stroke_idx, Shape::rect_stroke(rect, radius, stroke, StrokeKind::Inside));
-
-        let is_dirty_now = st.notes_draft != persisted;
-        if edit_resp.lost_focus() {
-            if is_dirty_now {
-                out.actions.push(Action::SaveNote(st.notes_draft.clone()));
+        // Write | Preview Markdown toggle
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if diag_micro_pill(ui, p, "Write", !st.notes_preview_markdown).clicked() {
+                st.notes_preview_markdown = false;
             }
-            if st.notes_draft.trim().is_empty() {
-                st.notes_expanded = false;
+            if diag_micro_pill(ui, p, "Preview", st.notes_preview_markdown).clicked() {
+                st.notes_preview_markdown = true;
+            }
+        });
+        ui.add_space(4.0);
+
+        let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
+
+        if st.notes_preview_markdown {
+            egui::Frame::NONE
+                .fill(fill)
+                .stroke(Stroke::new(1.0, p.hairline))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    render_basic_markdown_note(ui, p, &st.notes_draft);
+                });
+        } else {
+            let bg_idx = ui.painter().add(Shape::Noop);
+            let stroke_idx = ui.painter().add(Shape::Noop);
+
+            let frame_out = egui::Frame::NONE
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut st.notes_draft)
+                            .id_salt(("inspector-notes-edit", item.key))
+                            .frame(egui::Frame::NONE)
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .hint_text(RichText::new(f.tr.t("inspector-notes-hint")).size(12.0).color(p.tertiary))
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    )
+                });
+
+            let edit_resp = frame_out.inner;
+            let rect = frame_out.response.rect;
+            let radius = CornerRadius::same(6);
+            let stroke = if edit_resp.has_focus() {
+                Stroke::new(1.2, p.accent.gamma_multiply(0.85))
+            } else {
+                Stroke::new(1.0, p.hairline)
+            };
+            ui.painter().set(bg_idx, Shape::rect_filled(rect, radius, fill));
+            ui.painter()
+                .set(stroke_idx, Shape::rect_stroke(rect, radius, stroke, StrokeKind::Inside));
+
+            let is_dirty_now = st.notes_draft != persisted;
+            if edit_resp.lost_focus() {
+                if is_dirty_now {
+                    out.actions.push(Action::SaveNote(st.notes_draft.clone()));
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(baseline_id, (item.key, st.notes_draft.clone())));
+                }
+                if st.notes_draft.trim().is_empty() {
+                    st.notes_expanded = false;
+                }
             }
         }
 
-        if is_dirty_now {
+        if st.notes_draft != persisted {
             ui.add_space(4.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if compact_action_button(ui, p, None, &f.tr.t("inspector-save"), true).clicked() {
                     out.actions.push(Action::SaveNote(st.notes_draft.clone()));
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(baseline_id, (item.key, st.notes_draft.clone())));
                 }
             });
         }
@@ -1268,6 +1452,359 @@ fn paint_full_hairline(ui: &mut Ui, p: &Palette, x_range: egui::Rangef) {
 
 // ---- Pinned Overview: Histogram + Navigator Side by Side -------------------------
 
+const ZONE_ROMAN: [&str; 11] = ["0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
+
+fn smooth_hist_bins(raw: &[u32; 256]) -> [f32; 256] {
+    let mut out = [0.0f32; 256];
+    out[0] = raw[0] as f32 * 0.75 + raw[1] as f32 * 0.25;
+    for i in 1..255 {
+        out[i] = raw[i - 1] as f32 * 0.25 + raw[i] as f32 * 0.50 + raw[i + 1] as f32 * 0.25;
+    }
+    out[255] = raw[254] as f32 * 0.25 + raw[255] as f32 * 0.75;
+    out
+}
+
+/// Computes the `sqrt`-normalized peak denominator for [`Histogram`], strictly excluding
+/// extreme clipping bins `0` and `255` (`1..=254`) so clipped highlights or crushed shadows
+/// never squash midtone curves flat. Falls back to `0..=255` only if all interior bins are zero.
+pub fn histogram_interior_sqrt_peak(hist: &Histogram) -> f32 {
+    let interior_max = (1..=254)
+        .map(|i| hist.r[i].max(hist.g[i]).max(hist.b[i]).max(hist.luma[i]) as f32)
+        .fold(0.0f32, f32::max);
+    let raw_peak = if interior_max > 0.0 {
+        interior_max
+    } else {
+        (0..256)
+            .map(|i| hist.r[i].max(hist.g[i]).max(hist.b[i]).max(hist.luma[i]) as f32)
+            .fold(0.0f32, f32::max)
+    };
+    raw_peak.max(0.0).sqrt()
+}
+
+fn paint_sqrt_histogram_channel(
+    painter: &egui::Painter,
+    plot: Rect,
+    bins: &[f32; 256],
+    sqrt_peak: f32,
+    fill: Color32,
+    stroke: Color32,
+) {
+    if sqrt_peak <= 0.0 {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    let mut crest = Vec::with_capacity(256);
+    let w = plot.width().max(1.0);
+    let h = plot.height().max(1.0);
+    let base_y = plot.bottom();
+
+    for (i, &v) in bins.iter().enumerate() {
+        let t = i as f32 / 255.0;
+        let x = plot.left() + t * w;
+        let norm = (v.max(0.0).sqrt() / sqrt_peak).clamp(0.0, 1.0);
+        let y = base_y - norm * h;
+        crest.push(Pos2::new(x, y));
+        mesh.vertices.push(Vertex { pos: Pos2::new(x, y), uv: egui::epaint::WHITE_UV, color: fill });
+        mesh.vertices.push(Vertex { pos: Pos2::new(x, base_y), uv: egui::epaint::WHITE_UV, color: fill });
+    }
+    for i in 0..255u32 {
+        let a = i * 2;
+        mesh.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+    }
+    painter.add(Shape::mesh(mesh));
+    painter.add(Shape::Path(PathShape::line(crest, Stroke::new(1.1, stroke))));
+}
+
+/// Inspector RGB + Luma histogram with `sqrt` normalization excluding bins `0` and `255`,
+/// clickable top-left shadow & top-right highlight clipping warning triangles, and live
+/// `st.extra.pointer_rgb_zone` vertical markers + `R / G / B % · Zone` readout.
+fn show_inspector_histogram(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &mut WindowUi,
+    hist: Option<&Histogram>,
+    height: f32,
+    out: &mut Output,
+) {
+    let h = height.max(48.0);
+    let w = ui.available_width().max(80.0);
+    let (rect, outer_resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+
+    // Clickable top-left shadow & top-right highlight clipping triangles
+    let tri_hit = Vec2::splat(16.0);
+    let left_tri_rect = Rect::from_min_size(rect.left_top(), tri_hit);
+    let right_tri_rect = Rect::from_min_size(Pos2::new(rect.right() - tri_hit.x, rect.top()), tri_hit);
+    let left_resp = ui
+        .interact(left_tri_rect, outer_resp.id.with("shadow-clip-tri"), Sense::click())
+        .on_hover_text("Shadow Clipping Warning (W)");
+    let right_resp = ui
+        .interact(right_tri_rect, outer_resp.id.with("highlight-clip-tri"), Sense::click())
+        .on_hover_text("Highlight Clipping Warning (W)");
+    if left_resp.clicked() || right_resp.clicked() {
+        st.diagnostics.clipping_warnings = !st.diagnostics.clipping_warnings;
+        out.actions.push(Action::SetDiagnostics(st.diagnostics));
+    }
+
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let painter = ui.painter();
+    let radius = CornerRadius::same(6);
+    let bg = if p.dark { Color32::from_rgb(0x13, 0x13, 0x15) } else { Color32::from_rgb(0x1c, 0x1c, 0x1f) };
+    painter.rect_filled(rect, radius, bg);
+
+    let plot = rect.shrink2(Vec2::new(4.0, 5.0));
+
+    // Vertical quartile guide lines at 25%, 50%, 75%
+    let guide_stroke = Stroke::new(1.0, Color32::from_white_alpha(18));
+    for frac in [0.25f32, 0.50, 0.75] {
+        let gx = plot.left() + plot.width() * frac;
+        painter.line_segment([Pos2::new(gx, rect.top() + 2.0), Pos2::new(gx, rect.bottom() - 2.0)], guide_stroke);
+    }
+
+    let mut shadow_clip = false;
+    let mut highlight_clip = false;
+
+    if let Some(hist) = hist {
+        let r = smooth_hist_bins(&hist.r);
+        let g = smooth_hist_bins(&hist.g);
+        let b = smooth_hist_bins(&hist.b);
+        let luma = smooth_hist_bins(&hist.luma);
+
+        // Interior sqrt peak (excluding bins 0 and 255 from denominator!)
+        let interior_smoothed_max = (1..=254)
+            .map(|i| r[i].max(g[i]).max(b[i]).max(luma[i]))
+            .fold(0.0f32, f32::max);
+        let sqrt_peak = if interior_smoothed_max > 0.0 {
+            interior_smoothed_max.sqrt()
+        } else {
+            histogram_interior_sqrt_peak(hist)
+        };
+
+        if sqrt_peak > 0.0 {
+            paint_sqrt_histogram_channel(
+                painter,
+                plot,
+                &r,
+                sqrt_peak,
+                Color32::from_rgba_unmultiplied(235, 66, 61, 108),
+                Color32::from_rgba_unmultiplied(245, 96, 90, 210),
+            );
+            paint_sqrt_histogram_channel(
+                painter,
+                plot,
+                &g,
+                sqrt_peak,
+                Color32::from_rgba_unmultiplied(61, 198, 98, 108),
+                Color32::from_rgba_unmultiplied(96, 224, 130, 210),
+            );
+            paint_sqrt_histogram_channel(
+                painter,
+                plot,
+                &b,
+                sqrt_peak,
+                Color32::from_rgba_unmultiplied(64, 146, 248, 114),
+                Color32::from_rgba_unmultiplied(104, 174, 255, 215),
+            );
+            paint_sqrt_histogram_channel(
+                painter,
+                plot,
+                &luma,
+                sqrt_peak,
+                Color32::from_rgba_unmultiplied(235, 235, 242, 58),
+                Color32::from_rgba_unmultiplied(245, 245, 250, 185),
+            );
+        }
+
+        let total: u64 = hist.luma.iter().map(|&v| u64::from(v)).sum();
+        if total > 0 {
+            let threshold = ((total as f64) * 0.002).max(1.0);
+            shadow_clip = (hist.r[0].max(hist.g[0]).max(hist.b[0]).max(hist.luma[0]) as f64) >= threshold;
+            highlight_clip =
+                (hist.r[255].max(hist.g[255]).max(hist.b[255]).max(hist.luma[255]) as f64) >= threshold;
+        }
+    } else {
+        painter.line_segment(
+            [Pos2::new(plot.left(), plot.bottom() - 1.0), Pos2::new(plot.right(), plot.bottom() - 1.0)],
+            Stroke::new(1.0, Color32::from_white_alpha(26)),
+        );
+    }
+
+    // Live hovered photo RGB markers & compact overlaid readout when hovering photo canvas
+    if let Some(([pr, pg, pb], pzone)) = st.extra.pointer_rgb_zone {
+        for (val, col) in [
+            (pr, Color32::from_rgba_unmultiplied(255, 96, 90, 175)),
+            (pg, Color32::from_rgba_unmultiplied(96, 230, 132, 175)),
+            (pb, Color32::from_rgba_unmultiplied(104, 178, 255, 175)),
+        ] {
+            let x = plot.left() + val.clamp(0.0, 1.0) * plot.width();
+            painter.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())], Stroke::new(1.0, col));
+        }
+
+        let r_pct = (pr.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let g_pct = (pg.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let b_pct = (pb.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let z_lbl = ZONE_ROMAN[usize::from(pzone.min(10))];
+        let badge_txt = if rect.width() >= 152.0 {
+            format!("R {r_pct}% G {g_pct}% B {b_pct}% · Z{z_lbl}")
+        } else {
+            format!("{r_pct}/{g_pct}/{b_pct}% Z{z_lbl}")
+        };
+        let fg = Color32::from_rgb(0xf2, 0xf2, 0xf6);
+        let galley = painter.layout_no_wrap(badge_txt, FontId::new(9.5, FontFamily::Monospace), fg);
+        let bw = (galley.size().x + 8.0).min(rect.width() - 6.0);
+        let bh = galley.size().y + 3.0;
+        let badge_rect = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - bh * 0.5 - 3.0), Vec2::new(bw, bh));
+        painter.rect_filled(badge_rect, CornerRadius::same(3), Color32::from_black_alpha(178));
+        painter.galley(
+            Pos2::new(badge_rect.center().x - galley.size().x * 0.5, badge_rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+
+    // Paint top-left shadow clipping & top-right highlight clipping indicator triangles
+    let warn_on = st.diagnostics.clipping_warnings;
+    let s_pts = vec![
+        Pos2::new(rect.left() + 3.5, rect.top() + 3.5),
+        Pos2::new(rect.left() + 12.5, rect.top() + 3.5),
+        Pos2::new(rect.left() + 3.5, rect.top() + 12.5),
+    ];
+    let s_fill = if shadow_clip {
+        Color32::from_rgb(0x4d, 0xa3, 0xff)
+    } else if warn_on || left_resp.hovered() {
+        Color32::from_white_alpha(86)
+    } else {
+        Color32::from_white_alpha(34)
+    };
+    let s_stroke = if warn_on {
+        Stroke::new(1.1, Color32::WHITE)
+    } else {
+        Stroke::NONE
+    };
+    painter.add(Shape::convex_polygon(s_pts, s_fill, s_stroke));
+
+    let h_pts = vec![
+        Pos2::new(rect.right() - 3.5, rect.top() + 3.5),
+        Pos2::new(rect.right() - 12.5, rect.top() + 3.5),
+        Pos2::new(rect.right() - 3.5, rect.top() + 12.5),
+    ];
+    let h_fill = if highlight_clip {
+        Color32::from_rgb(0xff, 0x58, 0x4d)
+    } else if warn_on || right_resp.hovered() {
+        Color32::from_white_alpha(86)
+    } else {
+        Color32::from_white_alpha(34)
+    };
+    let h_stroke = if warn_on {
+        Stroke::new(1.1, Color32::WHITE)
+    } else {
+        Stroke::NONE
+    };
+    painter.add(Shape::convex_polygon(h_pts, h_fill, h_stroke));
+
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+}
+
+/// 11-Zone Ansel Adams strip (`0`, `I`..`X`) supporting multi-zone click toggle,
+/// `Shift`-click range selection via `st.diagnostics.toggle_zone(z, shift)`, and right-click clear.
+fn show_multi_zone_strip(ui: &mut Ui, p: &Palette, st: &mut WindowUi, out: &mut Output) {
+    const ZONE_TIPS: [&str; 11] = [
+        "Zone 0 (Pure Black) · Click toggle, Shift-click range, Right-click clear",
+        "Zone I · Click toggle, Shift-click range, Right-click clear",
+        "Zone II · Click toggle, Shift-click range, Right-click clear",
+        "Zone III · Click toggle, Shift-click range, Right-click clear",
+        "Zone IV · Click toggle, Shift-click range, Right-click clear",
+        "Zone V (Middle Grey) · Click toggle, Shift-click range, Right-click clear",
+        "Zone VI · Click toggle, Shift-click range, Right-click clear",
+        "Zone VII · Click toggle, Shift-click range, Right-click clear",
+        "Zone VIII · Click toggle, Shift-click range, Right-click clear",
+        "Zone IX · Click toggle, Shift-click range, Right-click clear",
+        "Zone X (Pure White) · Click toggle, Shift-click range, Right-click clear",
+    ];
+    let h = 15.0;
+    let w = ui.available_width().max(80.0);
+    let gap = 2.5f32;
+    let (rect, outer_resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let chip_w = ((rect.width() - gap * 10.0) / 11.0).max(4.0);
+    let shift_held = ui.input(|i| i.modifiers.shift);
+    let pointer_zone = st.extra.pointer_rgb_zone.map(|(_, z)| z).or(st.diagnostics.hovered_zone);
+
+    for (i, (&short, &tip)) in ZONE_ROMAN.iter().zip(ZONE_TIPS.iter()).enumerate() {
+        let z = i as u8;
+        let x0 = rect.left() + (i as f32) * (chip_w + gap);
+        let x1 = if i == 10 { rect.right() } else { (x0 + chip_w).min(rect.right()) };
+        let chip = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
+        let resp = ui
+            .interact(chip, outer_resp.id.with(("multi-zone-chip", i)), Sense::click())
+            .on_hover_text(tip);
+
+        if resp.clicked() {
+            st.diagnostics.toggle_zone(z, shift_held);
+            out.actions.push(Action::SetDiagnostics(st.diagnostics));
+        } else if resp.secondary_clicked() && st.diagnostics.effective_zones_mask() != 0 {
+            st.diagnostics.clear_zones();
+            out.actions.push(Action::SetDiagnostics(st.diagnostics));
+        }
+
+        if ui.is_rect_visible(chip) {
+            let painter = ui.painter();
+            let active = st.diagnostics.is_zone_active(z);
+            let hovered = resp.hovered() || pointer_zone == Some(z);
+            let luma = (((z as f32 + 0.5) / 11.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+            let fill = Color32::from_gray(luma);
+            let r = CornerRadius::same(3);
+            painter.rect_filled(chip, r, fill);
+
+            if active {
+                painter.rect_stroke(chip.expand(0.6), r, Stroke::new(1.6, p.accent), StrokeKind::Outside);
+            } else if hovered {
+                painter.rect_stroke(chip, r, Stroke::new(1.2, Color32::WHITE), StrokeKind::Inside);
+            } else {
+                painter.rect_stroke(chip, r, Stroke::new(1.0, p.hairline), StrokeKind::Inside);
+            }
+
+            if chip.width() >= 9.0 && (active || hovered || i == 0 || i == 5 || i == 10) {
+                let text_col = if luma > 135 {
+                    Color32::from_rgb(0x16, 0x16, 0x18)
+                } else {
+                    Color32::from_rgb(0xf2, 0xf2, 0xf6)
+                };
+                painter.text(
+                    chip.center(),
+                    Align2::CENTER_CENTER,
+                    short,
+                    FontId::new(8.0, if active { semibold() } else { FontFamily::Monospace }),
+                    text_col,
+                );
+            }
+        }
+    }
+}
+
+fn format_active_zones_summary(mask: u16) -> String {
+    let active: Vec<u8> = (0..=10u8).filter(|&z| (mask & (1u16 << z)) != 0).collect();
+    match active.as_slice() {
+        [] => String::new(),
+        [single] => format!("Zone {} · Clear", ZONE_ROMAN[usize::from(*single)]),
+        many => {
+            let first = many[0];
+            let last = *many.last().unwrap_or(&first);
+            let contiguous = usize::from(last - first) + 1 == many.len();
+            if contiguous {
+                format!(
+                    "Zones {}–{} · Clear",
+                    ZONE_ROMAN[usize::from(first)],
+                    ZONE_ROMAN[usize::from(last)]
+                )
+            } else {
+                format!("{} Zones · Clear", many.len())
+            }
+        }
+    }
+}
+
 fn show_overview_section(
     ui: &mut Ui,
     p: &Palette,
@@ -1319,47 +1856,64 @@ fn show_overview_section(
             );
 
             ui.scope_builder(UiBuilder::new().max_rect(left_col), |ui| {
-                widgets::histogram_widget(ui, p, f.histogram.map(|h| h.as_ref()), OVERVIEW_CANVAS_H);
+                show_inspector_histogram(ui, p, st, f.histogram.map(|h| h.as_ref()), OVERVIEW_CANVAS_H, out);
                 ui.add_space(4.0);
-                if let Some(next_zone) =
-                    widgets::interactive_zone_strip(ui, p, st.diagnostics.active_zone, st.diagnostics.hovered_zone)
-                {
-                    st.diagnostics.active_zone = next_zone;
-                    out.actions.push(Action::SetDiagnostics(st.diagnostics));
-                }
+                show_multi_zone_strip(ui, p, st, out);
             });
             ui.scope_builder(UiBuilder::new().max_rect(right_col), |ui| {
-                show_navigator_canvas(ui, p, f, item, OVERVIEW_CANVAS_H, out);
+                show_navigator_canvas(ui, p, st, f, item, OVERVIEW_CANVAS_H, out);
                 ui.add_space(4.0);
                 show_navigator_controls(ui, p, st, f, OVERVIEW_NAV_CTRL_H, out);
             });
         }
         (true, false) => {
-            widgets::histogram_widget(ui, p, f.histogram.map(|h| h.as_ref()), OVERVIEW_CANVAS_H);
+            show_inspector_histogram(ui, p, st, f.histogram.map(|h| h.as_ref()), OVERVIEW_CANVAS_H, out);
             ui.add_space(4.0);
-            if let Some(next_zone) =
-                widgets::interactive_zone_strip(ui, p, st.diagnostics.active_zone, st.diagnostics.hovered_zone)
-            {
-                st.diagnostics.active_zone = next_zone;
-                out.actions.push(Action::SetDiagnostics(st.diagnostics));
-            }
+            show_multi_zone_strip(ui, p, st, out);
         }
         (false, true) => {
-            show_navigator_canvas(ui, p, f, item, OVERVIEW_CANVAS_H, out);
+            show_navigator_canvas(ui, p, st, f, item, OVERVIEW_CANVAS_H, out);
             ui.add_space(4.0);
             show_navigator_controls(ui, p, st, f, OVERVIEW_NAV_CTRL_H, out);
         }
         (false, false) => {}
     }
 
-    // Quick Diagnostic Pill Toggles: Focus Peaking (P), Clipping (W), 100% Loupe, Active Zone
+    // Live hovered pointer RGB % + Ansel Adams Zone readout line when hovering the photo
+    if let Some(([pr, pg, pb], pzone)) = st.extra.pointer_rgb_zone {
+        ui.add_space(3.0);
+        let r_pct = (pr.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let g_pct = (pg.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let b_pct = (pb.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let z_lbl = ZONE_ROMAN[usize::from(pzone.min(10))];
+        ui.label(
+            RichText::new(format!("R {r_pct}%  G {g_pct}%  B {b_pct}%  ·  Zone {z_lbl}"))
+                .font(FontId::new(10.0, FontFamily::Monospace))
+                .color(p.secondary),
+        );
+    }
+
+    // Quick Diagnostic Pill Toggles: Focus Peaking (P) + Strength Popover, Clipping (W), 100% Loupe, Active Zones Clear
     ui.add_space(5.0);
+    let mut peaking_gear_rect = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
         if diag_micro_pill(ui, p, "Peaking (P)", st.diagnostics.focus_peaking).clicked() {
             st.diagnostics.focus_peaking = !st.diagnostics.focus_peaking;
             out.actions.push(Action::SetDiagnostics(st.diagnostics));
         }
+        let gear_resp = diag_micro_pill(
+            ui,
+            p,
+            &format!("{}% ▾", st.diagnostics.focus_peaking_strength_pct.clamp(10, 100)),
+            st.focus_peaking_popover_open,
+        )
+        .on_hover_text("Focus Peaking Strength");
+        peaking_gear_rect = Some(gear_resp.rect);
+        if gear_resp.clicked() {
+            st.focus_peaking_popover_open = !st.focus_peaking_popover_open;
+        }
+
         if diag_micro_pill(ui, p, "Clipping (W)", st.diagnostics.clipping_warnings).clicked() {
             st.diagnostics.clipping_warnings = !st.diagnostics.clipping_warnings;
             out.actions.push(Action::SetDiagnostics(st.diagnostics));
@@ -1368,15 +1922,79 @@ fn show_overview_section(
             st.diagnostics.loupe_100 = !st.diagnostics.loupe_100;
             out.actions.push(Action::SetDiagnostics(st.diagnostics));
         }
-        if let Some(z) = st.diagnostics.active_zone {
-            const ROMAN: [&str; 11] = ["0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
-            let lbl = format!("Zone {} ×", ROMAN[usize::from(z.min(10))]);
-            if diag_micro_pill(ui, p, &lbl, true).clicked() {
-                st.diagnostics.active_zone = None;
+
+        let zones_mask = st.diagnostics.effective_zones_mask();
+        if zones_mask != 0 {
+            let lbl = format_active_zones_summary(zones_mask);
+            if diag_micro_pill(ui, p, &lbl, true)
+                .on_hover_text("Clear active Ansel Adams zone highlights")
+                .clicked()
+            {
+                st.diagnostics.clear_zones();
                 out.actions.push(Action::SetDiagnostics(st.diagnostics));
             }
         }
     });
+
+    // Focus Peaking Strength Popover (floating Area -> ZERO overview height shift!)
+    if st.focus_peaking_popover_open
+        && let Some(anchor) = peaking_gear_rect
+    {
+        let pop_w = 212.0f32;
+        let max_x = (ui.max_rect().right() - pop_w - 4.0).max(4.0);
+        let pop_pos = Pos2::new(anchor.left().min(max_x).max(4.0), anchor.bottom() + 4.0);
+        let area_resp = egui::Area::new(egui::Id::unique("inspector-focus-peaking-popover"))
+            .order(Order::Foreground)
+            .fixed_pos(pop_pos)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(opaque_inspector_bg(p))
+                    .stroke(Stroke::new(1.0, p.pill_stroke))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 16.0);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.horizontal(|ui| {
+                            let mut en = st.diagnostics.focus_peaking;
+                            if ui.checkbox(&mut en, "Focus Peaking (P)").changed() {
+                                st.diagnostics.focus_peaking = en;
+                                out.actions.push(Action::SetDiagnostics(st.diagnostics));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::chrome_icon_button(ui, p, Icon::Close, false, "Close").clicked() {
+                                    st.focus_peaking_popover_open = false;
+                                }
+                            });
+                        });
+                        let mut strength = f32::from(st.diagnostics.focus_peaking_strength_pct.clamp(10, 100));
+                        let r = widgets::precision_slider(
+                            ui,
+                            p,
+                            "diag-peaking-strength",
+                            "Strength",
+                            &mut strength,
+                            10.0..=100.0,
+                            50.0,
+                            0,
+                            "%",
+                        );
+                        if r.changed || r.stopped {
+                            st.diagnostics.focus_peaking_strength_pct = strength.round().clamp(10.0, 100.0) as u8;
+                            out.actions.push(Action::SetDiagnostics(st.diagnostics));
+                        }
+                    });
+            });
+
+        if ui.input(|i| i.key_pressed(Key::Escape))
+            || (ui.input(|i| i.pointer.any_pressed())
+                && ui
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|pos| !area_resp.response.rect.contains(pos) && !anchor.contains(pos)))
+        {
+            st.focus_peaking_popover_open = false;
+        }
+    }
 }
 
 fn diag_micro_pill(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> Response {
@@ -1477,6 +2095,7 @@ fn navigator_fitted_rect(inner: Rect, item: &SessionItem, thumb_size: Option<[u3
 fn show_navigator_canvas(
     ui: &mut Ui,
     p: &Palette,
+    st: &WindowUi,
     f: &Frame<'_>,
     item: &SessionItem,
     height: f32,
@@ -1488,7 +2107,16 @@ fn show_navigator_canvas(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), sense);
 
     let inner = rect.shrink(2.0);
-    let thumb_size = f.filmstrip_thumb_sizes.get(&item.key).copied();
+    // Prefer live edited preview texture when its `file_key` matches `item.key`!
+    let edited_match = st.extra.edited_preview_tex.filter(|(k, _, _)| *k == item.key);
+    let (nav_tex, thumb_size) = if let Some((_, tex_id, size)) = edited_match {
+        (Some(tex_id), Some(size))
+    } else {
+        (
+            f.filmstrip_thumbs.get(&item.key).copied(),
+            f.filmstrip_thumb_sizes.get(&item.key).copied(),
+        )
+    };
     let image_rect = navigator_fitted_rect(inner, item, thumb_size);
 
     // Click or drag anywhere inside the Navigator canvas pans the viewer to that normalized point.
@@ -1510,7 +2138,7 @@ fn show_navigator_canvas(
     let mat_bg = if p.dark { Color32::from_rgb(0x13, 0x13, 0x15) } else { Color32::from_rgb(0x1c, 0x1c, 0x1f) };
     painter.rect_filled(rect, radius, mat_bg);
 
-    if let Some(&tex_id) = f.filmstrip_thumbs.get(&item.key) {
+    if let Some(tex_id) = nav_tex {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         painter.add(Shape::Rect(
             RectShape::filled(image_rect, CornerRadius::same(2), Color32::WHITE).with_texture(tex_id, uv),
@@ -1860,6 +2488,38 @@ fn add_new_mask_layer(
     }
 }
 
+/// Returns true if `layer` already contains a single untouched component of `preset`'s shape
+/// (so clicking the quick-mask toolbar button toggles/activates its `OverlayTool` instead of
+/// creating duplicate empty layers!).
+fn layer_has_single_untouched_preset(layer: &MaskLayer, preset: NewLayerPreset) -> bool {
+    if layer.mask.components.len() != 1 {
+        return false;
+    }
+    let comp = &layer.mask.components[0];
+    if comp.is_inverted {
+        return false;
+    }
+    match preset {
+        NewLayerPreset::Brush => {
+            layer.retouch.is_none() && matches!(&comp.shape, MaskShape::Brush(b) if b.strokes.is_empty())
+        }
+        NewLayerPreset::Heal => {
+            layer.retouch.as_ref().is_some_and(|r| r.mode == RetouchMode::Heal)
+                && matches!(&comp.shape, MaskShape::Brush(b) if b.strokes.is_empty())
+        }
+        NewLayerPreset::Clone => {
+            layer.retouch.as_ref().is_some_and(|r| r.mode == RetouchMode::Clone)
+                && matches!(&comp.shape, MaskShape::Brush(b) if b.strokes.is_empty())
+        }
+        NewLayerPreset::Linear => layer.retouch.is_none() && comp.shape == NewLayerPreset::Linear.create_shape(),
+        NewLayerPreset::Radial => layer.retouch.is_none() && comp.shape == NewLayerPreset::Radial.create_shape(),
+        NewLayerPreset::ControlPoint => {
+            layer.retouch.is_none() && comp.shape == NewLayerPreset::ControlPoint.create_shape()
+        }
+        _ => false,
+    }
+}
+
 fn show_pinned_layers_panel(
     ui: &mut Ui,
     p: &Palette,
@@ -1931,15 +2591,45 @@ fn show_pinned_layers_panel(
             // 1. Quick Mask Tool Bar: Brush (B) | Linear | Radial | Control Pt | Heal (H) | Show Mask (M)
             show_layer_quick_tools(ui, p, st, recipe, delta, out);
 
-            // 2. Layers header line: "Layers" + 12-item "+" Add Layer menu + Duplicate + "-" Delete + M overlay
+            // 1b. Mask Overlay Mode Selector: Off | Red | Green | B&W (synced with st.show_mask_overlay)
+            show_mask_preview_mode_row(ui, p, st);
+
+            // 2. Layers header line: "Layers" + 12-item "+" Add Layer menu + Duplicate + ↑/↓ Reorder + "-" Delete
             show_layers_header_line(ui, p, st, f, recipe, delta, out);
 
             // 3. Unlimited Layers scrollable list (newest top-down + Image Layer at bottom)
-            show_layers_outline_box(ui, p, st, f, recipe, delta);
+            show_layers_outline_box(ui, p, st, f, recipe, delta, out);
 
-            // 4. Active layer Opacity, Feather, and Multi-Component Boolean Stack
+            // 4. Active layer Opacity, Feather, Retouch Heal/Clone, AI Select, and Multi-Component Boolean Stack
             show_active_layer_controls(ui, p, st, f, recipe, delta, out);
         });
+}
+
+fn show_mask_preview_mode_row(ui: &mut Ui, p: &Palette, st: &mut WindowUi) {
+    let effective = if st.mask_preview_mode != MaskPreviewMode::Off {
+        st.mask_preview_mode
+    } else if st.show_mask_overlay {
+        MaskPreviewMode::Red
+    } else {
+        MaskPreviewMode::Off
+    };
+    let mut mode = effective;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new("Overlay").size(10.5).color(p.secondary));
+        for (m, lbl) in [
+            (MaskPreviewMode::Off, "Off"),
+            (MaskPreviewMode::Red, "Red"),
+            (MaskPreviewMode::Green, "Green"),
+            (MaskPreviewMode::BlackAndWhite, "B&W"),
+        ] {
+            if diag_micro_pill(ui, p, lbl, mode == m).clicked() {
+                mode = m;
+                st.mask_preview_mode = m;
+                st.show_mask_overlay = m != MaskPreviewMode::Off;
+            }
+        }
+    });
 }
 
 fn show_layer_quick_tools(
@@ -1969,25 +2659,45 @@ fn show_layer_quick_tools(
         let resp = ui.interact(r, ui.make_persistent_id(("u-layer-tool", i)), Sense::click()).on_hover_text(tip);
         let active = st.overlay_tool == tool;
         if resp.clicked() {
-            add_new_mask_layer(preset, st, recipe, delta, out);
+            let existing_layers = recipe.effective_mask_layers();
+            let reuse_selected = st
+                .active_layer_idx
+                .and_then(|idx| existing_layers.get(idx))
+                .is_some_and(|layer| layer_has_single_untouched_preset(layer, preset));
+            if reuse_selected {
+                let next = if st.overlay_tool == tool { OverlayTool::None } else { tool };
+                st.overlay_tool = next;
+                st.active_component_idx = 0;
+                out.actions.push(Action::SetOverlayTool(next));
+            } else {
+                add_new_mask_layer(preset, st, recipe, delta, out);
+            }
         }
         if ui.is_rect_visible(r) {
             paint_flat_tool_button(ui.painter(), p, r, icon, active, resp.hovered(), true);
         }
     }
 
-    // Show Red Mask Overlay toggle (`M`)
+    // Show Mask Overlay toggle (`M`, synced with `st.mask_preview_mode`)
     let mx = row_rect.left() + (tools.len() as f32) * (btn_w + gap);
     let mr = Rect::from_min_size(Pos2::new(mx, row_rect.top()), Vec2::new((row_rect.right() - mx).max(22.0), h));
     let m_resp = ui
         .interact(mr, ui.make_persistent_id("u-layer-show-mask"), Sense::click())
-        .on_hover_text("Toggle Red Mask Overlay (M)");
+        .on_hover_text("Toggle Mask Overlay (M)");
+    let mask_visible = st.show_mask_overlay || st.mask_preview_mode != MaskPreviewMode::Off;
     if m_resp.clicked() {
-        st.show_mask_overlay = !st.show_mask_overlay;
+        if mask_visible {
+            st.mask_preview_mode = MaskPreviewMode::Off;
+            st.show_mask_overlay = false;
+        } else {
+            st.mask_preview_mode = MaskPreviewMode::Red;
+            st.show_mask_overlay = true;
+        }
     }
     if ui.is_rect_visible(mr) {
-        let icon = if st.show_mask_overlay { Icon::Eye } else { Icon::EyeOff };
-        paint_flat_tool_button(ui.painter(), p, mr, icon, st.show_mask_overlay, m_resp.hovered(), true);
+        let now_visible = st.show_mask_overlay || st.mask_preview_mode != MaskPreviewMode::Off;
+        let icon = if now_visible { Icon::Eye } else { Icon::EyeOff };
+        paint_flat_tool_button(ui.painter(), p, mr, icon, now_visible, m_resp.hovered(), true);
     }
 }
 
@@ -2124,6 +2834,43 @@ fn show_layers_header_line(
             }
         }
 
+        // Layer Reorder ↑ (move higher in stack) / ↓ (move lower in stack)
+        let layer_len = recipe.effective_mask_layers().len();
+        let can_move_up = st.active_layer_idx.is_some_and(|i| i + 1 < layer_len);
+        let can_move_down = st.active_layer_idx.is_some_and(|i| i > 0 && layer_len > 1);
+
+        let up_resp = micro_glyph_button(ui, p, "layers-up-btn", can_move_up, false, "Move Layer Up", |painter, rect, fg| {
+            paint_arrow_v_glyph(painter, Rect::from_center_size(rect.center(), Vec2::splat(10.5)), true, fg);
+        });
+        if can_move_up
+            && up_resp.clicked()
+            && let Some(idx) = st.active_layer_idx
+        {
+            let to = idx + 1;
+            let layers = ensure_mask_layers(recipe);
+            if to < layers.len() {
+                layers.swap(idx, to);
+            }
+            st.active_layer_idx = Some(to);
+            out.actions.push(Action::ReorderMaskLayer { from: idx, to });
+        }
+
+        let down_resp = micro_glyph_button(ui, p, "layers-down-btn", can_move_down, false, "Move Layer Down", |painter, rect, fg| {
+            paint_arrow_v_glyph(painter, Rect::from_center_size(rect.center(), Vec2::splat(10.5)), false, fg);
+        });
+        if can_move_down
+            && down_resp.clicked()
+            && let Some(idx) = st.active_layer_idx
+        {
+            let to = idx - 1;
+            let layers = ensure_mask_layers(recipe);
+            if idx < layers.len() {
+                layers.swap(idx, to);
+            }
+            st.active_layer_idx = Some(to);
+            out.actions.push(Action::ReorderMaskLayer { from: idx, to });
+        }
+
         // "-" Delete active layer button
         let del_tip = tr_or(f.tr, "edit-delete-layer", "Delete Layer");
         let del_resp = micro_glyph_button(ui, p, "layers-del-btn", has_active_layer, false, &del_tip, |painter, rect, fg| {
@@ -2200,6 +2947,7 @@ fn show_layers_outline_box(
     f: &Frame<'_>,
     recipe: &mut EditRecipe,
     delta: &mut EditDelta,
+    out: &mut Output,
 ) {
     let snapshot_layers = recipe.effective_mask_layers();
     let total_rows = snapshot_layers.len() + 1; // unlimited layers + Image Layer at bottom
@@ -2221,6 +2969,7 @@ fn show_layers_outline_box(
     let mut duplicate_idx: Option<usize> = None;
     let mut delete_idx: Option<usize> = None;
     let mut commit_rename: Option<(usize, String)> = None;
+    let mut reorder_op: Option<(usize, usize)> = None;
 
     let inner_rect = box_rect.shrink(3.0);
     ui.scope_builder(UiBuilder::new().max_rect(inner_rect), |ui| {
@@ -2348,6 +3097,7 @@ fn show_layers_outline_box(
                             st.renaming_layer_idx = None;
                         }
 
+                        let layer_len = snapshot_layers.len();
                         let mut ctx_menu = |ui: &mut Ui| {
                             if ui.button("Rename").clicked() {
                                 st.active_layer_idx = Some(idx);
@@ -2358,6 +3108,14 @@ fn show_layers_outline_box(
                             }
                             if ui.button("Duplicate").clicked() {
                                 duplicate_idx = Some(idx);
+                                ui.close();
+                            }
+                            if idx + 1 < layer_len && ui.button("Move Up ↑").clicked() {
+                                reorder_op = Some((idx, idx + 1));
+                                ui.close();
+                            }
+                            if idx > 0 && ui.button("Move Down ↓").clicked() {
+                                reorder_op = Some((idx, idx - 1));
                                 ui.close();
                             }
                             ui.separator();
@@ -2470,6 +3228,14 @@ fn show_layers_outline_box(
             delta.commit = true;
         }
     }
+    if let Some((from, to)) = reorder_op {
+        let layers = ensure_mask_layers(recipe);
+        if from < layers.len() && to < layers.len() {
+            layers.swap(from, to);
+        }
+        st.active_layer_idx = Some(to);
+        out.actions.push(Action::ReorderMaskLayer { from, to });
+    }
     if let Some(idx) = delete_idx {
         delete_layer_at(st, recipe, idx);
         delta.commit = true;
@@ -2505,6 +3271,31 @@ fn show_active_layer_controls(
     let Some(layer) = layers.get_mut(idx) else {
         return;
     };
+
+    // Retouch Layer Mode Toggle: Heal <-> Clone
+    let retouch_mode_opt = layer.retouch.as_ref().map(|r| r.mode);
+    if let Some(cur_retouch_mode) = retouch_mode_opt {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("Retouch Mode").size(10.5).color(p.secondary));
+            for (m, lbl, tool) in [
+                (RetouchMode::Heal, "Heal", OverlayTool::Heal),
+                (RetouchMode::Clone, "Clone", OverlayTool::Clone),
+            ] {
+                if diag_micro_pill(ui, p, lbl, cur_retouch_mode == m).clicked()
+                    && let Some(ref mut ret) = layer.retouch
+                {
+                    ret.mode = m;
+                    delta.commit = true;
+                    if matches!(st.overlay_tool, OverlayTool::Heal | OverlayTool::Clone) || cur_retouch_mode != m {
+                        st.overlay_tool = tool;
+                        out.actions.push(Action::SetOverlayTool(tool));
+                    }
+                }
+            }
+        });
+        ui.add_space(2.0);
+    }
 
     // Layer Opacity (0..=100%) & Overall Mask Feather (0..=100%)
     let mut opacity_pct = layer.opacity as f32;
@@ -2682,10 +3473,20 @@ fn show_active_layer_controls(
                 delta.record(r, false);
             }
             MaskShape::Brush(_) => {
+                let target_tool = match layer.retouch.as_ref().map(|r| r.mode) {
+                    Some(RetouchMode::Heal) => OverlayTool::Heal,
+                    Some(RetouchMode::Clone) => OverlayTool::Clone,
+                    None => OverlayTool::MaskBrush,
+                };
+                let paint_lbl = match target_tool {
+                    OverlayTool::Heal => "Heal (H)",
+                    OverlayTool::Clone => "Clone",
+                    _ => "Paint (B)",
+                };
                 ui.horizontal(|ui| {
-                    let brush_on = st.overlay_tool == OverlayTool::MaskBrush;
-                    if diag_micro_pill(ui, p, "Paint (B)", brush_on).clicked() {
-                        let next = if brush_on { OverlayTool::None } else { OverlayTool::MaskBrush };
+                    let brush_on = st.overlay_tool == target_tool;
+                    if diag_micro_pill(ui, p, paint_lbl, brush_on).clicked() {
+                        let next = if brush_on { OverlayTool::None } else { target_tool };
                         st.overlay_tool = next;
                         out.actions.push(Action::SetOverlayTool(next));
                     }
@@ -2704,6 +3505,59 @@ fn show_active_layer_controls(
                 let mut flow = st.brush_flow * 100.0;
                 let _ = widgets::precision_slider(ui, p, "brush-flow", "Flow", &mut flow, 5.0..=100.0, 80.0, 0, "%");
                 st.brush_flow = (flow / 100.0).clamp(0.05, 1.0);
+            }
+            MaskShape::Select(sel) => {
+                let ai_mode_id = ui.make_persistent_id(("ai-select-exclude-mode", idx, active_ci));
+                let mut exclude_mode: bool = ui.ctx().data(|d| d.get_temp(ai_mode_id)).unwrap_or(false);
+                let tool_on = st.overlay_tool == OverlayTool::MaskAiSelect;
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    if diag_micro_pill(ui, p, "+ Include", tool_on && !exclude_mode)
+                        .on_hover_text("Click subject points on the photo to include in AI mask")
+                        .clicked()
+                    {
+                        exclude_mode = false;
+                        st.brush_erase = false;
+                        ui.ctx().data_mut(|d| d.insert_temp(ai_mode_id, false));
+                        st.overlay_tool = OverlayTool::MaskAiSelect;
+                        out.actions.push(Action::SetOverlayTool(OverlayTool::MaskAiSelect));
+                    }
+                    if diag_micro_pill(ui, p, "- Exclude", tool_on && exclude_mode)
+                        .on_hover_text("⌥-Click or Right-click points on the photo to exclude from AI mask")
+                        .clicked()
+                    {
+                        exclude_mode = true;
+                        st.brush_erase = true;
+                        ui.ctx().data_mut(|d| d.insert_temp(ai_mode_id, true));
+                        st.overlay_tool = OverlayTool::MaskAiSelect;
+                        out.actions.push(Action::SetOverlayTool(OverlayTool::MaskAiSelect));
+                    }
+                    let has_pts = !sel.include.is_empty() || !sel.exclude.is_empty();
+                    ui.add_enabled_ui(has_pts, |ui| {
+                        if diag_micro_pill(ui, p, "Clear Points", false).clicked() {
+                            sel.include.clear();
+                            sel.exclude.clear();
+                            delta.commit = true;
+                            out.actions.push(Action::RequestAiMask {
+                                layer_idx: idx,
+                                kind: AiMaskRequestKind::Select {
+                                    positive: Vec::new(),
+                                    negative: Vec::new(),
+                                },
+                            });
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} +Include · {} −Exclude pins",
+                        sel.include.len(),
+                        sel.exclude.len()
+                    ))
+                    .size(10.0)
+                    .color(p.tertiary),
+                );
             }
             _ => {}
         }
@@ -3252,12 +4106,7 @@ fn show_pinned_history_footer(
                                 ui.set_min_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 for snap in f.selected_snapshots.iter().rev() {
-                                    let (clicked, deleted) = show_pinned_snapshot_row(ui, p, snap);
-                                    if deleted {
-                                        out.actions.push(Action::DeleteSnapshot(snap.id.clone()));
-                                    } else if clicked {
-                                        out.actions.push(Action::ApplySnapshot(snap.id.clone()));
-                                    }
+                                    show_pinned_snapshot_row(ui, p, st, snap, out);
                                 }
                             });
                     }
@@ -3351,9 +4200,7 @@ fn show_pinned_history_footer(
                                 for (idx, entry) in f.history_entries.iter().enumerate().rev() {
                                     let is_current = idx == f.history_cursor;
                                     let is_future = idx > f.history_cursor;
-                                    if show_pinned_history_row(ui, p, idx, entry, is_current, is_future) && !is_current {
-                                        out.actions.push(Action::DevelopJumpHistory(idx));
-                                    }
+                                    show_pinned_history_row(ui, p, idx, entry, is_current, is_future, out);
                                 }
                             });
                     }
@@ -3458,9 +4305,82 @@ fn show_pinned_empty_hint(ui: &mut Ui, p: &Palette, text: &str) {
     );
 }
 
-fn show_pinned_snapshot_row(ui: &mut Ui, p: &Palette, snap: &SnapshotEntry) -> (bool, bool) {
+fn show_pinned_snapshot_row(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &mut WindowUi,
+    snap: &SnapshotEntry,
+    out: &mut Output,
+) {
     let w = ui.available_width().max(60.0);
     let h = 20.0;
+    let rename_focus_id = egui::Id::unique("inspector-snapshot-rename-focus");
+
+    let is_renaming = st
+        .renaming_snapshot
+        .as_ref()
+        .is_some_and(|(id, _)| id == &snap.id);
+
+    if is_renaming {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        let edit_box = rect.shrink2(Vec2::new(2.0, 1.0));
+        let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
+        ui.painter().rect_filled(edit_box, CornerRadius::same(4), fill);
+        ui.painter().rect_stroke(
+            edit_box,
+            CornerRadius::same(4),
+            Stroke::new(1.1, p.accent.gamma_multiply(0.85)),
+            StrokeKind::Inside,
+        );
+
+        let mut draft = st
+            .renaming_snapshot
+            .as_ref()
+            .map_or_else(|| snap.name.clone(), |(_, d)| d.clone());
+        let edit_resp = ui
+            .scope_builder(
+                UiBuilder::new()
+                    .max_rect(edit_box.shrink2(Vec2::new(4.0, 0.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft)
+                            .id_salt(("snapshot-rename-input", snap.id.as_str()))
+                            .frame(egui::Frame::NONE)
+                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .desired_width(edit_box.width().max(24.0)),
+                    )
+                },
+            )
+            .inner;
+
+        if let Some((_, ref mut stored_draft)) = st.renaming_snapshot {
+            *stored_draft = draft.clone();
+        }
+
+        let need_focus: Option<String> = ui.ctx().data(|d| d.get_temp(rename_focus_id));
+        if need_focus.as_deref() == Some(snap.id.as_str()) {
+            edit_resp.request_focus();
+            ui.ctx().data_mut(|d| d.remove_temp::<String>(rename_focus_id));
+        } else {
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(Key::Escape));
+            if esc {
+                st.renaming_snapshot = None;
+            } else if enter || edit_resp.lost_focus() {
+                let trimmed = draft.trim().to_owned();
+                if !trimmed.is_empty() && trimmed != snap.name {
+                    out.actions.push(Action::RenameSnapshot {
+                        id: snap.id.clone(),
+                        name: trimmed,
+                    });
+                }
+                st.renaming_snapshot = None;
+            }
+        }
+        return;
+    }
+
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let row_id = ui.make_persistent_id(("pinned-snapshot-row", snap.id.as_str()));
 
@@ -3471,11 +4391,49 @@ fn show_pinned_snapshot_row(ui: &mut Ui, p: &Palette, snap: &SnapshotEntry) -> (
         }
     }
 
-    let del_rect = Rect::from_center_size(Pos2::new(rect.right() - 10.0, rect.center().y), Vec2::splat(15.0));
-    let del_resp = ui.interact(del_rect, row_id.with("del"), Sense::click());
-    let hovered = resp.hovered() || del_resp.hovered();
-    let deleted = del_resp.clicked();
-    let clicked = resp.clicked() && !deleted;
+    let del_rect = Rect::from_center_size(Pos2::new(rect.right() - 9.0, rect.center().y), Vec2::splat(15.0));
+    let ren_rect = Rect::from_center_size(Pos2::new(del_rect.left() - 9.0, rect.center().y), Vec2::splat(15.0));
+    let upd_rect = Rect::from_center_size(Pos2::new(ren_rect.left() - 9.0, rect.center().y), Vec2::splat(15.0));
+
+    let del_resp = ui.interact(del_rect, row_id.with("del"), Sense::click()).on_hover_text("Delete Snapshot");
+    let ren_resp = ui.interact(ren_rect, row_id.with("ren"), Sense::click()).on_hover_text("Rename Snapshot");
+    let upd_resp = ui
+        .interact(upd_rect, row_id.with("upd"), Sense::click())
+        .on_hover_text("Update with Current Edits");
+
+    let hovered = resp.hovered() || del_resp.hovered() || ren_resp.hovered() || upd_resp.hovered();
+
+    if del_resp.clicked() {
+        out.actions.push(Action::DeleteSnapshot(snap.id.clone()));
+    } else if ren_resp.clicked() || resp.double_clicked() {
+        st.renaming_snapshot = Some((snap.id.clone(), snap.name.clone()));
+        ui.ctx().data_mut(|d| d.insert_temp(rename_focus_id, snap.id.clone()));
+    } else if upd_resp.clicked() {
+        out.actions.push(Action::UpdateSnapshot(snap.id.clone()));
+    } else if resp.clicked() {
+        out.actions.push(Action::ApplySnapshot(snap.id.clone()));
+    }
+
+    resp.context_menu(|ui| {
+        if ui.button("Apply").clicked() {
+            out.actions.push(Action::ApplySnapshot(snap.id.clone()));
+            ui.close();
+        }
+        if ui.button("Update with Current Edits").clicked() {
+            out.actions.push(Action::UpdateSnapshot(snap.id.clone()));
+            ui.close();
+        }
+        if ui.button("Rename").clicked() {
+            st.renaming_snapshot = Some((snap.id.clone(), snap.name.clone()));
+            ui.ctx().data_mut(|d| d.insert_temp(rename_focus_id, snap.id.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Delete").clicked() {
+            out.actions.push(Action::DeleteSnapshot(snap.id.clone()));
+            ui.close();
+        }
+    });
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -3486,7 +4444,7 @@ fn show_pinned_snapshot_row(ui: &mut Ui, p: &Palette, snap: &SnapshotEntry) -> (
         icons::paint(painter, ic_rect, Icon::Pin, p.secondary);
 
         let text_x = rect.left() + 20.0;
-        let text_right = if hovered { del_rect.left() - 3.0 } else { rect.right() - 5.0 };
+        let text_right = if hovered { upd_rect.left() - 3.0 } else { rect.right() - 5.0 };
         let text_w = (text_right - text_x).max(0.0);
         if text_w > 4.0 {
             let fg = p.text.gamma_multiply(0.92);
@@ -3509,12 +4467,16 @@ fn show_pinned_snapshot_row(ui: &mut Ui, p: &Palette, snap: &SnapshotEntry) -> (
         }
 
         if hovered {
+            let upd_fg = if upd_resp.hovered() { p.accent } else { p.secondary };
+            icons::paint(painter, Rect::from_center_size(upd_rect.center(), Vec2::splat(9.5)), Icon::Reset, upd_fg);
+
+            let ren_fg = if ren_resp.hovered() { p.text } else { p.secondary };
+            paint_pencil_glyph(painter, Rect::from_center_size(ren_rect.center(), Vec2::splat(9.5)), ren_fg);
+
             let del_fg = if del_resp.hovered() { p.danger } else { p.secondary };
             icons::paint(painter, Rect::from_center_size(del_rect.center(), Vec2::splat(8.5)), Icon::Close, del_fg);
         }
     }
-
-    (clicked, deleted)
 }
 
 fn show_pinned_history_row(
@@ -3524,24 +4486,76 @@ fn show_pinned_history_row(
     entry: &str,
     is_current: bool,
     is_future: bool,
-) -> bool {
+    out: &mut Output,
+) {
     let w = ui.available_width().max(60.0);
     let h = 20.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    let _ = ui.make_persistent_id(("pinned-history-row", idx));
+    let row_id = ui.make_persistent_id(("pinned-history-row", idx));
+
+    let snap_btn_rect = Rect::from_center_size(Pos2::new(rect.right() - 10.0, rect.center().y), Vec2::splat(15.0));
+    let snap_btn_resp = ui
+        .interact(snap_btn_rect, row_id.with("snap-from-step"), Sense::click())
+        .on_hover_text("Snapshot from Step");
+    let hovered = resp.hovered() || snap_btn_resp.hovered();
+
+    let snap_name_for_step = || -> String {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            format!("Step #{}", idx + 1)
+        } else {
+            format!("{trimmed} (#{})", idx + 1)
+        }
+    };
+
+    if snap_btn_resp.clicked() {
+        out.actions.push(Action::CreateSnapshotFromHistory {
+            index: idx,
+            name: snap_name_for_step(),
+        });
+    } else if resp.clicked() && !is_current {
+        out.actions.push(Action::DevelopJumpHistory(idx));
+    }
+
+    resp.context_menu(|ui| {
+        if !is_current && ui.button("Jump to Step").clicked() {
+            out.actions.push(Action::DevelopJumpHistory(idx));
+            ui.close();
+        }
+        if ui.button("Snapshot from Step").clicked() {
+            out.actions.push(Action::CreateSnapshotFromHistory {
+                index: idx,
+                name: snap_name_for_step(),
+            });
+            ui.close();
+        }
+    });
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let radius = CornerRadius::same(4);
         if is_current {
             painter.rect_filled(rect, radius, p.accent.gamma_multiply(if p.dark { 0.24 } else { 0.16 }));
-        } else if resp.hovered() {
+        } else if hovered {
             painter.rect_filled(rect, radius, p.hover);
         }
 
+        let right_edge = if hovered {
+            let pin_fg = if snap_btn_resp.hovered() { p.accent } else { p.secondary };
+            icons::paint(
+                painter,
+                Rect::from_center_size(snap_btn_rect.center(), Vec2::splat(9.5)),
+                Icon::Pin,
+                pin_fg,
+            );
+            snap_btn_rect.left() - 3.0
+        } else {
+            rect.right() - 5.0
+        };
+
         let step_txt = format!("#{}", idx + 1);
         let step_galley = painter.layout_no_wrap(step_txt, FontId::new(10.0, FontFamily::Monospace), p.tertiary);
-        let step_x = rect.right() - step_galley.size().x - 5.0;
+        let step_x = right_edge - step_galley.size().x;
         painter.galley(Pos2::new(step_x, rect.center().y - step_galley.size().y * 0.5), step_galley, p.tertiary);
 
         let text_x = rect.left() + 6.0;
@@ -3569,8 +4583,6 @@ fn show_pinned_history_row(
             painter.galley(Pos2::new(text_x, rect.center().y - galley.size().y * 0.5), galley, fg);
         }
     }
-
-    resp.clicked()
 }
 
 // ============================================================================
@@ -3934,6 +4946,33 @@ fn paint_animated_chevron(painter: &egui::Painter, center: Pos2, openness: f32, 
     let rot = |dx: f32, dy: f32| Pos2::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c);
     let pts = vec![rot(-1.7, -3.0), rot(1.7, 0.0), rot(-1.7, 3.0)];
     painter.add(Shape::Path(PathShape::line(pts, Stroke::new(1.3, color))));
+}
+
+/// Crisp vertical arrow (`↑` when `up == true`, `↓` when `up == false`) for Layer Reorder.
+fn paint_arrow_v_glyph(painter: &egui::Painter, rect: Rect, up: bool, color: Color32) {
+    let s = rect.width().min(rect.height());
+    if s <= 0.5 {
+        return;
+    }
+    let c = rect.center();
+    let half_h = s * 0.36;
+    let wing = s * 0.26;
+    let sw = (s * 0.115).clamp(1.15, 1.5);
+    let stroke = Stroke::new(sw, color);
+    let top_y = c.y - half_h;
+    let bot_y = c.y + half_h;
+    painter.line_segment([Pos2::new(c.x, top_y), Pos2::new(c.x, bot_y)], stroke);
+    if up {
+        painter.add(Shape::Path(PathShape::line(
+            vec![Pos2::new(c.x - wing, top_y + wing), Pos2::new(c.x, top_y), Pos2::new(c.x + wing, top_y + wing)],
+            stroke,
+        )));
+    } else {
+        painter.add(Shape::Path(PathShape::line(
+            vec![Pos2::new(c.x - wing, bot_y - wing), Pos2::new(c.x, bot_y), Pos2::new(c.x + wing, bot_y - wing)],
+            stroke,
+        )));
+    }
 }
 
 /// Crisp horizontal minus glyph for Delete Layer.

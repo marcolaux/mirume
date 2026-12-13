@@ -20,8 +20,8 @@ use mirume_session::Item as SessionItem;
 
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, CompareChoice, ExportFormatChoice, ExportResizeChoice, FilmstripEdge, Frame, Output, SurroundBg,
-    TabHeader, TabKind, WindowUi,
+    Action, CompareChoice, ExportFormatChoice, ExportResizeChoice, FilmstripEdge, Frame, InspectorFace, Output,
+    OverlayTool, PaneContentKind, PasteToolGroup, SurroundBg, TabHeader, TabKind, WindowUi, WorkspaceNodeUi,
 };
 use crate::theme::{Palette, color_label_rgb, semibold};
 use crate::widgets;
@@ -32,12 +32,14 @@ pub const TAB_STRIP_HEIGHT: f32 = 29.0;
 /// Clearance height for the floating viewer bottom pill (used by bottom-left
 /// progress pill positioning in `chrome.rs`).
 pub const VIEWER_HUD_HEIGHT: f32 = 36.0;
+/// Generous 44 pt edge-peek dwell trigger band matching Swift `ViewerView.edgeBand`.
+pub const FILMSTRIP_PEEK_ZONE: f32 = 44.0;
 
 const FILMSTRIP_LEFT_MIN: f32 = 70.0;
 const FILMSTRIP_LEFT_MAX: f32 = 336.0;
 const FILMSTRIP_BOTTOM_MIN: f32 = 64.0;
 const FILMSTRIP_BOTTOM_MAX: f32 = 260.0;
-const EDGE_PEEK_ZONE: f32 = 16.0;
+const EDGE_PEEK_ZONE: f32 = FILMSTRIP_PEEK_ZONE;
 const PEEK_DWELL_SECS: f64 = 0.18;
 const PEEK_GRACE_SECS: f64 = 0.18;
 
@@ -45,6 +47,55 @@ const FLOATING_PILL_HEIGHT: f32 = 34.0;
 const FLOATING_PILL_BOTTOM_MARGIN: f32 = 14.0;
 const FOCUS_PILL_HEIGHT: f32 = 30.0;
 const CHROME_IDLE_SECS: f64 = 2.0;
+
+/// Returns `true` ONLY when this Viewer pane is actively linked to a sibling Grid pane
+/// (matching Swift `ViewerView.hidesFilmstripForLink`). Unlinked multi-pane Viewer panes
+/// and Focus Mode keep their filmstrip.
+fn is_viewer_linked_to_grid(rect: Rect, st: &WindowUi, f: &Frame<'_>, out: &Output) -> bool {
+    if st.focus_mode {
+        return false;
+    }
+    let leaves = crate::workspace_ui::collect_leaves(&st.extra.workspace_tree.root);
+    let leaf_is_grid = |pane_id: u64| -> bool {
+        leaves.iter().find(|l| l.pane_id == pane_id).is_some_and(|l| {
+            l.tabs
+                .iter()
+                .find(|t| t.id == l.active_tab_id)
+                .or_else(|| l.tabs.first())
+                .is_some_and(|t| t.kind == PaneContentKind::Grid)
+        })
+    };
+
+    if let Some(pane) = out.panes.iter().find(|p| {
+        p.kind == PaneContentKind::Viewer && (p.rect.center() - rect.center()).length() < 8.0
+    }) {
+        if !pane.linked {
+            return false;
+        }
+        if let Some(leaf) = leaves.iter().find(|l| l.pane_id == pane.pane_id)
+            && let Some(peer_id) = leaf.linked_peer
+        {
+            return leaf_is_grid(peer_id);
+        }
+        return out
+            .panes
+            .iter()
+            .any(|other| other.pane_id != pane.pane_id && other.kind == PaneContentKind::Grid && other.linked);
+    }
+
+    if matches!(st.extra.workspace_tree.root, WorkspaceNodeUi::Split { .. }) {
+        let focused_id = st.extra.workspace_tree.focused_pane_id;
+        if let Some(leaf) = leaves.iter().find(|l| l.pane_id == focused_id)
+            && let Some(peer_id) = leaf.linked_peer
+        {
+            return leaf_is_grid(peer_id);
+        }
+        return false;
+    }
+
+    // Legacy 2-pane `f.split_active` is always a Grid + linked Viewer pair.
+    f.split_active
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct FilmstripPeekTimer {
@@ -288,8 +339,12 @@ fn paint_tab_pill(
 pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) -> Rect {
     let p = f.palette;
     let now = Instant::now();
-    // Filmstrip is eligible in single-pane Viewer AND in Focus Mode (as an Edge-Peek overlay).
-    let eligible = !f.split_active && !f.items.is_empty();
+    let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
+    crate::theme::set_liquid_glass_active(ui.ctx(), glass_active);
+
+    // Filmstrip is eligible in single-pane Viewer, unlinked multi-pane Viewer panes,
+    // AND in Focus Mode (only hidden when actively linked to a sibling Grid pane).
+    let eligible = !is_viewer_linked_to_grid(rect, st, f, out) && !f.items.is_empty();
     let effective_pinned = st.filmstrip_pinned && !st.focus_mode;
 
     let left_max = (rect.width() - 120.0).clamp(FILMSTRIP_LEFT_MIN, FILMSTRIP_LEFT_MAX);
@@ -466,7 +521,9 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
             paint_floating_top_chrome(ui, photo_rect, st, left_fs_docked, chrome_alpha, p, f, out);
     }
 
-    // 4. Auto-hiding serene floating Bottom Pill (or minimal Focus pill).
+    // 4. Calm Still Canvas & Video Transport HUD:
+    // Only render the floating bottom transport pill on Video items (or minimal Focus pill in Focus Mode) —
+    // never float a big redundant bottom pill over still photos!
     let bottom_overlay_lift =
         if is_overlay && eligible && st.filmstrip_edge == FilmstripEdge::Bottom && slide_t > 0.01 {
             bottom_h * slide_t
@@ -476,7 +533,7 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
     if chrome_alpha > 0.01 && photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
         if st.focus_mode {
             overlay_blocked |= paint_floating_focus_pill(ui, photo_rect, st, chrome_alpha, p, f, out);
-        } else {
+        } else if f.video_playing.is_some() {
             overlay_blocked |=
                 paint_floating_bottom_pill(ui, photo_rect, bottom_overlay_lift, st, chrome_alpha, p, f, out);
         }
@@ -487,9 +544,9 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
         overlay_blocked |= paint_filmstrip(ui, fs_rect, rect, is_overlay, slide_t, st, f, out);
     }
 
-    // 6. Photo zoom / pan / double-click gestures ONLY when not hitting HUD or filmstrip.
+    // 6. Photo zoom / pan / single-click video play / double-click zoom gestures ONLY when not hitting HUD or filmstrip.
     if let Some(resp) = canvas_resp {
-        handle_photo_gestures(ui, photo_rect, &resp, overlay_blocked, out);
+        handle_photo_gestures(ui, photo_rect, &resp, overlay_blocked, st, f, out);
     }
 
     handle_viewer_shortcuts(ui, st, f, out);
@@ -598,10 +655,13 @@ fn paint_filmstrip(
             st.last_filmstrip_selected = f.selected_index;
         }
 
-        // Virtualized 4:3 filmstrip cards.
+        // Virtualized 4:3 filmstrip cards (preferring `edited_preview_tex` for the active edited item).
+        let edited_preview = st.extra.edited_preview_tex;
         match edge {
-            FilmstripEdge::Left => paint_filmstrip_vertical(ui, scroll_rect, p, f, selection_changed, out),
-            FilmstripEdge::Bottom => paint_filmstrip_horizontal(ui, scroll_rect, p, f, selection_changed, out),
+            FilmstripEdge::Left => paint_filmstrip_vertical(ui, scroll_rect, p, f, edited_preview, selection_changed, out),
+            FilmstripEdge::Bottom => {
+                paint_filmstrip_horizontal(ui, scroll_rect, p, f, edited_preview, selection_changed, out)
+            }
         }
 
         // Filmstrip Pin/Unpin & Edge-switch controls bar.
@@ -720,6 +780,7 @@ fn paint_filmstrip_vertical(
     rect: Rect,
     p: &Palette,
     f: &Frame<'_>,
+    edited_preview_tex: Option<(i64, egui::TextureId, [u32; 2])>,
     selection_changed: bool,
     out: &mut Output,
 ) {
@@ -753,7 +814,7 @@ fn paint_filmstrip_vertical(
                     let Some(item) = f.items.get(idx) else { break };
                     let y = content_rect.min.y + v_pad + (idx as f32) * stride;
                     let card_rect = Rect::from_min_size(Pos2::new(content_rect.min.x + h_pad, y), Vec2::new(card_w, card_h));
-                    paint_filmstrip_card(ui, p, card_rect, idx, item, f.selected_index == Some(idx), f, out);
+                    paint_filmstrip_card(ui, p, card_rect, idx, item, f.selected_index == Some(idx), edited_preview_tex, f, out);
                 }
             });
     });
@@ -764,6 +825,7 @@ fn paint_filmstrip_horizontal(
     rect: Rect,
     p: &Palette,
     f: &Frame<'_>,
+    edited_preview_tex: Option<(i64, egui::TextureId, [u32; 2])>,
     selection_changed: bool,
     out: &mut Output,
 ) {
@@ -813,7 +875,7 @@ fn paint_filmstrip_horizontal(
                     let Some(item) = f.items.get(idx) else { break };
                     let x = content_rect.min.x + h_pad + (idx as f32) * stride;
                     let card_rect = Rect::from_min_size(Pos2::new(x, content_rect.min.y + v_pad), Vec2::new(card_w, card_h));
-                    paint_filmstrip_card(ui, p, card_rect, idx, item, f.selected_index == Some(idx), f, out);
+                    paint_filmstrip_card(ui, p, card_rect, idx, item, f.selected_index == Some(idx), edited_preview_tex, f, out);
                 }
             });
     });
@@ -827,6 +889,7 @@ fn paint_filmstrip_card(
     idx: usize,
     item: &SessionItem,
     active: bool,
+    edited_preview_tex: Option<(i64, egui::TextureId, [u32; 2])>,
     f: &Frame<'_>,
     out: &mut Output,
 ) {
@@ -934,16 +997,29 @@ fn paint_filmstrip_card(
     let rating = item.rating.unwrap_or(0).min(5);
     let label_rgb = item.label.as_deref().and_then(color_label_rgb);
 
-    if let Some(&tex_id) = f.filmstrip_thumbs.get(&item.key) {
+    // Prefer live `st.extra.edited_preview_tex` for the active edited item when matching `item.key`.
+    let resolved_thumb: Option<(egui::TextureId, Option<[u32; 2]>)> = match edited_preview_tex {
+        Some((ekey, etex, esize)) if ekey == item.key => Some((etex, Some(esize))),
+        _ => f
+            .filmstrip_thumbs
+            .get(&item.key)
+            .copied()
+            .map(|tex| (tex, f.filmstrip_thumb_sizes.get(&item.key).copied())),
+    };
+
+    if let Some((tex_id, tex_size)) = resolved_thumb {
         // Aspect-fit real thumbnail with crisp 4 px corner rounding.
         let inner = rect.shrink(1.5);
         let box_aspect = inner.width() / inner.height().max(1.0);
-        let img_aspect = match item.pixel_size {
-            Some((w, h)) if w > 0 && h > 0 => {
-                let rotated = matches!(item.orientation, Some(5..=8));
-                if rotated { h as f32 / w as f32 } else { w as f32 / h as f32 }
-            }
-            _ => box_aspect,
+        let img_aspect = match tex_size {
+            Some([tw, th]) if tw > 0 && th > 0 => tw as f32 / th as f32,
+            _ => match item.pixel_size {
+                Some((w, h)) if w > 0 && h > 0 => {
+                    let rotated = matches!(item.orientation, Some(5..=8));
+                    if rotated { h as f32 / w as f32 } else { w as f32 / h as f32 }
+                }
+                _ => box_aspect,
+            },
         };
         let (iw, ih) = if img_aspect > box_aspect {
             (inner.width(), (inner.width() / img_aspect.max(0.05)).min(inner.height()))
@@ -1161,8 +1237,9 @@ fn paint_floating_focus_pill(
             .size()
             .x
     });
+    let show_inspector_btn = !st.inspector && !st.inspector_peeked;
     let video_w = if is_video { 5.0 + 6.0 + 28.0 + 6.0 + 28.0 } else { 0.0 };
-    let right_fixed = 5.0 + 6.0 + 28.0 + 6.0 + exit_w;
+    let right_fixed = 5.0 + 6.0 + if show_inspector_btn { 28.0 + 6.0 } else { 0.0 } + exit_w;
     let show_name = !name.is_empty() && max_pill_w >= (24.0 + counter_w + video_w + right_fixed + 72.0);
     let name_max_w = if show_name {
         (max_pill_w - 24.0 - counter_w - video_w - right_fixed - 18.0).clamp(56.0, 180.0)
@@ -1197,7 +1274,9 @@ fn paint_floating_focus_pill(
         add_item(28.0);
     }
     add_item(5.0);
-    add_item(28.0);
+    if show_inspector_btn {
+        add_item(28.0);
+    }
     add_item(exit_w);
 
     let pill_w = (content_w + 22.0).min(max_pill_w);
@@ -1260,14 +1339,15 @@ fn paint_floating_focus_pill(
 
             paint_vertical_hairline(ui, &glass_p, 14.0);
 
-            if widgets::chrome_icon_button(
-                ui,
-                &glass_p,
-                Icon::Inspector,
-                st.inspector,
-                &f.tr.t("toolbar-inspector-tip"),
-            )
-            .clicked()
+            if show_inspector_btn
+                && widgets::chrome_icon_button(
+                    ui,
+                    &glass_p,
+                    Icon::Inspector,
+                    st.inspector,
+                    &f.tr.t("toolbar-inspector-tip"),
+                )
+                .clicked()
             {
                 out.actions.push(cmd(catalog::VIEW_TOGGLE_INSPECTOR));
             }
@@ -1920,33 +2000,54 @@ fn paint_compare_overlay(
     out: &mut Output,
 ) -> bool {
     let mut blocked = false;
-    let compare_pill_y = if st.focus_mode { photo.min.y + 12.0 } else { photo.min.y + 44.0 };
+    let image_rect = st
+        .extra
+        .viewer_image_rect
+        .unwrap_or_else(|| crate::overlays::active_image_rect(photo, st, f));
+    let badge_bounds = image_rect.intersect(photo);
+    let badge_box = if badge_bounds.width() > 24.0 && badge_bounds.height() > 24.0 {
+        badge_bounds
+    } else {
+        photo
+    };
+    let compare_pill_y = if st.focus_mode {
+        badge_box.min.y.max(photo.min.y + 12.0) + 12.0
+    } else {
+        badge_box.min.y.max(photo.min.y + 36.0) + 10.0
+    };
 
     if let CompareChoice::Split(pos) = f.compare {
-        let clamped = pos.clamp(0.05, 0.95);
-        let div_x = photo.min.x + photo.width() * clamped;
+        let clamped = pos.clamp(0.0, 1.0);
+        let div_x = (image_rect.min.x + image_rect.width() * clamped).clamp(photo.min.x, photo.max.x);
+        let hit_top = image_rect.min.y.max(photo.min.y);
+        let hit_bottom = image_rect.max.y.min(photo.max.y);
         let hit_rect = Rect::from_min_max(
-            Pos2::new((div_x - 12.0).max(photo.min.x), photo.min.y),
-            Pos2::new((div_x + 12.0).min(photo.max.x), photo.max.y),
+            Pos2::new((div_x - 12.0).max(photo.min.x), hit_top),
+            Pos2::new((div_x + 12.0).min(photo.max.x), hit_bottom.max(hit_top + 1.0)),
         );
         let handle_resp = ui.interact(hit_rect, ui.make_persistent_id("viewer-split-divider"), Sense::click_and_drag());
         if handle_resp.hovered() || handle_resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             blocked = true;
         }
-        if handle_resp.dragged()
+        if handle_resp.double_clicked() {
+            out.actions.push(Action::SetCompare(CompareChoice::Split(0.5)));
+            blocked = true;
+        } else if handle_resp.dragged()
             && let Some(ptr) = handle_resp.interact_pointer_pos()
         {
-            let next_pos = ((ptr.x - photo.min.x) / photo.width().max(1.0)).clamp(0.05, 0.95);
+            let raw_pos = ((ptr.x - image_rect.min.x) / image_rect.width().max(1.0)).clamp(0.0, 1.0);
+            let next_pos = if (raw_pos - 0.5).abs() <= 0.015 { 0.5 } else { raw_pos };
             out.actions.push(Action::SetCompare(CompareChoice::Split(next_pos)));
         }
 
         let painter = ui.painter().with_clip_rect(photo);
-        painter.vline(div_x - 1.5, photo.y_range(), Stroke::new(1.0, Color32::from_black_alpha(120)));
-        painter.vline(div_x + 1.5, photo.y_range(), Stroke::new(1.0, Color32::from_black_alpha(120)));
-        painter.vline(div_x, photo.y_range(), Stroke::new(2.0, Color32::from_white_alpha(235)));
+        let line_range = hit_top..=hit_bottom.max(hit_top);
+        painter.vline(div_x - 1.5, line_range.clone(), Stroke::new(1.0, Color32::from_black_alpha(120)));
+        painter.vline(div_x + 1.5, line_range.clone(), Stroke::new(1.0, Color32::from_black_alpha(120)));
+        painter.vline(div_x, line_range, Stroke::new(2.0, Color32::from_white_alpha(235)));
 
-        let center = Pos2::new(div_x, photo.center().y);
+        let center = Pos2::new(div_x, ((hit_top + hit_bottom) * 0.5).clamp(photo.min.y + 16.0, photo.max.y - 16.0));
         let hot = ui.ctx().animate_bool_with_time(
             handle_resp.id.with("split-hot"),
             handle_resp.hovered() || handle_resp.dragged(),
@@ -1972,8 +2073,8 @@ fn paint_compare_overlay(
         painter.add(Shape::line(left_arrow, arrow_stroke));
         painter.add(Shape::line(right_arrow, arrow_stroke));
 
-        paint_compare_glass_badge(ui, &painter, Pos2::new(photo.min.x + 12.0, compare_pill_y), Align2::LEFT_TOP, &f.tr.t("viewer-before"), f.surround_bg, out);
-        paint_compare_glass_badge(ui, &painter, Pos2::new(photo.max.x - 12.0, compare_pill_y), Align2::RIGHT_TOP, &f.tr.t("viewer-after"), f.surround_bg, out);
+        paint_compare_glass_badge(ui, &painter, Pos2::new(badge_box.min.x + 12.0, compare_pill_y), Align2::LEFT_TOP, &f.tr.t("viewer-before"), f.surround_bg, out);
+        paint_compare_glass_badge(ui, &painter, Pos2::new(badge_box.max.x - 12.0, compare_pill_y), Align2::RIGHT_TOP, &f.tr.t("viewer-after"), f.surround_bg, out);
     } else if f.compare == CompareChoice::SideBySide {
         let painter = ui.painter().with_clip_rect(photo);
         let mid_x = photo.center().x;
@@ -1982,7 +2083,7 @@ fn paint_compare_overlay(
         paint_compare_glass_badge(ui, &painter, Pos2::new(photo.max.x - 12.0, compare_pill_y), Align2::RIGHT_TOP, &f.tr.t("viewer-after"), f.surround_bg, out);
     } else if f.compare == CompareChoice::Before {
         let painter = ui.painter().with_clip_rect(photo);
-        paint_compare_glass_badge(ui, &painter, Pos2::new(photo.min.x + 12.0, compare_pill_y), Align2::LEFT_TOP, &f.tr.t("viewer-before"), f.surround_bg, out);
+        paint_compare_glass_badge(ui, &painter, Pos2::new(badge_box.min.x + 12.0, compare_pill_y), Align2::LEFT_TOP, &f.tr.t("viewer-before"), f.surround_bg, out);
     }
 
     blocked
@@ -1993,6 +2094,8 @@ fn handle_photo_gestures(
     photo: Rect,
     resp: &Response,
     overlay_blocked: bool,
+    st: &WindowUi,
+    f: &Frame<'_>,
     out: &mut Output,
 ) {
     if overlay_blocked {
@@ -2000,11 +2103,15 @@ fn handle_photo_gestures(
     }
     let to_local = |pos: Pos2| [pos.x - photo.min.x, pos.y - photo.min.y];
 
-    if resp.double_clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        out.actions.push(Action::ViewerToggleZoom { pos: to_local(pos) });
+    if resp.double_clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            out.actions.push(Action::ViewerToggleZoom { pos: to_local(pos) });
+        }
+    } else if resp.clicked() && f.video_playing.is_some() && st.overlay_tool == OverlayTool::None {
+        // Single-clicking the video canvas (outside transport HUD) toggles play/pause.
+        out.actions.push(Action::VideoTogglePlay);
     }
+
     if resp.dragged() {
         let d = resp.drag_delta();
         if d.x.abs() > 0.01 || d.y.abs() > 0.01 {
@@ -2012,29 +2119,67 @@ fn handle_photo_gestures(
         }
     }
 
-    if resp.hovered() {
-        let (zoom_delta, scroll_y, pointer) =
-            ui.ctx().input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y, i.pointer.hover_pos()));
+    if resp.hovered() || ui.rect_contains_pointer(photo) {
+        let (zoom_delta, raw_scroll, smooth_scroll, cmd_held, alt_held, pointer) = ui.ctx().input(|i| {
+            let mut raw_wheel = Vec2::ZERO;
+            let mut wheel_cmd = false;
+            let mut wheel_alt = false;
+            for ev in &i.raw.events {
+                if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = ev {
+                    let scale = match unit {
+                        egui::MouseWheelUnit::Point => 1.0,
+                        egui::MouseWheelUnit::Line => 24.0,
+                        egui::MouseWheelUnit::Page => 200.0,
+                    };
+                    raw_wheel += *delta * scale;
+                    wheel_cmd |= modifiers.command || modifiers.mac_cmd;
+                    wheel_alt |= modifiers.alt;
+                }
+            }
+            (
+                i.zoom_delta(),
+                raw_wheel,
+                i.smooth_scroll_delta,
+                i.modifiers.command || i.modifiers.mac_cmd || wheel_cmd,
+                i.modifiers.alt || wheel_alt,
+                i.pointer.hover_pos(),
+            )
+        });
+        let scroll = if raw_scroll != Vec2::ZERO { raw_scroll } else { smooth_scroll };
         let anchor = pointer.map(to_local).unwrap_or([photo.width() * 0.5, photo.height() * 0.5]);
+
         if (zoom_delta - 1.0).abs() > 0.001 {
             out.actions.push(Action::ViewerZoom { factor: zoom_delta, pos: anchor });
-        } else if scroll_y.abs() > 0.5 {
-            let factor = (1.0 + scroll_y * 0.004).clamp(0.5, 2.0);
+        } else if cmd_held && scroll.y.abs() > 0.5 {
+            let factor = (1.0_f32 + scroll.y * 0.004_f32).clamp(0.5, 2.0);
             out.actions.push(Action::ViewerZoom { factor, pos: anchor });
+        } else if !cmd_held && !alt_held {
+            if f.viewer_zoom_pct.is_some() {
+                // Zoomed in: two-finger trackpad scroll pans the photo canvas.
+                if scroll.x.abs() > 0.1 || scroll.y.abs() > 0.1 {
+                    out.actions.push(Action::ViewerPan { delta: [scroll.x, scroll.y] });
+                }
+            } else if f.video_playing.is_none() && scroll.y.abs() >= 12.0 && scroll.x.abs() < 2.0 {
+                // At Fit on a still photo: discrete vertical mouse-wheel detents step prev/next photo.
+                if scroll.y > 0.0 {
+                    out.actions.push(cmd(catalog::SELECT_PREVIOUS));
+                } else {
+                    out.actions.push(cmd(catalog::SELECT_NEXT));
+                }
+            }
         }
     }
 }
 
-/// Paints the subtle top-left Back-to-Grid (`←`) pill button and the centered
-/// floating translucent `StatusStrip` capsule (`filename · 5-star quick bar ·
-/// video LOG badge · i / N`) over the top of `photo`, smoothly faded by
-/// `chrome_alpha`. Returns `true` if the pointer is interacting with either
-/// floating control.
+/// Paints the subtle top-left Back-to-Grid (`←`) pill button, centered
+/// floating translucent `StatusStrip` capsule, and (ONLY when `st.inspector`
+/// is closed — Swift's two-home rule) the top-right `[Info][Edit][Inspector]`
+/// quick capsule over `photo`.
 #[allow(clippy::too_many_arguments)]
 fn paint_floating_top_chrome(
     ui: &mut Ui,
     photo: Rect,
-    st: &WindowUi,
+    st: &mut WindowUi,
     left_fs_docked: bool,
     chrome_alpha: f32,
     p: &Palette,
@@ -2045,7 +2190,7 @@ fn paint_floating_top_chrome(
     let is_light = f.surround_bg.is_light();
     let glass_p = hud_glass_palette(p, f.surround_bg);
     let center_y = photo.min.y + 18.0;
-    let touches_top = f.tabs.len() <= 1 && !f.split_active;
+    let touches_top = f.tabs.len() <= 1 && !f.split_active && photo.min.y <= 2.0;
 
     // Back-to-grid button (`←`) on top-left (single-button GlassPill with `interactive_press`!).
     let back_left = if touches_top && !st.sidebar && !left_fs_docked {
@@ -2093,12 +2238,69 @@ fn paint_floating_top_chrome(
         });
     }
 
+    // Two-Home Rule: floating top-right viewer `[Info][Edit][Inspector]` controls ONLY appear
+    // when the Inspector panel is CLOSED (`!st.inspector && !st.inspector_peeked`). When open,
+    // the Inspector's own header & mode switch own those controls so they are never duplicated!
+    let mut trailing_used_left = photo.max.x - if touches_top && !st.inspector { 48.0 } else { 10.0 };
+    if !st.inspector && !st.inspector_peeked {
+        let include_inspector_btn = !touches_top;
+        let btn_count = if include_inspector_btn { 3 } else { 2 };
+        let tr_w = 12.0 + (btn_count as f32) * 28.0 + ((btn_count - 1) as f32) * 4.0;
+        let tr_right = trailing_used_left;
+        let tr_left = tr_right - tr_w;
+        if tr_left > back_rect.max.x + 140.0 {
+            let tr_rect = Rect::from_min_size(Pos2::new(tr_left, center_y - 13.0), Vec2::new(tr_w, 26.0));
+            trailing_used_left = tr_left - 10.0;
+            let ptr_in_tr = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| tr_rect.contains(pos));
+            if ptr_in_tr {
+                blocked = true;
+            }
+            ui.scope_builder(UiBuilder::new().max_rect(tr_rect), |ui| {
+                ui.multiply_opacity(chrome_alpha);
+                ui.set_clip_rect(photo);
+                let bg_resp = ui.interact(tr_rect, ui.make_persistent_id("viewer-top-right-chrome-bg"), Sense::click());
+                if bg_resp.hovered() || bg_resp.is_pointer_button_down_on() {
+                    blocked = true;
+                }
+                paint_floating_capsule_shell(ui, tr_rect, is_light, chrome_alpha, 0.0, out);
+                let inner = tr_rect.shrink2(Vec2::new(6.0, 2.0));
+                ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::chrome_icon_button(ui, &glass_p, Icon::Info, false, &f.tr.t("inspector-info"))
+                        .clicked()
+                    {
+                        st.inspector_face = InspectorFace::Info;
+                        out.actions.push(cmd(catalog::VIEW_TOGGLE_INSPECTOR));
+                    }
+                    if widgets::chrome_icon_button(ui, &glass_p, Icon::Sliders, false, &f.tr.t("cmd-view-toggle-edit"))
+                        .clicked()
+                    {
+                        st.inspector_face = InspectorFace::Edit;
+                        out.actions.push(cmd(catalog::VIEW_TOGGLE_EDIT));
+                    }
+                    if include_inspector_btn
+                        && widgets::chrome_icon_button(
+                            ui,
+                            &glass_p,
+                            Icon::Inspector,
+                            false,
+                            &f.tr.t("toolbar-inspector-tip"),
+                        )
+                        .clicked()
+                    {
+                        out.actions.push(cmd(catalog::VIEW_TOGGLE_INSPECTOR));
+                    }
+                });
+            });
+        }
+    }
+
     // Centered floating StatusStrip capsule (`filename · color dot · 5-star quick bar · RAW+JPG ↓ · LOG · i / N`).
     let Some(item) = f.selected_item else {
         return blocked;
     };
     let left_bound = if f.split_active { photo.min.x + 10.0 } else { back_rect.max.x + 10.0 };
-    let right_bound = photo.max.x - if touches_top && !st.inspector { 46.0 } else { 10.0 };
+    let right_bound = trailing_used_left;
     let avail_w = (right_bound - left_bound).max(0.0);
     if avail_w < 120.0 {
         return blocked;
@@ -2266,20 +2468,9 @@ fn paint_compare_glass_badge(
     let galley = painter.layout_no_wrap(text.to_owned(), font, fg);
     let size = Vec2::new(galley.size().x + 18.0, 22.0);
     let rect = align.anchor_size(anchor, size);
-    let radius = CornerRadius::same(11);
-    widgets::emit_glass_pill(out, rect, ui.ctx().pixels_per_point(), is_light, 0.0, 0.0, 1.0);
-    let fill = if is_light {
-        Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, 200)
-    } else {
-        Color32::from_rgba_unmultiplied(0x14, 0x14, 0x17, 188)
-    };
-    let stroke = if is_light {
-        Stroke::new(1.0, Color32::from_black_alpha(32))
-    } else {
-        Stroke::new(1.0, Color32::from_white_alpha(44))
-    };
-    painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+    // Use `paint_glass_pill_shell` so NO opaque egui fills/borders are painted behind
+    // `LiquidGlassPass` pills when `liquid_glass_transparency && !reduce_transparency` is active.
+    widgets::paint_glass_pill_shell(painter, out, rect, ui.ctx().pixels_per_point(), is_light, 0.0, 0.0, 1.0);
     let pos = Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
     painter.galley(pos, galley, fg);
 }
@@ -2307,11 +2498,17 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
             return;
         }
 
-        // Esc -> exit active canvas tool first, or close viewer.
+        // Esc -> exit active canvas tool first, else exit Focus Mode, else close viewer.
         if input.consume_key(Modifiers::NONE, Key::Escape) {
-            if st.overlay_tool != crate::state::OverlayTool::None {
-                st.overlay_tool = crate::state::OverlayTool::None;
-                out.actions.push(Action::SetOverlayTool(crate::state::OverlayTool::None));
+            if st.overlay_tool != OverlayTool::None {
+                let was_crop = st.overlay_tool == OverlayTool::Crop;
+                st.overlay_tool = OverlayTool::None;
+                if was_crop {
+                    out.actions.push(Action::SetCropEditing(false));
+                }
+                out.actions.push(Action::SetOverlayTool(OverlayTool::None));
+            } else if st.focus_mode {
+                out.actions.push(Action::ToggleFocusMode);
             } else {
                 out.actions.push(Action::ViewerClose);
             }
@@ -2408,10 +2605,14 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
             if input.consume_key(Modifiers::NONE, Key::M) {
                 out.actions.push(Action::VideoToggleMute);
             }
-            if input.consume_key(Modifiers::NONE, Key::Comma) {
+            if input.consume_key(Modifiers::SHIFT, Key::Comma) {
+                out.actions.push(Action::VideoStepSecs(-5.0));
+            } else if input.consume_key(Modifiers::NONE, Key::Comma) {
                 out.actions.push(Action::VideoStepFrames(-1));
             }
-            if input.consume_key(Modifiers::NONE, Key::Period) {
+            if input.consume_key(Modifiers::SHIFT, Key::Period) {
+                out.actions.push(Action::VideoStepSecs(5.0));
+            } else if input.consume_key(Modifiers::NONE, Key::Period) {
                 out.actions.push(Action::VideoStepFrames(1));
             }
         } else {
@@ -2451,44 +2652,48 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
 /// Floating Quick Note card centered near the bottom of the window (`T`).
 ///
 /// Opens when `st.note_popover_open` is true and an item is selected.
-/// Auto-focuses the multiline editor; `Return` saves (`Action::SaveNote`) and
-/// closes, `Shift+Return` inserts a newline, and `Esc` closes without saving.
+/// Auto-focuses the multiline editor; `Return`, `Esc`, clicking `×`, or
+/// clicking outside the popover all autosave (`Action::SaveNote(trimmed)`,
+/// where empty clears the note) and dismiss the popover (`NotePopover.swift` parity).
 pub fn note_popover(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     if !st.note_popover_open {
         return;
     }
     let Some(item) = f.selected_item else {
         st.note_popover_open = false;
+        st.notes_item_key = None;
         return;
     };
 
     let mut just_opened = false;
     if st.notes_item_key != Some(item.key) {
+        if let Some(prev_key) = st.notes_item_key {
+            out.actions.push(Action::SaveNoteForItem {
+                item_key: prev_key,
+                text: st.notes_draft.trim().to_owned(),
+            });
+        }
         st.notes_item_key = Some(item.key);
         st.notes_draft = f.selected_note.unwrap_or_default().to_owned();
         just_opened = true;
     }
 
-    // Intercept Esc (cancel without saving) and bare Return (save & close) before
-    // TextEdit sees them; Shift+Return passes straight through to insert `\n`.
-    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    // Intercept Esc and bare Return before TextEdit sees them; Shift+Return passes
+    // straight through to insert `\n`. Both autosave the trimmed draft and close.
+    let dismiss_by_esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    let commit_by_enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+    if dismiss_by_esc || commit_by_enter {
+        out.actions.push(Action::SaveNote(st.notes_draft.trim().to_owned()));
         st.note_popover_open = false;
         st.notes_item_key = None;
         return;
     }
-    let commit_by_enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-    if commit_by_enter {
-        out.actions.push(Action::SaveNote(st.notes_draft.clone()));
-        st.note_popover_open = false;
-        return;
-    }
 
     let p = f.palette;
-    let mut close_cancel = false;
-    let mut close_save = false;
+    let mut close_and_save = false;
     let filename = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
-    egui::Window::new(f.tr.t("note-popover-title"))
+    let win_resp = egui::Window::new(f.tr.t("note-popover-title"))
         .id(egui::Id::unique("quick-note-popover"))
         .collapsible(false)
         .resizable(false)
@@ -2507,8 +2712,8 @@ pub fn note_popover(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                     paint_truncated_inline_label(ui, &filename, 170.0, FontId::new(11.5, FontFamily::Proportional), p.tertiary);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::chrome_icon_button(ui, p, Icon::Close, false, &f.tr.t("export-cancel")).clicked() {
-                        close_cancel = true;
+                    if widgets::chrome_icon_button(ui, p, Icon::Close, false, &f.tr.t("inspector-save")).clicked() {
+                        close_and_save = true;
                     }
                 });
             });
@@ -2532,16 +2737,26 @@ pub fn note_popover(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                 ui.label(RichText::new(f.tr.t("note-popover-hint")).size(10.5).color(p.secondary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if sheet_primary_button(ui, p, &f.tr.t("inspector-save"), true).clicked() {
-                        close_save = true;
+                        close_and_save = true;
                     }
                 });
             });
         });
 
-    if close_save {
-        out.actions.push(Action::SaveNote(st.notes_draft.clone()));
-        st.note_popover_open = false;
-    } else if close_cancel {
+    if !just_opened
+        && let Some(win_resp) = win_resp
+        && ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|pos| !win_resp.response.rect.expand(4.0).contains(pos))
+        })
+    {
+        close_and_save = true;
+    }
+
+    if close_and_save {
+        out.actions.push(Action::SaveNote(st.notes_draft.trim().to_owned()));
         st.note_popover_open = false;
         st.notes_item_key = None;
     }
@@ -2794,10 +3009,47 @@ pub fn export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
 // ============================================================================
 
 /// Centered macOS modal sheet for selectively pasting copied adjustments
-/// (`st.paste_sheet.open`).
+/// (`st.paste_sheet.open`) across all 28 `PasteToolGroup`s grouped by category.
 pub fn paste_edits_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     if !st.paste_sheet.open {
         return;
+    }
+
+    const CATEGORIES: [&str; 7] = [
+        "Base",
+        "Geometry & Optics",
+        "Tone & Presence",
+        "Color & Looks",
+        "Effects",
+        "Detail",
+        "Local Adjustments",
+    ];
+
+    // Upgrade into 28-tool mask granularity immediately when opened.
+    if !st.paste_sheet.use_tool_mask {
+        let all_legacy_on = st.paste_sheet.include_wb
+            && st.paste_sheet.include_tone
+            && st.paste_sheet.include_hdr
+            && st.paste_sheet.include_clarity
+            && st.paste_sheet.include_color_bw
+            && st.paste_sheet.include_effects
+            && st.paste_sheet.include_masks;
+        if all_legacy_on {
+            st.paste_sheet.tool_mask = if st.paste_sheet.modified_mask != 0 {
+                st.paste_sheet.modified_mask & PasteToolGroup::ALL_MASK
+            } else {
+                PasteToolGroup::ALL_MASK
+            };
+        } else {
+            let mut migrated = 0u32;
+            for g in PasteToolGroup::ALL {
+                if st.paste_sheet.is_checked(g) {
+                    migrated |= g.bit();
+                }
+            }
+            st.paste_sheet.tool_mask = migrated;
+        }
+        st.paste_sheet.use_tool_mask = true;
     }
 
     let p = f.palette;
@@ -2811,8 +3063,8 @@ pub fn paste_edits_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, 
         .collapsible(false)
         .resizable(false)
         .title_bar(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
-        .fixed_size([340.0, 0.0])
+        .anchor(Align2::CENTER_CENTER, [0.0, -16.0])
+        .fixed_size([388.0, 0.0])
         .frame(sheet_frame(p))
         .show(ctx, |ui| {
             // Sheet header.
@@ -2832,56 +3084,72 @@ pub fn paste_edits_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, 
                 });
             });
 
-            sheet_hairline(ui, p);
-
-            // 7 adjustment group checkboxes (fully localized).
-            ui.spacing_mut().item_spacing.y = 3.0;
-            mac_checkbox_row(ui, p, &f.tr.t("paste-group-wb"), &mut st.paste_sheet.include_wb);
-            mac_checkbox_row(ui, p, &f.tr.t("paste-group-tone"), &mut st.paste_sheet.include_tone);
-            mac_checkbox_row(ui, p, &f.tr.t("paste-group-hdr"), &mut st.paste_sheet.include_hdr);
-            mac_checkbox_row(ui, p, &f.tr.t("paste-group-clarity"), &mut st.paste_sheet.include_clarity);
-            mac_checkbox_row(ui, p, &f.tr.t("paste-group-color-bw"), &mut st.paste_sheet.include_color_bw);
-            mac_checkbox_row(ui, p, &f.tr.t("paste-group-effects"), &mut st.paste_sheet.include_effects);
-            mac_checkbox_row(ui, p, &f.tr.t("paste-group-masks"), &mut st.paste_sheet.include_masks);
-
-            // Select All / None quick controls.
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+            // Quick selection bar: Modified Only / All / None.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
+                if subtle_link_button(ui, p, &f.tr.t("paste-modified-only")).clicked() {
+                    st.paste_sheet.use_tool_mask = true;
+                    st.paste_sheet.tool_mask = st.paste_sheet.modified_mask & PasteToolGroup::ALL_MASK;
+                }
                 if subtle_link_button(ui, p, &f.tr.t("paste-select-all")).clicked() {
-                    st.paste_sheet.include_wb = true;
-                    st.paste_sheet.include_tone = true;
-                    st.paste_sheet.include_hdr = true;
-                    st.paste_sheet.include_clarity = true;
-                    st.paste_sheet.include_color_bw = true;
-                    st.paste_sheet.include_effects = true;
-                    st.paste_sheet.include_masks = true;
+                    st.paste_sheet.use_tool_mask = true;
+                    st.paste_sheet.tool_mask = PasteToolGroup::ALL_MASK;
                 }
                 if subtle_link_button(ui, p, &f.tr.t("filter-none")).clicked() {
-                    st.paste_sheet.include_wb = false;
-                    st.paste_sheet.include_tone = false;
-                    st.paste_sheet.include_hdr = false;
-                    st.paste_sheet.include_clarity = false;
-                    st.paste_sheet.include_color_bw = false;
-                    st.paste_sheet.include_effects = false;
-                    st.paste_sheet.include_masks = false;
+                    st.paste_sheet.use_tool_mask = true;
+                    st.paste_sheet.tool_mask = 0;
                 }
+                let selected_count = (st.paste_sheet.tool_mask & PasteToolGroup::ALL_MASK).count_ones();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{selected_count} / 28"))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(p.tertiary),
+                    );
+                });
             });
 
             sheet_hairline(ui, p);
 
-            let any_selected = st.paste_sheet.include_wb
-                || st.paste_sheet.include_tone
-                || st.paste_sheet.include_hdr
-                || st.paste_sheet.include_clarity
-                || st.paste_sheet.include_color_bw
-                || st.paste_sheet.include_effects
-                || st.paste_sheet.include_masks;
+            // Scrollable 28-tool checklist grouped by `PasteToolGroup::category()`.
+            let partial_modified = (st.paste_sheet.modified_mask & PasteToolGroup::ALL_MASK) != PasteToolGroup::ALL_MASK;
+            egui::ScrollArea::vertical()
+                .id_salt("paste-edits-28-tools-scroll")
+                .max_height(356.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (cat_idx, &cat) in CATEGORIES.iter().enumerate() {
+                        if cat_idx > 0 {
+                            ui.add_space(8.0);
+                        }
+                        ui.label(
+                            RichText::new(cat)
+                                .font(FontId::new(11.0, semibold()))
+                                .color(p.secondary),
+                        );
+                        ui.add_space(2.0);
+                        for group in PasteToolGroup::ALL.into_iter().filter(|g| g.category() == cat) {
+                            let mut checked = st.paste_sheet.is_checked(group);
+                            let is_modified = (st.paste_sheet.modified_mask & group.bit()) != 0;
+                            let prev = checked;
+                            mac_paste_tool_row(ui, p, group.label(), &mut checked, !is_modified, partial_modified && is_modified);
+                            if checked != prev {
+                                st.paste_sheet.set_checked(group, checked);
+                            }
+                        }
+                    }
+                });
 
+            sheet_hairline(ui, p);
+
+            let any_selected = (st.paste_sheet.tool_mask & PasteToolGroup::ALL_MASK) != 0;
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if sheet_primary_button(ui, p, &f.tr.t("paste-apply"), any_selected).clicked() {
+                        st.paste_sheet.use_tool_mask = true;
                         out.actions.push(Action::PasteEditsSelective(st.paste_sheet.clone()));
                         close = true;
                     }
@@ -2968,9 +3236,16 @@ fn sheet_secondary_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
     resp
 }
 
-fn mac_checkbox_row(ui: &mut Ui, p: &Palette, label: &str, checked: &mut bool) {
-    let w = ui.available_width().max(80.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+fn mac_paste_tool_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    checked: &mut bool,
+    dimmed: bool,
+    show_modified_dot: bool,
+) {
+    let w = (ui.available_width() - 6.0).max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
     if resp.clicked() {
         *checked = !*checked;
     }
@@ -2984,24 +3259,30 @@ fn mac_checkbox_row(ui: &mut Ui, p: &Palette, label: &str, checked: &mut bool) {
         painter.rect_filled(rect, CornerRadius::same(6), p.hover);
     }
 
-    let box_rect = Rect::from_center_size(Pos2::new(rect.left() + 13.0, rect.center().y), Vec2::splat(15.0));
+    let box_rect = Rect::from_center_size(Pos2::new(rect.left() + 13.0, rect.center().y), Vec2::splat(14.5));
     let box_r = CornerRadius::same(4);
+    let alpha = if dimmed { 0.45 } else { 1.0 };
     if *checked {
-        painter.rect_filled(box_rect, box_r, p.accent);
-        icons::paint(painter, box_rect.shrink(2.5), Icon::Check, p.on_accent);
+        painter.rect_filled(box_rect, box_r, p.accent.gamma_multiply(alpha));
+        icons::paint(painter, box_rect.shrink(2.5), Icon::Check, p.on_accent.gamma_multiply(alpha));
     } else {
         let fill = if p.dark { Color32::from_rgb(0x22, 0x22, 0x26) } else { Color32::WHITE };
-        painter.rect_filled(box_rect, box_r, fill);
-        painter.rect_stroke(box_rect, box_r, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+        painter.rect_filled(box_rect, box_r, fill.gamma_multiply(alpha));
+        painter.rect_stroke(box_rect, box_r, Stroke::new(1.0, p.pill_stroke.gamma_multiply(alpha)), StrokeKind::Inside);
     }
 
+    let text_color = if dimmed { p.tertiary } else { p.text };
     painter.text(
         Pos2::new(box_rect.right() + 9.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(13.0, FontFamily::Proportional),
-        p.text,
+        FontId::new(12.5, FontFamily::Proportional),
+        text_color,
     );
+
+    if show_modified_dot {
+        painter.circle_filled(Pos2::new(rect.right() - 8.0, rect.center().y), 2.8, p.accent);
+    }
 }
 
 fn subtle_link_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
@@ -3329,7 +3610,7 @@ mod tests {
     }
 
     #[test]
-    fn note_popover_return_saves_and_esc_cancels() {
+    fn note_popover_autosaves_on_return_esc_and_click_outside() {
         let tr = Tr::new(Language::English);
         let palette = Palette::new(SystemLook { dark: true, accent: None });
         let sidebar_data = SidebarData::default();
@@ -3340,7 +3621,7 @@ mod tests {
         let tabs = [TabHeader { id: 1, title: "All Media".into(), kind: TabKind::Grid, active: true, filtered: false }];
         let f = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &items, &thumbs);
 
-        // Return saves and closes.
+        // 1. Return saves trimmed draft and closes.
         let ctx = egui::Context::default();
         let mut st = WindowUi { note_popover_open: true, ..WindowUi::default() };
         let mut out = Output::default();
@@ -3362,8 +3643,13 @@ mod tests {
         assert!(!st.note_popover_open);
         assert_eq!(out.actions, vec![Action::SaveNote("Golden hour".to_owned())]);
 
-        // Escape cancels without saving.
-        let mut st2 = WindowUi { note_popover_open: true, ..WindowUi::default() };
+        // 2. Escape autosaves trimmed draft (and empty draft clears note) instead of discarding!
+        let mut st2 = WindowUi {
+            note_popover_open: true,
+            notes_item_key: Some(1),
+            notes_draft: "  Keep exposure +0.7 EV  ".to_owned(),
+            ..WindowUi::default()
+        };
         let mut out2 = Output::default();
         let mut raw2 = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
@@ -3381,6 +3667,293 @@ mod tests {
         });
         full2.textures_delta.clear();
         assert!(!st2.note_popover_open);
-        assert!(out2.actions.is_empty());
+        assert_eq!(out2.actions, vec![Action::SaveNote("Keep exposure +0.7 EV".to_owned())]);
+
+        // 3. Clicking outside the popover autosaves (with whitespace-only clearing the note).
+        let ctx3 = egui::Context::default();
+        let mut st3 = WindowUi {
+            note_popover_open: true,
+            notes_item_key: Some(1),
+            notes_draft: "   ".to_owned(),
+            ..WindowUi::default()
+        };
+        let mut out3 = Output::default();
+        let mut raw3 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..egui::RawInput::default()
+        };
+        let outside = Pos2::new(30.0, 30.0);
+        raw3.events.push(egui::Event::PointerMoved(outside));
+        raw3.events.push(egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let mut full3 = ctx3.run_ui(raw3, |ui| {
+            note_popover(ui.ctx(), &mut st3, &f, &mut out3);
+        });
+        full3.textures_delta.clear();
+        assert!(!st3.note_popover_open);
+        assert_eq!(out3.actions, vec![Action::SaveNote(String::new())]);
+    }
+
+    #[test]
+    fn viewer_scroll_gestures_video_single_click_and_still_calm_canvas() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::default();
+        let filter = GridFilter::default();
+        let items = vec![sample_item(1, "DSCF0001.RAF"), sample_item(2, "DSCF0002.RAF")];
+        let thumbs = HashMap::new();
+        let tabs = [TabHeader { id: 1, title: "All Media".into(), kind: TabKind::Viewer, active: true, filtered: false }];
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // 1. Zoomed in: two-finger trackpad scroll pans (`Action::ViewerPan`), while Cmd+scroll zooms (`Action::ViewerZoom`).
+        let mut f_zoomed = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &items, &thumbs);
+        f_zoomed.video_playing = None;
+        f_zoomed.viewer_zoom_pct = Some(200);
+        f_zoomed.compare = CompareChoice::Off;
+
+        let ctx = egui::Context::default();
+        let mut st = WindowUi { inspector: true, ..WindowUi::default() };
+        let mut raw_pan = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+        raw_pan.events.push(egui::Event::PointerMoved(Pos2::new(640.0, 400.0)));
+        raw_pan.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(-18.0, 24.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_pan = Output::default();
+        let mut full = ctx.run_ui(raw_pan, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f_zoomed, &mut out_pan);
+            });
+        });
+        full.textures_delta.clear();
+        assert!(
+            out_pan.actions.contains(&Action::ViewerPan { delta: [-18.0, 24.0] }),
+            "zoomed two-finger scroll should pan, got {:?}",
+            out_pan.actions
+        );
+        // Calm Still Canvas & Two-Home Rule: on a still photo with `st.inspector = true` and `compare = Off`,
+        // only Back pill + StatusStrip emit glass primitives (no redundant bottom pill, no duplicate top-right inspector buttons).
+        assert_eq!(out_pan.glass_primitives.len(), 2);
+
+        // Cmd+scroll zooms even when zoomed in.
+        let mut raw_cmd_zoom = egui::RawInput {
+            screen_rect: Some(screen),
+            ..egui::RawInput::default()
+        };
+        raw_cmd_zoom.events.push(egui::Event::PointerMoved(Pos2::new(640.0, 400.0)));
+        raw_cmd_zoom.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, 30.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: Modifiers { command: true, ..Modifiers::NONE },
+        });
+        let mut out_zoom = Output::default();
+        let mut full_z = ctx.run_ui(raw_cmd_zoom, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f_zoomed, &mut out_zoom);
+            });
+        });
+        full_z.textures_delta.clear();
+        assert!(
+            out_zoom.actions.iter().any(|a| matches!(a, Action::ViewerZoom { .. })),
+            "Cmd+scroll should zoom, got {:?}",
+            out_zoom.actions
+        );
+
+        // 2. At Fit on still photo: discrete vertical wheel step >= 12 pt navigates next/previous photo.
+        let mut f_fit = f_zoomed;
+        f_fit.viewer_zoom_pct = None;
+        let mut raw_step = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+        raw_step.events.push(egui::Event::PointerMoved(Pos2::new(640.0, 400.0)));
+        raw_step.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -24.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_step = Output::default();
+        let mut full_s = ctx.run_ui(raw_step, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f_fit, &mut out_step);
+            });
+        });
+        full_s.textures_delta.clear();
+        assert!(
+            out_step.actions.contains(&Action::Command(catalog::SELECT_NEXT, Vec::new())),
+            "discrete downward wheel step at Fit should select next photo, got {:?}",
+            out_step.actions
+        );
+
+        // 3. Video single-click on canvas toggles play/pause.
+        let ctx_vid = egui::Context::default();
+        let mut f_vid = f_fit;
+        f_vid.video_playing = Some(true);
+        let mut st_vid = WindowUi::default();
+        let click_pos = Pos2::new(640.0, 400.0);
+        // Warm-up layout pass so egui registers `viewer-canvas` before press + release.
+        let mut d_warm = ctx_vid.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() },
+            |ui| {
+                let mut o = Output::default();
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st_vid, &f_vid, &mut o);
+                });
+            },
+        );
+        d_warm.textures_delta.clear();
+
+        let mut raw_down = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+        raw_down.events.push(egui::Event::PointerMoved(click_pos));
+        raw_down.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let mut d0 = ctx_vid.run_ui(raw_down, |ui| {
+            let mut o = Output::default();
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st_vid, &f_vid, &mut o);
+            });
+        });
+        d0.textures_delta.clear();
+
+        let mut raw_up = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+        raw_up.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_click = Output::default();
+        let mut d1 = ctx_vid.run_ui(raw_up, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st_vid, &f_vid, &mut out_click);
+            });
+        });
+        d1.textures_delta.clear();
+        assert!(
+            out_click.actions.contains(&Action::VideoTogglePlay),
+            "single-clicking video canvas should toggle play/pause, got {:?}",
+            out_click.actions
+        );
+    }
+
+    #[test]
+    fn split_wipe_maps_through_viewer_image_rect_and_paste_sheet_exposes_28_tools() {
+        assert_eq!(FILMSTRIP_PEEK_ZONE, 44.0);
+
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::default();
+        let filter = GridFilter::default();
+        let items = vec![sample_item(1, "DSCF0001.RAF")];
+        let thumbs = HashMap::new();
+        let tabs = [TabHeader { id: 1, title: "All Media".into(), kind: TabKind::Viewer, active: true, filtered: false }];
+        let mut f = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &items, &thumbs);
+        f.video_playing = None;
+        f.compare = CompareChoice::Split(0.5);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        // Pillarbox portrait image rect: x in 440..840 (width = 400, center = 640).
+        let img_rect = Rect::from_min_max(Pos2::new(440.0, 50.0), Pos2::new(840.0, 750.0));
+        let mut st = WindowUi::default();
+        st.extra.viewer_image_rect = Some(img_rect);
+
+        // First verify 28-tool `paste_edits_sheet` activates `use_tool_mask` and defaults to `modified_mask`.
+        st.paste_sheet.open = true;
+        st.paste_sheet.modified_mask = PasteToolGroup::Exposure.bit() | PasteToolGroup::FilmLuts.bit();
+        st.paste_sheet.use_tool_mask = false;
+        let ctx_paste = egui::Context::default();
+        let mut out_paste = Output::default();
+        let mut dp = ctx_paste.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() },
+            |ui| {
+                paste_edits_sheet(ui.ctx(), &mut st, &f, &mut out_paste);
+            },
+        );
+        dp.textures_delta.clear();
+        assert!(st.paste_sheet.use_tool_mask, "paste_edits_sheet must activate 28-tool mask mode");
+        assert_eq!(
+            st.paste_sheet.tool_mask,
+            PasteToolGroup::Exposure.bit() | PasteToolGroup::FilmLuts.bit()
+        );
+        st.paste_sheet.open = false;
+
+        // Now warm up `viewer_area` so `viewer-split-divider` hit rect is registered, then drag from x=640
+        // to x=644 (raw_pos = 204/400 = 0.51 -> within ±0.015 snap -> 0.5), and to x=740 (300/400 = 0.75).
+        let ctx = egui::Context::default();
+        let mut dw = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() },
+            |ui| {
+                let mut o = Output::default();
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut o);
+                });
+            },
+        );
+        dw.textures_delta.clear();
+
+        let start = Pos2::new(640.0, 400.0);
+        let mut r0 = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+        r0.events.push(egui::Event::PointerMoved(start));
+        r0.events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out0 = Output::default();
+        let mut d0 = ctx.run_ui(r0, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut out0);
+            });
+        });
+        d0.textures_delta.clear();
+
+        // Cross egui's 8 pt drag hysteresis first (`x=740` -> `0.75` in 440..840 image_rect, NOT `740/1280`!),
+        // then drag back to `x=644` (`204/400 = 0.51`, within `±0.015` snap -> `0.5`).
+        let three_quarter = Pos2::new(740.0, 400.0);
+        let mut r1 = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+        r1.events.push(egui::Event::PointerMoved(three_quarter));
+        let mut out1 = Output::default();
+        let mut d1 = ctx.run_ui(r1, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut out1);
+            });
+        });
+        d1.textures_delta.clear();
+        assert!(
+            out1.actions.iter().any(|a| matches!(a, Action::SetCompare(CompareChoice::Split(p)) if (*p - 0.75).abs() < 1e-3)),
+            "split wipe at x=740 inside 440..840 image_rect must emit Split(0.75), got {:?}",
+            out1.actions
+        );
+
+        let near_center = Pos2::new(644.0, 400.0);
+        let mut r2 = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+        r2.events.push(egui::Event::PointerMoved(near_center));
+        let mut out2 = Output::default();
+        let mut d2 = ctx.run_ui(r2, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut out2);
+            });
+        });
+        d2.textures_delta.clear();
+        assert!(
+            out2.actions.contains(&Action::SetCompare(CompareChoice::Split(0.5))),
+            "split wipe within ±0.015 of center should snap to 0.5, got {:?}",
+            out2.actions
+        );
     }
 }

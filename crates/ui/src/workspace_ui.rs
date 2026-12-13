@@ -716,45 +716,80 @@ pub fn show_workspace_tree_with(
         out,
         active_drag: &mut active_drag,
         content_rects: HashMap::new(),
+        tab_bar_rects: HashMap::new(),
+        tab_pill_rects: HashMap::new(),
     };
 
     render_node(ui, &tree.root, bounds, &mut render_ctx);
+    let tab_bar_rects = render_ctx.tab_bar_rects;
+    let tab_pill_rects = render_ctx.tab_pill_rects;
 
-    // Drag-to-split preview & tear-off handling while dragging a tab pill.
+    // Drag-to-split, tab bar reorder insertion & tear-off handling while dragging a tab pill.
     if let Some(drag) = active_drag {
         let pointer_pos = ui.ctx().input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
         let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
         let window_rect = ui.ctx().content_rect();
 
-        let target = pointer_pos.and_then(|pos| {
-            SplitDropGeometry::resolve_target(
-                pos,
-                &rects_by_pane,
-                DragKind::Tab {
-                    source_pane_id: drag.source_pane_id,
-                    source_pane_tab_count: drag.source_pane_tab_count,
-                },
-                DropSizeLimits::default(),
-                6.0,
-            )
-        });
+        let tear_off = pointer_pos.is_some_and(|pos| SplitDropGeometry::is_tear_off(pos, window_rect, 12.0));
+        let hovered_bar = if tear_off {
+            None
+        } else {
+            pointer_pos.and_then(|pos| {
+                tab_bar_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(pos))
+                    .map(|(&bar_pane_id, &bar_rect)| {
+                        let pills = tab_pill_rects.get(&bar_pane_id).map_or(&[][..], Vec::as_slice);
+                        let insert_idx = SplitDropGeometry::tab_insertion_index(pos.x, pills);
+                        (bar_pane_id, bar_rect, pills, insert_idx)
+                    })
+            })
+        };
+
+        let target = if tear_off || hovered_bar.is_some() {
+            None
+        } else {
+            pointer_pos.and_then(|pos| {
+                SplitDropGeometry::resolve_target(
+                    pos,
+                    &rects_by_pane,
+                    DragKind::Tab {
+                        source_pane_id: drag.source_pane_id,
+                        source_pane_tab_count: drag.source_pane_tab_count,
+                    },
+                    DropSizeLimits::default(),
+                    6.0,
+                )
+            })
+        };
 
         if pointer_down {
-            if let Some(t) = target {
+            if let Some((_, bar_rect, pills, insert_idx)) = hovered_bar {
+                paint_tab_insertion_marker(ui.ctx(), f.palette, bar_rect, pills, insert_idx);
+            } else if let Some(t) = target {
                 paint_drop_preview(ui.ctx(), f.palette, t.preview_rect);
             }
             ui.ctx().data_mut(|d| d.insert_temp(drag_state_id, drag));
         } else {
-            if let Some(pos) = pointer_pos {
-                if SplitDropGeometry::is_tear_off(pos, window_rect, 12.0) {
-                    out.actions.push(Action::TearOffTabToNewWindow(drag.tab_id));
-                } else if let Some(t) = target {
-                    out.actions.push(Action::MoveTabToPane {
+            if tear_off {
+                out.actions.push(Action::TearOffTabToNewWindow(drag.tab_id));
+            } else if let Some((bar_pane_id, _, _, insert_idx)) = hovered_bar {
+                if bar_pane_id != drag.source_pane_id || drag.source_pane_tab_count > 1 {
+                    out.actions.push(Action::MoveTabToPaneAt {
                         tab_id: drag.tab_id,
-                        target_pane_id: t.pane_id,
-                        split: t.zone.split_axis(),
+                        target_pane_id: bar_pane_id,
+                        split: None,
+                        index: Some(insert_idx),
                     });
                 }
+            } else if let Some(t) = target {
+                let split = t.zone.split_axis().map(|axis| (axis, t.zone.inserts_first()));
+                out.actions.push(Action::MoveTabToPaneAt {
+                    tab_id: drag.tab_id,
+                    target_pane_id: t.pane_id,
+                    split,
+                    index: None,
+                });
             }
             ui.ctx().data_mut(|d| d.remove_temp::<ActiveTabDrag>(drag_state_id));
         }
@@ -779,6 +814,8 @@ struct RenderCtx<'a, 'f> {
     out: &'a mut Output,
     active_drag: &'a mut Option<ActiveTabDrag>,
     content_rects: HashMap<u64, Rect>,
+    tab_bar_rects: HashMap<u64, Rect>,
+    tab_pill_rects: HashMap<u64, Vec<Rect>>,
 }
 
 fn render_node(ui: &mut Ui, node: &WorkspaceNodeUi, rect: Rect, ctx: &mut RenderCtx<'_, '_>) {
@@ -897,6 +934,7 @@ fn render_leaf(
             pane_rect.min,
             Pos2::new(pane_rect.max.x, pane_rect.min.y + LEAF_TAB_BAR_HEIGHT),
         );
+        ctx.tab_bar_rects.insert(pane_id, strip_rect);
         render_leaf_tab_bar(ui, strip_rect, pane_id, tabs, active_tab_id, linked_peer.is_some(), is_focused, ctx);
         content_top = strip_rect.max.y;
     }
@@ -931,8 +969,13 @@ fn render_leaf(
         linked: linked_peer.is_some(),
     });
 
-    // Floating top-left Linked Grid <-> Viewer chain `GlassPill` when split (>= 2 panes).
-    if ctx.total_leaves > 1 && content_rect.width() >= 96.0 && content_rect.height() >= 64.0 {
+    // Floating Linked Grid <-> Viewer chain `GlassPill` ONLY on `PaneContentKind::Viewer` panes
+    // (NEVER on `PaneContentKind::Grid` panes where it would cover `GridHeaderBar` buttons!).
+    if kind == PaneContentKind::Viewer
+        && ctx.total_leaves > 1
+        && content_rect.width() >= 96.0
+        && content_rect.height() >= 64.0
+    {
         paint_link_pane_pill(ui, content_rect, pane_id, linked_peer.is_some(), ctx);
     }
 }
@@ -952,7 +995,7 @@ fn render_leaf_tab_bar(
     let marks_focus = is_focused && ctx.total_leaves > 1;
 
     // Bar fill & bottom hairline (accent at 0.45 alpha on focused split pane).
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, p.toolbar);
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, p.bar);
     let hairline_color = if marks_focus { p.accent.gamma_multiply(0.45) } else { p.hairline };
     ui.painter()
         .hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, hairline_color));
@@ -1092,6 +1135,7 @@ fn render_tab_pill(
 ) {
     let p = ctx.f.palette;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, TAB_PILL_HEIGHT), Sense::click_and_drag());
+    ctx.tab_pill_rects.entry(pane_id).or_default().push(rect);
     let hovered = resp.hovered();
     let shows_close = hovered || (is_selected && width >= 130.0);
 
@@ -1312,6 +1356,24 @@ fn paint_drop_preview(ctx: &egui::Context, p: &Palette, preview_rect: Rect) {
     let radius = CornerRadius::same(8);
     painter.rect_filled(preview_rect, radius, p.accent.gamma_multiply(0.12));
     painter.rect_stroke(preview_rect, radius, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+}
+
+fn paint_tab_insertion_marker(ctx: &egui::Context, p: &Palette, bar_rect: Rect, pills: &[Rect], insert_idx: usize) {
+    let painter = ctx.layer_painter(egui::LayerId::new(Order::Foreground, egui::Id::unique("workspace-tab-insert")));
+    let x = if pills.is_empty() {
+        bar_rect.min.x + 8.0
+    } else if insert_idx == 0 {
+        pills[0].min.x - 1.0
+    } else if let Some(prev) = pills.get(insert_idx - 1) {
+        prev.max.x + 1.0
+    } else {
+        pills.last().map_or(bar_rect.min.x + 8.0, |r| r.max.x + 1.0)
+    };
+    painter.vline(
+        x,
+        (bar_rect.min.y + 4.0)..=(bar_rect.max.y - 5.0),
+        Stroke::new(2.0, p.accent),
+    );
 }
 
 fn scope_icon(scope: &SidebarScope) -> Icon {

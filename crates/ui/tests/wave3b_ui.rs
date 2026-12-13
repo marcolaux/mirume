@@ -21,13 +21,14 @@ use mirume_ui::grid_ui::{self, GridToolbarLayout, GridToolbarTier};
 use mirume_ui::i18n::{Language, Tr};
 use mirume_ui::sidebar;
 use mirume_ui::state::{
-    ActivityEntryUi, AlbumEntry, AlbumGroupEntry, CameraCardUi, CompareChoice, CopyRailRole, DayBand,
+    Action, ActivityEntryUi, AlbumEntry, AlbumGroupEntry, CameraCardUi, CompareChoice, CopyRailRole, DayBand,
     DuplicateGroupUi, DuplicateMemberUi, FocusDirection, ForeignXmpBannerUi, Frame, GridFilter, GridHeader,
     ImmichAlbumUi, KindFilter, Output, PaneContentKind, RatingFilter, RootEntry, Settings, SettingsTab, SidebarData,
     SidebarScope, SmartAlbumEntry, SortMode, SurroundBg, TeamClaimBannerUi, TeamStatusUi, VisibleTile, WindowUi,
     WorkspaceLeafTab, WorkspaceNodeUi, WorkspaceSplitAxis, WorkspaceTreeUi,
 };
 use mirume_ui::theme::{self, ChromeTiming, Palette, SystemLook};
+use mirume_ui::widgets;
 use mirume_ui::workspace_ui::{
     self, DragKind, DropSizeLimits, DropZone, MIN_PANE_HEIGHT, MIN_PANE_WIDTH, SplitDropGeometry, TabTitleFormatter,
 };
@@ -519,7 +520,7 @@ fn tab_title_formatter_and_split_drop_geometry() {
 }
 
 #[test]
-fn workspace_tree_renders_panes_tab_bars_and_link_glass_pills() {
+fn workspace_tree_renders_panes_tab_bars_link_pill_only_on_viewer_and_move_tab_at() {
     let fx = FrameFixtures::new(true);
     let ctx = egui::Context::default();
     theme::apply(&ctx, &fx.palette);
@@ -556,27 +557,196 @@ fn workspace_tree_renders_panes_tab_bars_and_link_glass_pills() {
 
     let mut out = Output::default();
     let frame = fx.frame();
-    let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 720.0));
-        workspace_ui::show_workspace_tree(ui, bounds, &mut st, &frame, &mut out);
-    });
+    let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+    let mut full = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(bounds),
+            ..Default::default()
+        },
+        |ui| {
+            workspace_ui::show_workspace_tree(ui, bounds, &mut st, &frame, &mut out);
+        },
+    );
     full.textures_delta.clear();
 
     assert_eq!(out.panes.len(), 2);
     assert!(out.content.is_some());
     assert!(out.split_secondary.is_some());
+    assert_eq!(
+        out.glass_primitives.len(),
+        1,
+        "floating Link GlassPill must render ONLY on the Viewer pane (never on Grid)"
+    );
+
+    // Drag tab 3 (`x = 208..408`, center ~308) from pane 1 onto the Left drop zone of pane 2 (`x = 580, y = 360`) ->
+    // emits `Action::MoveTabToPaneAt` with `split: Some((Horizontal, true))` (`inserts_first = true`)!
+    let start_pos = Pos2::new(300.0, 14.0);
+    let left_edge_of_pane2 = Pos2::new(665.0, 360.0);
+    for events in [
+        vec![
+            egui::Event::PointerMoved(start_pos),
+            egui::Event::PointerButton {
+                pos: start_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        vec![egui::Event::PointerMoved(left_edge_of_pane2)],
+    ] {
+        let mut step_out = Output::default();
+        let mut f_step = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                workspace_ui::show_workspace_tree(ui, bounds, &mut st, &frame, &mut step_out);
+            },
+        );
+        f_step.textures_delta.clear();
+    }
+    let mut drop_out = Output::default();
+    let mut f_drop = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(bounds),
+            events: vec![egui::Event::PointerButton {
+                pos: left_edge_of_pane2,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            workspace_ui::show_workspace_tree(ui, bounds, &mut st, &frame, &mut drop_out);
+        },
+    );
+    f_drop.textures_delta.clear();
     assert!(
-        out.glass_primitives.len() >= 2,
-        "expected floating Link GlassPills on split panes"
+        drop_out.actions.contains(&Action::MoveTabToPaneAt {
+            tab_id: 3,
+            target_pane_id: 2,
+            split: Some((WorkspaceSplitAxis::Horizontal, true)),
+            index: None,
+        }),
+        "expected MoveTabToPaneAt with inserts_first = true, got {:?}",
+        drop_out.actions
+    );
+
+    // Drag tab 3 onto pane 2's LeafTabBar -> emits `MoveTabToPaneAt { split: None, index: Some(_) }`
+    let pane2_bar_pos = Pos2::new(665.0, 14.0);
+    for events in [
+        vec![
+            egui::Event::PointerMoved(start_pos),
+            egui::Event::PointerButton {
+                pos: start_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        vec![egui::Event::PointerMoved(pane2_bar_pos)],
+    ] {
+        let mut step_out = Output::default();
+        let mut f_step = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                workspace_ui::show_workspace_tree(ui, bounds, &mut st, &frame, &mut step_out);
+            },
+        );
+        f_step.textures_delta.clear();
+    }
+    let mut bar_drop_out = Output::default();
+    let mut f_bar = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(bounds),
+            events: vec![egui::Event::PointerButton {
+                pos: pane2_bar_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            workspace_ui::show_workspace_tree(ui, bounds, &mut st, &frame, &mut bar_drop_out);
+        },
+    );
+    f_bar.textures_delta.clear();
+    assert!(
+        bar_drop_out.actions.contains(&Action::MoveTabToPaneAt {
+            tab_id: 3,
+            target_pane_id: 2,
+            split: None,
+            index: Some(0),
+        }),
+        "expected tab bar MoveTabToPaneAt with insertion index, got {:?}",
+        bar_drop_out.actions
+    );
+
+    // Drag tab 3 outside the window (`x = -40, y = 100`) -> emits `Action::TearOffTabToNewWindow(3)`
+    let outside_pos = Pos2::new(-40.0, 100.0);
+    for events in [
+        vec![
+            egui::Event::PointerMoved(start_pos),
+            egui::Event::PointerButton {
+                pos: start_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        vec![egui::Event::PointerMoved(outside_pos)],
+    ] {
+        let mut step_out = Output::default();
+        let mut f_step = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                workspace_ui::show_workspace_tree(ui, bounds, &mut st, &frame, &mut step_out);
+            },
+        );
+        f_step.textures_delta.clear();
+    }
+    let mut tear_out = Output::default();
+    let mut f_tear = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(bounds),
+            events: vec![egui::Event::PointerButton {
+                pos: outside_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            workspace_ui::show_workspace_tree(ui, bounds, &mut st, &frame, &mut tear_out);
+        },
+    );
+    f_tear.textures_delta.clear();
+    assert!(
+        tear_out.actions.contains(&Action::TearOffTabToNewWindow(3)),
+        "expected TearOffTabToNewWindow(3), got {:?}",
+        tear_out.actions
     );
 }
 
 // ============================================================================
-// 3. 6-Tier Responsive GridHeaderBar, Marquee, Notices & Copy Rails Tests
+// 3. 6-Tier Responsive Flat `.bar` GridHeaderBar, Left-Edge Timeline & Alignment
 // ============================================================================
 
 #[test]
-fn grid_header_bar_covers_all_6_width_tiers_without_panic_or_overflow() {
+fn grid_header_bar_covers_all_6_width_tiers_as_flat_bar_and_supports_pink_and_size_sort() {
     let cases = [
         (800.0f32, GridToolbarTier::FullWithCount),
         (680.0, GridToolbarTier::Full),
@@ -590,6 +760,21 @@ fn grid_header_bar_covers_all_6_width_tiers_without_panic_or_overflow() {
     let frame = fx.frame();
     let ctx = egui::Context::default();
     theme::apply(&ctx, &fx.palette);
+
+    // 7th color label `"pink"` & `SortMode::Size` checks
+    assert_eq!(
+        theme::color_label_rgb("pink"),
+        Some(egui::Color32::from_rgb(244, 114, 182))
+    );
+    assert_eq!(grid_ui::COLOR_LABEL_KEYS.len(), 7);
+    assert!(grid_ui::COLOR_LABEL_KEYS.contains(&"pink"));
+    assert_eq!(widgets::COLOR_LABELS.len(), 7);
+    assert!(widgets::COLOR_LABELS.contains(&"pink"));
+    assert_eq!(grid_ui::display_color_label("pink", Language::English), "Pink");
+    assert_eq!(grid_ui::display_color_label("pink", Language::German), "Rosa");
+    assert!(!SortMode::Size.groups_by_day());
+    assert!(SortMode::DateNewest.groups_by_day());
+    assert_eq!(grid_ui::sort_mode_label(&frame, SortMode::Size), "Size");
 
     for (width, expected_tier) in cases {
         let layout = GridToolbarLayout::resolve(width);
@@ -608,17 +793,45 @@ fn grid_header_bar_covers_all_6_width_tiers_without_panic_or_overflow() {
             });
         });
         full.textures_delta.clear();
-        assert!(!out.glass_primitives.is_empty(), "header_bar should emit Liquid Glass backdrop at width {width}");
+        assert!(
+            out.glass_primitives.is_empty(),
+            "flat `.bar` header_bar must NOT emit any GlassPrimitive at width {width}"
+        );
     }
 }
 
 #[test]
-fn grid_pane_renders_marquee_notices_copy_rails_raw_jpg_and_glass_timeline() {
+fn grid_pane_renders_left_edge_52pt_timeline_and_exact_gpu_overlay_alignment() {
     let fx = FrameFixtures::new(true);
     let ctx = egui::Context::default();
     theme::apply(&ctx, &fx.palette);
-    let mut st = WindowUi::default();
+    let mut st = WindowUi {
+        sidebar: false,
+        inspector: false,
+        ..WindowUi::default()
+    };
     st.extra.reduce_motion = true;
+    st.extra.day_spans = vec![
+        (20_370, 0.0, 0.30),
+        (20_400, 0.30, 0.75),
+        (20_434, 0.75, 1.0),
+    ];
+    st.extra.immich_albums = vec![ImmichAlbumUi {
+        id: "uuid-kyoto-2026".into(),
+        name: "Kyoto 2026".into(),
+        count: 18,
+        shared: false,
+        read_only_viewer: false,
+    }];
+    st.extra.multi_scopes = vec![SidebarScope::ImmichAlbum("uuid-kyoto-2026".into())];
+    assert_eq!(
+        grid_ui::scope_label_for(
+            &SidebarScope::ImmichAlbum("uuid-kyoto-2026".into()),
+            Some(&st),
+            &fx.frame(),
+        ),
+        "Kyoto 2026"
+    );
     st.extra.foreign_xmp = Some(ForeignXmpBannerUi {
         item_key: 1,
         source_app: "Lightroom".into(),
@@ -635,38 +848,99 @@ fn grid_pane_renders_marquee_notices_copy_rails_raw_jpg_and_glass_timeline() {
         (2i64, CopyRailRole::Middle),
         (3i64, CopyRailRole::Trailing),
     ]);
-    st.diagnostics.grid_show_original = true;
-    st.grid_marquee_origin = Some(Pos2::new(20.0, 120.0));
+    st.diagnostics.grid_show_original = false;
+    st.grid_marquee_origin = Some(Pos2::new(120.0, 180.0));
 
     let frame = fx.frame();
     let mut out = Output::default();
+    let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
     let raw = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+        screen_rect: Some(area),
         events: vec![egui::Event::PointerMoved(Pos2::new(300.0, 260.0))],
         ..Default::default()
     };
 
+    let mut gpu_rect = Rect::NOTHING;
     let mut full = ctx.run_ui(raw, |ui| {
-        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
-        let gpu_rect = grid_ui::show_grid_pane(ui, area, &mut st, &frame, &mut out);
-        assert_eq!(gpu_rect, area, "edge-to-edge grid spans under floating glass header");
+        // Even with collapsed sidebar/inspector header insets (`156.0`, `38.0`),
+        // left timeline stays flush at `area.min.x` (52 pt) and `gpu_rect` spans to `area.max.x`!
+        gpu_rect = grid_ui::show_grid_pane_with_insets(ui, area, 156.0, 38.0, &mut st, &frame, &mut out);
     });
     full.textures_delta.clear();
 
-    // Expect floating glass primitives for header bar + 5 pt squircle timeline + ORIGINAL pill
-    assert!(
-        out.glass_primitives.len() >= 2,
-        "expected glass primitives from header_bar and DateTimelineScroller, got {}",
-        out.glass_primitives.len()
+    assert_eq!(
+        gpu_rect.min.x,
+        area.min.x + grid_ui::SCRUBBER_WIDTH,
+        "DateTimelineScroller must sit flush on the left edge (52 pt)"
     );
+    assert_eq!(gpu_rect.max.x, area.max.x, "tiles_rect must span full right edge");
+    assert!(
+        gpu_rect.min.y > area.min.y,
+        "tiles_rect must begin strictly below flat header and sub-bars"
+    );
+    assert!(
+        out.glass_primitives.is_empty(),
+        "flat `.bar` header, sub-bars, and left DateTimelineScroller must emit zero GlassCard primitives"
+    );
+
+    // Verify exact pixel-for-pixel click coordinate alignment between `gpu_rect` and `grid_overlay`:
+    // clicking at `gpu_rect.min + (25, 45)` MUST emit `Action::GridClick { pos: [25.0, 45.0], .. }`!
+    st.grid_marquee_origin = None;
+    let click_pt = gpu_rect.min + Vec2::new(25.0, 45.0);
+    for pressed in [true, false] {
+        let mut click_out = Output::default();
+        let mut f_click = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(area),
+                events: vec![
+                    egui::Event::PointerMoved(click_pt),
+                    egui::Event::PointerButton {
+                        pos: click_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let r = grid_ui::show_grid_pane_with_insets(ui, area, 156.0, 38.0, &mut st, &frame, &mut click_out);
+                assert_eq!(r, gpu_rect);
+            },
+        );
+        f_click.textures_delta.clear();
+        if !pressed {
+            assert!(
+                click_out.actions.contains(&Action::GridClick {
+                    pos: [25.0, 45.0],
+                    shift: false,
+                    toggle: false,
+                    double: false,
+                }),
+                "expected exact local click [25.0, 45.0] relative to gpu_rect.min, got {:?}",
+                click_out.actions
+            );
+        }
+    }
 }
 
 // ============================================================================
-// 4. Multi-Scope Sidebar Tests
+// 4. Multi-Scope Sidebar, Offline Roots, Smart Album Counts & Drag-to-Album Tests
 // ============================================================================
 
 #[test]
-fn sidebar_renders_project_cards_groups_smart_albums_immich_and_missing() {
+fn sidebar_renders_project_cards_groups_smart_albums_immich_offline_and_team_claims() {
+    assert_eq!(sidebar::team_scope_key(&SidebarScope::Root(1)).as_deref(), Some("root:1"));
+    assert_eq!(
+        sidebar::team_scope_key(&SidebarScope::Folder {
+            root_key: 1,
+            rel_prefix: "2026/Kyoto".into(),
+        })
+        .as_deref(),
+        Some("folder:1:2026/Kyoto")
+    );
+    assert_eq!(sidebar::team_scope_key(&SidebarScope::Album(10)).as_deref(), Some("album:10"));
+
     for dark in [true, false] {
         let fx = FrameFixtures::new(dark);
         let ctx = egui::Context::default();
@@ -675,6 +949,10 @@ fn sidebar_renders_project_cards_groups_smart_albums_immich_and_missing() {
         st.extra.project_name = Some("Autumn Monograph.mirume".into());
         st.extra.recent_projects = vec![PathBuf::from("/Users/marco/Autumn Monograph.mirume")];
         st.extra.multi_scopes = vec![SidebarScope::Root(1), SidebarScope::Album(10)];
+        st.extra.smart_album_counts.insert(200, 37);
+        st.extra.offline_roots.insert(1);
+        st.extra.scanning_roots.insert(2);
+        st.extra.team_scope_claims.insert("album:10".into(), "Marco".into());
         st.extra.camera_cards = vec![CameraCardUi {
             mount_path: PathBuf::from("/Volumes/FUJI_SD"),
             name: "FUJI_SD".into(),
@@ -702,6 +980,8 @@ fn sidebar_renders_project_cards_groups_smart_albums_immich_and_missing() {
         ];
         st.extra.can_put_back_trash = true;
         st.new_album_group_open = true;
+        st.renaming_album_group = Some((100, "Trips 2026".into()));
+        st.confirm_remove_root = Some((1, "2025".into()));
 
         let frame = fx.frame();
         let mut out = Output::default();

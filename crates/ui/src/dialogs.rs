@@ -16,6 +16,7 @@ use mirume_core::smart_album::{
     ColorLabel, MatchKind, SmartAlbumField, SmartAlbumOperator, SmartAlbumPredicate, SmartAlbumRule, SmartAlbumValue,
     format_iso8601_utc, parse_iso8601_utc,
 };
+use mirume_develop::LutDomain;
 use mirume_develop::export_plan::{
     BorderUnit, BuiltInExportPreset, ExportColorSpace, ExportLocationBase, ExportMetadataPolicy, ExportPreset,
     ExportRecipeFormat, ExportScale, ExportTemplate, FolderTemplateProblem, GroupCheckState, OutputSharpening,
@@ -198,7 +199,7 @@ pub fn smart_album_editor_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
                                         }
 
                                         // Typed value editor
-                                        render_smart_value_editor(ui, p, idx, rule);
+                                        render_smart_value_editor(ui, p, f, idx, rule);
 
                                         // Trailing `-` / `+` row buttons
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -242,19 +243,28 @@ pub fn smart_album_editor_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
             ui.add_space(6.0);
 
             let can_save = !st.smart_album_sheet.name.trim().is_empty();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let save_btn = egui::Button::new(
-                    RichText::new("Save Smart Album")
-                        .font(FontId::new(12.5, semibold()))
-                        .color(p.on_accent),
-                )
-                .fill(p.accent);
-                if ui.add_enabled(can_save, save_btn).clicked() {
-                    save_requested = true;
+            ui.horizontal(|ui| {
+                if let Some(live_count) = st.smart_album_sheet.live_match_count {
+                    ui.label(
+                        RichText::new(f.tr.count("smart-album-live-matches", live_count))
+                            .font(FontId::new(12.0, semibold()))
+                            .color(p.accent),
+                    );
                 }
-                if ui.button(f.tr.t("export-cancel")).clicked() {
-                    cancel_clicked = true;
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let save_btn = egui::Button::new(
+                        RichText::new("Save Smart Album")
+                            .font(FontId::new(12.5, semibold()))
+                            .color(p.on_accent),
+                    )
+                    .fill(p.accent);
+                    if ui.add_enabled(can_save, save_btn).clicked() {
+                        save_requested = true;
+                    }
+                    if ui.button(f.tr.t("export-cancel")).clicked() {
+                        cancel_clicked = true;
+                    }
+                });
             });
         });
 
@@ -354,7 +364,7 @@ fn normalize_value_for_rule(field: SmartAlbumField, op: SmartAlbumOperator, prev
     }
 }
 
-fn render_smart_value_editor(ui: &mut Ui, p: &Palette, idx: usize, rule: &mut SmartAlbumRule) {
+fn render_smart_value_editor(ui: &mut Ui, p: &Palette, f: &Frame<'_>, idx: usize, rule: &mut SmartAlbumRule) {
     if matches!(rule.op, SmartAlbumOperator::IsEmpty | SmartAlbumOperator::IsNotEmpty) {
         rule.value = SmartAlbumValue::None;
         return;
@@ -362,14 +372,15 @@ fn render_smart_value_editor(ui: &mut Ui, p: &Palette, idx: usize, rule: &mut Sm
 
     match rule.field {
         SmartAlbumField::Rating => {
-            let mut stars = match rule.value {
-                SmartAlbumValue::Int(v) => v.clamp(0, 5) as u8,
+            // Preserve `-1` for `"Rating is Rejected"` (matching `SmartAlbumEditorSheet.swift` & `crates/db/src/smart_album.rs`)!
+            let mut rating_val: i64 = match rule.value {
+                SmartAlbumValue::Int(v) => v.clamp(-1, 5),
                 _ => 3,
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for n in 1u8..=5 {
-                    let filled = n <= stars;
+                for n in 1i64..=5 {
+                    let filled = rating_val > 0 && n <= rating_val;
                     let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
                     icons::paint(
                         ui.painter(),
@@ -378,16 +389,34 @@ fn render_smart_value_editor(ui: &mut Ui, p: &Palette, idx: usize, rule: &mut Sm
                         if filled { p.star_gold } else { p.tertiary },
                     );
                     if resp.clicked() {
-                        stars = if stars == n { 0 } else { n };
+                        rating_val = if rating_val == n { 0 } else { n };
+                    }
+                }
+                ui.add_space(4.0);
+                if ui
+                    .selectable_label(rating_val == 0, f.tr.t("filter-rating-unrated"))
+                    .clicked()
+                {
+                    rating_val = 0;
+                }
+                if ui
+                    .selectable_label(rating_val == -1, f.tr.t("smart-album-rejected"))
+                    .on_hover_text("Rating is Rejected")
+                    .clicked()
+                {
+                    rating_val = -1;
+                    if !matches!(rule.op, SmartAlbumOperator::Equals | SmartAlbumOperator::NotEquals) {
+                        rule.op = SmartAlbumOperator::Equals;
                     }
                 }
             });
-            rule.value = SmartAlbumValue::Int(i64::from(stars));
+            rule.value = SmartAlbumValue::Int(rating_val);
         }
         SmartAlbumField::ColorLabel => {
             let mut cur = match &rule.value {
-                SmartAlbumValue::Text(s) => s.clone(),
-                _ => "Red".to_owned(),
+                SmartAlbumValue::Text(s) => ColorLabel::from_xmp_label(s)
+                    .map_or_else(|| s.clone(), |lbl| lbl.xmp_name().to_owned()),
+                _ => ColorLabel::Red.xmp_name().to_owned(),
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -404,6 +433,16 @@ fn render_smart_value_editor(ui: &mut Ui, p: &Palette, idx: usize, rule: &mut Sm
                         cur = name.to_owned();
                     }
                 }
+                ui.add_space(4.0);
+                egui::ComboBox::from_id_salt(("sa-color-label", idx))
+                    .width(86.0)
+                    .selected_text(&cur)
+                    .show_ui(ui, |ui| {
+                        for lbl in ColorLabel::ALL {
+                            let name = lbl.xmp_name();
+                            ui.selectable_value(&mut cur, name.to_owned(), name);
+                        }
+                    });
             });
             rule.value = SmartAlbumValue::Text(cur);
         }
@@ -1422,6 +1461,7 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
             ui.separator();
             ui.add_space(6.0);
 
+            let mut set_keeper_req: Option<(usize, i64)> = None;
             egui::ScrollArea::vertical()
                 .id_salt("duplicates-groups-scroll")
                 .max_height(240.0)
@@ -1429,7 +1469,7 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
                     if s.groups.is_empty() && !s.scanning {
                         ui.label(RichText::new("No exact SHA-256 duplicates detected.").color(p.secondary));
                     }
-                    for group in &s.groups {
+                    for (group_idx, group) in s.groups.iter().enumerate() {
                         let short_hash: String = group.hash_hex.chars().take(12).collect();
                         ui.label(
                             RichText::new(format!("SHA-256 {short_hash}…"))
@@ -1437,39 +1477,58 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
                                 .color(p.tertiary),
                         );
                         for member in &group.members {
-                            ui.horizontal(|ui| {
-                                if member.keeper {
-                                    ui.label(
-                                        RichText::new("KEEPER")
-                                            .font(FontId::new(9.5, semibold()))
-                                            .color(Color32::from_rgb(0x30, 0xd1, 0x58)),
-                                    );
-                                } else {
-                                    let mut checked = s.selected_trash_keys.contains(&member.key);
-                                    if ui.checkbox(&mut checked, "").changed() {
-                                        if checked {
-                                            s.selected_trash_keys.insert(member.key);
-                                        } else {
-                                            s.selected_trash_keys.remove(&member.key);
+                            ui.push_id((group_idx, member.key), |ui| {
+                                ui.horizontal(|ui| {
+                                    if member.keeper {
+                                        ui.label(
+                                            RichText::new("KEEPER")
+                                                .font(FontId::new(9.5, semibold()))
+                                                .color(Color32::from_rgb(0x30, 0xd1, 0x58)),
+                                        );
+                                    } else {
+                                        let mut checked = s.selected_trash_keys.contains(&member.key);
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            if checked {
+                                                s.selected_trash_keys.insert(member.key);
+                                            } else {
+                                                s.selected_trash_keys.remove(&member.key);
+                                            }
+                                        }
+                                        if ui.small_button(f.tr.t("duplicates-keep")).clicked() {
+                                            set_keeper_req = Some((group_idx, member.key));
                                         }
                                     }
-                                }
-                                ui.label(RichText::new(&member.filename).color(p.text));
-                                ui.label(
-                                    RichText::new(format_bytes(member.bytes))
-                                        .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(p.secondary),
-                                );
-                                ui.label(
-                                    RichText::new(member.path.display().to_string())
-                                        .size(10.5)
-                                        .color(p.tertiary),
-                                );
+                                    ui.label(RichText::new(&member.filename).color(p.text));
+                                    ui.label(
+                                        RichText::new(format_bytes(member.bytes))
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .color(p.secondary),
+                                    );
+                                    ui.label(
+                                        RichText::new(member.path.display().to_string())
+                                            .size(10.5)
+                                            .color(p.tertiary),
+                                    );
+                                });
                             });
                         }
                         ui.add_space(6.0);
                     }
                 });
+
+            if let Some((group_idx, keeper_key)) = set_keeper_req {
+                if let Some(group) = s.groups.get_mut(group_idx) {
+                    for member in &mut group.members {
+                        member.keeper = member.key == keeper_key;
+                        if member.keeper {
+                            s.selected_trash_keys.remove(&member.key);
+                        } else {
+                            s.selected_trash_keys.insert(member.key);
+                        }
+                    }
+                }
+                out.actions.push(Action::SetDuplicateKeeper { group_idx, key: keeper_key });
+            }
 
             if let Some(status) = &s.status {
                 ui.add_space(4.0);
@@ -1481,22 +1540,34 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Files are moved safely to macOS Trash (recoverable).")
+                    RichText::new("Files moved to Trash remain recoverable in macOS Trash.")
                         .size(11.0)
                         .color(p.secondary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let count = s.selected_trash_keys.len();
-                    let btn = egui::Button::new(
-                        RichText::new(format!("Move Selected Duplicates to Trash ({count})"))
+                    let mut sorted_keys: Vec<i64> = s.selected_trash_keys.iter().copied().collect();
+                    sorted_keys.sort_unstable();
+
+                    let trash_btn = egui::Button::new(
+                        RichText::new(format!("{} ({count})", f.tr.t("duplicates-trash-selected")))
                             .font(FontId::new(12.0, semibold()))
                             .color(Color32::WHITE),
                     )
                     .fill(p.danger);
-                    if ui.add_enabled(count > 0, btn).clicked() {
-                        let keys: Vec<i64> = s.selected_trash_keys.iter().copied().collect();
-                        out.actions.push(Action::TrashDuplicates(keys));
+                    if ui.add_enabled(count > 0, trash_btn).clicked() {
+                        out.actions.push(Action::TrashDuplicates(sorted_keys.clone()));
                     }
+
+                    let rm_btn = egui::Button::new(
+                        RichText::new(format!("{} ({count})", f.tr.t("duplicates-remove-library")))
+                            .font(FontId::new(12.0, semibold()))
+                            .color(p.text),
+                    );
+                    if ui.add_enabled(count > 0, rm_btn).clicked() {
+                        out.actions.push(Action::RemoveDuplicatesFromLibrary(sorted_keys));
+                    }
+
                     if ui.button(f.tr.t("export-cancel")).clicked() {
                         cancel_clicked = true;
                     }
@@ -1529,20 +1600,18 @@ pub fn capture_one_import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
     }
 
     let s = &mut st.capture_one_sheet;
-    egui::Window::new("Import Capture One Catalog")
+    egui::Window::new(f.tr.t("capture-one-title"))
         .id(egui::Id::unique("mirume-capture-one-sheet"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
-        .fixed_size([460.0, 0.0])
+        .fixed_size([496.0, 0.0])
         .show(ctx, |ui| {
             ui.label(
-                RichText::new(
-                    "Non-destructively import ratings, color tags, albums, and develop recipes from a Capture One catalog (.cocatalogdb). Your original catalog is opened read-only.",
-                )
-                .size(12.0)
-                .color(p.secondary),
+                RichText::new(f.tr.t("capture-one-desc"))
+                    .size(12.0)
+                    .color(p.secondary),
             );
             ui.add_space(10.0);
 
@@ -1554,18 +1623,82 @@ pub fn capture_one_import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
                     .unwrap_or_else(|| "No .cocatalogdb selected".to_owned());
                 ui.label(RichText::new(path_lbl).size(12.0).color(p.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Choose .cocatalogdb…").clicked() {
+                    if ui.button(f.tr.t("capture-one-choose")).clicked() {
                         out.actions.push(Action::PickCaptureOneCatalog);
                     }
                 });
             });
 
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(f.tr.t("capture-one-options"))
+                    .font(FontId::new(12.0, semibold()))
+                    .color(p.secondary),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.checkbox(&mut s.import_ratings, f.tr.t("capture-one-ratings"));
+                ui.checkbox(&mut s.import_labels, f.tr.t("capture-one-labels"));
+                ui.checkbox(&mut s.import_albums, f.tr.t("capture-one-albums"));
+                ui.checkbox(&mut s.import_keywords, f.tr.t("capture-one-keywords"));
+            });
+
+            // Folder Mappings list (`Action::PickCaptureOneFolderMapping { index }`).
+            if !s.folder_mappings.is_empty() {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(f.tr.t("capture-one-folder-mappings"))
+                        .font(FontId::new(12.0, semibold()))
+                        .color(p.text),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("capture-one-folder-mappings-scroll")
+                    .max_height(132.0)
+                    .show(ui, |ui| {
+                        for (index, (c1_root, local_opt)) in s.folder_mappings.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(c1_root).size(11.5).color(p.text));
+                                    ui.label(RichText::new("→").color(p.tertiary));
+                                    match local_opt {
+                                        Some(local) => {
+                                            ui.label(
+                                                RichText::new(local.display().to_string())
+                                                    .size(11.5)
+                                                    .color(p.secondary),
+                                            );
+                                        }
+                                        None => {
+                                            ui.label(
+                                                RichText::new(f.tr.t("team-root-missing"))
+                                                    .size(11.5)
+                                                    .color(p.warning),
+                                            );
+                                        }
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button(f.tr.t("team-locate-root")).clicked() {
+                                            out.actions.push(Action::PickCaptureOneFolderMapping { index });
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+            }
+
             if s.imported_items > 0 || s.imported_recipes > 0 {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!(
-                        "Imported {} items · {} develop recipes",
-                        s.imported_items, s.imported_recipes
+                        "{} items matched · {}: {}",
+                        s.imported_items,
+                        f.tr.t("capture-one-applied"),
+                        s.imported_recipes
                     ))
                     .size(12.0)
                     .color(p.accent),
@@ -1578,10 +1711,11 @@ pub fn capture_one_import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
             }
 
             ui.add_space(12.0);
-            let can_run = s.catalog_path.is_some();
+            let any_opt = s.import_ratings || s.import_labels || s.import_albums || s.import_keywords;
+            let can_run = s.catalog_path.is_some() && any_opt;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let btn = egui::Button::new(
-                    RichText::new("Import Catalog")
+                    RichText::new(f.tr.t("capture-one-run"))
                         .font(FontId::new(12.5, semibold()))
                         .color(p.on_accent),
                 )
@@ -1598,14 +1732,31 @@ pub fn capture_one_import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
     if cancel_clicked {
         open = false;
     }
-    if open && st.capture_one_sheet.catalog_path.is_some() && enter_pressed_outside_multiline(ctx) {
+    let any_c1_opt = st.capture_one_sheet.import_ratings
+        || st.capture_one_sheet.import_labels
+        || st.capture_one_sheet.import_albums
+        || st.capture_one_sheet.import_keywords;
+    if open && st.capture_one_sheet.catalog_path.is_some() && any_c1_opt && enter_pressed_outside_multiline(ctx) {
         run_c1 = true;
     }
 
     if run_c1
-        && let Some(path) = st.capture_one_sheet.catalog_path.clone()
+        && let Some(catalog_path) = st.capture_one_sheet.catalog_path.clone()
     {
-        out.actions.push(Action::RunCaptureOneImport(path));
+        let folder_mappings: Vec<(String, PathBuf)> = st
+            .capture_one_sheet
+            .folder_mappings
+            .iter()
+            .filter_map(|(c1, local)| local.as_ref().map(|p| (c1.clone(), p.clone())))
+            .collect();
+        out.actions.push(Action::RunCaptureOneImportWithOptions {
+            catalog_path,
+            import_ratings: st.capture_one_sheet.import_ratings,
+            import_labels: st.capture_one_sheet.import_labels,
+            import_albums: st.capture_one_sheet.import_albums,
+            import_keywords: st.capture_one_sheet.import_keywords,
+            folder_mappings,
+        });
     }
     st.capture_one_sheet.open = open;
 }
@@ -1613,6 +1764,32 @@ pub fn capture_one_import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
 // ============================================================================
 // 7. ExportLutSheet (`#LUMIXPHOTOSTYLE` 33³)
 // ============================================================================
+
+fn lut_domain_label(domain: LutDomain) -> &'static str {
+    match domain {
+        LutDomain::DisplaySrgb => "Display sRGB",
+        LutDomain::PanasonicVLog => "Panasonic V-Log",
+        LutDomain::SonySLog3 => "Sony S-Log3",
+        LutDomain::SonySLog2 => "Sony S-Log2",
+        LutDomain::AppleLog => "Apple Log",
+        LutDomain::CanonCLog3 => "Canon C-Log3",
+        LutDomain::NikonNLog => "Nikon N-Log",
+        LutDomain::FujiFLog2 => "Fujifilm F-Log2",
+        LutDomain::DjiDLogM => "DJI D-Log",
+    }
+}
+
+const EXPORT_LUT_DOMAINS: &[LutDomain] = &[
+    LutDomain::DisplaySrgb,
+    LutDomain::PanasonicVLog,
+    LutDomain::SonySLog3,
+    LutDomain::AppleLog,
+    LutDomain::CanonCLog3,
+    LutDomain::NikonNLog,
+    LutDomain::FujiFLog2,
+    LutDomain::DjiDLogM,
+    LutDomain::SonySLog2,
+];
 
 /// 3D `.cube` LUT & Panasonic Lumix Photo Style (`#LUMIXPHOTOSTYLE`) export sheet.
 pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
@@ -1629,20 +1806,31 @@ pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
     }
 
     let s = &mut st.export_lut_sheet;
-    egui::Window::new("Export 3D LUT (.cube)")
+    egui::Window::new(f.tr.t("export-lut-title"))
         .id(egui::Id::unique("mirume-export-lut-sheet"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
-        .fixed_size([440.0, 0.0])
+        .fixed_size([464.0, 0.0])
         .show(ctx, |ui| {
             egui::Grid::new("export-lut-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
                 ui.label(RichText::new("Title").color(p.secondary));
-                ui.add(egui::TextEdit::singleline(&mut s.title).desired_width(240.0));
+                ui.add(egui::TextEdit::singleline(&mut s.title).desired_width(250.0));
                 ui.end_row();
 
-                ui.label(RichText::new("Cube Size").color(p.secondary));
+                ui.label(RichText::new(f.tr.t("export-lut-domain")).color(p.secondary));
+                egui::ComboBox::from_id_salt("export-lut-log-domain")
+                    .width(250.0)
+                    .selected_text(lut_domain_label(s.log_domain))
+                    .show_ui(ui, |ui| {
+                        for &dom in EXPORT_LUT_DOMAINS {
+                            ui.selectable_value(&mut s.log_domain, dom, lut_domain_label(dom));
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(RichText::new(f.tr.t("export-lut-size")).color(p.secondary));
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!s.lumix_photo_style, |ui| {
                         for size in [17u32, 33, 65] {
@@ -1654,15 +1842,16 @@ pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
 
                 ui.label("");
                 if ui
-                    .checkbox(&mut s.lumix_photo_style, "Panasonic Lumix Photo Style (#LUMIXPHOTOSTYLE, 33³)")
+                    .checkbox(&mut s.lumix_photo_style, f.tr.t("export-lut-lumix"))
                     .changed()
                     && s.lumix_photo_style
                 {
                     s.cube_size = 33;
+                    s.log_domain = LutDomain::PanasonicVLog;
                 }
                 ui.end_row();
 
-                ui.label(RichText::new("Destination").color(p.secondary));
+                ui.label(RichText::new(f.tr.t("export-destination")).color(p.secondary));
                 ui.horizontal(|ui| {
                     let dst = s
                         .destination
@@ -1671,7 +1860,7 @@ pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
                         .unwrap_or_else(|| "Choose .cube path…".to_owned());
                     ui.label(RichText::new(dst).size(12.0).color(p.text));
                     if ui.button("Choose…").clicked() {
-                        out.actions.push(Action::PickExportDestination);
+                        out.actions.push(Action::PickExportLutDestination);
                     }
                 });
                 ui.end_row();
@@ -1686,7 +1875,7 @@ pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
             let can_run = s.destination.is_some() && !s.title.trim().is_empty();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let btn = egui::Button::new(
-                    RichText::new("Export .cube")
+                    RichText::new(f.tr.t("export-lut-run"))
                         .font(FontId::new(12.5, semibold()))
                         .color(p.on_accent),
                 )
@@ -1714,9 +1903,10 @@ pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
     if run_lut
         && let Some(destination) = st.export_lut_sheet.destination.clone()
     {
-        out.actions.push(Action::RunExportLut {
+        out.actions.push(Action::RunExportLutWithDomain {
             cube_size: if st.export_lut_sheet.lumix_photo_style { 33 } else { st.export_lut_sheet.cube_size },
             lumix_photo_style: st.export_lut_sheet.lumix_photo_style,
+            log_domain: st.export_lut_sheet.log_domain,
             title: st.export_lut_sheet.title.trim().to_owned(),
             destination,
         });
@@ -1769,19 +1959,29 @@ pub fn settings_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
             ui.add_space(8.0);
 
             match st.settings_tab {
-                SettingsTab::General => render_settings_general_tab(ui, p, &mut s, f, out),
-                SettingsTab::Immich => render_settings_immich_tab(ui, p, st, out),
+                SettingsTab::General => render_settings_general_tab(ui, p, st, &mut s, f, out),
+                SettingsTab::Immich => render_settings_immich_tab(ui, p, st, f, out),
                 SettingsTab::Team => render_settings_team_tab(ui, p, st, f, out),
             }
         });
 
+    if !open {
+        st.confirm_clear_cache = false;
+    }
     st.settings_open = open;
     if s != f.settings {
         out.actions.push(Action::Settings(s));
     }
 }
 
-fn render_settings_general_tab(ui: &mut Ui, p: &Palette, s: &mut Settings, f: &Frame<'_>, out: &mut Output) {
+fn render_settings_general_tab(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &mut WindowUi,
+    s: &mut Settings,
+    f: &Frame<'_>,
+    out: &mut Output,
+) {
     egui::Grid::new("settings-general-sheet-grid")
         .num_columns(2)
         .spacing([16.0, 10.0])
@@ -1843,33 +2043,54 @@ fn render_settings_general_tab(ui: &mut Ui, p: &Palette, s: &mut Settings, f: &F
             });
             ui.end_row();
 
-            // Liquid Glass & Sidebar Transparency + Rating Chime
-            ui.label("Appearance");
+            // Liquid Glass, Sidebar Transparency, Rating Chime & Automatic Video LOG Preview
+            ui.label("Appearance & Video");
             ui.vertical(|ui| {
-                ui.checkbox(&mut s.liquid_glass_transparency, "Liquid Glass & Sidebar Transparency");
-                ui.checkbox(&mut s.rating_chime, "Play subtle chime when rating");
+                ui.checkbox(&mut s.liquid_glass_transparency, f.tr.t("settings-liquid-glass"));
+                ui.checkbox(&mut s.rating_chime, f.tr.t("settings-rating-chime"));
+                ui.checkbox(&mut s.applies_log_correction, f.tr.t("settings-auto-log"));
             });
             ui.end_row();
 
-            // 3 XMP Sidecar toggles
+            // Opt-in XMP Sidecar toggles (CLAUDE.md Invariant 3)
             ui.label("XMP Sidecars");
             ui.vertical(|ui| {
                 ui.checkbox(&mut s.write_xmp_ratings, f.tr.t("settings-xmp-ratings"));
-                ui.checkbox(&mut s.write_xmp_edits, "Write develop edits to .xmp sidecars");
-                ui.checkbox(&mut s.read_foreign_xmp, "Detect foreign Lightroom XMP sidecars");
+                ui.checkbox(&mut s.write_xmp_tags, f.tr.t("settings-xmp-tags"));
+                ui.checkbox(&mut s.write_xmp_edits, f.tr.t("settings-xmp-edits"));
+                ui.checkbox(&mut s.read_foreign_xmp, f.tr.t("settings-read-foreign-xmp"));
             });
             ui.end_row();
 
-            // Thumbnail Cache
+            // Thumbnail Cache with inline two-step confirmation (`st.confirm_clear_cache`)
             ui.label(f.tr.t("settings-cache"));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format_bytes(f.cache_bytes))
                         .font(FontId::new(12.0, FontFamily::Monospace))
                         .color(p.secondary),
                 );
-                if ui.button(f.tr.t("settings-cache-clear")).clicked() {
-                    out.actions.push(Action::ClearThumbnailCache);
+                if st.confirm_clear_cache {
+                    ui.label(
+                        RichText::new(f.tr.t("settings-cache-confirm-prompt"))
+                            .font(FontId::new(11.5, semibold()))
+                            .color(p.warning),
+                    );
+                    let confirm_btn = egui::Button::new(
+                        RichText::new(f.tr.t("settings-cache-confirm-btn"))
+                            .font(FontId::new(11.5, semibold()))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.danger);
+                    if ui.add(confirm_btn).clicked() {
+                        st.confirm_clear_cache = false;
+                        out.actions.push(Action::ClearThumbnailCache);
+                    }
+                    if ui.button(f.tr.t("export-cancel")).clicked() {
+                        st.confirm_clear_cache = false;
+                    }
+                } else if ui.button(f.tr.t("settings-cache-clear")).clicked() {
+                    st.confirm_clear_cache = true;
                 }
             });
             ui.end_row();
@@ -1900,11 +2121,11 @@ fn render_settings_general_tab(ui: &mut Ui, p: &Palette, s: &mut Settings, f: &F
     );
 }
 
-fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, out: &mut Output) {
+fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let im = &mut st.immich_settings;
 
     egui::Grid::new("settings-immich-grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-        ui.label(RichText::new("Server URL").color(p.secondary));
+        ui.label(RichText::new(f.tr.t("immich-server-url")).color(p.secondary));
         ui.add(
             egui::TextEdit::singleline(&mut im.server_url)
                 .hint_text("https://photos.example.com")
@@ -1912,7 +2133,7 @@ fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, out: 
         );
         ui.end_row();
 
-        ui.label(RichText::new("API Key").color(p.secondary));
+        ui.label(RichText::new(f.tr.t("immich-api-key")).color(p.secondary));
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut im.api_key_draft)
@@ -1928,10 +2149,24 @@ fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, out: 
 
         ui.label(RichText::new("__edit Publisher").color(p.secondary));
         ui.vertical(|ui| {
-            ui.checkbox(&mut im.publish_edits, "Publish edited renders into __edit/ subfolder");
-            if let Some(root) = &im.edits_root {
-                ui.label(RichText::new(root.display().to_string()).size(11.0).color(p.tertiary));
-            }
+            ui.checkbox(&mut im.publish_edits, f.tr.t("immich-publish-edits"));
+            ui.horizontal_wrapped(|ui| {
+                let root_lbl = im
+                    .edits_root
+                    .as_ref()
+                    .map(|r| r.display().to_string())
+                    .unwrap_or_else(|| "Default (__edit/ beside source)".to_owned());
+                ui.label(RichText::new(root_lbl).size(11.0).color(p.tertiary));
+                if ui.small_button(f.tr.t("immich-choose-edits-root")).clicked() {
+                    out.actions.push(Action::PickImmichEditsRoot);
+                }
+                if ui
+                    .add_enabled(f.selected_count > 0, egui::Button::new(f.tr.t("immich-publish-now")).small())
+                    .clicked()
+                {
+                    out.actions.push(Action::ImmichPublishSelectedEdits);
+                }
+            });
         });
         ui.end_row();
     });
@@ -2027,6 +2262,10 @@ fn render_settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fra
     let connected_status = f.team_status.filter(|t| t.connected);
 
     if let Some(ts) = connected_status {
+        if st.team_author_draft.is_empty() && !ts.author.is_empty() {
+            st.team_author_draft = ts.author.clone();
+        }
+
         ui.horizontal(|ui| {
             let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().circle_filled(dot_rect.center(), 4.2, Color32::from_rgb(0x30, 0xd1, 0x58));
@@ -2043,7 +2282,24 @@ fn render_settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fra
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
                 ui.label(RichText::new(f.tr.t("team-author")).color(p.secondary));
-                ui.label(&ts.author);
+                ui.horizontal(|ui| {
+                    let author_resp = ui.add(
+                        egui::TextEdit::singleline(&mut st.team_author_draft)
+                            .id_salt("team-connected-author-edit")
+                            .desired_width(180.0),
+                    );
+                    let trimmed = st.team_author_draft.trim();
+                    let author_dirty = !trimmed.is_empty() && trimmed != ts.author;
+                    let commit_author = ui
+                        .add_enabled(author_dirty, egui::Button::new(f.tr.t("inspector-save")).small())
+                        .clicked()
+                        || (author_dirty
+                            && author_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(Key::Enter)));
+                    if commit_author {
+                        out.actions.push(Action::TeamSetAuthor(trimmed.to_owned()));
+                    }
+                });
                 ui.end_row();
 
                 if let Some(folder) = &ts.folder {
@@ -2061,6 +2317,113 @@ fn render_settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fra
                 ui.end_row();
             });
 
+        // Shared Roots list (`Action::TeamLocateSharedRoot`).
+        if !st.extra.team_shared_roots.is_empty() {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(f.tr.t("team-shared-roots"))
+                    .font(FontId::new(12.0, semibold()))
+                    .color(p.text),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("team-shared-roots-scroll")
+                .max_height(88.0)
+                .show(ui, |ui| {
+                    for root in &st.extra.team_shared_roots {
+                        ui.push_id(&root.id, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&root.label).font(FontId::new(12.0, semibold())).color(p.text));
+                                match &root.local_path {
+                                    Some(path) => {
+                                        ui.label(RichText::new(path.display().to_string()).size(11.0).color(p.secondary));
+                                    }
+                                    None => {
+                                        ui.label(RichText::new(f.tr.t("team-root-missing")).size(11.0).color(p.warning));
+                                    }
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button(f.tr.t("team-locate-root")).clicked() {
+                                        out.actions.push(Action::TeamLocateSharedRoot(root.id.clone()));
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+        }
+
+        // Colleagues / People presence list (`st.extra.team_people`).
+        if !st.extra.team_people.is_empty() {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(f.tr.t("team-colleagues"))
+                    .font(FontId::new(12.0, semibold()))
+                    .color(p.text),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("team-people-scroll")
+                .max_height(76.0)
+                .show(ui, |ui| {
+                    for person in &st.extra.team_people {
+                        ui.horizontal(|ui| {
+                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                            let dot_col = if person.online {
+                                Color32::from_rgb(0x30, 0xd1, 0x58)
+                            } else {
+                                p.tertiary
+                            };
+                            ui.painter().circle_filled(dr.center(), 3.6, dot_col);
+                            ui.label(RichText::new(&person.author).size(12.0).color(p.text));
+                            if let Some(scope) = &person.active_scope {
+                                ui.label(RichText::new(format!("· {scope}")).size(11.0).color(p.secondary));
+                            }
+                        });
+                    }
+                });
+        }
+
+        // Active Reviews list (`st.extra.team_reviews` with `"End Review"` -> `Action::TeamEndReview`).
+        if !st.extra.team_reviews.is_empty() {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(f.tr.t("team-active-reviews"))
+                    .font(FontId::new(12.0, semibold()))
+                    .color(p.text),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("team-reviews-scroll")
+                .max_height(84.0)
+                .show(ui, |ui| {
+                    for review in &st.extra.team_reviews {
+                        ui.push_id(&review.scope_key, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&review.scope_label)
+                                        .font(FontId::new(12.0, semibold()))
+                                        .color(p.text),
+                                );
+                                ui.label(
+                                    RichText::new(format!("({})", review.claimed_by))
+                                        .size(11.0)
+                                        .color(p.secondary),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button(f.tr.t("team-end-review")).clicked() {
+                                        out.actions.push(Action::TeamEndReview(review.scope_key.clone()));
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+        }
+
         if let Some(msg) = ts.last_message.as_deref()
             && !msg.is_empty()
         {
@@ -2076,7 +2439,7 @@ fn render_settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fra
             if ui.button(f.tr.t("team-add-root")).clicked() {
                 out.actions.push(Action::TeamAddRoot);
             }
-            if ui.button("Force Read Again").clicked() {
+            if ui.button(f.tr.t("team-force-read")).clicked() {
                 out.actions.push(Action::TeamForceReadAgain);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2217,4 +2580,320 @@ pub fn activity_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
         });
 
     st.activity_sheet.open = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::i18n::Tr;
+    use crate::state::{
+        CompareChoice, DuplicateGroupUi, DuplicateMemberUi, GridFilter, SidebarData, SidebarScope, TeamPersonUi,
+        TeamReviewUi, TeamSharedRootUi, TeamStatusUi,
+    };
+    use crate::theme::SystemLook;
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_test_frame<'a>(
+        tr: &'a Tr,
+        palette: &'a Palette,
+        sidebar_data: &'a SidebarData,
+        scope: &'a SidebarScope,
+        filter: &'a GridFilter,
+        thumbs: &'a HashMap<i64, egui::TextureId>,
+        thumb_sizes: &'a HashMap<i64, [u32; 2]>,
+        team: Option<&'a TeamStatusUi>,
+    ) -> Frame<'a> {
+        Frame {
+            tr,
+            palette,
+            roots: &[],
+            sidebar_data,
+            scope,
+            filter,
+            tabs: &[],
+            items: &[],
+            total_items: 0,
+            selected_index: None,
+            selected_count: 1,
+            selected_total_bytes: 0,
+            selected_items: &[],
+            selected_item: None,
+            selected_exif: None,
+            selected_note: None,
+            selected_tags: &[],
+            selected_snapshots: &[],
+            selected_copies: &[],
+            active_copy_id: None,
+            styles: &[],
+            has_copied_recipe: false,
+            history_entries: &[],
+            history_cursor: 0,
+            viewing: false,
+            split_active: false,
+            last_scan: None,
+            progress: None,
+            grid_headers: &[],
+            visible_tiles: &[],
+            day_bands: &[],
+            grid_visible_fraction: 1.0,
+            grid_tile: 160.0,
+            grid_scroll_fraction: 0.0,
+            grid_date_range: None,
+            filmstrip_thumbs: thumbs,
+            filmstrip_thumb_sizes: thumb_sizes,
+            viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+            compare: CompareChoice::Off,
+            surround_bg: SurroundBg::Dark,
+            histogram: None,
+            video_playing: None,
+            video_time: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_label: None,
+            recipe: None,
+            can_undo_edit: false,
+            can_redo_edit: false,
+            full_screen: false,
+            mac: true,
+            leading_inset: 84.0,
+            surface: "EDR",
+            headroom: Some(2.0),
+            fps: Some(120.0),
+            cache_bytes: 64 * 1024 * 1024,
+            team_status: team,
+            updates_available: false,
+            app_version: "0.2.0",
+            settings: Settings::default(),
+        }
+    }
+
+    #[test]
+    fn smart_album_preserves_rejected_rating_and_pink_label_and_live_matches() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let f = make_test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &thumbs, &thumb_sizes, None);
+
+        let ctx = egui::Context::default();
+        let mut st = WindowUi::default();
+        st.smart_album_sheet.open = true;
+        st.smart_album_sheet.name = "Rejected Pink".to_owned();
+        st.smart_album_sheet.live_match_count = Some(17);
+        st.smart_album_sheet.predicate = SmartAlbumPredicate::all([
+            SmartAlbumRule::new(SmartAlbumField::Rating, SmartAlbumOperator::Equals, SmartAlbumValue::Int(-1)),
+            SmartAlbumRule::new(
+                SmartAlbumField::ColorLabel,
+                SmartAlbumOperator::Equals,
+                SmartAlbumValue::Text(ColorLabel::Pink.xmp_name().to_owned()),
+            ),
+        ]);
+
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        raw.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+
+        let mut out = Output::default();
+        let mut full = ctx.run_ui(raw, |ui| {
+            smart_album_editor_sheet(ui.ctx(), &mut st, &f, &mut out);
+        });
+        full.textures_delta.clear();
+
+        // Pressing Enter saves and preserves `SmartAlbumValue::Int(-1)` (Rejected) and `"Pink"`!
+        assert!(!st.smart_album_sheet.open);
+        assert_eq!(out.actions.len(), 1);
+        let Action::SaveSmartAlbum { name, predicate, .. } = &out.actions[0] else {
+            panic!("expected SaveSmartAlbum, got {:?}", out.actions);
+        };
+        assert_eq!(name, "Rejected Pink");
+        let SmartAlbumPredicate::Group { children, .. } = predicate else {
+            panic!("expected Group predicate");
+        };
+        let SmartAlbumPredicate::Rule(r0) = &children[0] else {
+            panic!("expected Rule at index 0");
+        };
+        assert_eq!((r0.field, r0.op, &r0.value), (SmartAlbumField::Rating, SmartAlbumOperator::Equals, &SmartAlbumValue::Int(-1)));
+        let SmartAlbumPredicate::Rule(r1) = &children[1] else {
+            panic!("expected Rule at index 1");
+        };
+        assert_eq!(
+            (r1.field, r1.op, &r1.value),
+            (SmartAlbumField::ColorLabel, SmartAlbumOperator::Equals, &SmartAlbumValue::Text("Pink".to_owned()))
+        );
+    }
+
+    #[test]
+    fn export_lut_domain_and_capture_one_options_and_team_settings_render_and_dispatch() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let team = TeamStatusUi {
+            connected: true,
+            team_name: "Studio North".to_owned(),
+            author: "Marco".to_owned(),
+            folder: Some(PathBuf::from("/Volumes/Shared/.mirume-team")),
+            pending_ops: 0,
+            synced_roots: 2,
+            last_message: None,
+        };
+        let f = make_test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &thumbs, &thumb_sizes, Some(&team));
+
+        // 1. ExportLutSheet emits `RunExportLutWithDomain` with `log_domain`.
+        let ctx_lut = egui::Context::default();
+        let mut st_lut = WindowUi::default();
+        st_lut.export_lut_sheet.open = true;
+        st_lut.export_lut_sheet.title = "V-Log Cinema".to_owned();
+        st_lut.export_lut_sheet.lumix_photo_style = true;
+        st_lut.export_lut_sheet.log_domain = LutDomain::PanasonicVLog;
+        st_lut.export_lut_sheet.destination = Some(PathBuf::from("/tmp/vlog.cube"));
+        let mut raw_lut = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        raw_lut.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_lut = Output::default();
+        let mut d_lut = ctx_lut.run_ui(raw_lut, |ui| {
+            export_lut_sheet(ui.ctx(), &mut st_lut, &f, &mut out_lut);
+        });
+        d_lut.textures_delta.clear();
+        assert_eq!(
+            out_lut.actions,
+            vec![Action::RunExportLutWithDomain {
+                cube_size: 33,
+                lumix_photo_style: true,
+                log_domain: LutDomain::PanasonicVLog,
+                title: "V-Log Cinema".to_owned(),
+                destination: PathBuf::from("/tmp/vlog.cube"),
+            }]
+        );
+
+        // 2. CaptureOneImportSheet emits `RunCaptureOneImportWithOptions` with checkboxes & folder mappings.
+        let ctx_c1 = egui::Context::default();
+        let mut st_c1 = WindowUi::default();
+        st_c1.capture_one_sheet.open = true;
+        st_c1.capture_one_sheet.catalog_path = Some(PathBuf::from("/Catalogs/Shoot.cocatalogdb"));
+        st_c1.capture_one_sheet.import_ratings = true;
+        st_c1.capture_one_sheet.import_labels = true;
+        st_c1.capture_one_sheet.import_albums = false;
+        st_c1.capture_one_sheet.import_keywords = true;
+        st_c1.capture_one_sheet.folder_mappings = vec![
+            ("/Volumes/RAID/2026".to_owned(), Some(PathBuf::from("/Users/marco/Photos/2026"))),
+            ("/Volumes/RAID/Offline".to_owned(), None),
+        ];
+        let mut raw_c1 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        raw_c1.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_c1 = Output::default();
+        let mut d_c1 = ctx_c1.run_ui(raw_c1, |ui| {
+            capture_one_import_sheet(ui.ctx(), &mut st_c1, &f, &mut out_c1);
+        });
+        d_c1.textures_delta.clear();
+        assert_eq!(
+            out_c1.actions,
+            vec![Action::RunCaptureOneImportWithOptions {
+                catalog_path: PathBuf::from("/Catalogs/Shoot.cocatalogdb"),
+                import_ratings: true,
+                import_labels: true,
+                import_albums: false,
+                import_keywords: true,
+                folder_mappings: vec![(
+                    "/Volumes/RAID/2026".to_owned(),
+                    PathBuf::from("/Users/marco/Photos/2026")
+                )],
+            }]
+        );
+
+        // 3. Settings (General confirm_clear_cache, Immich, Team shared roots / people / active reviews) + Duplicates render cleanly.
+        let ctx_s = egui::Context::default();
+        let mut st_s = WindowUi {
+            settings_open: true,
+            confirm_clear_cache: true,
+            ..WindowUi::default()
+        };
+        st_s.extra.team_shared_roots = vec![
+            TeamSharedRootUi {
+                id: "root-1".to_owned(),
+                label: "2026 Editorial".to_owned(),
+                local_path: Some(PathBuf::from("/Photos/2026")),
+            },
+            TeamSharedRootUi { id: "root-2".to_owned(), label: "Archive".to_owned(), local_path: None },
+        ];
+        st_s.extra.team_people = vec![TeamPersonUi {
+            author: "Elena".to_owned(),
+            active_scope: Some("Selects".to_owned()),
+            online: true,
+        }];
+        st_s.extra.team_reviews = vec![TeamReviewUi {
+            scope_key: "album:10".to_owned(),
+            scope_label: "Selects".to_owned(),
+            claimed_by: "Marco".to_owned(),
+            claimed_by_self: true,
+        }];
+        st_s.duplicates_sheet.open = true;
+        st_s.duplicates_sheet.groups = vec![DuplicateGroupUi {
+            hash_hex: "0123456789abcdef".to_owned(),
+            members: vec![
+                DuplicateMemberUi {
+                    key: 1,
+                    filename: "A.RAF".to_owned(),
+                    path: PathBuf::from("/A.RAF"),
+                    bytes: 1024,
+                    keeper: true,
+                },
+                DuplicateMemberUi {
+                    key: 2,
+                    filename: "A_copy.RAF".to_owned(),
+                    path: PathBuf::from("/A_copy.RAF"),
+                    bytes: 1024,
+                    keeper: false,
+                },
+            ],
+        }];
+        st_s.duplicates_sheet.selected_trash_keys.insert(2);
+
+        for tab in [SettingsTab::General, SettingsTab::Immich, SettingsTab::Team] {
+            st_s.settings_tab = tab;
+            let mut out_s = Output::default();
+            let raw_s = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 860.0))),
+                ..Default::default()
+            };
+            let mut d_s = ctx_s.run_ui(raw_s, |ui| {
+                show_all_dialogs(ui, &mut st_s, &f, &mut out_s);
+            });
+            d_s.textures_delta.clear();
+        }
+    }
 }

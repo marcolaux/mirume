@@ -49,6 +49,7 @@ pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
     let t = open_t.clamp(0.0, 1.0);
     if t <= 0.001 {
         delete_album_confirmation_dialog(ui.ctx(), st, f, out);
+        remove_root_confirmation_dialog(ui.ctx(), st, f, out);
         return;
     }
 
@@ -87,8 +88,95 @@ pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
             });
     }
 
-    // Safe delete album confirmation modal (rendered above panels)
+    // Safe confirmation modals (rendered above panels)
     delete_album_confirmation_dialog(ui.ctx(), st, f, out);
+    remove_root_confirmation_dialog(ui.ctx(), st, f, out);
+}
+
+/// Canonical Team review claim key matching `WindowSnapshotExtra::team_scope_claims`
+/// (`root:<id>`, `folder:<root_id>:<rel_prefix>`, `album:<id>`).
+pub fn team_scope_key(scope: &SidebarScope) -> Option<String> {
+    match scope {
+        SidebarScope::Root(k) => Some(format!("root:{k}")),
+        SidebarScope::Folder { root_key, rel_prefix } => Some(format!("folder:{root_key}:{rel_prefix}")),
+        SidebarScope::Album(k) => Some(format!("album:{k}")),
+        _ => None,
+    }
+}
+
+fn paint_team_claim_pill(ui: &Ui, p: &Palette, row_rect: Rect, f: &Frame<'_>, st: &WindowUi, scope: &SidebarScope) {
+    let Some(team) = f.team_status.filter(|t| t.connected) else {
+        return;
+    };
+    let Some(key) = team_scope_key(scope) else {
+        return;
+    };
+    let Some(claimed_by) = st.extra.team_scope_claims.get(&key) else {
+        return;
+    };
+    if !ui.is_rect_visible(row_rect) {
+        return;
+    }
+    let mine = !team.author.is_empty() && claimed_by == &team.author;
+    let tint = if mine { p.accent } else { p.warning };
+    let short = if mine {
+        "You".to_owned()
+    } else {
+        claimed_by.chars().take(6).collect::<String>()
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(short, FontId::new(9.5, semibold()), tint);
+    let pill_w = 13.0 + galley.size().x + 8.0;
+    // Place subtly left of the right-aligned count column so neither overlaps.
+    let pill_rect = Rect::from_min_size(
+        Pos2::new((row_rect.right() - 40.0 - pill_w).max(row_rect.left() + 44.0), row_rect.center().y - 7.5),
+        Vec2::new(pill_w, 15.0),
+    );
+    ui.painter()
+        .rect_filled(pill_rect, CornerRadius::same(7), tint.gamma_multiply(0.18));
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(Pos2::new(pill_rect.left() + 7.5, pill_rect.center().y), Vec2::splat(9.5)),
+        Icon::Person,
+        tint,
+    );
+    ui.painter().galley(
+        Pos2::new(pill_rect.left() + 14.0, pill_rect.center().y - galley.size().y * 0.5),
+        galley,
+        tint,
+    );
+}
+
+fn team_review_menu_items(ui: &mut Ui, f: &Frame<'_>, st: &WindowUi, scope: &SidebarScope, out: &mut Output) {
+    let Some(team) = f.team_status.filter(|t| t.connected) else {
+        return;
+    };
+    let Some(key) = team_scope_key(scope) else {
+        return;
+    };
+    ui.separator();
+    if let Some(claimed_by) = st.extra.team_scope_claims.get(&key) {
+        let mine = !team.author.is_empty() && claimed_by == &team.author;
+        if mine {
+            if ui.button("End Review").clicked() {
+                out.actions.push(Action::TeamEndReview(key));
+                ui.close();
+            }
+        } else {
+            if ui.button(format!("Take Over Review from {claimed_by}")).clicked() {
+                out.actions.push(Action::TeamStartReview(key.clone()));
+                ui.close();
+            }
+            if ui.button("End Review").clicked() {
+                out.actions.push(Action::TeamEndReview(key));
+                ui.close();
+            }
+        }
+    } else if ui.button("Start Review").clicked() {
+        out.actions.push(Action::TeamStartReview(key));
+        ui.close();
+    }
 }
 
 fn is_scope_selected(f: &Frame<'_>, st: &WindowUi, scope: &SidebarScope) -> bool {
@@ -205,16 +293,75 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                             let icon = if has_children && is_expanded { Icon::FolderOpen } else { Icon::Folder };
                             let scope = SidebarScope::Root(root.key);
                             let selected = is_scope_selected(f, st, &scope);
-                            let row = widgets::sidebar_row(
-                                ui,
-                                p,
-                                icon,
-                                &root.name,
-                                Some(root.count),
-                                selected,
-                                0.0,
-                                has_children.then_some(is_expanded),
-                            );
+                            let is_offline = st.extra.offline_roots.contains(&root.key);
+                            let is_scanning = st.extra.scanning_roots.contains(&root.key);
+                            let row = ui
+                                .scope(|ui| {
+                                    if is_offline {
+                                        ui.multiply_opacity(0.58);
+                                    }
+                                    widgets::sidebar_row(
+                                        ui,
+                                        p,
+                                        icon,
+                                        &root.name,
+                                        Some(root.count),
+                                        selected,
+                                        0.0,
+                                        has_children.then_some(is_expanded),
+                                    )
+                                })
+                                .inner;
+                            let row_rect = row.response.rect;
+                            if ui.is_rect_visible(row_rect) {
+                                if is_offline {
+                                    let badge_galley = ui.painter().layout_no_wrap(
+                                        "Offline".to_owned(),
+                                        FontId::new(9.5, semibold()),
+                                        p.warning,
+                                    );
+                                    let bw = 12.0 + badge_galley.size().x + 7.0;
+                                    let brect = Rect::from_min_size(
+                                        Pos2::new(
+                                            (row_rect.right() - 38.0 - bw).max(row_rect.left() + 42.0),
+                                            row_rect.center().y - 7.5,
+                                        ),
+                                        Vec2::new(bw, 15.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        brect,
+                                        CornerRadius::same(7),
+                                        p.warning.gamma_multiply(0.18),
+                                    );
+                                    icons::paint(
+                                        ui.painter(),
+                                        Rect::from_center_size(
+                                            Pos2::new(brect.left() + 7.0, brect.center().y),
+                                            Vec2::splat(9.5),
+                                        ),
+                                        Icon::Warning,
+                                        p.warning,
+                                    );
+                                    ui.painter().galley(
+                                        Pos2::new(
+                                            brect.left() + 13.5,
+                                            brect.center().y - badge_galley.size().y * 0.5,
+                                        ),
+                                        badge_galley,
+                                        p.warning,
+                                    );
+                                } else if is_scanning {
+                                    let spin_rect = Rect::from_center_size(
+                                        Pos2::new((row_rect.right() - 44.0).max(row_rect.left() + 44.0), row_rect.center().y),
+                                        Vec2::splat(11.0),
+                                    );
+                                    ui.scope_builder(UiBuilder::new().max_rect(spin_rect), |ui| {
+                                        ui.add(egui::Spinner::new().size(10.5).color(p.accent));
+                                    });
+                                } else {
+                                    paint_team_claim_pill(ui, p, row_rect, f, st, &scope);
+                                }
+                            }
                             if row.toggle_expanded {
                                 toggle_expanded(&mut st.expanded_folders, key);
                             }
@@ -224,19 +371,31 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                             if row.middle_clicked {
                                 out.actions.push(Action::OpenInNewTab(scope.clone()));
                             }
-                            let resp = row.response.on_hover_text(root.path.display().to_string());
+                            let hover_tip = if is_offline {
+                                format!("{} (Offline)", root.path.display())
+                            } else {
+                                root.path.display().to_string()
+                            };
+                            let resp = row.response.on_hover_text(hover_tip);
                             resp.context_menu(|ui| {
                                 open_elsewhere_menu(ui, f, scope.clone(), out);
                                 ui.separator();
+                                if ui.button("Rescan Folder").clicked() {
+                                    out.actions.push(Action::RescanRoot(root.key));
+                                    ui.close();
+                                }
+                                if ui.button("Relink Folder…").clicked() {
+                                    out.actions.push(Action::RelinkRoot(root.key));
+                                    ui.close();
+                                }
                                 if ui.button(f.tr.t("sidebar-reveal")).clicked() {
                                     out.actions.push(Action::Reveal(root.path.clone()));
                                     ui.close();
                                 }
-                                if ui.button(f.tr.t("sidebar-remove")).clicked() {
-                                    out.actions.push(Action::Command(
-                                        catalog::LIBRARY_REMOVE_FOLDER,
-                                        vec![root.path.to_string_lossy().into_owned()],
-                                    ));
+                                team_review_menu_items(ui, f, st, &scope, out);
+                                ui.separator();
+                                if ui.button("Remove Folder from Library…").clicked() {
+                                    st.confirm_remove_root = Some((root.key, root.name.clone()));
                                     ui.close();
                                 }
                             });
@@ -477,6 +636,10 @@ fn project_switcher_row(ui: &mut Ui, p: &Palette, st: &WindowUi, out: &mut Outpu
             ui.separator();
             if ui.button("Save Project As…").clicked() {
                 out.actions.push(Action::SaveProjectAs);
+                ui.close();
+            }
+            if ui.button("Close Project").clicked() {
+                out.actions.push(Action::CloseProject);
                 ui.close();
             }
         });
@@ -888,7 +1051,7 @@ fn render_immich_album_row(
     });
 }
 
-fn render_bin_row(ui: &mut Ui, p: &Palette, st: &WindowUi, f: &Frame<'_>, out: &mut Output) {
+fn render_bin_row(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let bin_row = widgets::sidebar_row(
         ui,
         p,
@@ -914,6 +1077,13 @@ fn render_bin_row(ui: &mut Ui, p: &Palette, st: &WindowUi, f: &Frame<'_>, out: &
                 ui.close();
             }
         }
+        if f.sidebar_data.binned_count > 0 {
+            ui.separator();
+            if ui.button("Empty Bin…").clicked() {
+                st.confirm_empty_bin = true;
+                ui.close();
+            }
+        }
     });
 
     if st.extra.can_put_back_trash && *f.scope == SidebarScope::Bin {
@@ -928,8 +1098,8 @@ fn render_bin_row(ui: &mut Ui, p: &Palette, st: &WindowUi, f: &Frame<'_>, out: &
 }
 
 /// Top 34 pt header band inside the sidebar aligned with macOS traffic lights
-/// (`centerY = 17 pt`). Empty space acts as a native titlebar drag/zoom region;
-/// right-aligned controls host `+` Add Folder and the Sidebar toggle.
+/// (`midY = 17 pt`). Order matches Swift: `[Sidebar]` button FIRST (just right
+/// of traffic lights), `[+]` dropdown button SECOND.
 fn sidebar_top_header_band(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output) {
     let width = ui.available_width().max(1.0);
     let (band_rect, _) = ui.allocate_exact_size(Vec2::new(width, HEADER_BAND_HEIGHT), Sense::hover());
@@ -944,7 +1114,7 @@ fn sidebar_top_header_band(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Ou
         out.actions.push(Action::ZoomWindow);
     }
 
-    let leading = if f.mac && !f.full_screen { f.leading_inset.max(76.0) } else { 8.0 };
+    let leading = if f.mac && !f.full_screen { f.leading_inset.max(76.0) } else { 10.0 };
     let controls_rect = Rect::from_min_max(
         Pos2::new((band_rect.left() + leading).min(band_rect.right()), band_rect.top()),
         Pos2::new((band_rect.right() - 8.0).max(band_rect.left()), band_rect.bottom()),
@@ -953,15 +1123,27 @@ fn sidebar_top_header_band(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Ou
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(controls_rect)
-            .layout(Layout::right_to_left(Align::Center)),
+            .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if widgets::chrome_icon_button(ui, p, Icon::Sidebar, false, &f.tr.t("toolbar-sidebar-tip")).clicked() {
                 out.actions.push(Action::Command(catalog::VIEW_TOGGLE_SIDEBAR, Vec::new()));
             }
-            if widgets::chrome_icon_button(ui, p, Icon::Plus, false, &f.tr.t("cmd-library-add-folder")).clicked() {
-                out.actions.push(Action::Command(catalog::LIBRARY_ADD_FOLDER, Vec::new()));
-            }
+            let plus_btn = widgets::chrome_icon_button(ui, p, Icon::Plus, false, &f.tr.t("cmd-library-add-folder"));
+            Popup::menu(&plus_btn)
+                .id(ui.make_persistent_id("sidebar-top-add-menu"))
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(196.0);
+                    if ui.button("Add Folder in Place…").clicked() {
+                        out.actions.push(Action::Command(catalog::LIBRARY_ADD_FOLDER, Vec::new()));
+                        ui.close();
+                    }
+                    if ui.button("Import from Card or Folder…").clicked() {
+                        out.actions.push(Action::AddFolderToImport(None));
+                        ui.close();
+                    }
+                });
         },
     );
 }
@@ -1016,6 +1198,7 @@ fn render_folder_node(
         indent,
         has_children.then_some(is_expanded),
     );
+    paint_team_claim_pill(ui, p, row.response.rect, f, st, &scope);
     if row.toggle_expanded {
         toggle_expanded(&mut st.expanded_folders, key);
     }
@@ -1028,6 +1211,7 @@ fn render_folder_node(
     let resp = row.response.on_hover_text(&node.rel_prefix);
     resp.context_menu(|ui| {
         open_elsewhere_menu(ui, f, scope.clone(), out);
+        team_review_menu_items(ui, f, st, &scope, out);
     });
 
     if has_children && is_expanded {
@@ -1055,12 +1239,13 @@ fn render_smart_album_row(
     indent: f32,
 ) {
     let scope = SidebarScope::SmartAlbum(smart.key);
+    let count = st.extra.smart_album_counts.get(&smart.key).copied();
     let row = widgets::sidebar_row(
         ui,
         f.palette,
         Icon::SmartAlbum,
         &smart.name,
-        None,
+        count,
         is_scope_selected(f, st, &scope),
         indent,
         None,
@@ -1143,42 +1328,53 @@ fn render_album_group(
     };
 
     let has_children = !child_smarts.is_empty() || !child_groups.is_empty() || !child_albums.is_empty();
-    let icon = if has_children && is_open { Icon::FolderOpen } else { Icon::Folder };
-    let row = widgets::sidebar_row(
-        ui,
-        f.palette,
-        icon,
-        &group.name,
-        None,
-        false,
-        indent,
-        Some(is_open),
-    );
-    if (row.toggle_expanded || row.clicked) && !st.expanded_album_groups.remove(&group.key) {
-        st.expanded_album_groups.insert(group.key);
-    }
-
-    // Accept dragged album dropped onto this album group
-    if let Some(payload) = row.response.dnd_release_payload::<DraggedAlbumPayload>() {
-        out.actions.push(Action::MoveAlbumToGroup {
-            album_key: payload.album_key,
-            group_key: Some(group.key),
-        });
-    } else if row.response.dnd_hover_payload::<DraggedAlbumPayload>().is_some() {
-        ui.painter().rect_stroke(
-            row.response.rect,
-            CornerRadius::same(6),
-            Stroke::new(1.5, f.palette.accent),
-            StrokeKind::Inside,
+    let is_renaming = st.renaming_album_group.as_ref().is_some_and(|(k, _)| *k == group.key);
+    if is_renaming {
+        inline_rename_album_group_row(ui, st, f, out, group.key, indent);
+    } else {
+        let icon = if has_children && is_open { Icon::FolderOpen } else { Icon::Folder };
+        let row = widgets::sidebar_row(
+            ui,
+            f.palette,
+            icon,
+            &group.name,
+            None,
+            false,
+            indent,
+            Some(is_open),
         );
-    }
-
-    row.response.context_menu(|ui| {
-        if ui.button("Delete Group").clicked() {
-            out.actions.push(Action::DeleteAlbumGroup(group.key));
-            ui.close();
+        if (row.toggle_expanded || row.clicked) && !st.expanded_album_groups.remove(&group.key) {
+            st.expanded_album_groups.insert(group.key);
         }
-    });
+
+        // Accept dragged album dropped onto this album group
+        if let Some(payload) = row.response.dnd_release_payload::<DraggedAlbumPayload>() {
+            out.actions.push(Action::MoveAlbumToGroup {
+                album_key: payload.album_key,
+                group_key: Some(group.key),
+            });
+        } else if row.response.dnd_hover_payload::<DraggedAlbumPayload>().is_some() {
+            ui.painter().rect_stroke(
+                row.response.rect,
+                CornerRadius::same(6),
+                Stroke::new(1.5, f.palette.accent),
+                StrokeKind::Inside,
+            );
+        }
+
+        row.response.context_menu(|ui| {
+            if ui.button("Rename Group…").clicked() {
+                st.renaming_album_group = Some((group.key, group.name.clone()));
+                let focus_id = ui.make_persistent_id(("sidebar-rename-group-focus", group.key));
+                ui.ctx().data_mut(|d| d.insert_temp(focus_id, true));
+                ui.close();
+            }
+            if ui.button("Delete Group").clicked() {
+                out.actions.push(Action::DeleteAlbumGroup(group.key));
+                ui.close();
+            }
+        });
+    }
 
     if has_children && is_open {
         let next_indent = indent + FOLDER_INDENT_STEP;
@@ -1242,6 +1438,39 @@ fn render_album_row(
         indent,
         None,
     );
+    let row_rect = row.response.rect;
+    paint_team_claim_pill(ui, f.palette, row_rect, f, st, &scope);
+
+    // Accept internal Grid tile drag drops (`st.grid_drag_keys`) onto this Album row!
+    if !st.grid_drag_keys.is_empty() {
+        let ptr = ui
+            .ctx()
+            .input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()));
+        if ptr.is_some_and(|pos| row_rect.contains(pos)) {
+            let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
+            if pointer_down {
+                ui.painter().rect_filled(
+                    row_rect,
+                    CornerRadius::same(6),
+                    f.palette.accent.gamma_multiply(0.16),
+                );
+                ui.painter().rect_stroke(
+                    row_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.5, f.palette.accent),
+                    StrokeKind::Inside,
+                );
+            } else {
+                let item_keys = std::mem::take(&mut st.grid_drag_keys);
+                st.grid_drag_paths.clear();
+                out.actions.push(Action::AddItemsToAlbum {
+                    album_key: album.key,
+                    item_keys,
+                });
+            }
+        }
+    }
+
     if row.clicked {
         emit_scope_activation(ui, scope.clone(), out);
     }
@@ -1250,7 +1479,7 @@ fn render_album_row(
     }
     // Enable dragging an album into an AlbumGroup
     let drag_resp = ui.interact(
-        row.response.rect,
+        row_rect,
         ui.make_persistent_id(("sidebar-album-dnd", album.key)),
         Sense::drag(),
     );
@@ -1278,6 +1507,7 @@ fn render_album_row(
                 }
             });
         }
+        team_review_menu_items(ui, f, st, &scope, out);
         ui.separator();
         if ui.button(f.tr.t("sidebar-rename-album")).clicked() {
             st.renaming_album = Some((album.key, album.name.clone()));
@@ -1437,6 +1667,160 @@ fn delete_album_confirmation_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &
         st.confirm_delete_album = None;
     } else if close {
         st.confirm_delete_album = None;
+    }
+}
+
+fn inline_rename_album_group_row(
+    ui: &mut Ui,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    group_key: i64,
+    indent: f32,
+) {
+    let p = f.palette;
+    let Some((_, ref mut draft)) = st.renaming_album_group else {
+        return;
+    };
+
+    let w = ui.available_width().max(80.0);
+    let h = 26.0;
+    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let rect = Rect::from_min_max(
+        Pos2::new((full_rect.left() + indent).min(full_rect.right() - 40.0), full_rect.top()),
+        full_rect.max,
+    );
+    let radius = CornerRadius::same(6);
+    let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
+
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, p.accent.gamma_multiply(0.75)),
+        StrokeKind::Inside,
+    );
+
+    let confirm_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, rect.top() + 2.0), Vec2::new(22.0, 22.0));
+    let input_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 8.0, rect.top() + 2.0),
+        Pos2::new((confirm_rect.left() - 2.0).max(rect.left() + 24.0), rect.bottom() - 2.0),
+    );
+
+    let edit_resp = ui
+        .scope_builder(
+            UiBuilder::new()
+                .max_rect(input_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(draft)
+                        .id_salt(("sidebar-rename-group-input", group_key))
+                        .frame(egui::Frame::NONE)
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .desired_width(input_rect.width()),
+                )
+            },
+        )
+        .inner;
+
+    let focus_id = ui.make_persistent_id(("sidebar-rename-group-focus", group_key));
+    let should_focus = ui.ctx().data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(false);
+    if should_focus {
+        edit_resp.request_focus();
+        ui.ctx().data_mut(|d| d.insert_temp(focus_id, false));
+    }
+
+    let trimmed = draft.trim().to_owned();
+    let can_save = !trimmed.is_empty();
+    let confirm_resp = ui.interact(
+        confirm_rect,
+        ui.make_persistent_id(("sidebar-rename-group-ok", group_key)),
+        Sense::click(),
+    );
+    if confirm_resp.hovered() && can_save {
+        ui.painter()
+            .rect_filled(confirm_rect, CornerRadius::same(4), p.accent.gamma_multiply(0.22));
+    }
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(confirm_rect.center(), Vec2::splat(11.0)),
+        Icon::Check,
+        if can_save { p.accent } else { p.tertiary },
+    );
+
+    let enter_pressed = (edit_resp.lost_focus() || edit_resp.has_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+    let escape_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+
+    if (enter_pressed || confirm_resp.clicked()) && can_save {
+        out.actions.push(Action::RenameAlbumGroup {
+            key: group_key,
+            name: trimmed,
+        });
+        st.renaming_album_group = None;
+    } else if escape_pressed {
+        st.renaming_album_group = None;
+    }
+}
+
+/// Safe confirmation modal before removing a source folder from the library
+/// (`st.confirm_remove_root` -> `Action::RemoveRoot(root_key)`).
+fn remove_root_confirmation_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let Some((root_key, root_name)) = st.confirm_remove_root.clone() else {
+        return;
+    };
+    let p = f.palette;
+    let mut close = false;
+    let mut confirm = false;
+
+    egui::Window::new("Remove Folder from Library")
+        .id(egui::Id::unique("confirm-remove-root-dialog"))
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
+        .fixed_size([336.0, 0.0])
+        .show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Remove “{root_name}” from Library?"))
+                    .font(FontId::new(14.0, semibold()))
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("No files on disk are modified or deleted. You can add the folder back at any time.")
+                    .size(12.5)
+                    .color(p.secondary),
+            );
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let remove_btn = egui::Button::new(
+                    RichText::new("Remove Folder")
+                        .font(FontId::new(12.5, semibold()))
+                        .color(Color32::WHITE),
+                )
+                .fill(p.danger);
+                if ui.add(remove_btn).clicked() {
+                    confirm = true;
+                }
+                if ui.button(f.tr.t("export-cancel")).clicked() {
+                    close = true;
+                }
+            });
+            ui.add_space(2.0);
+        });
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        close = true;
+    }
+
+    if confirm {
+        out.actions.push(Action::RemoveRoot(root_key));
+        st.confirm_remove_root = None;
+    } else if close {
+        st.confirm_remove_root = None;
     }
 }
 

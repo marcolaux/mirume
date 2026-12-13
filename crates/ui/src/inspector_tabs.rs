@@ -7,29 +7,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
 
-use egui::epaint::{Mesh, PathShape, RectShape, Vertex};
+use egui::epaint::{Mesh, PathShape, Vertex};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Popup, PopupCloseBehavior, Pos2, Rect,
     Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
-use mirume_core::MediaKind;
+use mirume_core::{FileMetadata, MediaKind};
 use mirume_develop::look_match::LookMatchTake;
 use mirume_develop::params::bake_curve_lut;
 use mirume_develop::portrait::PortraitSliders;
 use mirume_develop::{
-    AdaptiveTone, BaseToneCurve, BlackAndWhite, BurnEdge, BurnEdges, Clarity, ClarityMethod,
-    ColorAdjustment, ColorBalanceZone, ColorBand, ColorEditor, ColorEditorRange, CurvePoint,
-    Dehaze, EditRecipe, Exposure, GrainKind, HighDynamicRange, Keystone, LensCorrection,
+    AdaptiveTone, BaseToneCurve, BlackAndWhite, BurnEdges, Clarity, ClarityMethod,
+    ColorAdjustment, ColorBalanceZone, ColorBand, ColorEditor, ColorEditorRange, ColorFilter,
+    CurvePoint, Dehaze, EditRecipe, Exposure, GrainKind, HighDynamicRange, Histogram, Keystone, LensCorrection,
     LevelsChannel, LogInterpretation, LutDomain, LutEntry, Moire, Monochrome, MonochromeStyle, NoiseReduction,
-    NormalizedRect, PurpleFringe, Sharpening, SkinTone, Smoothing, TonalityProtection, ToneCurve, ToningPreset,
-    WhiteBalance,
+    NormalizedRect, PurpleFringe, Sharpening, SkinTone, Smoothing, TonalityProtection, ToneCurve, Toning,
+    ToningPreset, WhiteBalance,
 };
 use mirume_session::Item as SessionItem;
 
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, AdvancedEditTab, CurveChannel, EasySection, EditMode, Frame, LevelsChannelChoice, Output, OverlayTool,
-    WindowUi,
+    Action, AdvancedEditTab, BurnEdgesTab, ColorBalanceTab, ColorEditorTab, CurveChannel, EasySection, EditMode,
+    FilmLutUi, Frame, LevelsChannelChoice, Output, OverlayTool, WindowUi,
 };
 use crate::theme::{Palette, color_label_rgb, semibold};
 use crate::widgets::{self, PrecisionSliderOut, SliderGradient, SliderScale};
@@ -38,7 +38,7 @@ const COLOR_LABELS: [&str; 6] = ["red", "orange", "yellow", "green", "blue", "pu
 
 /// Shared edit delta accumulator passed through Develop tabs and Easy sections.
 #[derive(Default)]
-pub(crate) struct EditDelta {
+pub struct EditDelta {
     pub preview: bool,
     pub commit: bool,
     pub wb_dragging: bool,
@@ -109,16 +109,158 @@ fn compact_pill(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str, activ
 }
 
 fn color_band_rgb(band: ColorBand) -> Color32 {
-    match band {
-        ColorBand::Red => Color32::from_rgb(0xe8, 0x45, 0x45),
-        ColorBand::Orange => Color32::from_rgb(0xf2, 0x8e, 0x2c),
-        ColorBand::Yellow => Color32::from_rgb(0xeb, 0xcb, 0x38),
-        ColorBand::Green => Color32::from_rgb(0x46, 0xc2, 0x67),
-        ColorBand::Cyan => Color32::from_rgb(0x36, 0xbe, 0xd4),
-        ColorBand::Blue => Color32::from_rgb(0x3d, 0x85, 0xf2),
-        ColorBand::Purple => Color32::from_rgb(0x9b, 0x5c, 0xe8),
-        ColorBand::Magenta => Color32::from_rgb(0xe0, 0x4c, 0xa8),
+    oklch_to_srgb(0.68, 0.15, band.hue() as f32)
+}
+
+/// Converts perceptual OKLCh (`lightness` in `0..=1`, `chroma`, `hue_deg` in math degrees `0..360`)
+/// into clamped gamma-encoded display sRGB (`Color32`), matching Swift `OKLCh.color` (`ColorControls.swift`).
+pub fn oklch_to_srgb_alpha(lightness: f32, chroma: f32, hue_deg: f32, alpha: u8) -> Color32 {
+    let rad = hue_deg.to_radians();
+    let a = chroma * rad.cos();
+    let b = chroma * rad.sin();
+    let l_ = lightness + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = lightness - 0.105_561_35 * a - 0.063_854_17 * b;
+    let s_ = lightness - 0.089_484_18 * a - 1.291_485_5 * b;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let r_lin = 4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_93 * s;
+    let g_lin = -1.268_438 * l + 2.609_757_4 * m - 0.341_319_4 * s;
+    let b_lin = -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s;
+    let encode = |v: f32| -> u8 {
+        let c = v.clamp(0.0, 1.0);
+        let srgb = if c <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(encode(r_lin), encode(g_lin), encode(b_lin), alpha)
+}
+
+/// Converts perceptual OKLCh to opaque display sRGB (`Color32`).
+pub fn oklch_to_srgb(lightness: f32, chroma: f32, hue_deg: f32) -> Color32 {
+    oklch_to_srgb_alpha(lightness, chroma, hue_deg, 255)
+}
+
+/// Math-standard `+Y = UP` polar-to-screen mapping (`0°` right `+a`, `+90°` top `+b` yellow-green,
+/// `180°` left `-a` cyan, `270° / -90°` bottom `-b` blue).
+#[inline]
+pub fn polar_point(center: Pos2, radius: f32, degrees: f32) -> Pos2 {
+    let rad = degrees.to_radians();
+    Pos2::new(center.x + radius * rad.cos(), center.y - radius * rad.sin())
+}
+
+/// Math-standard `+Y = UP` screen-to-polar mapping (`dy = center.y - pos.y`), returning `(radius, degrees_0_360)`.
+#[inline]
+pub fn polar_of(pos: Pos2, center: Pos2) -> (f32, f32) {
+    let dx = pos.x - center.x;
+    let dy = center.y - pos.y;
+    let r = dx.hypot(dy);
+    let mut deg = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+    if deg >= 360.0 {
+        deg = 0.0;
     }
+    (r, deg)
+}
+
+/// Shortest signed angular difference `a - b` in `-180.0..=180.0`.
+#[inline]
+pub fn polar_difference(a_deg: f32, b_deg: f32) -> f32 {
+    let mut d = (a_deg - b_deg) % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    }
+    if d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// Negates `hdr.highlights` for UI sliders so dragging LEFT (`-100`) recovers/darkens highlights
+/// (`hdr.highlights = +100`) and dragging RIGHT (`+100`) brightens highlights (`hdr.highlights = -100`).
+#[inline]
+pub fn ui_highlights_from_recipe(hdr_highlights: f64) -> f32 {
+    let v = (-hdr_highlights) as f32;
+    if v.abs() < 1e-6 { 0.0 } else { v }
+}
+
+/// Converts UI `Highlights` slider value back into `EditRecipe::HighDynamicRange::highlights`.
+#[inline]
+pub fn recipe_highlights_from_ui(ui_val: f32) -> f64 {
+    let v = -f64::from(ui_val);
+    if v.abs() < 1e-6 { 0.0 } else { v }
+}
+
+/// Equal-width compact segmented control that always fits `ui.available_width()` on one row without clipping.
+fn compact_segmented_row<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    current: &mut T,
+    options: &[(T, &str, &str)],
+) -> bool {
+    if options.is_empty() {
+        return false;
+    }
+    let avail_w = ui.available_width().max(100.0);
+    let h = 22.0;
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(avail_w, h), Sense::hover());
+    let id = ui.make_persistent_id(id_salt);
+    let pad = 2.0;
+    let inner_w = (outer.width() - pad * 2.0).max(10.0);
+    let cell_w = inner_w / options.len() as f32;
+    let mut changed = false;
+
+    if ui.is_rect_visible(outer) {
+        ui.painter().rect_filled(outer, CornerRadius::same(6), p.surface_elevated);
+        ui.painter()
+            .rect_stroke(outer, CornerRadius::same(6), Stroke::new(1.0, p.hairline), StrokeKind::Inside);
+    }
+
+    for (idx, &(val, short_lbl, tip)) in options.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            Pos2::new(outer.left() + pad + (idx as f32) * cell_w, outer.top() + pad),
+            Vec2::new(cell_w, h - pad * 2.0),
+        );
+        let mut resp = ui.interact(cell, id.with(idx), Sense::click());
+        if !tip.is_empty() {
+            resp = resp.on_hover_text(tip);
+        }
+        if resp.clicked() && *current != val {
+            *current = val;
+            changed = true;
+        }
+        if ui.is_rect_visible(cell) {
+            let active = *current == val;
+            if active {
+                ui.painter().rect_filled(
+                    cell,
+                    CornerRadius::same(4),
+                    p.accent.gamma_multiply(if p.dark { 0.26 } else { 0.16 }),
+                );
+                ui.painter().rect_stroke(
+                    cell,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0, p.accent.gamma_multiply(0.55)),
+                    StrokeKind::Inside,
+                );
+            } else if resp.hovered() {
+                ui.painter().rect_filled(cell, CornerRadius::same(4), p.hover);
+            }
+            let fg = if active {
+                p.accent
+            } else if resp.hovered() {
+                p.text
+            } else {
+                p.secondary
+            };
+            let font = FontId::new(10.5, if active { semibold() } else { FontFamily::Proportional });
+            ui.painter().text(cell.center(), Align2::CENTER_CENTER, short_lbl, font, fg);
+        }
+    }
+    changed
 }
 
 fn color_band_label(band: ColorBand) -> &'static str {
@@ -325,7 +467,7 @@ pub(crate) fn show_advanced_tabs(
             if is_layer {
                 show_layer_global_only_notice(ui, p, "Crop, Keystone, and Lens Correction apply to the Image Layer.");
             } else {
-                show_tab_crop_optics(ui, p, st, recipe, delta, out);
+                show_tab_crop_optics(ui, p, st, f, recipe, delta, out);
             }
         }
         AdvancedEditTab::Tone => {
@@ -501,18 +643,77 @@ fn show_tab_base(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecip
 
 // ---- Tab 2: Crop & Optics ---------------------------------------------------------
 
-fn apply_aspect_preset(recipe: &mut EditRecipe, aspect: Option<f64>) {
+/// Computes the post-EXIF, post-`quarter_turns` oriented pixel dimensions `(oriented_w, oriented_h)`.
+pub fn oriented_pixel_dimensions(
+    item: Option<&SessionItem>,
+    exif: Option<&FileMetadata>,
+    quarter_turns: i32,
+) -> (u32, u32) {
+    let (raw_w, raw_h) = item
+        .and_then(|it| it.pixel_size)
+        .or_else(|| exif.and_then(|e| e.pixel_width.zip(e.pixel_height)))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((3000, 2000));
+    let ori = item
+        .and_then(|it| it.orientation)
+        .or_else(|| exif.and_then(|e| e.orientation))
+        .unwrap_or(1);
+    let (exif_w, exif_h) = if matches!(ori, 5..=8) { (raw_h, raw_w) } else { (raw_w, raw_h) };
+    if quarter_turns.rem_euclid(2) == 1 {
+        (exif_h, exif_w)
+    } else {
+        (exif_w, exif_h)
+    }
+}
+
+/// Computes the maximal normalized `[0, 1]²` crop rect centered around `current_crop` (or `(0.5, 0.5)`)
+/// such that `(nw * oriented_w) / (nh * oriented_h) == target_aspect`.
+pub fn compute_aspect_crop_rect(
+    current_crop: Option<NormalizedRect>,
+    target_aspect: f64,
+    oriented_size: (u32, u32),
+) -> NormalizedRect {
+    let ow = f64::from(oriented_size.0.max(1));
+    let oh = f64::from(oriented_size.1.max(1));
+    let target = target_aspect.max(1e-4);
+
+    let mut px_w = ow;
+    let mut px_h = ow / target;
+    if px_h > oh {
+        px_h = oh;
+        px_w = oh * target;
+    }
+    let nw = (px_w / ow).clamp(0.02, 1.0);
+    let nh = (px_h / oh).clamp(0.02, 1.0);
+
+    let (cx, cy) = match current_crop {
+        Some(c) => (c.x + c.width * 0.5, c.y + c.height * 0.5),
+        None => (0.5, 0.5),
+    };
+    let x = (cx - nw * 0.5).clamp(0.0, (1.0 - nw).max(0.0));
+    let y = (cy - nh * 0.5).clamp(0.0, (1.0 - nh).max(0.0));
+    NormalizedRect::new(x, y, nw, nh)
+}
+
+/// Applies a visual target aspect preset (`None` = Free/Original full frame, `Some(aw/ah)` = locked visual ratio)
+/// accounting for the oriented photo's pixel dimensions and `quarter_turns`.
+pub fn apply_aspect_preset_for_item(
+    recipe: &mut EditRecipe,
+    aspect: Option<f64>,
+    item: Option<&SessionItem>,
+    exif: Option<&FileMetadata>,
+) {
     let g = recipe.geometry.get_or_insert_with(Default::default);
     match aspect {
         None => g.crop = None,
         Some(target_aspect) => {
-            // Centered crop in normalized [0..1]^2 assuming 3:2 reference or square-normalized fitting
-            let (w, h) = if target_aspect >= 1.0 {
-                (1.0, (1.0 / target_aspect).clamp(0.05, 1.0))
+            let oriented = oriented_pixel_dimensions(item, exif, g.quarter_turns);
+            let rect = compute_aspect_crop_rect(g.crop, target_aspect, oriented);
+            if (rect.width - 1.0).abs() < 1e-6 && (rect.height - 1.0).abs() < 1e-6 {
+                g.crop = None;
             } else {
-                (target_aspect.clamp(0.05, 1.0), 1.0)
-            };
-            g.crop = Some(NormalizedRect::new((1.0 - w) * 0.5, (1.0 - h) * 0.5, w, h));
+                g.crop = Some(rect);
+            }
         }
     }
     if g.is_default() {
@@ -520,10 +721,12 @@ fn apply_aspect_preset(recipe: &mut EditRecipe, aspect: Option<f64>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_tab_crop_optics(
     ui: &mut Ui,
     p: &Palette,
     st: &mut WindowUi,
+    f: &Frame<'_>,
     recipe: &mut EditRecipe,
     delta: &mut EditDelta,
     out: &mut Output,
@@ -541,6 +744,7 @@ fn show_tab_crop_optics(
                 let next = if crop_on { OverlayTool::None } else { OverlayTool::Crop };
                 st.overlay_tool = next;
                 out.actions.push(Action::SetOverlayTool(next));
+                out.actions.push(Action::SetCropEditing(next == OverlayTool::Crop));
             }
             if compact_pill(ui, p, Some(Icon::Sparkles), "Auto Straighten", false).clicked() {
                 out.actions.push(Action::AutoStraighten);
@@ -593,27 +797,94 @@ fn show_tab_crop_optics(
             }
         });
 
-        // Aspect ratio presets
-        ui.label(RichText::new("Aspect Ratio").size(11.0).color(p.secondary));
+        // Aspect Ratio header + Lock Aspect + Portrait <-> Landscape swap
+        let qt = recipe.geometry.map_or(0, |g| g.quarter_turns);
+        let (ow, oh) = oriented_pixel_dimensions(f.selected_item, f.selected_exif, qt);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Aspect Ratio").size(11.0).color(p.secondary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let can_swap = st.crop_aspect_preset.is_some_and(|(aw, ah)| aw != ah)
+                    || recipe.geometry.and_then(|g| g.crop).is_some();
+                if can_swap
+                    && compact_pill(ui, p, None, "Portrait ↔ Landscape", false)
+                        .on_hover_text("Swap crop aspect between Portrait and Landscape")
+                        .clicked()
+                {
+                    if let Some((aw, ah)) = st.crop_aspect_preset
+                        && aw != ah
+                        && ah > 0
+                    {
+                        st.crop_aspect_preset = Some((ah, aw));
+                        let target = f64::from(ah) / f64::from(aw);
+                        apply_aspect_preset_for_item(recipe, Some(target), f.selected_item, f.selected_exif);
+                        delta.commit = true;
+                    } else if let Some(c) = recipe.geometry.and_then(|g| g.crop) {
+                        let cur_vis = (c.width * f64::from(ow)) / (c.height * f64::from(oh)).max(1e-6);
+                        if cur_vis > 1e-4 {
+                            apply_aspect_preset_for_item(recipe, Some(1.0 / cur_vis), f.selected_item, f.selected_exif);
+                            delta.commit = true;
+                        }
+                    }
+                }
+                if compact_pill(ui, p, Some(Icon::Link), "Lock", st.crop_aspect_locked)
+                    .on_hover_text("Lock aspect ratio while dragging crop handles")
+                    .clicked()
+                {
+                    st.crop_aspect_locked = !st.crop_aspect_locked;
+                    if !st.crop_aspect_locked {
+                        st.crop_aspect_preset = None;
+                    }
+                }
+            });
+        });
+
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-            let presets: [(&str, Option<f64>); 7] = [
-                ("Free", None),
-                ("Original", None),
-                ("1:1", Some(1.0)),
-                ("4:3", Some(4.0 / 3.0)),
-                ("3:2", Some(1.5)),
-                ("16:9", Some(16.0 / 9.0)),
-                ("4:5", Some(0.8)),
+            if compact_pill(ui, p, None, "Free", !st.crop_aspect_locked && st.crop_aspect_preset.is_none()).clicked() {
+                st.crop_aspect_locked = false;
+                st.crop_aspect_preset = None;
+                apply_aspect_preset_for_item(recipe, None, f.selected_item, f.selected_exif);
+                delta.commit = true;
+            }
+            let orig_active = st.crop_aspect_locked && st.crop_aspect_preset == Some((ow, oh));
+            if compact_pill(ui, p, None, "Original", orig_active).clicked() {
+                st.crop_aspect_locked = true;
+                st.crop_aspect_preset = Some((ow, oh));
+                let orig_aspect = f64::from(ow) / f64::from(oh.max(1));
+                apply_aspect_preset_for_item(recipe, Some(orig_aspect), f.selected_item, f.selected_exif);
+                delta.commit = true;
+            }
+            let ratio_presets: [(&str, u32, u32); 9] = [
+                ("1:1", 1, 1),
+                ("4:5", 4, 5),
+                ("5:4", 5, 4),
+                ("3:4", 3, 4),
+                ("4:3", 4, 3),
+                ("3:2", 3, 2),
+                ("2:3", 2, 3),
+                ("16:9", 16, 9),
+                ("9:16", 9, 16),
             ];
-            for (lbl, aspect) in presets {
-                if compact_pill(ui, p, None, lbl, false).clicked() {
-                    apply_aspect_preset(recipe, aspect);
-                    delta.commit = true;
+            for (lbl, aw, ah) in ratio_presets {
+                let is_act = st.crop_aspect_locked && st.crop_aspect_preset == Some((aw, ah));
+                if compact_pill(ui, p, None, lbl, is_act).clicked() {
+                    if is_act {
+                        st.crop_aspect_locked = false;
+                        st.crop_aspect_preset = None;
+                    } else {
+                        st.crop_aspect_locked = true;
+                        st.crop_aspect_preset = Some((aw, ah));
+                        let target = f64::from(aw) / f64::from(ah);
+                        apply_aspect_preset_for_item(recipe, Some(target), f.selected_item, f.selected_exif);
+                        delta.commit = true;
+                    }
                 }
             }
         });
     }) {
+        st.crop_aspect_locked = false;
+        st.crop_aspect_preset = None;
         recipe.geometry = None;
         delta.commit = true;
     }
@@ -624,9 +895,13 @@ fn show_tab_crop_optics(
         ui.spacing_mut().item_spacing.y = 4.0;
         let ks_on = st.overlay_tool == OverlayTool::Keystone;
         if compact_pill(ui, p, Some(Icon::Keystone), "Perspective Guides", ks_on).clicked() {
+            let was_crop = st.overlay_tool == OverlayTool::Crop;
             let next = if ks_on { OverlayTool::None } else { OverlayTool::Keystone };
             st.overlay_tool = next;
             out.actions.push(Action::SetOverlayTool(next));
+            if was_crop {
+                out.actions.push(Action::SetCropEditing(false));
+            }
         }
 
         let mut vert = recipe.keystone.map_or(0.0, |k| k.vertical) as f32;
@@ -703,6 +978,482 @@ fn show_tab_crop_optics(
 
 // ---- Tab 3: Tone ------------------------------------------------------------------
 
+fn show_white_balance_section(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &mut WindowUi,
+    recipe: &mut EditRecipe,
+    is_layer: bool,
+    delta: &mut EditDelta,
+    out: &mut Output,
+) {
+    let wb_mod = recipe.white_balance.is_some_and(|w| !w.is_identity());
+    if widgets::collapsible_section_reset(ui, p, "adv-color-wb", "White Balance", true, wb_mod, |ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        let (as_shot_k, as_shot_tint) = st.extra.as_shot_wb.unwrap_or((6500.0, 0.0));
+        let def_k = (as_shot_k as f32).clamp(2000.0, 15000.0);
+        let def_tint = (as_shot_tint as f32).clamp(-150.0, 150.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            ui.label(
+                RichText::new(if wb_mod { "Mode: Custom" } else { "Mode: As Shot" })
+                    .size(11.0)
+                    .color(p.secondary),
+            );
+            if wb_mod && compact_pill(ui, p, Some(Icon::Reset), "As Shot", false).clicked() {
+                recipe.white_balance = None;
+                delta.commit = true;
+            }
+            if !is_layer {
+                if compact_pill(ui, p, Some(Icon::Sparkles), "Auto WB", false).clicked() {
+                    out.actions.push(Action::AutoWhiteBalance);
+                }
+                let eye_on = st.overlay_tool == OverlayTool::EyedropperWb;
+                if compact_pill(ui, p, Some(Icon::Eyedropper), "Pick WB", eye_on).clicked() {
+                    let was_crop = st.overlay_tool == OverlayTool::Crop;
+                    let next = if eye_on { OverlayTool::None } else { OverlayTool::EyedropperWb };
+                    st.overlay_tool = next;
+                    out.actions.push(Action::SetOverlayTool(next));
+                    if was_crop {
+                        out.actions.push(Action::SetCropEditing(false));
+                    }
+                }
+            }
+        });
+
+        let cur_temp = recipe
+            .white_balance
+            .and_then(|w| w.temperature)
+            .map_or(def_k, |k| (k as f32).clamp(2000.0, 15000.0));
+        let mut temp = cur_temp;
+        let r_temp = widgets::edit_slider_v2(
+            ui,
+            p,
+            "adv-wb-temp-mired",
+            "Kelvin",
+            &mut temp,
+            2000.0..=15000.0,
+            def_k,
+            0,
+            " K",
+            SliderGradient::Kelvin,
+            SliderScale::Mired,
+        );
+        if r_temp.changed {
+            let wb = recipe.white_balance.get_or_insert_with(WhiteBalance::default);
+            wb.temperature = Some(f64::from(temp));
+            if wb.tint.is_none() && st.extra.as_shot_wb.is_some() {
+                wb.tint = Some(as_shot_tint);
+            }
+        }
+        delta.record(r_temp, true);
+
+        let cur_tint = recipe
+            .white_balance
+            .and_then(|w| w.tint)
+            .map_or(def_tint, |t| (t as f32).clamp(-150.0, 150.0));
+        let mut tint = cur_tint;
+        let r_tint = widgets::edit_slider_v2(
+            ui,
+            p,
+            "adv-wb-tint",
+            "Tint",
+            &mut tint,
+            -150.0..=150.0,
+            def_tint,
+            1,
+            "",
+            SliderGradient::Tint,
+            SliderScale::Linear,
+        );
+        if r_tint.changed {
+            let wb = recipe.white_balance.get_or_insert_with(WhiteBalance::default);
+            wb.tint = Some(f64::from(tint));
+            if wb.temperature.is_none() && st.extra.as_shot_wb.is_some() {
+                wb.temperature = Some(as_shot_k.clamp(2000.0, 15000.0));
+            }
+        }
+        delta.record(r_tint, true);
+
+        // Double-click reset back to as-shot baseline clears custom WhiteBalance back to None ("As Shot").
+        if (r_temp.stopped || r_tint.stopped)
+            && (temp - def_k).abs() < 1.0
+            && (tint - def_tint).abs() < 0.05
+            && !r_temp.dragging
+            && !r_tint.dragging
+        {
+            recipe.white_balance = None;
+        }
+    }) {
+        recipe.white_balance = None;
+        delta.commit = true;
+    }
+}
+
+/// Computes `0.1%` black and `99.9%` white input clip points from a 256-bin histogram channel.
+pub fn auto_levels_channel_from_bins(bins: &[u32; 256]) -> LevelsChannel {
+    let total: u64 = bins.iter().map(|&v| u64::from(v)).sum();
+    if total == 0 {
+        return LevelsChannel::default();
+    }
+    let clip = ((total as f64) * 0.001) as u64;
+
+    let mut acc_lo = 0u64;
+    let mut lo_bin = 0usize;
+    for (i, &c) in bins.iter().enumerate() {
+        acc_lo += u64::from(c);
+        if acc_lo > clip {
+            lo_bin = i;
+            break;
+        }
+    }
+
+    let mut acc_hi = 0u64;
+    let mut hi_bin = 255usize;
+    for (i, &c) in bins.iter().enumerate().rev() {
+        acc_hi += u64::from(c);
+        if acc_hi > clip {
+            hi_bin = i;
+            break;
+        }
+    }
+
+    let ib = ((lo_bin as f64) / 255.0).clamp(0.0, 0.94);
+    let iw = ((hi_bin as f64) / 255.0).clamp(ib + 0.02, 1.0);
+    LevelsChannel {
+        input_black: ib,
+        input_white: iw,
+        midtone: 1.0,
+        output_black: 0.0,
+        output_white: 1.0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LevelsHandle {
+    #[default]
+    InputBlack,
+    Midtone,
+    InputWhite,
+    OutputBlack,
+    OutputWhite,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LevelsDragState {
+    handle: LevelsHandle,
+    last_x: f32,
+}
+
+/// Interactive graphical `LevelsEditor` matching Swift `LevelsEditor.swift`:
+/// - `RGB | R | G | B` channel pills + `"Auto"` (0.1% / 99.9% clip from `f.histogram`)
+/// - `96 pt`-tall channel histogram plot box (`sqrt` normalized excluding extreme clipping bins `0` & `255`)
+/// - 2 draggable **Output** triangles along the top gradient bar (`output_black`, `output_white`)
+/// - 3 draggable **Input** triangles along the bottom rail (`input_black`, `midtone` gamma, `input_white`)
+/// - Double-click handle reset, `⌥` (`alt`) `0.1×` fine drag, and compact numeric readout row.
+pub fn show_levels_editor(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &mut WindowUi,
+    hist: Option<&Histogram>,
+    recipe: &mut EditRecipe,
+    delta: &mut EditDelta,
+) {
+    let mut lv = recipe.levels.unwrap_or_default().normalized();
+    let mut ch_val: LevelsChannel = match st.levels_channel {
+        LevelsChannelChoice::Rgb => lv.effective_rgb(),
+        LevelsChannelChoice::Red => lv.red,
+        LevelsChannelChoice::Green => lv.green,
+        LevelsChannelChoice::Blue => lv.blue,
+    };
+    let mut changed = false;
+    let mut committed = false;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (ch, lbl) in [
+            (LevelsChannelChoice::Rgb, "RGB"),
+            (LevelsChannelChoice::Red, "R"),
+            (LevelsChannelChoice::Green, "G"),
+            (LevelsChannelChoice::Blue, "B"),
+        ] {
+            if compact_pill(ui, p, None, lbl, st.levels_channel == ch).clicked() {
+                st.levels_channel = ch;
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let has_hist = hist.is_some();
+            ui.add_enabled_ui(has_hist, |ui| {
+                if compact_pill(ui, p, Some(Icon::Sparkles), "Auto", false)
+                    .on_hover_text("Auto 0.1% / 99.9% black & white clip points")
+                    .clicked()
+                    && let Some(h) = hist
+                {
+                    let bins = match st.levels_channel {
+                        LevelsChannelChoice::Rgb => &h.luma,
+                        LevelsChannelChoice::Red => &h.r,
+                        LevelsChannelChoice::Green => &h.g,
+                        LevelsChannelChoice::Blue => &h.b,
+                    };
+                    let auto_ch = auto_levels_channel_from_bins(bins);
+                    ch_val.input_black = auto_ch.input_black;
+                    ch_val.input_white = auto_ch.input_white;
+                    ch_val.midtone = 1.0;
+                    changed = true;
+                    committed = true;
+                }
+            });
+        });
+    });
+
+    ui.add_space(4.0);
+
+    let avail_w = ui.available_width().max(130.0);
+    let out_rail_h = 14.0;
+    let plot_h = 96.0;
+    let in_rail_h = 14.0;
+    let total_h = out_rail_h + 2.0 + plot_h + in_rail_h;
+    let (full_rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::click_and_drag());
+    let editor_id = ui.make_persistent_id(("graphical-levels-editor", st.levels_channel as u8));
+    let drag_key = editor_id.with("active_drag");
+
+    let pad_x = 6.0;
+    let x_left = full_rect.left() + pad_x;
+    let x_right = (full_rect.right() - pad_x).max(x_left + 16.0);
+    let span_w = (x_right - x_left).max(1.0);
+
+    let out_bar = Rect::from_min_max(
+        Pos2::new(x_left, full_rect.top() + 2.0),
+        Pos2::new(x_right, full_rect.top() + 10.0),
+    );
+    let plot = Rect::from_min_max(
+        Pos2::new(x_left, full_rect.top() + out_rail_h + 2.0),
+        Pos2::new(x_right, full_rect.top() + out_rail_h + 2.0 + plot_h),
+    );
+    let in_rail_y = plot.bottom();
+
+    let mid_pos_norm = |c: &LevelsChannel| -> f64 {
+        c.input_black + (c.input_white - c.input_black) * 0.5_f64.powf(c.midtone)
+    };
+    let to_x = |u: f64| -> f32 { x_left + (u.clamp(0.0, 1.0) as f32) * span_w };
+
+    let nearest_handle = |pos: Pos2, c: &LevelsChannel| -> LevelsHandle {
+        let is_top = pos.y < plot.top() + 10.0;
+        if is_top {
+            let d_ob = (pos.x - to_x(c.output_black)).abs();
+            let d_ow = (pos.x - to_x(c.output_white)).abs();
+            if d_ob <= d_ow { LevelsHandle::OutputBlack } else { LevelsHandle::OutputWhite }
+        } else {
+            let candidates = [
+                (LevelsHandle::InputBlack, (pos.x - to_x(c.input_black)).abs()),
+                (LevelsHandle::Midtone, (pos.x - to_x(mid_pos_norm(c))).abs()),
+                (LevelsHandle::InputWhite, (pos.x - to_x(c.input_white)).abs()),
+            ];
+            candidates
+                .into_iter()
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(LevelsHandle::Midtone, |(h, _)| h)
+        }
+    };
+
+    let mut drag_state: Option<LevelsDragState> = ui.ctx().data(|d| d.get_temp(drag_key));
+
+    if resp.double_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        match nearest_handle(pos, &ch_val) {
+            LevelsHandle::InputBlack => ch_val.input_black = 0.0,
+            LevelsHandle::Midtone => ch_val.midtone = 1.0,
+            LevelsHandle::InputWhite => ch_val.input_white = 1.0,
+            LevelsHandle::OutputBlack => ch_val.output_black = 0.0,
+            LevelsHandle::OutputWhite => ch_val.output_white = 1.0,
+        }
+        changed = true;
+        committed = true;
+        drag_state = None;
+        ui.ctx().data_mut(|d| d.remove_temp::<LevelsDragState>(drag_key));
+    } else if resp.drag_started()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let h = nearest_handle(pos, &ch_val);
+        let st_drag = LevelsDragState { handle: h, last_x: pos.x };
+        drag_state = Some(st_drag);
+        ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+    }
+
+    if resp.dragged()
+        && let Some(mut ds) = drag_state
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let fine = ui.input(|i| i.modifiers.alt);
+        let dx_norm = f64::from((pos.x - ds.last_x) / span_w) * if fine { 0.1 } else { 1.0 };
+        let abs_u = f64::from(((pos.x - x_left) / span_w).clamp(0.0, 1.0));
+
+        match ds.handle {
+            LevelsHandle::InputBlack => {
+                let target = if fine { ch_val.input_black + dx_norm } else { abs_u };
+                ch_val.input_black = target.clamp(0.0, (ch_val.input_white - 0.02).max(0.0));
+            }
+            LevelsHandle::InputWhite => {
+                let target = if fine { ch_val.input_white + dx_norm } else { abs_u };
+                ch_val.input_white = target.clamp((ch_val.input_black + 0.02).min(1.0), 1.0);
+            }
+            LevelsHandle::Midtone => {
+                let cur_mid = mid_pos_norm(&ch_val);
+                let target_x = if fine { cur_mid + dx_norm } else { abs_u };
+                let span = (ch_val.input_white - ch_val.input_black).max(1e-6);
+                let rel = ((target_x - ch_val.input_black) / span).clamp(0.02, 0.98);
+                ch_val.midtone = (rel.ln() / 0.5_f64.ln()).clamp(0.10, 4.0);
+            }
+            LevelsHandle::OutputBlack => {
+                let target = if fine { ch_val.output_black + dx_norm } else { abs_u };
+                ch_val.output_black = target.clamp(0.0, 1.0);
+            }
+            LevelsHandle::OutputWhite => {
+                let target = if fine { ch_val.output_white + dx_norm } else { abs_u };
+                ch_val.output_white = target.clamp(0.0, 1.0);
+            }
+        }
+        ds.last_x = pos.x;
+        drag_state = Some(ds);
+        ui.ctx().data_mut(|d| d.insert_temp(drag_key, ds));
+        changed = true;
+    }
+
+    if resp.drag_stopped() {
+        if drag_state.is_some() {
+            committed = true;
+        }
+        drag_state = None;
+        ui.ctx().data_mut(|d| d.remove_temp::<LevelsDragState>(drag_key));
+    }
+
+    if ui.is_rect_visible(full_rect) {
+        let painter = ui.painter();
+        let ch_tint = match st.levels_channel {
+            LevelsChannelChoice::Rgb => Color32::from_rgb(0xe8, 0xe8, 0xf0),
+            LevelsChannelChoice::Red => Color32::from_rgb(0xff, 0x5c, 0x52),
+            LevelsChannelChoice::Green => Color32::from_rgb(0x4c, 0xd9, 0x7b),
+            LevelsChannelChoice::Blue => Color32::from_rgb(0x52, 0xa2, 0xff),
+        };
+
+        // 1. Top Output Gradient Bar + 2 Output Triangles
+        let mut grad_mesh = Mesh::default();
+        let c_lo = Color32::from_rgb(0x10, 0x10, 0x12);
+        grad_mesh.vertices.push(Vertex { pos: out_bar.left_top(), uv: egui::epaint::WHITE_UV, color: c_lo });
+        grad_mesh.vertices.push(Vertex { pos: out_bar.left_bottom(), uv: egui::epaint::WHITE_UV, color: c_lo });
+        grad_mesh.vertices.push(Vertex { pos: out_bar.right_top(), uv: egui::epaint::WHITE_UV, color: ch_tint });
+        grad_mesh.vertices.push(Vertex { pos: out_bar.right_bottom(), uv: egui::epaint::WHITE_UV, color: ch_tint });
+        grad_mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+        painter.add(Shape::mesh(grad_mesh));
+        painter.rect_stroke(out_bar, CornerRadius::same(2), Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+
+        let paint_down_tri = |x: f32, fill: Color32, active: bool| {
+            let y_tip = out_bar.bottom() + 4.5;
+            let y_base = out_bar.bottom() - 2.5;
+            let pts = vec![Pos2::new(x, y_tip), Pos2::new(x - 4.5, y_base), Pos2::new(x + 4.5, y_base)];
+            let rim = if active { p.accent } else { Color32::from_white_alpha(190) };
+            painter.add(Shape::convex_polygon(pts, fill, Stroke::new(1.1, rim)));
+        };
+        let active_h = drag_state.map(|d| d.handle);
+        paint_down_tri(to_x(ch_val.output_black), Color32::from_rgb(0x1e, 0x1e, 0x22), active_h == Some(LevelsHandle::OutputBlack));
+        paint_down_tri(to_x(ch_val.output_white), Color32::WHITE, active_h == Some(LevelsHandle::OutputWhite));
+
+        // 2. 96 pt Plot Box with Channel Histogram Backdrop
+        let plot_bg = if p.dark { Color32::from_rgb(0x13, 0x13, 0x16) } else { Color32::from_rgb(0x1c, 0x1c, 0x20) };
+        painter.rect_filled(plot, CornerRadius::same(5), plot_bg);
+        for q in [0.25f32, 0.50, 0.75] {
+            let gx = plot.left() + plot.width() * q;
+            painter.line_segment(
+                [Pos2::new(gx, plot.top() + 2.0), Pos2::new(gx, plot.bottom() - 2.0)],
+                Stroke::new(1.0, Color32::from_white_alpha(18)),
+            );
+        }
+
+        if let Some(h) = hist {
+            let bins = match st.levels_channel {
+                LevelsChannelChoice::Rgb => &h.luma,
+                LevelsChannelChoice::Red => &h.r,
+                LevelsChannelChoice::Green => &h.g,
+                LevelsChannelChoice::Blue => &h.b,
+            };
+            let interior_max = bins[1..255].iter().copied().max().unwrap_or(0);
+            let fallback_max = bins.iter().copied().max().unwrap_or(1).max(1);
+            let peak = ((if interior_max > 0 { interior_max } else { fallback_max }) as f32).sqrt().max(1.0);
+            let fill = Color32::from_rgba_unmultiplied(ch_tint.r(), ch_tint.g(), ch_tint.b(), 68);
+            let crest_col = Color32::from_rgba_unmultiplied(ch_tint.r(), ch_tint.g(), ch_tint.b(), 196);
+            let mut mesh = Mesh::default();
+            let mut crest = Vec::with_capacity(256);
+            for (i, &v) in bins.iter().enumerate() {
+                let x = plot.left() + (i as f32 / 255.0) * plot.width();
+                let norm = ((v as f32).sqrt() / peak).clamp(0.0, 1.0);
+                let y = plot.bottom() - norm * plot.height() * 0.92;
+                crest.push(Pos2::new(x, y));
+                mesh.vertices.push(Vertex { pos: Pos2::new(x, y), uv: egui::epaint::WHITE_UV, color: fill });
+                mesh.vertices.push(Vertex { pos: Pos2::new(x, plot.bottom()), uv: egui::epaint::WHITE_UV, color: fill });
+            }
+            for i in 0..255u32 {
+                let a = i * 2;
+                mesh.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+            }
+            painter.add(Shape::mesh(mesh));
+            painter.add(Shape::Path(PathShape::line(crest, Stroke::new(1.1, crest_col))));
+        }
+
+        // Vertical handle hairlines inside plot
+        let x_ib = to_x(ch_val.input_black);
+        let x_mid = to_x(mid_pos_norm(&ch_val));
+        let x_iw = to_x(ch_val.input_white);
+        painter.line_segment([Pos2::new(x_ib, plot.top()), Pos2::new(x_ib, plot.bottom())], Stroke::new(1.2, Color32::from_white_alpha(110)));
+        painter.line_segment([Pos2::new(x_mid, plot.top()), Pos2::new(x_mid, plot.bottom())], Stroke::new(1.0, Color32::from_gray(165)));
+        painter.line_segment([Pos2::new(x_iw, plot.top()), Pos2::new(x_iw, plot.bottom())], Stroke::new(1.2, Color32::WHITE));
+        painter.rect_stroke(plot, CornerRadius::same(5), Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+
+        // 3. Bottom Input Rail + 3 Input Triangles (Black, Midtone, White)
+        let paint_up_tri = |x: f32, fill: Color32, rim_default: Color32, active: bool| {
+            let y_tip = in_rail_y + 1.0;
+            let y_base = in_rail_y + 11.5;
+            let pts = vec![Pos2::new(x, y_tip), Pos2::new(x - 5.2, y_base), Pos2::new(x + 5.2, y_base)];
+            let rim = if active { p.accent } else { rim_default };
+            painter.add(Shape::convex_polygon(pts, fill, Stroke::new(1.2, rim)));
+        };
+        paint_up_tri(x_ib, Color32::from_rgb(0x18, 0x18, 0x1c), Color32::from_white_alpha(200), active_h == Some(LevelsHandle::InputBlack));
+        paint_up_tri(x_mid, Color32::from_gray(142), Color32::from_black_alpha(160), active_h == Some(LevelsHandle::Midtone));
+        paint_up_tri(x_iw, Color32::WHITE, Color32::from_black_alpha(180), active_h == Some(LevelsHandle::InputWhite));
+    }
+
+    // Compact numeric readout row below plot
+    ui.horizontal(|ui| {
+        let mono = FontId::new(10.5, FontFamily::Monospace);
+        ui.label(RichText::new(format!("{:.2}", ch_val.input_black)).font(mono.clone()).color(p.secondary));
+        ui.label(RichText::new(format!("γ {:.2}", ch_val.midtone)).font(mono.clone()).color(p.text));
+        ui.label(RichText::new(format!("{:.2}", ch_val.input_white)).font(mono.clone()).color(p.secondary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("Out {:.2}–{:.2}", ch_val.output_black, ch_val.output_white))
+                    .font(mono)
+                    .color(p.tertiary),
+            );
+        });
+    });
+
+    if changed || committed {
+        match st.levels_channel {
+            LevelsChannelChoice::Rgb => lv.set_rgb(ch_val),
+            LevelsChannelChoice::Red => lv.red = ch_val,
+            LevelsChannelChoice::Green => lv.green = ch_val,
+            LevelsChannelChoice::Blue => lv.blue = ch_val,
+        }
+        recipe.levels = if lv.is_identity() { None } else { Some(lv) };
+        if committed {
+            delta.commit = true;
+        } else {
+            delta.preview = true;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_tab_tone(
     ui: &mut Ui,
@@ -714,6 +1465,11 @@ fn show_tab_tone(
     delta: &mut EditDelta,
     out: &mut Output,
 ) {
+    // 0. White Balance (hidden on Monochrome sensors, matching Swift EditPanel.swift:741)
+    if !st.extra.is_monochrome_sensor {
+        show_white_balance_section(ui, p, st, recipe, is_layer, delta, out);
+    }
+
     // 1. Exposure
     let exp_mod = recipe.exposure.is_some_and(|e| !e.is_identity());
     if widgets::collapsible_section_reset(ui, p, "adv-tone-exp", "Exposure", true, exp_mod, |ui| {
@@ -753,14 +1509,15 @@ fn show_tab_tone(
         delta.commit = true;
     }
 
-    // 2. High Dynamic Range
+    // 2. High Dynamic Range (Highlights UI negated: left = recover/darken, right = brighten!)
     let hdr_mod = recipe.high_dynamic_range.is_some_and(|h| !h.is_identity());
     if widgets::collapsible_section_reset(ui, p, "adv-tone-hdr", "High Dynamic Range", true, hdr_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        let mut hl = recipe.high_dynamic_range.map_or(0.0, |h| h.highlights) as f32;
-        let r = widgets::precision_slider(ui, p, "adv-t-hl", "Highlights", &mut hl, -100.0..=100.0, 0.0, 0, "");
+        let mut hl_ui = ui_highlights_from_recipe(recipe.high_dynamic_range.map_or(0.0, |h| h.highlights));
+        let r = widgets::precision_slider(ui, p, "adv-t-hl", "Highlights", &mut hl_ui, -100.0..=100.0, 0.0, 0, "");
         if r.changed {
-            recipe.high_dynamic_range.get_or_insert_with(HighDynamicRange::default).highlights = f64::from(hl);
+            recipe.high_dynamic_range.get_or_insert_with(HighDynamicRange::default).highlights =
+                recipe_highlights_from_ui(hl_ui);
         }
         delta.record(r, false);
 
@@ -849,138 +1606,16 @@ fn show_tab_tone(
         }
     }
 
-    // 5. 4-Channel Levels (RGB, R, G, B)
+    // 5. Graphical 4-Channel LevelsEditor (RGB, R, G, B)
     let lvl_mod = recipe.levels.is_some_and(|l| !l.is_identity());
     if widgets::collapsible_section_reset(ui, p, "adv-tone-levels", "Levels", true, lvl_mod, |ui| {
-        ui.spacing_mut().item_spacing.y = 5.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (ch, lbl) in [
-                (LevelsChannelChoice::Rgb, "RGB"),
-                (LevelsChannelChoice::Red, "R"),
-                (LevelsChannelChoice::Green, "G"),
-                (LevelsChannelChoice::Blue, "B"),
-            ] {
-                if compact_pill(ui, p, None, lbl, st.levels_channel == ch).clicked() {
-                    st.levels_channel = ch;
-                }
-            }
-        });
-
-        let mut lv = recipe.levels.unwrap_or_default().normalized();
-        let mut ch_val: LevelsChannel = match st.levels_channel {
-            LevelsChannelChoice::Rgb => lv.effective_rgb(),
-            LevelsChannelChoice::Red => lv.red,
-            LevelsChannelChoice::Green => lv.green,
-            LevelsChannelChoice::Blue => lv.blue,
-        };
-        let mut any_changed = false;
-
-        let mut ib = ch_val.input_black as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            ("adv-lvl-ib", st.levels_channel as u8),
-            "Input Black",
-            &mut ib,
-            0.0..=0.95,
-            0.0,
-            2,
-            "",
-        );
-        if r.changed {
-            ch_val.input_black = f64::from(ib).min((ch_val.input_white - 0.01).max(0.0));
-            any_changed = true;
-        }
-        delta.record(r, false);
-
-        let mut mid = ch_val.midtone as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            ("adv-lvl-mid", st.levels_channel as u8),
-            "Midtone",
-            &mut mid,
-            0.1..=4.0,
-            1.0,
-            2,
-            "",
-        );
-        if r.changed {
-            ch_val.midtone = f64::from(mid);
-            any_changed = true;
-        }
-        delta.record(r, false);
-
-        let mut iw = ch_val.input_white as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            ("adv-lvl-iw", st.levels_channel as u8),
-            "Input White",
-            &mut iw,
-            0.05..=1.0,
-            1.0,
-            2,
-            "",
-        );
-        if r.changed {
-            ch_val.input_white = f64::from(iw).max((ch_val.input_black + 0.01).min(1.0));
-            any_changed = true;
-        }
-        delta.record(r, false);
-
-        let mut ob = ch_val.output_black as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            ("adv-lvl-ob", st.levels_channel as u8),
-            "Output Black",
-            &mut ob,
-            0.0..=1.0,
-            0.0,
-            2,
-            "",
-        );
-        if r.changed {
-            ch_val.output_black = f64::from(ob);
-            any_changed = true;
-        }
-        delta.record(r, false);
-
-        let mut ow = ch_val.output_white as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            ("adv-lvl-ow", st.levels_channel as u8),
-            "Output White",
-            &mut ow,
-            0.0..=1.0,
-            1.0,
-            2,
-            "",
-        );
-        if r.changed {
-            ch_val.output_white = f64::from(ow);
-            any_changed = true;
-        }
-        delta.record(r, false);
-
-        if any_changed {
-            match st.levels_channel {
-                LevelsChannelChoice::Rgb => lv.set_rgb(ch_val),
-                LevelsChannelChoice::Red => lv.red = ch_val,
-                LevelsChannelChoice::Green => lv.green = ch_val,
-                LevelsChannelChoice::Blue => lv.blue = ch_val,
-            }
-            recipe.levels = if lv.is_identity() { None } else { Some(lv) };
-        }
+        show_levels_editor(ui, p, st, f.histogram.map(|h| h.as_ref()), recipe, delta);
     }) {
         recipe.levels = None;
         delta.commit = true;
     }
 
-    // 6. 5-Channel Curves (RGB, Luma, R, G, B) with ZERO layout jump!
+    // 6. 5-Channel Curves (RGB, Luma, R, G, B) with unlocked horizontal endpoints & ZERO layout jump!
     let curve_mod = recipe.curves_all().is_some_and(|c| !c.is_identity());
     if widgets::collapsible_section_reset(ui, p, "adv-tone-curves", "Curves", true, curve_mod, |ui| {
         show_5ch_curve_editor(ui, p, st, f, recipe, delta);
@@ -1001,7 +1636,8 @@ fn curve_channel_color(ch: CurveChannel) -> Color32 {
 }
 
 /// Interactive 5-channel (`RGB`, `Luma`, `R`, `G`, `B`) monotone cubic tone curve editor
-/// with overlaid coordinate badge so widget height NEVER jumps during point drag.
+/// with horizontally + vertically unlocked endpoints, double-click endpoint reset / interior removal,
+/// and overlaid coordinate badge so widget height NEVER jumps during point drag.
 pub(crate) fn show_5ch_curve_editor(
     ui: &mut Ui,
     p: &Palette,
@@ -1066,13 +1702,17 @@ pub(crate) fn show_5ch_curve_editor(
         && let Some((idx, _)) = pts
             .iter()
             .enumerate()
-            .filter(|(i, _)| *i > 0 && *i + 1 < pts.len())
-            .min_by(|(_, a), (_, b)| {
-                to_screen(**a).distance(pos).total_cmp(&to_screen(**b).distance(pos))
-            })
+            .min_by(|(_, a), (_, b)| to_screen(**a).distance(pos).total_cmp(&to_screen(**b).distance(pos)))
         && to_screen(pts[idx]).distance(pos) <= 12.0
     {
-        pts.remove(idx);
+        let last = pts.len() - 1;
+        if idx == 0 {
+            pts[0] = CurvePoint::new(0.0, 0.0);
+        } else if idx == last {
+            pts[last] = CurvePoint::new(1.0, 1.0);
+        } else {
+            pts.remove(idx);
+        }
         curve_modified = true;
         curve_committed = true;
         active_drag = None;
@@ -1083,9 +1723,7 @@ pub(crate) fn show_5ch_curve_editor(
         let hit = pts
             .iter()
             .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                to_screen(**a).distance(pos).total_cmp(&to_screen(**b).distance(pos))
-            })
+            .min_by(|(_, a), (_, b)| to_screen(**a).distance(pos).total_cmp(&to_screen(**b).distance(pos)))
             .filter(|(_, pt)| to_screen(**pt).distance(pos) <= 12.0)
             .map(|(i, _)| i);
         if let Some(i) = hit {
@@ -1107,15 +1745,18 @@ pub(crate) fn show_5ch_curve_editor(
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let np = from_screen(pos);
+        let last = pts.len() - 1;
         if idx == 0 {
-            pts[0].x = 0.0;
+            let hi = (pts[1].x - 0.01).clamp(0.0, 0.99);
+            pts[0].x = np.x.clamp(0.0, hi);
             pts[0].y = np.y;
-        } else if idx + 1 == pts.len() {
-            pts[idx].x = 1.0;
-            pts[idx].y = np.y;
+        } else if idx == last {
+            let lo = (pts[last - 1].x + 0.01).clamp(0.01, 1.0);
+            pts[last].x = np.x.clamp(lo, 1.0);
+            pts[last].y = np.y;
         } else {
-            let lo = pts[idx - 1].x + 0.015;
-            let hi = pts[idx + 1].x - 0.015;
+            let lo = pts[idx - 1].x + 0.01;
+            let hi = pts[idx + 1].x - 0.01;
             pts[idx].x = np.x.clamp(lo, hi.max(lo));
             pts[idx].y = np.y;
         }
@@ -1136,14 +1777,16 @@ pub(crate) fn show_5ch_curve_editor(
         let bg = if p.dark { Color32::from_rgb(0x14, 0x14, 0x17) } else { Color32::from_rgb(0x1e, 0x1e, 0x22) };
         painter.rect_filled(rect, CornerRadius::same(6), bg);
 
-        // Subtle backdrop histogram
+        // Sqrt-normalized backdrop histogram excluding extreme clipping bins 0 and 255
         if let Some(hist) = f.histogram {
-            let peak = hist.luma[2..254].iter().copied().max().unwrap_or(1).max(1) as f32;
+            let interior_max = hist.luma[1..255].iter().copied().max().unwrap_or(0);
+            let fallback_max = hist.luma.iter().copied().max().unwrap_or(1).max(1);
+            let peak = ((if interior_max > 0 { interior_max } else { fallback_max }) as f32).sqrt().max(1.0);
             let mut mesh = Mesh::default();
-            let fill = Color32::from_white_alpha(20);
+            let fill = Color32::from_white_alpha(22);
             for (i, &bin) in hist.luma.iter().enumerate() {
                 let x = plot.left() + (i as f32 / 255.0) * plot.width();
-                let y = plot.bottom() - (bin as f32 / peak).clamp(0.0, 1.0) * plot.height() * 0.72;
+                let y = plot.bottom() - ((bin as f32).sqrt() / peak).clamp(0.0, 1.0) * plot.height() * 0.85;
                 mesh.vertices.push(Vertex { pos: Pos2::new(x, y), uv: egui::epaint::WHITE_UV, color: fill });
                 mesh.vertices.push(Vertex { pos: Pos2::new(x, plot.bottom()), uv: egui::epaint::WHITE_UV, color: fill });
             }
@@ -1219,7 +1862,625 @@ pub(crate) fn show_5ch_curve_editor(
     }
 }
 
-// ---- Tab 4: Color (WB Mired + 8-Band ColorEditor + 4-Zone ColorBalance Wheels) ----
+// ---- Tab 4: Color (3-Way OKLCh Color Balance + Perceptual Color Editor + B&W + Monochrome) ----
+
+fn color_filter_label(f: ColorFilter) -> &'static str {
+    match f {
+        ColorFilter::Neutral => "Neutral",
+        ColorFilter::Red => "Red",
+        ColorFilter::Orange => "Orange",
+        ColorFilter::Yellow => "Yellow",
+        ColorFilter::Green => "Green",
+        ColorFilter::Blue => "Blue",
+    }
+}
+
+fn color_filter_swatch(f: ColorFilter) -> Color32 {
+    match f {
+        ColorFilter::Neutral => Color32::from_gray(152),
+        ColorFilter::Red => oklch_to_srgb(0.60, 0.20, 29.0),
+        ColorFilter::Orange => oklch_to_srgb(0.72, 0.17, 60.0),
+        ColorFilter::Yellow => oklch_to_srgb(0.88, 0.17, 100.0),
+        ColorFilter::Green => oklch_to_srgb(0.70, 0.18, 142.0),
+        ColorFilter::Blue => oklch_to_srgb(0.55, 0.18, 264.0),
+    }
+}
+
+fn paint_oklch_ring(
+    painter: &egui::Painter,
+    center: Pos2,
+    r_inner: f32,
+    r_outer: f32,
+    lightness: f32,
+    chroma: f32,
+    alpha: u8,
+) {
+    let segs = 72usize;
+    let mut mesh = Mesh::default();
+    for i in 0..=segs {
+        let deg = (i as f32 / segs as f32) * 360.0;
+        let col = oklch_to_srgb_alpha(lightness, chroma, deg, alpha);
+        mesh.vertices.push(Vertex {
+            pos: polar_point(center, r_inner, deg),
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        });
+        mesh.vertices.push(Vertex {
+            pos: polar_point(center, r_outer, deg),
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        });
+    }
+    for i in 0..segs as u32 {
+        let a = i * 2;
+        mesh.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+fn paint_oklch_pie_wedge(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    from_deg: f32,
+    to_deg: f32,
+    fill_at_deg: impl Fn(f32) -> Color32,
+) {
+    let span = (to_deg - from_deg).abs();
+    if span < 0.05 || radius <= 0.5 {
+        return;
+    }
+    let steps = ((span / 3.0).ceil() as usize).clamp(1, 120);
+    let mut mesh = Mesh::default();
+    let mid_deg = from_deg + (to_deg - from_deg) * 0.5;
+    let center_col = fill_at_deg(mid_deg);
+    mesh.vertices.push(Vertex { pos: center, uv: egui::epaint::WHITE_UV, color: center_col });
+    for i in 0..=steps {
+        let deg = from_deg + (to_deg - from_deg) * (i as f32 / steps as f32);
+        mesh.vertices.push(Vertex {
+            pos: polar_point(center, radius, deg),
+            uv: egui::epaint::WHITE_UV,
+            color: fill_at_deg(deg),
+        });
+    }
+    for i in 0..steps as u32 {
+        mesh.indices.extend_from_slice(&[0, 1 + i, 2 + i]);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WheelDragZone {
+    Puck,
+    Saturation,
+    Lightness,
+    #[default]
+    Ignored,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WheelDragState {
+    zone: WheelDragZone,
+    start_pos: Pos2,
+    last_pos: Pos2,
+    last_angle: f32,
+    puck_vec: [f32; 2],
+    has_moved: bool,
+}
+
+const WHEEL_SAT_CENTRE: f32 = 180.0;
+const WHEEL_LIT_CENTRE: f32 = 0.0;
+const WHEEL_ARC_HALF_SPAN: f32 = 58.0;
+
+/// Interactive Capture One–style perceptual OKLCh Color Balance wheel with:
+/// - Math-standard `+Y = UP` polar coordinate mapping (`dy = center.y - pos.y`)
+/// - Outer OKLCh hue ring + perceptual OKLCh radial tint disc (`L = 0.72`)
+/// - Peripheral Saturation (left) & Lightness (right) interactive arcs with draggable handles
+/// - `2 pt` click-movement deadzone, `⌥` (`alt`) `0.1×` fine-drag, and double-click puck/arc reset.
+pub fn color_balance_wheel(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    title: Option<&str>,
+    zone: &mut ColorBalanceZone,
+    diameter: f32,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut committed = false;
+
+    ui.vertical_centered(|ui| {
+        ui.set_width(diameter);
+        if let Some(t) = title {
+            ui.label(RichText::new(t).size(10.5).color(p.secondary));
+        }
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click_and_drag());
+        let wheel_id = ui.make_persistent_id(id_salt);
+        let drag_key = wheel_id.with("wheel_drag");
+
+        let center = rect.center();
+        let h = diameter * 0.5;
+        let ring_outer = h * 0.80;
+        let ring_inner = h * 0.70;
+        let disc = (h * 0.66).max(12.0);
+        let arc_r = h * 0.92;
+
+        let classify_zone = |pos: Pos2| -> WheelDragZone {
+            let (r, deg) = polar_of(pos, center);
+            if r <= ring_outer * 1.03 {
+                WheelDragZone::Puck
+            } else if polar_difference(deg, WHEEL_SAT_CENTRE).abs() <= WHEEL_ARC_HALF_SPAN + 14.0 {
+                WheelDragZone::Saturation
+            } else if polar_difference(deg, WHEEL_LIT_CENTRE).abs() <= WHEEL_ARC_HALF_SPAN + 14.0 {
+                WheelDragZone::Lightness
+            } else {
+                WheelDragZone::Ignored
+            }
+        };
+
+        let mut active: Option<WheelDragState> = ui.ctx().data(|d| d.get_temp(drag_key));
+
+        if resp.double_clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            match classify_zone(pos) {
+                WheelDragZone::Puck => {
+                    zone.amount = 0.0;
+                    changed = true;
+                    committed = true;
+                }
+                WheelDragZone::Saturation => {
+                    zone.saturation = 0.0;
+                    changed = true;
+                    committed = true;
+                }
+                WheelDragZone::Lightness => {
+                    zone.lightness = 0.0;
+                    changed = true;
+                    committed = true;
+                }
+                WheelDragZone::Ignored => {}
+            }
+            active = None;
+            ui.ctx().data_mut(|d| d.remove_temp::<WheelDragState>(drag_key));
+        } else if resp.drag_started()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let wz = classify_zone(pos);
+            let (_, deg) = polar_of(pos, center);
+            let rad = (zone.hue as f32).to_radians();
+            let mag = ((zone.amount as f32) / 100.0).clamp(0.0, 1.0);
+            let st_drag = WheelDragState {
+                zone: wz,
+                start_pos: pos,
+                last_pos: pos,
+                last_angle: deg,
+                puck_vec: [mag * rad.cos(), mag * rad.sin()],
+                has_moved: false,
+            };
+            active = Some(st_drag);
+            ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+        }
+
+        if resp.dragged()
+            && let Some(mut st_drag) = active
+            && st_drag.zone != WheelDragZone::Ignored
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            // 2 pt click-movement deadzone so clicking to focus or starting a double-click never jumps tint!
+            if !st_drag.has_moved && pos.distance(st_drag.start_pos) > 2.0 {
+                st_drag.has_moved = true;
+            }
+            if st_drag.has_moved {
+                let fine = ui.input(|i| i.modifiers.alt);
+                let (_, angle) = polar_of(pos, center);
+                let step = polar_difference(angle, st_drag.last_angle);
+                match st_drag.zone {
+                    WheelDragZone::Puck => {
+                        if fine {
+                            st_drag.puck_vec[0] += ((pos.x - st_drag.last_pos.x) / disc) * 0.1;
+                            st_drag.puck_vec[1] += ((st_drag.last_pos.y - pos.y) / disc) * 0.1;
+                        } else {
+                            st_drag.puck_vec[0] = (pos.x - center.x) / disc;
+                            st_drag.puck_vec[1] = (center.y - pos.y) / disc;
+                        }
+                        let len = st_drag.puck_vec[0].hypot(st_drag.puck_vec[1]);
+                        if len > 1.0 {
+                            st_drag.puck_vec[0] /= len;
+                            st_drag.puck_vec[1] /= len;
+                        }
+                        let clamped = len.min(1.0);
+                        if clamped > 1e-4 {
+                            let mut deg = st_drag.puck_vec[1].atan2(st_drag.puck_vec[0]).to_degrees().rem_euclid(360.0);
+                            if deg >= 360.0 {
+                                deg = 0.0;
+                            }
+                            zone.hue = f64::from(deg);
+                        }
+                        zone.amount = f64::from(clamped * 100.0);
+                        changed = true;
+                    }
+                    WheelDragZone::Saturation => {
+                        let scale = 100.0 / WHEEL_ARC_HALF_SPAN;
+                        let next_sat = if fine {
+                            (zone.saturation as f32) - step * scale * 0.1
+                        } else {
+                            -polar_difference(angle, WHEEL_SAT_CENTRE) * scale
+                        };
+                        zone.saturation = f64::from(next_sat.clamp(-100.0, 100.0));
+                        changed = true;
+                    }
+                    WheelDragZone::Lightness => {
+                        let scale = 100.0 / WHEEL_ARC_HALF_SPAN;
+                        let next_lit = if fine {
+                            (zone.lightness as f32) + step * scale * 0.1
+                        } else {
+                            polar_difference(angle, WHEEL_LIT_CENTRE) * scale
+                        };
+                        zone.lightness = f64::from(next_lit.clamp(-100.0, 100.0));
+                        changed = true;
+                    }
+                    WheelDragZone::Ignored => {}
+                }
+                st_drag.last_pos = pos;
+                st_drag.last_angle = angle;
+            }
+            active = Some(st_drag);
+            ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+        }
+
+        if resp.drag_stopped() {
+            if active.is_some_and(|s| s.has_moved && s.zone != WheelDragZone::Ignored) {
+                committed = true;
+            }
+            ui.ctx().data_mut(|d| d.remove_temp::<WheelDragState>(drag_key));
+        }
+
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+
+            // 1. Perceptual OKLCh outer hue ring (L = 0.75, C = 0.15)
+            paint_oklch_ring(painter, center, ring_inner, ring_outer, 0.75, 0.15, 255);
+
+            // 2. Perceptual OKLCh inner disc (neutral dark center -> subtle OKLCh L=0.72 tint toward rim)
+            let disc_segs = 48usize;
+            let mut disc_mesh = Mesh::default();
+            let c_center = Color32::from_rgb(0x1f, 0x1f, 0x23);
+            disc_mesh.vertices.push(Vertex { pos: center, uv: egui::epaint::WHITE_UV, color: c_center });
+            for i in 0..=disc_segs {
+                let deg = (i as f32 / disc_segs as f32) * 360.0;
+                let rim_tint = lerp_color(c_center, oklch_to_srgb(0.72, 0.14, deg), 0.34);
+                disc_mesh.vertices.push(Vertex {
+                    pos: polar_point(center, disc, deg),
+                    uv: egui::epaint::WHITE_UV,
+                    color: rim_tint,
+                });
+            }
+            for i in 0..disc_segs as u32 {
+                disc_mesh.indices.extend_from_slice(&[0, 1 + i, 2 + i]);
+            }
+            painter.add(Shape::mesh(disc_mesh));
+            painter.circle_stroke(center, disc, Stroke::new(1.0, Color32::from_white_alpha(24)));
+
+            // Crosshair guides
+            let guide_s = Stroke::new(0.8, Color32::from_white_alpha(26));
+            painter.line_segment([Pos2::new(center.x - disc, center.y), Pos2::new(center.x + disc, center.y)], guide_s);
+            painter.line_segment([Pos2::new(center.x, center.y - disc), Pos2::new(center.x, center.y + disc)], guide_s);
+
+            // 3. Peripheral Saturation (left) & Lightness (right) arcs
+            let paint_arc = |centre_deg: f32, reversed: bool, val: f64, col_lo: Color32, col_hi: Color32| {
+                let neg_deg = if reversed { centre_deg + WHEEL_ARC_HALF_SPAN } else { centre_deg - WHEEL_ARC_HALF_SPAN };
+                let pos_deg = if reversed { centre_deg - WHEEL_ARC_HALF_SPAN } else { centre_deg + WHEEL_ARC_HALF_SPAN };
+                let steps = 20usize;
+                let arc_w = (diameter * 0.038).clamp(2.8, 4.6);
+                for s in 0..steps {
+                    let t0 = s as f32 / steps as f32;
+                    let t1 = (s + 1) as f32 / steps as f32;
+                    let d0 = neg_deg + (pos_deg - neg_deg) * t0;
+                    let d1 = neg_deg + (pos_deg - neg_deg) * t1;
+                    let seg_col = lerp_color(col_lo, col_hi, (t0 + t1) * 0.5);
+                    painter.line_segment(
+                        [polar_point(center, arc_r, d0), polar_point(center, arc_r, d1)],
+                        Stroke::new(arc_w, seg_col),
+                    );
+                }
+                // Zero centre tick
+                painter.line_segment(
+                    [polar_point(center, arc_r - 3.5, centre_deg), polar_point(center, arc_r + 3.5, centre_deg)],
+                    Stroke::new(1.0, Color32::from_white_alpha(110)),
+                );
+                // Draggable arc handle
+                let sign = if reversed { -1.0 } else { 1.0 };
+                let h_deg = centre_deg + sign * ((val as f32).clamp(-100.0, 100.0) / 100.0) * WHEEL_ARC_HALF_SPAN;
+                let hp = polar_point(center, arc_r, h_deg);
+                let hr = (diameter * 0.036).clamp(3.0, 4.5);
+                painter.circle_filled(hp, hr, Color32::WHITE);
+                painter.circle_stroke(hp, hr, Stroke::new(1.0, Color32::from_black_alpha(165)));
+            };
+
+            let sat_hi = if zone.amount > 1.0 {
+                oklch_to_srgb(0.70, 0.18, zone.hue as f32)
+            } else {
+                oklch_to_srgb(0.66, 0.20, 28.0)
+            };
+            paint_arc(WHEEL_SAT_CENTRE, true, zone.saturation, Color32::from_gray(110), sat_hi);
+            paint_arc(WHEEL_LIT_CENTRE, false, zone.lightness, Color32::from_gray(38), Color32::from_gray(242));
+
+            // 4. Active Puck (`+Y = UP` via `polar_point`)
+            let r_px = ((zone.amount as f32) / 100.0).clamp(0.0, 1.0) * disc;
+            let puck = polar_point(center, r_px, zone.hue as f32);
+            if r_px > 1.0 {
+                painter.line_segment([center, puck], Stroke::new(1.0, Color32::from_white_alpha(72)));
+            }
+            let puck_r = (diameter * 0.048).clamp(4.2, 6.0);
+            let puck_fill = if r_px > 1.0 {
+                oklch_to_srgb(0.75, 0.15, zone.hue as f32)
+            } else {
+                Color32::from_gray(150)
+            };
+            painter.circle_filled(puck, puck_r, puck_fill);
+            painter.circle_stroke(puck, puck_r + 0.8, Stroke::new(1.0, Color32::from_black_alpha(175)));
+            painter.circle_stroke(puck, puck_r, Stroke::new(1.4, Color32::WHITE));
+        }
+    });
+
+    (changed, committed)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HueRangeZone {
+    Rotate,
+    Width,
+    Smoothness,
+    #[default]
+    Ignored,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HueRangeDragState {
+    zone: HueRangeZone,
+    start_pos: Pos2,
+    last_angle: f32,
+    last_distance: f32,
+    offset: f32,
+    has_moved: bool,
+}
+
+/// Interactive `HueRangeEditor` pie-wedge OKLCh wheel matching Swift `HueRangeEditor` (`ColorControls.swift:385`):
+/// - Visualizes center hue wedge + 10-step feather falloff arcs on the OKLCh ring + faint sibling range outlines
+/// - Drag center dot or wedge interior to rotate `hue`, radial boundary lines to widen/narrow `width` (`4..=180°`),
+///   or outer ring feather ticks to adjust `smoothness` (`0..=100`), with `⌥` `0.1×` fine drag and double-click reset.
+#[allow(clippy::too_many_arguments)]
+fn show_hue_range_wheel(
+    ui: &mut Ui,
+    _p: &Palette,
+    id_salt: &str,
+    hue: &mut f64,
+    width: &mut f64,
+    smoothness: &mut f64,
+    default_width: f64,
+    default_smoothness: f64,
+    others: &[(f64, f64)],
+    diameter: f32,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut committed = false;
+
+    ui.vertical_centered(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click_and_drag());
+        let id = ui.make_persistent_id(id_salt);
+        let drag_key = id.with("hue_range_drag");
+
+        let center = rect.center();
+        let h = diameter * 0.5;
+        let ring_outer = h * 0.96;
+        let ring_inner = h * 0.80;
+        let inner = (ring_inner - 2.0).max(12.0);
+        let handle_inner = ring_outer * 0.35;
+
+        let feather_deg = |w_val: f64, s_val: f64| -> f32 {
+            let w = (w_val as f32).clamp(4.0, 180.0);
+            let s = (s_val as f32).clamp(0.0, 100.0);
+            (w * s / 100.0).min((360.0 - w) * 0.5)
+        };
+
+        let classify = |pos: Pos2, cur_h: f64, cur_w: f64, cur_s: f64| -> (HueRangeZone, f32, f32) {
+            let (r, a) = polar_of(pos, center);
+            let h_f = (cur_h as f32).rem_euclid(360.0);
+            let dist = polar_difference(a, h_f).abs();
+            let half = (cur_w as f32).clamp(4.0, 180.0) * 0.5;
+            let fth = feather_deg(cur_w, cur_s);
+            let dot = polar_point(center, inner * 0.82, h_f);
+            if pos.distance(dot) < 9.5 {
+                return (HueRangeZone::Rotate, a, dist);
+            }
+            if r >= ring_inner * 0.94 && r <= ring_outer * 1.06 && (dist - (half + fth)).abs() < 6.5 {
+                return (HueRangeZone::Smoothness, a, dist);
+            }
+            if r >= handle_inner && r < ring_inner * 0.96 && (dist - half).abs() < 7.0 {
+                return (HueRangeZone::Width, a, dist);
+            }
+            if r <= ring_outer * 1.03 {
+                return (HueRangeZone::Rotate, a, dist);
+            }
+            (HueRangeZone::Ignored, a, dist)
+        };
+
+        let mut active: Option<HueRangeDragState> = ui.ctx().data(|d| d.get_temp(drag_key));
+
+        if resp.double_clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let (z, _, _) = classify(pos, *hue, *width, *smoothness);
+            if z != HueRangeZone::Ignored {
+                *width = default_width;
+                *smoothness = default_smoothness;
+                changed = true;
+                committed = true;
+            }
+            active = None;
+            ui.ctx().data_mut(|d| d.remove_temp::<HueRangeDragState>(drag_key));
+        } else if resp.drag_started()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let (z, a, dist) = classify(pos, *hue, *width, *smoothness);
+            let half = (*width as f32).clamp(4.0, 180.0) * 0.5;
+            let inside = dist <= half;
+            let offset = if inside { polar_difference(*hue as f32, a) } else { 0.0 };
+            let st_drag = HueRangeDragState {
+                zone: z,
+                start_pos: pos,
+                last_angle: a,
+                last_distance: dist,
+                offset,
+                has_moved: false,
+            };
+            active = Some(st_drag);
+            ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+        }
+
+        if resp.dragged()
+            && let Some(mut st_drag) = active
+            && st_drag.zone != HueRangeZone::Ignored
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            if !st_drag.has_moved && pos.distance(st_drag.start_pos) > 2.0 {
+                st_drag.has_moved = true;
+            }
+            if st_drag.has_moved {
+                let fine = ui.input(|i| i.modifiers.alt);
+                let (_, angle) = polar_of(pos, center);
+                let dist = polar_difference(angle, *hue as f32).abs();
+                match st_drag.zone {
+                    HueRangeZone::Rotate => {
+                        let next_h = if fine {
+                            (*hue as f32) + polar_difference(angle, st_drag.last_angle) * 0.1
+                        } else {
+                            angle + st_drag.offset
+                        };
+                        *hue = f64::from(next_h.rem_euclid(360.0));
+                        changed = true;
+                    }
+                    HueRangeZone::Width => {
+                        let next_w = if fine {
+                            (*width as f32) + (dist - st_drag.last_distance) * 2.0 * 0.1
+                        } else {
+                            dist * 2.0
+                        };
+                        *width = f64::from(next_w.clamp(4.0, 180.0));
+                        changed = true;
+                    }
+                    HueRangeZone::Smoothness => {
+                        let w = (*width as f32).clamp(4.0, 180.0);
+                        let delta_s = ((dist - st_drag.last_distance) / w) * 100.0;
+                        let next_s = if fine {
+                            (*smoothness as f32) + delta_s * 0.1
+                        } else {
+                            ((dist - w * 0.5) / w) * 100.0
+                        };
+                        *smoothness = f64::from(next_s.clamp(0.0, 100.0));
+                        changed = true;
+                    }
+                    HueRangeZone::Ignored => {}
+                }
+                st_drag.last_angle = angle;
+                st_drag.last_distance = polar_difference(angle, *hue as f32).abs();
+            }
+            active = Some(st_drag);
+            ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+        }
+
+        if resp.drag_stopped() {
+            if active.is_some_and(|s| s.has_moved && s.zone != HueRangeZone::Ignored) {
+                committed = true;
+            }
+            ui.ctx().data_mut(|d| d.remove_temp::<HueRangeDragState>(drag_key));
+        }
+
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            let centre = (*hue as f32).rem_euclid(360.0);
+            let w = (*width as f32).clamp(4.0, 180.0);
+            let half = w * 0.5;
+            let fth = feather_deg(*width, *smoothness);
+
+            // 1. Outer OKLCh hue ring
+            paint_oklch_ring(painter, center, ring_inner, ring_outer, 0.75, 0.15, 255);
+
+            // 2. Dark inner backdrop disc
+            painter.circle_filled(center, inner, Color32::from_rgb(0x1c, 0x1c, 0x20));
+            painter.circle_stroke(center, inner, Stroke::new(1.0, Color32::from_white_alpha(22)));
+
+            // 3. Faint outlines for other ranges
+            let ghost_stroke = Stroke::new(1.0, Color32::from_white_alpha(56));
+            for &(oh, ow) in others {
+                let oc = (oh as f32).rem_euclid(360.0);
+                let ohalf = (ow as f32).clamp(4.0, 180.0) * 0.5;
+                for sign in [-1.0f32, 1.0] {
+                    let edge = oc + sign * ohalf;
+                    painter.line_segment(
+                        [polar_point(center, handle_inner, edge), polar_point(center, inner, edge)],
+                        ghost_stroke,
+                    );
+                }
+            }
+
+            // 4. Feathered falloff wedges (10 slices per side)
+            if fth > 0.2 {
+                let slices = 10usize;
+                let each = fth / slices as f32;
+                for i in 0..slices {
+                    let alpha = ((1.0 - (i as f32 + 0.5) / slices as f32) * 96.0).round().clamp(4.0, 120.0) as u8;
+                    let near = i as f32 * each;
+                    paint_oklch_pie_wedge(
+                        painter,
+                        center,
+                        inner,
+                        centre + half + near,
+                        centre + half + near + each,
+                        |deg| oklch_to_srgb_alpha(0.72, 0.14, deg, alpha),
+                    );
+                    paint_oklch_pie_wedge(
+                        painter,
+                        center,
+                        inner,
+                        centre - half - near - each,
+                        centre - half - near,
+                        |deg| oklch_to_srgb_alpha(0.72, 0.14, deg, alpha),
+                    );
+                }
+            }
+
+            // 5. Core hue pie wedge
+            paint_oklch_pie_wedge(painter, center, inner, centre - half, centre + half, |deg| {
+                oklch_to_srgb_alpha(0.75, 0.15, deg, 132)
+            });
+
+            // 6. Core boundary lines, outer ring feather ticks, and center rotation dot
+            for sign in [-1.0f32, 1.0] {
+                let edge = centre + sign * half;
+                painter.line_segment(
+                    [polar_point(center, handle_inner, edge), polar_point(center, inner, edge)],
+                    Stroke::new(1.6, Color32::from_white_alpha(230)),
+                );
+                let tick = centre + sign * (half + fth);
+                painter.line_segment(
+                    [polar_point(center, ring_inner, tick), polar_point(center, ring_outer, tick)],
+                    Stroke::new(3.6, Color32::from_black_alpha(180)),
+                );
+                painter.line_segment(
+                    [polar_point(center, ring_inner, tick), polar_point(center, ring_outer, tick)],
+                    Stroke::new(1.8, Color32::WHITE),
+                );
+            }
+
+            let dot = polar_point(center, inner * 0.82, centre);
+            painter.circle_filled(dot, 4.2, Color32::WHITE);
+            painter.circle_stroke(dot, 4.2, Stroke::new(1.1, Color32::from_black_alpha(170)));
+        }
+    });
+
+    (changed, committed)
+}
 
 fn show_tab_color(
     ui: &mut Ui,
@@ -1230,258 +2491,598 @@ fn show_tab_color(
     delta: &mut EditDelta,
     out: &mut Output,
 ) {
-    // 1. White Balance (Auto WB, Eyedropper, Mired 2000..50000 K, Tint -150..150)
-    let wb_mod = recipe.white_balance.is_some_and(|w| !w.is_identity());
-    if widgets::collapsible_section_reset(ui, p, "adv-color-wb", "White Balance", true, wb_mod, |ui| {
-        ui.spacing_mut().item_spacing.y = 5.0;
-        if !is_layer {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                if compact_pill(ui, p, Some(Icon::Sparkles), "Auto WB", false).clicked() {
-                    out.actions.push(Action::AutoWhiteBalance);
-                }
-                let eye_on = st.overlay_tool == OverlayTool::EyedropperWb;
-                if compact_pill(ui, p, Some(Icon::Eyedropper), "Pick WB", eye_on).clicked() {
-                    let next = if eye_on { OverlayTool::None } else { OverlayTool::EyedropperWb };
-                    st.overlay_tool = next;
-                    out.actions.push(Action::SetOverlayTool(next));
-                }
-            });
-        }
-
-        let mut temp = recipe.white_balance.and_then(|w| w.temperature).unwrap_or(6500.0) as f32;
-        let r = widgets::edit_slider_v2(
+    // Monochrome sensor guard (matching Swift EditColorTools.swift:14-22):
+    // Hide chromatic Color Balance / Color Editor / B&W filter mixer and show Monochrome + sensor notice!
+    if st.extra.is_monochrome_sensor {
+        show_monochrome_section(ui, p, st, recipe, is_layer, delta);
+        ui.add_space(4.0);
+        show_layer_global_only_notice(
             ui,
             p,
-            "adv-wb-temp-mired",
-            "Temperature",
-            &mut temp,
-            2000.0..=50000.0,
-            6500.0,
-            0,
-            " K",
-            SliderGradient::Kelvin,
-            SliderScale::Mired,
+            "Monochrome Sensor — This file has no colour filter array, so Color Balance, Color Editor, and B&W channel filters are hidden.",
         );
-        if r.changed {
-            recipe.white_balance.get_or_insert_with(WhiteBalance::default).temperature = Some(f64::from(temp));
-        }
-        delta.record(r, true);
+        return;
+    }
 
-        let mut tint = recipe.white_balance.and_then(|w| w.tint).unwrap_or(0.0) as f32;
-        let r = widgets::edit_slider_v2(
+    // 1. Color Balance FIRST (`Master | 3-Way | Shadows | Midtones | Highlights` via `st.color_balance_tab`)
+    let cb_mod = recipe.color_balance.is_some_and(|c| !c.is_identity());
+    if widgets::collapsible_section_reset(ui, p, "adv-color-balance", "Color Balance", true, cb_mod, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        compact_segmented_row(
             ui,
             p,
-            "adv-wb-tint",
-            "Tint",
-            &mut tint,
-            -150.0..=150.0,
-            0.0,
-            0,
-            "",
-            SliderGradient::Tint,
-            SliderScale::Linear,
+            "adv-cb-mode-seg",
+            &mut st.color_balance_tab,
+            &[
+                (ColorBalanceTab::Master, "Master", "Master Grade"),
+                (ColorBalanceTab::ThreeWay, "3-Way", "Capture One 3-Way Grade"),
+                (ColorBalanceTab::Shadows, "Shad", "Shadows"),
+                (ColorBalanceTab::Midtones, "Mid", "Midtones"),
+                (ColorBalanceTab::Highlights, "High", "Highlights"),
+            ],
         );
-        if r.changed {
-            recipe.white_balance.get_or_insert_with(WhiteBalance::default).tint = Some(f64::from(tint));
+
+        let mut cb = recipe.color_balance.unwrap_or_default();
+        let mut changed = false;
+        let mut committed = false;
+
+        match st.color_balance_tab {
+            ColorBalanceTab::ThreeWay => {
+                // Capture One 3-Way Grade pyramid: Midtones top-center, Shadows bottom-left, Highlights bottom-right
+                let avail_w = ui.available_width().max(180.0);
+                let triad_d = ((avail_w - 10.0) * 0.48).clamp(86.0, 106.0);
+
+                ui.vertical_centered(|ui| {
+                    let (cm, km) = color_balance_wheel(ui, p, "cb-3w-midtones", Some("Midtones"), &mut cb.midtones, triad_d);
+                    changed |= cm;
+                    committed |= km;
+                });
+                ui.horizontal(|ui| {
+                    let pair_w = triad_d * 2.0 + 8.0;
+                    let pad = ((ui.available_width() - pair_w) * 0.5).max(0.0);
+                    if pad > 0.5 {
+                        ui.add_space(pad);
+                    }
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (cs, ks) = color_balance_wheel(ui, p, "cb-3w-shadows", Some("Shadows"), &mut cb.shadows, triad_d);
+                    let (ch, kh) = color_balance_wheel(ui, p, "cb-3w-highlights", Some("Highlights"), &mut cb.highlights, triad_d);
+                    changed |= cs || ch;
+                    committed |= ks || kh;
+                });
+
+                // Compact Luma / Master controls underneath 3-Way triad
+                ui.add_space(2.0);
+                let mut m_amt = cb.master.amount as f32;
+                let r_ma = widgets::precision_slider(ui, p, "cb-3w-m-amt", "Master Tint", &mut m_amt, 0.0..=100.0, 0.0, 0, "");
+                if r_ma.changed {
+                    cb.master.amount = f64::from(m_amt);
+                    changed = true;
+                }
+                delta.record(r_ma, false);
+
+                if cb.master.amount > 0.01 {
+                    let mut m_hue = cb.master.hue as f32;
+                    let r_mh = widgets::edit_slider_v2(
+                        ui,
+                        p,
+                        "cb-3w-m-hue",
+                        "Master Hue",
+                        &mut m_hue,
+                        0.0..=360.0,
+                        0.0,
+                        0,
+                        "°",
+                        SliderGradient::Hue,
+                        SliderScale::Linear,
+                    );
+                    if r_mh.changed {
+                        cb.master.hue = f64::from(m_hue);
+                        changed = true;
+                    }
+                    delta.record(r_mh, false);
+                }
+
+                let mut m_lit = cb.master.lightness as f32;
+                let r_ml = widgets::precision_slider(ui, p, "cb-3w-m-lit", "Master Luma", &mut m_lit, -100.0..=100.0, 0.0, 0, "");
+                if r_ml.changed {
+                    cb.master.lightness = f64::from(m_lit);
+                    changed = true;
+                }
+                delta.record(r_ml, false);
+            }
+            single_tab => {
+                let (zone_id, zone) = match single_tab {
+                    ColorBalanceTab::Master => ("cb-single-master", &mut cb.master),
+                    ColorBalanceTab::Shadows => ("cb-single-shadows", &mut cb.shadows),
+                    ColorBalanceTab::Midtones => ("cb-single-midtones", &mut cb.midtones),
+                    ColorBalanceTab::Highlights => ("cb-single-highlights", &mut cb.highlights),
+                    ColorBalanceTab::ThreeWay => unreachable!(),
+                };
+                let large_d = ui.available_width().clamp(184.0, 212.0);
+                let (cw, kw) = color_balance_wheel(ui, p, zone_id, None, zone, large_d);
+                changed |= cw;
+                committed |= kw;
+
+                let mut z_hue = zone.hue as f32;
+                let r_h = widgets::edit_slider_v2(
+                    ui,
+                    p,
+                    (zone_id, "hue"),
+                    "Hue",
+                    &mut z_hue,
+                    0.0..=360.0,
+                    0.0,
+                    1,
+                    "°",
+                    SliderGradient::Hue,
+                    SliderScale::Linear,
+                );
+                if r_h.changed {
+                    zone.hue = f64::from(z_hue);
+                    changed = true;
+                }
+                delta.record(r_h, false);
+
+                let mut z_amt = zone.amount as f32;
+                let r_a = widgets::precision_slider(ui, p, (zone_id, "amt"), "Amount", &mut z_amt, 0.0..=100.0, 0.0, 0, "");
+                if r_a.changed {
+                    zone.amount = f64::from(z_amt);
+                    changed = true;
+                }
+                delta.record(r_a, false);
+
+                let mut z_sat = zone.saturation as f32;
+                let r_s = widgets::precision_slider(ui, p, (zone_id, "sat"), "Saturation", &mut z_sat, -100.0..=100.0, 0.0, 0, "");
+                if r_s.changed {
+                    zone.saturation = f64::from(z_sat);
+                    changed = true;
+                }
+                delta.record(r_s, false);
+
+                let mut z_lit = zone.lightness as f32;
+                let r_l = widgets::precision_slider(ui, p, (zone_id, "lit"), "Lightness", &mut z_lit, -100.0..=100.0, 0.0, 0, "");
+                if r_l.changed {
+                    zone.lightness = f64::from(z_lit);
+                    changed = true;
+                }
+                delta.record(r_l, false);
+            }
         }
-        delta.record(r, true);
+
+        if changed || committed || delta.preview || delta.commit {
+            recipe.color_balance = if cb.is_identity() { None } else { Some(cb) };
+            if committed {
+                delta.commit = true;
+            } else if changed {
+                delta.preview = true;
+            }
+        }
     }) {
-        recipe.white_balance = None;
+        recipe.color_balance = None;
         delta.commit = true;
     }
 
-    // 2. 8-Band ColorEditor + Custom Ranges + SkinTone Uniformity
+    // 2. Color Editor (`Basic | Advanced | Skin Tone` via `st.color_editor_tab`)
     let ce_mod = recipe.color_editor.as_ref().is_some_and(|c| !c.is_identity());
     if widgets::collapsible_section_reset(ui, p, "adv-color-editor", "Color Editor", true, ce_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
+        compact_segmented_row(
+            ui,
+            p,
+            "adv-ce-mode-seg",
+            &mut st.color_editor_tab,
+            &[
+                (ColorEditorTab::Basic, "Basic", "8 Perceptual Hue Bands"),
+                (ColorEditorTab::Advanced, "Advanced", "Custom OKLCh Hue Ranges"),
+                (ColorEditorTab::SkinTone, "Skin Tone", "Skin Tone Range & Uniformity"),
+            ],
+        );
+
         let editor = recipe.color_editor.get_or_insert_with(ColorEditor::default);
 
-        // 8 Hue Swatches
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (idx, band) in ColorBand::ALL.iter().enumerate() {
-                let selected = st.active_color_band_idx == idx;
-                let band_mod = !editor.band(*band).is_identity();
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                if resp.clicked() {
-                    st.active_color_band_idx = idx;
-                }
-                if ui.is_rect_visible(rect) {
-                    let c = rect.center();
-                    let col = color_band_rgb(*band);
-                    if selected {
-                        ui.painter().circle_stroke(c, 9.5, Stroke::new(1.8, p.accent));
+        match st.color_editor_tab {
+            ColorEditorTab::Basic => {
+                // 8 Perceptual OKLCh Color Band Swatches fitting narrowest inspector cleanly
+                let avail_w = ui.available_width().max(160.0);
+                let gap = 3.0;
+                let cell_w = ((avail_w - gap * 7.0) / 8.0).clamp(18.0, 26.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (idx, band) in ColorBand::ALL.iter().enumerate() {
+                        let selected = st.active_color_band_idx == idx;
+                        let band_mod = !editor.band(*band).is_identity();
+                        let (cell, resp) = ui.allocate_exact_size(Vec2::new(cell_w, cell_w + 6.0), Sense::click());
+                        if resp.clicked() {
+                            st.active_color_band_idx = idx;
+                        }
+                        if ui.is_rect_visible(cell) {
+                            let sq_side = (cell_w - 4.0).max(12.0);
+                            let sq = Rect::from_center_size(Pos2::new(cell.center().x, cell.top() + cell_w * 0.5), Vec2::splat(sq_side));
+                            ui.painter().rect_filled(sq, CornerRadius::same(4), color_band_rgb(*band));
+                            ui.painter().rect_stroke(
+                                sq,
+                                CornerRadius::same(4),
+                                Stroke::new(0.75, Color32::from_black_alpha(95)),
+                                StrokeKind::Inside,
+                            );
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    sq.expand(1.6),
+                                    CornerRadius::same(5),
+                                    Stroke::new(1.8, p.accent),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            if band_mod {
+                                ui.painter()
+                                    .circle_filled(Pos2::new(cell.center().x, cell.bottom() - 2.2), 2.0, p.accent);
+                            }
+                        }
+                        let _ = resp.on_hover_text(color_band_label(*band));
                     }
-                    ui.painter().circle_filled(c, 6.8, col);
-                    if band_mod {
-                        ui.painter().circle_filled(Pos2::new(rect.right() - 2.5, rect.top() + 2.5), 2.2, p.accent);
+                });
+
+                let active_band = ColorBand::ALL[st.active_color_band_idx.min(7)];
+                let mut adj = editor.band(active_band);
+                let mut adj_changed = false;
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(color_band_label(active_band))
+                            .font(FontId::new(11.0, semibold()))
+                            .color(p.text),
+                    );
+                    if !adj.is_identity() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if compact_pill(ui, p, Some(Icon::Reset), "Reset Band", false).clicked() {
+                                adj = ColorAdjustment::default();
+                                adj_changed = true;
+                                delta.commit = true;
+                            }
+                        });
                     }
+                });
+
+                let mut h = adj.hue as f32;
+                let r = widgets::precision_slider(
+                    ui,
+                    p,
+                    ("adv-ce-hue", st.active_color_band_idx),
+                    "Hue",
+                    &mut h,
+                    -30.0..=30.0,
+                    0.0,
+                    1,
+                    "°",
+                );
+                if r.changed {
+                    adj.hue = f64::from(h);
+                    adj_changed = true;
                 }
-                let _ = resp.on_hover_text(color_band_label(*band));
+                delta.record(r, false);
+
+                let mut s = adj.saturation as f32;
+                let r = widgets::precision_slider(
+                    ui,
+                    p,
+                    ("adv-ce-sat", st.active_color_band_idx),
+                    "Saturation",
+                    &mut s,
+                    -100.0..=100.0,
+                    0.0,
+                    0,
+                    "",
+                );
+                if r.changed {
+                    adj.saturation = f64::from(s);
+                    adj_changed = true;
+                }
+                delta.record(r, false);
+
+                let mut l = adj.lightness as f32;
+                let r = widgets::precision_slider(
+                    ui,
+                    p,
+                    ("adv-ce-lit", st.active_color_band_idx),
+                    "Lightness",
+                    &mut l,
+                    -100.0..=100.0,
+                    0.0,
+                    0,
+                    "",
+                );
+                if r.changed {
+                    adj.lightness = f64::from(l);
+                    adj_changed = true;
+                }
+                delta.record(r, false);
+
+                if adj_changed {
+                    editor.set_band(active_band, adj);
+                }
             }
-        });
+            ColorEditorTab::Advanced => {
+                let sel_range_key = ui.make_persistent_id("adv-ce-selected-range-idx");
+                let mut sel_idx: usize = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<usize>(sel_range_key))
+                    .unwrap_or(0);
 
-        let active_band = ColorBand::ALL[st.active_color_band_idx.min(7)];
-        let mut adj = editor.band(active_band);
-        let mut adj_changed = false;
-
-        let mut h = adj.hue as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            ("adv-ce-hue", st.active_color_band_idx),
-            &format!("{} Hue", color_band_label(active_band)),
-            &mut h,
-            -30.0..=30.0,
-            0.0,
-            1,
-            "°",
-        );
-        if r.changed {
-            adj.hue = f64::from(h);
-            adj_changed = true;
-        }
-        delta.record(r, false);
-
-        let mut s = adj.saturation as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            ("adv-ce-sat", st.active_color_band_idx),
-            "Saturation",
-            &mut s,
-            -100.0..=100.0,
-            0.0,
-            0,
-            "",
-        );
-        if r.changed {
-            adj.saturation = f64::from(s);
-            adj_changed = true;
-        }
-        delta.record(r, false);
-
-        let mut l = adj.lightness as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            ("adv-ce-lit", st.active_color_band_idx),
-            "Lightness",
-            &mut l,
-            -100.0..=100.0,
-            0.0,
-            0,
-            "",
-        );
-        if r.changed {
-            adj.lightness = f64::from(l);
-            adj_changed = true;
-        }
-        delta.record(r, false);
-
-        if adj_changed {
-            editor.set_band(active_band, adj);
-        }
-
-        // Custom Color Ranges + Eyedropper
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Custom Ranges").font(FontId::new(11.0, semibold())).color(p.secondary));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if compact_pill(ui, p, Some(Icon::Plus), "Range", false).clicked() {
-                    editor.ranges.push(ColorEditorRange::new(200.0, 30.0, 20.0, ColorAdjustment::default()));
-                    delta.commit = true;
-                }
-                if !is_layer {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                     let eye_cr = st.overlay_tool == OverlayTool::EyedropperColorRange;
-                    if compact_pill(ui, p, Some(Icon::Eyedropper), "", eye_cr)
-                        .on_hover_text("Sample Color Range")
+                    if compact_pill(ui, p, Some(Icon::Eyedropper), "Pick Color", eye_cr)
+                        .on_hover_text("Sample a color range from the photo")
                         .clicked()
                     {
+                        let was_crop = st.overlay_tool == OverlayTool::Crop;
                         let next = if eye_cr { OverlayTool::None } else { OverlayTool::EyedropperColorRange };
                         st.overlay_tool = next;
                         out.actions.push(Action::SetOverlayTool(next));
+                        if was_crop {
+                            out.actions.push(Action::SetCropEditing(false));
+                        }
                     }
-                }
-            });
-        });
-
-        let mut remove_range: Option<usize> = None;
-        for (ri, rng) in editor.ranges.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut rng.is_enabled, format!("Range {} ({:.0}°)", ri + 1, rng.hue)).changed() {
-                    delta.commit = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::chrome_icon_button(ui, p, Icon::Close, false, "Delete Range").clicked() {
-                        remove_range = Some(ri);
+                    if compact_pill(ui, p, Some(Icon::Plus), "Add Range", false).clicked() {
+                        let next_hue = editor
+                            .ranges
+                            .get(sel_idx)
+                            .or_else(|| editor.ranges.last())
+                            .map_or(30.0, |r| (r.hue + 60.0).rem_euclid(360.0));
+                        editor.ranges.push(ColorEditorRange::new(next_hue, 30.0, 20.0, ColorAdjustment::default()));
+                        sel_idx = editor.ranges.len() - 1;
+                        ui.ctx().data_mut(|d| d.insert_temp(sel_range_key, sel_idx));
+                        delta.commit = true;
                     }
                 });
-            });
-            let mut rh = rng.hue as f32;
-            let r = widgets::edit_slider_v2(
-                ui,
-                p,
-                ("adv-cr-hue", ri),
-                "Target Hue",
-                &mut rh,
-                0.0..=360.0,
-                200.0,
-                0,
-                "°",
-                SliderGradient::Hue,
-                SliderScale::Linear,
-            );
-            if r.changed {
-                rng.hue = f64::from(rh);
+
+                if editor.ranges.is_empty() {
+                    show_layer_global_only_notice(
+                        ui,
+                        p,
+                        "Pick a color on the photo or click + Add Range to adjust a custom hue wedge on the OKLCh wheel.",
+                    );
+                } else {
+                    sel_idx = sel_idx.min(editor.ranges.len() - 1);
+                    let others: Vec<(f64, f64)> = editor
+                        .ranges
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, r)| i != sel_idx && r.is_enabled)
+                        .map(|(_, r)| (r.hue, r.width))
+                        .collect();
+
+                    let wheel_d = ui.available_width().clamp(168.0, 204.0);
+                    if let Some(active_rng) = editor.ranges.get_mut(sel_idx) {
+                        let (wc, wk) = show_hue_range_wheel(
+                            ui,
+                            p,
+                            "adv-ce-hue-range-wheel",
+                            &mut active_rng.hue,
+                            &mut active_rng.width,
+                            &mut active_rng.smoothness,
+                            30.0,
+                            20.0,
+                            &others,
+                            wheel_d,
+                        );
+                        if wk {
+                            delta.commit = true;
+                        } else if wc {
+                            delta.preview = true;
+                        }
+                    }
+
+                    // Range list
+                    let mut remove_range: Option<usize> = None;
+                    for (ri, rng) in editor.ranges.iter_mut().enumerate() {
+                        let is_sel = ri == sel_idx;
+                        let row_fill = if is_sel {
+                            p.accent.gamma_multiply(if p.dark { 0.18 } else { 0.11 })
+                        } else {
+                            p.surface_elevated
+                        };
+                        egui::Frame::NONE
+                            .fill(row_fill)
+                            .stroke(Stroke::new(1.0, if is_sel { p.accent.gamma_multiply(0.45) } else { p.hairline }))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut rng.is_enabled, "").changed() {
+                                        delta.commit = true;
+                                    }
+                                    let (sw_rect, sw_resp) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::click());
+                                    if ui.is_rect_visible(sw_rect) {
+                                        ui.painter().circle_filled(
+                                            sw_rect.center(),
+                                            6.0,
+                                            oklch_to_srgb(0.68, 0.15, rng.hue as f32),
+                                        );
+                                    }
+                                    let summary = format!(
+                                        "{:.0}° · ΔH {:+.0} ΔS {:+.0} ΔL {:+.0}",
+                                        rng.hue, rng.adjustment.hue, rng.adjustment.saturation, rng.adjustment.lightness
+                                    );
+                                    let lbl_resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(summary)
+                                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                                .color(if is_sel { p.text } else { p.secondary }),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    if sw_resp.clicked() || lbl_resp.clicked() {
+                                        sel_idx = ri;
+                                        ui.ctx().data_mut(|d| d.insert_temp(sel_range_key, sel_idx));
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if widgets::chrome_icon_button(ui, p, Icon::Close, false, "Delete Range").clicked() {
+                                            remove_range = Some(ri);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                    if let Some(ri) = remove_range {
+                        editor.ranges.remove(ri);
+                        sel_idx = sel_idx.min(editor.ranges.len().saturating_sub(1));
+                        ui.ctx().data_mut(|d| d.insert_temp(sel_range_key, sel_idx));
+                        delta.commit = true;
+                    }
+
+                    // View Selected Color Range toggle + Smoothness & HSL sliders
+                    let view_range_id = ui.make_persistent_id("adv-ce-view-selected-range");
+                    let mut view_range = ui.ctx().data(|d| d.get_temp::<bool>(view_range_id)).unwrap_or(false);
+                    if ui.checkbox(&mut view_range, "View Selected Color Range").changed() {
+                        ui.ctx().data_mut(|d| d.insert_temp(view_range_id, view_range));
+                        st.show_mask_overlay = view_range;
+                    }
+
+                    if let Some(rng) = editor.ranges.get_mut(sel_idx) {
+                        let mut sm = rng.smoothness as f32;
+                        let r = widgets::precision_slider(ui, p, ("adv-cr-sm", sel_idx), "Smoothness", &mut sm, 0.0..=100.0, 20.0, 0, "");
+                        if r.changed {
+                            rng.smoothness = f64::from(sm);
+                        }
+                        delta.record(r, false);
+
+                        let mut hs = rng.adjustment.hue as f32;
+                        let r = widgets::precision_slider(ui, p, ("adv-cr-hs", sel_idx), "Hue Shift", &mut hs, -30.0..=30.0, 0.0, 1, "°");
+                        if r.changed {
+                            rng.adjustment.hue = f64::from(hs);
+                        }
+                        delta.record(r, false);
+
+                        let mut ss = rng.adjustment.saturation as f32;
+                        let r = widgets::precision_slider(ui, p, ("adv-cr-sat", sel_idx), "Saturation", &mut ss, -100.0..=100.0, 0.0, 0, "");
+                        if r.changed {
+                            rng.adjustment.saturation = f64::from(ss);
+                        }
+                        delta.record(r, false);
+
+                        let mut ls = rng.adjustment.lightness as f32;
+                        let r = widgets::precision_slider(ui, p, ("adv-cr-lit", sel_idx), "Lightness", &mut ls, -100.0..=100.0, 0.0, 0, "");
+                        if r.changed {
+                            rng.adjustment.lightness = f64::from(ls);
+                        }
+                        delta.record(r, false);
+                    }
+                }
             }
-            delta.record(r, false);
+            ColorEditorTab::SkinTone => {
+                let skin = editor.skin_tone.get_or_insert_with(SkinTone::default);
 
-            let mut rw = rng.width as f32;
-            let r = widgets::precision_slider(ui, p, ("adv-cr-w", ri), "Width", &mut rw, 4.0..=180.0, 30.0, 0, "°");
-            if r.changed {
-                rng.width = f64::from(rw);
+                ui.horizontal(|ui| {
+                    let eye_sk = st.overlay_tool == OverlayTool::EyedropperSkinTone;
+                    if compact_pill(ui, p, Some(Icon::Eyedropper), "Pick Skin Tone", eye_sk)
+                        .on_hover_text("Sample target skin tone from the photo")
+                        .clicked()
+                    {
+                        let was_crop = st.overlay_tool == OverlayTool::Crop;
+                        let next = if eye_sk { OverlayTool::None } else { OverlayTool::EyedropperSkinTone };
+                        st.overlay_tool = next;
+                        out.actions.push(Action::SetOverlayTool(next));
+                        if was_crop {
+                            out.actions.push(Action::SetCropEditing(false));
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(
+                            RichText::new(format!("{:.0}°", skin.range.hue))
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(p.secondary),
+                        );
+                        let (sw_rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 14.0), Sense::hover());
+                        if ui.is_rect_visible(sw_rect) {
+                            let sw_col = oklch_to_srgb(
+                                (skin.target_lightness as f32).clamp(0.25, 0.92),
+                                (skin.target_chroma as f32).clamp(0.02, 0.24),
+                                skin.range.hue as f32,
+                            );
+                            ui.painter().rect_filled(sw_rect, CornerRadius::same(4), sw_col);
+                            ui.painter()
+                                .rect_stroke(sw_rect, CornerRadius::same(4), Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+                        }
+                    });
+                });
+
+                let wheel_d = ui.available_width().clamp(158.0, 196.0);
+                let (wc, wk) = show_hue_range_wheel(
+                    ui,
+                    p,
+                    "adv-ce-skin-tone-wheel",
+                    &mut skin.range.hue,
+                    &mut skin.range.width,
+                    &mut skin.range.smoothness,
+                    40.0,
+                    25.0,
+                    &[],
+                    wheel_d,
+                );
+                if wk {
+                    delta.commit = true;
+                } else if wc {
+                    delta.preview = true;
+                }
+
+                let mut sm = skin.range.smoothness as f32;
+                let r = widgets::precision_slider(ui, p, "adv-skin-sm", "Smoothness", &mut sm, 0.0..=100.0, 25.0, 0, "");
+                if r.changed {
+                    skin.range.smoothness = f64::from(sm);
+                }
+                delta.record(r, false);
+
+                // Amount (Hue, Saturation, Lightness shifts)
+                ui.add_space(2.0);
+                ui.label(RichText::new("Amount").font(FontId::new(11.0, semibold())).color(p.secondary));
+                let mut ah = skin.range.adjustment.hue as f32;
+                let r = widgets::precision_slider(ui, p, "adv-skin-ah", "Hue", &mut ah, -30.0..=30.0, 0.0, 1, "°");
+                if r.changed {
+                    skin.range.adjustment.hue = f64::from(ah);
+                }
+                delta.record(r, false);
+
+                let mut asat = skin.range.adjustment.saturation as f32;
+                let r = widgets::precision_slider(ui, p, "adv-skin-as", "Saturation", &mut asat, -100.0..=100.0, 0.0, 0, "");
+                if r.changed {
+                    skin.range.adjustment.saturation = f64::from(asat);
+                }
+                delta.record(r, false);
+
+                let mut alit = skin.range.adjustment.lightness as f32;
+                let r = widgets::precision_slider(ui, p, "adv-skin-al", "Lightness", &mut alit, -100.0..=100.0, 0.0, 0, "");
+                if r.changed {
+                    skin.range.adjustment.lightness = f64::from(alit);
+                }
+                delta.record(r, false);
+
+                // Uniformity (Hue, Saturation, Lightness uniformity)
+                ui.add_space(2.0);
+                ui.label(RichText::new("Uniformity").font(FontId::new(11.0, semibold())).color(p.secondary));
+                let mut uh = skin.uniformity_hue as f32;
+                let r = widgets::precision_slider(ui, p, "adv-skin-uh", "Hue", &mut uh, 0.0..=100.0, 0.0, 0, "");
+                if r.changed {
+                    skin.uniformity_hue = f64::from(uh);
+                }
+                delta.record(r, false);
+
+                let mut us = skin.uniformity_saturation as f32;
+                let r = widgets::precision_slider(ui, p, "adv-skin-us", "Saturation", &mut us, 0.0..=100.0, 0.0, 0, "");
+                if r.changed {
+                    skin.uniformity_saturation = f64::from(us);
+                }
+                delta.record(r, false);
+
+                let mut ul = skin.uniformity_lightness as f32;
+                let r = widgets::precision_slider(ui, p, "adv-skin-ul", "Lightness", &mut ul, 0.0..=100.0, 0.0, 0, "");
+                if r.changed {
+                    skin.uniformity_lightness = f64::from(ul);
+                }
+                delta.record(r, false);
             }
-            delta.record(r, false);
-
-            let mut rs = rng.adjustment.saturation as f32;
-            let r = widgets::precision_slider(ui, p, ("adv-cr-sat", ri), "Sat Shift", &mut rs, -100.0..=100.0, 0.0, 0, "");
-            if r.changed {
-                rng.adjustment.saturation = f64::from(rs);
-            }
-            delta.record(r, false);
         }
-        if let Some(ri) = remove_range {
-            editor.ranges.remove(ri);
-            delta.commit = true;
-        }
-
-        // SkinTone Uniformity
-        ui.add_space(4.0);
-        ui.label(RichText::new("Skin Tone Uniformity").font(FontId::new(11.0, semibold())).color(p.secondary));
-        let skin = editor.skin_tone.get_or_insert_with(SkinTone::default);
-        let mut uh = skin.uniformity_hue as f32;
-        let r = widgets::precision_slider(ui, p, "adv-skin-uh", "Hue Uniformity", &mut uh, 0.0..=100.0, 0.0, 0, "");
-        if r.changed {
-            skin.uniformity_hue = f64::from(uh);
-        }
-        delta.record(r, false);
-
-        let mut us = skin.uniformity_saturation as f32;
-        let r = widgets::precision_slider(ui, p, "adv-skin-us", "Sat Uniformity", &mut us, 0.0..=100.0, 0.0, 0, "");
-        if r.changed {
-            skin.uniformity_saturation = f64::from(us);
-        }
-        delta.record(r, false);
-
-        let mut ul = skin.uniformity_lightness as f32;
-        let r = widgets::precision_slider(ui, p, "adv-skin-ul", "Light Uniformity", &mut ul, 0.0..=100.0, 0.0, 0, "");
-        if r.changed {
-            skin.uniformity_lightness = f64::from(ul);
-        }
-        delta.record(r, false);
 
         if editor.skin_tone.as_ref().is_some_and(SkinTone::is_default_values) {
             editor.skin_tone = None;
@@ -1494,187 +3095,472 @@ fn show_tab_color(
         delta.commit = true;
     }
 
-    // 3. 4-Zone Color Balance Wheels (Master, Shadows, Midtones, Highlights)
-    let cb_mod = recipe.color_balance.is_some_and(|c| !c.is_identity());
-    if widgets::collapsible_section_reset(ui, p, "adv-color-balance", "Color Balance", true, cb_mod, |ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
-        let mut cb = recipe.color_balance.unwrap_or_default();
-        let mut changed = false;
-        let mut committed = false;
+    // 3. Black & White (Global only: Enable, 6 Optical Color Filters, 6-Channel Mixer, Split Toning)
+    if !is_layer {
+        let bw_mod = recipe.black_and_white.is_some_and(|b| !b.is_default());
+        if widgets::collapsible_section_reset(ui, p, "adv-color-bw", "Black & White", false, bw_mod, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let mut bw = recipe.black_and_white.unwrap_or_default();
+            let mut bw_changed = false;
 
-        let wheel_size = ((ui.available_width() - 12.0) * 0.5).clamp(72.0, 110.0);
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let (c1, k1) = color_balance_wheel(ui, p, "cb-master", "Master", &mut cb.master, wheel_size);
-            let (c2, k2) = color_balance_wheel(ui, p, "cb-shadows", "Shadows", &mut cb.shadows, wheel_size);
-            changed |= c1 || c2;
-            committed |= k1 || k2;
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let (c3, k3) = color_balance_wheel(ui, p, "cb-midtones", "Midtones", &mut cb.midtones, wheel_size);
-            let (c4, k4) = color_balance_wheel(ui, p, "cb-highlights", "Highlights", &mut cb.highlights, wheel_size);
-            changed |= c3 || c4;
-            committed |= k3 || k4;
-        });
-
-        // Zone lightness & saturation quick sliders for Master / Shadows / Midtones / Highlights
-        let active_zone_id = ui.make_persistent_id("adv-cb-active-zone");
-        let mut z_idx: usize = ui.ctx().data(|d| d.get_temp(active_zone_id)).unwrap_or(0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            for (i, lbl) in ["Master", "Shad", "Mid", "High"].iter().enumerate() {
-                if compact_pill(ui, p, None, lbl, z_idx == i).clicked() {
-                    z_idx = i;
-                    ui.ctx().data_mut(|d| d.insert_temp(active_zone_id, z_idx));
-                }
-            }
-        });
-
-        let zone = match z_idx {
-            1 => &mut cb.shadows,
-            2 => &mut cb.midtones,
-            3 => &mut cb.highlights,
-            _ => &mut cb.master,
-        };
-        let mut z_lit = zone.lightness as f32;
-        let r = widgets::precision_slider(ui, p, ("adv-cb-lit", z_idx), "Lightness", &mut z_lit, -100.0..=100.0, 0.0, 0, "");
-        if r.changed {
-            zone.lightness = f64::from(z_lit);
-            changed = true;
-        }
-        delta.record(r, false);
-
-        let mut z_sat = zone.saturation as f32;
-        let r = widgets::precision_slider(ui, p, ("adv-cb-sat", z_idx), "Saturation", &mut z_sat, -100.0..=100.0, 0.0, 0, "");
-        if r.changed {
-            zone.saturation = f64::from(z_sat);
-            changed = true;
-        }
-        delta.record(r, false);
-
-        if changed || committed {
-            recipe.color_balance = if cb.is_identity() { None } else { Some(cb) };
-            if committed {
+            if ui.checkbox(&mut bw.enabled, "Enable Black & White").changed() {
+                bw_changed = true;
                 delta.commit = true;
-            } else {
-                delta.preview = true;
             }
+
+            // 6 Optical Color Filter presets (`Neutral`, `Red`, `Orange`, `Yellow`, `Green`, `Blue`)
+            ui.label(RichText::new("Optical Color Filter").size(10.5).color(p.secondary));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                for filter in ColorFilter::ALL {
+                    let active = filter.matches(bw, ColorFilter::DEFAULT_STRENGTH);
+                    let lbl = color_filter_label(filter);
+                    let font = FontId::new(10.5, if active { semibold() } else { FontFamily::Proportional });
+                    let fg = if active { p.accent } else { p.text };
+                    let galley = ui.painter().layout_no_wrap(lbl.to_owned(), font, fg);
+                    let w = 22.0 + galley.size().x;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+                    if resp.clicked() {
+                        bw = filter.applied(bw, ColorFilter::DEFAULT_STRENGTH);
+                        bw_changed = true;
+                        delta.commit = true;
+                    }
+                    if ui.is_rect_visible(rect) {
+                        let bg = if active {
+                            p.accent.gamma_multiply(if p.dark { 0.22 } else { 0.14 })
+                        } else if resp.hovered() {
+                            p.hover
+                        } else {
+                            p.surface_elevated
+                        };
+                        let stroke = Stroke::new(1.0, if active { p.accent.gamma_multiply(0.55) } else { p.hairline });
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                        ui.painter().rect_stroke(rect, CornerRadius::same(6), stroke, StrokeKind::Inside);
+                        ui.painter().circle_filled(
+                            Pos2::new(rect.left() + 9.5, rect.center().y),
+                            4.5,
+                            color_filter_swatch(filter),
+                        );
+                        ui.painter().galley(
+                            Pos2::new(rect.left() + 17.0, rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            fg,
+                        );
+                    }
+                }
+            });
+
+            // 6-Channel Sensitivity Mixer
+            for (id, lbl, field) in [
+                ("adv-bw-r", "Red", &mut bw.red),
+                ("adv-bw-y", "Yellow", &mut bw.yellow),
+                ("adv-bw-g", "Green", &mut bw.green),
+                ("adv-bw-c", "Cyan", &mut bw.cyan),
+                ("adv-bw-b", "Blue", &mut bw.blue),
+                ("adv-bw-m", "Magenta", &mut bw.magenta),
+            ] {
+                let mut v = *field as f32;
+                let r = widgets::precision_slider(ui, p, id, lbl, &mut v, -100.0..=100.0, 0.0, 0, "");
+                if r.changed {
+                    *field = f64::from(v);
+                    bw_changed = true;
+                }
+                delta.record(r, false);
+            }
+
+            // Split Toning (Highlight Hue/Sat, Shadow Hue/Sat, Balance)
+            ui.add_space(2.0);
+            ui.label(RichText::new("Split Toning").font(FontId::new(11.0, semibold())).color(p.secondary));
+            let mut hh = bw.highlight_hue as f32;
+            let r = widgets::edit_slider_v2(
+                ui,
+                p,
+                "adv-bw-hh",
+                "Highlight Hue",
+                &mut hh,
+                0.0..=360.0,
+                50.0,
+                0,
+                "°",
+                SliderGradient::Hue,
+                SliderScale::Linear,
+            );
+            if r.changed {
+                bw.highlight_hue = f64::from(hh);
+                bw_changed = true;
+            }
+            delta.record(r, false);
+
+            let mut hs = bw.highlight_saturation as f32;
+            let r = widgets::precision_slider(ui, p, "adv-bw-hs", "Highlight Sat", &mut hs, 0.0..=100.0, 0.0, 0, "");
+            if r.changed {
+                bw.highlight_saturation = f64::from(hs);
+                bw_changed = true;
+            }
+            delta.record(r, false);
+
+            let mut sh = bw.shadow_hue as f32;
+            let r = widgets::edit_slider_v2(
+                ui,
+                p,
+                "adv-bw-sh",
+                "Shadow Hue",
+                &mut sh,
+                0.0..=360.0,
+                230.0,
+                0,
+                "°",
+                SliderGradient::Hue,
+                SliderScale::Linear,
+            );
+            if r.changed {
+                bw.shadow_hue = f64::from(sh);
+                bw_changed = true;
+            }
+            delta.record(r, false);
+
+            let mut ss = bw.shadow_saturation as f32;
+            let r = widgets::precision_slider(ui, p, "adv-bw-ss", "Shadow Sat", &mut ss, 0.0..=100.0, 0.0, 0, "");
+            if r.changed {
+                bw.shadow_saturation = f64::from(ss);
+                bw_changed = true;
+            }
+            delta.record(r, false);
+
+            let mut bal = recipe.monochrome.map_or(0.0, |m| m.toning.balance) as f32;
+            let r = widgets::precision_slider(ui, p, "adv-bw-bal", "Balance", &mut bal, -100.0..=100.0, 0.0, 0, "");
+            if r.changed {
+                recipe.monochrome.get_or_insert_with(Monochrome::default).toning.balance = f64::from(bal);
+            }
+            delta.record(r, false);
+
+            if bw_changed {
+                recipe.black_and_white = if bw.is_default() { None } else { Some(bw) };
+            }
+            if recipe.monochrome.is_some_and(|m| m.is_identity()) {
+                recipe.monochrome = None;
+            }
+        }) {
+            recipe.black_and_white = None;
+            delta.commit = true;
+        }
+    }
+
+    // 4. Monochrome (Styles, 5-Band Structure, Darkroom Toning Swatches, RAW-aware hints)
+    show_monochrome_section(ui, p, st, recipe, is_layer, delta);
+}
+
+fn paint_toning_swatch(painter: &egui::Painter, rect: Rect, toning: Toning, selected: bool, p: &Palette) {
+    let steps = 12usize;
+    let mut mesh = Mesh::default();
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = rect.left() + t * rect.width();
+        let silver_c = oklch_to_srgb(0.28, (toning.silver_strength as f32 / 100.0) * 0.14, toning.silver_hue as f32);
+        let paper_c = oklch_to_srgb(0.88, (toning.paper_strength as f32 / 100.0) * 0.12, toning.paper_hue as f32);
+        let bias = ((toning.balance as f32) / 200.0).clamp(-0.35, 0.35);
+        let mix_t = (t - bias).clamp(0.0, 1.0);
+        let col = lerp_color(silver_c, paper_c, mix_t);
+        mesh.vertices.push(Vertex { pos: Pos2::new(x, rect.top()), uv: egui::epaint::WHITE_UV, color: col });
+        mesh.vertices.push(Vertex { pos: Pos2::new(x, rect.bottom()), uv: egui::epaint::WHITE_UV, color: col });
+    }
+    for i in 0..steps as u32 {
+        let a = i * 2;
+        mesh.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+    }
+    painter.add(Shape::mesh(mesh));
+    let stroke = if selected {
+        Stroke::new(1.8, p.accent)
+    } else {
+        Stroke::new(1.0, p.pill_stroke)
+    };
+    painter.rect_stroke(rect, CornerRadius::same(3), stroke, StrokeKind::Inside);
+}
+
+fn show_monochrome_section(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &WindowUi,
+    recipe: &mut EditRecipe,
+    is_layer: bool,
+    delta: &mut EditDelta,
+) {
+    let mono_mod = recipe.monochrome.is_some_and(|m| !m.is_identity());
+    let default_open = st.extra.is_monochrome_sensor || mono_mod;
+    if widgets::collapsible_section_reset(ui, p, "adv-color-monochrome", "Monochrome", default_open, mono_mod, |ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+
+        let raw_hint = if st.extra.is_monochrome_sensor {
+            "Direct monochrome sensor luminance · Pure 5-band structure & darkroom toning"
+        } else if st.extra.is_raw_selected {
+            "Scene-linear RAW monochrome response · Full highlight headroom"
+        } else {
+            "Display-referred monochrome structure & split darkroom toning"
+        };
+        ui.label(RichText::new(raw_hint).size(10.0).color(p.tertiary));
+
+        if !is_layer {
+            ui.label(RichText::new("Monochrome Styles").size(10.5).color(p.secondary));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                for style in MonochromeStyle::ALL {
+                    if compact_pill(ui, p, None, monochrome_style_label(style), false).clicked() {
+                        *recipe = style.applied(recipe, st.extra.is_monochrome_sensor);
+                        delta.commit = true;
+                    }
+                }
+            });
+        }
+
+        // 5-Band Tonal Structure (layer-capable)
+        ui.label(RichText::new("5-Band Tonal Structure").size(10.5).color(p.secondary));
+        {
+            let mono = recipe.monochrome.get_or_insert_with(Monochrome::default);
+            for (id, lbl, field) in [
+                ("adv-m-str", "Structure", &mut mono.structure),
+                ("adv-m-sh", "Shadows", &mut mono.structure_shadows),
+                ("adv-m-mid", "Midtones", &mut mono.structure_midtones),
+                ("adv-m-hi", "Highlights", &mut mono.structure_highlights),
+                ("adv-m-fine", "Fine Structure", &mut mono.fine_structure),
+            ] {
+                let mut v = *field as f32;
+                let r = widgets::precision_slider(ui, p, id, lbl, &mut v, -100.0..=100.0, 0.0, 0, "");
+                if r.changed {
+                    *field = f64::from(v);
+                }
+                delta.record(r, false);
+            }
+        }
+
+        if !is_layer {
+            // Quick Contrast & Grain companions for Monochrome workflow
+            let mut con = recipe.exposure.map_or(0.0, |e| e.contrast) as f32;
+            let r_con = widgets::precision_slider(ui, p, "adv-m-con", "Contrast", &mut con, -100.0..=100.0, 0.0, 0, "");
+            if r_con.changed {
+                recipe.exposure.get_or_insert_with(Exposure::default).contrast = f64::from(con);
+            }
+            delta.record(r_con, false);
+
+            let mut gr = recipe.grain.map_or(0.0, |g| g.amount) as f32;
+            let r_gr = widgets::precision_slider(ui, p, "adv-m-grain", "Film Grain", &mut gr, 0.0..=100.0, 0.0, 0, "");
+            if r_gr.changed {
+                let mut gf = recipe.grain_full().unwrap_or_default();
+                gf.amount = f64::from(gr);
+                recipe.set_grain_full(Some(gf));
+            }
+            delta.record(r_gr, false);
+
+            // 8 Darkroom Toning Swatches + Silver / Paper Sliders
+            ui.add_space(2.0);
+            ui.label(RichText::new("Darkroom Toning").size(10.5).color(p.secondary));
+            let cur_toning = recipe.monochrome.map_or_else(Toning::default, |m| m.toning);
+            let avail_w = ui.available_width().max(140.0);
+            let sw_gap = 5.0;
+            let sw_w = ((avail_w - sw_gap * 3.0) / 4.0).max(28.0);
+            for row_presets in ToningPreset::ALL.chunks(4) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = sw_gap;
+                    for &preset in row_presets {
+                        let p_toning = preset.toning();
+                        let active = cur_toning == p_toning;
+                        let (sw_rect, sw_resp) = ui.allocate_exact_size(Vec2::new(sw_w, 18.0), Sense::click());
+                        if sw_resp.clicked() {
+                            recipe.monochrome.get_or_insert_with(Monochrome::default).toning = p_toning;
+                            delta.commit = true;
+                        }
+                        if ui.is_rect_visible(sw_rect) {
+                            paint_toning_swatch(ui.painter(), sw_rect, p_toning, active, p);
+                            ui.painter().text(
+                                sw_rect.center(),
+                                Align2::CENTER_CENTER,
+                                toning_preset_label(preset),
+                                FontId::new(9.0, if active { semibold() } else { FontFamily::Proportional }),
+                                Color32::WHITE,
+                            );
+                        }
+                        let _ = sw_resp.on_hover_text(toning_preset_label(preset));
+                    }
+                });
+            }
+
+            let mono = recipe.monochrome.get_or_insert_with(Monochrome::default);
+            let mut sh = mono.toning.silver_hue as f32;
+            let r = widgets::edit_slider_v2(
+                ui,
+                p,
+                "adv-tone-sh",
+                "Silver Hue",
+                &mut sh,
+                0.0..=360.0,
+                60.0,
+                0,
+                "°",
+                SliderGradient::Hue,
+                SliderScale::Linear,
+            );
+            if r.changed {
+                mono.toning.silver_hue = f64::from(sh);
+            }
+            delta.record(r, false);
+
+            let mut ss = mono.toning.silver_strength as f32;
+            let r = widgets::precision_slider(ui, p, "adv-tone-ss", "Silver Strength", &mut ss, 0.0..=100.0, 0.0, 0, "");
+            if r.changed {
+                mono.toning.silver_strength = f64::from(ss);
+            }
+            delta.record(r, false);
+
+            let mut ph = mono.toning.paper_hue as f32;
+            let r = widgets::edit_slider_v2(
+                ui,
+                p,
+                "adv-tone-ph",
+                "Paper Hue",
+                &mut ph,
+                0.0..=360.0,
+                85.0,
+                0,
+                "°",
+                SliderGradient::Hue,
+                SliderScale::Linear,
+            );
+            if r.changed {
+                mono.toning.paper_hue = f64::from(ph);
+            }
+            delta.record(r, false);
+
+            let mut ps = mono.toning.paper_strength as f32;
+            let r = widgets::precision_slider(ui, p, "adv-tone-ps", "Paper Strength", &mut ps, 0.0..=100.0, 0.0, 0, "");
+            if r.changed {
+                mono.toning.paper_strength = f64::from(ps);
+            }
+            delta.record(r, false);
+
+            let mut bal = mono.toning.balance as f32;
+            let r = widgets::precision_slider(ui, p, "adv-tone-bal", "Balance", &mut bal, -100.0..=100.0, 0.0, 0, "");
+            if r.changed {
+                mono.toning.balance = f64::from(bal);
+            }
+            delta.record(r, false);
+        }
+
+        if recipe.monochrome.is_some_and(|m| m.is_identity()) {
+            recipe.monochrome = None;
+        }
+        if recipe.exposure.is_some_and(|e| e.is_identity()) {
+            recipe.exposure = None;
         }
     }) {
-        recipe.color_balance = None;
+        recipe.monochrome = None;
         delta.commit = true;
     }
 }
 
-fn wheel_hue_rgb(hue_deg: f32, sat: f32) -> Color32 {
-    let h = hue_deg.rem_euclid(360.0) / 60.0;
-    let x = 1.0 - (h % 2.0 - 1.0).abs();
-    let (r, g, b) = if h < 1.0 {
-        (1.0, x, 0.0)
-    } else if h < 2.0 {
-        (x, 1.0, 0.0)
-    } else if h < 3.0 {
-        (0.0, 1.0, x)
-    } else if h < 4.0 {
-        (0.0, x, 1.0)
-    } else if h < 5.0 {
-        (x, 0.0, 1.0)
-    } else {
-        (1.0, 0.0, x)
-    };
-    let s = sat.clamp(0.0, 1.0);
-    let mix = |c: f32| ((0.5 + (c - 0.5) * s) * 230.0).clamp(0.0, 255.0) as u8;
-    Color32::from_rgb(mix(r), mix(g), mix(b))
+// ---- Tab 5: Looks (4-Slot LUT Stack + Film Stock Library + LookMatch + Styles) ----
+
+fn film_lut_matches_category(lut: &FilmLutUi, is_user: bool, category_filter: &str) -> bool {
+    let cat = lut.category.trim();
+    let lower = cat.to_ascii_lowercase();
+    match category_filter {
+        "" | "All" => true,
+        "Custom" => is_user || lower == "custom" || lower == "user",
+        "Color Negative" => {
+            !is_user
+                && (cat.eq_ignore_ascii_case("Color Negative")
+                    || lower.contains("negative")
+                    || lower.contains("color neg"))
+        }
+        "Slide" => {
+            !is_user
+                && (cat.eq_ignore_ascii_case("Slide")
+                    || lower.contains("slide")
+                    || lower.contains("reversal")
+                    || lower.contains("chrome"))
+        }
+        "B&W" => {
+            !is_user
+                && (cat.eq_ignore_ascii_case("B&W")
+                    || cat.eq_ignore_ascii_case("BW")
+                    || lower.contains("b&w")
+                    || lower.contains("mono")
+                    || lower.contains("black"))
+        }
+        other => cat.eq_ignore_ascii_case(other),
+    }
 }
 
-fn color_balance_wheel(
-    ui: &mut Ui,
-    p: &Palette,
-    id_salt: &str,
-    title: &str,
-    zone: &mut ColorBalanceZone,
-    diameter: f32,
-) -> (bool, bool) {
-    let mut changed = false;
-    let mut committed = false;
-
-    ui.vertical(|ui| {
-        ui.set_width(diameter);
-        ui.label(RichText::new(title).size(10.5).color(p.secondary));
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click_and_drag());
-        let center = rect.center();
-        let radius = (diameter * 0.5 - 3.0).max(16.0);
-
-        if resp.double_clicked() {
-            zone.amount = 0.0;
-            changed = true;
-            committed = true;
-        } else if (resp.clicked() || resp.dragged())
-            && let Some(pos) = resp.interact_pointer_pos()
+fn find_lut_notes<'a>(
+    st: &'a WindowUi,
+    entry: &LutEntry,
+) -> Option<&'a crate::state::FilmLutNotesUi> {
+    if !entry.digest.is_empty()
+        && let Some(notes) = st.extra.film_lut_notes.get(&entry.digest)
+    {
+        return Some(notes);
+    }
+    if !entry.name.is_empty()
+        && let Some(notes) = st.extra.film_lut_notes.get(&entry.name)
+    {
+        return Some(notes);
+    }
+    for lut in st.extra.film_luts.iter().chain(st.extra.user_luts.iter()) {
+        if ((!entry.digest.is_empty() && lut.id == entry.digest)
+            || (!entry.name.is_empty() && lut.name.eq_ignore_ascii_case(&entry.name)))
+            && let Some(notes) = st.extra.film_lut_notes.get(&lut.id)
         {
-            let dx = pos.x - center.x;
-            let dy = pos.y - center.y;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let norm_r = (dist / radius).clamp(0.0, 1.0);
-            let mut deg = dy.atan2(dx).to_degrees();
-            if deg < 0.0 {
-                deg += 360.0;
-            }
-            zone.hue = f64::from(deg);
-            zone.amount = f64::from(norm_r * 100.0);
-            changed = true;
-            if resp.clicked() {
-                committed = true;
-            }
+            return Some(notes);
         }
-        if resp.drag_stopped() {
-            committed = true;
-        }
-
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter();
-            let segs = 32usize;
-            let mut mesh = Mesh::default();
-            let center_col = if p.dark { Color32::from_rgb(0x36, 0x36, 0x3b) } else { Color32::from_rgb(0xdf, 0xdf, 0xe4) };
-            mesh.vertices.push(Vertex { pos: center, uv: egui::epaint::WHITE_UV, color: center_col });
-            for i in 0..=segs {
-                let a = (i as f32 / segs as f32) * TAU;
-                let deg = (i as f32 / segs as f32) * 360.0;
-                let pt = Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius);
-                mesh.vertices.push(Vertex { pos: pt, uv: egui::epaint::WHITE_UV, color: wheel_hue_rgb(deg, 0.72) });
-            }
-            for i in 0..segs as u32 {
-                mesh.indices.extend_from_slice(&[0, 1 + i, 2 + i]);
-            }
-            painter.add(Shape::mesh(mesh));
-            painter.circle_stroke(center, radius, Stroke::new(1.0, p.pill_stroke));
-
-            // Crosshair
-            painter.line_segment(
-                [Pos2::new(center.x - 4.0, center.y), Pos2::new(center.x + 4.0, center.y)],
-                Stroke::new(0.8, Color32::from_white_alpha(70)),
-            );
-            painter.line_segment(
-                [Pos2::new(center.x, center.y - 4.0), Pos2::new(center.x, center.y + 4.0)],
-                Stroke::new(0.8, Color32::from_white_alpha(70)),
-            );
-
-            // Active handle dot
-            let rad = (zone.hue as f32).to_radians();
-            let r_px = ((zone.amount as f32) / 100.0).clamp(0.0, 1.0) * radius;
-            let dot = Pos2::new(center.x + rad.cos() * r_px, center.y + rad.sin() * r_px);
-            painter.circle_filled(dot, 4.5, Color32::WHITE);
-            painter.circle_stroke(dot, 4.5, Stroke::new(1.2, if zone.amount > 0.5 { p.accent } else { Color32::BLACK }));
-        }
-        let _ = ui.make_persistent_id(id_salt);
-    });
-
-    (changed, committed)
+    }
+    None
 }
 
-// ---- Tab 5: Looks (4-Slot LUT Stack + LookMatch AI Transfer + Styles) ------------
+fn show_film_lut_notes_card(ui: &mut Ui, p: &Palette, title: &str, notes: &crate::state::FilmLutNotesUi) {
+    if notes.stock_summary.is_empty() && notes.push_pull_ev.is_empty() && notes.best_for.is_empty() {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(p.accent.gamma_multiply(if p.dark { 0.11 } else { 0.07 }))
+        .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.32)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.5), Sense::hover());
+                icons::paint(ui.painter(), ir, Icon::Film, p.accent);
+                ui.label(
+                    RichText::new(format!("{title} · Stock Notes"))
+                        .font(FontId::new(10.5, semibold()))
+                        .color(p.accent),
+                );
+            });
+            if !notes.stock_summary.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(&notes.stock_summary).size(10.5).color(p.text)).wrap(),
+                );
+            }
+            if !notes.push_pull_ev.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Push / Pull: {}", notes.push_pull_ev))
+                            .size(10.0)
+                            .color(p.secondary),
+                    )
+                    .wrap(),
+                );
+            }
+            if !notes.best_for.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Best for: {}", notes.best_for))
+                            .size(10.0)
+                            .color(p.secondary),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+}
 
 fn show_tab_looks(
     ui: &mut Ui,
@@ -1685,18 +3571,49 @@ fn show_tab_looks(
     delta: &mut EditDelta,
     out: &mut Output,
 ) {
-    // 1. 4-Slot .cube LUT Stack + 20 bundled spektrafilm Film Emulations
+    // 1. 4-Slot .cube LUT Stack + Film Stock Browser (Search, Categories, Pinning & Stock Notes)
     let luts_mod = recipe.luts.as_ref().is_some_and(|v| !v.is_empty());
-    if widgets::collapsible_section_reset(ui, p, "adv-looks-luts", "3D LUT Stack", true, luts_mod, |ui| {
+    if widgets::collapsible_section_reset(ui, p, "adv-looks-luts", "3D LUT Stack & Film Stocks", true, luts_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         let existing_count = recipe.luts.as_ref().map_or(0, Vec::len);
         let visible_slots = (existing_count + 1).min(LutEntry::MAX_STACK);
 
+        let target_slot_id = ui.make_persistent_id("adv-looks-active-slot");
+        let mut active_slot: usize = ui
+            .ctx()
+            .data(|d| d.get_temp::<usize>(target_slot_id))
+            .unwrap_or(0)
+            .min(visible_slots.saturating_sub(1));
+
+        // Collect & sort merged catalog (bundled spektrafilm + user LUTs, pinned first)
+        let mut catalog: Vec<(FilmLutUi, bool, bool)> = Vec::with_capacity(
+            st.extra.film_luts.len() + st.extra.user_luts.len(),
+        );
+        for film in &st.extra.film_luts {
+            let pinned = st.extra.pinned_luts.contains(&film.id);
+            catalog.push((film.clone(), false, pinned));
+        }
+        for user_lut in &st.extra.user_luts {
+            if !catalog.iter().any(|(existing, _, _)| existing.id == user_lut.id) {
+                let pinned = st.extra.pinned_luts.contains(&user_lut.id);
+                catalog.push((user_lut.clone(), true, pinned));
+            }
+        }
+        catalog.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.name.cmp(&b.0.name)));
+
         for slot_idx in 0..visible_slots {
             let entry_opt = recipe.luts.as_ref().and_then(|v| v.get(slot_idx)).cloned();
+            let is_target_slot = slot_idx == active_slot;
             egui::Frame::NONE
                 .fill(p.surface_elevated)
-                .stroke(Stroke::new(1.0, p.hairline))
+                .stroke(Stroke::new(
+                    1.0,
+                    if is_target_slot && visible_slots > 1 {
+                        p.accent.gamma_multiply(0.45)
+                    } else {
+                        p.hairline
+                    },
+                ))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
@@ -1716,7 +3633,16 @@ fn show_tab_looks(
                                 delta.commit = true;
                             }
                         }
-                        ui.label(RichText::new(slot_title).font(FontId::new(11.5, semibold())).color(p.text));
+                        if ui
+                            .selectable_label(
+                                is_target_slot && visible_slots > 1,
+                                RichText::new(slot_title).font(FontId::new(11.5, semibold())).color(p.text),
+                            )
+                            .clicked()
+                        {
+                            active_slot = slot_idx;
+                            ui.ctx().data_mut(|d| d.insert_temp(target_slot_id, active_slot));
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if entry_opt.is_some()
                                 && widgets::chrome_icon_button(ui, p, Icon::Close, false, "Remove LUT").clicked()
@@ -1735,23 +3661,30 @@ fn show_tab_looks(
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         if compact_pill(ui, p, Some(Icon::Folder), "Load .cube…", false).clicked() {
+                            active_slot = slot_idx;
+                            ui.ctx().data_mut(|d| d.insert_temp(target_slot_id, active_slot));
                             out.actions.push(Action::PickLutFile { slot_idx });
                         }
-                        // Bundled spektrafilm film emulations dropdown
                         let film_btn = compact_pill(ui, p, Some(Icon::Film), "Film Stock ▾", false);
                         Popup::menu(&film_btn)
                             .id(ui.make_persistent_id(("adv-lut-film-menu", slot_idx)))
                             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                             .show(|ui| {
-                                ui.set_min_width(180.0);
-                                if st.extra.film_luts.is_empty() {
-                                    ui.label(RichText::new("No film LUTs bundled").size(11.0).color(p.tertiary));
+                                ui.set_min_width(200.0);
+                                if catalog.is_empty() {
+                                    ui.label(RichText::new("No film LUTs available").size(11.0).color(p.tertiary));
                                 } else {
-                                    for film in &st.extra.film_luts {
-                                        let lbl = if film.category.is_empty() {
-                                            film.name.clone()
+                                    for (film, is_user, pinned) in &catalog {
+                                        let prefix = if *pinned { "★ " } else { "" };
+                                        let cat_lbl = if *is_user && film.category.is_empty() {
+                                            "Custom"
                                         } else {
-                                            format!("{} · {}", film.name, film.category)
+                                            film.category.as_str()
+                                        };
+                                        let lbl = if cat_lbl.is_empty() {
+                                            format!("{prefix}{}", film.name)
+                                        } else {
+                                            format!("{prefix}{} · {cat_lbl}", film.name)
                                         };
                                         if ui.button(lbl).clicked() {
                                             out.actions.push(Action::ApplyBundledFilmLut {
@@ -1803,8 +3736,134 @@ fn show_tab_looks(
                             item.intensity = f64::from(intensity);
                         }
                         delta.record(r, false);
+
+                        if let Some(notes) = find_lut_notes(st, e) {
+                            show_film_lut_notes_card(ui, p, if e.name.is_empty() { "Film Stock" } else { &e.name }, notes);
+                        }
                     }
                 });
+        }
+
+        // Film Stock & Custom LUT Library Browser (Search + Category Filter + Pin Stars)
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(if visible_slots > 1 {
+                format!("Film Stock Library (applies to Slot {})", active_slot + 1)
+            } else {
+                "Film Stock Library".to_owned()
+            })
+            .font(FontId::new(10.5, semibold()))
+            .color(p.secondary),
+        );
+
+        ui.horizontal(|ui| {
+            let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+            icons::paint(ui.painter(), ir, Icon::Search, p.tertiary);
+            let clear_w = if st.film_lut_search.is_empty() { 0.0 } else { 22.0 };
+            ui.add(
+                egui::TextEdit::singleline(&mut st.film_lut_search)
+                    .id_salt("adv-film-lut-search")
+                    .hint_text("Search film stocks & LUTs…")
+                    .desired_width((ui.available_width() - clear_w - 6.0).max(80.0)),
+            );
+            if !st.film_lut_search.is_empty()
+                && widgets::chrome_icon_button(ui, p, Icon::Close, false, "Clear search").clicked()
+            {
+                st.film_lut_search.clear();
+            }
+        });
+
+        let cur_cat = if st.film_lut_category.trim().is_empty() {
+            "All".to_owned()
+        } else {
+            st.film_lut_category.clone()
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for cat in ["All", "Color Negative", "Slide", "B&W", "Custom"] {
+                let active = cur_cat.eq_ignore_ascii_case(cat);
+                if compact_pill(ui, p, None, cat, active).clicked() {
+                    st.film_lut_category = cat.to_owned();
+                }
+            }
+        });
+
+        let query = st.film_lut_search.trim().to_ascii_lowercase();
+        let filtered: Vec<&(FilmLutUi, bool, bool)> = catalog
+            .iter()
+            .filter(|(lut, is_user, _)| {
+                film_lut_matches_category(lut, *is_user, &st.film_lut_category)
+                    && (query.is_empty()
+                        || lut.name.to_ascii_lowercase().contains(&query)
+                        || lut.category.to_ascii_lowercase().contains(&query)
+                        || lut.id.to_ascii_lowercase().contains(&query))
+            })
+            .collect();
+
+        if !catalog.is_empty() {
+            if filtered.is_empty() {
+                ui.label(RichText::new("No matching film LUTs").size(10.5).color(p.tertiary));
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("adv-film-lut-catalog-scroll")
+                    .max_height(156.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for (lut, is_user, pinned) in filtered {
+                            let is_active_in_slot = recipe
+                                .luts
+                                .as_ref()
+                                .and_then(|v| v.get(active_slot))
+                                .is_some_and(|e| {
+                                    (!e.digest.is_empty() && e.digest == lut.id)
+                                        || (!e.name.is_empty() && e.name.eq_ignore_ascii_case(&lut.name))
+                                });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let star_icon = if *pinned { Icon::StarFilled } else { Icon::StarOutline };
+                                if widgets::chrome_icon_button(
+                                    ui,
+                                    p,
+                                    star_icon,
+                                    *pinned,
+                                    if *pinned { "Unpin LUT" } else { "Pin LUT to top" },
+                                )
+                                .clicked()
+                                {
+                                    out.actions.push(Action::TogglePinLut(lut.id.clone()));
+                                }
+                                let badge = if *is_user && lut.category.is_empty() {
+                                    "Custom"
+                                } else {
+                                    lut.category.as_str()
+                                };
+                                let lbl = if badge.is_empty() {
+                                    lut.name.clone()
+                                } else {
+                                    format!("{} · {badge}", lut.name)
+                                };
+                                let btn = compact_pill(ui, p, None, &lbl, is_active_in_slot);
+                                if let Some(notes) = st.extra.film_lut_notes.get(&lut.id)
+                                    && !notes.stock_summary.is_empty()
+                                {
+                                    let tip = if notes.best_for.is_empty() {
+                                        notes.stock_summary.clone()
+                                    } else {
+                                        format!("{}\nBest for: {}", notes.stock_summary, notes.best_for)
+                                    };
+                                    let _ = btn.clone().on_hover_text(tip);
+                                }
+                                if btn.clicked() {
+                                    out.actions.push(Action::ApplyBundledFilmLut {
+                                        slot_idx: active_slot,
+                                        lut_id: lut.id.clone(),
+                                    });
+                                }
+                            });
+                        }
+                    });
+            }
         }
 
         ui.add_space(2.0);
@@ -1820,9 +3879,61 @@ fn show_tab_looks(
     let lm_mod = recipe.look_match.as_ref().is_some_and(|l| !l.is_identity());
     if widgets::collapsible_section_reset(ui, p, "adv-looks-match", "Match a Look", true, lm_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
-        if compact_pill(ui, p, Some(Icon::Sparkles), "Match Reference Photo…", false).clicked() {
-            out.actions.push(Action::PickLookMatchReferenceImage);
+
+        // Active reference badge
+        let active_ref = st
+            .extra
+            .active_look_reference_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                recipe
+                    .look_match
+                    .as_ref()
+                    .map(|l| l.name.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        if let Some(ref_name) = active_ref {
+            egui::Frame::NONE
+                .fill(p.accent.gamma_multiply(if p.dark { 0.14 } else { 0.09 }))
+                .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.38)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.5), Sense::hover());
+                        icons::paint(ui.painter(), ir, Icon::Sparkles, p.accent);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Reference: {ref_name}"))
+                                    .font(FontId::new(11.0, semibold()))
+                                    .color(p.text),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
         }
+
+        // Reference source buttons: Choose Image… | Paste | Use Selected
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            if compact_pill(ui, p, Some(Icon::FolderOpen), "Choose Image…", false).clicked() {
+                out.actions.push(Action::PickLookMatchReferenceImage);
+            }
+            if compact_pill(ui, p, Some(Icon::Paste), "Paste", false)
+                .on_hover_text("Match look from clipboard image")
+                .clicked()
+            {
+                out.actions.push(Action::PasteLookMatchReferenceImage);
+            }
+            if compact_pill(ui, p, Some(Icon::Sparkles), "Use Selected", false)
+                .on_hover_text("Use selected library photo as reference")
+                .clicked()
+            {
+                out.actions.push(Action::UseSelectedAsLookMatchReference);
+            }
+        });
 
         // 3 Takes: Subtle | Balanced | Bold
         let active_take = recipe.look_match.as_ref().map(|l| l.take.as_str()).unwrap_or("");
@@ -1939,27 +4050,66 @@ fn show_tab_portrait(
     out: &mut Output,
 ) {
     if !is_layer {
-        // Face detection status card
+        let face_count = if st.extra.detected_face_count > 0 {
+            st.extra.detected_face_count
+        } else if st.extra.has_faces {
+            1
+        } else {
+            0
+        };
+        if let Some(sel) = st.selected_face_idx
+            && sel >= face_count
+        {
+            st.selected_face_idx = None;
+        }
+
+        // Face detection status card + Find Faces action + Multi-Face selector pills
         egui::Frame::NONE
             .fill(p.surface_elevated)
             .stroke(Stroke::new(1.0, p.hairline))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
                 ui.horizontal(|ui| {
                     if let Some(ref busy) = st.extra.ai_busy_label {
                         ui.add(egui::Spinner::new().size(11.0).color(p.accent));
                         ui.label(RichText::new(busy).size(11.0).color(p.secondary));
-                    } else if st.extra.has_faces {
+                    } else if st.extra.has_faces || face_count > 0 {
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                         icons::paint(ui.painter(), ir, Icon::Person, p.accent);
-                        ui.label(RichText::new("Faces detected · Non-destructive Face Masks").size(11.0).color(p.text));
+                        let msg = if face_count > 1 {
+                            format!("{face_count} faces detected · Non-destructive Face Masks")
+                        } else {
+                            "Face detected · Non-destructive Face Masks".to_owned()
+                        };
+                        ui.label(RichText::new(msg).size(11.0).color(p.text));
                     } else {
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                         icons::paint(ui.painter(), ir, Icon::Person, p.tertiary);
                         ui.label(RichText::new("No faces detected yet").size(11.0).color(p.secondary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if compact_pill(ui, p, Some(Icon::Sparkles), "Find Faces", true).clicked() {
+                                out.actions.push(Action::DetectFacesNow);
+                            }
+                        });
                     }
                 });
+
+                if st.extra.detected_face_count > 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        if compact_pill(ui, p, None, "All Faces", st.selected_face_idx.is_none()).clicked() {
+                            st.selected_face_idx = None;
+                        }
+                        for face_i in 0..st.extra.detected_face_count {
+                            let lbl = format!("Face {}", face_i + 1);
+                            if compact_pill(ui, p, None, &lbl, st.selected_face_idx == Some(face_i)).clicked() {
+                                st.selected_face_idx = Some(face_i);
+                            }
+                        }
+                    });
+                }
             });
 
         ui.add_space(6.0);
@@ -2032,7 +4182,7 @@ fn show_tab_portrait(
 fn show_tab_detail(
     ui: &mut Ui,
     p: &Palette,
-    _st: &mut WindowUi,
+    st: &mut WindowUi,
     recipe: &mut EditRecipe,
     is_layer: bool,
     delta: &mut EditDelta,
@@ -2088,134 +4238,13 @@ fn show_tab_detail(
         delta.commit = true;
     }
 
-    // 3. Monochrome Lab (B&W 6-hue mixer, 12 MonochromeStyle presets, 5-band structure, 8 ToningPresets + split toning)
-    let mono_mod = recipe.black_and_white.is_some_and(|b| !b.is_default())
-        || recipe.monochrome.is_some_and(|m| !m.is_identity());
-    if widgets::collapsible_section_reset(ui, p, "adv-det-mono", "Monochrome Lab", false, mono_mod, |ui| {
-        ui.spacing_mut().item_spacing.y = 5.0;
-
-        if !is_layer {
-            let mut bw_en = recipe.black_and_white.is_some_and(|b| b.enabled);
-            if ui.checkbox(&mut bw_en, "Enable Black & White").changed() {
-                recipe.black_and_white.get_or_insert_with(BlackAndWhite::default).enabled = bw_en;
-                delta.commit = true;
-            }
-
-            // 12 Built-in MonochromeStyle buttons
-            ui.label(RichText::new("Monochrome Styles").size(10.5).color(p.secondary));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for style in MonochromeStyle::ALL {
-                    if compact_pill(ui, p, None, monochrome_style_label(style), false).clicked() {
-                        *recipe = style.applied(recipe, false);
-                        delta.commit = true;
-                    }
-                }
-            });
-
-            // 6-Hue Channel Mixer
-            ui.label(RichText::new("6-Hue Sensitivity Mixer").size(10.5).color(p.secondary));
-            let bw = recipe.black_and_white.get_or_insert_with(BlackAndWhite::default);
-            for (id, lbl, field) in [
-                ("adv-bw-r", "Red", &mut bw.red),
-                ("adv-bw-y", "Yellow", &mut bw.yellow),
-                ("adv-bw-g", "Green", &mut bw.green),
-                ("adv-bw-c", "Cyan", &mut bw.cyan),
-                ("adv-bw-b", "Blue", &mut bw.blue),
-                ("adv-bw-m", "Magenta", &mut bw.magenta),
-            ] {
-                let mut v = *field as f32;
-                let r = widgets::precision_slider(ui, p, id, lbl, &mut v, -100.0..=100.0, 0.0, 0, "");
-                if r.changed {
-                    *field = f64::from(v);
-                }
-                delta.record(r, false);
-            }
-        }
-
-        // 5-Band Tonal Structure (layer-capable!)
-        ui.label(RichText::new("5-Band Tonal Structure").size(10.5).color(p.secondary));
-        let mono = recipe.monochrome.get_or_insert_with(Monochrome::default);
-        for (id, lbl, field) in [
-            ("adv-m-str", "Structure", &mut mono.structure),
-            ("adv-m-sh", "Shadows", &mut mono.structure_shadows),
-            ("adv-m-mid", "Midtones", &mut mono.structure_midtones),
-            ("adv-m-hi", "Highlights", &mut mono.structure_highlights),
-            ("adv-m-fine", "Fine Structure", &mut mono.fine_structure),
-        ] {
-            let mut v = *field as f32;
-            let r = widgets::precision_slider(ui, p, id, lbl, &mut v, -100.0..=100.0, 0.0, 0, "");
-            if r.changed {
-                *field = f64::from(v);
-            }
-            delta.record(r, false);
-        }
-
-        // 8 Darkroom Toning Presets + Silver/Paper Split Toning (global only)
-        if !is_layer {
-            ui.label(RichText::new("Darkroom Toning").size(10.5).color(p.secondary));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for preset in ToningPreset::ALL {
-                    let active = mono.toning == preset.toning();
-                    if compact_pill(ui, p, None, toning_preset_label(preset), active).clicked() {
-                        mono.toning = preset.toning();
-                        delta.commit = true;
-                    }
-                }
-            });
-
-            let mut sh = mono.toning.silver_hue as f32;
-            let r = widgets::edit_slider_v2(
-                ui, p, "adv-tone-sh", "Silver Hue", &mut sh, 0.0..=360.0, 60.0, 0, "°", SliderGradient::Hue, SliderScale::Linear,
-            );
-            if r.changed { mono.toning.silver_hue = f64::from(sh); }
-            delta.record(r, false);
-
-            let mut ss = mono.toning.silver_strength as f32;
-            let r = widgets::precision_slider(ui, p, "adv-tone-ss", "Silver Strength", &mut ss, 0.0..=100.0, 0.0, 0, "");
-            if r.changed { mono.toning.silver_strength = f64::from(ss); }
-            delta.record(r, false);
-
-            let mut ph = mono.toning.paper_hue as f32;
-            let r = widgets::edit_slider_v2(
-                ui, p, "adv-tone-ph", "Paper Hue", &mut ph, 0.0..=360.0, 85.0, 0, "°", SliderGradient::Hue, SliderScale::Linear,
-            );
-            if r.changed { mono.toning.paper_hue = f64::from(ph); }
-            delta.record(r, false);
-
-            let mut ps = mono.toning.paper_strength as f32;
-            let r = widgets::precision_slider(ui, p, "adv-tone-ps", "Paper Strength", &mut ps, 0.0..=100.0, 0.0, 0, "");
-            if r.changed { mono.toning.paper_strength = f64::from(ps); }
-            delta.record(r, false);
-
-            let mut bal = mono.toning.balance as f32;
-            let r = widgets::precision_slider(ui, p, "adv-tone-bal", "Balance", &mut bal, -100.0..=100.0, 0.0, 0, "");
-            if r.changed { mono.toning.balance = f64::from(bal); }
-            delta.record(r, false);
-        }
-
-        if recipe.monochrome.is_some_and(|m| m.is_identity()) {
-            recipe.monochrome = None;
-        }
-        if recipe.black_and_white.is_some_and(|b| b.is_default()) {
-            recipe.black_and_white = None;
-        }
-    }) {
-        recipe.monochrome = None;
-        if !is_layer {
-            recipe.black_and_white = None;
-        }
-        delta.commit = true;
-    }
-
     if is_layer {
         return;
     }
 
-    // 4. Sharpening
+    // 3. Sharpening
     let sh_mod = recipe.sharpening.is_some_and(|s| !s.is_default());
-    if widgets::collapsible_section_reset(ui, p, "adv-det-sharp", "Sharpening", false, sh_mod, |ui| {
+    if widgets::collapsible_section_reset(ui, p, "adv-det-sharp", "Sharpening", true, sh_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         let mut amt = recipe.sharpening.map_or(0.0, |s| s.amount) as f32;
         let r = widgets::precision_slider(ui, p, "adv-sh-amt", "Amount", &mut amt, 0.0..=1000.0, 0.0, 0, "");
@@ -2241,7 +4270,7 @@ fn show_tab_detail(
         delta.commit = true;
     }
 
-    // 5. Noise Reduction, Moiré & Purple Fringe
+    // 4. Noise Reduction, Moiré & Purple Fringe
     let nr_mod = recipe.noise_reduction.is_some_and(|n| !n.is_default())
         || recipe.moire.is_some_and(|m| !m.is_default())
         || recipe.purple_fringe.is_some_and(|pf| !pf.is_identity());
@@ -2252,25 +4281,29 @@ fn show_tab_detail(
         if r.changed { recipe.noise_reduction.get_or_insert_with(NoiseReduction::default).luminance = Some(f64::from(lum)); }
         delta.record(r, false);
 
-        let mut col = recipe.noise_reduction.and_then(|n| n.color).unwrap_or(0.0) as f32;
-        let r = widgets::precision_slider(ui, p, "adv-nr-col", "Color NR", &mut col, 0.0..=100.0, 0.0, 0, "");
-        if r.changed { recipe.noise_reduction.get_or_insert_with(NoiseReduction::default).color = Some(f64::from(col)); }
-        delta.record(r, false);
+        if !st.extra.is_monochrome_sensor {
+            let mut col = recipe.noise_reduction.and_then(|n| n.color).unwrap_or(0.0) as f32;
+            let r = widgets::precision_slider(ui, p, "adv-nr-col", "Color NR", &mut col, 0.0..=100.0, 0.0, 0, "");
+            if r.changed { recipe.noise_reduction.get_or_insert_with(NoiseReduction::default).color = Some(f64::from(col)); }
+            delta.record(r, false);
+        }
 
         let mut det = recipe.noise_reduction.and_then(|n| n.detail).unwrap_or(50.0) as f32;
         let r = widgets::precision_slider(ui, p, "adv-nr-det", "NR Detail", &mut det, 0.0..=100.0, 50.0, 0, "");
         if r.changed { recipe.noise_reduction.get_or_insert_with(NoiseReduction::default).detail = Some(f64::from(det)); }
         delta.record(r, false);
 
-        let mut moi = recipe.moire.and_then(|m| m.amount).unwrap_or(0.0) as f32;
-        let r = widgets::precision_slider(ui, p, "adv-det-moire", "Moiré", &mut moi, 0.0..=100.0, 0.0, 0, "");
-        if r.changed { recipe.moire.get_or_insert_with(Moire::default).amount = Some(f64::from(moi)); }
-        delta.record(r, false);
+        if !st.extra.is_monochrome_sensor {
+            let mut moi = recipe.moire.and_then(|m| m.amount).unwrap_or(0.0) as f32;
+            let r = widgets::precision_slider(ui, p, "adv-det-moire", "Moiré", &mut moi, 0.0..=100.0, 0.0, 0, "");
+            if r.changed { recipe.moire.get_or_insert_with(Moire::default).amount = Some(f64::from(moi)); }
+            delta.record(r, false);
 
-        let mut pf = recipe.purple_fringe.map_or(0.0, |v| v.amount) as f32;
-        let r = widgets::precision_slider(ui, p, "adv-det-pf", "Purple Fringe", &mut pf, 0.0..=100.0, 0.0, 0, "");
-        if r.changed { recipe.purple_fringe.get_or_insert_with(PurpleFringe::default).amount = f64::from(pf); }
-        delta.record(r, false);
+            let mut pf = recipe.purple_fringe.map_or(0.0, |v| v.amount) as f32;
+            let r = widgets::precision_slider(ui, p, "adv-det-pf", "Purple Fringe", &mut pf, 0.0..=100.0, 0.0, 0, "");
+            if r.changed { recipe.purple_fringe.get_or_insert_with(PurpleFringe::default).amount = f64::from(pf); }
+            delta.record(r, false);
+        }
     }) {
         recipe.noise_reduction = None;
         recipe.moire = None;
@@ -2278,7 +4311,7 @@ fn show_tab_detail(
         delta.commit = true;
     }
 
-    // 6. VignetteFull (all 6 fields)
+    // 5. VignetteFull (all 6 fields)
     let vig_mod = recipe.vignette_full().is_some_and(|v| !v.is_default());
     if widgets::collapsible_section_reset(ui, p, "adv-det-vig", "Vignette", false, vig_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
@@ -2309,44 +4342,128 @@ fn show_tab_detail(
         delta.commit = true;
     }
 
-    // 7. BurnEdges (Left, Right, Top, Bottom)
+    // 6. BurnEdges (All Linked | Per Edge: Left, Right, Top, Bottom)
     let burn_mod = recipe.burn_edges.is_some_and(|b| !b.is_identity());
     if widgets::collapsible_section_reset(ui, p, "adv-det-burn", "Burn Edges", false, burn_mod, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        let edge_id = ui.make_persistent_id("adv-burn-edge-choice");
-        let mut edge_idx: usize = ui.ctx().data(|d| d.get_temp(edge_id)).unwrap_or(0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (i, lbl) in ["Left", "Right", "Top", "Bottom"].iter().enumerate() {
-                if compact_pill(ui, p, None, lbl, edge_idx == i).clicked() {
-                    edge_idx = i;
-                    ui.ctx().data_mut(|d| d.insert_temp(edge_id, edge_idx));
+        ui.spacing_mut().item_spacing.y = 5.0;
+        compact_segmented_row(
+            ui,
+            p,
+            "adv-burn-mode-seg",
+            &mut st.burn_edges_tab,
+            &[
+                (BurnEdgesTab::All, "All", "Burn all 4 edges simultaneously"),
+                (BurnEdgesTab::PerEdge, "Per Edge", "Adjust Left, Right, Top, and Bottom edges independently"),
+            ],
+        );
+
+        let cur_be = recipe.burn_edges.unwrap_or_default();
+        match st.burn_edges_tab {
+            BurnEdgesTab::All => {
+                let mut amt = ((cur_be.left.strength + cur_be.right.strength + cur_be.top.strength + cur_be.bottom.strength)
+                    * 0.25) as f32;
+                let r_amt = widgets::precision_slider(ui, p, "adv-be-all-amt", "Amount", &mut amt, 0.0..=100.0, 0.0, 0, "");
+                if r_amt.changed {
+                    let be = recipe.burn_edges.get_or_insert_with(BurnEdges::default);
+                    let v = f64::from(amt);
+                    be.left.strength = v;
+                    be.right.strength = v;
+                    be.top.strength = v;
+                    be.bottom.strength = v;
                 }
+                delta.record(r_amt, false);
+
+                let mut sz = ((cur_be.left.size + cur_be.right.size + cur_be.top.size + cur_be.bottom.size) * 0.25) as f32;
+                let r_sz = widgets::precision_slider(ui, p, "adv-be-all-sz", "Size", &mut sz, 0.0..=100.0, 50.0, 0, "");
+                if r_sz.changed {
+                    let be = recipe.burn_edges.get_or_insert_with(BurnEdges::default);
+                    let v = f64::from(sz);
+                    be.left.size = v;
+                    be.right.size = v;
+                    be.top.size = v;
+                    be.bottom.size = v;
+                }
+                delta.record(r_sz, false);
+
+                let mut fth = ((cur_be.left.transition
+                    + cur_be.right.transition
+                    + cur_be.top.transition
+                    + cur_be.bottom.transition)
+                    * 0.25) as f32;
+                let r_fth = widgets::precision_slider(ui, p, "adv-be-all-fth", "Feather", &mut fth, 0.0..=100.0, 50.0, 0, "");
+                if r_fth.changed {
+                    let be = recipe.burn_edges.get_or_insert_with(BurnEdges::default);
+                    let v = f64::from(fth);
+                    be.left.transition = v;
+                    be.right.transition = v;
+                    be.top.transition = v;
+                    be.bottom.transition = v;
+                }
+                delta.record(r_fth, false);
             }
-        });
-        let be = recipe.burn_edges.get_or_insert_with(BurnEdges::default);
-        let edge: &mut BurnEdge = match edge_idx {
-            1 => &mut be.right,
-            2 => &mut be.top,
-            3 => &mut be.bottom,
-            _ => &mut be.left,
-        };
-        let mut st_v = edge.strength as f32;
-        let r = widgets::precision_slider(ui, p, ("adv-be-s", edge_idx), "Strength", &mut st_v, 0.0..=100.0, 0.0, 0, "");
-        if r.changed { edge.strength = f64::from(st_v); }
-        delta.record(r, false);
+            BurnEdgesTab::PerEdge => {
+                let edge_id = ui.make_persistent_id("adv-burn-edge-choice");
+                let mut edge_idx: usize = ui.ctx().data(|d| d.get_temp(edge_id)).unwrap_or(0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (i, lbl) in ["Left", "Right", "Top", "Bottom"].iter().enumerate() {
+                        if compact_pill(ui, p, None, lbl, edge_idx == i).clicked() {
+                            edge_idx = i;
+                            ui.ctx().data_mut(|d| d.insert_temp(edge_id, edge_idx));
+                        }
+                    }
+                });
+                let cur_edge = match edge_idx {
+                    1 => cur_be.right,
+                    2 => cur_be.top,
+                    3 => cur_be.bottom,
+                    _ => cur_be.left,
+                };
+                let mut st_v = cur_edge.strength as f32;
+                let r = widgets::precision_slider(ui, p, ("adv-be-s", edge_idx), "Amount", &mut st_v, 0.0..=100.0, 0.0, 0, "");
+                if r.changed {
+                    let be = recipe.burn_edges.get_or_insert_with(BurnEdges::default);
+                    let edge = match edge_idx {
+                        1 => &mut be.right,
+                        2 => &mut be.top,
+                        3 => &mut be.bottom,
+                        _ => &mut be.left,
+                    };
+                    edge.strength = f64::from(st_v);
+                }
+                delta.record(r, false);
 
-        let mut sz_v = edge.size as f32;
-        let r = widgets::precision_slider(ui, p, ("adv-be-sz", edge_idx), "Size", &mut sz_v, 0.0..=100.0, 50.0, 0, "");
-        if r.changed { edge.size = f64::from(sz_v); }
-        delta.record(r, false);
+                let mut sz_v = cur_edge.size as f32;
+                let r = widgets::precision_slider(ui, p, ("adv-be-sz", edge_idx), "Size", &mut sz_v, 0.0..=100.0, 50.0, 0, "");
+                if r.changed {
+                    let be = recipe.burn_edges.get_or_insert_with(BurnEdges::default);
+                    let edge = match edge_idx {
+                        1 => &mut be.right,
+                        2 => &mut be.top,
+                        3 => &mut be.bottom,
+                        _ => &mut be.left,
+                    };
+                    edge.size = f64::from(sz_v);
+                }
+                delta.record(r, false);
 
-        let mut tr_v = edge.transition as f32;
-        let r = widgets::precision_slider(ui, p, ("adv-be-tr", edge_idx), "Transition", &mut tr_v, 0.0..=100.0, 50.0, 0, "");
-        if r.changed { edge.transition = f64::from(tr_v); }
-        delta.record(r, false);
+                let mut tr_v = cur_edge.transition as f32;
+                let r = widgets::precision_slider(ui, p, ("adv-be-tr", edge_idx), "Feather", &mut tr_v, 0.0..=100.0, 50.0, 0, "");
+                if r.changed {
+                    let be = recipe.burn_edges.get_or_insert_with(BurnEdges::default);
+                    let edge = match edge_idx {
+                        1 => &mut be.right,
+                        2 => &mut be.top,
+                        3 => &mut be.bottom,
+                        _ => &mut be.left,
+                    };
+                    edge.transition = f64::from(tr_v);
+                }
+                delta.record(r, false);
+            }
+        }
 
-        if be.is_identity() {
+        if recipe.burn_edges.is_some_and(|b| b.is_identity()) {
             recipe.burn_edges = None;
         }
     }) {
@@ -2354,7 +4471,7 @@ fn show_tab_detail(
         delta.commit = true;
     }
 
-    // 8. GrainFull (4 Styles: Fine / Soft / Harsh / Film + Amount, Granularity, Hardness)
+    // 7. GrainFull (4 Styles: Fine / Soft / Harsh / Film + Amount, Granularity, Hardness)
     let gr_mod = recipe.grain_full().is_some_and(|g| !g.is_default());
     if widgets::collapsible_section_reset(ui, p, "adv-det-grain", "Film Grain", false, gr_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
@@ -2548,6 +4665,9 @@ pub(crate) fn show_easy_mode_6(
     ui.add_space(4.0);
 
     for section in EasySection::ALL {
+        if section == EasySection::Color && st.extra.is_monochrome_sensor {
+            continue;
+        }
         let in_use = easy_section_in_use(section, recipe, &st.extra.portrait_sliders);
         let is_hidden = st.hidden_easy_sections.contains(&section);
         if is_hidden && !in_use {
@@ -2597,9 +4717,15 @@ pub(crate) fn show_easy_mode_6(
                         if r.changed { recipe.exposure.get_or_insert_with(Exposure::default).contrast = f64::from(con); }
                         delta.record(r, false);
 
-                        let mut hl = recipe.high_dynamic_range.map_or(0.0, |h| h.highlights) as f32;
+                        // Negated Highlights binding: UI -100 (left) = recover/darken (+100 recipe), UI +100 (right) = brighten (-100 recipe)
+                        let mut hl = ui_highlights_from_recipe(
+                            recipe.high_dynamic_range.map_or(0.0, |h| h.highlights),
+                        );
                         let r = widgets::precision_slider(ui, p, "e6-hl", "Highlights", &mut hl, -100.0..=100.0, 0.0, 0, "");
-                        if r.changed { recipe.high_dynamic_range.get_or_insert_with(HighDynamicRange::default).highlights = f64::from(hl); }
+                        if r.changed {
+                            recipe.high_dynamic_range.get_or_insert_with(HighDynamicRange::default).highlights =
+                                recipe_highlights_from_ui(hl);
+                        }
                         delta.record(r, false);
 
                         let mut sh = recipe.high_dynamic_range.map_or(0.0, |h| h.shadows) as f32;
@@ -2608,20 +4734,78 @@ pub(crate) fn show_easy_mode_6(
                         delta.record(r, false);
                     }
                     EasySection::Color => {
-                        if compact_pill(ui, p, Some(Icon::Sparkles), "Auto WB", false).clicked() {
-                            out.actions.push(Action::AutoWhiteBalance);
-                        }
-                        let mut temp = recipe.white_balance.and_then(|w| w.temperature).unwrap_or(6500.0) as f32;
-                        let r = widgets::edit_slider_v2(
-                            ui, p, "e6-temp", "Warmth", &mut temp, 2000.0..=50000.0, 6500.0, 0, " K", SliderGradient::Kelvin, SliderScale::Mired,
-                        );
-                        if r.changed { recipe.white_balance.get_or_insert_with(WhiteBalance::default).temperature = Some(f64::from(temp)); }
-                        delta.record(r, true);
+                        let (as_shot_k, as_shot_tint) = st.extra.as_shot_wb.unwrap_or((6500.0, 0.0));
+                        let as_shot_k_f32 = (as_shot_k as f32).clamp(2000.0, 15000.0);
+                        let as_shot_tint_f32 = (as_shot_tint as f32).clamp(-150.0, 150.0);
+                        let wb_modified = recipe.white_balance.is_some_and(|w| !w.is_identity());
 
-                        let mut tint = recipe.white_balance.and_then(|w| w.tint).unwrap_or(0.0) as f32;
-                        let r = widgets::precision_slider_gradient(ui, p, "e6-tint", "Tint", &mut tint, -150.0..=150.0, 0.0, 0, "", SliderGradient::Tint);
-                        if r.changed { recipe.white_balance.get_or_insert_with(WhiteBalance::default).tint = Some(f64::from(tint)); }
-                        delta.record(r, true);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            if compact_pill(ui, p, Some(Icon::Sparkles), "Auto WB", false).clicked() {
+                                out.actions.push(Action::AutoWhiteBalance);
+                            }
+                            if wb_modified && compact_pill(ui, p, None, "As Shot", false).clicked() {
+                                recipe.white_balance = None;
+                                delta.commit = true;
+                            }
+                        });
+
+                        let mut temp = recipe
+                            .white_balance
+                            .and_then(|w| w.temperature)
+                            .map_or(as_shot_k_f32, |k| (k as f32).clamp(2000.0, 15000.0));
+                        let r_temp = widgets::edit_slider_v2(
+                            ui,
+                            p,
+                            "e6-temp",
+                            "Warmth",
+                            &mut temp,
+                            2000.0..=15000.0,
+                            as_shot_k_f32,
+                            0,
+                            " K",
+                            SliderGradient::Kelvin,
+                            SliderScale::Mired,
+                        );
+                        if r_temp.changed {
+                            if (temp - as_shot_k_f32).abs() < 0.5
+                                && recipe.white_balance.and_then(|w| w.tint).is_none()
+                            {
+                                recipe.white_balance = None;
+                            } else {
+                                recipe.white_balance.get_or_insert_with(WhiteBalance::default).temperature =
+                                    Some(f64::from(temp));
+                            }
+                        }
+                        delta.record(r_temp, true);
+
+                        let mut tint = recipe
+                            .white_balance
+                            .and_then(|w| w.tint)
+                            .map_or(as_shot_tint_f32, |t| (t as f32).clamp(-150.0, 150.0));
+                        let r_tint = widgets::precision_slider_gradient(
+                            ui,
+                            p,
+                            "e6-tint",
+                            "Tint",
+                            &mut tint,
+                            -150.0..=150.0,
+                            as_shot_tint_f32,
+                            0,
+                            "",
+                            SliderGradient::Tint,
+                        );
+                        if r_tint.changed {
+                            if (tint - as_shot_tint_f32).abs() < 0.25
+                                && recipe.white_balance.and_then(|w| w.temperature).is_none()
+                            {
+                                recipe.white_balance = None;
+                            } else {
+                                recipe.white_balance.get_or_insert_with(WhiteBalance::default).tint =
+                                    Some(f64::from(tint));
+                            }
+                        }
+                        delta.record(r_tint, true);
 
                         let mut sat = recipe.exposure.map_or(0.0, |e| e.saturation) as f32;
                         let r = widgets::precision_slider(ui, p, "e6-sat", "Saturation", &mut sat, -100.0..=100.0, 0.0, 0, "");
@@ -2684,6 +4868,7 @@ pub(crate) fn show_easy_mode_6(
                                 let next = if crop_on { OverlayTool::None } else { OverlayTool::Crop };
                                 st.overlay_tool = next;
                                 out.actions.push(Action::SetOverlayTool(next));
+                                out.actions.push(Action::SetCropEditing(next == OverlayTool::Crop));
                             }
                             if compact_pill(ui, p, Some(Icon::Sparkles), "Auto", false).clicked() {
                                 out.actions.push(Action::AutoStraighten);
@@ -2784,7 +4969,7 @@ pub fn show_multi_selection_inspector(ui: &mut Ui, st: &mut WindowUi, f: &Frame<
         &[]
     };
 
-    // 1. Fanned 3-Thumbnail Stack (-6°, 0°, +6°)
+    // 1. Fanned 3-Thumbnail Stack (-4°, 0°, +4° with live textures)
     paint_fanned_thumbnail_stack(ui, p, items, f);
     ui.add_space(6.0);
 
@@ -2818,10 +5003,8 @@ pub fn show_multi_selection_inspector(ui: &mut Ui, st: &mut WindowUi, f: &Frame<
             MediaKind::Sidecar => {}
         }
         let s = it.rating.unwrap_or(0);
-        if s > 0 {
-            min_stars = Some(min_stars.map_or(s, |m| m.min(s)));
-            max_stars = Some(max_stars.map_or(s, |m| m.max(s)));
-        }
+        min_stars = Some(min_stars.map_or(s, |m| m.min(s)));
+        max_stars = Some(max_stars.map_or(s, |m| m.max(s)));
         if idx == 0 {
             first_rating = Some(s);
         } else if first_rating != Some(s) {
@@ -2860,15 +5043,27 @@ pub fn show_multi_selection_inspector(ui: &mut Ui, st: &mut WindowUi, f: &Frame<
 
     ui.add_space(8.0);
 
-    // 2. Rating & Tri-State Color Label Picker (dashed ring when mixed!)
+    // 2. Rating (0★ clear button + star bar + mixed indicator) & Tri-State Color Label Picker
     let uniform_stars = if all_same_rating { first_rating.unwrap_or(0) } else { 0 };
-    if let Some(new_r) = widgets::star_rating_bar(ui, p, uniform_stars, 15.0) {
-        out.actions.push(Action::SetRating(new_r));
-    }
-    if !all_same_rating
-        && let (Some(lo), Some(hi)) = (min_stars, max_stars)
-    {
-        ui.label(RichText::new(format!("Mixed ratings: {lo}–{hi}★")).size(10.5).color(p.tertiary));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let zero_active = all_same_rating && uniform_stars == 0 && !items.is_empty();
+        if compact_pill(ui, p, None, "0★", zero_active)
+            .on_hover_text("Clear rating on all selected items")
+            .clicked()
+        {
+            out.actions.push(Action::SetRating(0));
+        }
+        if let Some(new_r) = widgets::star_rating_bar(ui, p, uniform_stars, 15.0) {
+            out.actions.push(Action::SetRating(new_r));
+        }
+    });
+    if !all_same_rating && !items.is_empty() {
+        let range_label = match (min_stars, max_stars) {
+            (Some(lo), Some(hi)) if lo != hi => format!("Mixed ratings ({lo}–{hi}★)"),
+            _ => "Mixed ratings".to_owned(),
+        };
+        ui.label(RichText::new(range_label).size(10.5).color(p.tertiary));
     }
 
     ui.add_space(6.0);
@@ -2880,52 +5075,55 @@ pub fn show_multi_selection_inspector(ui: &mut Ui, st: &mut WindowUi, f: &Frame<
     ui.add_space(8.0);
 
     // 3. Shared (solid) vs Partial (n/m outlined — click applies to all!) Batch Tag Chips
+    //    STRICT INVARIANT: Uses `st.extra.multi_tag_counts` (never `f.sidebar_data.tags`).
     widgets::collapsible_section(ui, p, "multi-tags-sec", "Batch Tags", true, None, |ui| {
         let total = f.selected_count.max(items.len()).max(1);
-        let mut tag_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for t in f.selected_tags {
-            *tag_counts.entry(t.as_str()).or_insert(0) += 1;
-        }
-        // Also surface library tags with partial counts when present in sidebar_data
-        if !f.selected_tags.is_empty() {
+        let resolved_counts: Vec<(&str, usize)> = if !st.extra.multi_tag_counts.is_empty() {
+            st.extra
+                .multi_tag_counts
+                .iter()
+                .filter(|(t, c)| *c > 0 && !t.trim().is_empty())
+                .map(|(t, c)| (t.as_str(), *c))
+                .collect()
+        } else {
+            let mut fallback: BTreeMap<&str, usize> = BTreeMap::new();
+            for t in f.selected_tags {
+                if !t.trim().is_empty() {
+                    *fallback.entry(t.as_str()).or_insert(0) += 1;
+                }
+            }
+            fallback.into_iter().collect()
+        };
+
+        let shared_tags: Vec<(&str, usize)> = resolved_counts
+            .iter()
+            .copied()
+            .filter(|&(_, cnt)| cnt >= total)
+            .collect();
+        let partial_tags: Vec<(&str, usize)> = resolved_counts
+            .iter()
+            .copied()
+            .filter(|&(_, cnt)| cnt > 0 && cnt < total)
+            .collect();
+
+        if !shared_tags.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                for (tag, cnt) in &tag_counts {
-                    let is_shared = *cnt >= total || tag_counts.len() == f.selected_tags.len();
-                    if is_shared {
-                        if widgets::filter_chip(ui, p, tag) {
-                            out.actions.push(Action::RemoveTag((*tag).to_owned()));
-                        }
-                    } else {
-                        let lbl = format!("{tag} ({cnt}/{total})");
-                        if compact_pill(ui, p, None, &lbl, false)
-                            .on_hover_text("Click to apply tag to all selected items")
-                            .clicked()
-                        {
-                            out.actions.push(Action::AddTag((*tag).to_owned()));
-                        }
+                for (tag, _) in shared_tags {
+                    if widgets::filter_chip(ui, p, tag) {
+                        out.actions.push(Action::RemoveTag(tag.to_owned()));
                     }
                 }
             });
             ui.add_space(4.0);
         }
 
-        // Partial tags from sidebar_data not yet on all selected items
-        let partial_candidates: Vec<(&str, usize)> = f
-            .sidebar_data
-            .tags
-            .iter()
-            .filter(|(t, c)| *c > 0 && *c < total && !f.selected_tags.iter().any(|s| s == t))
-            .take(4)
-            .map(|(t, c)| (t.as_str(), *c))
-            .collect();
-        if !partial_candidates.is_empty() {
+        if !partial_tags.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for (tag, cnt) in partial_candidates {
-                    let lbl = format!("{tag} {cnt}/{total}");
-                    let resp = outlined_partial_tag_chip(ui, p, &lbl);
-                    if resp.clicked() {
+                for (tag, cnt) in partial_tags {
+                    let lbl = format!("{tag} ({cnt}/{total})");
+                    if outlined_partial_tag_chip(ui, p, &lbl).clicked() {
                         out.actions.push(Action::AddTag(tag.to_owned()));
                     }
                 }
@@ -2950,41 +5148,78 @@ pub fn show_multi_selection_inspector(ui: &mut Ui, st: &mut WindowUi, f: &Frame<
         });
     });
 
-    // 4. Min–Max Capture / EXIF Summary & Camera List
+    // 4. Min–Max Capture / EXIF Summary & Camera List (`st.extra.multi_exif_summary` preferred)
     widgets::collapsible_section(ui, p, "multi-exif-range-sec", "Summary & Ranges", true, None, |ui| {
         egui::Grid::new("multi-exif-range-grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-            if !cameras.is_empty() {
-                let cam_list: Vec<&str> = cameras.iter().map(String::as_str).collect();
-                ui.label(RichText::new("Cameras").size(11.0).color(p.secondary));
-                ui.add(egui::Label::new(RichText::new(cam_list.join(", ")).size(11.0).color(p.text)).wrap());
+            let row = |ui: &mut Ui, key: &str, val: &str, mono: bool| {
+                ui.label(RichText::new(key).size(11.0).color(p.secondary));
+                let rt = if mono {
+                    RichText::new(val).font(FontId::new(11.0, FontFamily::Monospace)).color(p.text)
+                } else {
+                    RichText::new(val).size(11.0).color(p.text)
+                };
+                ui.add(egui::Label::new(rt).wrap());
                 ui.end_row();
-            }
-            if let (Some(lo), Some(hi)) = (min_date, max_date) {
-                let d0 = crate::chrome::format_day((lo / 86_400.0).floor() as i32);
-                let d1 = crate::chrome::format_day((hi / 86_400.0).floor() as i32);
-                let range_s = if d0 == d1 { d0 } else { format!("{d0} – {d1}") };
-                ui.label(RichText::new("Date").size(11.0).color(p.secondary));
-                ui.label(RichText::new(range_s).font(FontId::new(11.0, FontFamily::Monospace)).color(p.text));
-                ui.end_row();
-            }
-            if let Some(ex) = f.selected_exif {
-                if let Some(iso) = ex.iso {
-                    ui.label(RichText::new("ISO").size(11.0).color(p.secondary));
-                    ui.label(RichText::new(format!("ISO {iso}")).font(FontId::new(11.0, FontFamily::Monospace)).color(p.text));
-                    ui.end_row();
+            };
+
+            if let Some(ref summary) = st.extra.multi_exif_summary {
+                if let Some(dr) = summary.date_range.as_ref().filter(|s| !s.is_empty()) {
+                    row(ui, "Date", dr, true);
+                } else if let (Some(lo), Some(hi)) = (min_date, max_date) {
+                    let d0 = crate::chrome::format_day((lo / 86_400.0).floor() as i32);
+                    let d1 = crate::chrome::format_day((hi / 86_400.0).floor() as i32);
+                    let range_s = if d0 == d1 { d0 } else { format!("{d0} – {d1}") };
+                    row(ui, "Date", &range_s, true);
                 }
-                if let Some(ap) = ex.f_number {
-                    ui.label(RichText::new("Aperture").size(11.0).color(p.secondary));
-                    ui.label(RichText::new(format!("f/{ap:.1}")).font(FontId::new(11.0, FontFamily::Monospace)).color(p.text));
-                    ui.end_row();
+                if !summary.cameras.is_empty() {
+                    row(ui, "Cameras", &summary.cameras.join(", "), false);
+                } else if !cameras.is_empty() {
+                    let cam_list: Vec<&str> = cameras.iter().map(String::as_str).collect();
+                    row(ui, "Cameras", &cam_list.join(", "), false);
                 }
-                if let Some(sh) = ex.exposure_time_seconds
-                    && sh > 0.0
-                {
-                    let s_txt = if sh < 1.0 { format!("1/{:.0} s", (1.0 / sh).round()) } else { format!("{sh:.1} s") };
-                    ui.label(RichText::new("Shutter").size(11.0).color(p.secondary));
-                    ui.label(RichText::new(s_txt).font(FontId::new(11.0, FontFamily::Monospace)).color(p.text));
-                    ui.end_row();
+                if !summary.lenses.is_empty() {
+                    row(ui, "Lenses", &summary.lenses.join(", "), false);
+                }
+                if let Some(focal) = summary.focal_range.as_ref().filter(|s| !s.is_empty()) {
+                    row(ui, "Focal Length", focal, true);
+                }
+                if let Some(ap) = summary.aperture_range.as_ref().filter(|s| !s.is_empty()) {
+                    row(ui, "Aperture", ap, true);
+                }
+                if let Some(sh) = summary.shutter_range.as_ref().filter(|s| !s.is_empty()) {
+                    row(ui, "Shutter", sh, true);
+                }
+                if let Some(iso) = summary.iso_range.as_ref().filter(|s| !s.is_empty()) {
+                    row(ui, "ISO", iso, true);
+                }
+            } else {
+                if !cameras.is_empty() {
+                    let cam_list: Vec<&str> = cameras.iter().map(String::as_str).collect();
+                    row(ui, "Cameras", &cam_list.join(", "), false);
+                }
+                if let (Some(lo), Some(hi)) = (min_date, max_date) {
+                    let d0 = crate::chrome::format_day((lo / 86_400.0).floor() as i32);
+                    let d1 = crate::chrome::format_day((hi / 86_400.0).floor() as i32);
+                    let range_s = if d0 == d1 { d0 } else { format!("{d0} – {d1}") };
+                    row(ui, "Date", &range_s, true);
+                }
+                if let Some(ex) = f.selected_exif {
+                    if let Some(iso) = ex.iso {
+                        row(ui, "ISO", &format!("ISO {iso}"), true);
+                    }
+                    if let Some(ap) = ex.f_number {
+                        row(ui, "Aperture", &format!("f/{ap:.1}"), true);
+                    }
+                    if let Some(sh) = ex.exposure_time_seconds
+                        && sh > 0.0
+                    {
+                        let s_txt = if sh < 1.0 {
+                            format!("1/{:.0} s", (1.0 / sh).round())
+                        } else {
+                            format!("{sh:.1} s")
+                        };
+                        row(ui, "Shutter", &s_txt, true);
+                    }
                 }
             }
         });
@@ -2992,7 +5227,18 @@ pub fn show_multi_selection_inspector(ui: &mut Ui, st: &mut WindowUi, f: &Frame<
 
     ui.add_space(6.0);
 
-    // 5. Sync Edits to Selected, Selective Paste, Reject / Bin, Add to Album
+    // 5. Sync Edits to Selected, Selective Paste, Reject (with Mixed state) / Bin, Add to Album
+    let total_items = items.len().max(f.selected_count);
+    let reject_mixed = rejected_n > 0 && rejected_n < items.len();
+    let all_rejected = !items.is_empty() && rejected_n == items.len();
+    let reject_lbl = if reject_mixed {
+        format!("Reject ({rejected_n}/{total_items})")
+    } else if all_rejected {
+        "Rejected".to_owned()
+    } else {
+        "Reject".to_owned()
+    };
+
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
         if compact_pill(ui, p, Some(Icon::Sliders), "Sync Edits to Selected", true).clicked() {
@@ -3001,7 +5247,13 @@ pub fn show_multi_selection_inspector(ui: &mut Ui, st: &mut WindowUi, f: &Frame<
         if compact_pill(ui, p, Some(Icon::Paste), "Selective Paste…", false).clicked() {
             st.paste_sheet.open = true;
         }
-        if compact_pill(ui, p, Some(Icon::Reject), "Reject", rejected_n > 0).clicked() {
+        let rej_btn = compact_pill(ui, p, Some(Icon::Reject), &reject_lbl, all_rejected || reject_mixed);
+        let rej_btn = if reject_mixed {
+            rej_btn.on_hover_text("Mixed reject state across selection — click to toggle")
+        } else {
+            rej_btn
+        };
+        if rej_btn.clicked() {
             out.actions.push(Action::ToggleReject);
         }
         let bin_lbl = if binned_n == items.len() && !items.is_empty() { "Restore" } else { "Bin" };
@@ -3039,13 +5291,13 @@ fn paint_fanned_thumbnail_stack(ui: &mut Ui, p: &Palette, items: &[SessionItem],
     }
     let painter = ui.painter();
     let center = rect.center();
-    let card_w = 78.0f32;
-    let card_h = 58.0f32;
+    let card_w = 80.0f32;
+    let card_h = 60.0f32;
 
-    // Back-to-front: -6° (item 2), +6° (item 1), 0° (item 0)
+    // Back-to-front staggered cards: -4° (item 2), +4° (item 1), 0° (item 0)
     let cards: [(usize, f32, Vec2); 3] = [
-        (2, -6.0f32.to_radians(), Vec2::new(-14.0, 2.0)),
-        (1, 6.0f32.to_radians(), Vec2::new(14.0, 2.0)),
+        (2, -4.0f32.to_radians(), Vec2::new(-16.0, 2.5)),
+        (1, 4.0f32.to_radians(), Vec2::new(16.0, 2.5)),
         (0, 0.0, Vec2::ZERO),
     ];
 
@@ -3062,7 +5314,7 @@ fn paint_fanned_thumbnail_stack(ui: &mut Ui, p: &Palette, items: &[SessionItem],
             Pos2::new(c.x + dx * cos_a - dy * sin_a, c.y + dx * sin_a + dy * cos_a + shift_y)
         };
 
-        // Soft shadow polygon
+        // Soft drop shadow polygon
         let shadow_pts: Vec<Pos2> = corners.iter().map(|&(dx, dy)| rot(dx, dy, 3.0)).collect();
         painter.add(Shape::convex_polygon(
             shadow_pts,
@@ -3072,24 +5324,63 @@ fn paint_fanned_thumbnail_stack(ui: &mut Ui, p: &Palette, items: &[SessionItem],
 
         let fill = if p.dark { Color32::from_rgb(0x28, 0x28, 0x2d) } else { Color32::from_rgb(0xe8, 0xe8, 0xee) };
         let card_pts: Vec<Pos2> = corners.iter().map(|&(dx, dy)| rot(dx, dy, 0.0)).collect();
-        painter.add(Shape::convex_polygon(card_pts, fill, Stroke::new(1.0, p.pill_stroke)));
+        painter.add(Shape::convex_polygon(card_pts.clone(), fill, Stroke::NONE));
 
-        // For the front 0° card, render actual thumbnail texture when loaded!
-        if item_idx == 0
-            && let Some(item) = items.first()
+        // Render rotated thumbnail texture on ALL fanned cards when available in `f.filmstrip_thumbs`
+        if let Some(item) = items.get(item_idx)
             && let Some(&tex) = f.filmstrip_thumbs.get(&item.key)
         {
-            let img_rect = Rect::from_center_size(c, Vec2::new(card_w - 4.0, card_h - 4.0));
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            painter.add(Shape::Rect(
-                RectShape::filled(img_rect, CornerRadius::same(3), Color32::WHITE).with_texture(tex, uv),
-            ));
+            let ihw = (card_w - 4.0) * 0.5;
+            let ihh = (card_h - 4.0) * 0.5;
+            let card_aspect = (card_w - 4.0) / (card_h - 4.0);
+            let (u0, v0, u1, v1) = if let Some(&[tw, th]) = f.filmstrip_thumb_sizes.get(&item.key)
+                && tw > 0
+                && th > 0
+            {
+                let tex_aspect = tw as f32 / th as f32;
+                if tex_aspect > card_aspect {
+                    let frac = card_aspect / tex_aspect;
+                    let pad = (1.0 - frac) * 0.5;
+                    (pad, 0.0, 1.0 - pad, 1.0)
+                } else {
+                    let frac = tex_aspect / card_aspect;
+                    let pad = (1.0 - frac) * 0.5;
+                    (0.0, pad, 1.0, 1.0 - pad)
+                }
+            } else {
+                (0.0, 0.0, 1.0, 1.0)
+            };
+
+            let mut mesh = Mesh::with_texture(tex);
+            let inner = [
+                ((-ihw, -ihh), Pos2::new(u0, v0)),
+                ((ihw, -ihh), Pos2::new(u1, v0)),
+                ((ihw, ihh), Pos2::new(u1, v1)),
+                ((-ihw, ihh), Pos2::new(u0, v1)),
+            ];
+            for &((dx, dy), uv) in &inner {
+                mesh.vertices.push(Vertex { pos: rot(dx, dy, 0.0), uv, color: Color32::WHITE });
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(Shape::mesh(mesh));
         }
+
+        // Crisp card frame border above thumbnail
+        painter.add(Shape::convex_polygon(
+            card_pts,
+            Color32::TRANSPARENT,
+            Stroke::new(1.0, p.pill_stroke),
+        ));
     }
 
     // Count pill badge at bottom-right of front card
     let badge_text = format!("{}", f.selected_count.max(items.len()));
-    let badge_rect = Rect::from_center_size(Pos2::new(center.x + card_w * 0.45, center.y + card_h * 0.42), Vec2::new(26.0, 18.0));
+    let badge_w = (18.0 + (badge_text.len().saturating_sub(1) as f32) * 6.0).max(26.0);
+    let badge_rect = Rect::from_center_size(
+        Pos2::new(center.x + card_w * 0.45, center.y + card_h * 0.42),
+        Vec2::new(badge_w, 18.0),
+    );
     painter.rect_filled(badge_rect, CornerRadius::same(9), p.accent);
     painter.text(
         badge_rect.center(),

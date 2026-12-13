@@ -3979,6 +3979,7 @@ impl App {
                 Action::TeamLeave => {
                     self.spawn_session_job(vec![(catalog::TEAM_LEAVE, vec![])]);
                 }
+                _ => {}
             }
         }
     }

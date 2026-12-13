@@ -64,7 +64,14 @@ pub enum SortMode {
     DateOldest,
     DateNewest,
     Filename,
+    Size,
     Rating,
+}
+
+impl SortMode {
+    pub const fn groups_by_day(self) -> bool {
+        matches!(self, Self::DateOldest | Self::DateNewest)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +220,40 @@ pub enum LevelsChannelChoice {
     Blue,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorBalanceTab {
+    Master,
+    #[default]
+    ThreeWay,
+    Shadows,
+    Midtones,
+    Highlights,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorEditorTab {
+    #[default]
+    Basic,
+    Advanced,
+    SkinTone,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BurnEdgesTab {
+    #[default]
+    All,
+    PerEdge,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaskPreviewMode {
+    #[default]
+    Off,
+    Red,
+    Green,
+    BlackAndWhite,
+}
+
 /// Active interactive on-canvas tool over the Viewer (`overlays.rs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlayTool {
@@ -229,21 +270,90 @@ pub enum OverlayTool {
     Clone,
     EyedropperWb,
     EyedropperColorRange,
+    EyedropperSkinTone,
 }
 
 /// Live viewer & grid visual diagnostic overlays (`P`, `W`, `11-Zone`, `\`, `100% Loupe`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiagnosticsState {
     pub focus_peaking: bool,
+    /// Focus peaking threshold/strength percentage (`5..=100`, default `50`).
+    pub focus_peaking_strength_pct: u8,
     pub clipping_warnings: bool,
-    /// Clicked Ansel Adams zone (`0..=10`) hatched on the viewer canvas.
+    /// Primary clicked Ansel Adams zone (`0..=10`) hatched on the viewer canvas.
     pub active_zone: Option<u8>,
+    /// Multi-zone bitmask (`bit z` for zone `0..=10`, supports multi-toggle & Shift-range).
+    pub active_zones_mask: u16,
     /// Hovered viewer luminance zone (`0..=10`) highlighted in the Inspector strip.
     pub hovered_zone: Option<u8>,
     /// `\` original thumbnail preview toggle in Grid.
     pub grid_show_original: bool,
     /// `100%` floating inspection loupe over the viewer.
     pub loupe_100: bool,
+}
+
+impl Default for DiagnosticsState {
+    fn default() -> Self {
+        Self {
+            focus_peaking: false,
+            focus_peaking_strength_pct: 50,
+            clipping_warnings: false,
+            active_zone: None,
+            active_zones_mask: 0,
+            hovered_zone: None,
+            grid_show_original: false,
+            loupe_100: false,
+        }
+    }
+}
+
+impl DiagnosticsState {
+    pub fn peaking_strength_f32(&self) -> f32 {
+        f32::from(self.focus_peaking_strength_pct.clamp(5, 100)) / 100.0
+    }
+
+    pub fn effective_zones_mask(&self) -> u16 {
+        let single = self.active_zone.map_or(0, |z| 1u16 << z.min(10));
+        (self.active_zones_mask | single) & 0x07FF
+    }
+
+    pub fn is_zone_active(&self, z: u8) -> bool {
+        z <= 10 && (self.effective_zones_mask() & (1u16 << z)) != 0
+    }
+
+    pub fn toggle_zone(&mut self, z: u8, shift_extend: bool) {
+        let z = z.min(10);
+        let mut mask = self.effective_zones_mask();
+        if shift_extend && let Some(anchor) = self.active_zone {
+            let lo = anchor.min(z);
+            let hi = anchor.max(z);
+            for k in lo..=hi {
+                mask |= 1u16 << k;
+            }
+            self.active_zone = Some(z);
+        } else {
+            let bit = 1u16 << z;
+            if (mask & bit) != 0 {
+                mask &= !bit;
+                if self.active_zone == Some(z) {
+                    self.active_zone = (0..=10u8).find(|&k| (mask & (1u16 << k)) != 0);
+                }
+            } else {
+                mask |= bit;
+                self.active_zone = Some(z);
+            }
+        }
+        self.active_zones_mask = mask & 0x07FF;
+        if self.active_zones_mask == 0 {
+            self.active_zone = None;
+        }
+    }
+
+    pub fn clear_zones(&mut self) {
+        self.active_zone = None;
+        self.active_zones_mask = 0;
+    }
 }
 
 // ---- Viewer, Filmstrip, Workspace Tree, Export, Settings -------------------------
@@ -532,6 +642,7 @@ pub struct SmartAlbumEditorState {
     pub editing_key: Option<i64>,
     pub name: String,
     pub predicate: SmartAlbumPredicate,
+    pub live_match_count: Option<usize>,
 }
 
 impl Default for SmartAlbumEditorState {
@@ -541,6 +652,7 @@ impl Default for SmartAlbumEditorState {
             editing_key: None,
             name: String::new(),
             predicate: SmartAlbumPredicate::all(std::iter::empty()),
+            live_match_count: None,
         }
     }
 }
@@ -600,13 +712,35 @@ pub struct DuplicatesSheetState {
     pub status: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureOneImportState {
     pub open: bool,
     pub catalog_path: Option<PathBuf>,
+    pub import_ratings: bool,
+    pub import_labels: bool,
+    pub import_albums: bool,
+    pub import_keywords: bool,
+    pub folder_mappings: Vec<(String, Option<PathBuf>)>,
     pub imported_items: usize,
     pub imported_recipes: usize,
     pub status: Option<String>,
+}
+
+impl Default for CaptureOneImportState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            catalog_path: None,
+            import_ratings: true,
+            import_labels: true,
+            import_albums: true,
+            import_keywords: true,
+            folder_mappings: Vec::new(),
+            imported_items: 0,
+            imported_recipes: 0,
+            status: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -624,6 +758,7 @@ pub struct ExportLutSheetState {
     pub open: bool,
     pub cube_size: u32,
     pub lumix_photo_style: bool,
+    pub log_domain: mirume_develop::LutDomain,
     pub title: String,
     pub destination: Option<PathBuf>,
     pub status: Option<String>,
@@ -635,6 +770,7 @@ impl Default for ExportLutSheetState {
             open: false,
             cube_size: 33,
             lumix_photo_style: false,
+            log_domain: mirume_develop::LutDomain::DisplaySrgb,
             title: "Mirume Look".to_owned(),
             destination: None,
             status: None,
@@ -674,6 +810,173 @@ pub struct ImmichSettingsUi {
     pub status: Option<String>,
 }
 
+/// All 28 individual tool groups selectable in Swift's `SelectivePasteSheet` (`⌥⌘V`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PasteToolGroup {
+    BaseCharacteristics = 0,
+    Crop = 1,
+    RotationFlip = 2,
+    Keystone = 3,
+    LensCorrection = 4,
+    WhiteBalance = 5,
+    Exposure = 6,
+    Hdr = 7,
+    AdaptiveTone = 8,
+    Levels = 9,
+    ToneCurve = 10,
+    Clarity = 11,
+    Dehaze = 12,
+    ColorBalance = 13,
+    ColorEditor = 14,
+    BlackAndWhite = 15,
+    Monochrome = 16,
+    FilmLuts = 17,
+    Vignette = 18,
+    BurnEdges = 19,
+    FilmGrain = 20,
+    Sharpening = 21,
+    NoiseReduction = 22,
+    Smoothing = 23,
+    Defringe = 24,
+    Moire = 25,
+    HighlightProtection = 26,
+    MaskLayers = 27,
+}
+
+impl PasteToolGroup {
+    pub const ALL_MASK: u32 = (1u32 << 28) - 1;
+
+    pub const ALL: [Self; 28] = [
+        Self::BaseCharacteristics,
+        Self::Crop,
+        Self::RotationFlip,
+        Self::Keystone,
+        Self::LensCorrection,
+        Self::WhiteBalance,
+        Self::Exposure,
+        Self::Hdr,
+        Self::AdaptiveTone,
+        Self::Levels,
+        Self::ToneCurve,
+        Self::Clarity,
+        Self::Dehaze,
+        Self::ColorBalance,
+        Self::ColorEditor,
+        Self::BlackAndWhite,
+        Self::Monochrome,
+        Self::FilmLuts,
+        Self::Vignette,
+        Self::BurnEdges,
+        Self::FilmGrain,
+        Self::Sharpening,
+        Self::NoiseReduction,
+        Self::Smoothing,
+        Self::Defringe,
+        Self::Moire,
+        Self::HighlightProtection,
+        Self::MaskLayers,
+    ];
+
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u8)
+    }
+
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::BaseCharacteristics => "Base",
+            Self::Crop | Self::RotationFlip | Self::Keystone | Self::LensCorrection => "Geometry & Optics",
+            Self::WhiteBalance
+            | Self::Exposure
+            | Self::Hdr
+            | Self::AdaptiveTone
+            | Self::Levels
+            | Self::ToneCurve
+            | Self::Clarity
+            | Self::Dehaze
+            | Self::HighlightProtection => "Tone & Presence",
+            Self::ColorBalance | Self::ColorEditor | Self::BlackAndWhite | Self::Monochrome | Self::FilmLuts => {
+                "Color & Looks"
+            }
+            Self::Vignette | Self::BurnEdges | Self::FilmGrain => "Effects",
+            Self::Sharpening | Self::NoiseReduction | Self::Smoothing | Self::Defringe | Self::Moire => "Detail",
+            Self::MaskLayers => "Local Adjustments",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BaseCharacteristics => "Base Characteristics",
+            Self::Crop => "Crop",
+            Self::RotationFlip => "Rotation & Flip",
+            Self::Keystone => "Keystone",
+            Self::LensCorrection => "Lens Correction",
+            Self::WhiteBalance => "White Balance",
+            Self::Exposure => "Exposure & Basic Tone",
+            Self::Hdr => "High Dynamic Range",
+            Self::AdaptiveTone => "Smart Tone & Lighting",
+            Self::Levels => "Levels",
+            Self::ToneCurve => "Tone Curve",
+            Self::Clarity => "Clarity & Structure",
+            Self::Dehaze => "Dehaze",
+            Self::ColorBalance => "3-Way Color Balance",
+            Self::ColorEditor => "Color Editor & Skin Tone",
+            Self::BlackAndWhite => "Black & White",
+            Self::Monochrome => "Monochrome & Split Tone",
+            Self::FilmLuts => "Film Simulations & 3D LUTs",
+            Self::Vignette => "Vignette",
+            Self::BurnEdges => "Burn Edges",
+            Self::FilmGrain => "Film Grain",
+            Self::Sharpening => "Sharpening",
+            Self::NoiseReduction => "Noise Reduction",
+            Self::Smoothing => "Skin & Surface Smoothing",
+            Self::Defringe => "Purple Defringe",
+            Self::Moire => "Moiré Reduction",
+            Self::HighlightProtection => "Highlight & Shadow Protection",
+            Self::MaskLayers => "Local Layers & Retouch",
+        }
+    }
+
+    pub fn is_modified_in(self, r: &EditRecipe) -> bool {
+        let n = r.normalized();
+        match self {
+            Self::BaseCharacteristics => n.base.is_some(),
+            Self::Crop => n.geometry.as_ref().is_some_and(|g| g.crop.is_some()),
+            Self::RotationFlip => n.geometry.as_ref().is_some_and(|g| {
+                g.angle.abs() > 1e-6 || g.quarter_turns != 0 || g.flip_horizontal || g.flip_vertical
+            }),
+            Self::Keystone => n.keystone.is_some(),
+            Self::LensCorrection => n.lens.is_some(),
+            Self::WhiteBalance => n.white_balance.is_some(),
+            Self::Exposure => n.exposure.is_some(),
+            Self::Hdr => n.high_dynamic_range.is_some(),
+            Self::AdaptiveTone => n.adaptive_tone.is_some(),
+            Self::Levels => n.levels.is_some(),
+            Self::ToneCurve => n.curves.is_some(),
+            Self::Clarity => n.clarity.is_some(),
+            Self::Dehaze => n.dehaze.is_some(),
+            Self::ColorBalance => n.color_balance.is_some(),
+            Self::ColorEditor => n.color_editor.is_some(),
+            Self::BlackAndWhite => n.black_and_white.is_some(),
+            Self::Monochrome => n.monochrome.is_some(),
+            Self::FilmLuts => n.luts.as_ref().is_some_and(|v| !v.is_empty()),
+            Self::Vignette => n.vignette.is_some() || n.vignette_geometry.is_some(),
+            Self::BurnEdges => n.burn_edges.is_some(),
+            Self::FilmGrain => n.grain.is_some() || n.grain_style.is_some(),
+            Self::Sharpening => n.sharpening.is_some(),
+            Self::NoiseReduction => n.noise_reduction.is_some(),
+            Self::Smoothing => n.smoothing.is_some(),
+            Self::Defringe => n.purple_fringe.is_some(),
+            Self::Moire => n.moire.is_some(),
+            Self::HighlightProtection => n.protection.is_some(),
+            Self::MaskLayers => {
+                n.mask_layers.as_ref().is_some_and(|v| !v.is_empty())
+                    || n.layers.as_ref().is_some_and(|v| !v.is_empty())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PasteEditsState {
     pub open: bool,
@@ -684,6 +987,10 @@ pub struct PasteEditsState {
     pub include_color_bw: bool,
     pub include_effects: bool,
     pub include_masks: bool,
+    /// When `true`, `apply_selective_paste` uses `tool_mask` (28-tool granularity).
+    pub use_tool_mask: bool,
+    pub tool_mask: u32,
+    pub modified_mask: u32,
 }
 
 impl Default for PasteEditsState {
@@ -697,6 +1004,73 @@ impl Default for PasteEditsState {
             include_color_bw: true,
             include_effects: true,
             include_masks: true,
+            use_tool_mask: false,
+            tool_mask: PasteToolGroup::ALL_MASK,
+            modified_mask: PasteToolGroup::ALL_MASK,
+        }
+    }
+}
+
+impl PasteEditsState {
+    pub fn from_copied_recipe(recipe: &EditRecipe) -> Self {
+        let mut modified = 0u32;
+        for g in PasteToolGroup::ALL {
+            if g.is_modified_in(recipe) {
+                modified |= g.bit();
+            }
+        }
+        Self {
+            open: true,
+            use_tool_mask: true,
+            tool_mask: modified,
+            modified_mask: modified,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_checked(&self, group: PasteToolGroup) -> bool {
+        if self.use_tool_mask {
+            (self.tool_mask & group.bit()) != 0
+        } else {
+            match group {
+                PasteToolGroup::WhiteBalance => self.include_wb,
+                PasteToolGroup::Exposure | PasteToolGroup::AdaptiveTone | PasteToolGroup::HighlightProtection => {
+                    self.include_tone
+                }
+                PasteToolGroup::Hdr => self.include_hdr,
+                PasteToolGroup::Clarity => self.include_clarity,
+                PasteToolGroup::Levels
+                | PasteToolGroup::ToneCurve
+                | PasteToolGroup::ColorBalance
+                | PasteToolGroup::ColorEditor
+                | PasteToolGroup::BlackAndWhite
+                | PasteToolGroup::Monochrome
+                | PasteToolGroup::FilmLuts => self.include_color_bw,
+                PasteToolGroup::Dehaze
+                | PasteToolGroup::Vignette
+                | PasteToolGroup::BurnEdges
+                | PasteToolGroup::FilmGrain => self.include_effects,
+                PasteToolGroup::MaskLayers => self.include_masks,
+                _ => false,
+            }
+        }
+    }
+
+    pub fn set_checked(&mut self, group: PasteToolGroup, on: bool) {
+        if !self.use_tool_mask {
+            let mut m = 0u32;
+            for g in PasteToolGroup::ALL {
+                if self.is_checked(g) {
+                    m |= g.bit();
+                }
+            }
+            self.tool_mask = m;
+            self.use_tool_mask = true;
+        }
+        if on {
+            self.tool_mask |= group.bit();
+        } else {
+            self.tool_mask &= !group.bit();
         }
     }
 }
@@ -800,6 +1174,46 @@ pub struct ReferenceLookUi {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilmLutNotesUi {
+    pub stock_summary: String,
+    pub push_pull_ev: String,
+    pub best_for: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MultiExifSummaryUi {
+    pub focal_range: Option<String>,
+    pub aperture_range: Option<String>,
+    pub shutter_range: Option<String>,
+    pub iso_range: Option<String>,
+    pub cameras: Vec<String>,
+    pub lenses: Vec<String>,
+    pub date_range: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamSharedRootUi {
+    pub id: String,
+    pub label: String,
+    pub local_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamPersonUi {
+    pub author: String,
+    pub active_scope: Option<String>,
+    pub online: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamReviewUi {
+    pub scope_key: String,
+    pub scope_label: String,
+    pub claimed_by: String,
+    pub claimed_by_self: bool,
+}
+
 /// Connected Virtual Copy rail role in the Grid (`Solo`, `Leading`, `Middle`, `Trailing`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CopyRailRole {
@@ -825,9 +1239,14 @@ pub struct WindowSnapshotExtra {
     pub foreign_xmp: Option<ForeignXmpBannerUi>,
     pub team_claim: Option<TeamClaimBannerUi>,
     pub film_luts: Vec<FilmLutUi>,
+    pub user_luts: Vec<FilmLutUi>,
+    pub pinned_luts: HashSet<String>,
+    pub film_lut_notes: HashMap<String, FilmLutNotesUi>,
     pub reference_looks: Vec<ReferenceLookUi>,
+    pub active_look_reference_name: Option<String>,
     pub portrait_sliders: PortraitSliders,
     pub has_faces: bool,
+    pub detected_face_count: usize,
     pub ai_busy_label: Option<String>,
     pub reduce_transparency: bool,
     pub reduce_motion: bool,
@@ -839,6 +1258,32 @@ pub struct WindowSnapshotExtra {
     pub copy_group_positions: HashMap<i64, CopyRailRole>,
     pub video_shuttle_rate: f32,
     pub can_put_back_trash: bool,
+    /// Laid-out `(day, start_frac, end_frac)` spans from `GridModel::day_spans()`.
+    pub day_spans: Vec<(i32, f32, f32)>,
+    /// Top inset (pts) of header/sub-bars above the scrollable grid tiles.
+    pub grid_top_inset: f32,
+    pub smart_album_counts: HashMap<i64, usize>,
+    pub offline_roots: HashSet<i64>,
+    pub scanning_roots: HashSet<i64>,
+    /// Camera As-Shot `(kelvin, tint)` for the active RAW item.
+    pub as_shot_wb: Option<(f64, f64)>,
+    pub is_raw_selected: bool,
+    pub is_monochrome_sensor: bool,
+    /// Exact fitted/zoomed photo canvas rect in logical points inside `viewer_area`.
+    pub viewer_image_rect: Option<egui::Rect>,
+    /// Live sRGB `[r, g, b]` (`0..=1`) + Ansel Adams zone (`0..=10`) under viewer cursor.
+    pub pointer_rgb_zone: Option<([f32; 3], u8)>,
+    /// Live edited thumbnail `(file_key, tex_id, [w, h])` for Navigator & Filmstrip.
+    pub edited_preview_tex: Option<(i64, egui::TextureId, [u32; 2])>,
+    /// Tag counts computed strictly over `selected_items` (never leaking global tags).
+    pub multi_tag_counts: Vec<(String, usize)>,
+    /// Aggregated EXIF ranges over `selected_items`.
+    pub multi_exif_summary: Option<MultiExifSummaryUi>,
+    pub team_shared_roots: Vec<TeamSharedRootUi>,
+    pub team_people: Vec<TeamPersonUi>,
+    pub team_reviews: Vec<TeamReviewUi>,
+    /// Active Team review claims keyed by scope string (e.g. `root:1`, `folder:1:Day1`, `album:3`).
+    pub team_scope_claims: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -923,9 +1368,14 @@ pub struct Settings {
     pub cap_60: bool,
     pub animate: bool,
     pub auto_check_updates: bool,
+    /// Opt-in sidecar rating/label write (`false` by default — CLAUDE.md Invariant 3).
     pub write_xmp_ratings: bool,
+    /// Opt-in sidecar `dc:subject` tag write (`false` by default).
+    pub write_xmp_tags: bool,
     pub write_xmp_edits: bool,
     pub read_foreign_xmp: bool,
+    /// Display-only automatic LOG LUT correction on detected LOG videos (`true` by default).
+    pub applies_log_correction: bool,
     pub liquid_glass_transparency: bool,
     pub rating_chime: bool,
     pub default_surround_bg: SurroundBg,
@@ -938,9 +1388,11 @@ impl Default for Settings {
             cap_60: false,
             animate: false,
             auto_check_updates: false,
-            write_xmp_ratings: true,
+            write_xmp_ratings: false,
+            write_xmp_tags: false,
             write_xmp_edits: false,
             read_foreign_xmp: true,
+            applies_log_correction: true,
             liquid_glass_transparency: true,
             rating_chime: true,
             default_surround_bg: SurroundBg::Dark,
@@ -962,13 +1414,23 @@ pub struct WindowUi {
     pub easy_customize_open: bool,
     pub curve_channel: CurveChannel,
     pub levels_channel: LevelsChannelChoice,
+    pub color_balance_tab: ColorBalanceTab,
+    pub color_editor_tab: ColorEditorTab,
+    pub burn_edges_tab: BurnEdgesTab,
+    pub mask_preview_mode: MaskPreviewMode,
     pub active_color_band_idx: usize,
+    pub crop_aspect_locked: bool,
+    pub crop_aspect_preset: Option<(u32, u32)>,
+    pub film_lut_search: String,
+    pub film_lut_category: String,
+    pub selected_face_idx: Option<usize>,
     pub overlay_tool: OverlayTool,
     pub brush_radius_norm: f32,
     pub brush_hardness: f32,
     pub brush_flow: f32,
     pub brush_erase: bool,
     pub diagnostics: DiagnosticsState,
+    pub focus_peaking_popover_open: bool,
     pub histogram_open: bool,
     pub navigator_open: bool,
     pub layers_open: bool,
@@ -987,13 +1449,19 @@ pub struct WindowUi {
     pub new_album_group_open: bool,
     pub new_album_group_name: String,
     pub renaming_album: Option<(i64, String)>,
+    pub renaming_album_group: Option<(i64, String)>,
     pub confirm_delete_album: Option<(i64, String)>,
+    pub confirm_remove_root: Option<(i64, String)>,
+    pub confirm_clear_cache: bool,
+    pub confirm_empty_bin: bool,
+    pub renaming_snapshot: Option<(String, String)>,
     pub new_snapshot_name: String,
     pub new_style_name: String,
     pub new_tag_text: String,
     pub notes_draft: String,
     pub notes_item_key: Option<i64>,
     pub notes_expanded: bool,
+    pub notes_preview_markdown: bool,
     pub note_popover_open: bool,
     pub search_focus_requested: bool,
     pub settings_open: bool,
@@ -1015,6 +1483,9 @@ pub struct WindowUi {
     pub paste_sheet: PasteEditsState,
     /// Active rubber-band marquee start point in Grid content space.
     pub grid_marquee_origin: Option<egui::Pos2>,
+    /// Active internal Grid drag payload (for dropping onto Sidebar Albums or dragging outside window to Finder).
+    pub grid_drag_paths: Vec<PathBuf>,
+    pub grid_drag_keys: Vec<i64>,
     /// Whether the filmstrip is pinned open as docked furniture (false = edge-peek on hover).
     pub filmstrip_pinned: bool,
     pub filmstrip_edge: FilmstripEdge,
@@ -1055,13 +1526,23 @@ impl Default for WindowUi {
             easy_customize_open: false,
             curve_channel: CurveChannel::Rgb,
             levels_channel: LevelsChannelChoice::Rgb,
+            color_balance_tab: ColorBalanceTab::ThreeWay,
+            color_editor_tab: ColorEditorTab::Basic,
+            burn_edges_tab: BurnEdgesTab::All,
+            mask_preview_mode: MaskPreviewMode::Off,
             active_color_band_idx: 0,
+            crop_aspect_locked: false,
+            crop_aspect_preset: None,
+            film_lut_search: String::new(),
+            film_lut_category: "All".to_owned(),
+            selected_face_idx: None,
             overlay_tool: OverlayTool::None,
             brush_radius_norm: 0.04,
             brush_hardness: 0.55,
             brush_flow: 0.80,
             brush_erase: false,
             diagnostics: DiagnosticsState::default(),
+            focus_peaking_popover_open: false,
             histogram_open: true,
             navigator_open: true,
             layers_open: false,
@@ -1080,13 +1561,19 @@ impl Default for WindowUi {
             new_album_group_open: false,
             new_album_group_name: String::new(),
             renaming_album: None,
+            renaming_album_group: None,
             confirm_delete_album: None,
+            confirm_remove_root: None,
+            confirm_clear_cache: false,
+            confirm_empty_bin: false,
+            renaming_snapshot: None,
             new_snapshot_name: String::new(),
             new_style_name: String::new(),
             new_tag_text: String::new(),
             notes_draft: String::new(),
             notes_item_key: None,
             notes_expanded: false,
+            notes_preview_markdown: false,
             note_popover_open: false,
             search_focus_requested: false,
             settings_open: false,
@@ -1107,6 +1594,8 @@ impl Default for WindowUi {
             activity_sheet: ActivitySheetState::default(),
             paste_sheet: PasteEditsState::default(),
             grid_marquee_origin: None,
+            grid_drag_paths: Vec::new(),
+            grid_drag_keys: Vec::new(),
             filmstrip_pinned: false,
             filmstrip_edge: FilmstripEdge::Left,
             filmstrip_left_width: 116.0,
@@ -1119,7 +1608,7 @@ impl Default for WindowUi {
             viewer_last_pointer: None,
             focus_mode: false,
             hovered_files: 0,
-            force_viewer: false,
+            force_viewer: bool::default(),
             animate_overlay: false,
             search: String::new(),
             notes: String::new(),
@@ -1409,6 +1898,65 @@ pub enum Action {
     TeamToggleClaim,
     TeamForceReadAgain,
     TeamLeave,
+    // ---- Extended Swift-Parity Actions (Wave B/C) ----
+    AddFolderToImport(Option<PathBuf>),
+    AddSingleFilesInPlace(Vec<PathBuf>),
+    RescanRoot(i64),
+    RelinkRoot(i64),
+    RemoveRoot(i64),
+    CancelScan,
+    RenameAlbumGroup { key: i64, name: String },
+    CloseProject,
+    EmptyBin,
+    AddItemsToAlbum { album_key: i64, item_keys: Vec<i64> },
+    OpenItemInNewTab(i64),
+    OpenItemInSplit(i64),
+    OpenItemInNewWindow(i64),
+    MoveTabToPaneAt {
+        tab_id: u64,
+        target_pane_id: u64,
+        /// `(axis, insert_first)` when splitting `target_pane_id` (`Left`/`Top` => `insert_first = true`).
+        split: Option<(WorkspaceSplitAxis, bool)>,
+        /// Target insertion index inside `target_pane_id`'s tab bar when reordering/moving without splitting.
+        index: Option<usize>,
+    },
+    GridTopInset(f32),
+    SetCropEditing(bool),
+    PickSkinToneAt(NormalizedPoint),
+    DetectFacesNow,
+    TogglePinLut(String),
+    PickExportLutDestination,
+    RunExportLutWithDomain {
+        cube_size: u32,
+        lumix_photo_style: bool,
+        log_domain: mirume_develop::LutDomain,
+        title: String,
+        destination: PathBuf,
+    },
+    DropLookMatchReferenceImage(PathBuf),
+    PasteLookMatchReferenceImage,
+    UseSelectedAsLookMatchReference,
+    ReorderMaskLayer { from: usize, to: usize },
+    UpdateSnapshot(String),
+    RenameSnapshot { id: String, name: String },
+    CreateSnapshotFromHistory { index: usize, name: String },
+    SaveNoteForItem { item_key: i64, text: String },
+    PickImmichEditsRoot,
+    PickCaptureOneFolderMapping { index: usize },
+    RunCaptureOneImportWithOptions {
+        catalog_path: PathBuf,
+        import_ratings: bool,
+        import_labels: bool,
+        import_albums: bool,
+        import_keywords: bool,
+        folder_mappings: Vec<(String, PathBuf)>,
+    },
+    SetDuplicateKeeper { group_idx: usize, key: i64 },
+    RemoveDuplicatesFromLibrary(Vec<i64>),
+    TeamLocateSharedRoot(String),
+    TeamSetAuthor(String),
+    TeamStartReview(String),
+    TeamEndReview(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]

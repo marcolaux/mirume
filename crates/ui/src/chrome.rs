@@ -49,6 +49,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     let mut out = Output::default();
     let p = f.palette;
     let window_rect = ui.max_rect();
+    let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
+    crate::theme::set_liquid_glass_active(ui.ctx(), glass_active);
 
     // Borderless Swift-exact layout with silky 120 Hz slide animations (0% idle CPU):
     // - Sidebar glides edge-to-edge on the left (owning top-left traffic lights + `+` + toggle).
@@ -157,26 +159,42 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     // Floating corner chrome buttons cross-fade smoothly when Sidebar / Inspector close (Swift parity).
     if !st.focus_mode {
         if sidebar_t < 0.98 {
-            paint_floating_leading_chrome(ui.ctx(), window_rect, viewer_touches_top, 1.0 - sidebar_t, &f, &mut out);
+            paint_floating_leading_chrome(
+                ui.ctx(),
+                window_rect,
+                viewer_touches_top,
+                glass_active,
+                1.0 - sidebar_t,
+                &f,
+                &mut out,
+            );
         }
         if inspector_t < 0.98 {
-            paint_floating_trailing_chrome(ui.ctx(), window_rect, viewer_touches_top, 1.0 - inspector_t, &f, &mut out);
+            paint_floating_trailing_chrome(
+                ui.ctx(),
+                window_rect,
+                viewer_touches_top,
+                glass_active,
+                1.0 - inspector_t,
+                &f,
+                &mut out,
+            );
         }
     }
 
     // Focus Mode right-edge 16 pt 180 ms Edge-Peek Inspector overlay (`⇧F`).
     update_focus_inspector_peek(ui.ctx(), window_rect, st, &f, &mut out);
 
-    // Compact floating progress pill at bottom-left ONLY while scanning / generating thumbnails.
+    // Flat `.bar` scan status / progress bar while scanning or generating thumbnails.
     if let Some(progress) = f.progress
         && !f.roots.is_empty()
     {
         let bottom_offset = if f.viewing && f.selected_item.is_some() {
             viewer_ui::VIEWER_HUD_HEIGHT + 12.0
         } else {
-            12.0
+            0.0
         };
-        paint_floating_progress_pill(ui.ctx(), progress_anchor_rect, bottom_offset, progress, &f, &mut out);
+        paint_floating_progress_pill(ui.ctx(), progress_anchor_rect, bottom_offset, progress, st, &f, &mut out);
     }
 
     viewer_ui::note_popover(ui.ctx(), st, &f, &mut out);
@@ -199,18 +217,19 @@ fn show_grid_column(
     out: &mut Output,
 ) -> Rect {
     let touches_top = area.min.y <= 1.0 && !st.focus_mode;
-    let header_lead = if touches_top && !st.sidebar { f.leading_inset.max(10.0) + 64.0 } else { 0.0 };
-    let header_trail = if touches_top && !st.inspector && !f.split_active { 38.0 } else { 0.0 };
-    if header_lead > 0.0 || header_trail > 0.0 {
-        let inset_area = Rect::from_min_max(
-            Pos2::new((area.min.x + header_lead).min(area.max.x), area.min.y),
-            Pos2::new((area.max.x - header_trail).max((area.min.x + header_lead + 40.0).min(area.max.x)), area.max.y),
-        );
-        let _ = grid_ui::show_grid_pane(ui, inset_area, st, f, out);
-        area
+    let touches_left = area.min.x <= 1.0;
+    let touches_right = (area.max.x - ui.ctx().content_rect().max.x).abs() <= 2.0;
+    let header_lead = if touches_top && touches_left && !st.sidebar {
+        f.leading_inset.max(10.0) + 64.0
     } else {
-        grid_ui::show_grid_pane(ui, area, st, f, out)
-    }
+        0.0
+    };
+    let header_trail = if touches_top && touches_right && !st.inspector {
+        38.0
+    } else {
+        0.0
+    };
+    grid_ui::show_grid_pane_with_insets(ui, area, header_lead, header_trail, st, f, out)
 }
 
 // ---- floating corner chrome & progress pill --------------------------------------
@@ -297,6 +316,7 @@ fn paint_floating_leading_chrome(
     ctx: &egui::Context,
     window_rect: Rect,
     glass: bool,
+    glass_active: bool,
     opacity: f32,
     f: &Frame<'_>,
     out: &mut Output,
@@ -304,8 +324,12 @@ fn paint_floating_leading_chrome(
     let is_light = f.surround_bg.is_light();
     let p = if glass { widgets::glass_ink_palette(f.palette, is_light) } else { *f.palette };
     let x = window_rect.min.x + f.leading_inset.max(10.0);
+    // Vertically centered at midY = 17 pt (matching macOS traffic lights).
     let y = window_rect.min.y + 17.0 - if glass { 13.0 } else { 11.0 };
-    let hit_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(if glass { 68.0 } else { 60.0 }, if glass { 26.0 } else { 22.0 }));
+    let hit_rect = Rect::from_min_size(
+        Pos2::new(x, y),
+        Vec2::new(if glass { 68.0 } else { 60.0 }, if glass { 26.0 } else { 22.0 }),
+    );
     let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| hit_rect.expand(4.0).contains(pos));
     let hover_t = ctx.animate_bool_with_time(egui::Id::unique("floating-leading-hover"), hovered, 0.14);
 
@@ -314,20 +338,36 @@ fn paint_floating_leading_chrome(
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
             ui.multiply_opacity(opacity.clamp(0.0, 1.0));
-            let frame = if glass { floating_glass_frame(hover_t, is_light) } else { egui::Frame::NONE };
+            let frame = if glass {
+                floating_glass_frame(glass_active, hover_t, is_light)
+            } else {
+                egui::Frame::NONE
+            };
             let inner = frame.show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if widgets::chrome_icon_button(ui, &p, Icon::Plus, false, &f.tr.t("cmd-library-add-folder"))
-                        .clicked()
-                    {
-                        out.actions.push(cmd(catalog::LIBRARY_ADD_FOLDER));
-                    }
+                    // Order matching Swift: [Sidebar] FIRST (just right of traffic lights), [+] SECOND.
                     if widgets::chrome_icon_button(ui, &p, Icon::Sidebar, false, &f.tr.t("toolbar-sidebar-tip"))
                         .clicked()
                     {
                         out.actions.push(cmd(catalog::VIEW_TOGGLE_SIDEBAR));
                     }
+                    let plus_btn =
+                        widgets::chrome_icon_button(ui, &p, Icon::Plus, false, &f.tr.t("cmd-library-add-folder"));
+                    egui::Popup::menu(&plus_btn)
+                        .id(ui.make_persistent_id("floating-leading-add-menu"))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(196.0);
+                            if ui.button("Add Folder in Place…").clicked() {
+                                out.actions.push(cmd(catalog::LIBRARY_ADD_FOLDER));
+                                ui.close();
+                            }
+                            if ui.button("Import from Card or Folder…").clicked() {
+                                out.actions.push(Action::AddFolderToImport(None));
+                                ui.close();
+                            }
+                        });
                 });
             });
             // Multi-button pill -> interactive_press MUST be 0.0!
@@ -350,6 +390,7 @@ fn paint_floating_trailing_chrome(
     ctx: &egui::Context,
     window_rect: Rect,
     glass: bool,
+    glass_active: bool,
     opacity: f32,
     f: &Frame<'_>,
     out: &mut Output,
@@ -369,7 +410,11 @@ fn paint_floating_trailing_chrome(
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
             ui.multiply_opacity(opacity.clamp(0.0, 1.0));
-            let frame = if glass { floating_glass_frame(hover_t, is_light) } else { egui::Frame::NONE };
+            let frame = if glass {
+                floating_glass_frame(glass_active, hover_t, is_light)
+            } else {
+                egui::Frame::NONE
+            };
             let mut pressed = false;
             let inner = frame.show(ui, |ui| {
                 let btn = widgets::chrome_icon_button(ui, &p, Icon::Inspector, false, &f.tr.t("toolbar-inspector-tip"));
@@ -394,22 +439,20 @@ fn paint_floating_trailing_chrome(
         });
 }
 
-fn floating_glass_frame(hover_t: f32, is_light: bool) -> egui::Frame {
-    let t = hover_t.clamp(0.0, 1.0);
-    let (fill, rim) = if is_light {
-        let bg_alpha = (188.0 + 34.0 * t).round() as u8;
-        let rim_alpha = (28.0 + 24.0 * t).round() as u8;
-        (Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, bg_alpha), Color32::from_black_alpha(rim_alpha))
+fn floating_glass_frame(glass_active: bool, hover_t: f32, is_light: bool) -> egui::Frame {
+    if glass_active {
+        egui::Frame::NONE
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .inner_margin(Margin::symmetric(4, 2))
     } else {
-        let bg_alpha = (176.0 + 38.0 * t).round() as u8;
-        let rim_alpha = (30.0 + 28.0 * t).round() as u8;
-        (Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, bg_alpha), Color32::from_white_alpha(rim_alpha))
-    };
-    egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0, rim))
-        .corner_radius(CornerRadius::same(13))
-        .inner_margin(Margin::symmetric(4, 2))
+        let (fill, rim) = crate::theme::solid_glass_fallback_colors(is_light, hover_t, 1.0);
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.0, rim))
+            .corner_radius(CornerRadius::same(13))
+            .inner_margin(Margin::symmetric(4, 2))
+    }
 }
 
 fn paint_floating_progress_pill(
@@ -417,44 +460,70 @@ fn paint_floating_progress_pill(
     content_rect: Rect,
     bottom_offset: f32,
     progress: &str,
+    st: &mut WindowUi,
     f: &Frame<'_>,
     out: &mut Output,
 ) {
     let p = f.palette;
-    let anchor_pos = Pos2::new(content_rect.min.x + 12.0, (content_rect.max.y - bottom_offset).max(content_rect.min.y + 40.0));
+    let is_strip = bottom_offset <= 0.5;
+    let bar_h = 28.0;
+    let pos = if is_strip {
+        Pos2::new(content_rect.min.x, (content_rect.max.y - bar_h).max(content_rect.min.y))
+    } else {
+        Pos2::new(
+            content_rect.min.x + 12.0,
+            (content_rect.max.y - bottom_offset - bar_h).max(content_rect.min.y + 40.0),
+        )
+    };
     egui::Area::new(egui::Id::unique("floating-progress-pill"))
         .order(Order::Foreground)
-        .pivot(Align2::LEFT_BOTTOM)
-        .fixed_pos(anchor_pos)
-        .interactable(false)
+        .fixed_pos(pos)
+        .interactable(true)
         .show(ctx, |ui| {
-            let fill = if p.dark {
-                Color32::from_rgba_unmultiplied(0x1e, 0x1e, 0x22, 224)
-            } else {
-                Color32::from_rgba_unmultiplied(0xf7, 0xf7, 0xf9, 236)
-            };
-            let inner = egui::Frame::NONE
-                .fill(fill)
-                .stroke(Stroke::new(1.0, p.pill_stroke))
-                .corner_radius(CornerRadius::same(13))
-                .inner_margin(Margin::symmetric(10, 5))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+            if is_strip {
+                let strip_w = content_rect.width().max(120.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, bar_h), Sense::click());
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, p.bar);
+                ui.painter().hline(rect.x_range(), rect.min.y + 0.5, Stroke::new(1.0, p.hairline));
+                let inner = rect.shrink2(Vec2::new(12.0, 0.0));
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         ui.add(egui::Spinner::new().size(11.0).color(p.accent));
                         ui.label(RichText::new(progress).size(11.5).color(p.text));
-                    });
-                });
-            if f.viewing {
-                widgets::emit_glass_pill(
-                    out,
-                    inner.response.rect,
-                    ui.ctx().pixels_per_point(),
-                    f.surround_bg.is_light(),
-                    0.0,
-                    0.0,
-                    1.0,
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui.small_button("Stop").clicked() {
+                                out.actions.push(Action::CancelScan);
+                            }
+                            if ui.small_button("Activity").clicked() {
+                                st.activity_sheet.open = true;
+                            }
+                        });
+                    },
                 );
+            } else {
+                egui::Frame::NONE
+                    .fill(p.bar)
+                    .stroke(Stroke::new(1.0, p.hairline))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add(egui::Spinner::new().size(11.0).color(p.accent));
+                            ui.label(RichText::new(progress).size(11.5).color(p.text));
+                            if ui.small_button("Activity").clicked() {
+                                st.activity_sheet.open = true;
+                            }
+                            if ui.small_button("Stop").clicked() {
+                                out.actions.push(Action::CancelScan);
+                            }
+                        });
+                    });
             }
         });
 }
@@ -550,26 +619,96 @@ fn moving_panel(ui: &mut egui::Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>)
     ui.ctx().request_repaint();
 }
 
+/// Two-zone Finder drop target (`FinderDropOverlay.swift` parity):
+/// left half `"Copy & Import…"` (`Icon::FolderOpen`) vs right half `"Add in Place"` (`Icon::Plus`),
+/// highlighting whichever half the pointer hovers.
 fn drop_overlay(ui: &mut egui::Ui, rect: Rect, count: usize, f: &Frame<'_>) {
     let p = f.palette;
     let painter = ui.painter();
-    let inner = rect.shrink(10.0);
-    painter.rect_filled(inner, 12.0, p.accent.gamma_multiply(0.18));
-    painter.rect_stroke(inner, 12.0, Stroke::new(2.5, p.accent), StrokeKind::Inside);
-    painter.text(
-        inner.center() - Vec2::new(0.0, 12.0),
-        Align2::CENTER_CENTER,
-        f.tr.t("drop-title"),
-        FontId::new(20.0, semibold()),
-        p.text,
+    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(if p.dark { 116 } else { 44 }));
+
+    let pad = 24.0;
+    let avail = rect.shrink(pad);
+    if avail.width() < 80.0 || avail.height() < 80.0 {
+        return;
+    }
+    let container_size = Vec2::new(avail.width().min(920.0), avail.height().min(480.0));
+    let container = Rect::from_center_size(rect.center(), container_size);
+    let gap = 18.0;
+    let half_w = ((container.width() - gap) * 0.5).max(32.0);
+    let left_zone = Rect::from_min_size(container.min, Vec2::new(half_w, container.height()));
+    let right_zone = Rect::from_min_size(
+        Pos2::new(container.min.x + half_w + gap, container.min.y),
+        Vec2::new(half_w, container.height()),
     );
-    painter.text(
-        inner.center() + Vec2::new(0.0, 14.0),
-        Align2::CENTER_CENTER,
-        f.tr.count("drop-body", count),
-        FontId::proportional(13.0),
-        p.secondary,
-    );
+
+    let ptr = ui
+        .ctx()
+        .input(|i| i.pointer.latest_pos().or_else(|| i.pointer.hover_pos()));
+    let left_active = ptr.is_some_and(|pos| rect.contains(pos) && pos.x < rect.center().x);
+    let right_active = ptr.is_some_and(|pos| rect.contains(pos) && pos.x >= rect.center().x);
+    let subtitle = f.tr.count("drop-body", count);
+
+    for (zone_rect, icon, title, hint, is_active) in [
+        (
+            left_zone,
+            Icon::FolderOpen,
+            "Copy & Import…",
+            "Browse first, then copy into your library.",
+            left_active,
+        ),
+        (
+            right_zone,
+            Icon::Plus,
+            "Add in Place",
+            "Stays where it is. Nothing is copied.",
+            right_active,
+        ),
+    ] {
+        let radius = 20.0;
+        let base_fill = if is_active {
+            if p.dark {
+                Color32::from_rgba_unmultiplied(0x28, 0x2c, 0x36, 236)
+            } else {
+                Color32::from_rgba_unmultiplied(0xf8, 0xfa, 0xff, 242)
+            }
+        } else {
+            p.surface_elevated.gamma_multiply(0.90)
+        };
+        painter.rect_filled(zone_rect, radius, base_fill);
+        if is_active {
+            painter.rect_filled(zone_rect, radius, p.accent.gamma_multiply(0.16));
+            painter.rect_stroke(zone_rect, radius, Stroke::new(2.5, p.accent), StrokeKind::Inside);
+        } else {
+            dashed_round_rect(painter, zone_rect, radius, Stroke::new(1.5, p.tertiary));
+        }
+
+        let icon_color = if is_active { p.accent } else { p.secondary };
+        let title_color = if is_active { p.accent } else { p.text.gamma_multiply(0.85) };
+        let icon_rect = Rect::from_center_size(zone_rect.center() - Vec2::new(0.0, 28.0), Vec2::splat(42.0));
+        icons::paint(painter, icon_rect, icon, icon_color);
+        painter.text(
+            zone_rect.center() + Vec2::new(0.0, 12.0),
+            Align2::CENTER_CENTER,
+            title,
+            FontId::new(19.0, semibold()),
+            title_color,
+        );
+        painter.text(
+            zone_rect.center() + Vec2::new(0.0, 36.0),
+            Align2::CENTER_CENTER,
+            hint,
+            FontId::proportional(12.5),
+            p.secondary,
+        );
+        painter.text(
+            zone_rect.center() + Vec2::new(0.0, 56.0),
+            Align2::CENTER_CENTER,
+            &subtitle,
+            FontId::proportional(11.5),
+            p.muted,
+        );
+    }
 }
 
 // ---- Keyboard Shortcuts window (`⌘/` / `?`) -------------------------------------

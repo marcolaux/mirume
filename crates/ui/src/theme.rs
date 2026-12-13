@@ -81,9 +81,42 @@ impl SurroundScheme {
     }
 }
 
-/// Emits a floating Liquid Glass capsule (`GlassPill`) for `LiquidGlassPass`
-/// and paints only a crisp subtle hairline rim in egui so the GPU frosted
-/// backdrop shines underneath crisp text and vector icons.
+/// Records whether GPU `LiquidGlassPass` transparency is active for the current
+/// frame (`f.settings.liquid_glass_transparency && !st.extra.reduce_transparency`).
+pub fn set_liquid_glass_active(ctx: &egui::Context, active: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mirume-liquid-glass-active"), active));
+}
+
+/// Returns `true` when GPU `LiquidGlassPass` frosted backdrop rendering is active
+/// for the current frame (defaults to `true` when unset in standalone tests).
+pub fn is_liquid_glass_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("mirume-liquid-glass-active")))
+        .unwrap_or(true)
+}
+
+/// Solid high-contrast fallback fill + 1 px hairline rim used ONLY when
+/// `!settings.liquid_glass_transparency || reduce_transparency`.
+pub fn solid_glass_fallback_colors(is_light_surround: bool, hover: f32, opacity: f32) -> (Color32, Color32) {
+    let h = hover.clamp(0.0, 1.0);
+    let op = opacity.clamp(0.0, 1.0);
+    if is_light_surround {
+        let v = (242.0 - 10.0 * h).round().clamp(0.0, 252.0) as u8;
+        let fill = Color32::from_rgba_unmultiplied(v, v, v.saturating_add(3), (255.0 * op).round() as u8);
+        let rim = Color32::from_black_alpha(((40.0 + 20.0 * h) * op).round() as u8);
+        (fill, rim)
+    } else {
+        let v = (30.0 + 10.0 * h).round().clamp(0.0, 251.0) as u8;
+        let fill = Color32::from_rgba_unmultiplied(v, v, v.saturating_add(4), (255.0 * op).round() as u8);
+        let rim = Color32::from_white_alpha(((36.0 + 22.0 * h) * op).round() as u8);
+        (fill, rim)
+    }
+}
+
+/// Emits a floating Liquid Glass capsule (`GlassPill`) for `LiquidGlassPass`.
+/// When Liquid Glass is active, egui paints `Color32::TRANSPARENT` fill and
+/// `Stroke::NONE` so the GPU superellipse shader is never double-painted;
+/// when disabled or *Reduce Transparency* is active, paints a solid fallback
+/// fill + subtle 1 px hairline.
 pub fn emit_glass_pill(
     ui: &egui::Ui,
     out: &mut Output,
@@ -108,16 +141,18 @@ pub fn emit_glass_pill(
     prim.opacity = op;
     out.glass_primitives.push(prim);
 
-    if ui.is_rect_visible(rect) {
+    if !is_liquid_glass_active(ui.ctx()) && ui.is_rect_visible(rect) {
         let radius = CornerRadius::same((rect.width().min(rect.height()) * 0.5).round().clamp(1.0, 255.0) as u8);
-        let scheme = SurroundScheme { is_light: is_light_surround };
-        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, scheme.rim_color(hover, op)), StrokeKind::Inside);
+        let (fill, rim) = solid_glass_fallback_colors(is_light_surround, hover, op);
+        ui.painter().rect_filled(rect, radius, fill);
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, rim), StrokeKind::Inside);
     }
 }
 
-/// Emits a floating Liquid Glass squircle card (`GlassCard`: `12.0 pt` default,
-/// `5.0 pt` for `DateTimelineScroller`) for `LiquidGlassPass` and paints only
-/// a delicate hairline rim in egui.
+/// Emits a floating Liquid Glass squircle card (`GlassCard`: `12.0 pt` default)
+/// for `LiquidGlassPass`. Uses `Color32::TRANSPARENT` fill and `Stroke::NONE` in
+/// egui while Liquid Glass is active so the GPU superellipse shader provides the
+/// single clean frosted backdrop.
 pub fn emit_glass_card(
     ui: &egui::Ui,
     out: &mut Output,
@@ -142,10 +177,11 @@ pub fn emit_glass_card(
     prim.opacity = op;
     out.glass_primitives.push(prim);
 
-    if ui.is_rect_visible(rect) {
+    if !is_liquid_glass_active(ui.ctx()) && ui.is_rect_visible(rect) {
         let radius = CornerRadius::same(radius_pt.round().clamp(0.0, 255.0) as u8);
-        let scheme = SurroundScheme { is_light: is_light_surround };
-        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, scheme.rim_color(hover, op)), StrokeKind::Inside);
+        let (fill, rim) = solid_glass_fallback_colors(is_light_surround, hover, op);
+        ui.painter().rect_filled(rect, radius, fill);
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, rim), StrokeKind::Inside);
     }
 }
 
@@ -201,6 +237,8 @@ pub fn semibold() -> FontFamily {
 pub struct Palette {
     pub dark: bool,
     pub window: Color32,
+    /// Flat native `.bar` strip fill (`GridHeaderBar`, `ScopeChipRow`, `ScanStatusBar`, `LeafTabBar`).
+    pub bar: Color32,
     pub toolbar: Color32,
     /// Strictly opaque (`alpha = 255`) neutral surface for Develop/Edit Inspector
     /// and solid sidebar fallback (color-grading guardrail).
@@ -212,6 +250,7 @@ pub struct Palette {
     pub separator: Color32,
     pub text: Color32,
     pub secondary: Color32,
+    pub muted: Color32,
     pub tertiary: Color32,
     pub accent: Color32,
     pub on_accent: Color32,
@@ -249,6 +288,7 @@ impl Palette {
             Self {
                 dark: true,
                 window: Color32::from_rgb(0x1e, 0x1e, 0x1e),
+                bar: Color32::from_rgb(0x25, 0x25, 0x28),
                 toolbar: Color32::from_rgb(0x28, 0x28, 0x2a),
                 panel: Color32::from_rgb(0x24, 0x24, 0x26),
                 sidebar: Color32::from_rgb(0x24, 0x24, 0x26),
@@ -257,6 +297,7 @@ impl Palette {
                 separator: Color32::from_rgb(0x0e, 0x0e, 0x10),
                 text: Color32::from_rgb(0xe8, 0xe8, 0xea),
                 secondary: Color32::from_rgb(0x98, 0x98, 0x9f),
+                muted: Color32::from_rgb(0x7c, 0x7c, 0x84),
                 tertiary: Color32::from_rgb(0x63, 0x63, 0x68),
                 accent,
                 on_accent: Color32::WHITE,
@@ -278,6 +319,7 @@ impl Palette {
             Self {
                 dark: false,
                 window: Color32::from_rgb(0xff, 0xff, 0xff),
+                bar: Color32::from_rgb(0xf3, 0xf3, 0xf5),
                 toolbar: Color32::from_rgb(0xf5, 0xf5, 0xf7),
                 panel: Color32::from_rgb(0xee, 0xee, 0xf0),
                 sidebar: Color32::from_rgb(0xee, 0xee, 0xf0),
@@ -286,6 +328,7 @@ impl Palette {
                 separator: Color32::from_rgb(0xd8, 0xd8, 0xdc),
                 text: Color32::from_rgb(0x1d, 0x1d, 0x1f),
                 secondary: Color32::from_rgb(0x6e, 0x6e, 0x73),
+                muted: Color32::from_rgb(0x8c, 0x8c, 0x92),
                 tertiary: Color32::from_rgb(0xae, 0xae, 0xb4),
                 accent,
                 on_accent: Color32::WHITE,
@@ -307,7 +350,8 @@ impl Palette {
     }
 }
 
-/// Apple macOS Finder / Mirume colour-label palette.
+/// Apple macOS Finder / Mirume 7-colour-label palette (`red`, `orange`, `yellow`,
+/// `green`, `blue`, `purple`, `pink`).
 pub fn color_label_rgb(name: &str) -> Option<Color32> {
     match name.to_ascii_lowercase().as_str() {
         "red" => Some(Color32::from_rgb(0xeb, 0x42, 0x3d)),
@@ -316,6 +360,7 @@ pub fn color_label_rgb(name: &str) -> Option<Color32> {
         "green" => Some(Color32::from_rgb(0x3d, 0xc2, 0x61)),
         "blue" => Some(Color32::from_rgb(0x3d, 0x8f, 0xf5)),
         "purple" => Some(Color32::from_rgb(0xad, 0x5c, 0xe0)),
+        "pink" => Some(Color32::from_rgb(244, 114, 182)),
         _ => None,
     }
 }
@@ -438,11 +483,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn color_labels_cover_six_macos_tags() {
-        for name in ["red", "orange", "yellow", "green", "blue", "purple"] {
+    fn color_labels_cover_seven_macos_tags() {
+        for name in ["red", "orange", "yellow", "green", "blue", "purple", "pink"] {
             assert!(color_label_rgb(name).is_some(), "missing colour label {name}");
             assert_eq!(color_label_rgb(name), color_label_rgb(&name.to_uppercase()));
         }
+        assert_eq!(color_label_rgb("pink"), Some(Color32::from_rgb(244, 114, 182)));
         assert!(color_label_rgb("unknown").is_none());
     }
 

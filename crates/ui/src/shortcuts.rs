@@ -1,10 +1,23 @@
 //! Keyboard shortcuts egui sees. On macOS the menu bar owns every shortcut
-//! with a command/control/alt modifier (AppKit key equivalents), so bare keys
-//! and Shift-only keys (like `⇧F`) arrive here; elsewhere this handles the
-//! catalogue's modified shortcuts too. Bare keys, Shift-only keys, and the
+//! with a command/control/alt modifier that carries an AppKit key equivalent,
+//! so bare keys, Shift-only keys (like `⇧F`), and non-menu chords (`⌃Tab`,
+//! `⌘⌫`, `⇧⌘N`, `⌘Y`, `⌥↑`/`⌥↓`) arrive here; elsewhere this handles the
+//! entire catalogue's modified shortcuts too. Bare keys, Shift-only keys, and
 //! session/window tab/export shortcuts never fire while a text field has focus.
 
 use mirume_core::{CommandId, Key, catalog};
+
+/// Context flags describing the active pane/viewer state so single-key and
+/// `Esc` shortcuts never collide across Grid, Still Viewer, Video Viewer,
+/// Focus Mode, and active canvas overlays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutContext {
+    pub viewer: bool,
+    pub is_video: bool,
+    pub focus_mode: bool,
+    pub has_active_overlay: bool,
+    pub selected_has_edit: bool,
+}
 
 fn egui_key(key: Key) -> Option<egui::Key> {
     Some(match key {
@@ -69,8 +82,27 @@ fn push_unique(out: &mut Vec<CommandId>, id: CommandId) {
     }
 }
 
-/// Commands triggered by this frame's key presses.
+/// Backwards-compatible entry point delegating to [`collect_with_context`].
 pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> Vec<CommandId> {
+    collect_with_context(
+        ctx,
+        menus_own_modified,
+        ShortcutContext {
+            viewer: viewing,
+            is_video: false,
+            focus_mode: false,
+            has_active_overlay: false,
+            selected_has_edit: true,
+        },
+    )
+}
+
+/// Context-aware command collection for this frame's key presses.
+pub fn collect_with_context(
+    ctx: &egui::Context,
+    menus_own_modified: bool,
+    sc: ShortcutContext,
+) -> Vec<CommandId> {
     let typing = ctx.egui_wants_keyboard_input();
     let mut out = Vec::new();
     ctx.input_mut(|input| {
@@ -107,7 +139,7 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
             }
             // In Browse mode, `grid_overlay` handles bare 2D arrow/Home/End navigation
             // (with Shift/Cmd selection modifiers) directly on `GridModel`.
-            if !viewing
+            if !sc.viewer
                 && !menu_owned
                 && matches!(s.key, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End)
             {
@@ -119,7 +151,36 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
                 push_unique(&mut out, spec.id);
             }
         }
+
         if !typing {
+            // Additional Swift parity modified chords that do not carry a primary AppKit menu accelerator:
+            let ctrl_shift = egui::Modifiers { ctrl: true, shift: true, ..Default::default() };
+            let ctrl_only = egui::Modifiers { ctrl: true, ..Default::default() };
+            let alt_only = egui::Modifiers { alt: true, ..Default::default() };
+            let cmd_only = egui::Modifiers { command: true, ..Default::default() };
+            let cmd_shift = egui::Modifiers { command: true, shift: true, ..Default::default() };
+
+            if input.consume_key(ctrl_shift, egui::Key::Tab) {
+                push_unique(&mut out, catalog::TAB_PREVIOUS);
+            } else if input.consume_key(ctrl_only, egui::Key::Tab) {
+                push_unique(&mut out, catalog::TAB_NEXT);
+            }
+            if input.consume_key(alt_only, egui::Key::ArrowUp) {
+                push_unique(&mut out, catalog::SELECT_FIRST);
+            }
+            if input.consume_key(alt_only, egui::Key::ArrowDown) {
+                push_unique(&mut out, catalog::SELECT_LAST);
+            }
+            if input.consume_key(cmd_only, egui::Key::Backspace) {
+                push_unique(&mut out, catalog::ITEM_BIN);
+            }
+            if input.consume_key(cmd_shift, egui::Key::N) {
+                push_unique(&mut out, catalog::ALBUM_CREATE);
+            }
+            if input.consume_key(cmd_only, egui::Key::Y) {
+                push_unique(&mut out, catalog::COPY_CREATE);
+            }
+
             // Cross-platform pane focus cycle fallback (`F6` / `⇧F6`).
             if input.consume_key(egui::Modifiers::SHIFT, egui::Key::F6) {
                 push_unique(&mut out, catalog::PANE_FOCUS_PREV);
@@ -127,7 +188,26 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
                 push_unique(&mut out, catalog::PANE_FOCUS_NEXT);
             }
 
-            // Global single-key photography & chrome shortcuts (never fire while editing text).
+            // Bare `F` -> Toggle Full Screen (`Shift+F` is already handled above as `VIEW_TOGGLE_FOCUS`).
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::F) {
+                push_unique(&mut out, catalog::WINDOW_FULL_SCREEN);
+            }
+
+            // Layered `Esc`:
+            // 1. Active canvas overlay cancels first (left to `overlays.rs` / `viewer_ui.rs`).
+            // 2. Focus Mode exits BEFORE closing Viewer (`VIEW_TOGGLE_FOCUS`).
+            // 3. Viewer closes back to Grid (`VIEW_OPEN_SELECTED`).
+            if !sc.has_active_overlay {
+                if sc.focus_mode {
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                        push_unique(&mut out, catalog::VIEW_TOGGLE_FOCUS);
+                    }
+                } else if sc.viewer && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    push_unique(&mut out, catalog::VIEW_OPEN_SELECTED);
+                }
+            }
+
+            // Global single-key chrome shortcuts (active in both Grid and Viewer).
             if input.consume_key(egui::Modifiers::NONE, egui::Key::I) {
                 push_unique(&mut out, catalog::VIEW_TOGGLE_INSPECTOR);
             }
@@ -137,24 +217,6 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
             if input.consume_key(egui::Modifiers::NONE, egui::Key::T) {
                 push_unique(&mut out, catalog::ITEM_NOTE_POPOVER);
             }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::P) {
-                push_unique(&mut out, catalog::VIEW_FOCUS_PEAKING);
-            }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::W) {
-                push_unique(&mut out, catalog::VIEW_CLIPPING_WARNING);
-            }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::M) {
-                push_unique(&mut out, catalog::VIEW_MASK_OVERLAY);
-            }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::C) {
-                push_unique(&mut out, catalog::TOOL_CROP);
-            }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::B) {
-                push_unique(&mut out, catalog::TOOL_BRUSH);
-            }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::H) {
-                push_unique(&mut out, catalog::TOOL_HEAL);
-            }
             if input.consume_key(egui::Modifiers::NONE, egui::Key::Questionmark)
                 || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Questionmark)
                 || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Slash)
@@ -163,54 +225,93 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
                 push_unique(&mut out, catalog::VIEW_SHORTCUTS);
             }
 
-            // Layout-aware symbol shortcuts (`[`, `]`, `\`) work identically on US,
-            // macOS German (`⌥5`, `⌥6`, `⌥⇧7`), and Windows/Linux AltGr layouts.
+            // `\` toggles Original preview in Grid and Before/After in Viewer.
             if input.consume_key(egui::Modifiers::NONE, egui::Key::Backslash)
                 || consume_text_char(input, &['\\'])
             {
                 push_unique(&mut out, catalog::VIEW_BEFORE_TOGGLE);
             }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket)
-                || consume_text_char(input, &['['])
-            {
-                push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_DEC);
-            }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket)
-                || consume_text_char(input, &[']'])
-            {
-                push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_INC);
-            }
 
-            if viewing {
+            if sc.viewer {
+                // Viewer-only develop & diagnostic tool keys (gated on `sc.viewer` so pressing
+                // `C`/`B`/`H`/`P`/`W`/`M` in Grid browse mode never toggles hidden viewer state).
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::P) {
+                    push_unique(&mut out, catalog::VIEW_FOCUS_PEAKING);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::W) {
+                    push_unique(&mut out, catalog::VIEW_CLIPPING_WARNING);
+                }
+                // On Video, leave `M` unconsumed so `viewer_ui` toggles `Action::VideoToggleMute`!
+                if !sc.is_video && input.consume_key(egui::Modifiers::NONE, egui::Key::M) {
+                    push_unique(&mut out, catalog::VIEW_MASK_OVERLAY);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::C) {
+                    push_unique(&mut out, catalog::TOOL_CROP);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::B) {
+                    push_unique(&mut out, catalog::TOOL_BRUSH);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::H) {
+                    push_unique(&mut out, catalog::TOOL_HEAL);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket)
+                    || consume_text_char(input, &['['])
+                {
+                    push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_DEC);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket)
+                    || consume_text_char(input, &[']'])
+                {
+                    push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_INC);
+                }
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::Z) {
                     push_unique(&mut out, catalog::VIEW_ZOOM_TOGGLE);
                 }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::Y) {
+                // Gate `Y` (Split/Compare toggle) when the selected item has no edits.
+                if sc.selected_has_edit && input.consume_key(egui::Modifiers::NONE, egui::Key::Y) {
                     push_unique(&mut out, catalog::VIEW_TOGGLE_COMPARE);
                 }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                    push_unique(&mut out, catalog::VIEW_TOGGLE_RAW_JPEG);
-                }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::J) {
-                    push_unique(&mut out, catalog::VIDEO_SHUTTLE_REVERSE);
-                }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::K) {
-                    push_unique(&mut out, catalog::VIDEO_SHUTTLE_PAUSE);
-                }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::L) {
-                    push_unique(&mut out, catalog::VIDEO_SHUTTLE_FORWARD);
-                }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::Comma)
-                    || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Comma)
-                    || consume_text_char(input, &['<', ','])
-                {
-                    push_unique(&mut out, catalog::VIDEO_STEP_BACK);
-                }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::Period)
-                    || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Period)
-                    || consume_text_char(input, &['>', '.'])
-                {
-                    push_unique(&mut out, catalog::VIDEO_STEP_FORWARD);
+
+                if sc.is_video {
+                    // Video Viewer: `↓` cycles LOG profile; `J`/`K`/`L` shuttle; `<`/`>` (`Shift+,`/`Shift+.`) step 1 frame
+                    // (bare `,`/`.` are left to `viewer_ui` for transport handling).
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        push_unique(&mut out, catalog::VIEW_CYCLE_LOG);
+                    }
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::J) {
+                        push_unique(&mut out, catalog::VIDEO_SHUTTLE_REVERSE);
+                    }
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::K) {
+                        push_unique(&mut out, catalog::VIDEO_SHUTTLE_PAUSE);
+                    }
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::L) {
+                        push_unique(&mut out, catalog::VIDEO_SHUTTLE_FORWARD);
+                    }
+                    if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Comma)
+                        || consume_text_char(input, &['<'])
+                    {
+                        push_unique(&mut out, catalog::VIDEO_STEP_BACK);
+                    }
+                    if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Period)
+                        || consume_text_char(input, &['>'])
+                    {
+                        push_unique(&mut out, catalog::VIDEO_STEP_FORWARD);
+                    }
+                } else {
+                    // Still Photo Viewer: `↓` toggles RAW/JPEG companion; `,`/`.` step previous/next photo.
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        push_unique(&mut out, catalog::VIEW_TOGGLE_RAW_JPEG);
+                    }
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::Comma)
+                        || consume_text_char(input, &[','])
+                    {
+                        push_unique(&mut out, catalog::SELECT_PREVIOUS);
+                    }
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::Period)
+                        || consume_text_char(input, &['.'])
+                    {
+                        push_unique(&mut out, catalog::SELECT_NEXT);
+                    }
                 }
             } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                 || input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
@@ -243,18 +344,54 @@ mod tests {
         got
     }
 
+    fn press_ctx(
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        menus_own_modified: bool,
+        sc: ShortcutContext,
+    ) -> Vec<CommandId> {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        let mut got = Vec::new();
+        let mut full = ctx.run_ui(raw, |ui| {
+            got = collect_with_context(ui.ctx(), menus_own_modified, sc);
+        });
+        full.textures_delta.clear();
+        got
+    }
+
     #[test]
-    fn collects_focus_tab_split_and_export_shortcuts() {
+    fn collects_focus_fullscreen_tab_split_and_export_shortcuts() {
         let ctx = egui::Context::default();
         let none = egui::Modifiers::NONE;
         let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        let ctrl_shift = egui::Modifiers { ctrl: true, shift: true, ..Default::default() };
+        let alt = egui::Modifiers { alt: true, ..Default::default() };
         let cmd = egui::Modifiers { command: true, ..Default::default() };
         let cmd_shift = egui::Modifiers { command: true, shift: true, ..Default::default() };
         let cmd_shift_alt = egui::Modifiers { command: true, shift: true, alt: true, ..Default::default() };
 
-        // Shift-only Focus shortcut fires on macOS (menu bar does not own Shift-only keys).
+        // Bare `F` -> Full Screen; `Shift+F` -> Focus Mode.
+        assert_eq!(press(&ctx, egui::Key::F, none, true, false), vec![catalog::WINDOW_FULL_SCREEN]);
         assert_eq!(press(&ctx, egui::Key::F, shift, true, false), vec![catalog::VIEW_TOGGLE_FOCUS]);
         assert_eq!(press(&ctx, egui::Key::F, shift, false, false), vec![catalog::VIEW_TOGGLE_FOCUS]);
+
+        // Swift parity chords (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Alt+Up/Down`, `Cmd+Backspace`, `Shift+Cmd+N`, `Cmd+Y`).
+        assert_eq!(press(&ctx, egui::Key::Tab, ctrl, true, false), vec![catalog::TAB_NEXT]);
+        assert_eq!(press(&ctx, egui::Key::Tab, ctrl_shift, true, false), vec![catalog::TAB_PREVIOUS]);
+        assert_eq!(press(&ctx, egui::Key::ArrowUp, alt, true, false), vec![catalog::SELECT_FIRST]);
+        assert_eq!(press(&ctx, egui::Key::ArrowDown, alt, true, false), vec![catalog::SELECT_LAST]);
+        assert_eq!(press(&ctx, egui::Key::Backspace, cmd, true, false), vec![catalog::ITEM_BIN]);
+        assert_eq!(press(&ctx, egui::Key::N, cmd_shift, true, false), vec![catalog::ALBUM_CREATE]);
+        assert_eq!(press(&ctx, egui::Key::Y, cmd, true, false), vec![catalog::COPY_CREATE]);
 
         // Global bare shortcuts fire in both grid and viewer modes.
         assert_eq!(press(&ctx, egui::Key::I, none, true, false), vec![catalog::VIEW_TOGGLE_INSPECTOR]);
@@ -265,7 +402,6 @@ mod tests {
         // Grid-only open shortcuts (`Space` / `Enter`).
         assert_eq!(press(&ctx, egui::Key::Space, none, true, false), vec![catalog::VIEW_OPEN_SELECTED]);
         assert_eq!(press(&ctx, egui::Key::Enter, none, true, false), vec![catalog::VIEW_OPEN_SELECTED]);
-        // In viewer, Space is left to `viewer_ui` (video play/pause vs next photo).
         assert!(press(&ctx, egui::Key::Space, none, true, true).is_empty());
 
         // Viewer-only shortcuts (`Z`, `Y`).
@@ -296,10 +432,67 @@ mod tests {
     }
 
     #[test]
+    fn context_gates_viewer_tools_video_collisions_unescaped_overlays_and_unedited_compare() {
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+
+        // 1. Grid browse mode (`viewer: false`) gates viewer-only tools (`C`, `B`, `H`, `P`, `W`, `M`).
+        let grid_sc = ShortcutContext { viewer: false, ..Default::default() };
+        for key in [egui::Key::C, egui::Key::B, egui::Key::H, egui::Key::P, egui::Key::W, egui::Key::M] {
+            assert!(
+                press_ctx(&ctx, key, none, true, grid_sc).is_empty(),
+                "{key:?} must not fire viewer tool in Grid mode"
+            );
+        }
+
+        // 2. Video viewer (`viewer: true, is_video: true`):
+        // - `M` is NOT hijacked by `VIEW_MASK_OVERLAY` (left to `viewer_ui` for `VideoToggleMute`)
+        // - `ArrowDown` cycles LOG profile (`VIEW_CYCLE_LOG`) instead of RAW/JPEG
+        // - `Shift+,` / `Shift+.` step 1 frame (`VIDEO_STEP_BACK` / `VIDEO_STEP_FORWARD`).
+        let vid_sc = ShortcutContext {
+            viewer: true,
+            is_video: true,
+            selected_has_edit: false,
+            ..Default::default()
+        };
+        assert!(press_ctx(&ctx, egui::Key::M, none, true, vid_sc).is_empty());
+        assert_eq!(press_ctx(&ctx, egui::Key::ArrowDown, none, true, vid_sc), vec![catalog::VIEW_CYCLE_LOG]);
+        assert_eq!(press_ctx(&ctx, egui::Key::Comma, shift, true, vid_sc), vec![catalog::VIDEO_STEP_BACK]);
+        assert_eq!(press_ctx(&ctx, egui::Key::Period, shift, true, vid_sc), vec![catalog::VIDEO_STEP_FORWARD]);
+        // `Y` is gated when `!selected_has_edit`.
+        assert!(press_ctx(&ctx, egui::Key::Y, none, true, vid_sc).is_empty());
+
+        // 3. Layered `Esc`: active overlay -> left to overlay; focus_mode -> `VIEW_TOGGLE_FOCUS`; viewer -> `VIEW_OPEN_SELECTED`.
+        let overlay_sc = ShortcutContext {
+            viewer: true,
+            focus_mode: true,
+            has_active_overlay: true,
+            ..Default::default()
+        };
+        assert!(press_ctx(&ctx, egui::Key::Escape, none, true, overlay_sc).is_empty());
+
+        let focus_sc = ShortcutContext {
+            viewer: true,
+            focus_mode: true,
+            has_active_overlay: false,
+            ..Default::default()
+        };
+        assert_eq!(press_ctx(&ctx, egui::Key::Escape, none, true, focus_sc), vec![catalog::VIEW_TOGGLE_FOCUS]);
+
+        let viewer_sc = ShortcutContext {
+            viewer: true,
+            focus_mode: false,
+            has_active_overlay: false,
+            ..Default::default()
+        };
+        assert_eq!(press_ctx(&ctx, egui::Key::Escape, none, true, viewer_sc), vec![catalog::VIEW_OPEN_SELECTED]);
+    }
+
+    #[test]
     fn suppresses_shortcuts_while_text_field_has_focus() {
         let ctx = egui::Context::default();
         let mut text = String::new();
-        // Focus a TextEdit on frame 1 so `egui_wants_keyboard_input()` is true.
         let mut init = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 let resp = ui.text_edit_singleline(&mut text);
@@ -309,6 +502,7 @@ mod tests {
         init.textures_delta.clear();
 
         let cases = [
+            (egui::Key::F, egui::Modifiers::NONE),
             (egui::Key::F, egui::Modifiers { shift: true, ..Default::default() }),
             (egui::Key::I, egui::Modifiers::NONE),
             (egui::Key::E, egui::Modifiers::NONE),
@@ -317,6 +511,7 @@ mod tests {
             (egui::Key::T, egui::Modifiers { command: true, ..Default::default() }),
             (egui::Key::D, egui::Modifiers { command: true, ..Default::default() }),
             (egui::Key::E, egui::Modifiers { command: true, ..Default::default() }),
+            (egui::Key::Backspace, egui::Modifiers { command: true, ..Default::default() }),
         ];
         for (key, modifiers) in cases {
             let mut raw = egui::RawInput::default();
@@ -346,7 +541,7 @@ mod tests {
         let none = egui::Modifiers::NONE;
         let shift = egui::Modifiers { shift: true, ..Default::default() };
 
-        // Single-key photography shortcuts
+        // Still viewer single-key photography shortcuts
         assert_eq!(press(&ctx, egui::Key::P, none, true, true), vec![catalog::VIEW_FOCUS_PEAKING]);
         assert_eq!(press(&ctx, egui::Key::W, none, true, true), vec![catalog::VIEW_CLIPPING_WARNING]);
         assert_eq!(press(&ctx, egui::Key::M, none, true, true), vec![catalog::VIEW_MASK_OVERLAY]);
@@ -354,22 +549,25 @@ mod tests {
         assert_eq!(press(&ctx, egui::Key::B, none, true, true), vec![catalog::TOOL_BRUSH]);
         assert_eq!(press(&ctx, egui::Key::H, none, true, true), vec![catalog::TOOL_HEAL]);
         assert_eq!(press(&ctx, egui::Key::ArrowDown, none, true, true), vec![catalog::VIEW_TOGGLE_RAW_JPEG]);
-        assert_eq!(press(&ctx, egui::Key::J, none, true, true), vec![catalog::VIDEO_SHUTTLE_REVERSE]);
-        assert_eq!(press(&ctx, egui::Key::K, none, true, true), vec![catalog::VIDEO_SHUTTLE_PAUSE]);
-        assert_eq!(press(&ctx, egui::Key::L, none, true, true), vec![catalog::VIDEO_SHUTTLE_FORWARD]);
-        assert_eq!(press(&ctx, egui::Key::Comma, none, true, true), vec![catalog::VIDEO_STEP_BACK]);
-        assert_eq!(press(&ctx, egui::Key::Period, none, true, true), vec![catalog::VIDEO_STEP_FORWARD]);
+        assert_eq!(press(&ctx, egui::Key::Comma, none, true, true), vec![catalog::SELECT_PREVIOUS]);
+        assert_eq!(press(&ctx, egui::Key::Period, none, true, true), vec![catalog::SELECT_NEXT]);
         assert_eq!(press(&ctx, egui::Key::F6, none, true, false), vec![catalog::PANE_FOCUS_NEXT]);
         assert_eq!(press(&ctx, egui::Key::F6, shift, true, false), vec![catalog::PANE_FOCUS_PREV]);
 
-        // macOS German layout: Option+5 -> `[`, Option+6 -> `]`, Option+Shift+7 -> `\`.
-        let press_text = |key: egui::Key, text: &str, modifiers: egui::Modifiers, viewing: bool| -> Vec<CommandId> {
+        // Video viewer J/K/L shuttle
+        let vid_sc = ShortcutContext { viewer: true, is_video: true, selected_has_edit: true, ..Default::default() };
+        assert_eq!(press_ctx(&ctx, egui::Key::J, none, true, vid_sc), vec![catalog::VIDEO_SHUTTLE_REVERSE]);
+        assert_eq!(press_ctx(&ctx, egui::Key::K, none, true, vid_sc), vec![catalog::VIDEO_SHUTTLE_PAUSE]);
+        assert_eq!(press_ctx(&ctx, egui::Key::L, none, true, vid_sc), vec![catalog::VIDEO_SHUTTLE_FORWARD]);
+
+        // macOS German layout: Option+5 -> `[`, Option+6 -> `]`, Option+Shift+7 -> `\`, ISO `<`/`>`.
+        let press_text = |key: egui::Key, text: &str, modifiers: egui::Modifiers, sc: ShortcutContext| -> Vec<CommandId> {
             let mut raw = egui::RawInput::default();
             raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
             raw.events.push(egui::Event::Text(text.to_owned()));
             let mut got = Vec::new();
             let mut full = ctx.run_ui(raw, |ui| {
-                got = collect(ui.ctx(), true, viewing);
+                got = collect_with_context(ui.ctx(), true, sc);
             });
             full.textures_delta.clear();
             got
@@ -377,11 +575,13 @@ mod tests {
         let opt = egui::Modifiers { alt: true, ..Default::default() };
         let opt_shift = egui::Modifiers { alt: true, shift: true, ..Default::default() };
         let alt_gr = egui::Modifiers { ctrl: true, alt: true, ..Default::default() };
-        assert_eq!(press_text(egui::Key::Num5, "[", opt, true), vec![catalog::TOOL_BRUSH_SIZE_DEC]);
-        assert_eq!(press_text(egui::Key::Num6, "]", opt, true), vec![catalog::TOOL_BRUSH_SIZE_INC]);
-        assert_eq!(press_text(egui::Key::Num7, "\\", opt_shift, true), vec![catalog::VIEW_BEFORE_TOGGLE]);
-        assert_eq!(press_text(egui::Key::Num7, "\\", alt_gr, false), vec![catalog::VIEW_BEFORE_TOGGLE]);
-        assert_eq!(press_text(egui::Key::Comma, "<", none, true), vec![catalog::VIDEO_STEP_BACK]);
-        assert_eq!(press_text(egui::Key::Period, ">", shift, true), vec![catalog::VIDEO_STEP_FORWARD]);
+        let still_sc = ShortcutContext { viewer: true, is_video: false, selected_has_edit: true, ..Default::default() };
+        let grid_sc = ShortcutContext { viewer: false, ..Default::default() };
+        assert_eq!(press_text(egui::Key::Num5, "[", opt, still_sc), vec![catalog::TOOL_BRUSH_SIZE_DEC]);
+        assert_eq!(press_text(egui::Key::Num6, "]", opt, still_sc), vec![catalog::TOOL_BRUSH_SIZE_INC]);
+        assert_eq!(press_text(egui::Key::Num7, "\\", opt_shift, still_sc), vec![catalog::VIEW_BEFORE_TOGGLE]);
+        assert_eq!(press_text(egui::Key::Num7, "\\", alt_gr, grid_sc), vec![catalog::VIEW_BEFORE_TOGGLE]);
+        assert_eq!(press_text(egui::Key::Comma, "<", none, vid_sc), vec![catalog::VIDEO_STEP_BACK]);
+        assert_eq!(press_text(egui::Key::Period, ">", shift, vid_sc), vec![catalog::VIDEO_STEP_FORWARD]);
     }
 }

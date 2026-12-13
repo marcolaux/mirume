@@ -1033,10 +1033,11 @@ pub fn glass_ink_palette(p: &Palette, is_light_surround: bool) -> Palette {
             dark: false,
             text: Color32::from_rgb(0x18, 0x18, 0x1c),
             secondary: Color32::from_rgb(0x4a, 0x4a, 0x52),
+            muted: Color32::from_rgb(0x5c, 0x5c, 0x66),
             tertiary: Color32::from_rgb(0x6e, 0x6e, 0x76),
             hover: Color32::from_black_alpha(20),
             hairline: Color32::from_black_alpha(28),
-            pill_bg: Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, 198),
+            pill_bg: Color32::from_black_alpha(14),
             pill_active: Color32::from_black_alpha(26),
             pill_stroke: Color32::from_black_alpha(36),
             slider_track: Color32::from_black_alpha(44),
@@ -1047,6 +1048,7 @@ pub fn glass_ink_palette(p: &Palette, is_light_surround: bool) -> Palette {
             dark: true,
             text: Color32::from_rgb(0xf2, 0xf2, 0xf6),
             secondary: Color32::from_rgb(0xb4, 0xb4, 0xbc),
+            muted: Color32::from_rgb(0x96, 0x96, 0xa0),
             tertiary: Color32::from_rgb(0x78, 0x78, 0x82),
             hover: Color32::from_white_alpha(26),
             hairline: Color32::from_white_alpha(28),
@@ -1111,8 +1113,12 @@ pub fn emit_glass_card(
     out.glass_primitives.push(prim);
 }
 
-/// Paints a surround-adaptive Liquid Glass capsule fallback shell + rim and emits its
-/// [`GlassPrimitive::pill_pts`] onto `out.glass_primitives`.
+/// Emits a [`GlassPrimitive::pill_pts`] onto `out.glass_primitives`.
+/// When Liquid Glass is active (`theme::is_liquid_glass_active`), leaves egui's
+/// background completely transparent (`Color32::TRANSPARENT`, `Stroke::NONE`) so
+/// `LiquidGlassPass` renders the single clean frosted capsule without
+/// double-painting; paints a solid opaque fallback + 1 px hairline ONLY when
+/// Liquid Glass is disabled or *Reduce Transparency* is active.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_glass_pill_shell(
     painter: &egui::Painter,
@@ -1129,28 +1135,17 @@ pub fn paint_glass_pill_shell(
         return;
     }
     emit_glass_pill(out, rect, scale_factor, is_light_surround, interactive_press, hover, alpha);
-    let r = CornerRadius::same(((rect.height() * 0.5).round()).clamp(4.0, 255.0) as u8);
-    let shadow_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x - 1.0, rect.min.y + 1.5),
-        Pos2::new(rect.max.x + 1.0, rect.max.y + 3.5),
-    );
-    let shadow_alpha = if is_light_surround { 32.0 } else { 72.0 };
-    painter.rect_filled(shadow_rect, r, Color32::from_black_alpha((shadow_alpha * alpha) as u8));
-    let (fill, rim) = if is_light_surround {
-        let bg_a = ((216.0 + 18.0 * hover) * alpha).round().clamp(0.0, 255.0) as u8;
-        let rim_a = ((38.0 + 20.0 * hover) * alpha).round().clamp(0.0, 255.0) as u8;
-        (Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, bg_a), Color32::from_black_alpha(rim_a))
-    } else {
-        let bg_a = ((196.0 + 22.0 * hover) * alpha).round().clamp(0.0, 255.0) as u8;
-        let rim_a = ((38.0 + 22.0 * hover) * alpha).round().clamp(0.0, 255.0) as u8;
-        (Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, bg_a), Color32::from_white_alpha(rim_a))
-    };
-    painter.rect_filled(rect, r, fill);
-    painter.rect_stroke(rect, r, Stroke::new(1.0, rim), StrokeKind::Inside);
+    if !crate::theme::is_liquid_glass_active(painter.ctx()) {
+        let r = CornerRadius::same(((rect.height() * 0.5).round()).clamp(4.0, 255.0) as u8);
+        let (fill, rim) = crate::theme::solid_glass_fallback_colors(is_light_surround, hover, alpha);
+        painter.rect_filled(rect, r, fill);
+        painter.rect_stroke(rect, r, Stroke::new(1.0, rim), StrokeKind::Inside);
+    }
 }
 
 /// Convenience container that wraps contents inside a floating Liquid Glass capsule
 /// (`GlassPill`) and records its [`GlassPrimitive::pill_pts`] in `out.glass_primitives`.
+/// Uses `Color32::TRANSPARENT` fill and `Stroke::NONE` when Liquid Glass is active.
 pub fn glass_pill_frame<R>(
     ui: &mut Ui,
     out: &mut Output,
@@ -1160,26 +1155,24 @@ pub fn glass_pill_frame<R>(
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
     let alpha = opacity.clamp(0.0, 1.0);
-    let (fill, rim) = if is_light_surround {
-        (
-            Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, (216.0 * alpha) as u8),
-            Color32::from_black_alpha((38.0 * alpha) as u8),
-        )
+    let glass_active = crate::theme::is_liquid_glass_active(ui.ctx());
+    let frame = if glass_active {
+        egui::Frame::NONE
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .inner_margin(Margin::symmetric(8, 4))
     } else {
-        (
-            Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, (196.0 * alpha) as u8),
-            Color32::from_white_alpha((38.0 * alpha) as u8),
-        )
+        let (fill, rim) = crate::theme::solid_glass_fallback_colors(is_light_surround, 0.0, alpha);
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.0, rim))
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::symmetric(8, 4))
     };
-    let inner = egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0, rim))
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.multiply_opacity(alpha);
-            add_contents(ui)
-        });
+    let inner = frame.show(ui, |ui| {
+        ui.multiply_opacity(alpha);
+        add_contents(ui)
+    });
     let rect = inner.response.rect;
     let hovered = ui.rect_contains_pointer(rect);
     let pressed = interactive_single_button && hovered && ui.input(|i| i.pointer.primary_down());
@@ -1197,6 +1190,7 @@ pub fn glass_pill_frame<R>(
 
 /// Convenience container that wraps contents inside a floating Liquid Glass squircle card
 /// (`GlassCard`, `12.0 pt` radius) and records its [`GlassPrimitive::card_pts`] in `out.glass_primitives`.
+/// Uses `Color32::TRANSPARENT` fill and `Stroke::NONE` when Liquid Glass is active.
 pub fn glass_card_frame<R>(
     ui: &mut Ui,
     out: &mut Output,
@@ -1205,26 +1199,24 @@ pub fn glass_card_frame<R>(
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
     let alpha = opacity.clamp(0.0, 1.0);
-    let (fill, rim) = if is_light_surround {
-        (
-            Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, (224.0 * alpha) as u8),
-            Color32::from_black_alpha((40.0 * alpha) as u8),
-        )
+    let glass_active = crate::theme::is_liquid_glass_active(ui.ctx());
+    let frame = if glass_active {
+        egui::Frame::NONE
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .inner_margin(Margin::same(10))
     } else {
-        (
-            Color32::from_rgba_unmultiplied(0x18, 0x18, 0x1c, (214.0 * alpha) as u8),
-            Color32::from_white_alpha((42.0 * alpha) as u8),
-        )
+        let (fill, rim) = crate::theme::solid_glass_fallback_colors(is_light_surround, 0.0, alpha);
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.0, rim))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(10))
     };
-    let inner = egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0, rim))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.multiply_opacity(alpha);
-            add_contents(ui)
-        });
+    let inner = frame.show(ui, |ui| {
+        ui.multiply_opacity(alpha);
+        add_contents(ui)
+    });
     let rect = inner.response.rect;
     let hovered = ui.rect_contains_pointer(rect);
     emit_glass_card(
@@ -1778,14 +1770,14 @@ pub fn star_rating_bar(ui: &mut Ui, p: &Palette, rating: u8, size: f32) -> Optio
     clicked_star.map(|k| if k == rating { 0 } else { k })
 }
 
-const COLOR_LABELS: [&str; 6] = ["red", "orange", "yellow", "green", "blue", "purple"];
+pub const COLOR_LABELS: [&str; 7] = ["red", "orange", "yellow", "green", "blue", "purple", "pink"];
 
-/// Six macOS Finder / Mirume colour-label dots (Red, Orange, Yellow, Green,
-/// Blue, Purple). Clicking the active dot clears the label (`Some(None)`).
+/// Seven macOS Finder / Mirume colour-label dots (Red, Orange, Yellow, Green,
+/// Blue, Purple, Pink). Clicking the active dot clears the label (`Some(None)`).
 pub fn color_label_picker(ui: &mut Ui, p: &Palette, current: Option<&str>) -> Option<Option<&'static str>> {
-    let dot_d = 13.0;
-    let cell = 20.0;
-    let gap = 3.0;
+    let dot_d = 12.5;
+    let cell = 19.0;
+    let gap = 2.5;
     let total_w = cell * (COLOR_LABELS.len() as f32) + gap * ((COLOR_LABELS.len() - 1) as f32);
     let (outer_rect, outer_resp) = ui.allocate_exact_size(Vec2::new(total_w, cell), Sense::hover());
 
