@@ -2137,6 +2137,18 @@ dependencies = [
 [[package]]
 name = "mirume-raw"
 version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "cc",
+ "mirume-fsio",
+ "mirume-gpu",
+ "naga",
+ "pkg-config",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "wgpu",
+]
 
 [[package]]
 name = "mirume-session"

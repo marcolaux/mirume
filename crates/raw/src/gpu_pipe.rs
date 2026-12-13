@@ -1,0 +1,321 @@
+//! GPU RAW demosaic + colour + neutral highlight compute pipeline.
+//!
+//! Uses 2D textures (`R16Uint` sensor input -> `R32Float` WB-normalised
+//! intermediate -> `Rgba16Float` unclipped scene-linear output) so 24 MP,
+//! 60 MP, and 100 MP sensors stay clear of WebGPU's 128 MiB storage-buffer
+//! binding cap and benefit from hardware 2D texture-cache locality.
+
+use bytemuck::{Pod, Zeroable};
+use mirume_gpu::{wgpu, GpuContext};
+
+use crate::meta::{CfaPattern, HighlightMode, RawFrame, RawMeta, RawRenderParams};
+
+pub(crate) const WGSL: &str = include_str!("demosaic.wgsl");
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuParams {
+    dims: [u32; 4],
+    mode: [u32; 4],
+    bayer: [u32; 4],
+    black: [f32; 4],
+    white: [f32; 4],
+    wb_gain: [f32; 4],
+    mat_r: [f32; 4],
+    mat_g: [f32; 4],
+    mat_b: [f32; 4],
+    xtrans: [[u32; 4]; 9],
+}
+
+fn build_uniforms(meta: &RawMeta, params: &RawRenderParams) -> GpuParams {
+    let (out_w, out_h) = meta.output_size();
+    let (ax, ay) = meta.active_origin();
+    let (cfa_mode, bayer, xtrans) = match &meta.cfa {
+        CfaPattern::Bayer(b) => {
+            (0u32, [u32::from(b[0]), u32::from(b[1]), u32::from(b[2]), u32::from(b[3])], [[0u32; 4]; 9])
+        }
+        CfaPattern::XTrans(v) => {
+            let mut xt = [[1u32; 4]; 9];
+            for (i, &ch) in v.iter().take(36).enumerate() {
+                xt[i >> 2][i & 3] = u32::from(ch);
+            }
+            (1u32, [0, 1, 1, 2], xt)
+        }
+        CfaPattern::Monochrome => (2u32, [1, 1, 1, 1], [[1u32; 4]; 9]),
+    };
+    let hi_mode = match params.highlights {
+        HighlightMode::Clip => 0u32,
+        HighlightMode::NeutralReconstruct => 1u32,
+    };
+    let gain = (meta.baseline_exposure_ev + params.exposure_ev).exp2();
+    let m = meta.cam_to_srgb;
+    GpuParams {
+        dims: [meta.width, meta.height, out_w, out_h],
+        mode: [ax, ay, cfa_mode, hi_mode],
+        bayer,
+        black: meta.black_level,
+        white: meta.white_level,
+        wb_gain: [params.wb[0], params.wb[1], params.wb[2], gain],
+        mat_r: [m[0][0], m[0][1], m[0][2], 0.0],
+        mat_g: [m[1][0], m[1][1], m[1][2], 0.0],
+        mat_b: [m[2][0], m[2][1], m[2][2], 0.0],
+        xtrans,
+    }
+}
+
+/// Reusable compute pipelines for rendering unpacked [`RawFrame`]s into
+/// scene-linear `Rgba16Float` textures on the GPU.
+pub struct RawGpuPipeline {
+    norm_pipeline: wgpu::ComputePipeline,
+    demosaic_pipeline: wgpu::ComputePipeline,
+    norm_layout: wgpu::BindGroupLayout,
+    demosaic_layout: wgpu::BindGroupLayout,
+}
+
+impl RawGpuPipeline {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("raw demosaic"),
+            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+        });
+        let uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let norm_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("raw norm layout"),
+            entries: &[
+                uniform_entry,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let demosaic_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("raw demosaic layout"),
+            entries: &[
+                uniform_entry,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let norm_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("raw norm pipeline layout"),
+            bind_group_layouts: &[Some(&norm_layout)],
+            immediate_size: 0,
+        });
+        let demosaic_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("raw demosaic pipeline layout"),
+            bind_group_layouts: &[Some(&demosaic_layout)],
+            immediate_size: 0,
+        });
+
+        let norm_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_normalize_wb"),
+            layout: Some(&norm_pl),
+            module: &shader,
+            entry_point: Some("cs_normalize_wb"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let demosaic_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_demosaic_color"),
+            layout: Some(&demosaic_pl),
+            module: &shader,
+            entry_point: Some("cs_demosaic_color"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self { norm_pipeline, demosaic_pipeline, norm_layout, demosaic_layout }
+    }
+
+    /// Uploads `frame`, executes both compute passes, and returns the resulting
+    /// unclipped scene-linear `Rgba16Float` texture (`out_w × out_h`).
+    pub fn render(
+        &self,
+        gpu: &GpuContext,
+        frame: &RawFrame,
+        params: &RawRenderParams,
+    ) -> Result<wgpu::Texture, String> {
+        let meta = &frame.meta;
+        let pixel_count = (meta.width as usize)
+            .checked_mul(meta.height as usize)
+            .ok_or("raw dimensions overflow")?;
+        if frame.pixels.len() < pixel_count || pixel_count == 0 {
+            return Err("raw pixel buffer shorter than width * height".into());
+        }
+        let (out_w, out_h) = meta.output_size();
+        let max_dim = gpu.device.limits().max_texture_dimension_2d;
+        if meta.width > max_dim || meta.height > max_dim || out_w > max_dim || out_h > max_dim {
+            return Err(format!(
+                "dimensions {}×{} exceed device limit {max_dim}",
+                meta.width, meta.height
+            ));
+        }
+
+        let uniforms = build_uniforms(meta, params);
+        let uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raw params"),
+            size: std::mem::size_of::<GpuParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let raw_extent =
+            wgpu::Extent3d { width: meta.width, height: meta.height, depth_or_array_layers: 1 };
+        let raw_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("raw cfa u16"),
+            size: raw_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R16Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &raw_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&frame.pixels[..pixel_count]),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(meta.width * 2),
+                rows_per_image: Some(meta.height),
+            },
+            raw_extent,
+        );
+        let raw_view = raw_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let norm_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("raw cfa norm"),
+            size: raw_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let norm_view = norm_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let out_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("raw linear output"),
+            size: wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let norm_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raw norm bind"),
+            layout: &self.norm_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&raw_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&norm_view) },
+            ],
+        });
+        let demosaic_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raw demosaic bind"),
+            layout: &self.demosaic_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&norm_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&out_view) },
+            ],
+        });
+
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("raw demosaic") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("raw norm"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.norm_pipeline);
+            pass.set_bind_group(0, &norm_bind, &[]);
+            pass.dispatch_workgroups(meta.width.div_ceil(16), meta.height.div_ceil(16), 1);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("raw demosaic"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.demosaic_pipeline);
+            pass.set_bind_group(0, &demosaic_bind, &[]);
+            pass.dispatch_workgroups(out_w.div_ceil(16), out_h.div_ceil(16), 1);
+        }
+        gpu.queue.submit([enc.finish()]);
+        Ok(out_tex)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shader_validates() {
+        let src = super::WGSL;
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+}

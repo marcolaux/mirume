@@ -34,6 +34,10 @@ The detail lives in:
   - `ad24055`: milestone 0 (workspace, CI, read-only test, commands, egui shell)
   - `2780131`: milestone 1 part 1 (fast listing, Pass A/B ingest, library DB, session, CLI `scan`; LightCraft judged)
   - `de6f82a`: milestone 1 part 2 (`crates/grid` with paged 512² GPU cache, 38 tests, 301k-item benchmarks)
+  - `c80cdb9`: milestone 1 grid concurrency fixes (wgpu 30 lazy-zero-fill deadlock fix + stress test)
+  - `2917c48`: milestone 1 part 3 (`crates/media` thumbnail/preview extraction into `thumbs.sqlite`, `crates/viewer` `Rgba16Float` viewer, CLI/read-only integration)
+  - `b70981e`: milestone 1 part 4 (full app integration: persisted `library.sqlite` + `thumbs.sqlite`, `GridLayer`/`ViewerLayer` wiring, rebuilt `Mirume Rust Preview.app`)
+  - M2 part 1+2 (this commit): `crates/media` display-only LOG colour math/3D LUTs & surgical `.xmp` sidecars; `crates/raw` sandboxed LibRaw unpack-only worker + 2D-texture GPU RCD/X-Trans/Monochrome demosaic + CPU parity reference
 
   Commit with the CLAUDE.md form `git add <paths> && git commit -m "…" -- <paths>`.
   Nothing is pushed: the first CI run on GitHub needs a push, which the user
@@ -473,6 +477,44 @@ Run commands are in each spike's README.
 - **Run 120 Hz GPU benchmarks on mains power with Low Power Mode off.** Low
   Power Mode or a dimmed display drops the built-in panel to 60 Hz, turning
   every frame into a late frame (>12.5 ms) and invalidating the run.
+- **Keep RAW GPU intermediates in 2D textures (`R16Uint` + `R32Float`), not
+  storage buffers.** WebGPU's default `max_storage_buffer_binding_size` is
+  128 MiB, which a 24 MP `vec2<f32>` buffer (192 MB) overflows immediately.
+  Uploading raw `u16` directly to `R16Uint` (zero CPU repacking) and storing
+  signed WB-normalised values in `R32Float` (negative sign = sensor clip) works
+  up to 100 MP+ and runs a 24 MP Bayer GPU demosaic (including upload) in
+  **56–60 ms** even in debug builds.
+
+## Milestone 2 — Part 1 & 2 (2026-12-13)
+
+- **`crates/media` LOG & XMP:**
+  - `log_color.rs`: display-only EOTF + 3×3 D65 gamut matrices for all 8 vendor
+    LOG curves (Apple Log, S-Log2/3, V-Log, C-Log3, D-Log, N-Log, F-Log2),
+    3D LUT generator, and `.cube` LUT parser (invariant 2: display-only).
+  - `xmp.rs`: pure-Rust `.xmp` sidecar reader and surgical atomic rating/label
+    writer that preserves foreign properties (`crs:`, `dc:subject`, `lr:`) and
+    never touches media originals (invariant 3).
+- **`crates/raw` (unpack-only worker + GPU/CPU demosaic):**
+  - `libraw_shim.cpp` + `build.rs` (optional `--features libraw`): calls **only**
+    `LibRaw::open_buffer()` + `LibRaw::unpack()` + metadata extraction — never
+    `dcraw_process()` or `open_file()`. Tested against Homebrew LibRaw 0.22.3.
+  - `worker.rs` + `src/bin/worker.rs` (`mirume-raw-worker`): reads raw bytes
+    strictly through `SourceFs` in the host and pipes them over `stdin` to a
+    persistent child wrapped in macOS `sandbox-exec` (`deny network*`,
+    `deny file-write*`, single `libomp` `/private/tmp/__KMP_REGISTERED_LIB_*`
+    exception), with automatic crash/respawn recovery and a built-in zero-C-dep
+    uncompressed 16-bit TIFF/DNG reader for default CI builds.
+  - `demosaic.wgsl`, `gpu_pipe.rs`, `color.rs`, `cpu.rs`: 2-pass compute
+    pipeline (`R16Uint` -> `R32Float` -> unclipped scene-linear `Rgba16Float`)
+    supporting clean-room Bayer RCD edge-directed demosaic, 6×6 X-Trans,
+    Monochrome exact 1:1 passthrough (zero smoothing), pre-matrix WB, DNG
+    colour matrices + Bradford D50→D65, and neutral highlight reconstruction
+    (zero magenta cast).
+  - Verified: **107 workspace tests** (`--locked`, 108 with `mirume-raw/libraw`),
+    GPU/CPU parity `< 1/255` across Bayer/X-Trans/Monochrome/highlights,
+    24 MP GPU demosaic **56–60 ms** (well below the 800 ms M2 bar), Clippy
+    clean (`-D warnings`) on both feature sets, and full-workspace Windows +
+    Linux `cargo check --all-targets` clean.
 
 ## Next steps, in order
 
@@ -487,16 +529,18 @@ Run commands are in each spike's README.
    and Linux (cross-checking Windows/Linux locally stops at bundled SQLite's C
    compiler, so CI is what verifies those builds).
 
-### Ready to build next (M2: view, or optional M1 verification)
+### Ready to build next (remaining M2: video + viewer/app integration)
 5. **Mains-power 120 Hz grid rerun (optional M1 check):** rerun `crates/grid` vs
    `spikes/grid` light-scroll pacing on mains power with Low Power Mode off.
-6. **Start M2 (`crates/raw`, `crates/video`, `crates/media` XMP/LOG):**
-   - `crates/raw`: LibRaw decode-only sandboxed worker + GPU Bayer/X-Trans
-     demosaic, DNG profiles, and neutral highlight reconstruction.
-   - `crates/video`: zero-copy VideoToolbox playback, seeking/scrubbing with a
-     warm decoder session, and audio.
-   - HDR verification on the built-in display alone, display-only LOG shader,
-     and new-file-only `.xmp` ratings.
+6. **Finish M2 (`crates/video` + M2 app/viewer integration):**
+   - `crates/video`: zero-copy `CVPixelBuffer`/`IOSurface` -> `wgpu::Texture`
+     VideoToolbox playback, display-only LOG 3D LUT shader (using
+     `mirume-media::log_color`), seeking/scrubbing with a warm decoder session,
+     and audio.
+   - Viewer/session/app integration: progressive RAW full-render upgrade in
+     `crates/viewer`, video playback + transport controls, display-only LOG
+     toggle, `.xmp` star-rating writes through `WriteGate` (extending
+     `cli/tests/read_only.rs`), and HDR verification on the built-in display alone.
 
 ### Later / conditional
 8. **Frame pacing under load:** try wgpu 31 with a patched egui-wgpu, and

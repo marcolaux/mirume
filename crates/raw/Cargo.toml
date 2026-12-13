@@ -1,13 +1,37 @@
 [package]
 name = "mirume-raw"
-description = "RAW rendering: LibRaw in a sandboxed worker, DNG profiles, highlight reconstruction."
+description = "RAW rendering: LibRaw unpack-only sandboxed worker, GPU RCD/X-Trans/Monochrome demosaic, DNG colour matrices, and neutral highlight reconstruction."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Links system libraw_r (via pkg-config) into the unpack-only decode shim.
+# Off by default so CI and Windows/Linux cross-checks build with zero C deps.
+libraw = ["dep:cc", "dep:pkg-config"]
+
+[[bin]]
+name = "mirume-raw-worker"
+path = "src/bin/worker.rs"
+
 [dependencies]
+mirume-fsio.workspace = true
+mirume-gpu.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

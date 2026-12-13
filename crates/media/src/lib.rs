@@ -7,12 +7,14 @@
 //! its WAL siblings) inside a folder allowed by [`mirume_fsio::write::WriteGate`].
 
 pub mod decode;
+pub mod log_color;
 #[cfg(target_os = "macos")]
 mod mac;
 pub mod orient;
 pub mod pipeline;
 pub mod preview;
 pub mod store;
+pub mod xmp;
 
 pub use decode::{
     DecodedImage, DecoderScratch, EncodedThumbnail, GRID_JPEG_QUALITY, GRID_MAX_EDGE, MediaError, VIEWER_MAX_EDGE,
