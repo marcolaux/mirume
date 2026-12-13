@@ -126,10 +126,12 @@ pub fn upgrade_if_needed(path: &Path, gate: &WriteGate) -> Result<Option<Upgrade
     )?;
     schema::v2_compat(&tx)?;
     schema::v3_immich(&tx)?;
+    schema::v4_xmp_dismiss(&tx)?;
     let t = crate::now();
     tx.execute("INSERT OR IGNORE INTO mirume_migrations (identifier, applied_at) VALUES ('rust.v1.browse', ?1)", [t])?;
     tx.execute("INSERT OR IGNORE INTO mirume_migrations (identifier, applied_at) VALUES ('rust.v2.compat', ?1)", [t])?;
     tx.execute("INSERT OR IGNORE INTO mirume_migrations (identifier, applied_at) VALUES ('rust.v3.immich', ?1)", [t])?;
+    tx.execute("INSERT OR IGNORE INTO mirume_migrations (identifier, applied_at) VALUES ('rust.v4.xmp_dismiss', ?1)", [t])?;
     tx.execute(
         "INSERT OR IGNORE INTO grdb_migrations (identifier) VALUES (?1)",
         [schema::RUST_CUTOVER_SENTINEL],

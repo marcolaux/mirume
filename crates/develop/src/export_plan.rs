@@ -4,11 +4,11 @@
 //! HEIF 8/10/10-bit HDR, `img-parts` EXIF/GPS-strip metadata copy, border frame,
 //! token naming, virtual-copy batch export, and `mirume-video` dispatch).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
@@ -27,9 +27,15 @@ use moxcms::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::export::{ExportError, develop_upright_tiles, orient_rgba_f32};
+pub use crate::export::ExportDevelopContext;
+use crate::export::{ExportError, develop_upright_tiles_with_context, orient_rgba_f32};
+use crate::lut::{FilmLutRegistry, LutResolver, bundled_film_luts};
 use crate::recipe::EditRecipe;
 use crate::tiles::{TileImage, srgb_to_linear};
+
+/// Per-item develop context alias for [`ExportPlan::execute_with_resolvers`] and
+/// [`ExportPlan::execute_with_contexts`].
+pub type ItemExportContext = ExportDevelopContext;
 
 /// Maximum pixels permitted when upscaling an export (`200 MP`, matching `ExportRenderer.swift`).
 pub const MAXIMUM_EXPORT_PIXELS: u64 = 200_000_000;
@@ -1018,24 +1024,169 @@ pub fn transform_linear_srgb_to_space(
 // 5. EXIF / GPS-Strip Metadata Filtering & Container Injection
 // ============================================================================
 
-/// Extracts raw TIFF EXIF bytes from a JPEG/PNG/TIFF source byte slice (if any).
+/// Extracts clean, compact TIFF EXIF (+ optional IPTC/GPS) bytes from a JPEG, PNG, TIFF,
+/// DNG, ARW, NEF, RW2, ORF, CR3, RAF, or HEIC source byte slice (if any).
+///
+/// - For TIFF-based RAWs (`.DNG`, `.ARW`, `.NEF`), strips all raw sensor strip/tile/SubIFD
+///   and DNG data tags (`0x0111, 0x0117, 0x0142..=0x0145, 0x014A, 0xC612..=0xC7B5`, etc.)
+///   so multi-megabyte RAW tags never blow up JPEG APP1.
+/// - On macOS, falls back to `ImageIO` (`CGImageSourceCopyPropertiesAtIndex`) for `.CR3`,
+///   `.RAF`, `.HEIC`, `.RW2`, `.ORF`, and vendor SubIFD RAWs.
 pub fn extract_source_exif_bytes(source_bytes: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    let has_app13_iptc = source_bytes.starts_with(&[0xFF, 0xD8])
+        && source_bytes.windows(13).any(|w| w == b"Photoshop 3.0");
+    #[cfg(not(target_os = "macos"))]
+    let has_app13_iptc = false;
+
+    if !has_app13_iptc
+        && let Ok(Some(dyn_img)) = DynImage::from_bytes(Bytes::copy_from_slice(source_bytes))
+        && let Some(exif) = dyn_img.exif()
+    {
+        return sanitize_raw_tiff_to_exif(&exif).or_else(|| Some(exif.to_vec()));
+    }
+
+    // Classic TIFF / TIFF-based RAW header (`II*\0` or `MM\0*`: TIFF, DNG, ARW, NEF, CR2).
+    if source_bytes.len() >= 8
+        && (&source_bytes[0..4] == b"II\x2A\0" || &source_bytes[0..4] == b"MM\0\x2A")
+        && let Some((sanitized, has_exif_sub)) = sanitize_raw_tiff_to_exif_with_info(source_bytes)
+    {
+        #[cfg(target_os = "macos")]
+        if !has_exif_sub
+            && source_bytes.len() > 512
+            && let Some(via_io) = extract_exif_via_imageio_macos(source_bytes)
+        {
+            return Some(via_io);
+        }
+        let _ = has_exif_sub;
+        return Some(sanitized);
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(via_io) = extract_exif_via_imageio_macos(source_bytes) {
+        return Some(via_io);
+    }
+
+    // Fallback for JPEG with APP13 if ImageIO wasn't used or returned None.
     if let Ok(Some(dyn_img)) = DynImage::from_bytes(Bytes::copy_from_slice(source_bytes))
         && let Some(exif) = dyn_img.exif()
     {
-        return Some(exif.to_vec());
+        return sanitize_raw_tiff_to_exif(&exif).or_else(|| Some(exif.to_vec()));
     }
-    // Raw TIFF header (`II*\0` or `MM\0*`).
-    if source_bytes.len() >= 8
-        && (&source_bytes[0..4] == b"II\x2A\0" || &source_bytes[0..4] == b"MM\0\x2A")
-    {
-        return Some(source_bytes.to_vec());
-    }
+
     None
+}
+
+/// Returns `true` for raw image data, strip/tile layout, SubIFD, embedded preview, CFA,
+/// source ICC, and DNG specification tags (`0xC612..=0xC7B5`) that must never be copied
+/// into exported still EXIF headers.
+fn is_raw_or_raster_ifd0_strip_tag(tag: u16) -> bool {
+    matches!(
+        tag,
+        0x00FE // NewSubfileType
+            | 0x00FF // SubfileType
+            | 0x0100..=0x0106 // ImageWidth, ImageLength, BitsPerSample, Compression, PhotometricInterpretation
+            | 0x0111 // StripOffsets
+            | 0x0115..=0x0119 // SamplesPerPixel, RowsPerStrip, StripByteCounts, Min/MaxSampleValue
+            | 0x011C // PlanarConfiguration
+            | 0x0122 | 0x0123 // GrayResponseUnit/Curve
+            | 0x013D..=0x013F // Predictor, WhitePoint, PrimaryChromaticities
+            | 0x0142..=0x0145 // TileWidth, TileLength, TileOffsets, TileByteCounts
+            | 0x014A // SubIFDs (DNG / ARW / NEF raw sensor SubIFDs)
+            | 0x0152 | 0x0153 // ExtraSamples, SampleFormat
+            | 0x0201 | 0x0202 // JPEGInterchangeFormat, JPEGInterchangeFormatLength
+            | 0x0211..=0x0214 // YCbCrCoefficients/SubSampling/Positioning/ReferenceBlackWhite
+            | 0x828D..=0x828F // CFARepeatPatternDim, CFAPattern, BatteryLevel
+            | 0x8773 // InterColorProfile (output ICC is embedded separately)
+            | 0x9216 | 0x9217 // TIFF/EP StandardID, SensingMethod
+            | 0xC4A5 // PrintIM
+            | 0xC612..=0xC7B5 // All DNG tags, ColorMatrix, LinearizationTable, OpcodeList1..3, etc.
+    )
+}
+
+fn sanitize_raw_tiff_to_exif(raw_tiff: &[u8]) -> Option<Vec<u8>> {
+    sanitize_raw_tiff_to_exif_with_info(raw_tiff).map(|(b, _)| b)
+}
+
+fn sanitize_raw_tiff_to_exif_with_info(raw_tiff: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let tiff = raw_tiff.strip_prefix(b"Exif\0\0").unwrap_or(raw_tiff);
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little = match &tiff[0..4] {
+        b"II\x2A\0" => true,
+        b"MM\0\x2A" => false,
+        _ => return None,
+    };
+    let s = tiff.get(4..8)?;
+    let ifd0_off = (if little {
+        u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+    } else {
+        u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+    }) as usize;
+    let entries = parse_ifd_entries(tiff, ifd0_off, little)?;
+
+    const TAG_GPS_IFD: u16 = 0x8825;
+    const TAG_EXIF_IFD: u16 = 0x8769;
+    const TAG_IPTC: u16 = 0x83BB;
+    const TAG_XMP: u16 = 0x02BC;
+
+    let mut clean_ifd0: Vec<RawIfdEntry> = Vec::new();
+    let mut exif_sub: Option<Vec<RawIfdEntry>> = None;
+    let mut gps_sub: Option<Vec<RawIfdEntry>> = None;
+
+    for entry in entries {
+        if is_raw_or_raster_ifd0_strip_tag(entry.tag) {
+            continue;
+        }
+        if entry.tag == TAG_EXIF_IFD {
+            if let Some(sub_off) = entry.value_as_u32(little)
+                && let Some(mut sub) = parse_ifd_entries(tiff, sub_off as usize, little)
+            {
+                sub.retain(|e| !is_raw_or_raster_ifd0_strip_tag(e.tag) && e.data.len() <= 32_768);
+                sub.sort_by_key(|e| e.tag);
+                exif_sub = Some(sub);
+            }
+            continue;
+        }
+        if entry.tag == TAG_GPS_IFD {
+            if let Some(sub_off) = entry.value_as_u32(little)
+                && let Some(mut sub) = parse_ifd_entries(tiff, sub_off as usize, little)
+            {
+                sub.retain(|e| e.data.len() <= 8_192);
+                sub.sort_by_key(|e| e.tag);
+                gps_sub = Some(sub);
+            }
+            continue;
+        }
+        let max_len = if matches!(entry.tag, TAG_IPTC | TAG_XMP) { 32_768 } else { 16_384 };
+        if entry.data.len() > max_len {
+            continue;
+        }
+        clean_ifd0.push(entry);
+    }
+
+    let has_exif_sub = exif_sub.as_ref().is_some_and(|s| !s.is_empty());
+    if clean_ifd0.is_empty() && !has_exif_sub && gps_sub.as_ref().is_none_or(Vec::is_empty) {
+        return None;
+    }
+
+    let mut ifd0_for_ser = clean_ifd0.clone();
+    let mut out = serialize_exif_tiff(&mut ifd0_for_ser, exif_sub.as_deref(), gps_sub.as_deref(), little);
+    // Guard JPEG APP1 64 KiB ceiling by dropping MakerNote (0x927C) & XMP (0x02BC) if oversized.
+    if out.len() > 60_000 {
+        clean_ifd0.retain(|e| e.tag != TAG_XMP);
+        if let Some(ref mut sub) = exif_sub {
+            sub.retain(|e| e.tag != 0x927C);
+        }
+        out = serialize_exif_tiff(&mut clean_ifd0, exif_sub.as_deref(), gps_sub.as_deref(), little);
+    }
+    Some((out, has_exif_sub))
 }
 
 /// Filters a raw TIFF EXIF payload (`II*\0...` or `MM\0*...`, with or without
 /// leading `Exif\0\0`) according to [`ExportMetadataPolicy`]:
+/// - Always strips raw strip/tile/SubIFD/DNG data tags (`0x0111, 0x0117, 0x0142..=0x0145, 0x014A, 0xC612..=0xC7B5`).
 /// - Always forces `Orientation` (tag `0x0112`) = `1` (since exported pixels are upright).
 /// - Under `StripGps` / `CopyrightAndCameraOnly`, removes GPS IFD pointer (`0x8825`).
 /// - Under `CopyrightAndCameraOnly`, keeps only camera/copyright/exposure/ExifIFD/Orientation tags.
@@ -1050,7 +1201,14 @@ pub fn filter_exif_tiff_bytes(
     if policy == ExportMetadataPolicy::None {
         return None;
     }
-    let tiff = raw_exif.strip_prefix(b"Exif\0\0").unwrap_or(raw_exif);
+    let stripped = raw_exif.strip_prefix(b"Exif\0\0").unwrap_or(raw_exif);
+    let converted;
+    let tiff = if stripped.len() >= 8 && (&stripped[0..4] == b"II\x2A\0" || &stripped[0..4] == b"MM\0\x2A") {
+        stripped
+    } else {
+        converted = extract_source_exif_bytes(raw_exif)?;
+        converted.strip_prefix(b"Exif\0\0").unwrap_or(&converted)
+    };
     if tiff.len() < 8 {
         return None;
     }
@@ -1076,17 +1234,22 @@ pub fn filter_exif_tiff_bytes(
     const TAG_GPS_IFD: u16 = 0x8825;
     const TAG_EXIF_IFD: u16 = 0x8769;
     const TAG_XMP: u16 = 0x02BC;
+    const TAG_IPTC: u16 = 0x83BB;
 
     let mut filtered_ifd0: Vec<RawIfdEntry> = Vec::new();
     let mut exif_sub_entries: Option<Vec<RawIfdEntry>> = None;
     let mut gps_sub_entries: Option<Vec<RawIfdEntry>> = None;
 
     for entry in entries {
+        if is_raw_or_raster_ifd0_strip_tag(entry.tag) {
+            continue;
+        }
         if entry.tag == TAG_GPS_IFD {
             if policy == ExportMetadataPolicy::All
                 && let Some(sub_off) = entry.value_as_u32(little)
-                && let Some(sub) = parse_ifd_entries(tiff, sub_off as usize, little)
+                && let Some(mut sub) = parse_ifd_entries(tiff, sub_off as usize, little)
             {
+                sub.retain(|e| e.data.len() <= 8_192);
                 gps_sub_entries = Some(sub);
             }
             continue;
@@ -1106,10 +1269,15 @@ pub fn filter_exif_tiff_bytes(
         }
         if entry.tag == TAG_EXIF_IFD {
             if let Some(sub_off) = entry.value_as_u32(little)
-                && let Some(sub) = parse_ifd_entries(tiff, sub_off as usize, little)
+                && let Some(mut sub) = parse_ifd_entries(tiff, sub_off as usize, little)
             {
+                sub.retain(|e| !is_raw_or_raster_ifd0_strip_tag(e.tag) && e.data.len() <= 32_768);
                 exif_sub_entries = Some(sub);
             }
+            continue;
+        }
+        let max_len = if matches!(entry.tag, TAG_IPTC | TAG_XMP) { 32_768 } else { 16_384 };
+        if entry.data.len() > max_len {
             continue;
         }
         filtered_ifd0.push(entry);
@@ -1131,12 +1299,26 @@ pub fn filter_exif_tiff_bytes(
     }
 
     // Re-serialize a compact, strictly valid TIFF EXIF block (IFD0 + optional Exif & GPS SubIFDs).
-    Some(serialize_exif_tiff(
-        &mut filtered_ifd0,
+    let mut ifd0_try = filtered_ifd0.clone();
+    let mut out = serialize_exif_tiff(
+        &mut ifd0_try,
         exif_sub_entries.as_deref(),
         gps_sub_entries.as_deref(),
         little,
-    ))
+    );
+    if out.len() > 60_000 {
+        filtered_ifd0.retain(|e| e.tag != TAG_XMP);
+        if let Some(ref mut sub) = exif_sub_entries {
+            sub.retain(|e| e.tag != 0x927C);
+        }
+        out = serialize_exif_tiff(
+            &mut filtered_ifd0,
+            exif_sub_entries.as_deref(),
+            gps_sub_entries.as_deref(),
+            little,
+        );
+    }
+    Some(out)
 }
 
 /// Validates that `exif_bytes` can be parsed by `kamadak-exif` and reports whether
@@ -1418,7 +1600,9 @@ pub fn encode_developed_for_preset(
                 .map_err(|e| ExportError::Encode(format!("img-parts jpeg parse failed: {e}")))?;
             jpeg.set_icc_profile(Some(Bytes::from(icc_bytes.clone())));
             if let Some(exif) = filtered_exif {
-                jpeg.set_exif(Some(Bytes::from(exif)));
+                // Strip TIFF IPTC (0x83BB) from JPEG APP1 if present so APP1 remains pure EXIF/GPS.
+                let clean_jpeg_exif = strip_ifd0_tag(&exif, 0x83BB).unwrap_or(exif);
+                jpeg.set_exif(Some(Bytes::from(clean_jpeg_exif)));
             }
             let mut out = Vec::new();
             jpeg.encoder()
@@ -1454,7 +1638,11 @@ pub fn encode_developed_for_preset(
                 .map_err(|e| ExportError::Encode(format!("tiff icc profile error: {e}")))?;
             enc.write_image(&rgb8, final_w, final_h, image::ExtendedColorType::Rgb8)
                 .map_err(|e| ExportError::Encode(e.to_string()))?;
-            raw_buf.into_inner()
+            let tiff_bytes = raw_buf.into_inner();
+            match filtered_exif.as_deref() {
+                Some(exif) => inject_tiff_metadata(tiff_bytes, exif)?,
+                None => tiff_bytes,
+            }
         }
         ExportRecipeFormat::Tiff16 => {
             let rgb_f = transform_linear_srgb_to_space(&framed, preset.color_space, false)?;
@@ -1466,17 +1654,42 @@ pub fn encode_developed_for_preset(
                 .map_err(|e| ExportError::Encode(format!("tiff icc profile error: {e}")))?;
             enc.write_image(raw_bytes, final_w, final_h, image::ExtendedColorType::Rgb16)
                 .map_err(|e| ExportError::Encode(e.to_string()))?;
-            raw_buf.into_inner()
+            let tiff_bytes = raw_buf.into_inner();
+            match filtered_exif.as_deref() {
+                Some(exif) => inject_tiff_metadata(tiff_bytes, exif)?,
+                None => tiff_bytes,
+            }
         }
-        ExportRecipeFormat::Heic8 { quality } => {
-            encode_heic_dispatch(&framed, final_w, final_h, preset.color_space, &icc_bytes, HeicVariant::Sdr8(quality))?
-        }
-        ExportRecipeFormat::Heic10 { quality } => {
-            encode_heic_dispatch(&framed, final_w, final_h, preset.color_space, &icc_bytes, HeicVariant::Sdr10(quality))?
-        }
-        ExportRecipeFormat::Heic10Hdr { quality } => {
-            encode_heic_dispatch(&framed, final_w, final_h, preset.color_space, &icc_bytes, HeicVariant::Hdr10(quality))?
-        }
+        ExportRecipeFormat::Heic8 { quality } => encode_heic_dispatch(
+            &framed,
+            final_w,
+            final_h,
+            preset.color_space,
+            &icc_bytes,
+            HeicVariant::Sdr8(quality),
+            filtered_exif.as_deref(),
+            preset.metadata,
+        )?,
+        ExportRecipeFormat::Heic10 { quality } => encode_heic_dispatch(
+            &framed,
+            final_w,
+            final_h,
+            preset.color_space,
+            &icc_bytes,
+            HeicVariant::Sdr10(quality),
+            filtered_exif.as_deref(),
+            preset.metadata,
+        )?,
+        ExportRecipeFormat::Heic10Hdr { quality } => encode_heic_dispatch(
+            &framed,
+            final_w,
+            final_h,
+            preset.color_space,
+            &icc_bytes,
+            HeicVariant::Hdr10(quality),
+            filtered_exif.as_deref(),
+            preset.metadata,
+        )?,
     };
 
     Ok(EncodedRecipeOutput {
@@ -1498,7 +1711,420 @@ pub fn encode_linear_heic_8bit(developed: &TileImage, quality: u8) -> Result<Vec
         ExportColorSpace::DisplayP3,
         &icc,
         HeicVariant::Sdr8(quality),
+        None,
+        ExportMetadataPolicy::None,
     )
+}
+
+fn strip_ifd0_tag(exif_bytes: &[u8], remove_tag: u16) -> Option<Vec<u8>> {
+    let tiff = exif_bytes.strip_prefix(b"Exif\0\0").unwrap_or(exif_bytes);
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little = match &tiff[0..4] {
+        b"II\x2A\0" => true,
+        b"MM\0\x2A" => false,
+        _ => return None,
+    };
+    let s = tiff.get(4..8)?;
+    let ifd0_off = (if little {
+        u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+    } else {
+        u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+    }) as usize;
+    let entries = parse_ifd_entries(tiff, ifd0_off, little)?;
+    if !entries.iter().any(|e| e.tag == remove_tag) {
+        return None;
+    }
+    let mut ifd0 = Vec::new();
+    let mut exif_sub = None;
+    let mut gps_sub = None;
+    for entry in entries {
+        if entry.tag == remove_tag {
+            continue;
+        }
+        if entry.tag == 0x8769 {
+            exif_sub = entry
+                .value_as_u32(little)
+                .and_then(|off| parse_ifd_entries(tiff, off as usize, little));
+            continue;
+        }
+        if entry.tag == 0x8825 {
+            gps_sub = entry
+                .value_as_u32(little)
+                .and_then(|off| parse_ifd_entries(tiff, off as usize, little));
+            continue;
+        }
+        ifd0.push(entry);
+    }
+    Some(serialize_exif_tiff(&mut ifd0, exif_sub.as_deref(), gps_sub.as_deref(), little))
+}
+
+fn convert_ifd_entry_to_little_endian(entry: &RawIfdEntry, src_little: bool) -> RawIfdEntry {
+    if src_little {
+        return entry.clone();
+    }
+    let mut data = entry.data.clone();
+    match entry.typ {
+        3 | 8 => {
+            for chunk in data.as_chunks_mut::<2>().0 {
+                chunk.reverse();
+            }
+        }
+        4 | 9 | 11 => {
+            for chunk in data.as_chunks_mut::<4>().0 {
+                chunk.reverse();
+            }
+        }
+        5 | 10 => {
+            for chunk in data.as_chunks_mut::<8>().0 {
+                chunk[0..4].reverse();
+                chunk[4..8].reverse();
+            }
+        }
+        12 => {
+            for chunk in data.as_chunks_mut::<8>().0 {
+                chunk.reverse();
+            }
+        }
+        _ => {}
+    }
+    RawIfdEntry {
+        tag: entry.tag,
+        typ: entry.typ,
+        count: entry.count,
+        data,
+    }
+}
+
+/// Injects filtered camera/EXIF/IPTC/GPS metadata tags into a little-endian classic TIFF
+/// produced by `TiffEncoder`, preserving the encoder's exact pixel strips and `moxcms`
+/// ICC profile tag (`0x8773`) byte-for-byte.
+fn inject_tiff_metadata(mut tiff_bytes: Vec<u8>, filtered_exif: &[u8]) -> Result<Vec<u8>, ExportError> {
+    if tiff_bytes.len() < 8 || &tiff_bytes[0..4] != b"II\x2A\0" {
+        return Ok(tiff_bytes);
+    }
+    let orig_ifd0_off = u32::from_le_bytes([tiff_bytes[4], tiff_bytes[5], tiff_bytes[6], tiff_bytes[7]]) as usize;
+    let Some(cnt_b) = tiff_bytes.get(orig_ifd0_off..orig_ifd0_off + 2) else {
+        return Ok(tiff_bytes);
+    };
+    let orig_count = u16::from_le_bytes([cnt_b[0], cnt_b[1]]) as usize;
+
+    let exif_tiff = filtered_exif.strip_prefix(b"Exif\0\0").unwrap_or(filtered_exif);
+    if exif_tiff.len() < 8 {
+        return Ok(tiff_bytes);
+    }
+    let exif_little = match &exif_tiff[0..4] {
+        b"II\x2A\0" => true,
+        b"MM\0\x2A" => false,
+        _ => return Ok(tiff_bytes),
+    };
+    let exif_ifd0_off = {
+        let s = &exif_tiff[4..8];
+        (if exif_little {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        }) as usize
+    };
+    let Some(meta_entries_raw) = parse_ifd_entries(exif_tiff, exif_ifd0_off, exif_little) else {
+        return Ok(tiff_bytes);
+    };
+
+    // Keep all raster/layout/ICC tags emitted by `TiffEncoder` untouched.
+    let is_encoder_owned_tag = |tag: u16| -> bool {
+        is_raw_or_raster_ifd0_strip_tag(tag) || matches!(tag, 0x011A | 0x011B | 0x0128 | 0x8773)
+    };
+
+    let mut exif_sub: Option<Vec<RawIfdEntry>> = None;
+    let mut gps_sub: Option<Vec<RawIfdEntry>> = None;
+    let mut new_meta: Vec<RawIfdEntry> = Vec::new();
+
+    for entry in meta_entries_raw {
+        if is_encoder_owned_tag(entry.tag) {
+            continue;
+        }
+        if entry.tag == 0x8769 {
+            if let Some(off) = entry.value_as_u32(exif_little)
+                && let Some(sub) = parse_ifd_entries(exif_tiff, off as usize, exif_little)
+            {
+                let mut conv: Vec<RawIfdEntry> =
+                    sub.iter().map(|e| convert_ifd_entry_to_little_endian(e, exif_little)).collect();
+                conv.sort_by_key(|e| e.tag);
+                exif_sub = Some(conv);
+            }
+            continue;
+        }
+        if entry.tag == 0x8825 {
+            if let Some(off) = entry.value_as_u32(exif_little)
+                && let Some(sub) = parse_ifd_entries(exif_tiff, off as usize, exif_little)
+            {
+                let mut conv: Vec<RawIfdEntry> =
+                    sub.iter().map(|e| convert_ifd_entry_to_little_endian(e, exif_little)).collect();
+                conv.sort_by_key(|e| e.tag);
+                gps_sub = Some(conv);
+            }
+            continue;
+        }
+        new_meta.push(convert_ifd_entry_to_little_endian(&entry, exif_little));
+    }
+
+    let has_exif = exif_sub.as_ref().is_some_and(|s| !s.is_empty());
+    let has_gps = gps_sub.as_ref().is_some_and(|s| !s.is_empty());
+    if has_exif {
+        new_meta.push(RawIfdEntry::long_u32(0x8769, 0, true));
+    }
+    if has_gps {
+        new_meta.push(RawIfdEntry::long_u32(0x8825, 0, true));
+    }
+    if !new_meta.iter().any(|e| e.tag == 0x0112) {
+        new_meta.push(RawIfdEntry::short_u16(0x0112, 1, true));
+    }
+
+    enum MergedRecord {
+        Existing(u16, [u8; 12]),
+        Added(RawIfdEntry),
+    }
+    impl MergedRecord {
+        fn tag(&self) -> u16 {
+            match self {
+                Self::Existing(t, _) => *t,
+                Self::Added(e) => e.tag,
+            }
+        }
+    }
+
+    let replaced_tags: HashSet<u16> = new_meta.iter().map(|e| e.tag).collect();
+    let mut merged: Vec<MergedRecord> = Vec::with_capacity(orig_count + new_meta.len());
+    for i in 0..orig_count {
+        let base = orig_ifd0_off + 2 + i * 12;
+        let Some(slice) = tiff_bytes.get(base..base + 12) else {
+            return Ok(tiff_bytes);
+        };
+        let tag = u16::from_le_bytes([slice[0], slice[1]]);
+        if replaced_tags.contains(&tag) && !is_encoder_owned_tag(tag) {
+            continue;
+        }
+        let mut raw12 = [0u8; 12];
+        raw12.copy_from_slice(slice);
+        merged.push(MergedRecord::Existing(tag, raw12));
+    }
+    let existing_tags: HashSet<u16> = merged.iter().map(MergedRecord::tag).collect();
+    for e in new_meta {
+        if !existing_tags.contains(&e.tag) {
+            merged.push(MergedRecord::Added(e));
+        }
+    }
+    merged.sort_by_key(MergedRecord::tag);
+
+    if tiff_bytes.len() % 2 == 1 {
+        tiff_bytes.push(0);
+    }
+    let new_ifd0_off = tiff_bytes.len();
+    let ifd0_size = 2 + merged.len() * 12 + 4;
+    let ifd0_data_start = new_ifd0_off + ifd0_size;
+    let mut extra_ifd0: Vec<u8> = Vec::new();
+    let mut exif_ptr_patch_pos = None;
+    let mut gps_ptr_patch_pos = None;
+
+    write_u16(&mut tiff_bytes, merged.len() as u16, true);
+    for item in &merged {
+        match item {
+            MergedRecord::Existing(_, raw12) => tiff_bytes.extend_from_slice(raw12),
+            MergedRecord::Added(entry) => {
+                write_u16(&mut tiff_bytes, entry.tag, true);
+                write_u16(&mut tiff_bytes, entry.typ, true);
+                write_u32(&mut tiff_bytes, entry.count, true);
+                if entry.tag == 0x8769 && has_exif {
+                    exif_ptr_patch_pos = Some(tiff_bytes.len());
+                    write_u32(&mut tiff_bytes, 0, true);
+                } else if entry.tag == 0x8825 && has_gps {
+                    gps_ptr_patch_pos = Some(tiff_bytes.len());
+                    write_u32(&mut tiff_bytes, 0, true);
+                } else if entry.data.len() <= 4 {
+                    let mut inline = [0u8; 4];
+                    inline[..entry.data.len()].copy_from_slice(&entry.data);
+                    tiff_bytes.extend_from_slice(&inline);
+                } else {
+                    let off = (ifd0_data_start + extra_ifd0.len()) as u32;
+                    write_u32(&mut tiff_bytes, off, true);
+                    extra_ifd0.extend_from_slice(&entry.data);
+                    if extra_ifd0.len() % 2 == 1 {
+                        extra_ifd0.push(0);
+                    }
+                }
+            }
+        }
+    }
+    write_u32(&mut tiff_bytes, 0, true);
+    tiff_bytes.extend_from_slice(&extra_ifd0);
+
+    if let (Some(sub), Some(patch_pos)) = (exif_sub.as_deref(), exif_ptr_patch_pos) {
+        append_sub_ifd(&mut tiff_bytes, sub, patch_pos, true);
+    }
+    if let (Some(sub), Some(patch_pos)) = (gps_sub.as_deref(), gps_ptr_patch_pos) {
+        append_sub_ifd(&mut tiff_bytes, sub, patch_pos, true);
+    }
+
+    let off_le = (new_ifd0_off as u32).to_le_bytes();
+    tiff_bytes[4..8].copy_from_slice(&off_le);
+    Ok(tiff_bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn one_by_one_carrier_tiff() -> &'static [u8] {
+    static CARRIER: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    CARRIER.get_or_init(|| {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let enc = image::codecs::tiff::TiffEncoder::new(&mut buf);
+        enc.write_image(&[128u8, 128, 128], 1, 1, image::ExtendedColorType::Rgb8)
+            .expect("encode 1x1 carrier tiff");
+        buf.into_inner()
+    })
+}
+
+/// Uses macOS `ImageIO` (`CGImageSourceCopyPropertiesAtIndex`) to extract `{TIFF}`, `{Exif}`,
+/// `{IPTC}`, and `{GPS}` dictionaries from `.CR3`, `.RAF`, `.HEIC`, `.RW2`, `.ORF`, or
+/// vendor RAW containers and serialize them into a compact standard TIFF metadata buffer.
+#[cfg(target_os = "macos")]
+fn extract_exif_via_imageio_macos(source_bytes: &[u8]) -> Option<Vec<u8>> {
+    use objc2::rc::autoreleasepool;
+    use objc2_core_foundation::{CFData, CFDictionary, CFMutableData, CFRetained, CFString, CFType};
+    use objc2_core_graphics::{
+        CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
+        kCGColorSpaceSRGB,
+    };
+    use objc2_image_io::{
+        CGImageDestination, CGImageSource, kCGImagePropertyExifDictionary, kCGImagePropertyGPSDictionary,
+        kCGImagePropertyIPTCDictionary, kCGImagePropertyTIFFDictionary,
+    };
+
+    if source_bytes.is_empty() {
+        return None;
+    }
+    autoreleasepool(|_| {
+        let data = CFData::from_bytes(source_bytes);
+        // SAFETY: `data` is a valid CFData slice.
+        let source = unsafe { CGImageSource::with_data(&data, None) }?;
+        if unsafe { source.count() } == 0 {
+            return None;
+        }
+        let index = unsafe { source.primary_image_index() };
+        let raw_props = unsafe { source.properties_at_index(index, None) }?;
+        // SAFETY: ImageIO property dictionaries map `CFString` keys to `CFType` property values.
+        let props = unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(raw_props) };
+
+        let candidate_keys: [&CFString; 4] = unsafe {
+            [
+                kCGImagePropertyTIFFDictionary,
+                kCGImagePropertyExifDictionary,
+                kCGImagePropertyIPTCDictionary,
+                kCGImagePropertyGPSDictionary,
+            ]
+        };
+        let mut keys: Vec<&CFString> = Vec::with_capacity(4);
+        let mut vals_owned: Vec<CFRetained<CFType>> = Vec::with_capacity(4);
+        for k in candidate_keys {
+            if let Some(v) = props.get(k) {
+                keys.push(k);
+                vals_owned.push(v);
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        let vals_refs: Vec<&CFType> = vals_owned.iter().map(|v| v.as_ref()).collect();
+        let copy_dict = CFDictionary::<CFString, CFType>::from_slices(&keys, &vals_refs);
+
+        // Serialize through a tiny 1x1 `public.tiff` `CGImageDestination` so `{TIFF}`, `{Exif}`,
+        // `{IPTC}` (0x83BB), and `{GPS}` (0x8825) are emitted into one standard TIFF IFD0!
+        let px = CFData::from_bytes(&[128u8, 128, 128, 255]);
+        let provider = CGDataProvider::with_cf_data(Some(&px))?;
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+        let cg_img = unsafe {
+            CGImage::new(
+                1,
+                1,
+                8,
+                32,
+                4,
+                Some(&space),
+                CGBitmapInfo(CGImageAlphaInfo::NoneSkipLast.0),
+                Some(&provider),
+                std::ptr::null(),
+                false,
+                CGColorRenderingIntent::RenderingIntentDefault,
+            )
+        }?;
+        let out_data = CFMutableData::new(None, 0)?;
+        let tiff_uti = CFString::from_str("public.tiff");
+        let dest = unsafe { CGImageDestination::with_data(&out_data, &tiff_uti, 1, None) }?;
+        unsafe {
+            dest.add_image(&cg_img, Some(copy_dict.as_opaque()));
+            if !dest.finalize() {
+                return None;
+            }
+        }
+        sanitize_raw_tiff_to_exif(&out_data.to_vec())
+    })
+}
+
+/// Converts already-filtered TIFF EXIF/IPTC/GPS bytes into `{TIFF}`, `{Exif}`, `{IPTC}`, and
+/// `{GPS}` entries for `CGImageDestination` (`Heic8` / `Heic10` / `Heic10Hdr`), honoring `policy`.
+#[cfg(target_os = "macos")]
+fn imageio_metadata_dicts_from_filtered_exif_macos(
+    filtered_exif: &[u8],
+    policy: ExportMetadataPolicy,
+) -> Vec<(&'static objc2_core_foundation::CFString, objc2_core_foundation::CFRetained<objc2_core_foundation::CFType>)>
+{
+    use objc2_core_foundation::{CFData, CFDictionary, CFRetained, CFString, CFType};
+    use objc2_image_io::{
+        CGImageSource, kCGImagePropertyExifDictionary, kCGImagePropertyGPSDictionary,
+        kCGImagePropertyIPTCDictionary, kCGImagePropertyTIFFDictionary,
+    };
+
+    if policy == ExportMetadataPolicy::None || filtered_exif.is_empty() {
+        return Vec::new();
+    }
+    let Ok(carrier) = inject_tiff_metadata(one_by_one_carrier_tiff().to_vec(), filtered_exif) else {
+        return Vec::new();
+    };
+    let cf_data = CFData::from_bytes(&carrier);
+    let Some(source) = (unsafe { CGImageSource::with_data(&cf_data, None) }) else {
+        return Vec::new();
+    };
+    let Some(raw_props) = (unsafe { source.properties_at_index(0, None) }) else {
+        return Vec::new();
+    };
+    // SAFETY: ImageIO property dictionary maps `CFString` keys to `CFType` values.
+    let props = unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(raw_props) };
+
+    let mut out = Vec::with_capacity(4);
+    let (k_tiff, k_exif, k_iptc, k_gps) = unsafe {
+        (
+            kCGImagePropertyTIFFDictionary,
+            kCGImagePropertyExifDictionary,
+            kCGImagePropertyIPTCDictionary,
+            kCGImagePropertyGPSDictionary,
+        )
+    };
+    if let Some(v) = props.get(k_tiff) {
+        out.push((k_tiff, v));
+    }
+    if let Some(v) = props.get(k_exif) {
+        out.push((k_exif, v));
+    }
+    if matches!(policy, ExportMetadataPolicy::All | ExportMetadataPolicy::StripGps)
+        && let Some(v) = props.get(k_iptc)
+    {
+        out.push((k_iptc, v));
+    }
+    if policy == ExportMetadataPolicy::All
+        && let Some(v) = props.get(k_gps)
+    {
+        out.push((k_gps, v));
+    }
+    out
 }
 
 fn inject_png_metadata(png_bytes: Vec<u8>, icc: &[u8], exif: Option<Vec<u8>>) -> Result<Vec<u8>, ExportError> {
@@ -1543,6 +2169,7 @@ enum HeicVariant {
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 fn encode_heic_dispatch(
     _linear_rgba: &[[f32; 4]],
     _width: u32,
@@ -1550,6 +2177,8 @@ fn encode_heic_dispatch(
     _color_space: ExportColorSpace,
     _icc_bytes: &[u8],
     variant: HeicVariant,
+    _filtered_exif: Option<&[u8]>,
+    _policy: ExportMetadataPolicy,
 ) -> Result<Vec<u8>, ExportError> {
     Err(ExportError::UnsupportedFormat(format!(
         "HEIC encoding ({variant:?}) requires macOS ImageIO (CGImageDestination)"
@@ -1557,6 +2186,7 @@ fn encode_heic_dispatch(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn encode_heic_dispatch(
     linear_rgba: &[[f32; 4]],
     width: u32,
@@ -1564,6 +2194,8 @@ fn encode_heic_dispatch(
     color_space: ExportColorSpace,
     icc_bytes: &[u8],
     variant: HeicVariant,
+    filtered_exif: Option<&[u8]>,
+    policy: ExportMetadataPolicy,
 ) -> Result<Vec<u8>, ExportError> {
     use objc2_core_foundation::{CFData, CFDictionary, CFMutableData, CFNumber, CFString, CFType};
     use objc2_core_graphics::{
@@ -1698,31 +2330,30 @@ fn encode_heic_dispatch(
     let cf_quality = CFNumber::new_f64(quality_f64);
     let cf_orient = CFNumber::new_i32(1);
 
-    let props = if is_hdr {
-        // SAFETY: Apple ImageIO CFString constants.
-        let (k_qual, k_orient, k_req, v_hdr) = unsafe {
-            (
-                kCGImageDestinationLossyCompressionQuality,
-                kCGImageDestinationOrientation,
-                kCGImageDestinationEncodeRequest,
-                kCGImageDestinationEncodeToISOHDR,
-            )
-        };
-        let keys: [&CFString; 3] = [k_qual, k_orient, k_req];
-        let vals: [&CFType; 3] = [cf_quality.as_ref(), cf_orient.as_ref(), v_hdr.as_ref()];
-        CFDictionary::<CFString, CFType>::from_slices(&keys, &vals)
-    } else {
-        // SAFETY: Apple ImageIO CFString constants.
-        let (k_qual, k_orient) = unsafe {
-            (
-                kCGImageDestinationLossyCompressionQuality,
-                kCGImageDestinationOrientation,
-            )
-        };
-        let keys: [&CFString; 2] = [k_qual, k_orient];
-        let vals: [&CFType; 2] = [cf_quality.as_ref(), cf_orient.as_ref()];
-        CFDictionary::<CFString, CFType>::from_slices(&keys, &vals)
+    let meta_dicts = filtered_exif
+        .map(|ex| imageio_metadata_dicts_from_filtered_exif_macos(ex, policy))
+        .unwrap_or_default();
+
+    // SAFETY: Apple ImageIO CFString constants.
+    let (k_qual, k_orient, k_req, v_hdr) = unsafe {
+        (
+            kCGImageDestinationLossyCompressionQuality,
+            kCGImageDestinationOrientation,
+            kCGImageDestinationEncodeRequest,
+            kCGImageDestinationEncodeToISOHDR,
+        )
     };
+    let mut keys: Vec<&CFString> = vec![k_qual, k_orient];
+    let mut vals: Vec<&CFType> = vec![cf_quality.as_ref(), cf_orient.as_ref()];
+    if is_hdr {
+        keys.push(k_req);
+        vals.push(v_hdr.as_ref());
+    }
+    for (mk, mv) in &meta_dicts {
+        keys.push(*mk);
+        vals.push(mv.as_ref());
+    }
+    let props = CFDictionary::<CFString, CFType>::from_slices(&keys, &vals);
 
     // SAFETY: `props` contains valid ImageIO key-value pairs; `cg_image` is valid.
     unsafe {
@@ -1743,9 +2374,15 @@ fn encode_heic_dispatch(
 // 7. ExportSource (Full-Res RAW 16-bit Float Hook, Tiles, Raster, Video) & Plan
 // ============================================================================
 
+/// Lazy loader closure producing a full-resolution unpacked [`RawFrame`] on demand.
+pub type LazyRawLoader = Arc<dyn Fn() -> Result<RawFrame, String> + Send + Sync>;
+
+/// Lazy loader closure producing `(linear_tiles, exif_orientation)` on demand.
+pub type LazyImageLoader = Arc<dyn Fn() -> Result<(TileImage, u16), String> + Send + Sync>;
+
 /// Source pixel or media input for an [`ExportPlanItem`].
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum ExportSource {
     /// Already decoded scene-linear 256² copy-on-write tiles.
     LinearTiles { tiles: TileImage, orientation: u16 },
@@ -1756,6 +2393,11 @@ pub enum ExportSource {
         frame: Option<RawFrame>,
         params: Option<RawRenderParams>,
     },
+    /// Streaming/lazy RAW loader invoked only when its item is developed and dropped
+    /// immediately after encoding that item's presets (keeps batch RAM O(1) across 50+ RAWs).
+    LazyRaw(LazyRawLoader),
+    /// Streaming/lazy linear still loader returning `(tiles, orientation)` on demand.
+    LazyImage(LazyImageLoader),
     /// Flat row-major scene-linear RGBA `f32` buffer (`width * height * 4` floats).
     RasterRgbaF32 {
         width: u32,
@@ -1768,6 +2410,71 @@ pub enum ExportSource {
         path: PathBuf,
         video_config: VideoExportConfig,
     },
+}
+
+impl std::fmt::Debug for ExportSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LinearTiles { tiles, orientation } => f
+                .debug_struct("LinearTiles")
+                .field("tiles", tiles)
+                .field("orientation", orientation)
+                .finish(),
+            Self::RawFile { path, frame, params } => f
+                .debug_struct("RawFile")
+                .field("path", path)
+                .field("has_frame", &frame.is_some())
+                .field("params", params)
+                .finish(),
+            Self::LazyRaw(_) => f.write_str("LazyRaw(<closure>)"),
+            Self::LazyImage(_) => f.write_str("LazyImage(<closure>)"),
+            Self::RasterRgbaF32 { width, height, pixels, orientation } => f
+                .debug_struct("RasterRgbaF32")
+                .field("width", width)
+                .field("height", height)
+                .field("floats", &pixels.len())
+                .field("orientation", orientation)
+                .finish(),
+            Self::VideoFile { path, video_config } => f
+                .debug_struct("VideoFile")
+                .field("path", path)
+                .field("video_config", video_config)
+                .finish(),
+        }
+    }
+}
+
+fn decode_raw_frame_unoriented(
+    frame: &RawFrame,
+    params: &RawRenderParams,
+    gpu: Option<&GpuContext>,
+) -> Result<(TileImage, bool), ExportError> {
+    if let Some(ctx) = gpu {
+        let pipe = RawGpuPipeline::new(&ctx.device);
+        if let Ok(tex) = pipe.render(ctx, frame, params)
+            && let Ok(f16_vals) = readback_rgba16f_texture(&ctx.device, &ctx.queue, &tex)
+        {
+            let size = tex.size();
+            let pixels: Vec<[f32; 4]> = f16_vals
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|q| {
+                    [
+                        half::f16::from_bits(q[0]).to_f32(),
+                        half::f16::from_bits(q[1]).to_f32(),
+                        half::f16::from_bits(q[2]).to_f32(),
+                        half::f16::from_bits(q[3]).to_f32(),
+                    ]
+                })
+                .collect();
+            return Ok((TileImage::from_rgba_f32(size.width, size.height, &pixels), true));
+        }
+    }
+    let linear = render_raw_cpu(frame, params)
+        .map_err(|e| ExportError::Encode(format!("mirume-raw CPU render failed: {e}")))?;
+    let pixels: Vec<[f32; 4]> = linear.rgba_f32.as_chunks::<4>().0.to_vec();
+    Ok((TileImage::from_rgba_f32(linear.width, linear.height, &pixels), false))
 }
 
 /// Decodes a [`RawFrame`] into an upright full-resolution scene-linear [`TileImage`]
@@ -1936,14 +2643,66 @@ impl ExportPlan {
         gate: &WriteGate,
         gpu: Option<&GpuContext>,
     ) -> Result<ExportPlanReport, ExportError> {
+        self.execute_with_resolvers(gate, gpu, None, None, |_, _| None)
+    }
+
+    /// Executes the batch plan with an optional global `lut_resolver` (defaulting to bundled
+    /// `spektrafilm` [`FilmLutRegistry`]), a per-item [`ExportDevelopContext`] sidecar map,
+    /// and a cooperative `cancel` token checked between items and presets.
+    pub fn execute_with_contexts(
+        &self,
+        gate: &WriteGate,
+        gpu: Option<&GpuContext>,
+        lut_resolver: Option<Arc<dyn LutResolver>>,
+        item_contexts: &HashMap<usize, ExportDevelopContext>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ExportPlanReport, ExportError> {
+        self.execute_with_resolvers(gate, gpu, lut_resolver, cancel, |idx, _| {
+            item_contexts.get(&idx).cloned()
+        })
+    }
+
+    /// Full streaming multi-recipe batch executor supporting custom/bundled 3D `.cube` LUTs,
+    /// lazy per-item [`ExportDevelopContext`] resolution (`external_masks`, DNG opcodes,
+    /// `is_raw`, `as_shot_wb`), lazy RAW/image sources, and cooperative cancellation.
+    pub fn execute_with_resolvers<F>(
+        &self,
+        gate: &WriteGate,
+        gpu: Option<&GpuContext>,
+        lut_resolver: Option<Arc<dyn LutResolver>>,
+        cancel: Option<&AtomicBool>,
+        item_context: F,
+    ) -> Result<ExportPlanReport, ExportError>
+    where
+        F: Fn(usize, &ExportPlanItem) -> Option<ExportDevelopContext>,
+    {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(ExportError::Cancelled);
+        }
+
         // Pre-validate every output path against WriteGate before spending compute!
         for entry in &self.entries {
             check_export_write_allowed(gate, &entry.destination_path)?;
         }
 
+        let default_lut_resolver: Option<Arc<dyn LutResolver>> = lut_resolver.or_else(|| {
+            if bundled_film_luts().is_none() {
+                FilmLutRegistry::load_bundled().ok().map(|r| Arc::new(r) as Arc<dyn LutResolver>)
+            } else {
+                None
+            }
+        });
+
+        let fallback_cancel = AtomicBool::new(false);
+        let cancel_ref: &AtomicBool = cancel.unwrap_or(&fallback_cancel);
+
         let mut report = ExportPlanReport::default();
 
         for (item_idx, item) in self.items.iter().enumerate() {
+            if cancel_ref.load(Ordering::Relaxed) {
+                return Err(ExportError::Cancelled);
+            }
+
             let item_entries: Vec<&ExportPlanEntry> = self
                 .entries
                 .iter()
@@ -1958,9 +2717,13 @@ impl ExportPlan {
                 let ctx = gpu.ok_or_else(|| {
                     ExportError::Encode("GPU context required to execute hardware video export".into())
                 })?;
-                let cancel = Arc::new(AtomicBool::new(false));
                 for entry in item_entries {
+                    if cancel_ref.load(Ordering::Relaxed) {
+                        return Err(ExportError::Cancelled);
+                    }
                     ensure_parent_dir(gate, &entry.destination_path)?;
+                    let v_cancel = Arc::new(AtomicBool::new(cancel_ref.load(Ordering::Relaxed)));
+                    let v_cancel_cb = Arc::clone(&v_cancel);
                     let vrep = export_video(
                         path,
                         &entry.destination_path,
@@ -1969,10 +2732,20 @@ impl ExportPlan {
                         &ctx.device,
                         &ctx.queue,
                         None,
-                        &cancel,
-                        |_, _| {},
+                        &v_cancel,
+                        |_, _| {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                v_cancel_cb.store(true, Ordering::Relaxed);
+                            }
+                        },
                     )
-                    .map_err(ExportError::Encode)?;
+                    .map_err(|e| {
+                        if cancel_ref.load(Ordering::Relaxed) {
+                            ExportError::Cancelled
+                        } else {
+                            ExportError::Encode(e)
+                        }
+                    })?;
                     let bytes_written = std::fs::metadata(&entry.destination_path)
                         .map(|m| m.len() as usize)
                         .unwrap_or(0);
@@ -1990,8 +2763,13 @@ impl ExportPlan {
                 continue;
             }
 
+            let mut dev_ctx = item_context(item_idx, item).unwrap_or_default();
+            if dev_ctx.lut_resolver.is_none() {
+                dev_ctx.lut_resolver = default_lut_resolver.clone();
+            }
+
             // Still image path: decode & develop ONCE for all presets on this item!
-            let (developed, used_gpu) = develop_source_once(&item.source, &item.recipe, gpu)?;
+            let (developed, used_gpu) = develop_source_once(&item.source, &item.recipe, gpu, &dev_ctx)?;
 
             let loaded_exif = item.source_exif_bytes.clone().or_else(|| {
                 item.source_path
@@ -2001,6 +2779,9 @@ impl ExportPlan {
             });
 
             for entry in item_entries {
+                if cancel_ref.load(Ordering::Relaxed) {
+                    return Err(ExportError::Cancelled);
+                }
                 let preset = self
                     .presets
                     .iter()
@@ -2025,14 +2806,48 @@ impl ExportPlan {
     }
 }
 
+fn develop_raw_frame_once(
+    unpacked: &RawFrame,
+    params: Option<RawRenderParams>,
+    recipe: &EditRecipe,
+    gpu: Option<&GpuContext>,
+    base_ctx: &ExportDevelopContext,
+) -> Result<(TileImage, bool), ExportError> {
+    let render_params = params.unwrap_or_else(|| RawRenderParams::from_meta(&unpacked.meta));
+    let mut raw_ctx = base_ctx.clone();
+    raw_ctx.is_raw = true;
+    if raw_ctx.dng_warp.is_none() {
+        raw_ctx.dng_warp = unpacked.meta.dng_warp.clone();
+    }
+    if raw_ctx.dng_vignette.is_none() {
+        raw_ctx.dng_vignette = unpacked.meta.dng_vignette.clone();
+    }
+    if raw_ctx.as_shot_wb.is_none()
+        && let Some(k) = unpacked.meta.as_shot_kelvin
+    {
+        raw_ctx.as_shot_wb = Some((f64::from(k), f64::from(unpacked.meta.as_shot_tint.unwrap_or(0.0))));
+    }
+    // Keep sensor buffer un-oriented so DNG lens opcodes run in raw sensor space and
+    // `develop_upright_tiles_with_context` orients upright right before LayerCompositor / output!
+    let (sensor_tiles, raw_gpu) = decode_raw_frame_unoriented(unpacked, &render_params, gpu)?;
+    let (developed, dev_gpu) =
+        develop_upright_tiles_with_context(&sensor_tiles, unpacked.meta.orientation, recipe, gpu, &raw_ctx);
+    Ok((developed, raw_gpu || dev_gpu))
+}
+
 fn develop_source_once(
     source: &ExportSource,
     recipe: &EditRecipe,
     gpu: Option<&GpuContext>,
+    dev_ctx: &ExportDevelopContext,
 ) -> Result<(TileImage, bool), ExportError> {
     match source {
         ExportSource::LinearTiles { tiles, orientation } => {
-            Ok(develop_upright_tiles(tiles, *orientation, recipe, gpu))
+            Ok(develop_upright_tiles_with_context(tiles, *orientation, recipe, gpu, dev_ctx))
+        }
+        ExportSource::LazyImage(loader) => {
+            let (tiles, orientation) = loader().map_err(ExportError::Encode)?;
+            Ok(develop_upright_tiles_with_context(&tiles, orientation, recipe, gpu, dev_ctx))
         }
         ExportSource::RasterRgbaF32 { width, height, pixels, orientation } => {
             let expected = (*width as usize) * (*height as usize) * 4;
@@ -2046,22 +2861,24 @@ fn develop_source_once(
             }
             let packed: Vec<[f32; 4]> = pixels.as_chunks::<4>().0.to_vec();
             let tiles = TileImage::from_rgba_f32(*width, *height, &packed);
-            Ok(develop_upright_tiles(&tiles, *orientation, recipe, gpu))
+            Ok(develop_upright_tiles_with_context(&tiles, *orientation, recipe, gpu, dev_ctx))
         }
         ExportSource::RawFile { path, frame, params } => {
+            let owned;
             let unpacked = match frame {
-                Some(f) => f.clone(),
+                Some(f) => f,
                 None => {
                     let raw_bytes = std::fs::read(path).map_err(WriteError::Io)?;
-                    mirume_raw::unpack_bytes(&raw_bytes)
-                        .map_err(|e| ExportError::Encode(format!("mirume-raw unpack failed: {e}")))?
+                    owned = mirume_raw::unpack_bytes(&raw_bytes)
+                        .map_err(|e| ExportError::Encode(format!("mirume-raw unpack failed: {e}")))?;
+                    &owned
                 }
             };
-            let render_params = params.unwrap_or_else(|| RawRenderParams::from_meta(&unpacked.meta));
-            // `decode_raw_frame_to_linear_tiles` already applies `unpacked.meta.orientation` upright!
-            let (raw_tiles, raw_gpu) = decode_raw_frame_to_linear_tiles(&unpacked, &render_params, gpu)?;
-            let (developed, dev_gpu) = develop_upright_tiles(&raw_tiles, 1, recipe, gpu);
-            Ok((developed, raw_gpu || dev_gpu))
+            develop_raw_frame_once(unpacked, *params, recipe, gpu, dev_ctx)
+        }
+        ExportSource::LazyRaw(loader) => {
+            let unpacked = loader().map_err(ExportError::Encode)?;
+            develop_raw_frame_once(&unpacked, None, recipe, gpu, dev_ctx)
         }
         ExportSource::VideoFile { .. } => {
             Err(ExportError::Encode("VideoFile cannot be developed as a still image".into()))

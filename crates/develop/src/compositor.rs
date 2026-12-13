@@ -47,6 +47,9 @@ pub struct CompositorStats {
     pub mask_bounds: Vec<Option<MaskBounds>>,
 }
 
+/// Maximum custom `ColorEditor.ranges` hue wedges evaluated per [`MaskLayer`].
+pub const MAX_LAYER_CE_RANGES: usize = 8;
+
 /// Packed per-layer adjustment block stored in a dynamically sized GPU storage buffer
 /// (shared identically between WGSL `compositor.wgsl` and CPU `composite_layers_cpu`).
 #[repr(C)]
@@ -67,6 +70,8 @@ pub struct GpuLayerAdjust {
     pub cb_midtones: [f32; 4],
     pub cb_highlights: [f32; 4],
     pub ce_bands: [[f32; 4]; 8],
+    pub ce_range_geom: [[f32; 4]; MAX_LAYER_CE_RANGES],
+    pub ce_range_adj: [[f32; 4]; MAX_LAYER_CE_RANGES],
     pub tone_lut: [[f32; 4]; CURVE_LUT_LEN],
 }
 
@@ -93,6 +98,8 @@ impl Default for GpuLayerAdjust {
             cb_midtones: [0.0; 4],
             cb_highlights: [0.0; 4],
             ce_bands: [[0.0; 4]; 8],
+            ce_range_geom: [[0.0; 4]; MAX_LAYER_CE_RANGES],
+            ce_range_adj: [[0.0; 4]; MAX_LAYER_CE_RANGES],
             tone_lut: lut,
         }
     }
@@ -198,7 +205,30 @@ impl GpuLayerAdjust {
                     band.hue() as f32,
                 ];
             }
-            out.flags0[3] = if any_band { 1.0 } else { 0.0 };
+
+            let mut range_count = 0usize;
+            let mut push_range = |r: &crate::recipe::ColorEditorRange| {
+                if !r.is_enabled || r.adjustment.is_identity() || range_count >= MAX_LAYER_CE_RANGES {
+                    return;
+                }
+                let center = r.hue.rem_euclid(360.0) as f32;
+                let half_core = (r.width.max(1.0) * 0.5) as f32;
+                let feather = (r.width * r.smoothness / 100.0).max(0.5) as f32;
+                out.ce_range_geom[range_count] = [center, half_core, feather, 1.0];
+                out.ce_range_adj[range_count] = [
+                    r.adjustment.hue as f32,
+                    (r.adjustment.saturation / 100.0) as f32,
+                    (r.adjustment.lightness / 100.0) as f32,
+                    0.0,
+                ];
+                range_count += 1;
+            };
+            for r in &ce.ranges {
+                push_range(r);
+            }
+            if let Some(ref st) = ce.skin_tone {
+                push_range(&st.range);
+            }
 
             if let Some(ref st) = ce.skin_tone
                 && !st.is_identity()
@@ -214,8 +244,11 @@ impl GpuLayerAdjust {
                 ];
                 let core = (st.range.width as f32).max(1.0) * 0.5;
                 let feather = (st.range.width as f32 * st.range.smoothness as f32 / 100.0).max(0.5);
-                out.skin_range = [st.range.hue as f32, core, feather, 0.0];
+                out.skin_range = [st.range.hue.rem_euclid(360.0) as f32, core, feather, range_count as f32];
+            } else {
+                out.skin_range[3] = range_count as f32;
             }
+            out.flags0[3] = if any_band || range_count > 0 { 1.0 } else { 0.0 };
         }
 
         if let Some(cb) = adj.color_balance
@@ -502,6 +535,30 @@ fn eval_layer_pixel_cpu(
                     dl += w * b[2];
                 }
             }
+            let range_count = ((adj.skin_range[3] + 0.5) as usize).min(MAX_LAYER_CE_RANGES);
+            for ri in 0..range_count {
+                let rg = adj.ce_range_geom[ri];
+                if rg[3] < 0.5 {
+                    continue;
+                }
+                let ra = adj.ce_range_adj[ri];
+                let d_ang = ((h_deg - rg[0] + 540.0).rem_euclid(360.0) - 180.0).abs();
+                let w = if d_ang <= rg[1] {
+                    1.0
+                } else if d_ang < rg[1] + rg[2] {
+                    0.5 * (1.0 + (std::f32::consts::PI * (d_ang - rg[1]) / rg[2]).cos())
+                } else {
+                    0.0
+                };
+                if w > 0.0 {
+                    dh_deg += w * ra[0];
+                    ds += w * ra[1];
+                    dl += w * ra[2];
+                }
+            }
+            dh_deg = dh_deg.clamp(-60.0, 60.0);
+            ds = ds.clamp(-1.0, 1.0);
+            dl = dl.clamp(-1.0, 1.0);
             h += dh_deg.to_radians() * cw;
             c_val *= (1.0 + ds * cw).max(0.0);
             l_val *= 1.0 + 0.35 * dl * cw;

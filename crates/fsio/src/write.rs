@@ -61,6 +61,8 @@ pub struct WriteGate {
     /// Explicitly registered Immich `edits_root` directories. Permits only
     /// `*__edit*.{heic,jpg}` renders strictly inside these roots.
     immich_edits_roots: RwLock<Vec<PathBuf>>,
+    /// Explicitly forbidden camera card roots (never allow sidecars or `.mirume-team`).
+    card_roots: RwLock<Vec<PathBuf>>,
 }
 
 impl WriteGate {
@@ -79,6 +81,17 @@ impl WriteGate {
     pub fn protect(&self, root: &Path) -> io::Result<()> {
         let root = resolve(root)?;
         write_lock(&self.protected).push(root);
+        Ok(())
+    }
+
+    /// Explicitly marks a camera-card mount root so sidecar and `.mirume-team`
+    /// writes under it are unconditionally refused.
+    pub fn forbid_card_root(&self, root: &Path) -> io::Result<()> {
+        let root = resolve(root)?;
+        let mut guard = write_lock(&self.card_roots);
+        if !guard.contains(&root) {
+            guard.push(root);
+        }
         Ok(())
     }
 
@@ -181,6 +194,11 @@ impl WriteGate {
         {
             return Err(WriteError::NotAllowed(sidecar_resolved));
         }
+        if self.is_forbidden_card_or_immich(&media_resolved, false)
+            || self.is_forbidden_card_or_immich(&sidecar_resolved, false)
+        {
+            return Err(WriteError::NotAllowed(sidecar_resolved));
+        }
         let in_protected = self
             .protected
             .read()
@@ -226,6 +244,9 @@ impl WriteGate {
         }
         let resolved = resolve(team_dir)?;
         if resolved.file_name().and_then(|n| n.to_str()) != Some(".mirume-team") {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        if self.is_forbidden_card_or_immich(&resolved, true) {
             return Err(WriteError::NotAllowed(resolved));
         }
         let mut guard = write_lock(&self.team_roots);
@@ -529,6 +550,83 @@ impl WriteGate {
             Err(e) => Err(WriteError::Io(e)),
         }
     }
+
+    fn is_forbidden_card_or_immich(&self, resolved: &Path, check_parent_card_layout: bool) -> bool {
+        if has_immich_marker_above(resolved) {
+            return true;
+        }
+        if self
+            .card_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|c| resolved.starts_with(c))
+        {
+            return true;
+        }
+        if has_dcim_component(resolved) {
+            return true;
+        }
+        if check_parent_card_layout
+            && let Some(parent) = resolved.parent()
+            && looks_like_camera_card_root(parent)
+        {
+            return true;
+        }
+        for entry in crate::volume::mounted_volumes() {
+            if entry.can_be_camera_card()
+                && let Ok(mp) = resolve(&entry.volume.mount_point)
+                && resolved.starts_with(&mp)
+                && looks_like_camera_card_root(&mp)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn has_immich_marker_above(path: &Path) -> bool {
+    for anc in path.ancestors().take(36) {
+        if anc.join(".immich").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_dcim_component(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(c, Component::Normal(os) if os.to_str().is_some_and(|s| s.eq_ignore_ascii_case("dcim")))
+    })
+}
+
+fn has_subdir_case_insensitive(dir: &Path, wanted_lower: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.to_ascii_lowercase() == wanted_lower)
+            && e.file_type().is_ok_and(|ft| ft.is_dir())
+    })
+}
+
+fn looks_like_camera_card_root(root: &Path) -> bool {
+    if has_subdir_case_insensitive(root, "dcim") || has_subdir_case_insensitive(root, "avchd") {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else { return false };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case("private"))
+            && entry.file_type().is_ok_and(|ft| ft.is_dir())
+        {
+            let priv_dir = entry.path();
+            if has_subdir_case_insensitive(&priv_dir, "m4root") || has_subdir_case_insensitive(&priv_dir, "avchd") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -776,5 +874,42 @@ mod tests {
 
         // Original RAW untouched.
         assert_eq!(std::fs::read(src.join("DSC0001.ARW")).expect("read raw"), b"raw");
+    }
+
+    #[test]
+    fn refuses_team_folder_and_xmp_sidecar_on_camera_cards_and_immich_roots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Camera card layout (`DCIM`)
+        let card = dir.path().join("SDCARD");
+        let dcim_sub = card.join("DCIM/100MSDCF");
+        std::fs::create_dir_all(&dcim_sub).expect("mkdir dcim");
+        let card_raw = dcim_sub.join("DSC0001.ARW");
+        std::fs::write(&card_raw, b"card-raw").expect("write card raw");
+
+        let gate = WriteGate::new();
+        gate.protect(&card).expect("protect card");
+        assert!(matches!(gate.allow_team_folder(&card.join(".mirume-team")), Err(WriteError::NotAllowed(_))));
+        assert!(matches!(gate.allow_team_folder(&dcim_sub.join(".mirume-team")), Err(WriteError::NotAllowed(_))));
+        assert!(matches!(
+            gate.write_xmp_sidecar(&card_raw, &dcim_sub.join("DSC0001.xmp"), b"<x:xmpmeta/>"),
+            Err(WriteError::NotAllowed(_))
+        ));
+
+        // 2. Immich media root (`.immich` marker)
+        let immich = dir.path().join("immich-library");
+        let immich_sub = immich.join("upload/user1");
+        std::fs::create_dir_all(&immich_sub).expect("mkdir immich");
+        std::fs::write(immich.join(".immich"), b"").expect("write .immich");
+        let immich_img = immich_sub.join("IMG_0001.JPG");
+        std::fs::write(&immich_img, b"immich-jpg").expect("write immich jpg");
+
+        gate.protect(&immich).expect("protect immich");
+        assert!(matches!(gate.allow_team_folder(&immich.join(".mirume-team")), Err(WriteError::NotAllowed(_))));
+        assert!(matches!(gate.allow_team_folder(&immich_sub.join(".mirume-team")), Err(WriteError::NotAllowed(_))));
+        assert!(matches!(
+            gate.write_xmp_sidecar(&immich_img, &immich_sub.join("IMG_0001.xmp"), b"<x:xmpmeta/>"),
+            Err(WriteError::NotAllowed(_))
+        ));
     }
 }

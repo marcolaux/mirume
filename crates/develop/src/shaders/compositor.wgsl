@@ -33,7 +33,7 @@ struct GpuLayerAdjust {
     flags1: vec4<f32>,
     // [skin_u_sat, skin_u_light, skin_target_c, skin_target_l]
     skin_params: vec4<f32>,
-    // [skin_center_deg, skin_half_core_deg, skin_feather_deg, 0.0]
+    // [skin_center_deg, skin_half_core_deg, skin_feather_deg, ce_range_count]
     skin_range: vec4<f32>,
     // Color balance zones: [da, db, sat (-1..1), light (-1..1)]
     cb_master: vec4<f32>,
@@ -42,6 +42,11 @@ struct GpuLayerAdjust {
     cb_highlights: vec4<f32>,
     // 8 ColorEditor bands: [hue_shift_deg, sat (-1..1), light (-1..1), centre_deg]
     ce_bands: array<vec4<f32>, 8>,
+    // Up to 8 custom ColorEditor ranges:
+    // ce_range_geom[i] = [centre_deg (0..360), half_core_deg, feather_deg, active (0/1)]
+    // ce_range_adj[i]  = [hue_shift_deg, sat (-1..1), light (-1..1), 0.0]
+    ce_range_geom: array<vec4<f32>, 8>,
+    ce_range_adj: array<vec4<f32>, 8>,
     // 256-entry 1D tone LUT [R, G, B, Luma]
     tone_lut: array<vec4<f32>, 256>,
 };
@@ -335,6 +340,29 @@ fn composite_layer(@builtin(global_invocation_id) id: vec3<u32>) {
                     dl = dl + w * b.z;
                 }
             }
+            let range_count = min(u32(layers[layer_idx].skin_range.w + 0.5), 8u);
+            for (var ri = 0u; ri < range_count; ri = ri + 1u) {
+                let rg = layers[layer_idx].ce_range_geom[ri];
+                if (rg.w < 0.5) {
+                    continue;
+                }
+                let ra = layers[layer_idx].ce_range_adj[ri];
+                let d_ang = abs(((h_deg - rg.x + 540.0) % 360.0) - 180.0);
+                var w = 0.0;
+                if (d_ang <= rg.y) {
+                    w = 1.0;
+                } else if (d_ang < rg.y + rg.z) {
+                    w = 0.5 * (1.0 + cos(PI * (d_ang - rg.y) / rg.z));
+                }
+                if (w > 0.0) {
+                    dh_deg = dh_deg + w * ra.x;
+                    ds = ds + w * ra.y;
+                    dl = dl + w * ra.z;
+                }
+            }
+            dh_deg = clamp(dh_deg, -60.0, 60.0);
+            ds = clamp(ds, -1.0, 1.0);
+            dl = clamp(dl, -1.0, 1.0);
             h = h + dh_deg * (PI / 180.0) * cw;
             C = C * max(1.0 + ds * cw, 0.0);
             L = L * (1.0 + 0.35 * dl * cw);

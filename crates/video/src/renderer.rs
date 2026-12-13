@@ -323,6 +323,19 @@ impl VideoRenderer {
         max_long_edge: u32,
     ) -> &wgpu::Texture {
         hooks.tone_map_sdr = false;
+        self.render_to_linear_texture_inner(device, queue, frame, hooks, max_long_edge)
+    }
+
+    /// Internal linear offscreen render preserving `hooks.tone_map_sdr` when the
+    /// hardware SDR exporter requests PQ/HLG -> SDR Reinhard tone-mapping.
+    pub(crate) fn render_to_linear_texture_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &GpuVideoFrame,
+        hooks: ColorHookParams,
+        max_long_edge: u32,
+    ) -> &wgpu::Texture {
         let (dw, dh) = frame.display_dimensions();
         let (tw, th) = fit_even_dimensions(dw, dh, max_long_edge);
 

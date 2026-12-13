@@ -13,7 +13,7 @@ use crate::masks::ExternalMaskProvider;
 use crate::optics::{DngOptics, apply_geometry_cpu, apply_lens_cpu};
 use crate::params::{
     CURVE_LUT_LEN, DevelopPlan, DevelopUniforms, GpuLayer, LLAP_MAX_LOG, LLAP_MIN_LOG, LLAP_SAMPLES, LUMA, MAX_LAYERS,
-    PIVOT, StageFlags,
+    PIVOT, StageFlags, effective_base_characteristics,
 };
 use crate::pointwise::{
     Stage3Plan, apply_finish_cpu, apply_stage3_cpu, compute_tonality_extremes_cpu, from_oklab, to_oklab,
@@ -27,7 +27,7 @@ use crate::spatial::{
 use crate::tiles::{TILE_SIZE, TileImage};
 
 /// Optional context for [`render_cpu_with_context`] (EXIF orientation, DNG opcodes, LUT resolver,
-/// external AI/Face masks, and Red Mask Overlay `M`).
+/// external AI/Face masks, Red Mask Overlay `M`, RAW source flag, and as-shot white balance).
 #[derive(Clone, Copy)]
 pub struct DevelopContext<'a> {
     pub orientation: u16,
@@ -35,6 +35,8 @@ pub struct DevelopContext<'a> {
     pub lut_resolver: Option<&'a dyn LutResolver>,
     pub external_masks: Option<&'a ExternalMaskProvider>,
     pub mask_overlay: MaskOverlayConfig,
+    pub is_raw: bool,
+    pub as_shot_wb: Option<(f64, f64)>,
 }
 
 impl Default for DevelopContext<'_> {
@@ -45,7 +47,21 @@ impl Default for DevelopContext<'_> {
             lut_resolver: None,
             external_masks: None,
             mask_overlay: MaskOverlayConfig::default(),
+            is_raw: false,
+            as_shot_wb: None,
         }
+    }
+}
+
+impl<'a> DevelopContext<'a> {
+    pub fn with_is_raw(mut self, is_raw: bool) -> Self {
+        self.is_raw = is_raw;
+        self
+    }
+
+    pub fn with_as_shot_wb(mut self, wb: Option<(f64, f64)>) -> Self {
+        self.as_shot_wb = wb;
+        self
     }
 }
 
@@ -767,9 +783,9 @@ pub fn render_cpu_with_context(
     ctx: DevelopContext<'_>,
 ) -> (Vec<[f32; 4]>, u32, u32) {
     let norm = recipe.normalized();
-    let plan = DevelopPlan::from_recipe(recipe);
+    let plan = DevelopPlan::from_recipe_with_source(recipe, ctx.is_raw, ctx.as_shot_wb);
     let has_dng = ctx.dng.is_some_and(|d| !d.is_empty());
-    let flags = StageFlags::from_recipe(recipe, has_dng);
+    let flags = StageFlags::from_recipe_with_source(recipe, has_dng, ctx.is_raw);
 
     if !flags.uses_extended_pipeline() && ctx.mask_overlay.active_layer_index.is_none() {
         if ctx.orientation == 1 {
@@ -780,14 +796,14 @@ pub fn render_cpu_with_context(
         return apply_geometry_cpu(&core, width, height, ctx.orientation, None, None);
     }
 
-    // Extended Stage 1 -> Stage 2A/2B -> Core -> Stage 3 -> Detail -> Geometry -> Finish pipeline.
+    // Extended Stage 1 -> Stage 2A/2B -> Core -> Stage 3 -> Orient -> Layers -> Detail -> Geometry -> Finish.
     let mut cur = src.to_vec();
     let mut cur_w = width;
     let mut cur_h = height;
 
-    // 1. Pre-tone Lens Correction (DNG WarpRectilinear/FixVignetteRadial + manual LensCorrection).
+    // 1. Pre-tone Lens Correction (DNG WarpRectilinear/FixVignetteRadial + manual LensCorrection, raw sensor space).
     if flags.has_pre_lens {
-        let vendor_lens = norm.base.is_none_or(|b| b.vendor_lens_correction);
+        let (_, _, _, vendor_lens) = effective_base_characteristics(recipe, ctx.is_raw);
         cur = apply_lens_cpu(&cur, cur_w, cur_h, norm.lens.as_ref(), ctx.dng, vendor_lens);
     }
 
@@ -824,12 +840,13 @@ pub fn render_cpu_with_context(
 
     // 4. Stage 3 Pointwise (BaseCharacteristics, ToneLut1024, ColorLut361, ColorBalance,
     //    TonalityProtection, 4-slot 3D LutStack, Monochrome darkroom Toning).
-    let mut stage3 = Stage3Plan::from_recipe(
+    let mut stage3 = Stage3Plan::from_recipe_with_source(
         recipe,
         ctx.lut_resolver,
         flags.stage3_handles_tone_lut(),
         flags.stage3_handles_bw(),
         flags.has_extended_finish,
+        ctx.is_raw,
     );
     if stage3.stage3_active {
         if stage3.uniforms.flags1[1] > 0.5 {
@@ -841,7 +858,17 @@ pub fn render_cpu_with_context(
         cur = apply_stage3_cpu(&cur, cur_w, cur_h, &stage3);
     }
 
-    // 4b. Global 3-Band Skin Smoothing + Unlimited-Layer Compositor (pre-geometry space).
+    // 4b. Global 3-Band Skin Smoothing + Unlimited-Layer Compositor (upright EXIF-oriented space).
+    let mut remaining_orientation = ctx.orientation;
+    if remaining_orientation != 1
+        && (flags.has_compositor_layers || ctx.mask_overlay.active_layer_index.is_some())
+    {
+        let (warped, nw, nh) = apply_geometry_cpu(&cur, cur_w, cur_h, remaining_orientation, None, None);
+        cur = warped;
+        cur_w = nw;
+        cur_h = nh;
+        remaining_orientation = 1;
+    }
     if flags.has_smoothing
         && let Some(sm) = norm.smoothing
     {
@@ -852,7 +879,7 @@ pub fn render_cpu_with_context(
         if !mask_layers.is_empty() {
             let (layered, _) = composite_layers_cpu(
                 &cur,
-                Some(src),
+                None,
                 cur_w,
                 cur_h,
                 &mask_layers,
@@ -875,13 +902,13 @@ pub fn render_cpu_with_context(
         cur = apply_purple_fringe_cpu(&cur, cur_w, cur_h, pf);
     }
 
-    // 6. Stage 1 Geometry & EXIF Orientation (turns, flips, keystone, straighten, crop).
-    if flags.has_geometry || ctx.orientation != 1 {
+    // 6. Stage 1 Geometry & remaining EXIF Orientation (turns, flips, keystone, straighten, crop).
+    if flags.has_geometry || remaining_orientation != 1 {
         let (warped, nw, nh) = apply_geometry_cpu(
             &cur,
             cur_w,
             cur_h,
-            ctx.orientation,
+            remaining_orientation,
             norm.geometry.as_ref(),
             norm.keystone.as_ref(),
         );
@@ -915,17 +942,28 @@ pub fn render_cpu(
 /// Full CPU develop render operating on copy-on-write 256² [`TileImage`] tiles.
 /// Output is bit-identical to [`render_cpu`].
 pub fn render_cpu_tiled(source: &TileImage, recipe: &EditRecipe, quality: MomentsQuality) -> TileImage {
+    render_cpu_tiled_with_context(source, recipe, quality, DevelopContext::default())
+}
+
+/// Like [`render_cpu_tiled`], binding full [`DevelopContext`] (EXIF orientation, DNG opcodes,
+/// 3D LUT resolver, external AI/Face masks, RAW flag, and as-shot white balance).
+pub fn render_cpu_tiled_with_context(
+    source: &TileImage,
+    recipe: &EditRecipe,
+    quality: MomentsQuality,
+    ctx: DevelopContext<'_>,
+) -> TileImage {
     let width = source.width();
     let height = source.height();
     let flat = source.to_rgba_f32();
-    let flags = StageFlags::from_recipe(recipe, false);
-    if flags.uses_extended_pipeline() {
-        let (out, ow, oh) =
-            render_cpu_with_context(&flat, width, height, recipe, quality, DevelopContext::default());
+    let has_dng = ctx.dng.is_some_and(|d| !d.is_empty());
+    let flags = StageFlags::from_recipe_with_source(recipe, has_dng, ctx.is_raw);
+    if flags.uses_extended_pipeline() || ctx.orientation != 1 || ctx.mask_overlay.active_layer_index.is_some() {
+        let (out, ow, oh) = render_cpu_with_context(&flat, width, height, recipe, quality, ctx);
         return TileImage::from_rgba_f32(ow, oh, &out);
     }
 
-    let plan = DevelopPlan::from_recipe(recipe);
+    let plan = DevelopPlan::from_recipe_with_source(recipe, ctx.is_raw, ctx.as_shot_wb);
     let proxy_level = choose_proxy_level(width, height);
     let (pw, ph) = mip_size(width, height, proxy_level);
 

@@ -4,11 +4,11 @@
 //! sharing a byte length ever pay for partial content hashing, then groups
 //! present displayable media sharing `(hash_algo_version, content_hash)`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use mirume_core::MediaKind;
-use rusqlite::params;
+use rusqlite::{params, params_from_iter};
 
 use crate::{Library, Result, kind_from_text};
 
@@ -160,6 +160,73 @@ impl Library {
                 updated += st.execute(params![file_key, digest, algo])?;
             }
             Ok(updated)
+        })
+    }
+
+    /// Returns every 32-byte `v2` partial SHA-256 `content_hash` currently held
+    /// by present, non-card library files.
+    pub fn non_card_v2_content_hashes(&self) -> Result<HashSet<[u8; 32]>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT f.content_hash
+                 FROM file f
+                 JOIN volume v ON v.id = f.volume_id
+                 WHERE f.missing_since IS NULL
+                   AND v.is_card = 0
+                   AND f.hash_algo_version = 2
+                   AND f.content_hash IS NOT NULL",
+            )?;
+            let mut out = HashSet::new();
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let blob: Vec<u8> = r.get(0)?;
+                if let Ok(arr) = <[u8; 32]>::try_from(blob.as_slice()) {
+                    out.insert(arr);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Present non-card displayable files matching any of `sizes` whose `content_hash` is still `NULL`.
+    pub fn unhashed_non_card_files_matching_sizes(&self, sizes: &[u64]) -> Result<Vec<(i64, PathBuf)>> {
+        if sizes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unique: Vec<i64> = sizes
+            .iter()
+            .copied()
+            .filter(|&s| s > 0)
+            .map(|s| s as i64)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; unique.len()].join(", ");
+        let sql = format!(
+            "SELECT f.key, rt.path, f.relative_path
+             FROM file f
+             JOIN root rt ON rt.key = f.root_key
+             JOIN volume v ON v.id = f.volume_id
+             WHERE f.missing_since IS NULL
+               AND v.is_card = 0
+               AND f.content_hash IS NULL
+               AND f.kind IN ({DUPLICATE_KINDS})
+               AND f.size IN ({placeholders})"
+        );
+        self.read(|c| {
+            let mut st = c.prepare(&sql)?;
+            let rows = st
+                .query_map(params_from_iter(unique.iter()), |r| {
+                    let key: i64 = r.get(0)?;
+                    let root_path: String = r.get(1)?;
+                    let rel: String = r.get(2)?;
+                    Ok((key, PathBuf::from(root_path).join(rel)))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
     }
 }

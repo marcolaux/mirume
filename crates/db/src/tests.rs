@@ -1004,7 +1004,11 @@ fn mirume_project_document_uses_delete_journal_advisory_lock_and_save_as() {
     gate.allow_project_document(&proj_path).expect("allow proj");
     gate.allow_project_document(&copy_path).expect("allow copy");
 
-    let doc = ProjectDocument::open_at(&proj_path, &gate, 1000.0, 60.0).expect("open doc");
+    // Opening a non-existent `.mirume` document must fail without creating an empty file on disk.
+    assert!(ProjectDocument::open_at(&proj_path, &gate, 1000.0, 60.0).is_err());
+    assert!(!proj_path.exists());
+
+    let doc = ProjectDocument::create_at(&proj_path, &gate, 1000.0, 60.0).expect("create doc");
     assert!(!doc.is_read_only());
     assert_eq!(doc.journal_mode().expect("journal").to_lowercase(), "delete");
     let orig_id = doc.project_id().expect("project_id").to_owned();
@@ -1231,4 +1235,239 @@ fn capture_one_catalog_importer_reads_catalog_and_smart_criteria() {
     assert_eq!(report2.albums_updated, 1);
     assert_eq!(report2.smart_albums_created, 0);
     assert_eq!(report2.smart_albums_updated, 1);
+}
+
+#[test]
+fn rich_grid_rows_virtual_copy_grid_rows_faceted_counts_smart_albums_and_grdb_timestamps() {
+    use mirume_core::smart_album::{
+        SmartAlbumField, SmartAlbumOperator, SmartAlbumPredicate, SmartAlbumRule, SmartAlbumValue,
+    };
+
+    let lib = Library::open_in_memory().expect("open");
+    let vol = volume();
+    let root = lib.add_root("/shoot", &vol).expect("root");
+    // File 1 has LATER modification_date (500.0) but EARLIER EXIF capture_date (50.0).
+    // File 2 has EARLIER modification_date (200.0) and LATER EXIF capture_date (300.0).
+    // File 3 will be binned, File 4 will be marked missing.
+    let keys = lib
+        .apply_listing(
+            root.key,
+            &vol.id,
+            &[
+                obs("later_mod_earlier_exif.arw", MediaKind::Raw, 1000, Some(500.0)),
+                obs("earlier_mod_later_exif.arw", MediaKind::Raw, 2000, Some(200.0)),
+                obs("binned.arw", MediaKind::Raw, 3000, Some(600.0)),
+                obs("missing.arw", MediaKind::Raw, 4000, Some(700.0)),
+            ],
+            &[],
+        )
+        .expect("list");
+    let (k1, k2, k3, k4) = (keys[0], keys[1], keys[2], keys[3]);
+
+    lib.write_metadata(&[
+        (k1, FileMetadata { capture_date: Some(50.0), ..FileMetadata::default() }),
+        (k2, FileMetadata { capture_date: Some(300.0), ..FileMetadata::default() }),
+    ])
+    .expect("meta");
+
+    // Virtual copy on k1 with independent rating, label ("Pink"), rejection, edit, and bin toggles.
+    let vc1 = lib
+        .create_virtual_copy(k1, Some(br#"{"schema":1,"exposure":{"exposure":0.8}}"#), Some("vc-h1"))
+        .expect("vc1");
+    lib.set_virtual_copy_rating(&vc1.id, Some(4)).expect("vc rate");
+    lib.set_virtual_copy_label(&vc1.id, Some("Pink")).expect("vc label");
+    lib.set_virtual_copy_rejected(&vc1.id, true).expect("vc reject");
+    lib.set_virtual_copy_binned(&vc1.id, true).expect("vc bin");
+
+    let vc_rows = lib.virtual_copy_grid_rows().expect("vc grid rows");
+    assert_eq!(vc_rows.len(), 1);
+    assert_eq!(vc_rows[0].id, vc1.id);
+    assert_eq!(vc_rows[0].file_key, k1);
+    assert_eq!(vc_rows[0].number, 1);
+    assert_eq!(vc_rows[0].capture_date, Some(50.0));
+    assert_eq!(vc_rows[0].stars, Some(4));
+    assert!(vc_rows[0].is_rejected);
+    assert_eq!(vc_rows[0].label.as_deref(), Some("Pink"));
+    assert!(vc_rows[0].has_edit);
+    assert!(vc_rows[0].is_binned);
+
+    lib.set_virtual_copy_binned(&vc1.id, false).expect("vc unbin");
+    assert!(!lib.virtual_copy_grid_rows().expect("vc grid rows")[0].is_binned);
+
+    // RichGridRow orders by COALESCE(m.capture_date, f.modification_date) ASC, f.key ASC, copy_number ASC!
+    lib.set_binned(k3, true).expect("bin k3");
+    lib.mark_missing(&[k4]).expect("missing k4");
+
+    let rich = lib.rich_grid_rows().expect("rich grid");
+    // Expected order: (k1, orig, 50.0), (k1, vc1, 50.0), (k2, orig, 300.0), (k3, orig, 600.0); k4 is missing so excluded.
+    let order: Vec<(i64, Option<String>, i64)> = rich
+        .iter()
+        .map(|r| (r.key, r.copy_id.clone(), r.copy_number))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            (k1, None, 0),
+            (k1, Some(vc1.id.clone()), 1),
+            (k2, None, 0),
+            (k3, None, 0),
+        ]
+    );
+    assert_eq!(rich[0].capture_date, Some(50.0));
+    assert_eq!(rich[2].capture_date, Some(300.0));
+
+    // If k2's size changes without re-extracting metadata, stale capture_date must NOT join in rich_grid_rows.
+    lib.apply_listing(
+        root.key,
+        &vol.id,
+        &[],
+        &[(k2, obs("earlier_mod_later_exif.arw", MediaKind::Raw, 9999, Some(200.0)))],
+    )
+    .expect("update k2 size");
+    let rich_after_change = lib.rich_grid_rows().expect("rich after size change");
+    let k2_row = rich_after_change.iter().find(|r| r.key == k2).expect("k2 row");
+    assert_eq!(k2_row.capture_date, None, "stale metadata must not join");
+
+    // Inflated Album & Tag counts fix: binned (k3) and missing (k4) excluded; source=0 tags included!
+    let alb = lib.create_album("Selects", None).expect("album");
+    for &fk in &[k1, k2, k3, k4] {
+        lib.add_to_album(alb.key, fk).expect("add member");
+    }
+    assert_eq!(lib.albums().expect("albums")[0].member_count, 2, "must exclude binned & missing");
+
+    lib.set_user_tag(k1, "UserTag", true).expect("user tag k1");
+    lib.set_user_tag(k3, "UserTag", true).expect("user tag binned k3");
+    lib.set_user_tag(k4, "UserTag", true).expect("user tag missing k4");
+    lib.import_xmp_sidecar_metadata(&[crate::XmpIngestEntry {
+        file_key: k2,
+        stars: Some(5),
+        is_rejected: false,
+        label: Some("Pink".into()),
+        keywords: vec!["XmpTag".into()],
+    }])
+    .expect("import xmp");
+
+    let tag_counts = lib.all_user_tags().expect("all_user_tags");
+    assert_eq!(
+        tag_counts,
+        vec![("UserTag".into(), 1), ("XmpTag".into(), 1)],
+        "must include source=0 XmpTag and exclude binned/missing files"
+    );
+    let all_ft = lib.all_file_tags().expect("all_file_tags");
+    assert_eq!(all_ft.get(&k2), Some(&vec!["XmpTag".to_owned()]));
+
+    // Smart Album excludes binned (k3) & missing (k4), compiles Pink label, and preserves AlbumGroup parent_key!
+    lib.set_label(k3, Some("Pink")).expect("pink on binned");
+    lib.set_label(k4, Some("Pink")).expect("pink on missing");
+    let pink_pred = SmartAlbumPredicate::all([SmartAlbumRule::new(
+        SmartAlbumField::ColorLabel,
+        SmartAlbumOperator::Equals,
+        SmartAlbumValue::Text("pink".into()),
+    )]);
+    assert_eq!(lib.smart_album_file_keys(&pink_pred).expect("pink keys"), vec![k2]);
+
+    let grp = lib.create_album_group("Editorial", None).expect("group");
+    let sa = lib
+        .create_smart_album("Pink Picks", &pink_pred, Some(grp.key))
+        .expect("create sa");
+    assert_eq!(lib.smart_album_parent_key(sa.key).expect("parent"), Some(grp.key));
+    lib.update_smart_album_preserving_parent(sa.key, "Pink Selects", &pink_pred)
+        .expect("update preserving parent");
+    let updated_sa = &lib.smart_albums().expect("list sa")[0];
+    assert_eq!(updated_sa.name, "Pink Selects");
+    assert_eq!(updated_sa.parent_key, Some(grp.key), "AlbumGroup parent_key must survive edit");
+
+    // Immich fast file_key lookup sets.
+    lib.upsert_immich_account(&ImmichAccountRecord {
+        id: "acc".into(),
+        server_url: "https://immich.local".into(),
+        user_id: "u1".into(),
+        display_name: "Marco".into(),
+        is_admin: true,
+        last_sync_at: Some(100.0),
+        last_asset_updated_at: Some(100.0),
+    })
+    .expect("immich acc");
+    let mk_asset = |aid: &str, fk: i64, trashed: bool| ImmichAssetRecord {
+        asset_id: aid.into(),
+        account_id: "acc".into(),
+        owner_id: "u1".into(),
+        library_id: None,
+        original_path: format!("/orig/{aid}"),
+        local_path: None,
+        checksum: None,
+        asset_type: "IMAGE".into(),
+        is_trashed: trashed,
+        is_favorite: false,
+        rating: None,
+        description: None,
+        width: Some(100),
+        height: Some(100),
+        make: None,
+        model: None,
+        lens_model: None,
+        date_time_original: None,
+        time_zone: None,
+        iso: None,
+        f_number: None,
+        exposure_time_s: None,
+        focal_length_mm: None,
+        duration_ms: None,
+        file_created_at: 1.0,
+        file_modified_at: 1.0,
+        updated_at: 1.0,
+        file_key: Some(fk),
+        visibility: None,
+    };
+    lib.upsert_immich_assets(&[mk_asset("a1", k1, false), mk_asset("a2", k2, true)])
+        .expect("immich assets");
+    lib.upsert_immich_album(&ImmichAlbumRecord {
+        id: "alb-1".into(),
+        account_id: "acc".into(),
+        name: "Trips".into(),
+        owner_user_id: "u1".into(),
+        owner_name: "Marco".into(),
+        role: "owner".into(),
+        is_shared: false,
+        asset_count: 1,
+        updated_at: 1.0,
+        last_modified_asset_at: None,
+    })
+    .expect("immich alb");
+    lib.set_immich_album_assets("alb-1", &["a1".into()]).expect("immich alb assets");
+    assert_eq!(lib.immich_all_file_keys(), std::collections::HashSet::from([k1]));
+    assert_eq!(lib.immich_album_file_keys("alb-1"), std::collections::HashSet::from([k1]));
+    assert_eq!(lib.immich_trashed_file_keys(), std::collections::HashSet::from([k2]));
+
+    // GRDB ISO-8601 TEXT timestamp in `file_tag.updated_at` parses cleanly during Team Sync publish.
+    lib.join_team(&TeamMembership {
+        team_id: "t-iso".into(),
+        team_name: "Studio".into(),
+        folder_path: "/shoot/.mirume-team".into(),
+        device: mirume_core::team::TeamDeviceId::new("d-iso"),
+        author: "Marco".into(),
+        joined_at: 100.0,
+    })
+    .expect("join team");
+    let tr_id = mirume_core::team::TeamRootId::new("r-iso");
+    lib.update_team_roots(&[(tr_id.clone(), "Shoot".into(), None, None)]).expect("team root");
+    lib.map_team_root(&tr_id, Some("/shoot"), TeamRootMappedBy::User).expect("map root");
+    lib.write(|tx| {
+        tx.execute(
+            "UPDATE file_tag SET updated_at = '2026-06-15 14:30:00.500' WHERE file_key = ?1",
+            [k1],
+        )?;
+        tx.execute("INSERT OR IGNORE INTO team_dirty_file (file_key) VALUES (?1)", [k1])?;
+        Ok(())
+    })
+    .expect("write grdb text timestamp");
+    lib.publish_team_changes().expect("publish with GRDB TEXT timestamp");
+    let ops = lib.pending_team_operations(50).expect("ops");
+    let tag_op = ops
+        .iter()
+        .map(|(_, op)| op)
+        .find(|op| op.field == "tag:usertag")
+        .expect("tag op");
+    // 2026-06-15T14:30:00.500Z = 1781533800500 ms
+    assert!(tag_op.stamp.wall_ms >= 1_781_533_800_500, "stamp={:?}", tag_op.stamp);
 }

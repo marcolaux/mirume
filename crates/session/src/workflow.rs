@@ -97,12 +97,7 @@ impl CardImportRequest {
         let folders = if raw.is_empty() {
             ImportFolderScheme::None
         } else {
-            let normalized = raw
-                .replace("{YYYY}-{MM}-{DD}", "{day}")
-                .replace("{YYYY}", "{year}")
-                .replace("{MM}", "{month}")
-                .replace("{DD}", "{day}");
-            ImportFolderScheme::Custom(normalized)
+            ImportFolderScheme::Custom(raw.to_owned())
         };
         ImportPreset { folders, names: self.name_scheme }
     }
@@ -181,26 +176,52 @@ impl Session {
         self.recent_projects.truncate(12);
     }
 
-    /// Opens an existing `.mirume` project document via `WriteGate` (always `DELETE` journal mode).
+    /// Opens an **existing** `.mirume` project document via `WriteGate` (always `DELETE` journal mode).
+    /// Fails without creating any file on disk if `path` was moved or deleted, and syncs any
+    /// mounted `project_root`s into the session library.
     pub fn open_project(&mut self, path: &Path) -> Result<ProjectInfo, CommandError> {
-        if let Some(prev) = self.project.take() {
-            let _ = prev.release_lock();
+        if !path.is_file() {
+            return Err(CommandError::Failed(format!(
+                "project document does not exist: {}",
+                path.display()
+            )));
         }
         self.gate
             .allow_project_document(path)
             .map_err(|e| CommandError::Failed(e.to_string()))?;
+        if let Some(prev) = self.project.take() {
+            let _ = prev.release_lock();
+        }
         let doc = ProjectDocument::open(path, &self.gate).map_err(db_error)?;
         let info = ProjectInfo::from_doc(&doc);
+        let proj_roots = doc.roots().unwrap_or_default();
         self.record_recent_project(info.path.clone());
         self.project = Some(doc);
-        self.revision += 1;
+        for pr in proj_roots {
+            let root_path = PathBuf::from(&pr.path);
+            if root_path.is_dir() {
+                let _ = self.add_folder(&root_path);
+            }
+        }
+        self.reload_items();
         Ok(info)
     }
 
     /// Creates a new `.mirume` project document at `path` (appending `.mirume` if omitted).
     pub fn create_project(&mut self, path: &Path) -> Result<ProjectInfo, CommandError> {
         let target = ensure_mirume_ext(path);
-        self.open_project(&target)
+        if let Some(prev) = self.project.take() {
+            let _ = prev.release_lock();
+        }
+        self.gate
+            .allow_project_document(&target)
+            .map_err(|e| CommandError::Failed(e.to_string()))?;
+        let doc = ProjectDocument::create(&target, &self.gate).map_err(db_error)?;
+        let info = ProjectInfo::from_doc(&doc);
+        self.record_recent_project(info.path.clone());
+        self.project = Some(doc);
+        self.revision += 1;
+        Ok(info)
     }
 
     /// Saves a consistent copy of the active `.mirume` project to `destination` via `WriteGate`.
@@ -212,7 +233,7 @@ impl Session {
         let new_doc = if let Some(cur) = self.project.as_ref() {
             cur.save_as(&target, &self.gate).map_err(db_error)?
         } else {
-            ProjectDocument::open(&target, &self.gate).map_err(db_error)?
+            ProjectDocument::create(&target, &self.gate).map_err(db_error)?
         };
         if let Some(prev) = self.project.take() {
             let _ = prev.release_lock();
@@ -224,12 +245,81 @@ impl Session {
         Ok(info)
     }
 
+    /// Returns the active `.mirume` project's root folder paths, or `None` when no project is open.
+    pub fn active_project_roots(&self) -> Option<Vec<PathBuf>> {
+        let doc = self.project.as_ref()?;
+        let records = doc.roots().unwrap_or_default();
+        Some(
+            records
+                .into_iter()
+                .map(|r| {
+                    let p = PathBuf::from(&r.path);
+                    p.canonicalize().unwrap_or(p)
+                })
+                .collect(),
+        )
+    }
+
+    /// Adds `path` to the active `.mirume` project's `project_root` table (and registers it in the
+    /// library if mounted). Returns `Ok(true)` if newly added to the project.
+    pub fn add_root_to_active_project(&mut self, path: &Path) -> Result<bool, CommandError> {
+        if self.project.is_none() {
+            return Err(CommandError::Failed("no active project".into()));
+        }
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path_str = resolved
+            .to_str()
+            .ok_or_else(|| CommandError::BadArguments(format!("{} is not a Unicode path", resolved.display())))?
+            .to_owned();
+        let display_name = resolved.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+        let inserted = {
+            let doc = self.project.as_ref().ok_or_else(|| CommandError::Failed("no active project".into()))?;
+            let (_, ins) = doc
+                .upsert_root_by_path(&path_str, display_name.as_deref())
+                .map_err(db_error)?;
+            ins
+        };
+        if resolved.is_dir() {
+            let _ = self.add_folder(&resolved);
+        }
+        self.revision += 1;
+        Ok(inserted)
+    }
+
     pub fn close_project(&mut self) -> Result<(), CommandError> {
         if let Some(prev) = self.project.take() {
             prev.release_lock().map_err(db_error)?;
             self.revision += 1;
         }
         Ok(())
+    }
+
+    /// Refreshes the active `.mirume` project's advisory lock heartbeat (`access_lock.heartbeat_at`).
+    /// Returns `Ok(true)` when an active writable project lock was refreshed.
+    pub fn refresh_project_lock(&mut self) -> Result<bool, CommandError> {
+        let Some(doc) = self.project.as_ref() else {
+            return Ok(false);
+        };
+        if doc.is_read_only() {
+            return Ok(false);
+        };
+        doc.refresh_lock().map_err(db_error)?;
+        Ok(true)
+    }
+
+    /// Persists workspace layout JSON into the active `.mirume` project (`workspace_layout`).
+    pub fn save_project_layout(&mut self, json: &str) -> Result<(), CommandError> {
+        let Some(doc) = self.project.as_ref() else {
+            return Err(CommandError::Failed("no active project".into()));
+        };
+        doc.set_workspace_layout_json(json).map_err(db_error)?;
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Loads workspace layout JSON from the active `.mirume` project, if any.
+    pub fn load_project_layout(&self) -> Option<String> {
+        self.project.as_ref()?.workspace_layout_json().ok().flatten()
     }
 
     // ---- Smart Albums, Album Groups & Multi-Scope Queries ----
@@ -267,6 +357,23 @@ impl Session {
         let rec = self.library.create_smart_album(name, predicate, parent_key).map_err(db_error)?;
         self.revision += 1;
         Ok(rec)
+    }
+
+    pub fn smart_album_parent_key(&self, smart_key: i64) -> Result<Option<i64>, CommandError> {
+        self.library.smart_album_parent_key(smart_key).map_err(db_error)
+    }
+
+    pub fn update_smart_album_preserving_parent(
+        &mut self,
+        smart_key: i64,
+        name: &str,
+        predicate: &SmartAlbumPredicate,
+    ) -> Result<(), CommandError> {
+        self.library
+            .update_smart_album_preserving_parent(smart_key, name, predicate)
+            .map_err(db_error)?;
+        self.revision += 1;
+        Ok(())
     }
 
     pub fn update_smart_album(
@@ -412,30 +519,110 @@ impl Session {
         eject_volume(mount_path).map_err(|e| CommandError::Failed(e.to_string()))
     }
 
-    /// Discovers media & companion groups (`RAW+JPG+XMP`) under `source` read-only via `SourceFs`.
+    /// Discovers media & companion groups (`RAW+JPG+XMP`) under `source` read-only via `SourceFs`,
+    /// extracting EXIF `capture_date` when available and checking `v2` partial SHA-256 hashes
+    /// against existing non-card library files to populate `is_already_imported`.
     pub fn discover_import_groups(&self, source: &Path) -> Result<Vec<ImportGroup>, CommandError> {
-        let mut files = Vec::new();
+        let source_canon = source.canonicalize().unwrap_or_else(|_| source.to_path_buf());
+        let mut raw_observed: Vec<ObservedFile> = Vec::new();
         let mut dirs_seen: HashSet<String> = HashSet::new();
         let mut rels_seen: HashSet<String> = HashSet::new();
         let options = ListOptions { threads: 4, excluded: Vec::new(), batch: 512 };
         mirume_ingest::list_root(Arc::clone(&self.fs), source, &options, |batch| {
             for f in batch {
-                let filename = f.name().to_owned();
-                let is_displayable = matches!(f.kind, MediaKind::Image | MediaKind::Raw | MediaKind::Video);
                 let dir_rel = f.rel.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_owned());
                 dirs_seen.insert(dir_rel);
                 rels_seen.insert(f.rel.clone());
-                files.push(ImportFile {
-                    relative_path: f.rel,
-                    filename,
-                    size: f.size,
-                    capture_or_modified_date: f.modified,
-                    is_displayable,
-                    is_already_imported: false,
-                });
+                raw_observed.push(f);
             }
         })
         .map_err(|e| CommandError::Failed(format!("scan source {}: {e}", source.display())))?;
+
+        // Backfill v2 partial hashes on any unhashed non-card library files sharing byte sizes
+        // with candidate files on the card so duplicate detection works even before a duplicate scan.
+        let candidate_sizes: Vec<u64> = raw_observed
+            .iter()
+            .filter(|f| matches!(f.kind, MediaKind::Image | MediaKind::Raw | MediaKind::Video))
+            .map(|f| f.size)
+            .collect();
+        if let Ok(unhashed) = self.library.unhashed_non_card_files_matching_sizes(&candidate_sizes)
+            && !unhashed.is_empty()
+        {
+            let mut computed: Vec<(i64, [u8; 32])> = Vec::new();
+            for (fk, lib_path) in unhashed {
+                let lib_canon = lib_path.canonicalize().unwrap_or_else(|_| lib_path.clone());
+                if lib_canon.starts_with(&source_canon) {
+                    continue;
+                }
+                if let Ok((digest, _)) = mirume_fsio::hash::sample_hash_v2(&*self.fs, &lib_path) {
+                    computed.push((fk, digest));
+                }
+            }
+            if !computed.is_empty() {
+                let entries: Vec<(i64, i32, &[u8])> = computed
+                    .iter()
+                    .map(|(fk, d)| (*fk, mirume_core::team::ContentKey::ALGO_SAMPLED_HEAD_TAIL_V2, d.as_slice()))
+                    .collect();
+                let _ = self.library.store_content_hashes_if_missing(&entries);
+            }
+        }
+        let known_hashes = self.library.non_card_v2_content_hashes().unwrap_or_default();
+
+        let mut files = Vec::with_capacity(raw_observed.len());
+        let mut exif_dates_by_group: HashMap<String, f64> = HashMap::new();
+        let mut has_exif_date: Vec<bool> = Vec::new();
+        let mut meta_buf = Vec::new();
+
+        for f in raw_observed {
+            let filename = f.name().to_owned();
+            let is_displayable = matches!(f.kind, MediaKind::Image | MediaKind::Raw | MediaKind::Video);
+            let full_path = source.join(&f.rel);
+            let mut exif_capture = None;
+            let mut is_already_imported = false;
+
+            if is_displayable {
+                if let Ok(mut sf) = self.fs.open(&full_path)
+                    && let Ok((meta, _)) = mirume_ingest::meta::extract(&mut sf, f.kind, &mut meta_buf)
+                {
+                    exif_capture = meta.capture_date;
+                }
+                if let Ok((digest, _)) = mirume_fsio::hash::sample_hash_v2(&*self.fs, &full_path) {
+                    is_already_imported = known_hashes.contains(&digest);
+                }
+            }
+
+            if let Some(cd) = exif_capture {
+                let gkey = group_stem_key(&f.rel, &filename);
+                exif_dates_by_group
+                    .entry(gkey)
+                    .and_modify(|prev| {
+                        if cd < *prev {
+                            *prev = cd;
+                        }
+                    })
+                    .or_insert(cd);
+            }
+
+            has_exif_date.push(exif_capture.is_some());
+            files.push(ImportFile {
+                relative_path: f.rel,
+                filename,
+                size: f.size,
+                capture_or_modified_date: exif_capture.or(f.modified),
+                is_displayable,
+                is_already_imported,
+            });
+        }
+
+        // Propagate EXIF capture_date across RAW+JPG stem siblings when one member lacked EXIF.
+        for (idx, file) in files.iter_mut().enumerate() {
+            if !has_exif_date[idx] {
+                let gkey = group_stem_key(&file.relative_path, &file.filename);
+                if let Some(&cd) = exif_dates_by_group.get(&gkey) {
+                    file.capture_or_modified_date = Some(cd);
+                }
+            }
+        }
 
         // Include companion `.xmp` sidecars from every visited directory so RAW+JPG+XMP travel together.
         for dir_rel in dirs_seen {
@@ -455,11 +642,12 @@ impl Session {
                 }
                 let rel = if dir_rel.is_empty() { name.to_owned() } else { format!("{dir_rel}/{name}") };
                 if rels_seen.insert(rel.clone()) {
+                    let _ = system_time_to_secs;
                     files.push(ImportFile {
                         relative_path: rel,
                         filename: name.to_owned(),
                         size: entry.size,
-                        capture_or_modified_date: entry.modified.map(system_time_to_secs),
+                        capture_or_modified_date: None,
                         is_displayable: false,
                         is_already_imported: false,
                     });
@@ -470,13 +658,29 @@ impl Session {
     }
 
     /// Executes a streaming SHA-256 verified import with `RAW+JPG+XMP` stem grouping,
-    /// strict [`WriteGate`] protection on the source card, optional library auto-add/scan,
-    /// and optional volume ejection.
+    /// automatic duplicate skipping (`is_already_imported`), strict [`WriteGate`] protection
+    /// on the source card, optional library auto-add/scan, and optional volume ejection.
     pub fn run_verified_import(
         &mut self,
         req: &CardImportRequest,
+        on_progress: impl FnMut(usize, usize),
+    ) -> Result<CardImportReport, CommandError> {
+        self.run_verified_import_with_options(req, true, on_progress)
+    }
+
+    /// Like [`Self::run_verified_import`], allowing explicit control over `skip_duplicates`.
+    pub fn run_verified_import_with_options(
+        &mut self,
+        req: &CardImportRequest,
+        skip_duplicates: bool,
         mut on_progress: impl FnMut(usize, usize),
     ) -> Result<CardImportReport, CommandError> {
+        if crate::is_under_immich_marker(&req.destination) {
+            return Err(CommandError::Failed(format!(
+                "import destination refused: {} is inside an Immich media root",
+                req.destination.display()
+            )));
+        }
         let source_canon = req.source.canonicalize().unwrap_or_else(|_| req.source.clone());
         let groups = self.discover_import_groups(&source_canon)?;
         let preset = req.preset();
@@ -502,8 +706,12 @@ impl Session {
         let total_files: usize = groups
             .iter()
             .map(|g| {
-                g.members
-                    .iter()
+                let pool: Vec<&ImportFile> = if skip_duplicates {
+                    g.outstanding()
+                } else {
+                    g.members.iter().collect()
+                };
+                pool.into_iter()
                     .filter(|m| req.copy_companions || m.is_displayable)
                     .count()
             })
@@ -513,11 +721,25 @@ impl Session {
         let mut done = 0usize;
 
         for group in &groups {
-            let members: Vec<&ImportFile> = group
+            let all_wanted_count = group
                 .members
                 .iter()
                 .filter(|m| req.copy_companions || m.is_displayable)
-                .collect();
+                .count();
+            let members: Vec<&ImportFile> = if skip_duplicates {
+                group
+                    .outstanding()
+                    .into_iter()
+                    .filter(|m| req.copy_companions || m.is_displayable)
+                    .collect()
+            } else {
+                group
+                    .members
+                    .iter()
+                    .filter(|m| req.copy_companions || m.is_displayable)
+                    .collect()
+            };
+            report.files_skipped += all_wanted_count.saturating_sub(members.len());
             if members.is_empty() {
                 continue;
             }
@@ -552,6 +774,22 @@ impl Session {
         if req.auto_add_and_scan && report.files_copied > 0 {
             let _ = self.add_folder(&req.destination);
             let _ = self.scan();
+            // Record v2 content hashes for newly imported files so future card imports recognize them immediately.
+            let mut new_hashes: Vec<(i64, [u8; 32])> = Vec::new();
+            for dest_path in &report.destinations {
+                if let Ok(Some(fk)) = self.library.file_key_for_path(dest_path)
+                    && let Ok((digest, _)) = mirume_fsio::hash::sample_hash_v2(&*self.fs, dest_path)
+                {
+                    new_hashes.push((fk, digest));
+                }
+            }
+            if !new_hashes.is_empty() {
+                let entries: Vec<(i64, i32, &[u8])> = new_hashes
+                    .iter()
+                    .map(|(fk, d)| (*fk, mirume_core::team::ContentKey::ALGO_SAMPLED_HEAD_TAIL_V2, d.as_slice()))
+                    .collect();
+                let _ = self.library.store_content_hashes_if_missing(&entries);
+            }
         }
 
         if req.eject_after {
@@ -806,6 +1044,23 @@ impl Session {
     // ---- Lightroom CRSImport & Surgical quick-xml .xmp Sidecars ----
 
     pub fn detect_foreign_xmp(&self, media_path: &Path) -> Result<Option<ForeignXmpInfo>, CommandError> {
+        let fk_opt = self.find_file_key_for_path(media_path);
+        self.detect_foreign_xmp_inner(fk_opt, media_path)
+    }
+
+    pub fn detect_foreign_xmp_for_item(
+        &self,
+        file_key: i64,
+        media_path: &Path,
+    ) -> Result<Option<ForeignXmpInfo>, CommandError> {
+        self.detect_foreign_xmp_inner(Some(file_key), media_path)
+    }
+
+    fn detect_foreign_xmp_inner(
+        &self,
+        file_key: Option<i64>,
+        media_path: &Path,
+    ) -> Result<Option<ForeignXmpInfo>, CommandError> {
         let sidecar = sidecar_path_for(media_path);
         let bytes = match self.fs.open(&sidecar) {
             Ok(mut f) => {
@@ -817,12 +1072,15 @@ impl Session {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(CommandError::Failed(format!("open {}: {e}", sidecar.display()))),
         };
-        if !matches!(develop_state(&bytes), Ok(DevelopState::Foreign)) {
+        let Some(hash) = compute_foreign_crs_digest(&bytes) else {
+            return Ok(None);
+        };
+        if let Some(fk) = file_key
+            && let Ok(Some(dismissed)) = self.library.dismissed_foreign_xmp_hash(fk)
+            && dismissed == hash
+        {
             return Ok(None);
         }
-        let hash = extract_crs_settings(&bytes)
-            .map(|vals| crs_hash(&canonical_crs(&vals)))
-            .unwrap_or_default();
         let text = String::from_utf8_lossy(&bytes);
         let source_app = if text.contains("Lightroom") {
             "Adobe Lightroom".to_owned()
@@ -834,9 +1092,19 @@ impl Session {
         Ok(Some(ForeignXmpInfo { sidecar_path: sidecar, crs_hash: hash, source_app }))
     }
 
-    /// Resolves foreign `crs:` settings in a sidecar:
-    /// - `import_theirs == true`: imports Lightroom adjustments via `recipe_from_crs`, commits to library, and stamps `mirume:crsHash`.
-    /// - `import_theirs == false` (*Keep Mine*): stamps `mirume:crsHash` via `merge_xmp` through `WriteGate` without altering the recipe.
+    /// Persists `(file_key, crs_hash)` in SQLite (`dismissed_foreign_xmp`) without
+    /// ever touching or mutating the user's `.xmp` sidecar on disk.
+    pub fn acknowledge_foreign_xmp(&self, file_key: i64, crs_hash: &str) -> Result<(), CommandError> {
+        self.library
+            .set_dismissed_foreign_xmp_hash(file_key, crs_hash)
+            .map_err(db_error)
+    }
+
+    /// Resolves foreign `crs:` settings in a sidecar **without mutating the `.xmp` file on disk**:
+    /// - `import_theirs == true`: imports Lightroom adjustments via `recipe_from_crs`, commits to library,
+    ///   and records `(file_key, crs_hash)` in `dismissed_foreign_xmp` in SQLite.
+    /// - `import_theirs == false` (*Keep Mine*): records `(file_key, crs_hash)` in `dismissed_foreign_xmp`
+    ///   in SQLite without altering the recipe or touching the sidecar file on disk.
     pub fn resolve_foreign_xmp(
         &mut self,
         file_key: i64,
@@ -866,12 +1134,82 @@ impl Session {
             None
         };
 
-        if !crs.is_empty() {
-            let hash = crs_hash(&canonical_crs(&crs));
-            let patch = XmpPatch { crs_hash: CrsHashPatch::Set(hash), ..XmpPatch::default() };
-            self.write_xmp_sidecar_patch(media_path, &patch)?;
+        if let Some(hash) = compute_foreign_crs_digest(&bytes) {
+            self.acknowledge_foreign_xmp(file_key, &hash)?;
         }
         Ok(imported)
+    }
+
+    fn find_file_key_for_path(&self, media_path: &Path) -> Option<i64> {
+        if let Some(it) = self.items.iter().find(|it| it.path == media_path) {
+            return Some(it.key);
+        }
+        if let Ok(canon) = media_path.canonicalize()
+            && let Some(it) = self.items.iter().find(|it| it.path == canon)
+        {
+            return Some(it.key);
+        }
+        self.library.file_key_for_path(media_path).ok().flatten()
+    }
+
+    /// Exports approximate Adobe Camera Raw / Lightroom `crs:` develop adjustments
+    /// (`crs:Exposure2012`, `crs:Contrast2012`, `crs:Highlights2012`, `crs:Shadows2012`,
+    /// `crs:Whites2012`, `crs:Blacks2012`, `crs:Saturation`, `crs:Clarity2012`,
+    /// `crs:Dehaze`, `crs:Temperature`, `crs:Tint`) + `mirume:crsHash` into the
+    /// adjacent `.xmp` sidecar via [`WriteGate::write_xmp_sidecar`].
+    ///
+    /// Preserves existing ratings/labels/keywords and strictly refuses camera cards
+    /// and `.immich` media roots.
+    pub fn write_develop_xmp_sidecar(
+        &self,
+        gate: &WriteGate,
+        media_path: &Path,
+        recipe: &EditRecipe,
+    ) -> Result<PathBuf, CommandError> {
+        if crate::is_under_immich_marker(media_path) {
+            return Err(CommandError::Failed(format!(
+                "refused: {} is inside an Immich media root",
+                media_path.display()
+            )));
+        }
+        if self.is_on_camera_card(media_path) {
+            return Err(CommandError::Failed(format!(
+                "refused: {} is on a camera card",
+                media_path.display()
+            )));
+        }
+        let sidecar = sidecar_path_for(media_path);
+        let existing = match self.fs.open(&sidecar) {
+            Ok(mut f) => {
+                let mut buf = String::new();
+                f.read_to_string(&mut buf)
+                    .map_err(|e| CommandError::Failed(format!("read {}: {e}", sidecar.display())))?;
+                Some(buf)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(CommandError::Failed(format!("open {}: {e}", sidecar.display()))),
+        };
+        let xml = build_develop_crs_xmp_xml(existing.as_deref(), recipe)
+            .map_err(|e| CommandError::Failed(format!("serialize XMP crs: {e}")))?;
+        gate.write_xmp_sidecar(media_path, &sidecar, xml.as_bytes())
+            .map_err(|e| CommandError::Failed(e.to_string()))
+    }
+
+    fn is_on_camera_card(&self, path: &Path) -> bool {
+        if path.components().any(|c| {
+            matches!(c, std::path::Component::Normal(os) if os.to_str().is_some_and(|s| s.eq_ignore_ascii_case("dcim")))
+        }) {
+            return true;
+        }
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.mounted_camera_cards().into_iter().any(|card| {
+            let mp = card
+                .volume
+                .mount_point
+                .canonicalize()
+                .unwrap_or(card.volume.mount_point);
+            resolved.starts_with(&mp)
+        })
     }
 
     /// Applies a surgical `quick-xml` [`XmpPatch`] to the adjacent `.xmp` sidecar via [`WriteGate`].
@@ -978,4 +1316,171 @@ pub fn smart_album_matching_keys(library: &Library, smart_key: i64) -> HashSet<i
     let Some(rec) = albums.into_iter().find(|a| a.key == smart_key) else { return HashSet::new() };
     let Ok(pred) = serde_json::from_str::<SmartAlbumPredicate>(&rec.predicate_json) else { return HashSet::new() };
     library.smart_album_file_keys(&pred).unwrap_or_default().into_iter().collect()
+}
+
+fn group_stem_key(rel_path: &str, filename: &str) -> String {
+    let dir = rel_path.rsplit_once('/').map_or("", |(d, _)| d);
+    let stem = filename.split('.').next().filter(|s| !s.is_empty()).unwrap_or(filename);
+    format!("{}/{}", dir.to_lowercase(), stem.to_lowercase())
+}
+
+/// Computes a deterministic SHA-256 hex digest over ALL `crs:` settings in `xmp_bytes`
+/// (both scalar/list `crs:` values and structured `crs:` subtrees like masks/looks),
+/// returning `None` unless [`develop_state`] reports [`DevelopState::Foreign`].
+///
+/// Used identically by both `detect_foreign_xmp` and `resolve_foreign_xmp` so
+/// structured Lightroom masks never cause a re-prompt loop, while remaining invariant
+/// to non-`crs:` updates (`xmp:Rating`, `xmp:Label`, `dc:subject`).
+fn compute_foreign_crs_digest(xmp_bytes: &[u8]) -> Option<String> {
+    if !matches!(develop_state(xmp_bytes), Ok(DevelopState::Foreign)) {
+        return None;
+    }
+    let vals = extract_crs_settings(xmp_bytes).unwrap_or_default();
+    let canon = canonical_crs(&vals);
+    let structured = extract_structured_crs_blocks(xmp_bytes, &vals);
+    let payload = if structured.is_empty() {
+        canon
+    } else {
+        format!("{canon}\n--structured--\n{}", structured.join("\n"))
+    };
+    Some(crs_hash(&payload))
+}
+
+fn extract_structured_crs_blocks(
+    xmp_bytes: &[u8],
+    scalar_vals: &std::collections::BTreeMap<String, mirume_develop::XmpValue>,
+) -> Vec<String> {
+    let text = String::from_utf8_lossy(xmp_bytes);
+    let mut blocks = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = text[search_from..].find("<crs:") {
+        let start = search_from + rel_idx;
+        let after_prefix = start + "<crs:".len();
+        let rest = &text[after_prefix..];
+        let name_len = rest
+            .bytes()
+            .take_while(|b| !b.is_ascii_whitespace() && *b != b'>' && *b != b'/')
+            .count();
+        if name_len == 0 {
+            search_from = after_prefix;
+            continue;
+        }
+        let prop_name = &rest[..name_len];
+        let Some(tag_end_rel) = text[start..].find('>') else {
+            break;
+        };
+        let tag_end = start + tag_end_rel;
+        let is_self_closing = text.as_bytes().get(tag_end.saturating_sub(1)) == Some(&b'/');
+        let block_end = if is_self_closing {
+            tag_end + 1
+        } else {
+            let close_tag = format!("</crs:{prop_name}>");
+            match text[tag_end + 1..].find(&close_tag) {
+                Some(close_rel) => tag_end + 1 + close_rel + close_tag.len(),
+                None => tag_end + 1,
+            }
+        };
+        if !scalar_vals.contains_key(prop_name) {
+            let normalized_ws = text[start..block_end].split_whitespace().collect::<Vec<_>>().join(" ");
+            blocks.push(normalized_ws);
+        }
+        search_from = block_end;
+    }
+    blocks.sort();
+    blocks
+}
+
+fn format_crs_signed_int(val: f64) -> String {
+    let n = val.round() as i64;
+    if n > 0 {
+        format!("+{n}")
+    } else {
+        n.to_string()
+    }
+}
+
+fn build_develop_crs_xmp_xml(existing_xml: Option<&str>, recipe: &EditRecipe) -> Result<String, String> {
+    let norm = recipe.normalized();
+    let exp = norm.exposure.unwrap_or_default();
+    let hdr = norm.high_dynamic_range.unwrap_or_default();
+    let clarity_amt = norm.clarity.as_ref().map_or(0.0, |c| c.amount);
+    let dehaze_amt = norm.dehaze.as_ref().map_or(0.0, |d| d.amount);
+    let has_settings = if norm.is_identity() { "False" } else { "True" };
+
+    let mut crs_attrs: Vec<(&str, String)> = vec![
+        ("crs:Version", "15.0".to_owned()),
+        ("crs:ProcessVersion", "11.0".to_owned()),
+        ("crs:HasSettings", has_settings.to_owned()),
+        (
+            "crs:Exposure2012",
+            if exp.exposure > 0.0 {
+                format!("+{:.2}", exp.exposure)
+            } else {
+                format!("{:.2}", exp.exposure)
+            },
+        ),
+        ("crs:Contrast2012", format_crs_signed_int(exp.contrast)),
+        ("crs:Highlights2012", format_crs_signed_int(hdr.highlights)),
+        ("crs:Shadows2012", format_crs_signed_int(hdr.shadows)),
+        ("crs:Whites2012", format_crs_signed_int(hdr.whites)),
+        ("crs:Blacks2012", format_crs_signed_int(hdr.blacks)),
+        ("crs:Saturation", format_crs_signed_int(exp.saturation)),
+        ("crs:Clarity2012", format_crs_signed_int(clarity_amt)),
+        ("crs:Dehaze", format_crs_signed_int(dehaze_amt)),
+    ];
+
+    if let Some(wb) = norm.white_balance.as_ref()
+        && (wb.temperature.is_some() || wb.tint.is_some())
+    {
+        crs_attrs.push(("crs:WhiteBalance", "Custom".to_owned()));
+        if let Some(temp) = wb.temperature {
+            crs_attrs.push(("crs:Temperature", (temp.round() as i64).to_string()));
+        }
+        if let Some(tint) = wb.tint {
+            crs_attrs.push(("crs:Tint", format_crs_signed_int(tint)));
+        }
+    } else {
+        crs_attrs.push(("crs:WhiteBalance", "As Shot".to_owned()));
+    }
+
+    let prev_meta = existing_xml.map(mirume_media::xmp::parse_xmp_full).unwrap_or_default();
+
+    let mut attr_lines = String::new();
+    for (k, v) in &crs_attrs {
+        attr_lines.push_str(&format!("\n    {k}=\"{v}\""));
+    }
+
+    let base_doc = format!(
+        "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+          <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+           <rdf:Description rdf:about=\"\"\n\
+             xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"{attr_lines}/>\n\
+          </rdf:RDF>\n\
+         </x:xmpmeta>\n\
+         <?xpacket end=\"w\"?>"
+    );
+
+    let extracted = extract_crs_settings(base_doc.as_bytes()).map_err(|e| e.to_string())?;
+    let own_hash = crs_hash(&canonical_crs(&extracted));
+
+    let rating_patch = match prev_meta.rating {
+        Some(r) if r != 0 => RatingPatch::Set(r),
+        _ => RatingPatch::Keep,
+    };
+    let label_patch = match prev_meta.label {
+        Some(ref l) if !l.trim().is_empty() => LabelPatch::Set(l.clone()),
+        _ => LabelPatch::Keep,
+    };
+    let keywords_patch = (!prev_meta.keywords.is_empty()).then_some(prev_meta.keywords);
+
+    let patch = XmpPatch {
+        rating: rating_patch,
+        label: label_patch,
+        keywords: keywords_patch,
+        crs_hash: CrsHashPatch::Set(own_hash),
+    };
+    Ok(merge_xmp(Some(&base_doc), &patch)
+        .map_err(|e| e.to_string())?
+        .unwrap_or(base_doc))
 }

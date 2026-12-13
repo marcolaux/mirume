@@ -49,6 +49,11 @@ pub fn content_hash_v2(fs: &dyn SourceFs, path: &Path) -> io::Result<([u8; 32], 
     Ok((digest, size))
 }
 
+/// Alias for [`content_hash_v2`]: `v2` sampled head (1 MiB) + tail (256 KiB) SHA-256.
+pub fn sample_hash_v2(fs: &dyn SourceFs, path: &Path) -> io::Result<([u8; 32], u64)> {
+    content_hash_v2(fs, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

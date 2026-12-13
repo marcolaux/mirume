@@ -106,6 +106,20 @@ impl VideoFrameSource {
             false
         }
     }
+
+    /// True while playing/shuttling OR within 400 ms of `open`, `seek_secs`, or
+    /// `step_frames` so asynchronous VideoToolbox preroll/scrub frames are polled
+    /// until displayed even while paused.
+    pub fn needs_poll(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac.needs_poll()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
 }
 
 /// Active video player handle owned on the UI / main thread.

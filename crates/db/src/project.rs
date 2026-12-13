@@ -79,30 +79,72 @@ pub struct ProjectDocument {
 }
 
 impl ProjectDocument {
-    /// Opens or creates a `.mirume` project document at `path`, validated
+    /// Opens an **existing** `.mirume` project document at `path`, validated
     /// through `gate` (`WriteGate::check_project_document`), in **`DELETE`
     /// rollback journal mode**.
+    ///
+    /// Returns an `Err` without creating any file on disk if `path` does not
+    /// already exist (so clicking a moved/deleted recent project never creates
+    /// an empty `.mirume` file). Use [`Self::create`] to create a new document.
     pub fn open(path: &Path, gate: &WriteGate) -> Result<Self> {
         Self::open_at(path, gate, now(), LOCK_STALE_SECS)
     }
 
-    /// Opens or creates a `.mirume` project document with explicit clock and
+    /// Opens an **existing** `.mirume` project document with explicit clock and
     /// stale-lock timeout (for deterministic stale-expiry testing).
     pub fn open_at(path: &Path, gate: &WriteGate, now_secs: f64, stale_after_secs: f64) -> Result<Self> {
+        if !path.is_file() {
+            return Err(DbError::Refused(format!("project document does not exist: {}", path.display())));
+        }
+        Self::open_or_create_at(path, gate, now_secs, stale_after_secs, false)
+    }
+
+    /// Creates (or initializes) a `.mirume` project document at `path`,
+    /// validated through `gate` (`WriteGate::check_project_document`), in
+    /// **`DELETE` rollback journal mode**.
+    pub fn create(path: &Path, gate: &WriteGate) -> Result<Self> {
+        Self::create_at(path, gate, now(), LOCK_STALE_SECS)
+    }
+
+    /// Creates (or initializes) a `.mirume` project document with explicit
+    /// clock and stale-lock timeout.
+    pub fn create_at(path: &Path, gate: &WriteGate, now_secs: f64, stale_after_secs: f64) -> Result<Self> {
+        Self::open_or_create_at(path, gate, now_secs, stale_after_secs, true)
+    }
+
+    fn open_or_create_at(
+        path: &Path,
+        gate: &WriteGate,
+        now_secs: f64,
+        stale_after_secs: f64,
+        allow_create: bool,
+    ) -> Result<Self> {
+        if !allow_create && !path.is_file() {
+            return Err(DbError::Refused(format!("project document does not exist: {}", path.display())));
+        }
         let checked = gate.check_project_document(path).map_err(|e| DbError::Refused(e.to_string()))?;
+        if !allow_create && !checked.is_file() {
+            return Err(DbError::Refused(format!("project document does not exist: {}", checked.display())));
+        }
         let mut journal_os = checked.as_os_str().to_os_string();
         journal_os.push("-journal");
         gate.check_project_document(Path::new(&journal_os))
             .map_err(|e| DbError::Refused(e.to_string()))?;
 
-        if let Some(parent) = checked.parent()
+        if allow_create
+            && let Some(parent) = checked.parent()
             && !parent.exists()
         {
             std::fs::create_dir_all(parent).map_err(|e| DbError::Refused(e.to_string()))?;
         }
 
         let token = new_id();
-        let mut writable = Connection::open(&checked)?;
+        let flags = if allow_create {
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_URI
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI
+        };
+        let mut writable = Connection::open_with_flags(&checked, flags)?;
         configure_project_conn(&writable, true)?;
 
         // Claim advisory lock BEFORE running schema migrations so an open
@@ -266,6 +308,51 @@ impl ProjectDocument {
             params![root.id, root.path, root.display_name, root.bookmark, root.added_at, order],
         )?;
         Ok(())
+    }
+
+    /// Ensures `path` is present in `project_root` without duplicating rows for the same path.
+    /// Returns `(record, was_inserted)`.
+    pub fn upsert_root_by_path(&self, path: &str, display_name: Option<&str>) -> Result<(ProjectRootRecord, bool)> {
+        self.ensure_writable()?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = conn
+            .prepare_cached(
+                "SELECT id, path, display_name, bookmark, added_at, sort_order FROM project_root WHERE path = ?1 LIMIT 1",
+            )?
+            .query_row([path], |r| {
+                Ok(ProjectRootRecord {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    display_name: r.get(2)?,
+                    bookmark: r.get(3)?,
+                    added_at: r.get(4)?,
+                    sort_order: r.get(5)?,
+                })
+            })
+            .optional()?
+        {
+            return Ok((existing, false));
+        }
+        let order: i64 = conn.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM project_root", [], |r| r.get(0))?;
+        let id = new_id();
+        let added_at = now();
+        let dn = display_name.map(str::to_owned);
+        conn.execute(
+            "INSERT INTO project_root (id, path, display_name, bookmark, added_at, sort_order)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5)",
+            params![id, path, dn, added_at, order],
+        )?;
+        Ok((
+            ProjectRootRecord {
+                id,
+                path: path.to_owned(),
+                display_name: dn,
+                bookmark: None,
+                added_at,
+                sort_order: order,
+            },
+            true,
+        ))
     }
 
     pub fn roots(&self) -> Result<Vec<ProjectRootRecord>> {

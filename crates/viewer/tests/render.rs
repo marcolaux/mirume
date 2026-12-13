@@ -1156,3 +1156,344 @@ fn m5_m6_tool_edits_and_mask_overlay_invalidate_viewer_develop_cache() {
         "turning mask overlay off must restore clean image: {p_restored:?} vs {p_no_ov:?}"
     );
 }
+
+#[test]
+fn preview_loader_eviction_recovers_developed_render_via_priority_requeue() {
+    use mirume_develop::{EditRecipe, Exposure};
+    use mirume_viewer::{LoaderOptions, MemoryPreviews};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let off = make_offscreen(&gpu, 128, 128);
+    let make_img = |v: u8| -> DecodedImage {
+        let mut rgba = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..(64 * 64) {
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+        DecodedImage { width: 64, height: 64, rgba }
+    };
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::from([
+        (1, make_img(100)),
+        (2, make_img(140)),
+    ]))));
+
+    // Tiny RAM LRU (`max_cached = 1`, no prefetch) while GPU cache holds 4 textures:
+    // stepping 1 -> 2 evicts item 1 from RAM while keeping item 1 in `gpu_cache`.
+    let opts = ViewerOptions {
+        loader: LoaderOptions {
+            threads: 1,
+            max_cached: 1,
+            prefetch_ahead: 0,
+            prefetch_behind: 0,
+            ..Default::default()
+        },
+        gpu_cache_slots: 4,
+        ..Default::default()
+    };
+    let renderer = ViewerRenderer::new(&gpu.device, &gpu.queue, off.format, previews, opts);
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![
+        ViewerItem { id: 1, path: "1.jpg".into(), kind: MediaKind::Image, orientation: Some(1) },
+        ViewerItem { id: 2, path: "2.jpg".into(), kind: MediaKind::Image, orientation: Some(1) },
+    ]));
+    let boosted = EditRecipe {
+        exposure: Some(Exposure { exposure: 1.5, ..Exposure::default() }),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(boosted, false);
+
+    // 1) Settle item 1 (+1.5 EV).
+    model.set_current(Some(0));
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+    let (_, buf1) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let p1 = read_px(&off, &buf1, 64, 64);
+    let unedited_1 = srgb_to_linear(100);
+    assert!(p1[0] > unedited_1 * 2.2, "item 1 should render developed (+1.5 EV), got {p1:?}");
+
+    // 2) Step to item 2 -> evicts item 1 from PreviewLoader RAM cache and replaces DevelopEngine active image.
+    model.set_current(Some(1));
+    let _ = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(layer.renderer().loader_stats().cached, 1);
+
+    // 3) Step back to item 1 (still in gpu_cache, evicted from PreviewLoader RAM):
+    //    must priority re-decode and render developed (+1.5 EV), NOT freeze on unedited before_tex!
+    model.set_current(Some(0));
+    let (_, buf1_back) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let p1_back = read_px(&off, &buf1_back, 64, 64);
+    assert!(
+        (p1_back[0] - p1[0]).abs() < 0.02,
+        "stepping back after PreviewLoader eviction must recover developed output ({p1_back:?} vs {p1:?})"
+    );
+}
+
+#[test]
+fn crop_and_90deg_rotation_fill_viewport_without_baked_bars_and_crop_editing_unveils() {
+    use mirume_develop::{EditRecipe, Geometry, NormalizedRect};
+    use mirume_viewer::{ImageSizeSlot, MemoryPreviews, ViewerBackground};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    // 300×150 (2:1 landscape): inner 150×150 square (x in 75..225) is bright orange (220, 120, 40);
+    // outer wings (x < 75 or x >= 225) are bright cyan (30, 190, 220).
+    let (iw, ih) = (300u32, 150u32);
+    let mut rgba = Vec::with_capacity((iw * ih * 4) as usize);
+    for _y in 0..ih {
+        for x in 0..iw {
+            let c = if (75..225).contains(&x) { [220, 120, 40, 255] } else { [30, 190, 220, 255] };
+            rgba.extend_from_slice(&c);
+        }
+    }
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::from([(
+        1,
+        DecodedImage { width: iw, height: ih, rgba },
+    )]))));
+
+    let size_slot = ImageSizeSlot::new();
+    let opts = ViewerOptions { image_size_slot: Some(size_slot.clone()), ..Default::default() };
+    let off = make_offscreen(&gpu, 300, 300);
+    let renderer = ViewerRenderer::new(&gpu.device, &gpu.queue, off.format, previews, opts);
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 1,
+        path: "crop.jpg".into(),
+        kind: MediaKind::Image,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+    model.set_background(ViewerBackground::MidGrey);
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+
+    // 1) 1:1 square crop (x=0.25, w=0.5 -> 150×150) inside 300×300 square viewport:
+    //    must report (150, 150) and fill ALL four edges with orange (zero baked black bars!).
+    let cropped_recipe = EditRecipe {
+        geometry: Some(Geometry {
+            crop: Some(NormalizedRect::new(0.25, 0.0, 0.5, 1.0)),
+            ..Default::default()
+        }),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(cropped_recipe, false);
+    let (_, buf_crop) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(size_slot.get(), Some((150, 150)));
+    assert_eq!(layer.renderer().last_stats().image_size, Some((150, 150)));
+    for (x, y) in [(150, 150), (150, 20), (20, 150), (280, 280)] {
+        let px = read_px(&off, &buf_crop, x, y);
+        assert!(
+            px[0] > 0.5 && px[0] > px[2] * 3.0,
+            "1:1 crop in square viewport must fill ({x}, {y}) with orange (no baked bars), got {px:?}"
+        );
+    }
+
+    // 2) Interactive crop_editing = true: unveils full uncropped 300×150 frame so cyan wings are visible!
+    model.set_crop_editing(true);
+    let (_, buf_edit) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(size_slot.get(), Some((300, 150)));
+    let wing_px = read_px(&off, &buf_edit, 20, 150);
+    let letterbox_px = read_px(&off, &buf_edit, 150, 20);
+    assert!(wing_px[2] > wing_px[0] * 3.0, "crop_editing=true must unveil outer cyan wing, got {wing_px:?}");
+    assert!((letterbox_px[0] - 0.18).abs() < 0.02, "crop_editing=true top bar must be MidGrey surround, got {letterbox_px:?}");
+    model.set_crop_editing(false);
+
+    // 3) 90° CW rotation (`quarter_turns = 1`, no crop): 300×150 -> 150×300 portrait,
+    //    filling top/bottom (150, 20) with cyan wing and left/right pillarbox (20, 150) with MidGrey (not baked black!).
+    let rotated_recipe = EditRecipe {
+        geometry: Some(Geometry { quarter_turns: 1, ..Default::default() }),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(rotated_recipe, false);
+    let (_, buf_rot) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(size_slot.get(), Some((150, 300)));
+    let top_portrait = read_px(&off, &buf_rot, 150, 20);
+    let left_pillar = read_px(&off, &buf_rot, 20, 150);
+    assert!(top_portrait[2] > top_portrait[0] * 3.0, "90deg portrait top should be cyan image pixel, got {top_portrait:?}");
+    assert!((left_pillar[0] - 0.18).abs() < 0.02, "90deg portrait pillarbox must be MidGrey surround, got {left_pillar:?}");
+}
+
+#[test]
+fn as_shot_wb_slot_and_gpu_100pct_loupe_and_video_log_interpretation() {
+    use mirume_develop::{BaseCharacteristics, EditRecipe, Exposure, LogInterpretation};
+    use mirume_media::log_color::{LogCurve, LogProfile};
+    use mirume_raw::color::Mat3;
+    use mirume_raw::{CfaPattern, RawFrame, RawMeta};
+    use mirume_viewer::{AsShotWbSlot, MemoryPreviews, RawProvider, ViewerDiagnostics};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    struct CalibratedRawProvider;
+    impl RawProvider for CalibratedRawProvider {
+        fn unpack(&self, item: &ViewerItem) -> Option<RawFrame> {
+            if item.kind != MediaKind::Raw {
+                return None;
+            }
+            Some(RawFrame {
+                meta: RawMeta {
+                    width: 32,
+                    height: 32,
+                    active_rect: [0, 0, 32, 32],
+                    cfa: CfaPattern::RGGB,
+                    black_level: [0.0; 4],
+                    white_level: [16384.0; 4],
+                    as_shot_wb: [1.9, 1.0, 1.4],
+                    cam_to_srgb: Mat3::IDENTITY.to_f32(),
+                    baseline_exposure_ev: 0.0,
+                    orientation: 1,
+                    make: "Test".into(),
+                    model: "WbRaw".into(),
+                    as_shot_kelvin: Some(4850.0),
+                    as_shot_tint: Some(-9.5),
+                    dng_warp: None,
+                    dng_vignette: None,
+                },
+                pixels: vec![8192u16; 32 * 32],
+            })
+        }
+    }
+
+    // 1200×1200 image for 100% Loupe test: dark blue background with a 40×40 bright yellow
+    // target at (300, 300) (u=0.25, v=0.25). In a 300×300 viewport (0.25x Fit), the target
+    // spans only ±5 px around (75, 75), so (90, 75) is dark blue without Loupe and bright
+    // yellow (±20 px at 1:1!) when 100% Loupe is enabled!
+    let (lw, lh) = (1200u32, 1200u32);
+    let mut loupe_rgba = Vec::with_capacity((lw * lh * 4) as usize);
+    for y in 0..lh {
+        for x in 0..lw {
+            let hit = (280..320).contains(&x) && (280..320).contains(&y);
+            let c = if hit { [245, 225, 30, 255] } else { [20, 35, 130, 255] };
+            loupe_rgba.extend_from_slice(&c);
+        }
+    }
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::from([(
+        2,
+        DecodedImage { width: lw, height: lh, rgba: loupe_rgba },
+    )]))));
+
+    let wb_slot = AsShotWbSlot::new();
+    let opts = ViewerOptions { as_shot_wb_slot: Some(wb_slot.clone()), ..Default::default() };
+    let off = make_offscreen(&gpu, 300, 300);
+    let renderer = ViewerRenderer::new_with_raw(
+        &gpu.device,
+        &gpu.queue,
+        off.format,
+        previews,
+        Some(Arc::new(CalibratedRawProvider)),
+        opts,
+    );
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![
+        ViewerItem { id: 1, path: "a.dng".into(), kind: MediaKind::Raw, orientation: Some(1) },
+        ViewerItem { id: 2, path: "b.jpg".into(), kind: MediaKind::Image, orientation: Some(1) },
+        ViewerItem { id: 3, path: "c.mov".into(), kind: MediaKind::Video, orientation: Some(1) },
+    ]));
+
+    // 1) RAW item populates AsShotWbSlot.
+    model.set_current(Some(0));
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+    let _ = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let (k, t) = wb_slot.get().expect("as-shot WB populated on RAW");
+    assert!((k - 4850.0).abs() < 0.1 && (t - (-9.5)).abs() < 0.1);
+
+    // 2) Non-RAW JPEG clears AsShotWbSlot to None; 100% Loupe magnifies (0.25, 0.25) to 1:1!
+    model.set_current(Some(1));
+    model.set_pointer_uv(Some([0.25, 0.25]));
+    let (_, buf_no_loupe) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(wb_slot.get(), None, "non-RAW item must clear AsShotWbSlot");
+    let before_loupe = read_px(&off, &buf_no_loupe, 90, 75);
+    assert!(before_loupe[2] > before_loupe[0] * 3.0, "without Loupe, (90, 75) is dark blue: {before_loupe:?}");
+
+    model.set_diagnostics(ViewerDiagnostics {
+        loupe_enabled: true,
+        loupe_size_px: 100.0,
+        ..Default::default()
+    });
+    let (_, buf_loupe) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let inside_loupe = read_px(&off, &buf_loupe, 90, 75);
+    assert!(
+        inside_loupe[0] > 0.7 && inside_loupe[1] > 0.6 && inside_loupe[2] < 0.1,
+        "100% Loupe must magnify yellow target onto (90, 75) at 1:1 scale, got {inside_loupe:?}"
+    );
+    model.set_diagnostics(ViewerDiagnostics::default());
+    model.set_pointer_uv(None);
+
+    // Stepping back to cached RAW restores AsShotWbSlot immediately.
+    model.set_current(Some(0));
+    let _ = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert!(wb_slot.get().is_some());
+
+    // 3) Video linear cache reuse (1 texture allocation across multiple frames) & LogInterpretation::AsRecorded.
+    model.set_current(Some(2));
+    model.set_log_profile(Some(LogProfile::SonySLog3));
+    // Encode 0% black floor in S-Log3 (~95/1023 -> 24/255): LUT maps black floor to ~0.0,
+    // whereas AsRecorded skips the LUT and outputs the lifted raw LOG pedestal!
+    let ped = (LogCurve::SonySLog3.code_value(0.0, 10) * 255.0).round() as u8;
+    let make_slog_frame = || {
+        let mut rgba = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..(64 * 64) {
+            rgba.extend_from_slice(&[ped, ped, ped, 255]);
+        }
+        let cpu = mirume_video::CpuVideoFrame {
+            color: mirume_video::ColorDesc {
+                width: 64,
+                height: 64,
+                range: mirume_video::ColorRange::Full,
+                layout: mirume_video::PlaneLayout::SingleRgba,
+                alignment: mirume_video::BitAlignment::Unorm8,
+                ..Default::default()
+            },
+            plane_y: rgba,
+            stride_y: 64 * 4,
+            plane_u: None,
+            stride_u: 0,
+            chroma_size: (0, 0),
+            plane_v: None,
+            stride_v: 0,
+        };
+        cpu.upload(&gpu.device, &gpu.queue).expect("upload slog frame")
+    };
+
+    // Grade slightly so `ensure_video_linear_texture` runs across 4 consecutive frames.
+    let slight_grade = EditRecipe {
+        exposure: Some(Exposure { exposure: 0.2, ..Default::default() }),
+        ..Default::default()
+    };
+    model.set_recipe(slight_grade.clone(), false);
+    for _ in 0..4 {
+        layer.renderer_mut().inject_video_frame(3, make_slog_frame());
+        let _ = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    }
+    assert_eq!(
+        layer.renderer().video_linear_allocations(),
+        1,
+        "VideoLinearCache must reuse its Rgba16Float texture across same-size frames"
+    );
+    let (_, buf_auto) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let px_corrected = read_px(&off, &buf_auto, 150, 150);
+
+    let as_recorded = EditRecipe {
+        base: Some(BaseCharacteristics {
+            log_interpretation: LogInterpretation::AsRecorded,
+            ..Default::default()
+        }),
+        ..slight_grade
+    };
+    model.set_recipe(as_recorded, false);
+    let (_, buf_raw_log) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let px_as_recorded = read_px(&off, &buf_raw_log, 150, 150);
+    assert!(
+        px_as_recorded[0] > px_corrected[0] + 0.005,
+        "LogInterpretation::AsRecorded must bypass S-Log3 LUT (corrected={px_corrected:?}, as_recorded={px_as_recorded:?})"
+    );
+    assert_eq!(
+        layer.renderer().video_linear_allocations(),
+        1,
+        "toggling LogInterpretation must still reuse the existing VideoLinearCache texture"
+    );
+}

@@ -792,3 +792,228 @@ fn white_balance_picker_neutralizes_2500k_to_12000k_casts() {
         );
     }
 }
+
+#[test]
+fn raw_base_characteristics_normalized_auto_vs_linear_highlight_recovery_and_as_shot_wb_parity() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU adapter, skipping: {e}");
+            return;
+        }
+    };
+    let (w, h) = (96u32, 72u32);
+    let mut src = quantize_f16(&generate_synthetic_target(w, h));
+    // Inject a saturated warm HDR highlight patch (> 1.0) to exercise highlight_recovery desaturation.
+    for y in 4..20 {
+        for x in 4..20 {
+            src[(y * w + x) as usize] = quantize_f16(&[[3.2, 1.8, 0.9, 1.0]])[0];
+        }
+    }
+
+    // 1. Default normalized recipe (`recipe.base == None`) with `is_raw = true`:
+    //    must apply `BaseToneCurve::Auto` (rolling off SDR highlights <= ~1.02) and GPU == CPU <= 1/255.
+    let r_default_norm = EditRecipe::default().normalized();
+    assert!(r_default_norm.base.is_none());
+    let ctx_raw = DevelopContext { is_raw: true, ..Default::default() };
+    let (cpu_raw_auto, _, _) = render_cpu_with_context(&src, w, h, &r_default_norm, MomentsQuality::Full, ctx_raw);
+
+    let mut eng = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+    eng.set_is_raw(true);
+    eng.load_rgba_f32(w, h, &src, 1);
+    let (gpu_raw_auto_tiles, _) = eng.export_tiled(&r_default_norm).expect("gpu raw auto");
+    let (max_lsb, _) = max_srgb_diff_lsb(&cpu_raw_auto, &gpu_raw_auto_tiles.to_rgba_f32());
+    assert!(max_lsb <= 1.0, "RAW default Auto GPU/CPU diff {max_lsb} > 1 LSB");
+    let auto_peak = cpu_raw_auto.iter().map(|p| p[0].max(p[1]).max(p[2])).fold(0.0f32, f32::max);
+    assert!(auto_peak <= 1.02, "RAW default Auto must roll off highlights <= 1.02, got {auto_peak}");
+
+    // 2. Switching RAW (`is_raw = true`) to `BaseToneCurve::Linear` genuinely switches to linear response!
+    let r_raw_linear = EditRecipe {
+        base: Some(BaseCharacteristics {
+            tone_curve: BaseToneCurve::Linear,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .normalized();
+    let (cpu_raw_lin, _, _) = render_cpu_with_context(&src, w, h, &r_raw_linear, MomentsQuality::Full, ctx_raw);
+    let (gpu_raw_lin_tiles, _) = eng.export_tiled(&r_raw_linear).expect("gpu raw linear");
+    let (lin_lsb, _) = max_srgb_diff_lsb(&cpu_raw_lin, &gpu_raw_lin_tiles.to_rgba_f32());
+    assert!(lin_lsb <= 1.0, "RAW Linear GPU/CPU diff {lin_lsb} > 1 LSB");
+    let lin_peak = cpu_raw_lin.iter().map(|p| p[0].max(p[1]).max(p[2])).fold(0.0f32, f32::max);
+    assert!(lin_peak > 2.5, "RAW Linear must preserve scene-linear HDR > 2.5, got {lin_peak}");
+
+    // 3. Toggling `highlight_recovery = false` on RAW with HDR highlight pull genuinely changes highlight chroma!
+    let r_hl_on = EditRecipe {
+        high_dynamic_range: Some(HighDynamicRange { highlights: 80.0, ..Default::default() }),
+        ..Default::default()
+    }
+    .normalized();
+    let r_hl_off = EditRecipe {
+        base: Some(BaseCharacteristics {
+            highlight_recovery: false,
+            ..Default::default()
+        }),
+        high_dynamic_range: Some(HighDynamicRange { highlights: 80.0, ..Default::default() }),
+        ..Default::default()
+    }
+    .normalized();
+    let (cpu_hl_on, _, _) = render_cpu_with_context(&src, w, h, &r_hl_on, MomentsQuality::Full, ctx_raw);
+    let (cpu_hl_off, _, _) = render_cpu_with_context(&src, w, h, &r_hl_off, MomentsQuality::Full, ctx_raw);
+    let (gpu_hl_off_tiles, _) = eng.export_tiled(&r_hl_off).expect("gpu hl off");
+    assert!(max_srgb_diff_lsb(&cpu_hl_off, &gpu_hl_off_tiles.to_rgba_f32()).0 <= 1.0);
+    let px_on = cpu_hl_on[(10 * w + 10) as usize];
+    let px_off = cpu_hl_off[(10 * w + 10) as usize];
+    let spread_on = px_on[0] - px_on[2];
+    let spread_off = px_off[0] - px_off[2];
+    assert!(
+        spread_off > spread_on + 0.03,
+        "Disabling highlight_recovery must disable highlight desaturation rolloff: on={px_on:?}, off={px_off:?}"
+    );
+
+    // 4. Non-RAW (`is_raw = false`, JPEG): toggling `vendor_lens_correction = false` must NOT turn on RAW filmic S-curve!
+    let r_jpeg_vlc_off = EditRecipe {
+        base: Some(BaseCharacteristics {
+            vendor_lens_correction: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .normalized();
+    let ctx_jpeg = DevelopContext { is_raw: false, ..Default::default() };
+    let (cpu_jpeg_def, _, _) = render_cpu_with_context(&src, w, h, &EditRecipe::default(), MomentsQuality::Full, ctx_jpeg);
+    let (cpu_jpeg_vlc, _, _) = render_cpu_with_context(&src, w, h, &r_jpeg_vlc_off, MomentsQuality::Full, ctx_jpeg);
+    assert!(
+        max_srgb_diff_lsb(&cpu_jpeg_def, &cpu_jpeg_vlc).0 < 1e-4,
+        "Toggling vendor_lens_correction on a JPEG must not apply a double RAW filmic S-curve"
+    );
+
+    // 5. `as_shot_wb`: moving Temperature from `as_shot` (4200 K, +12 tint) by +50 K never jumps!
+    let as_shot = Some((4200.0, 12.0));
+    assert_eq!(
+        mirume_develop::wb_multipliers_relative(Some(4200.0), Some(12.0), as_shot),
+        [1.0, 1.0, 1.0]
+    );
+    let nudge = mirume_develop::wb_multipliers_relative(Some(4250.0), Some(12.0), as_shot);
+    assert!(
+        (nudge[0] - 1.0).abs() < 0.02 && (nudge[2] - 1.0).abs() < 0.02 && nudge[0] > nudge[2],
+        "+50 K from as_shot must be a gentle warm nudge, got {nudge:?}"
+    );
+    let r_wb = EditRecipe {
+        white_balance: Some(mirume_develop::WhiteBalance {
+            temperature: Some(4250.0),
+            tint: Some(12.0),
+        }),
+        ..Default::default()
+    };
+    let ctx_wb = DevelopContext { is_raw: true, as_shot_wb: as_shot, ..Default::default() };
+    let (cpu_wb, _, _) = render_cpu_with_context(&src, w, h, &r_wb, MomentsQuality::Full, ctx_wb);
+    eng.set_as_shot_wb(as_shot);
+    let (gpu_wb_tiles, _) = eng.export_tiled(&r_wb).expect("gpu wb");
+    assert!(max_srgb_diff_lsb(&cpu_wb, &gpu_wb_tiles.to_rgba_f32()).0 <= 1.0);
+}
+
+#[test]
+fn gpu_histogram_reflects_stage3_luts_color_balance_layers_and_crop_reusing_extended_cache() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU adapter, skipping: {e}");
+            return;
+        }
+    };
+    let (w, h) = (128u32, 96u32);
+    let src = quantize_f16(&generate_synthetic_target(w, h));
+
+    let warm_lut = make_synthetic_lut(17, "HistWarm17", 0.35);
+    let mut resolver = MemoryLutResolver::new();
+    resolver.insert(Arc::clone(&warm_lut));
+    let resolver_arc: Arc<dyn mirume_develop::lut::LutResolver> = Arc::new(resolver);
+
+    let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+    engine.set_lut_resolver(Some(Arc::clone(&resolver_arc)));
+    engine.load_rgba_f32(w, h, &src, 1);
+
+    let base_hist = engine.compute_histogram(&EditRecipe::default()).expect("base hist");
+
+    // Recipe exercising Stage 3 (ColorBalance + 3D LUT), Stage 4b (MaskLayer), Stage 6 (Crop), Stage 7 (BurnEdges).
+    let mask = mirume_develop::SwiftMask {
+        components: vec![mirume_develop::MaskComponent::new(mirume_develop::MaskShape::Linear(
+            mirume_develop::LinearGradient {
+                start: NormalizedPoint::new(0.5, 0.0),
+                end: NormalizedPoint::new(0.5, 0.7),
+                tone: 0.0,
+                color: 0.0,
+            },
+        ))],
+        feather: 0.0,
+    };
+    let layer = mirume_develop::MaskLayer::new(
+        "Top Warm Lift",
+        mask,
+        EditRecipe {
+            exposure: Some(Exposure { exposure: 0.9, ..Default::default() }),
+            ..Default::default()
+        },
+    );
+    let staged_recipe = EditRecipe {
+        color_balance: Some(ColorBalance {
+            master: ColorBalanceZone::new(45.0, 65.0, 20.0, 10.0),
+            ..Default::default()
+        }),
+        luts: Some(vec![LutEntry {
+            name: "HistWarm17".into(),
+            digest: warm_lut.digest.clone(),
+            intensity: 90.0,
+            is_enabled: true,
+            input_domain: LutDomain::DisplaySrgb,
+        }]),
+        mask_layers: Some(vec![layer]),
+        geometry: Some(Geometry {
+            crop: Some(NormalizedRect::new(0.1, 0.1, 0.75, 0.75)),
+            ..Default::default()
+        }),
+        burn_edges: Some(BurnEdges {
+            left: BurnEdge::new(60.0, 35.0, 50.0),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let gpu_hist = engine.compute_histogram(&staged_recipe).expect("extended gpu hist");
+    assert_ne!(gpu_hist.r, base_hist.r, "GPU histogram must reflect Stage 3–7 tools");
+
+    // `prepare_view` immediately after `compute_histogram` for the same recipe MUST reuse `extended_cache`!
+    let prep = engine.prepare_view(
+        mirume_gpu::wgpu::TextureFormat::Rgba16Float,
+        (256, 192),
+        mirume_develop::DevelopView::Fit,
+        &staged_recipe,
+        MomentsQuality::Full,
+    );
+    assert!(
+        !prep.rebuilt_moments,
+        "prepare_view must reuse extended_cache populated by compute_histogram"
+    );
+
+    // Compare against CPU extended histogram over the exact cropped post-Stage-1..7 output!
+    let ctx = DevelopContext { lut_resolver: Some(resolver_arc.as_ref()), ..Default::default() };
+    let (cpu_px, cw, ch) = render_cpu_with_context(&src, w, h, &staged_recipe, MomentsQuality::Full, ctx);
+    let cpu_hist = mirume_develop::compute_histogram_cpu(&cpu_px);
+    let gpu_total: u32 = gpu_hist.luma.iter().sum();
+    assert_eq!(gpu_total, cw * ch, "cropped extended histogram pixel count must match cropped output size");
+
+    let mut cdf_gpu = 0i64;
+    let mut cdf_cpu = 0i64;
+    let mut max_cdf_diff = 0i64;
+    for b in 0..256 {
+        cdf_gpu += i64::from(gpu_hist.r[b]);
+        cdf_cpu += i64::from(cpu_hist.r[b]);
+        max_cdf_diff = max_cdf_diff.max((cdf_gpu - cdf_cpu).abs());
+    }
+    assert!(
+        max_cdf_diff <= (cw * ch) as i64 / 100 + 4,
+        "Stage 1-7 GPU vs CPU histogram R CDF diff too large: {max_cdf_diff} on {} px",
+        cw * ch
+    );
+}

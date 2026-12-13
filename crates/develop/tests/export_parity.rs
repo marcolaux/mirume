@@ -515,3 +515,363 @@ fn raw_frame_full_res_16bit_oriented_upright_and_protected_root_refusal() {
     assert!(top_right[0] > top_right[1] + 10_000, "top-right must be red after 90° CW rotation, got {top_right:?}");
     assert!((i32::from(top_left[0]) - i32::from(top_left[1])).abs() < 2000, "top-left must be neutral grey, got {top_left:?}");
 }
+
+/// Builds a synthetic DNG/RAW-like TIFF header carrying camera EXIF + GPS alongside
+/// RAW strip/tile/SubIFD and DNG specification tags (`0x0111`, `0x0117`, `0x0142..=0x0145`,
+/// `0x014A`, `0xC612`, `0xC621`, `0xC740`) plus a large fake strip payload.
+fn build_synthetic_dng_tiff_with_raw_tags() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II\x2A\0");
+    out.extend_from_slice(&8u32.to_le_bytes());
+
+    let make = b"NIKON CORPORATION\0";
+    let model = b"NIKON Z 8\0";
+    let fake_opcodes = vec![0xABu8; 4096];
+    let fake_raw_strip = vec![0x55u8; 32_768];
+
+    // 14 IFD0 tags (sorted ascending):
+    // 0x010F Make, 0x0110 Model, 0x0111 StripOffsets, 0x0112 Orientation(6),
+    // 0x0117 StripByteCounts, 0x0142 TileWidth, 0x0143 TileLength, 0x0144 TileOffsets,
+    // 0x0145 TileByteCounts, 0x014A SubIFDs, 0x8769 ExifIFD, 0x8825 GPSIFD,
+    // 0xC612 DNGVersion, 0xC740 OpcodeList1.
+    let ifd0_count: u16 = 14;
+    let ifd0_end = 8 + 2 + usize::from(ifd0_count) * 12 + 4;
+    let make_off = ifd0_end as u32;
+    let model_off = make_off + make.len() as u32;
+    let opcodes_off = model_off + model.len() as u32;
+    let exif_off = opcodes_off + fake_opcodes.len() as u32;
+    let gps_off = exif_off + 18;
+    let strip_off = gps_off + 30;
+
+    out.extend_from_slice(&ifd0_count.to_le_bytes());
+    let push = |b: &mut Vec<u8>, tag: u16, typ: u16, cnt: u32, val: [u8; 4]| {
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&typ.to_le_bytes());
+        b.extend_from_slice(&cnt.to_le_bytes());
+        b.extend_from_slice(&val);
+    };
+
+    push(&mut out, 0x010F, 2, make.len() as u32, make_off.to_le_bytes());
+    push(&mut out, 0x0110, 2, model.len() as u32, model_off.to_le_bytes());
+    push(&mut out, 0x0111, 4, 1, strip_off.to_le_bytes());
+    push(&mut out, 0x0112, 3, 1, [6, 0, 0, 0]);
+    push(&mut out, 0x0117, 4, 1, (fake_raw_strip.len() as u32).to_le_bytes());
+    push(&mut out, 0x0142, 3, 1, [0, 1, 0, 0]);
+    push(&mut out, 0x0143, 3, 1, [0, 1, 0, 0]);
+    push(&mut out, 0x0144, 4, 1, strip_off.to_le_bytes());
+    push(&mut out, 0x0145, 4, 1, (fake_raw_strip.len() as u32).to_le_bytes());
+    push(&mut out, 0x014A, 4, 1, strip_off.to_le_bytes());
+    push(&mut out, 0x8769, 4, 1, exif_off.to_le_bytes());
+    push(&mut out, 0x8825, 4, 1, gps_off.to_le_bytes());
+    push(&mut out, 0xC612, 1, 4, [1, 6, 0, 0]);
+    push(&mut out, 0xC740, 7, fake_opcodes.len() as u32, opcodes_off.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    out.extend_from_slice(make);
+    out.extend_from_slice(model);
+    out.extend_from_slice(&fake_opcodes);
+    assert_eq!(out.len(), exif_off as usize);
+
+    // Exif SubIFD: ISO = 800
+    out.extend_from_slice(&1u16.to_le_bytes());
+    let iso_bytes = 800u16.to_le_bytes();
+    push(&mut out, 0x8827, 3, 1, [iso_bytes[0], iso_bytes[1], 0, 0]);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(out.len(), gps_off as usize);
+
+    // GPS SubIFD: N / E
+    out.extend_from_slice(&2u16.to_le_bytes());
+    push(&mut out, 0x0001, 2, 2, [b'N', 0, 0, 0]);
+    push(&mut out, 0x0003, 2, 2, [b'E', 0, 0, 0]);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(out.len(), strip_off as usize);
+
+    out.extend_from_slice(&fake_raw_strip);
+    out
+}
+
+#[test]
+fn export_plan_luts_external_masks_lazy_raw_cancellation_dng_strip_and_tiff_heic_exif() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use mirume_develop::export::{ExportDevelopContext, develop_upright_tiles_with_context};
+    use mirume_develop::export_plan::extract_source_exif_bytes;
+    use mirume_develop::lut::{CubeLut, ExportLutOptions, FilmLutRegistry, MemoryLutResolver, format_cube};
+    use mirume_develop::masks::{ExternalMask, ExternalMaskProvider};
+    use mirume_develop::{LutDomain, LutEntry, MaskComponent, MaskLayer, MaskShape, SwiftMask};
+
+    // 1. DNG/RAW TIFF tag stripping in `extract_source_exif_bytes`:
+    let dng_bytes = build_synthetic_dng_tiff_with_raw_tags();
+    assert!(dng_bytes.len() > 36_000);
+    let clean_exif = extract_source_exif_bytes(&dng_bytes).expect("extract sanitized DNG EXIF");
+    assert!(
+        clean_exif.len() < 1024,
+        "sanitized DNG EXIF must strip multi-KB raw strips/opcodes, got {} bytes",
+        clean_exif.len()
+    );
+    let parsed_dng = exif::Reader::new().read_raw(clean_exif.clone()).expect("valid TIFF EXIF");
+    assert!(
+        parsed_dng
+            .get_field(exif::Tag::Model, exif::In::PRIMARY)
+            .expect("model")
+            .display_value()
+            .to_string()
+            .contains("Z 8")
+    );
+    assert!(parsed_dng.get_field(exif::Tag::StripOffsets, exif::In::PRIMARY).is_none(), "0x0111 StripOffsets must be stripped");
+    assert!(parsed_dng.get_field(exif::Tag::StripByteCounts, exif::In::PRIMARY).is_none(), "0x0117 StripByteCounts must be stripped");
+    assert!(parsed_dng.get_field(exif::Tag(exif::Context::Tiff, 0x0142), exif::In::PRIMARY).is_none(), "0x0142 TileWidth must be stripped");
+    assert!(parsed_dng.get_field(exif::Tag(exif::Context::Tiff, 0x014A), exif::In::PRIMARY).is_none(), "0x014A SubIFDs must be stripped");
+    assert!(parsed_dng.get_field(exif::Tag(exif::Context::Tiff, 0xC612), exif::In::PRIMARY).is_none(), "0xC612 DNGVersion must be stripped");
+    assert!(parsed_dng.get_field(exif::Tag(exif::Context::Tiff, 0xC740), exif::In::PRIMARY).is_none(), "0xC740 OpcodeList1 must be stripped");
+    assert!(exif_has_gps_tags(&clean_exif), "GPS must still be present before policy filtering");
+
+    // 2. Bundled `spektrafilm` LUT + custom LUT + ExternalMask via `develop_upright_tiles_with_context` & `ExportPlan`:
+    let reg = FilmLutRegistry::load_bundled().expect("bundled spektrafilm LUTs");
+    let bundled_meta = &reg.entries()[0];
+    let tiles = TileImage::filled(16, 16, [0.22, 0.25, 0.28, 1.0]);
+    let bundled_recipe = EditRecipe {
+        luts: Some(vec![LutEntry {
+            name: bundled_meta.name.clone(),
+            digest: bundled_meta.digest.clone(),
+            intensity: 100.0,
+            is_enabled: true,
+            input_domain: LutDomain::DisplaySrgb,
+        }]),
+        ..Default::default()
+    };
+    let (plain_out, _) = mirume_develop::develop_upright_tiles(&tiles, 1, &EditRecipe::default(), None);
+    let (bundled_out, _) = mirume_develop::develop_upright_tiles(&tiles, 1, &bundled_recipe, None);
+    assert_ne!(
+        plain_out.to_rgba8_srgb(),
+        bundled_out.to_rgba8_srgb(),
+        "develop_upright_tiles must resolve bundled spektrafilm LUTs out of the box"
+    );
+
+    // Custom LUT + right-half Subject ExternalMask in ExportPlan::execute_with_resolvers:
+    let mut custom_data = Vec::with_capacity(8 * 8 * 8);
+    for b in 0..8 {
+        for g in 0..8 {
+            for r in 0..8 {
+                custom_data.push([
+                    ((r as f32 / 7.0) * 1.35).min(1.0),
+                    (g as f32 / 7.0) * 0.85,
+                    (b as f32 / 7.0) * 0.65,
+                    1.0,
+                ]);
+            }
+        }
+    }
+    let tmp_cube = CubeLut {
+        dimension: 8,
+        data: custom_data,
+        domain_min: [0.0; 3],
+        domain_max: [1.0; 3],
+        digest: String::new(),
+        title: "WarmExport8".into(),
+        comments: Vec::new(),
+    };
+    let cube_txt = format_cube(&tmp_cube, &ExportLutOptions { size: 8, title: Some("WarmExport8".into()), ..Default::default() });
+    let parsed_cube = Arc::new(CubeLut::parse_bytes(cube_txt.as_bytes(), "WarmExport8").expect("parse cube"));
+    let mut mem_res = MemoryLutResolver::new();
+    mem_res.insert(Arc::clone(&parsed_cube));
+    let lut_res_arc: Arc<dyn mirume_develop::lut::LutResolver> = Arc::new(mem_res);
+
+    let mut mask_r8 = vec![0u8; 16 * 24];
+    for y in 0..24u32 {
+        for x in 8..16u32 {
+            mask_r8[(y * 16 + x) as usize] = 255;
+        }
+    }
+    let ext_masks = Arc::new(ExternalMaskProvider {
+        subject: Some(ExternalMask::new(16, 24, mask_r8)),
+        ..Default::default()
+    });
+
+    let recipe_lut_mask = EditRecipe {
+        luts: Some(vec![LutEntry {
+            name: "WarmExport8".into(),
+            digest: parsed_cube.digest.clone(),
+            intensity: 100.0,
+            is_enabled: true,
+            input_domain: LutDomain::DisplaySrgb,
+        }]),
+        mask_layers: Some(vec![MaskLayer::new(
+            "Right Subject Lift",
+            SwiftMask {
+                components: vec![MaskComponent::new(MaskShape::Subject)],
+                feather: 0.0,
+            },
+            EditRecipe {
+                exposure: Some(Exposure { exposure: 1.5, ..Default::default() }),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+
+    // Test direct `develop_upright_tiles_with_context`:
+    let portrait_tiles = TileImage::filled(24, 16, [0.18, 0.18, 0.18, 1.0]);
+    let dev_ctx = ExportDevelopContext::default()
+        .with_lut_resolver(Some(Arc::clone(&lut_res_arc)))
+        .with_external_masks(Some(Arc::clone(&ext_masks)));
+    let (ctx_out, _) = develop_upright_tiles_with_context(&portrait_tiles, 6, &recipe_lut_mask, None, &dev_ctx);
+    assert_eq!((ctx_out.width(), ctx_out.height()), (16, 24));
+    assert!(
+        ctx_out.get_pixel(12, 12)[0] > ctx_out.get_pixel(3, 12)[0] * 1.8,
+        "Right-half Subject ExternalMask must brighten x=12 relative to x=3 on upright portrait"
+    );
+
+    // 3. LazyRaw + TIFF16 & HEIC10 EXIF/GPS metadata policies + cooperative cancellation:
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = dir.path().join("exports");
+    std::fs::create_dir_all(&out_dir).expect("mkdir");
+    let gate = WriteGate::new();
+    gate.allow(&out_dir).expect("allow");
+
+    let lazy_calls = Arc::new(AtomicUsize::new(0));
+    let lazy_calls_cl = Arc::clone(&lazy_calls);
+    let lazy_item = ExportPlanItem {
+        source: ExportSource::LazyRaw(Arc::new(move || {
+            lazy_calls_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(synthetic_oriented_raw_frame())
+        })),
+        recipe: recipe_lut_mask.clone(),
+        source_path: None,
+        source_exif_bytes: Some(dng_bytes.clone()),
+        template_values: TemplateValues { filename: "LAZY_RAW".into(), counter: 1, ..Default::default() },
+    };
+
+    let mut tiff_all = BuiltInExportPreset::Tiff16Archival.preset();
+    tiff_all.file_tag = "tiff-all".into();
+    tiff_all.metadata = ExportMetadataPolicy::All;
+
+    let mut tiff_nogps = BuiltInExportPreset::Tiff16Archival.preset();
+    tiff_nogps.id = Uuid::new_v4();
+    tiff_nogps.file_tag = "tiff-nogps".into();
+    tiff_nogps.metadata = ExportMetadataPolicy::StripGps;
+
+    let mut presets = vec![tiff_all.clone(), tiff_nogps.clone()];
+    #[cfg(target_os = "macos")]
+    {
+        let mut heic_all = BuiltInExportPreset::HeicShare10Bit.preset();
+        heic_all.file_tag = "heic-all".into();
+        heic_all.metadata = ExportMetadataPolicy::All;
+
+        let mut heic_nogps = BuiltInExportPreset::HeicShare10Bit.preset();
+        heic_nogps.id = Uuid::new_v4();
+        heic_nogps.file_tag = "heic-nogps".into();
+        heic_nogps.metadata = ExportMetadataPolicy::StripGps;
+
+        presets.push(heic_all);
+        presets.push(heic_nogps);
+    }
+
+    let plan = ExportPlan::build(vec![lazy_item], presets, Some(&out_dir)).expect("build lazy plan");
+    assert_eq!(lazy_calls.load(Ordering::SeqCst), 0, "LazyRaw must not unpack during ExportPlan::build");
+
+    let ext_for_cb = Arc::clone(&ext_masks);
+    let report = plan
+        .execute_with_resolvers(&gate, None, Some(Arc::clone(&lut_res_arc)), None, move |_, _| {
+            Some(ExportDevelopContext::default().with_external_masks(Some(Arc::clone(&ext_for_cb))))
+        })
+        .expect("execute lazy plan");
+    assert_eq!(lazy_calls.load(Ordering::SeqCst), 1, "LazyRaw must unpack exactly once across all presets");
+    assert!(report.outcomes.len() >= 2);
+
+    // Verify TIFF16 preserved BOTH Adobe RGB moxcms ICC profile AND camera EXIF + GPS policy!
+    let tiff_all_bytes = std::fs::read(out_dir.join("tiff-all/LAZY_RAW.tif")).expect("read tiff-all");
+    let mut tiff_dec = image::codecs::tiff::TiffDecoder::new(Cursor::new(&tiff_all_bytes)).expect("decode tiff");
+    let tiff_icc = tiff_dec.icc_profile().expect("read icc").expect("TIFF must keep Adobe RGB ICC");
+    let ref_adobe = ExportColorSpace::AdobeRgb1998.icc_profile_bytes().expect("ref adobe");
+    assert_eq!(&tiff_icc[36..], &ref_adobe[36..]);
+
+    let tiff_all_exif = exif::Reader::new()
+        .read_from_container(&mut Cursor::new(&tiff_all_bytes))
+        .expect("kamadak-exif must read TIFF16 metadata");
+    assert!(
+        tiff_all_exif
+            .get_field(exif::Tag::Model, exif::In::PRIMARY)
+            .expect("model")
+            .display_value()
+            .to_string()
+            .contains("Z 8")
+    );
+    assert_eq!(
+        tiff_all_exif
+            .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+            .expect("orient")
+            .value
+            .get_uint(0),
+        Some(1)
+    );
+    assert!(exif_has_gps_tags(&tiff_all_bytes), "TIFF16 under All policy must preserve GPS");
+
+    let tiff_nogps_bytes = std::fs::read(out_dir.join("tiff-nogps/LAZY_RAW.tif")).expect("read tiff-nogps");
+    assert!(!exif_has_gps_tags(&tiff_nogps_bytes), "TIFF16 under StripGps must strip GPS");
+    let tiff_nogps_exif = exif::Reader::new()
+        .read_from_container(&mut Cursor::new(&tiff_nogps_bytes))
+        .expect("TIFF16 StripGps still carries camera EXIF");
+    assert!(tiff_nogps_exif.get_field(exif::Tag::Model, exif::In::PRIMARY).is_some());
+
+    // On macOS, verify HEIC10 preserved EXIF/GPS under All, stripped GPS under StripGps,
+    // AND `extract_source_exif_bytes` reads `.HEIC` via ImageIO `CGImageSourceCopyPropertiesAtIndex`!
+    #[cfg(target_os = "macos")]
+    {
+        let heic_all_bytes = std::fs::read(out_dir.join("heic-all/LAZY_RAW.heic")).expect("read heic-all");
+        let heic_all_extracted = extract_source_exif_bytes(&heic_all_bytes).expect("ImageIO extract EXIF from HEIC");
+        let parsed_heic_all = exif::Reader::new().read_raw(heic_all_extracted.clone()).expect("parse HEIC EXIF");
+        assert!(
+            parsed_heic_all
+                .get_field(exif::Tag::Model, exif::In::PRIMARY)
+                .expect("heic model")
+                .display_value()
+                .to_string()
+                .contains("Z 8")
+        );
+        assert!(exif_has_gps_tags(&heic_all_extracted), "HEIC10 under All must preserve GPS");
+
+        let heic_nogps_bytes = std::fs::read(out_dir.join("heic-nogps/LAZY_RAW.heic")).expect("read heic-nogps");
+        let heic_nogps_extracted = extract_source_exif_bytes(&heic_nogps_bytes).expect("ImageIO extract EXIF from HEIC StripGps");
+        assert!(!exif_has_gps_tags(&heic_nogps_extracted), "HEIC10 under StripGps must strip GPS");
+    }
+
+    // 4. Cooperative cancellation between lazy items stops immediately without unpacking remaining items!
+    let cancel_token = Arc::new(AtomicBool::new(false));
+    let cancel_in_loader = Arc::clone(&cancel_token);
+    let second_called = Arc::new(AtomicUsize::new(0));
+    let second_called_cl = Arc::clone(&second_called);
+
+    let item_a = ExportPlanItem {
+        source: ExportSource::LazyImage(Arc::new(move || {
+            // Signal cancellation right as item 0 finishes loading -> must abort before writing/running item 1!
+            cancel_in_loader.store(true, Ordering::SeqCst);
+            Ok((TileImage::filled(8, 8, [0.2, 0.2, 0.2, 1.0]), 1))
+        })),
+        recipe: EditRecipe::default(),
+        source_path: None,
+        source_exif_bytes: None,
+        template_values: TemplateValues { filename: "BATCH_A".into(), counter: 1, ..Default::default() },
+    };
+    let item_b = ExportPlanItem {
+        source: ExportSource::LazyImage(Arc::new(move || {
+            second_called_cl.fetch_add(1, Ordering::SeqCst);
+            Ok((TileImage::filled(8, 8, [0.2, 0.2, 0.2, 1.0]), 1))
+        })),
+        recipe: EditRecipe::default(),
+        source_path: None,
+        source_exif_bytes: None,
+        template_values: TemplateValues { filename: "BATCH_B".into(), counter: 2, ..Default::default() },
+    };
+    let cancel_plan = ExportPlan::build(
+        vec![item_a, item_b],
+        vec![BuiltInExportPreset::JpegFullSize.preset()],
+        Some(&out_dir),
+    )
+    .expect("build cancel plan");
+    let cancel_err = cancel_plan
+        .execute_with_resolvers(&gate, None, None, Some(&cancel_token), |_, _| None)
+        .expect_err("must cancel");
+    assert!(matches!(cancel_err, ExportError::Cancelled));
+    assert_eq!(second_called.load(Ordering::SeqCst), 0, "cancelled batch must never unpack subsequent LazyImage/LazyRaw items");
+}

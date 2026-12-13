@@ -10,7 +10,7 @@ use mirume_gpu::wgpu;
 
 use crate::look_match::bake_look_match_cube_lut;
 use crate::lut::{GpuLutSlot, LutAdapter, LutResolver, LutStack, MAX_GPU_LUT_SLOTS};
-use crate::params::LUMA;
+use crate::params::{LUMA, effective_base_characteristics};
 use crate::recipe::{
     BaseToneCurve, BlackAndWhite, BurnEdge, ColorBalanceZone, ColorBand, ColorEditor, ColorEditorRange, Curves,
     EditRecipe, GrainKind, Levels, LevelsChannel, Toning, curve_points_are_identity,
@@ -582,16 +582,36 @@ impl Stage3Plan {
         use_stage3_bw: bool,
         use_finish_pass: bool,
     ) -> Self {
-        let explicit_base = recipe.base;
+        Self::from_recipe_with_source(
+            recipe,
+            lut_resolver,
+            use_stage3_tone_lut,
+            use_stage3_bw,
+            use_finish_pass,
+            false,
+        )
+    }
+
+    /// Like [`Stage3Plan::from_recipe`], taking `is_raw` so normalized RAW recipes
+    /// (`recipe.base == None`) default to `BaseToneCurve::Auto` while JPEGs default to `Linear`.
+    pub fn from_recipe_with_source(
+        recipe: &EditRecipe,
+        lut_resolver: Option<&dyn LutResolver>,
+        use_stage3_tone_lut: bool,
+        use_stage3_bw: bool,
+        use_finish_pass: bool,
+        is_raw: bool,
+    ) -> Self {
+        let (tone_curve, _hl_recovery, high_dynamic_range, _vendor_lens) =
+            effective_base_characteristics(recipe, is_raw);
         let norm = recipe.normalized();
         let mut u = PointwiseUniforms::default();
 
         // 1. BaseCharacteristics
-        let base_mode = match explicit_base {
-            Some(b) if b.tone_curve == BaseToneCurve::Auto => {
-                if b.high_dynamic_range { 2.0 } else { 1.0 }
-            }
-            _ => 0.0,
+        let base_mode = if tone_curve == BaseToneCurve::Auto {
+            if high_dynamic_range { 2.0 } else { 1.0 }
+        } else {
+            0.0
         };
         u.dims[2] = base_mode;
 

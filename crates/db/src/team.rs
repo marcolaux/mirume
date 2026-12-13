@@ -316,13 +316,28 @@ fn file_fields(file_key: i64, c: &Connection) -> Result<BTreeMap<String, TeamEnt
     Ok(fields)
 }
 
-/// Reads a timestamp column that may be `DOUBLE` epoch seconds (Rust / Swift
-/// most tables) or `TEXT` (GRDB Date on Swift `file_tag.updated_at`).
-fn read_timestamp_column(row: &rusqlite::Row<'_>, idx: usize) -> Option<f64> {
-    if let Ok(v) = row.get::<_, f64>(idx) {
-        return Some(v);
+/// Reads a timestamp column that may be `DOUBLE` / `INTEGER` epoch seconds
+/// (Rust / Swift most tables) or ISO-8601 `TEXT` (GRDB `Date` on Swift
+/// `file_tag.updated_at`, e.g. `"2026-06-01 12:34:56.789"` or `"2026-06-01T12:34:56Z"`).
+pub(crate) fn read_timestamp_column(row: &rusqlite::Row<'_>, idx: usize) -> Option<f64> {
+    use rusqlite::types::ValueRef;
+    match row.get_ref(idx).ok()? {
+        ValueRef::Real(v) => v.is_finite().then_some(v),
+        ValueRef::Integer(i) => Some(i as f64),
+        ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).ok()?.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(num) = s.parse::<f64>()
+                && num.is_finite()
+            {
+                return Some(num);
+            }
+            mirume_core::smart_album::parse_iso8601_utc(s)
+        }
+        ValueRef::Null | ValueRef::Blob(_) => None,
     }
-    None
 }
 
 fn read_entity(field: &str, c: &Connection) -> Result<Option<TeamEntry>> {

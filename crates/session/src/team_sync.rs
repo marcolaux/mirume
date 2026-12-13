@@ -6,16 +6,20 @@
 //! colleagues' segments, retry parked ops, maintain advisory claims & editing
 //! presence, and update device heartbeats.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mirume_core::team::{
-    TeamClaim, TeamDeviceId, TeamDeviceRecord, TeamManifest, TeamPath, TeamPresence, TeamPresenceItem, TeamRootId,
-    TeamRootRecord,
+    TeamClaim, TeamDeviceId, TeamDeviceRecord, TeamManifest, TeamOperation, TeamPath, TeamPresence, TeamPresenceItem,
+    TeamRootId, TeamRootRecord,
 };
 use mirume_db::{Library, TeamMembership, TeamRootMappedBy, TeamRootState};
+use mirume_develop::lut::{CubeLut, bundled_film_luts};
 use mirume_fsio::write::WriteGate;
+use mirume_fsio::{LocalFs, SourceFs};
+use serde_json::{Value, json};
 
 use crate::team_folder::{TeamFolder, TeamFolderError};
 
@@ -69,6 +73,8 @@ pub enum ClaimOutcome {
 pub struct TeamSync {
     library: Arc<Library>,
     gate: Arc<WriteGate>,
+    fs: Arc<dyn SourceFs>,
+    luts_dir: Option<PathBuf>,
     platform: String,
     app_version: String,
     status: TeamStatus,
@@ -80,9 +86,15 @@ pub struct TeamSync {
 
 impl TeamSync {
     pub fn new(library: Arc<Library>, gate: Arc<WriteGate>, platform: impl Into<String>, app_version: impl Into<String>) -> Self {
+        let luts_dir = library
+            .path()
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join("Develop LUTs"));
         Self {
             library,
             gate,
+            fs: Arc::new(LocalFs),
+            luts_dir,
             platform: platform.into(),
             app_version: app_version.into(),
             status: TeamStatus::default(),
@@ -91,6 +103,28 @@ impl TeamSync {
             editing: Vec::new(),
             editing_unsent: false,
         }
+    }
+
+    pub fn with_fs(mut self, fs: Arc<dyn SourceFs>) -> Self {
+        self.fs = fs;
+        self
+    }
+
+    pub fn set_fs(&mut self, fs: Arc<dyn SourceFs>) {
+        self.fs = fs;
+    }
+
+    pub fn with_luts_dir(mut self, dir: PathBuf) -> Self {
+        self.luts_dir = Some(dir);
+        self
+    }
+
+    pub fn set_luts_dir(&mut self, dir: Option<PathBuf>) {
+        self.luts_dir = dir;
+    }
+
+    pub fn luts_dir(&self) -> Option<&Path> {
+        self.luts_dir.as_deref()
     }
 
     pub fn status(&self) -> &TeamStatus {
@@ -159,8 +193,9 @@ impl TeamSync {
             return Err(TeamFolderError::NotATeam.to_string());
         };
         let folder = TeamFolder::at(PathBuf::from(&m.folder_path), Arc::clone(&self.gate)).map_err(|e| e.to_string())?;
+        // Preserve caller / library symlink spelling (v0.1.4): do NOT pre-canonicalize `local_path` before `spell_in_library`!
+        let local_str = self.spell_in_library(local_path);
         let canonical_local = local_path.canonicalize().unwrap_or_else(|_| local_path.to_path_buf());
-        let local_str = self.spell_in_library(&canonical_local);
         let real_local = canonical_local.to_string_lossy().into_owned();
         let real_team = folder.path().canonicalize().unwrap_or_else(|_| folder.path().to_path_buf());
         let anchor = TeamPath::anchor(&real_local, &real_team.to_string_lossy());
@@ -367,22 +402,23 @@ impl TeamSync {
         Ok(placed)
     }
 
-    fn spell_in_library(&self, path: &Path) -> String {
-        let Ok(real) = path.canonicalize() else {
-            return path.to_string_lossy().into_owned();
-        };
-        let lib_roots = self.library.roots().unwrap_or_default();
-        for r in &lib_roots {
-            if let Ok(r_real) = Path::new(&r.path).canonicalize()
-                && let Ok(rel) = real.strip_prefix(&r_real)
-            {
-                if rel.as_os_str().is_empty() {
-                    return r.path.clone();
-                }
-                return Path::new(&r.path).join(rel).to_string_lossy().into_owned();
-            }
-        }
-        real.to_string_lossy().into_owned()
+    /// Spells `path` the way this library spells the same folder (mirrors Swift
+    /// `LibrarySpelling.spell` in `Sources/MirumeCoordinator/TeamSync.swift:495-544`):
+    /// 1. Sorts library roots longest-`real`-path-first.
+    /// 2. Supports BOTH a team root inside/equal to a symlinked library root AND a
+    ///    team root that is an ancestor ABOVE a symlinked library root.
+    /// 3. Preserves the caller's original path spelling when no library root matches.
+    /// 4. Compares path components via `TeamPath::canonical_component` (NFC + SFM).
+    pub fn spell_in_library(&self, path: &Path) -> String {
+        let lib_roots: Vec<String> = self
+            .library
+            .roots()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        let spelling = LibrarySpelling::new(&lib_roots);
+        spelling.spell_path(path)
     }
 
     fn seed_newly_placed_roots(&self) -> Result<(), String> {
@@ -399,6 +435,7 @@ impl TeamSync {
             let pending = self.library.pending_team_operations(10_000).map_err(|e| e.to_string())?;
             let Some((last_seq, _)) = pending.last() else { return Ok(()) };
             let ops: Vec<_> = pending.iter().map(|(_, op)| op.clone()).collect();
+            self.share_luts(&ops, folder);
             folder.append_segments(&ops, device).map_err(|e| e.to_string())?;
             self.library.remove_sent_team_operations(*last_seq).map_err(|e| e.to_string())?;
             if pending.len() < 10_000 {
@@ -419,12 +456,64 @@ impl TeamSync {
             for number in folder.segment_numbers(&device, after).map_err(|e| e.to_string())? {
                 let contents = folder.read_segment(&device, number).map_err(|e| e.to_string())?;
                 unreadable += contents.skipped_lines;
+                self.import_luts(&contents.operations, folder);
                 applied += self.library.apply_team_operations(&contents.operations).map_err(|e| e.to_string())?.applied;
                 self.library.set_team_cursor(&device, number).map_err(|e| e.to_string())?;
             }
         }
         self.status.unreadable_lines += unreadable;
         Ok(applied)
+    }
+
+    /// Copies user `.cube` LUTs named by outgoing operations into `.mirume-team/luts/<digest>.cube`
+    /// (skipping bundled `spektrafilm` LUTs and already-uploaded blobs).
+    fn share_luts(&self, operations: &[TeamOperation], folder: &TeamFolder) {
+        let Some(ref luts_dir) = self.luts_dir else { return };
+        for (digest, _) in collect_named_luts(operations) {
+            if folder.has_lut(&digest) {
+                continue;
+            }
+            let source = luts_dir.join(format!("{digest}.cube"));
+            if self.fs.open(&source).is_ok() {
+                let _ = folder.put_lut(&*self.fs, &source, &digest);
+            }
+        }
+    }
+
+    /// Imports `.cube` LUT blobs named by incoming colleague operations from `.mirume-team/luts/`
+    /// into this device's managed `Develop LUTs` directory via [`WriteGate`], validating 3D `.cube`
+    /// structure and recording display names in `index.json` (Swift `LUTStore` format).
+    fn import_luts(&self, operations: &[TeamOperation], folder: &TeamFolder) {
+        let Some(ref luts_dir) = self.luts_dir else { return };
+        for (digest, name) in collect_named_luts(operations) {
+            let local_cube = luts_dir.join(format!("{digest}.cube"));
+            if local_cube.exists() || !folder.has_lut(&digest) {
+                continue;
+            }
+            let team_cube = folder.lut_path(&digest);
+            let Ok(mut f) = self.fs.open(&team_cube) else { continue };
+            let mut bytes = Vec::new();
+            if f.read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            let fallback = if name.is_empty() { digest.as_str() } else { name.as_str() };
+            let Ok(parsed) = CubeLut::parse_bytes(&bytes, fallback) else { continue };
+
+            if !luts_dir.exists()
+                && self
+                    .gate
+                    .create_dirs(luts_dir)
+                    .or_else(|_| self.gate.create_allowed_root(luts_dir))
+                    .is_err()
+            {
+                continue;
+            }
+            if self.gate.replace_own(&local_cube, &bytes).is_err() {
+                continue;
+            }
+            let display_name = if !name.is_empty() { name } else { parsed.title };
+            let _ = upsert_lut_store_index(&self.gate, luts_dir, &digest, &display_name);
+        }
     }
 
     fn heartbeat(&mut self, folder: &TeamFolder, m: &TeamMembership, now_ms: i64) -> Result<(), String> {
@@ -479,4 +568,156 @@ fn live_colleague_presences(folder: &TeamFolder, me: &TeamDeviceId, now_ms: i64)
         .into_iter()
         .filter(|p| &p.device != me && !p.items.is_empty() && !p.is_lapsed(now_ms))
         .collect()
+}
+
+fn is_safe_lut_digest(digest: &str) -> bool {
+    !digest.is_empty()
+        && digest.len() <= 128
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn collect_named_luts(operations: &[TeamOperation]) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let bundled = bundled_film_luts();
+    for op in operations {
+        for (digest, name) in op.named_luts() {
+            if !is_safe_lut_digest(&digest) {
+                continue;
+            }
+            if bundled.is_some_and(|reg| reg.meta_by_digest(&digest).is_some()) {
+                continue;
+            }
+            if seen.insert(digest.clone()) {
+                out.push((digest, name));
+            }
+        }
+    }
+    out
+}
+
+fn upsert_lut_store_index(gate: &WriteGate, luts_dir: &Path, digest: &str, name: &str) -> Result<(), String> {
+    let index_path = luts_dir.join("index.json");
+    let mut entries: Vec<Value> = std::fs::read(&index_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
+        .unwrap_or_default();
+    let mut updated = false;
+    for item in &mut entries {
+        if item.get("digest").and_then(Value::as_str) == Some(digest) {
+            if let Some(obj) = item.as_object_mut()
+                && !name.is_empty()
+            {
+                obj.insert("name".to_owned(), Value::String(name.to_owned()));
+            }
+            updated = true;
+            break;
+        }
+    }
+    if !updated {
+        entries.push(json!({
+            "digest": digest,
+            "name": name,
+        }));
+    }
+    let bytes = serde_json::to_vec_pretty(&entries).map_err(|e| e.to_string())?;
+    gate.replace_own(&index_path, &bytes).map_err(|e| e.to_string())
+}
+
+/// Spells a filesystem path using the library's own root spelling (e.g. preserving
+/// symlink aliases like `/nas/...` even when the OS canonical path is `/Volumes/StudioNAS/...`),
+/// mirroring Swift `LibrarySpelling` in `Sources/MirumeCoordinator/TeamSync.swift:495-544`.
+pub(crate) struct LibrarySpelling {
+    roots: Vec<(Vec<String>, Vec<String>)>,
+}
+
+impl LibrarySpelling {
+    pub(crate) fn new(roots: &[String]) -> Self {
+        let mut resolved_roots: Vec<(Vec<String>, Vec<String>)> = roots
+            .iter()
+            .filter_map(|root| {
+                let real = Path::new(root).canonicalize().ok()?;
+                let lit_parts = Self::parts(root);
+                let real_parts = Self::parts(&real.to_string_lossy());
+                Some((lit_parts, real_parts))
+            })
+            .collect();
+        // 1. Sort library roots longest-`real`-path-first.
+        resolved_roots.sort_by(|a, b| {
+            b.1.len()
+                .cmp(&a.1.len())
+                .then_with(|| {
+                    let b_chars: usize = b.1.iter().map(String::len).sum();
+                    let a_chars: usize = a.1.iter().map(String::len).sum();
+                    b_chars.cmp(&a_chars)
+                })
+                .then_with(|| b.0.len().cmp(&a.0.len()))
+        });
+        Self { roots: resolved_roots }
+    }
+
+    pub(crate) fn spell_path(&self, path: &Path) -> String {
+        let literal_abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        };
+        let mut original = literal_abs.to_string_lossy().into_owned();
+        while original.len() > 1 && original.ends_with('/') {
+            original.pop();
+        }
+        if self.roots.is_empty() {
+            return original;
+        }
+        let Ok(resolved) = literal_abs.canonicalize() else {
+            return original;
+        };
+        let real = Self::parts(&resolved.to_string_lossy());
+        let mut above: Option<String> = None;
+        for (root_literal, root_real) in &self.roots {
+            // Direction A: `path` lies on or inside a library root.
+            if Self::starts(&real, root_real) {
+                let mut combined = root_literal.clone();
+                combined.extend_from_slice(&real[root_real.len()..]);
+                return Self::join(&combined);
+            }
+            // Direction B: `path` is an ancestor ABOVE a symlinked library root;
+            // strip the matching trailing canonical components from `root.literal`.
+            if above.is_none() && Self::starts(root_real, &real) {
+                let tail = &root_real[real.len()..];
+                if root_literal.len() >= tail.len()
+                    && Self::same(&root_literal[root_literal.len() - tail.len()..], tail)
+                {
+                    above = Some(Self::join(&root_literal[..root_literal.len() - tail.len()]));
+                }
+            }
+        }
+        // 3. Preserve caller's original path spelling when no library root matches.
+        above.unwrap_or(original)
+    }
+
+    fn parts(path: &str) -> Vec<String> {
+        path.split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn join(parts: &[String]) -> String {
+        format!("/{}", parts.join("/"))
+    }
+
+    fn starts(path: &[String], prefix: &[String]) -> bool {
+        path.len() >= prefix.len() && Self::same(&path[..prefix.len()], prefix)
+    }
+
+    fn same(lhs: &[String], rhs: &[String]) -> bool {
+        lhs.len() == rhs.len()
+            && lhs
+                .iter()
+                .zip(rhs.iter())
+                .all(|(a, b)| TeamPath::canonical_component(a) == TeamPath::canonical_component(b))
+    }
 }

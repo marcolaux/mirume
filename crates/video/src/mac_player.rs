@@ -10,8 +10,9 @@
 
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -71,6 +72,8 @@ pub(crate) fn is_full_range_pixel_format(pix_fmt: u32) -> bool {
     )
 }
 
+const PENDING_WAKE_MS: u64 = 400;
+
 /// Thread-safe handle polled by the GPU render thread to acquire zero-copy
 /// `CVPixelBuffer` frames from the active `AVPlayer`.
 #[derive(Clone)]
@@ -79,6 +82,8 @@ pub struct MacFramePuller {
     playing: Arc<AtomicBool>,
     shuttle_rate_bits: Arc<AtomicU32>,
     orientation: Arc<AtomicU16>,
+    epoch: Instant,
+    pending_until_ms: Arc<AtomicU64>,
 }
 
 // SAFETY: `AVPlayerItemVideoOutput` is explicitly documented by Apple for
@@ -93,6 +98,18 @@ impl MacFramePuller {
     pub fn is_playing(&self) -> bool {
         self.playing.load(Ordering::Acquire)
             || f32::from_bits(self.shuttle_rate_bits.load(Ordering::Acquire)) != 0.0
+    }
+
+    /// True while playing/shuttling OR within 400 ms of `open`, `seek_secs`, or
+    /// `step_frames` so asynchronous VideoToolbox frames land on screen while paused.
+    pub fn needs_poll(&self) -> bool {
+        self.is_playing()
+            || (self.epoch.elapsed().as_millis() as u64) < self.pending_until_ms.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_pending(&self) {
+        let target = (self.epoch.elapsed().as_millis() as u64).saturating_add(PENDING_WAKE_MS);
+        self.pending_until_ms.fetch_max(target, Ordering::AcqRel);
     }
 
     /// Polls for a new zero-copy `CVPixelBuffer` at the current media host time.
@@ -233,7 +250,16 @@ impl MacVideoPlayer {
             )
         };
 
-        let puller = MacFramePuller { output, playing, shuttle_rate_bits, orientation };
+        let epoch = Instant::now();
+        let pending_until_ms = Arc::new(AtomicU64::new(PENDING_WAKE_MS));
+        let puller = MacFramePuller {
+            output,
+            playing,
+            shuttle_rate_bits,
+            orientation,
+            epoch,
+            pending_until_ms,
+        };
         Ok(Self {
             player,
             item,
@@ -397,6 +423,7 @@ impl MacVideoPlayer {
         if can_step {
             // SAFETY: `item` is paused and supports stepping in this direction.
             unsafe { self.item.stepByCount(count as isize) };
+            self.puller.mark_pending();
         } else {
             let fps = f64::from(self.nominal_fps).max(24.0);
             let duration = self.duration_secs();
@@ -419,6 +446,7 @@ impl MacVideoPlayer {
     /// Frame-accurate seek reusing the warm decoder session.
     pub fn seek_secs(&mut self, secs: f64) {
         self.reached_end.store(false, Ordering::Release);
+        self.puller.mark_pending();
         // SAFETY: `CMTime::with_seconds` constructs a value type; `seekToTime` runs on main thread.
         let target = unsafe { CMTime::with_seconds(secs.max(0.0), 600) };
         let zero = unsafe { CMTime::with_seconds(0.0, 600) };

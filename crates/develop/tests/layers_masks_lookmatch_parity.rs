@@ -1123,3 +1123,161 @@ fn develop_engine_integrates_lookmatch_smoothing_and_unlimited_layers_parity() {
         "End-to-end DevelopEngine LookMatch + Smoothing + 10 MaskLayers GPU vs CPU diff {diff} > 1.5/255"
     );
 }
+
+#[test]
+fn portrait_raw_orientation_6_layers_brush_gradient_external_mask_dng_and_custom_ce_ranges_parity() {
+    let gpu = headless_gpu();
+    // Un-oriented sensor frame is 96x64 landscape; EXIF orientation = 6 (90° CW) -> upright 64x96 portrait!
+    let (sw, sh) = (96u32, 64u32);
+    let (uw, uh) = (64u32, 96u32);
+    // Rich blue + warm chromatic test target in sensor space so custom ColorEditor.ranges have saturated hues.
+    let mut sensor_src = Vec::with_capacity((sw * sh) as usize);
+    for y in 0..sh {
+        for x in 0..sw {
+            let rgb = if (x + y) % 2 == 0 {
+                [0.10, 0.22, 0.52, 1.0] // saturated blue (~260° OKLCh)
+            } else {
+                [0.48, 0.24, 0.12, 1.0] // warm orange (~55° OKLCh)
+            };
+            sensor_src.push(rgb);
+        }
+    }
+
+    // Embedded DNG FixVignetteRadial centered at sensor (0.25, 0.5) to verify pre-lens stays in sensor space.
+    let dng_vig = mirume_raw::DngFixVignetteRadial {
+        coeffs: [0.35, 0.0, 0.0, 0.0, 0.0],
+        center: [0.25, 0.5],
+    };
+    let dng = mirume_develop::optics::DngOptics {
+        warp: None,
+        vignette: Some(dng_vig.clone()),
+    };
+
+    // Layer 1: Top-third upright LinearGradient (`y: 0.05 -> 0.30` in upright 64x96 portrait!) +1.4 EV.
+    let grad_layer = MaskLayer::new(
+        "Upright Sky Top",
+        SwiftMask {
+            components: vec![MaskComponent::new(MaskShape::Linear(LinearGradient {
+                start: NormalizedPoint::new(0.5, 0.05),
+                end: NormalizedPoint::new(0.5, 0.30),
+                tone: 0.0,
+                color: 0.0,
+            }))],
+            feather: 0.0,
+        },
+        EditRecipe {
+            exposure: Some(Exposure { exposure: 1.4, ..Default::default() }),
+            ..Default::default()
+        },
+    );
+
+    // Layer 2: Upright Subject external mask (bottom-third `y in 64..96`) + Brush stroke + custom ColorEditor.ranges!
+    let mut subj_r8 = vec![0u8; (uw * uh) as usize];
+    for y in 64..uh {
+        for x in 8..(uw - 8) {
+            subj_r8[(y * uw + x) as usize] = 255;
+        }
+    }
+    let ext_provider = Arc::new(ExternalMaskProvider {
+        subject: Some(ExternalMask::new(uw, uh, subj_r8)),
+        ..Default::default()
+    });
+
+    let stroke = BrushStroke {
+        points: vec![NormalizedPoint::new(0.15, 0.78), NormalizedPoint::new(0.85, 0.78)],
+        radius: 0.12,
+        hardness: 70.0,
+        flow: 100.0,
+        is_eraser: false,
+        pressures: None,
+        pressure_sizes: false,
+        pressure_flows: false,
+    };
+    let mut local_ce = ColorEditor::default();
+    // ONLY custom ranges (zero basic bands!) to verify `ColorEditor.ranges` on local MaskLayers!
+    local_ce.ranges.push(mirume_develop::ColorEditorRange::new(
+        260.0,
+        60.0,
+        25.0,
+        ColorAdjustment::new(28.0, 55.0, 20.0),
+    ));
+    local_ce.ranges.push(mirume_develop::ColorEditorRange::new(
+        55.0,
+        50.0,
+        25.0,
+        ColorAdjustment::new(-24.0, -45.0, 15.0),
+    ));
+
+    let range_layer = MaskLayer::new(
+        "Bottom Custom Ranges",
+        SwiftMask {
+            components: vec![
+                MaskComponent::new(MaskShape::Subject),
+                MaskComponent::new(MaskShape::Brush(BrushStrokes { strokes: vec![stroke] })),
+            ],
+            feather: 0.0,
+        },
+        EditRecipe {
+            color_editor: Some(local_ce),
+            ..Default::default()
+        },
+    );
+
+    let recipe_no_layers = EditRecipe::default();
+    let recipe_grad_only = EditRecipe {
+        mask_layers: Some(vec![grad_layer.clone()]),
+        ..Default::default()
+    };
+    let recipe_full = EditRecipe {
+        mask_layers: Some(vec![grad_layer, range_layer]),
+        ..Default::default()
+    };
+
+    let ctx = mirume_develop::cpu::DevelopContext {
+        orientation: 6,
+        dng: Some(&dng),
+        external_masks: Some(ext_provider.as_ref()),
+        is_raw: true,
+        ..Default::default()
+    };
+
+    let (cpu_base, bw, bh) =
+        mirume_develop::cpu::render_cpu_with_context(&sensor_src, sw, sh, &recipe_no_layers, mirume_develop::MomentsQuality::Full, ctx);
+    assert_eq!((bw, bh), (uw, uh));
+    let (cpu_grad, _, _) =
+        mirume_develop::cpu::render_cpu_with_context(&sensor_src, sw, sh, &recipe_grad_only, mirume_develop::MomentsQuality::Full, ctx);
+    let (cpu_full, fw, fh) =
+        mirume_develop::cpu::render_cpu_with_context(&sensor_src, sw, sh, &recipe_full, mirume_develop::MomentsQuality::Full, ctx);
+    assert_eq!((fw, fh), (uw, uh));
+
+    // Verify top-third upright pixels (`y = 6`, both left `x = 8` and right `x = 56`) were brightened by +1.4 EV,
+    // while bottom pixels (`y = 88`) were untouched by `grad_layer` (proving mask was NOT rotated 90°!).
+    let top_left_gain = cpu_grad[(6 * uw + 8) as usize][1] / cpu_base[(6 * uw + 8) as usize][1];
+    let top_right_gain = cpu_grad[(6 * uw + 56) as usize][1] / cpu_base[(6 * uw + 56) as usize][1];
+    let bot_gain = cpu_grad[(88 * uw + 32) as usize][1] / cpu_base[(88 * uw + 32) as usize][1];
+    assert!(top_left_gain > 1.35 && top_right_gain > 1.35, "upright top row must be lifted across full width: L={top_left_gain}, R={top_right_gain}");
+    assert!((bot_gain - 1.0).abs() < 1e-4, "upright bottom row must be untouched by top gradient, got {bot_gain}");
+
+    // Verify custom `ColorEditor.ranges` on local layer 2 genuinely modified bottom-third pixels!
+    let bottom_diff = max_srgb_diff_rgba(
+        &cpu_grad[(66 * uw) as usize..(90 * uw) as usize],
+        &cpu_full[(66 * uw) as usize..(90 * uw) as usize],
+    );
+    assert!(bottom_diff > 0.04, "local layer ColorEditor.ranges must visibly shift bottom subject hues, got {bottom_diff}");
+
+    // End-to-end GPU vs CPU parity (`<= 1/255`) on `orientation = 6` portrait RAW with DNG + external mask + brush + CE ranges!
+    let mut engine = mirume_develop::DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+    engine.set_is_raw(true);
+    engine.set_dng_opcodes(None, Some(dng_vig));
+    engine.set_external_masks(Some(Arc::clone(&ext_provider)));
+    engine.load_rgba_f32(sw, sh, &sensor_src, 6);
+    let (gpu_tiles, _) = engine.export_tiled(&recipe_full).expect("gpu portrait export_tiled");
+    assert_eq!((gpu_tiles.width(), gpu_tiles.height()), (uw, uh));
+    let gpu_full = gpu_tiles.to_rgba_f32();
+
+    let parity_diff = max_srgb_diff_rgba(&cpu_full, &gpu_full);
+    assert!(
+        parity_diff <= 1.0 / 255.0,
+        "Portrait RAW orientation=6 layers + DNG + ColorEditor.ranges GPU vs CPU diff {parity_diff} > 1/255"
+    );
+}

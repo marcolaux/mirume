@@ -83,7 +83,7 @@ impl Default for LoaderOptions {
         Self {
             threads: 3,
             max_edge: VIEWER_MAX_EDGE,
-            max_cached: 8,
+            max_cached: 16,
             max_bytes: 192 * 1024 * 1024,
             prefetch_ahead: 2,
             prefetch_behind: 1,
@@ -190,6 +190,20 @@ impl PreviewLoader {
         if any {
             self.shared.ready.notify_all();
         }
+    }
+
+    /// Places `item` at the front of the decode queue if it is not already
+    /// cached, in flight, or known to have failed (used to recover immediately
+    /// when `DevelopEngine` needs an active item whose RAM preview was evicted).
+    pub fn request_priority(&self, item: ViewerItem) {
+        let mut st = lock(&self.shared.state);
+        if st.cache.contains_key(&item.id) || st.in_flight.contains(&item.id) || st.failed.contains(&item.id) {
+            return;
+        }
+        st.queue.retain(|q| q.id != item.id);
+        st.queue.push_front(item);
+        drop(st);
+        self.shared.ready.notify_one();
     }
 
     /// Returns a cached preview (and marks it most-recently used).
@@ -383,5 +397,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(loader.stats().cached <= 3);
+
+        // Priority re-requesting an evicted item re-decodes and restores it into cache.
+        assert_eq!(LoaderOptions::default().max_cached, 16);
+        assert!(loader.get(0).is_none());
+        loader.request_priority(items[0].clone());
+        while loader.settled_count() < 6 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(loader.get(0).is_some());
     }
 }

@@ -14,3 +14,4 @@ pub use command::{CommandError, CommandId, CommandSpec, Key, Outcome, Registry, 
 pub use facts::{FileMetadata, ObservedFile};
 pub use media::MediaKind;
 pub use path::NeutralPath;
+pub use smart_album::ColorLabel;

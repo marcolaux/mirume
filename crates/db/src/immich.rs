@@ -4,7 +4,9 @@
 //! and `LibraryDatabase+Immich.swift`. All API keys live outside SQLite (never
 //! stored here).
 
-use rusqlite::{OptionalExtension, params};
+use std::collections::HashSet;
+
+use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use crate::{Library, Result, now};
 
@@ -201,6 +203,15 @@ impl Library {
                 })?
                 .collect::<std::result::Result<_, _>>()?;
             Ok(rows)
+        })
+    }
+
+    pub fn delete_immich_path_mapping(&self, account_id: &str, server_prefix: &str) -> Result<bool> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "DELETE FROM immich_path_mapping WHERE account_id = ?1 AND server_prefix = ?2",
+                params![account_id, server_prefix],
+            )? > 0)
         })
     }
 
@@ -452,6 +463,173 @@ impl Library {
             let rows = st.query_map([album_id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
             Ok(rows)
         })
+    }
+
+    pub fn immich_albums(&self, account_id: &str) -> Result<Vec<ImmichAlbumRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, account_id, name, owner_user_id, owner_name, role, is_shared, asset_count, updated_at, last_modified_asset_at
+                 FROM immich_album WHERE account_id = ?1 ORDER BY name COLLATE NOCASE, id",
+            )?;
+            let rows = st
+                .query_map([account_id], |r| {
+                    Ok(ImmichAlbumRecord {
+                        id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        name: r.get(2)?,
+                        owner_user_id: r.get(3)?,
+                        owner_name: r.get(4)?,
+                        role: r.get(5)?,
+                        is_shared: r.get(6)?,
+                        asset_count: r.get(7)?,
+                        updated_at: r.get(8)?,
+                        last_modified_asset_at: r.get(9)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn immich_album(&self, album_id: &str) -> Result<Option<ImmichAlbumRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, account_id, name, owner_user_id, owner_name, role, is_shared, asset_count, updated_at, last_modified_asset_at
+                 FROM immich_album WHERE id = ?1",
+            )?;
+            Ok(st
+                .query_row([album_id], |r| {
+                    Ok(ImmichAlbumRecord {
+                        id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        name: r.get(2)?,
+                        owner_user_id: r.get(3)?,
+                        owner_name: r.get(4)?,
+                        role: r.get(5)?,
+                        is_shared: r.get(6)?,
+                        asset_count: r.get(7)?,
+                        updated_at: r.get(8)?,
+                        last_modified_asset_at: r.get(9)?,
+                    })
+                })
+                .optional()?)
+        })
+    }
+
+    pub fn delete_immich_album_record(&self, album_id: &str) -> Result<bool> {
+        self.write(|tx| Ok(tx.execute("DELETE FROM immich_album WHERE id = ?1", [album_id])? > 0))
+    }
+
+    pub fn immich_asset_for_file_key(&self, file_key: i64) -> Result<Option<ImmichAssetRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT asset_id, account_id, owner_id, library_id, original_path, local_path, checksum, type,
+                        is_trashed, is_favorite, rating, description, width, height, make, model, lens_model,
+                        date_time_original, time_zone, iso, f_number, exposure_time_s, focal_length_mm, duration_ms,
+                        file_created_at, file_modified_at, updated_at, file_key, visibility
+                 FROM immich_asset WHERE file_key = ?1 ORDER BY is_trashed ASC, updated_at DESC LIMIT 1",
+            )?;
+            Ok(st
+                .query_row([file_key], |r| {
+                    Ok(ImmichAssetRecord {
+                        asset_id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        owner_id: r.get(2)?,
+                        library_id: r.get(3)?,
+                        original_path: r.get(4)?,
+                        local_path: r.get(5)?,
+                        checksum: r.get(6)?,
+                        asset_type: r.get(7)?,
+                        is_trashed: r.get(8)?,
+                        is_favorite: r.get(9)?,
+                        rating: r.get(10)?,
+                        description: r.get(11)?,
+                        width: r.get(12)?,
+                        height: r.get(13)?,
+                        make: r.get(14)?,
+                        model: r.get(15)?,
+                        lens_model: r.get(16)?,
+                        date_time_original: r.get(17)?,
+                        time_zone: r.get(18)?,
+                        iso: r.get(19)?,
+                        f_number: r.get(20)?,
+                        exposure_time_s: r.get(21)?,
+                        focal_length_mm: r.get(22)?,
+                        duration_ms: r.get(23)?,
+                        file_created_at: r.get(24)?,
+                        file_modified_at: r.get(25)?,
+                        updated_at: r.get(26)?,
+                        file_key: r.get(27)?,
+                        visibility: r.get(28)?,
+                    })
+                })
+                .optional()?)
+        })
+    }
+
+    pub fn immich_asset_ids_for_file_keys(&self, account_id: &str, file_keys: &[i64]) -> Result<Vec<String>> {
+        if file_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; file_keys.len()].join(", ");
+        let sql = format!(
+            "SELECT asset_id FROM immich_asset
+             WHERE account_id = ? AND file_key IN ({placeholders})
+             ORDER BY asset_id"
+        );
+        self.read(|c| {
+            let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(file_keys.len() + 1);
+            params_vec.push(rusqlite::types::Value::Text(account_id.to_owned()));
+            for &fk in file_keys {
+                params_vec.push(rusqlite::types::Value::Integer(fk));
+            }
+            let mut st = c.prepare(&sql)?;
+            let rows = st
+                .query_map(params_from_iter(params_vec.iter()), |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Fast indexed query returning all local `file.key`s linked to non-trashed Immich assets.
+    pub fn immich_all_file_keys(&self) -> HashSet<i64> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT DISTINCT file_key FROM immich_asset WHERE file_key IS NOT NULL AND is_trashed = 0",
+            )?;
+            let rows = st.query_map([], |r| r.get::<_, i64>(0))?.collect::<std::result::Result<HashSet<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap_or_default()
+    }
+
+    /// Fast indexed query returning all local `file.key`s linked to non-trashed assets in `album_id`.
+    pub fn immich_album_file_keys(&self, album_id: &str) -> HashSet<i64> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT DISTINCT a.file_key
+                 FROM immich_album_asset aa
+                 JOIN immich_asset a ON a.asset_id = aa.asset_id
+                 WHERE aa.album_id = ?1 AND a.file_key IS NOT NULL AND a.is_trashed = 0",
+            )?;
+            let rows = st
+                .query_map([album_id], |r| r.get::<_, i64>(0))?
+                .collect::<std::result::Result<HashSet<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap_or_default()
+    }
+
+    /// Fast indexed query returning all local `file.key`s linked to soft-trashed Immich assets (`Immich Bin`).
+    pub fn immich_trashed_file_keys(&self) -> HashSet<i64> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT DISTINCT file_key FROM immich_asset WHERE file_key IS NOT NULL AND is_trashed = 1",
+            )?;
+            let rows = st.query_map([], |r| r.get::<_, i64>(0))?.collect::<std::result::Result<HashSet<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap_or_default()
     }
 
     // ---- Immich Sources ----

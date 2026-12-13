@@ -28,7 +28,7 @@ use crate::masks::ExternalMaskProvider;
 use crate::optics::{DngOptics, GeometryMath, OPTICS_WGSL, OpticsUniforms};
 use crate::params::{
     DevelopPlan, DevelopUniforms, GuidedUniforms, LLAP_MAX_LOG, LLAP_MIN_LOG, LLAP_SAMPLES,
-    LaplacianUniforms, StageFlags,
+    LaplacianUniforms, StageFlags, effective_base_characteristics,
 };
 use crate::pointwise::{
     COLOR_LUT_LEN, POINTWISE_WGSL, PointwiseUniforms, Stage3Plan, TONE_LUT_1024_LEN,
@@ -486,6 +486,7 @@ pub struct DevelopPipelines {
     export: wgpu::ComputePipeline,
     export_f16: wgpu::ComputePipeline,
     histogram: wgpu::ComputePipeline,
+    histogram_linear: wgpu::ComputePipeline,
     view_module: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
     optics_lens_f16: wgpu::ComputePipeline,
@@ -562,6 +563,7 @@ impl DevelopPipelines {
             export: compute_pipe(device, &export_src, "main"),
             export_f16: compute_pipe(device, &export_f16_src, "main"),
             histogram: compute_pipe(device, &hist_src, "main"),
+            histogram_linear: compute_pipe(device, &hist_src, "histogram_from_linear"),
             view_module,
             sampler,
             optics_lens_f16: make_from_mod(&optics_f16_mod, "lens_correct"),
@@ -762,8 +764,11 @@ pub struct DevelopEngine {
     active: Option<LoadedImage>,
     hist_buf: wgpu::Buffer,
     hist_read: wgpu::Buffer,
+    hist_linear_u_buf: wgpu::Buffer,
     dng_optics: Option<DngOptics>,
     lut_resolver: Option<Arc<dyn LutResolver>>,
+    is_raw: bool,
+    as_shot_wb: Option<(f64, f64)>,
     compositor: LayerCompositor,
     retouch_gpu: RetouchGpuProcessor,
     external_masks: Option<Arc<ExternalMaskProvider>>,
@@ -858,6 +863,12 @@ impl DevelopEngine {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let hist_linear_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop histogram linear cfg"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let compositor = LayerCompositor::new(&device);
         let retouch_gpu = RetouchGpuProcessor::new(&device);
         Self {
@@ -881,8 +892,11 @@ impl DevelopEngine {
             active: None,
             hist_buf,
             hist_read,
+            hist_linear_u_buf,
             dng_optics: None,
             lut_resolver: None,
+            is_raw: false,
+            as_shot_wb: None,
             compositor,
             retouch_gpu,
             external_masks: None,
@@ -936,6 +950,47 @@ impl DevelopEngine {
             }
             a.stage_caches.invalidate_from_stage3(&mut self.tex_pool);
         }
+    }
+
+    /// Marks whether the currently loaded source is a scene-referred RAW (`true`) or a
+    /// display-referred raster such as JPEG/PNG/HEIC (`false`).
+    ///
+    /// When `is_raw` is `true`, normalized recipes (`recipe.base == None`) default to
+    /// `BaseToneCurve::Auto` and `highlight_recovery = true`, and switching to
+    /// `BaseToneCurve::Linear` or `highlight_recovery = false` genuinely updates the output.
+    pub fn set_is_raw(&mut self, is_raw: bool) {
+        if self.is_raw != is_raw {
+            self.is_raw = is_raw;
+            if let Some(a) = self.active.as_mut() {
+                if let Some(prev) = a.extended_cache.take() {
+                    self.tex_pool.release(prev.texture);
+                }
+                a.stage_caches.clear_into_pool(&mut self.tex_pool);
+            }
+        }
+    }
+
+    pub fn is_raw(&self) -> bool {
+        self.is_raw
+    }
+
+    /// Sets the source asset's as-shot white balance `(kelvin, tint)` baseline so
+    /// `recipe.white_balance` adapts smoothly relative to `as_shot` instead of jumping
+    /// relative to hardcoded `6500 K`. Pass `None` for the `6500 K / 0` neutral baseline.
+    pub fn set_as_shot_wb(&mut self, wb: Option<(f64, f64)>) {
+        if self.as_shot_wb != wb {
+            self.as_shot_wb = wb;
+            if let Some(a) = self.active.as_mut() {
+                if let Some(prev) = a.extended_cache.take() {
+                    self.tex_pool.release(prev.texture);
+                }
+                a.stage_caches.clear_into_pool(&mut self.tex_pool);
+            }
+        }
+    }
+
+    pub fn as_shot_wb(&self) -> Option<(f64, f64)> {
+        self.as_shot_wb
     }
 
     /// Attaches externally computed AI (`Subject`, `People`, `Select`) and Portrait (`Face`) R8 masks.
@@ -2526,8 +2581,8 @@ impl DevelopEngine {
     fn run_extended_gpu(&mut self, recipe: &EditRecipe) -> Option<(wgpu::Texture, u32, u32)> {
         let norm = recipe.normalized();
         let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
-        let flags = StageFlags::from_recipe(recipe, has_dng);
-        let plan = DevelopPlan::from_recipe(recipe);
+        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw);
+        let plan = DevelopPlan::from_recipe_with_source(recipe, self.is_raw, self.as_shot_wb);
 
         let (src_w, src_h, orientation) = {
             let loaded = self.active.as_ref()?;
@@ -2538,7 +2593,7 @@ impl DevelopEngine {
         let allow_fine_caches = px_count <= 25_000_000;
         let allow_mid_caches = px_count <= 50_000_000;
 
-        let vendor_lens = norm.base.is_none_or(|b| b.vendor_lens_correction);
+        let (_, _, _, vendor_lens) = effective_base_characteristics(recipe, self.is_raw);
         let lens_uniforms = if flags.has_pre_lens {
             let lu = OpticsUniforms::for_lens(src_w, src_h, norm.lens.as_ref(), self.dng_optics.as_ref(), vendor_lens);
             lu.is_lens_active().then_some(lu)
@@ -2551,12 +2606,13 @@ impl DevelopEngine {
         let has_any_pre_core = has_pre_lens_active || has_stage2a_active || has_stage2b_active;
 
         let core_u = plan.uniforms_for_extended_core(flags);
-        let stage3 = Stage3Plan::from_recipe(
+        let stage3 = Stage3Plan::from_recipe_with_source(
             recipe,
             self.lut_resolver.as_deref(),
             flags.stage3_handles_tone_lut(),
             flags.stage3_handles_bw(),
             flags.has_extended_finish,
+            self.is_raw,
         );
 
         let s1_key = self.hash_stage1_lens(src_w, src_h, has_pre_lens_active, lens_uniforms.as_ref());
@@ -2871,7 +2927,29 @@ impl DevelopEngine {
             cur = WorkingTex::Owned(next);
         }
 
-        // 4b. Global 3-Band Skin Smoothing + Unlimited-Layer Compositor (pre-geometry space).
+        // 4b. Global 3-Band Skin Smoothing + Unlimited-Layer Compositor (upright EXIF-oriented space).
+        let mut remaining_orientation = orientation;
+        if remaining_orientation != 1
+            && (flags.has_compositor_layers || self.mask_overlay.active_layer_index.is_some())
+        {
+            let (gu, out_w, out_h) = OpticsUniforms::for_geometry(cur_w, cur_h, remaining_orientation, None, None);
+            let next = self.tex_pool.acquire(
+                &self.device,
+                "ext pre-layer orient",
+                (out_w, out_h),
+                wgpu::TextureFormat::Rgba16Float,
+            );
+            let sv = self.working_view(&cur)?;
+            let dv = view_of(&next);
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.encode_optics_geom_f16(&mut enc, &sv, &dv, out_w, out_h, &gu);
+            self.queue.submit([enc.finish()]);
+            self.release_working(cur);
+            cur = WorkingTex::Owned(next);
+            cur_w = out_w;
+            cur_h = out_h;
+            remaining_orientation = 1;
+        }
         if flags.has_smoothing
             && let Some(sm) = norm.smoothing
         {
@@ -2968,12 +3046,12 @@ impl DevelopEngine {
             cur = WorkingTex::Owned(next);
         }
 
-        // 6. Stage 1 Geometry & EXIF Orientation.
-        if flags.has_geometry || orientation != 1 {
+        // 6. Stage 1 Geometry & remaining EXIF Orientation.
+        if flags.has_geometry || remaining_orientation != 1 {
             let (gu, out_w, out_h) = OpticsUniforms::for_geometry(
                 cur_w,
                 cur_h,
-                orientation,
+                remaining_orientation,
                 norm.geometry.as_ref(),
                 norm.keystone.as_ref(),
             );
@@ -3055,6 +3133,45 @@ impl DevelopEngine {
         Some((final_tex, cur_w, cur_h))
     }
 
+    fn extended_recipe_hash(&self, recipe: &EditRecipe) -> String {
+        let wb_key = self.as_shot_wb.map(|(k, t)| (k.to_bits(), t.to_bits()));
+        format!(
+            "{}:{}:{:?}:{:?}:{:?}",
+            recipe.content_hash(),
+            u8::from(self.is_raw),
+            wb_key,
+            self.mask_overlay.active_layer_index,
+            self.mask_overlay.color.map(f32::to_bits),
+        )
+    }
+
+    fn ensure_extended_cache(&mut self, recipe: &EditRecipe) -> bool {
+        let recipe_hash = self.extended_recipe_hash(recipe);
+        let need_rebuild = self
+            .active
+            .as_ref()
+            .and_then(|a| a.extended_cache.as_ref())
+            .is_none_or(|c| c.recipe_hash != recipe_hash);
+        if need_rebuild {
+            // Recycle the previous output texture into the pool BEFORE running `run_extended_gpu`
+            // so slider drags ping-pong with ZERO new texture allocations!
+            if let Some(prev) = self.active.as_mut().and_then(|a| a.extended_cache.take()) {
+                self.tex_pool.release(prev.texture);
+            }
+            if let Some((tex, ow, oh)) = self.run_extended_gpu(recipe)
+                && let Some(loaded) = self.active.as_mut()
+            {
+                loaded.extended_cache = Some(ExtendedCache {
+                    recipe_hash,
+                    out_size: (ow, oh),
+                    texture: tex,
+                    view_binds: Vec::new(),
+                });
+            }
+        }
+        need_rebuild
+    }
+
     /// Prepares GPU compute stages and uniforms for rendering the active image into
     /// a `format` render pass of `viewport_px`. Submits any needed compute passes.
     pub fn prepare_view(
@@ -3069,38 +3186,11 @@ impl DevelopEngine {
             return PrepareStats::default();
         };
         let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
-        let flags = StageFlags::from_recipe(recipe, has_dng);
+        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw);
         let pipe_idx = self.ensure_view_pipeline(format);
 
         if flags.uses_extended_pipeline() || self.mask_overlay.active_layer_index.is_some() {
-            let recipe_hash = format!(
-                "{}:{:?}:{:?}",
-                recipe.content_hash(),
-                self.mask_overlay.active_layer_index,
-                self.mask_overlay.color.map(f32::to_bits)
-            );
-            let need_rebuild = self
-                .active
-                .as_ref()
-                .and_then(|a| a.extended_cache.as_ref())
-                .is_none_or(|c| c.recipe_hash != recipe_hash);
-            if need_rebuild {
-                // Recycle the previous output texture into the pool BEFORE running `run_extended_gpu`
-                // so slider drags ping-pong with ZERO new texture allocations!
-                if let Some(prev) = self.active.as_mut().and_then(|a| a.extended_cache.take()) {
-                    self.tex_pool.release(prev.texture);
-                }
-                if let Some((tex, ow, oh)) = self.run_extended_gpu(recipe)
-                    && let Some(loaded) = self.active.as_mut()
-                {
-                    loaded.extended_cache = Some(ExtendedCache {
-                        recipe_hash,
-                        out_size: (ow, oh),
-                        texture: tex,
-                        view_binds: Vec::new(),
-                    });
-                }
-            }
+            let need_rebuild = self.ensure_extended_cache(recipe);
             let loaded = self.active.as_mut().expect("active checked");
             loaded.use_extended_view = true;
             if let Some(ext) = loaded.extended_cache.as_mut() {
@@ -3150,7 +3240,7 @@ impl DevelopEngine {
             };
         }
 
-        let plan = DevelopPlan::from_recipe(recipe);
+        let plan = DevelopPlan::from_recipe_with_source(recipe, self.is_raw, self.as_shot_wb);
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("develop prepare"),
@@ -3236,52 +3326,95 @@ impl DevelopEngine {
     }
 
     /// Computes a 256-bin R/G/B/Luma histogram on the GPU over the proxy level
-    /// (workgroup-privatised atomics; reads back only 4 KiB).
+    /// (or over the post-Stage-1..7 `extended_cache` texture when Stage 1–6 tools are active;
+    /// workgroup-privatised atomics; reads back only 4 KiB).
     pub fn compute_histogram(&mut self, recipe: &EditRecipe) -> Option<Histogram> {
         let _ = self.active.as_ref()?;
-        let plan = DevelopPlan::from_recipe(recipe);
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("develop histogram"),
-        });
-        self.update_stages(&mut enc, &plan, MomentsQuality::Full);
-        enc.clear_buffer(&self.hist_buf, 0, None);
+        let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
+        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw);
 
-        let loaded = self.active.as_ref().expect("active checked");
-        let (pw, ph) = loaded.guided.proxy_size;
-        let mut u = plan.uniforms;
-        u.sizes = [loaded.width as f32, loaded.height as f32, pw as f32, ph as f32];
-        self.queue.write_buffer(&self.uniforms_buf, 0, bytemuck::bytes_of(&u));
+        if flags.uses_extended_pipeline() || self.mask_overlay.active_layer_index.is_some() {
+            self.ensure_extended_cache(recipe);
+            let loaded = self.active.as_ref()?;
+            let ext = loaded.extended_cache.as_ref()?;
+            let (ew, eh) = ext.out_size;
+            let hist_level = choose_proxy_level(ew, eh);
+            let stride = 1u32 << hist_level;
+            let (sw, sh) = (ew.div_ceil(stride).max(1), eh.div_ceil(stride).max(1));
+            let cfg: [u32; 4] = [stride, sw, sh, 0];
+            self.queue.write_buffer(&self.hist_linear_u_buf, 0, bytemuck::bytes_of(&cfg));
 
-        let proxy_v = loaded.source.create_view(&wgpu::TextureViewDescriptor {
-            base_mip_level: loaded.guided.proxy_level,
-            mip_level_count: Some(1),
-            ..Default::default()
-        });
-        let ab_v = view_of(&loaded.guided.textures[2]);
-        let llap_v = view_of(&loaded.llap.collapse_pyr[0]);
-        let bg = bind(
-            &self.device,
-            &self.pipes.histogram.get_bind_group_layout(0),
-            &[
-                (0, self.uniforms_buf.as_entire_binding()),
-                (1, wgpu::BindingResource::TextureView(&proxy_v)),
-                (2, wgpu::BindingResource::TextureView(&ab_v)),
-                (3, wgpu::BindingResource::TextureView(&llap_v)),
-                (4, self.hist_buf.as_entire_binding()),
-            ],
-        );
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("develop histogram"),
-                timestamp_writes: None,
+            let ext_v = view_of(&ext.texture);
+            let bg = bind(
+                &self.device,
+                &self.pipes.histogram_linear.get_bind_group_layout(0),
+                &[
+                    (1, wgpu::BindingResource::TextureView(&ext_v)),
+                    (4, self.hist_buf.as_entire_binding()),
+                    (5, self.hist_linear_u_buf.as_entire_binding()),
+                ],
+            );
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("develop histogram linear"),
             });
-            pass.set_pipeline(&self.pipes.histogram);
-            pass.set_bind_group(0, &bg, &[]);
-            let (gx, gy) = groups(pw, ph);
-            pass.dispatch_workgroups(gx, gy, 1);
+            enc.clear_buffer(&self.hist_buf, 0, None);
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("develop histogram linear"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipes.histogram_linear);
+                pass.set_bind_group(0, &bg, &[]);
+                let (gx, gy) = groups(sw, sh);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            enc.copy_buffer_to_buffer(&self.hist_buf, 0, &self.hist_read, 0, 1024 * 4);
+            self.queue.submit([enc.finish()]);
+        } else {
+            let plan = DevelopPlan::from_recipe_with_source(recipe, self.is_raw, self.as_shot_wb);
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("develop histogram"),
+            });
+            self.update_stages(&mut enc, &plan, MomentsQuality::Full);
+            enc.clear_buffer(&self.hist_buf, 0, None);
+
+            let loaded = self.active.as_ref().expect("active checked");
+            let (pw, ph) = loaded.guided.proxy_size;
+            let mut u = plan.uniforms;
+            u.sizes = [loaded.width as f32, loaded.height as f32, pw as f32, ph as f32];
+            self.queue.write_buffer(&self.uniforms_buf, 0, bytemuck::bytes_of(&u));
+
+            let proxy_v = loaded.source.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: loaded.guided.proxy_level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            let ab_v = view_of(&loaded.guided.textures[2]);
+            let llap_v = view_of(&loaded.llap.collapse_pyr[0]);
+            let bg = bind(
+                &self.device,
+                &self.pipes.histogram.get_bind_group_layout(0),
+                &[
+                    (0, self.uniforms_buf.as_entire_binding()),
+                    (1, wgpu::BindingResource::TextureView(&proxy_v)),
+                    (2, wgpu::BindingResource::TextureView(&ab_v)),
+                    (3, wgpu::BindingResource::TextureView(&llap_v)),
+                    (4, self.hist_buf.as_entire_binding()),
+                ],
+            );
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("develop histogram"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipes.histogram);
+                pass.set_bind_group(0, &bg, &[]);
+                let (gx, gy) = groups(pw, ph);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            enc.copy_buffer_to_buffer(&self.hist_buf, 0, &self.hist_read, 0, 1024 * 4);
+            self.queue.submit([enc.finish()]);
         }
-        enc.copy_buffer_to_buffer(&self.hist_buf, 0, &self.hist_read, 0, 1024 * 4);
-        self.queue.submit([enc.finish()]);
 
         let slice = self.hist_read.slice(..);
         slice.map_async(wgpu::MapMode::Read, |r| r.expect("map hist"));
@@ -3306,7 +3439,7 @@ impl DevelopEngine {
         let started = Instant::now();
 
         let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
-        let flags = StageFlags::from_recipe(recipe, has_dng);
+        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw);
         if flags.uses_extended_pipeline() {
             let (tex, out_w, out_h) = self.run_extended_gpu(recipe)?;
             let pixels = self.readback_texture_rgba_f32(&tex, out_w, out_h)?;
@@ -3316,7 +3449,7 @@ impl DevelopEngine {
             return Some((out, ExportStats { tiles, tile_size: TILE_SIZE, wall_ms: started.elapsed().as_secs_f64() * 1000.0 }));
         }
 
-        let plan = DevelopPlan::from_recipe(recipe);
+        let plan = DevelopPlan::from_recipe_with_source(recipe, self.is_raw, self.as_shot_wb);
 
         {
             let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3432,7 +3565,7 @@ impl DevelopEngine {
     /// tiles (e.g. 2048² for throughput benchmarks without readback overhead).
     pub fn benchmark_tiled_apply(&mut self, recipe: &EditRecipe, tile_size: u32) -> Option<ExportStats> {
         let (width, height) = self.image_size()?;
-        let plan = DevelopPlan::from_recipe(recipe);
+        let plan = DevelopPlan::from_recipe_with_source(recipe, self.is_raw, self.as_shot_wb);
         {
             let mut enc = self.device.create_command_encoder(&Default::default());
             self.update_stages(&mut enc, &plan, MomentsQuality::Full);

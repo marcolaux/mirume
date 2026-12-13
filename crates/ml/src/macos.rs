@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 
 use half::f16;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{AnyThread, ClassType, msg_send};
 use objc2_core_foundation::{CFData, CFRetained};
 use objc2_core_graphics::{
@@ -29,8 +29,8 @@ use objc2_vision::{
     VNElementType, VNFaceLandmarkRegion2D, VNGenerateForegroundInstanceMaskRequest,
     VNGenerateImageFeaturePrintRequest, VNGenerateImageFeaturePrintRequestRevision2,
     VNGeneratePersonSegmentationRequest, VNGeneratePersonSegmentationRequestQualityLevel,
-    VNImageOption, VNImageRequestHandler, VNRequest, VNRequestFaceLandmarksConstellation,
-    VNRequestRevisionProviding,
+    VNImageOption, VNImageRequestHandler, VNInstanceMaskObservation, VNRequest,
+    VNRequestFaceLandmarksConstellation, VNRequestRevisionProviding,
 };
 
 use crate::error::{MlError, MlResult};
@@ -47,8 +47,8 @@ use crate::types::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PersonSegmentationQuality {
     Fast,
-    #[default]
     Balanced,
+    #[default]
     Accurate,
 }
 
@@ -73,7 +73,7 @@ pub struct MacVisionProvider {
 
 impl MacVisionProvider {
     pub const fn new() -> Self {
-        Self { person_quality: PersonSegmentationQuality::Balanced }
+        Self { person_quality: PersonSegmentationQuality::Accurate }
     }
 
     pub const fn with_person_quality(person_quality: PersonSegmentationQuality) -> Self {
@@ -265,6 +265,44 @@ fn collect_index_set(set: &NSIndexSet) -> Vec<usize> {
     out
 }
 
+/// Dynamically probes `VNGeneratePersonInstanceMaskRequest` (macOS 15+) via the
+/// Objective-C runtime and returns either the combined all-people mask or individual
+/// per-person masks when available and non-empty.
+fn try_person_instance_observation(
+    handler: &VNImageRequestHandler,
+) -> Option<Retained<VNInstanceMaskObservation>> {
+    let cls = AnyClass::get(c"VNGeneratePersonInstanceMaskRequest")?;
+    // SAFETY: `cls` is `VNGeneratePersonInstanceMaskRequest`, a subclass of `VNRequest`
+    // supporting standard `+new` initialization.
+    let request: Retained<VNRequest> = unsafe { msg_send![cls, new] };
+    let requests = NSArray::from_slice(&[&*request]);
+    handler.performRequests_error(&requests).ok()?;
+    // SAFETY: `results` on `VNGeneratePersonInstanceMaskRequest` returns
+    // `NSArray<VNInstanceMaskObservation>*` after `performRequests_error` succeeds.
+    let results: Option<Retained<NSArray<VNInstanceMaskObservation>>> =
+        unsafe { msg_send![&request, results] };
+    results?.firstObject()
+}
+
+fn mask_iou_high(a: &R8Mask, b: &R8Mask) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.is_empty() {
+        return false;
+    }
+    let mut inter = 0usize;
+    let mut union = 0usize;
+    for (&pa, &pb) in a.pixels.iter().zip(b.pixels.iter()) {
+        let ha = pa >= 96;
+        let hb = pb >= 96;
+        if ha && hb {
+            inter += 1;
+        }
+        if ha || hb {
+            union += 1;
+        }
+    }
+    union > 0 && (inter as f32 / union as f32) >= 0.88
+}
+
 fn extract_landmark_region(
     region: Option<&VNFaceLandmarkRegion2D>,
     face_bbox_vision: [f32; 4],
@@ -338,6 +376,32 @@ impl SegmentationProvider for MacVisionProvider {
             let cg_image = cg_image_from_rgba8(img)?;
             let handler = new_request_handler(&cg_image);
 
+            // On macOS 15+, prefer `VNGeneratePersonInstanceMaskRequest` for sharp
+            // instance-level person mattes; fall back to `.Accurate` person segmentation
+            // if the class is unavailable or returns no person instances.
+            if let Some(obs) = try_person_instance_observation(&handler) {
+                // SAFETY: `allInstances` returns a retained `NSIndexSet` on `obs`.
+                let all_instances = unsafe { obs.allInstances() };
+                if all_instances.count() > 0 {
+                    let pb_res = unsafe {
+                        obs.generateScaledMaskForImageForInstances_fromRequestHandler_error(
+                            &all_instances,
+                            &handler,
+                        )
+                    }
+                    .or_else(|_| {
+                        // SAFETY: `all_instances` is valid for `obs`.
+                        unsafe { obs.generateMaskForInstances_error(&all_instances) }
+                    });
+                    if let Ok(pb) = pb_res
+                        && let Ok(mask) = r8_mask_from_pixel_buffer(&pb)
+                        && !mask.is_empty()
+                    {
+                        return Ok(mask);
+                    }
+                }
+            }
+
             // SAFETY: Standard Objective-C constructor and property setters on `VNGeneratePersonSegmentationRequest`.
             let request = unsafe {
                 let req = VNGeneratePersonSegmentationRequest::new();
@@ -380,43 +444,68 @@ impl SegmentationProvider for MacVisionProvider {
                 .performRequests_error(&requests)
                 .map_err(|e| MlError::Vision(format!("instance segmentation failed: {}", ns_error_string(&e))))?;
 
+            let mut per_instance: Vec<(u32, R8Mask)> = Vec::new();
+            let mut next_id = 1u32;
+
             // SAFETY: `results` is populated after `performRequests_error`.
-            let Some(results) = (unsafe { request.results() }) else {
-                return Ok(InstanceSegmentation::empty(img.width, img.height));
-            };
-            let Some(obs) = results.firstObject() else {
-                return Ok(InstanceSegmentation::empty(img.width, img.height));
-            };
-
-            // SAFETY: `allInstances` returns a valid `NSIndexSet`.
-            let all_instances = unsafe { obs.allInstances() };
-            let ids = collect_index_set(&all_instances);
-            if ids.is_empty() {
-                return Ok(InstanceSegmentation::empty(img.width, img.height));
-            }
-
-            let mut per_instance = Vec::with_capacity(ids.len());
-            for inst_id in ids {
-                let single = NSIndexSet::indexSetWithIndex(inst_id);
-                // SAFETY: `single` contains a valid instance index reported by `allInstances`.
-                let pb_res = unsafe {
-                    obs.generateScaledMaskForImageForInstances_fromRequestHandler_error(
-                        &single,
-                        &handler,
-                    )
-                }
-                .or_else(|_| {
-                    // SAFETY: fallback to native resolution mask for this instance index.
-                    unsafe { obs.generateMaskForInstances_error(&single) }
-                });
-                if let Ok(pb) = pb_res
-                    && let Ok(mask) = r8_mask_from_pixel_buffer(&pb)
-                {
-                    let id_u32 = u32::try_from(inst_id).unwrap_or(u32::MAX);
-                    per_instance.push((id_u32, mask));
+            if let Some(results) = unsafe { request.results() }
+                && let Some(obs) = results.firstObject()
+            {
+                // SAFETY: `allInstances` returns a valid `NSIndexSet`.
+                let all_instances = unsafe { obs.allInstances() };
+                for inst_id in collect_index_set(&all_instances) {
+                    let single = NSIndexSet::indexSetWithIndex(inst_id);
+                    // SAFETY: `single` contains a valid instance index reported by `allInstances`.
+                    let pb_res = unsafe {
+                        obs.generateScaledMaskForImageForInstances_fromRequestHandler_error(
+                            &single,
+                            &handler,
+                        )
+                    }
+                    .or_else(|_| {
+                        // SAFETY: fallback to native resolution mask for this instance index.
+                        unsafe { obs.generateMaskForInstances_error(&single) }
+                    });
+                    if let Ok(pb) = pb_res
+                        && let Ok(mask) = r8_mask_from_pixel_buffer(&pb)
+                    {
+                        let id_u32 = u32::try_from(inst_id).unwrap_or(next_id);
+                        next_id = next_id.max(id_u32.saturating_add(1));
+                        per_instance.push((id_u32, mask));
+                    }
                 }
             }
 
+            // Augment with per-person instances from `VNGeneratePersonInstanceMaskRequest`
+            // on macOS 15+ when distinct person sub-instances are present (e.g. separating
+            // two people grouped together by general foreground segmentation).
+            if let Some(p_obs) = try_person_instance_observation(&handler) {
+                // SAFETY: `allInstances` returns a valid `NSIndexSet` on `p_obs`.
+                let p_all = unsafe { p_obs.allInstances() };
+                for p_inst in collect_index_set(&p_all) {
+                    let single = NSIndexSet::indexSetWithIndex(p_inst);
+                    let pb_res = unsafe {
+                        p_obs.generateScaledMaskForImageForInstances_fromRequestHandler_error(
+                            &single,
+                            &handler,
+                        )
+                    }
+                    .or_else(|_| unsafe { p_obs.generateMaskForInstances_error(&single) });
+                    if let Ok(pb) = pb_res
+                        && let Ok(mask) = r8_mask_from_pixel_buffer(&pb)
+                        && !mask.is_empty()
+                        && !per_instance.iter().any(|(_, existing)| mask_iou_high(existing, &mask))
+                    {
+                        let id = next_id;
+                        next_id = next_id.saturating_add(1);
+                        per_instance.push((id, mask));
+                    }
+                }
+            }
+
+            if per_instance.is_empty() {
+                return Ok(InstanceSegmentation::empty(img.width, img.height));
+            }
             Ok(InstanceSegmentation::from_masks(img.width, img.height, per_instance))
         })
     }
@@ -429,10 +518,22 @@ impl SegmentationProvider for MacVisionProvider {
         bbox: Option<[f32; 4]>,
     ) -> MlResult<R8Mask> {
         img.validate()?;
-        if let Ok(instances) = self.segment_instances(img)
-            && let Some(mask) = instances.select_with_prompts(positive_pts, negative_pts, bbox)
-        {
-            return Ok(mask);
+        if let Ok(instances) = self.segment_instances(img) {
+            if let Some(mask) = instances.select_with_prompts(positive_pts, negative_pts, bbox) {
+                return Ok(mask);
+            }
+            // If both positive and negative points fell inside the same single undivided
+            // foreground instance, refine within that foreground mask via perceptual affinity.
+            if !positive_pts.is_empty() && !negative_pts.is_empty() && !instances.instances.is_empty() {
+                let pos_only = instances.select_with_prompts(positive_pts, &[], bbox);
+                if let Some(fg_mask) = pos_only {
+                    let refined = salient_region_fallback(img, positive_pts, negative_pts, bbox)?;
+                    let clipped = fg_mask.intersect(&refined);
+                    if !clipped.is_empty() {
+                        return Ok(clipped);
+                    }
+                }
+            }
         }
         // Salient-region fallback when no foreground instance contains the click points.
         salient_region_fallback(img, positive_pts, negative_pts, bbox)

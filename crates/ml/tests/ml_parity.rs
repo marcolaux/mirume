@@ -237,6 +237,87 @@ fn instance_segmentation_positive_negative_and_bbox_selection() {
         .expect("right remains inside bbox");
     assert!(box_minus_left.sample_normalized(0.75, 0.50) > 0.9);
     assert!(box_minus_left.sample_normalized(0.25, 0.50) < 0.05);
+
+    // Overlapping/hierarchical instances (outer composite [10..90] + inner sub-instance [60..90]):
+    // positive click on left half of outer composite + negative click on inner sub-instance
+    // must pixel-wise subtract the inner sub-instance from the composite mask!
+    let mut outer = R8Mask::empty(w, h);
+    for y in 20..80 {
+        for x in 10..90 {
+            outer.pixels[(y * w + x) as usize] = 255;
+        }
+    }
+    let hier = InstanceSegmentation::from_masks(w, h, vec![(1, outer), (2, m2)]);
+    let carved = hier
+        .select_with_prompts(&[[0.25, 0.50]], &[[0.75, 0.50]], None)
+        .expect("carved outer minus inner");
+    assert!(carved.sample_normalized(0.25, 0.50) > 0.9, "positive region kept");
+    assert!(carved.sample_normalized(0.75, 0.50) < 0.05, "negative sub-instance subtracted");
+}
+
+#[test]
+fn oklab_salient_region_fallback_soft_sky_negative_exclusion_and_bbox_seed_sampling() {
+    use mirume_ml::salient_region_fallback;
+
+    // 1) Smooth sky gradient over dark green foliage: clicking sky selects sky with soft edges,
+    //    rejects foliage, and honors negative exclusion points.
+    let (w, h) = (128u32, 128u32);
+    let mut sky_scene = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let rgba = if y < 68 {
+                let t = y as f32 / 68.0;
+                [
+                    (92.0 + 36.0 * t) as u8,
+                    (158.0 + 30.0 * t) as u8,
+                    (232.0 + 14.0 * t) as u8,
+                    255,
+                ]
+            } else {
+                [36, 74, 42, 255]
+            };
+            sky_scene[idx..idx + 4].copy_from_slice(&rgba);
+        }
+    }
+    let sky_img = Rgba8Image::new(w, h, sky_scene).expect("sky scene");
+    let sky_mask = salient_region_fallback(&sky_img.as_view(), &[[0.25, 0.25]], &[], None)
+        .expect("sky fallback");
+    assert!(sky_mask.sample_normalized(0.25, 0.25) > 0.9, "clicked sky selected");
+    assert!(sky_mask.sample_normalized(0.75, 0.30) > 0.5, "gradient sky across horizon selected");
+    assert!(sky_mask.sample_normalized(0.50, 0.80) < 0.05, "green foliage rejected");
+    // Must produce smooth feathered values (not just hard 0/255 binary pixels).
+    assert!(
+        sky_mask.pixels.iter().any(|&p| (8..=247).contains(&p)),
+        "expected soft feathered intermediate alpha values"
+    );
+
+    // Adding a negative point on the right sky carves out the right half while keeping the left half.
+    let sky_minus_right =
+        salient_region_fallback(&sky_img.as_view(), &[[0.20, 0.25]], &[[0.82, 0.25]], None)
+            .expect("sky with negative point");
+    assert!(sky_minus_right.sample_normalized(0.20, 0.25) > 0.85);
+    assert!(sky_minus_right.sample_normalized(0.82, 0.25) < 0.15);
+
+    // 2) `bbox` WITHOUT `positive_pts` around the left red circle in `synthetic_two_object_scene`:
+    //    must sample center as positive seeds and outside border as negative seeds, selecting the
+    //    red circle rather than returning a solid white rectangle!
+    let two_obj = synthetic_two_object_scene(128, 128);
+    let bbox = [0.10, 0.30, 0.36, 0.40];
+    let bbox_mask = salient_region_fallback(&two_obj.as_view(), &[], &[], Some(bbox))
+        .expect("bbox-only salient fallback");
+    assert!(
+        bbox_mask.sample_normalized(0.28, 0.50) > 0.85,
+        "red circle center inside bbox must be selected"
+    );
+    assert!(
+        bbox_mask.sample_normalized(0.12, 0.32) < 0.15,
+        "dark background corner inside bbox must be excluded (not a solid white rectangle)"
+    );
+    assert!(
+        bbox_mask.sample_normalized(0.72, 0.50) == 0.0,
+        "pixels outside bbox must remain zero"
+    );
 }
 
 // ---- 2. Vision bottom-left -> top-left transform & forehead oval completion ------
@@ -599,9 +680,11 @@ fn deterministic_mock_vision_end_to_end() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_vision_provider_live_smoke() {
-    use mirume_ml::MacVisionProvider;
+    use mirume_ml::{MacVisionProvider, PersonSegmentationQuality};
 
+    assert_eq!(PersonSegmentationQuality::default(), PersonSegmentationQuality::Accurate);
     let provider = MacVisionProvider::new();
+    assert_eq!(provider.person_quality, PersonSegmentationQuality::Accurate);
     let portrait = synthetic_portrait_scene(256, 256);
     let two_obj = synthetic_two_object_scene(256, 256);
     let pview = portrait.as_view();

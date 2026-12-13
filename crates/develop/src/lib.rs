@@ -37,17 +37,21 @@ pub mod tiles;
 
 pub use cpu::{
     Histogram, MomentsQuality, choose_proxy_level, compute_histogram_cpu, generate_synthetic_target,
-    render_cpu, render_cpu_tiled,
+    render_cpu, render_cpu_tiled, render_cpu_tiled_with_context,
 };
 pub use crs_import::{
     CrsValues, DevelopState, XmpValue, canonical_crs, crs_hash, crs_values_from_recipe, develop_state,
     extract_crs_settings, hsl_hue_from_oklch, oklch_hue_from_hsl, recipe_from_crs,
 };
-pub use export::{ExportError, ExportFormat, ExportOptions, ExportOutcome, export_tiled_image};
+pub use export::{
+    ExportDevelopContext, ExportError, ExportFormat, ExportOptions, ExportOutcome,
+    develop_upright_tiles, develop_upright_tiles_with_context, export_tiled_image,
+    export_tiled_image_with_context,
+};
 pub use gpu::{DevelopEngine, DevelopPipelines, DevelopView, ExportStats, PrepareStats};
 pub use params::{
     DevelopPlan, DevelopUniforms, GpuLayer, GuidedUniforms, LaplacianUniforms, apply_levels_channel, bake_curve_lut,
-    bake_tone_lut, wb_multipliers,
+    bake_tone_lut, effective_base_characteristics, wb_multipliers, wb_multipliers_relative,
 };
 pub use recipe::{
     AdaptiveTone, AiSelection, BaseCharacteristics, BaseToneCurve, BlackAndWhite, BrushPressure, BrushStroke,

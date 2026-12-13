@@ -351,6 +351,23 @@ impl Library {
         })
     }
 
+    /// Records a newly probed volume ID for a root whose `volume_id` was previously empty.
+    pub fn record_root_volume(&self, root_key: i64, volume: &mirume_fsio::Volume) -> Result<()> {
+        self.write(|tx| {
+            let t = now();
+            tx.execute(
+                "INSERT INTO volume (id, mount_point, name, is_local, supports_persistent_ids, first_seen_at, last_seen_at)
+                 VALUES (?1, ?2, NULL, ?3, 0, ?4, ?4)
+                 ON CONFLICT(id) DO UPDATE SET mount_point = excluded.mount_point, is_local = excluded.is_local,
+                   last_seen_at = excluded.last_seen_at",
+                params![volume.id, volume.mount_point.to_string_lossy(), volume.is_local, t],
+            )?;
+            tx.execute("UPDATE root SET volume_id = ?2 WHERE key = ?1", params![root_key, volume.id])?;
+            tx.execute("UPDATE file SET volume_id = ?2 WHERE root_key = ?1", params![root_key, volume.id])?;
+            Ok(())
+        })
+    }
+
     // ---- Scanning ----
 
     /// What the library already knows about a root, keyed by relative path:
@@ -598,7 +615,13 @@ impl Library {
         self.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT a.key, a.id, a.name, a.parent_key, a.created_at,
-                        (SELECT count(*) FROM album_member m WHERE m.album_key = a.key)
+                        (SELECT count(*)
+                         FROM album_member m
+                         JOIN file f ON f.key = m.file_key
+                         LEFT JOIN file_bin b ON b.file_key = f.key
+                         WHERE m.album_key = a.key
+                           AND f.missing_since IS NULL
+                           AND b.file_key IS NULL)
                  FROM album a ORDER BY a.name COLLATE NOCASE, a.key",
             )?;
             let rows = st
@@ -831,6 +854,58 @@ impl Library {
         })
     }
 
+    pub fn set_virtual_copy_rating(&self, id: &str, rating: Option<u8>) -> Result<()> {
+        let stars = rating.filter(|&v| v > 0).map(|v| i64::from(v.min(5)));
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE virtual_copy SET stars = ?2, rating_updated_at = ?3 WHERE id = ?1",
+                params![id, stars, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn set_virtual_copy_rejected(&self, id: &str, rejected: bool) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE virtual_copy SET is_rejected = ?2, rating_updated_at = ?3 WHERE id = ?1",
+                params![id, rejected, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn set_virtual_copy_label(&self, id: &str, label: Option<&str>) -> Result<()> {
+        let cleaned = label.map(str::trim).filter(|s| !s.is_empty());
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE virtual_copy SET label = ?2, rating_updated_at = ?3 WHERE id = ?1",
+                params![id, cleaned, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn set_virtual_copy_binned(&self, id: &str, binned: bool) -> Result<()> {
+        let binned_at = binned.then(now);
+        self.write(|tx| {
+            tx.execute("UPDATE virtual_copy SET binned_at = ?2 WHERE id = ?1", params![id, binned_at])?;
+            Ok(())
+        })
+    }
+
+    pub fn set_virtual_copy_note(&self, id: &str, body: Option<&str>) -> Result<()> {
+        let trimmed = body.map(str::trim).filter(|s| !s.is_empty());
+        let note_updated_at = trimmed.map(|_| now());
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE virtual_copy SET note = ?2, note_updated_at = ?3 WHERE id = ?1",
+                params![id, trimmed, note_updated_at],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn edit_snapshots(&self, file_key: i64) -> Result<Vec<EditSnapshotRecord>> {
         self.read(|c| {
             let mut st = c.prepare_cached(
@@ -971,7 +1046,7 @@ impl Library {
         self.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT t.name FROM file_tag ft JOIN tag t ON t.key = ft.tag_key
-                 WHERE ft.file_key = ?1 AND ft.source = 1 ORDER BY t.name COLLATE NOCASE",
+                 WHERE ft.file_key = ?1 AND ft.source IN (0, 1) ORDER BY t.name COLLATE NOCASE",
             )?;
             let rows = st.query_map([file_key], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
             Ok(rows)
@@ -983,8 +1058,13 @@ impl Library {
             let mut st = c.prepare_cached(
                 "SELECT t.name, COUNT(ft.file_key)
                  FROM tag t
-                 JOIN file_tag ft ON ft.tag_key = t.key AND ft.source = 1
+                 JOIN file_tag ft ON ft.tag_key = t.key AND ft.source IN (0, 1)
+                 JOIN file f ON f.key = ft.file_key
+                 LEFT JOIN file_bin b ON b.file_key = f.key
+                 WHERE f.missing_since IS NULL
+                   AND b.file_key IS NULL
                  GROUP BY t.key, t.name
+                 HAVING COUNT(ft.file_key) > 0
                  ORDER BY t.name COLLATE NOCASE",
             )?;
             let rows = st
@@ -1004,7 +1084,7 @@ impl Library {
                 "SELECT ft.file_key
                  FROM file_tag ft
                  JOIN tag t ON t.key = ft.tag_key
-                 WHERE t.name_key = ?1 AND ft.source = 1
+                 WHERE t.name_key = ?1 AND ft.source IN (0, 1)
                  ORDER BY ft.file_key",
             )?;
             let rows = st.query_map([&key], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
@@ -1018,7 +1098,7 @@ impl Library {
                 "SELECT ft.file_key, t.name
                  FROM file_tag ft
                  JOIN tag t ON t.key = ft.tag_key
-                 WHERE ft.source = 1
+                 WHERE ft.source IN (0, 1)
                  ORDER BY ft.file_key, t.name COLLATE NOCASE",
             )?;
             let mut out: HashMap<i64, Vec<String>> = HashMap::new();
@@ -1047,12 +1127,13 @@ impl Library {
                 )?;
                 let tag_key: i64 = tx.query_row("SELECT key FROM tag WHERE name_key = ?1", [&key], |r| r.get(0))?;
                 tx.execute(
-                    "INSERT OR IGNORE INTO file_tag (file_key, tag_key, source, updated_at) VALUES (?1, ?2, 1, ?3)",
+                    "INSERT INTO file_tag (file_key, tag_key, source, updated_at) VALUES (?1, ?2, 1, ?3)
+                     ON CONFLICT(file_key, tag_key) DO UPDATE SET source = 1, updated_at = excluded.updated_at",
                     params![file_key, tag_key, t],
                 )?;
             } else {
                 tx.execute(
-                    "DELETE FROM file_tag WHERE file_key = ?1 AND source = 1
+                    "DELETE FROM file_tag WHERE file_key = ?1
                      AND tag_key IN (SELECT key FROM tag WHERE name_key = ?2)",
                     params![file_key, key],
                 )?;
@@ -1060,6 +1141,125 @@ impl Library {
             }
             Ok(())
         })
+    }
+
+    /// Populates initial rating, rejection, color label, and `dc:subject` tags (`source = 0`)
+    /// extracted read-only from sibling `.xmp` sidecars during scan without overwriting any
+    /// existing user ratings or tags in SQLite.
+    pub fn import_xmp_sidecar_metadata(&self, entries: &[XmpIngestEntry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let t = now();
+            let mut upd_meta = tx.prepare_cached(
+                "UPDATE file_metadata SET external_rating = ?2, external_label = ?3 WHERE file_key = ?1",
+            )?;
+            let mut has_rating = tx.prepare_cached("SELECT 1 FROM rating WHERE file_key = ?1")?;
+            let mut ins_rating = tx.prepare_cached(
+                "INSERT OR IGNORE INTO rating (file_key, stars, is_rejected, label, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut has_tags = tx.prepare_cached("SELECT 1 FROM file_tag WHERE file_key = ?1 LIMIT 1")?;
+            let mut ins_tag = tx.prepare_cached(
+                "INSERT OR IGNORE INTO tag (id, name, name_key, created_at) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut sel_tag = tx.prepare_cached("SELECT key FROM tag WHERE name_key = ?1")?;
+            let mut ins_file_tag = tx.prepare_cached(
+                "INSERT OR IGNORE INTO file_tag (file_key, tag_key, source, updated_at) VALUES (?1, ?2, 0, ?3)",
+            )?;
+
+            for entry in entries {
+                let ext_rating: Option<i64> = if entry.is_rejected {
+                    Some(-1)
+                } else {
+                    entry.stars.map(i64::from)
+                };
+                upd_meta.execute(params![entry.file_key, ext_rating, entry.label])?;
+
+                if (entry.stars.is_some() || entry.is_rejected || entry.label.is_some())
+                    && has_rating.query_row([entry.file_key], |_| Ok(true)).optional()?.is_none()
+                {
+                    let stars = entry.stars.filter(|&s| s > 0).map(|s| i64::from(s.min(5)));
+                    ins_rating.execute(params![entry.file_key, stars, entry.is_rejected, entry.label, t])?;
+                }
+
+                if !entry.keywords.is_empty()
+                    && has_tags.query_row([entry.file_key], |_| Ok(true)).optional()?.is_none()
+                {
+                    for kw in &entry.keywords {
+                        let trimmed = kw.trim();
+                        let name_key = trimmed.to_lowercase();
+                        if name_key.is_empty() {
+                            continue;
+                        }
+                        ins_tag.execute(params![new_id(), trimmed, name_key, t])?;
+                        let tag_key: i64 = sel_tag.query_row([&name_key], |r| r.get(0))?;
+                        ins_file_tag.execute(params![entry.file_key, tag_key, t])?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    // ---- Non-mutating foreign XMP acknowledgement ----
+
+    pub fn dismissed_foreign_xmp_hash(&self, file_key: i64) -> Result<Option<String>> {
+        self.read(|c| {
+            Ok(c.prepare_cached("SELECT crs_hash FROM dismissed_foreign_xmp WHERE file_key = ?1")?
+                .query_row([file_key], |r| r.get(0))
+                .optional()?)
+        })
+    }
+
+    pub fn set_dismissed_foreign_xmp_hash(&self, file_key: i64, crs_hash: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO dismissed_foreign_xmp (file_key, crs_hash, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(file_key) DO UPDATE SET crs_hash = excluded.crs_hash, updated_at = excluded.updated_at",
+                params![file_key, crs_hash, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn clear_dismissed_foreign_xmp_hash(&self, file_key: i64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM dismissed_foreign_xmp WHERE file_key = ?1", [file_key])?;
+            Ok(())
+        })
+    }
+
+    /// Resolves `file.key` for an absolute media path (matching literal or canonical root path).
+    pub fn file_key_for_path(&self, path: &Path) -> Result<Option<i64>> {
+        let roots = self.roots()?;
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        let canon = path.canonicalize().ok();
+        for r in &roots {
+            let root_p = Path::new(&r.path);
+            let rel_opt = path
+                .strip_prefix(root_p)
+                .ok()
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    let rc = root_p.canonicalize().ok()?;
+                    canon.as_ref()?.strip_prefix(&rc).ok().map(Path::to_path_buf)
+                });
+            if let Some(rel_buf) = rel_opt {
+                let rel_str = rel_buf.to_string_lossy().replace('\\', "/");
+                if let Some(fk) = self.read(|c| {
+                    Ok(c.prepare_cached("SELECT key FROM file WHERE root_key = ?1 AND relative_path = ?2")?
+                        .query_row(params![r.key, rel_str], |row| row.get::<_, i64>(0))
+                        .optional()?)
+                })? {
+                    return Ok(Some(fk));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn is_binned(&self, file_key: i64) -> Result<bool> {
@@ -1320,9 +1520,9 @@ impl Library {
             let mut st = c.prepare_cached(
                 "SELECT f.key, f.root_key, f.relative_path, f.kind, f.size, f.modification_date,
                         m.capture_date, m.pixel_width, m.pixel_height, m.orientation,
-                        COALESCE(r.stars, m.external_rating),
-                        COALESCE(r.is_rejected, 0),
-                        COALESCE(r.label, m.external_label),
+                        (CASE WHEN r.file_key IS NOT NULL THEN r.stars WHEN m.external_rating > 0 THEN m.external_rating ELSE NULL END),
+                        (CASE WHEN r.file_key IS NOT NULL THEN COALESCE(r.is_rejected, 0) WHEN m.external_rating = -1 THEN 1 ELSE 0 END),
+                        (CASE WHEN r.file_key IS NOT NULL THEN r.label ELSE m.external_label END),
                         m.camera_make, m.camera_model,
                         (e.file_key IS NOT NULL),
                         (n.file_key IS NOT NULL),
@@ -1342,6 +1542,120 @@ impl Library {
         })
     }
 
+    /// Capture-date-ordered grid projection returning BOTH original present files
+    /// (`copy_id == None`, `copy_number == 0`) AND their virtual copies
+    /// (`copy_id == Some(id)`, `copy_number >= 1`), with `file_metadata` joined
+    /// strictly on validity (`m.source_size = f.size AND m.source_modification_date IS f.modification_date`)
+    /// and ordered by `COALESCE(m.capture_date, f.modification_date) ASC, f.key ASC, copy_number ASC`.
+    pub fn rich_grid_rows(&self) -> Result<Vec<RichGridRow>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT file_key, copy_id, copy_number, root_key, relative_path, kind, size, modification_date,
+                        capture_date, pixel_width, pixel_height, orientation,
+                        stars, is_rejected, label, camera_make, camera_model,
+                        has_edit, has_note, is_binned, duration_seconds
+                 FROM (
+                     SELECT f.key AS file_key,
+                            NULL AS copy_id,
+                            0 AS copy_number,
+                            f.root_key,
+                            f.relative_path,
+                            f.kind,
+                            f.size,
+                            f.modification_date,
+                            m.capture_date,
+                            m.pixel_width,
+                            m.pixel_height,
+                            m.orientation,
+                            (CASE WHEN r.file_key IS NOT NULL THEN r.stars WHEN m.external_rating > 0 THEN m.external_rating ELSE NULL END) AS stars,
+                            (CASE WHEN r.file_key IS NOT NULL THEN COALESCE(r.is_rejected, 0) WHEN m.external_rating = -1 THEN 1 ELSE 0 END) AS is_rejected,
+                            (CASE WHEN r.file_key IS NOT NULL THEN r.label ELSE m.external_label END) AS label,
+                            m.camera_make,
+                            m.camera_model,
+                            (e.file_key IS NOT NULL) AS has_edit,
+                            (n.file_key IS NOT NULL) AS has_note,
+                            (b.file_key IS NOT NULL) AS is_binned,
+                            m.duration_seconds,
+                            COALESCE(m.capture_date, f.modification_date) AS sort_date
+                     FROM file f
+                     LEFT JOIN file_metadata m
+                            ON m.file_key = f.key
+                           AND m.source_size = f.size
+                           AND m.source_modification_date IS f.modification_date
+                     LEFT JOIN rating r ON r.file_key = f.key
+                     LEFT JOIN file_edit e ON e.file_key = f.key
+                     LEFT JOIN file_note n ON n.file_key = f.key
+                     LEFT JOIN file_bin b ON b.file_key = f.key
+                     WHERE f.missing_since IS NULL
+
+                     UNION ALL
+
+                     SELECT f.key AS file_key,
+                            vc.id AS copy_id,
+                            vc.number AS copy_number,
+                            f.root_key,
+                            f.relative_path,
+                            f.kind,
+                            f.size,
+                            f.modification_date,
+                            m.capture_date,
+                            m.pixel_width,
+                            m.pixel_height,
+                            m.orientation,
+                            vc.stars AS stars,
+                            COALESCE(vc.is_rejected, 0) AS is_rejected,
+                            vc.label AS label,
+                            m.camera_make,
+                            m.camera_model,
+                            (vc.edit_recipe IS NOT NULL) AS has_edit,
+                            (vc.note IS NOT NULL AND vc.note <> '') AS has_note,
+                            (vc.binned_at IS NOT NULL) AS is_binned,
+                            m.duration_seconds,
+                            COALESCE(m.capture_date, f.modification_date) AS sort_date
+                     FROM virtual_copy vc
+                     JOIN file f ON f.key = vc.file_key
+                     LEFT JOIN file_metadata m
+                            ON m.file_key = f.key
+                           AND m.source_size = f.size
+                           AND m.source_modification_date IS f.modification_date
+                     WHERE f.missing_since IS NULL
+                 )
+                 ORDER BY sort_date ASC, file_key ASC, copy_number ASC",
+            )?;
+            let rows = st.query_map([], rich_grid_row_from_row)?.collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Returns every `virtual_copy` row for present files joined with `file` and
+    /// valid `file_metadata`, ordered by `COALESCE(m.capture_date, f.modification_date) ASC, f.key ASC, vc.number ASC`.
+    pub fn virtual_copy_grid_rows(&self) -> Result<Vec<VirtualCopyGridRow>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT vc.id, vc.file_key, vc.number, f.root_key, f.relative_path, f.kind, f.size, f.modification_date,
+                        m.capture_date, m.pixel_width, m.pixel_height, m.orientation,
+                        vc.stars, COALESCE(vc.is_rejected, 0), vc.label,
+                        m.camera_make, m.camera_model,
+                        (vc.edit_recipe IS NOT NULL),
+                        (vc.note IS NOT NULL AND vc.note <> ''),
+                        (vc.binned_at IS NOT NULL),
+                        m.duration_seconds
+                 FROM virtual_copy vc
+                 JOIN file f ON f.key = vc.file_key
+                 LEFT JOIN file_metadata m
+                        ON m.file_key = f.key
+                       AND m.source_size = f.size
+                       AND m.source_modification_date IS f.modification_date
+                 WHERE f.missing_since IS NULL
+                 ORDER BY COALESCE(m.capture_date, f.modification_date) ASC, f.key ASC, vc.number ASC",
+            )?;
+            let rows = st
+                .query_map([], virtual_copy_grid_row_from_row)?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
     /// Every missing file (`missing_since IS NOT NULL`), using the same
     /// enriched [`GridRow`] projection as [`Self::grid_rows`].
     pub fn missing_rows(&self) -> Result<Vec<GridRow>> {
@@ -1349,9 +1663,9 @@ impl Library {
             let mut st = c.prepare_cached(
                 "SELECT f.key, f.root_key, f.relative_path, f.kind, f.size, f.modification_date,
                         m.capture_date, m.pixel_width, m.pixel_height, m.orientation,
-                        COALESCE(r.stars, m.external_rating),
-                        COALESCE(r.is_rejected, 0),
-                        COALESCE(r.label, m.external_label),
+                        (CASE WHEN r.file_key IS NOT NULL THEN r.stars WHEN m.external_rating > 0 THEN m.external_rating ELSE NULL END),
+                        (CASE WHEN r.file_key IS NOT NULL THEN COALESCE(r.is_rejected, 0) WHEN m.external_rating = -1 THEN 1 ELSE 0 END),
+                        (CASE WHEN r.file_key IS NOT NULL THEN r.label ELSE m.external_label END),
                         m.camera_make, m.camera_model,
                         (e.file_key IS NOT NULL),
                         (n.file_key IS NOT NULL),
@@ -1521,6 +1835,69 @@ pub struct GridRow {
     pub duration_seconds: Option<f64>,
 }
 
+/// Capture-date-ordered grid row covering both original files (`copy_id == None`)
+/// and virtual copies (`copy_id == Some(id)`, `copy_number >= 1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichGridRow {
+    pub key: i64,
+    pub copy_id: Option<String>,
+    pub copy_number: i64,
+    pub root_key: i64,
+    pub rel: String,
+    pub kind: MediaKind,
+    pub size: u64,
+    pub modified: Option<f64>,
+    pub capture_date: Option<f64>,
+    pub pixel_width: Option<u32>,
+    pub pixel_height: Option<u32>,
+    pub orientation: Option<u16>,
+    pub rating: Option<u8>,
+    pub is_rejected: bool,
+    pub label: Option<String>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub has_edit: bool,
+    pub has_note: bool,
+    pub is_binned: bool,
+    pub duration_seconds: Option<f64>,
+}
+
+/// Enriched grid projection for a [`virtual_copy`] row joined with its parent `file` and `file_metadata`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VirtualCopyGridRow {
+    pub id: String,
+    pub file_key: i64,
+    pub number: i64,
+    pub root_key: i64,
+    pub rel: String,
+    pub kind: MediaKind,
+    pub size: u64,
+    pub modified: Option<f64>,
+    pub capture_date: Option<f64>,
+    pub pixel_width: Option<u32>,
+    pub pixel_height: Option<u32>,
+    pub orientation: Option<u16>,
+    pub stars: Option<u8>,
+    pub is_rejected: bool,
+    pub label: Option<String>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub has_edit: bool,
+    pub has_note: bool,
+    pub is_binned: bool,
+    pub duration_seconds: Option<f64>,
+}
+
+/// Metadata extracted read-only from a sibling `.xmp` sidecar during scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XmpIngestEntry {
+    pub file_key: i64,
+    pub stars: Option<u8>,
+    pub is_rejected: bool,
+    pub label: Option<String>,
+    pub keywords: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub roots: i64,
@@ -1641,6 +2018,62 @@ fn grid_row_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GridRow> {
         has_note: r.get(16)?,
         is_binned: r.get(17)?,
         duration_seconds: r.get(18)?,
+    })
+}
+
+fn rich_grid_row_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RichGridRow> {
+    let kind: String = r.get(5)?;
+    let rating: Option<i64> = r.get(12)?;
+    Ok(RichGridRow {
+        key: r.get(0)?,
+        copy_id: r.get(1)?,
+        copy_number: r.get(2)?,
+        root_key: r.get(3)?,
+        rel: r.get(4)?,
+        kind: kind_from_text(&kind).unwrap_or(MediaKind::Image),
+        size: r.get::<_, i64>(6)? as u64,
+        modified: r.get(7)?,
+        capture_date: r.get(8)?,
+        pixel_width: r.get(9)?,
+        pixel_height: r.get(10)?,
+        orientation: r.get(11)?,
+        rating: rating.and_then(|v| (1..=5).contains(&v).then_some(v as u8)),
+        is_rejected: r.get(13)?,
+        label: r.get(14)?,
+        camera_make: r.get(15)?,
+        camera_model: r.get(16)?,
+        has_edit: r.get(17)?,
+        has_note: r.get(18)?,
+        is_binned: r.get(19)?,
+        duration_seconds: r.get(20)?,
+    })
+}
+
+fn virtual_copy_grid_row_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VirtualCopyGridRow> {
+    let kind: String = r.get(5)?;
+    let stars: Option<i64> = r.get(12)?;
+    Ok(VirtualCopyGridRow {
+        id: r.get(0)?,
+        file_key: r.get(1)?,
+        number: r.get(2)?,
+        root_key: r.get(3)?,
+        rel: r.get(4)?,
+        kind: kind_from_text(&kind).unwrap_or(MediaKind::Image),
+        size: r.get::<_, i64>(6)? as u64,
+        modified: r.get(7)?,
+        capture_date: r.get(8)?,
+        pixel_width: r.get(9)?,
+        pixel_height: r.get(10)?,
+        orientation: r.get(11)?,
+        stars: stars.and_then(|v| (1..=5).contains(&v).then_some(v as u8)),
+        is_rejected: r.get(13)?,
+        label: r.get(14)?,
+        camera_make: r.get(15)?,
+        camera_model: r.get(16)?,
+        has_edit: r.get(17)?,
+        has_note: r.get(18)?,
+        is_binned: r.get(19)?,
+        duration_seconds: r.get(20)?,
     })
 }
 

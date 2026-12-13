@@ -49,12 +49,20 @@ pub struct SmartAlbumSqlCompiler;
 
 impl SmartAlbumSqlCompiler {
     pub fn compile(predicate: &SmartAlbumPredicate, now_secs: f64) -> CompiledSql {
+        let tree = Self::compile_node(predicate, now_secs);
+        CompiledSql {
+            sql: format!("(f.missing_since IS NULL AND f.key NOT IN (SELECT file_key FROM file_bin) AND ({}))", tree.sql),
+            params: tree.params,
+        }
+    }
+
+    fn compile_node(predicate: &SmartAlbumPredicate, now_secs: f64) -> CompiledSql {
         match predicate {
             SmartAlbumPredicate::Group { match_kind, children } => {
                 let mut parts = Vec::new();
                 for child in children {
                     if !child.is_empty() {
-                        parts.push(Self::compile(child, now_secs));
+                        parts.push(Self::compile_node(child, now_secs));
                     }
                 }
                 if parts.is_empty() {
@@ -217,9 +225,14 @@ fn compile_rating(op: SmartAlbumOperator, value: &SmartAlbumValue) -> CompiledSq
 
 fn compile_color_label(op: SmartAlbumOperator, value: &SmartAlbumValue) -> CompiledSql {
     let raw = value.text_value();
-    let normalized = ColorLabel::from_xmp_label(&raw)
-        .map(|c| c.xmp_name().to_lowercase())
-        .unwrap_or_else(|| raw.trim().to_lowercase());
+    let trimmed = raw.trim();
+    let normalized = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        String::new()
+    } else {
+        ColorLabel::from_xmp_label(trimmed)
+            .map(|c| c.xmp_name().to_lowercase())
+            .unwrap_or_else(|| trimmed.to_lowercase())
+    };
     match op {
         SmartAlbumOperator::IsEmpty => {
             CompiledSql::new(format!("({EFFECTIVE_LABEL_EXPR} IS NULL OR {EFFECTIVE_LABEL_EXPR} = '')"), vec![])
@@ -442,7 +455,7 @@ const SMART_ALBUM_FROM: &str = "file f \
     JOIN volume v ON v.id = f.volume_id";
 
 const SMART_ALBUM_BASE_WHERE: &str =
-    "f.missing_since IS NULL AND f.kind IN ('photo', 'raw', 'video') AND v.is_card = 0";
+    "f.missing_since IS NULL AND f.kind IN ('photo', 'raw', 'video') AND v.is_card = 0 AND f.key NOT IN (SELECT file_key FROM file_bin)";
 
 impl Library {
     // ---- Album Group CRUD ----
@@ -552,8 +565,15 @@ impl Library {
                     "UPDATE album SET name = ?2, parent_key = ?3 WHERE key = ?1",
                     params![key, trimmed, parent_key],
                 )?;
-                let member_count: i64 =
-                    tx.query_row("SELECT count(*) FROM album_member WHERE album_key = ?1", [key], |r| r.get(0))?;
+                let member_count: i64 = tx.query_row(
+                    "SELECT count(*)
+                     FROM album_member m
+                     JOIN file f ON f.key = m.file_key
+                     LEFT JOIN file_bin b ON b.file_key = f.key
+                     WHERE m.album_key = ?1 AND f.missing_since IS NULL AND b.file_key IS NULL",
+                    [key],
+                    |r| r.get(0),
+                )?;
                 return Ok((
                     AlbumRecord { key, id, name: trimmed.to_owned(), parent_key, created_at: orig_created, member_count },
                     false,
@@ -658,6 +678,36 @@ impl Library {
                 },
                 true,
             ))
+        })
+    }
+
+    pub fn smart_album_parent_key(&self, smart_key: i64) -> Result<Option<i64>> {
+        self.read(|c| {
+            Ok(c.prepare_cached("SELECT parent_key FROM smart_album WHERE key = ?1")?
+                .query_row([smart_key], |r| r.get::<_, Option<i64>>(0))
+                .optional()?
+                .flatten())
+        })
+    }
+
+    pub fn update_smart_album_preserving_parent(
+        &self,
+        smart_key: i64,
+        name: &str,
+        predicate: &SmartAlbumPredicate,
+    ) -> Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::Refused("smart album name cannot be empty".into()));
+        }
+        let predicate_json = serde_json::to_string(predicate).map_err(|e| DbError::Refused(e.to_string()))?;
+        let t = now();
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE smart_album SET name = ?2, predicate_json = ?3, updated_at = ?4 WHERE key = ?1",
+                params![smart_key, trimmed, predicate_json, t],
+            )?;
+            Ok(())
         })
     }
 

@@ -140,6 +140,29 @@ fn metadata_location_filter_and_pixel_conversion() {
     assert_eq!(bgra[1], 0); // G
     assert_eq!(bgra[2], 255); // R
     assert_eq!(bgra[3], 255); // A
+
+    // HDR highlight shoulder rolloff (> 1.0): preserves midtones (<= 0.75) while
+    // monotonically rolling off HDR values 1.0 < 2.0 < 6.0 without flat-clipping to 255.
+    let hdr_f16 = [
+        f32_to_f16(0.18), f32_to_f16(0.18), f32_to_f16(0.18), f32_to_f16(1.0),
+        f32_to_f16(1.0),  f32_to_f16(1.0),  f32_to_f16(1.0),  f32_to_f16(1.0),
+        f32_to_f16(2.0),  f32_to_f16(2.0),  f32_to_f16(2.0),  f32_to_f16(1.0),
+        f32_to_f16(6.0),  f32_to_f16(6.0),  f32_to_f16(6.0),  f32_to_f16(1.0),
+        f32_to_f16(3.2),  f32_to_f16(1.4),  f32_to_f16(0.3),  f32_to_f16(1.0),
+    ];
+    let mut hdr_bgra = [0u8; 20];
+    linear_f16_rgba_to_srgb_bgra8(&hdr_f16, &mut hdr_bgra, 5, 1, 20).expect("convert hdr");
+    assert!((i32::from(hdr_bgra[2]) - 117).abs() <= 1, "0.18 midtone preserved: {}", hdr_bgra[2]);
+    let r_1 = hdr_bgra[4 + 2];
+    let r_2 = hdr_bgra[8 + 2];
+    let r_6 = hdr_bgra[12 + 2];
+    assert!(
+        r_1 < r_2 && r_2 < r_6 && r_1 >= 235,
+        "expected smooth monotonic HDR highlight rolloff 1.0({r_1}) < 2.0({r_2}) < 6.0({r_6})"
+    );
+    // Warm HDR highlight (3.2, 1.4, 0.3) preserves R > G > B chromaticity instead of clipping to white.
+    let (warm_b, warm_g, warm_r) = (hdr_bgra[16], hdr_bgra[17], hdr_bgra[18]);
+    assert!(warm_r > warm_g && warm_g > warm_b, "hue preserved: R={warm_r}, G={warm_g}, B={warm_b}");
 }
 
 fn sample_rgba16f(pixels: &[u16], width: u32, x: u32, y: u32) -> [f32; 4] {
@@ -651,4 +674,17 @@ fn macos_synthetic_rotated_mov_roundtrip_export_and_cancel() {
     assert!(res.is_err());
     assert!(!cancel_path.exists());
     assert!(pre_cancelled.load(Ordering::Acquire));
+
+    // 5. Verify paused open / seek / step_frames arm `VideoFrameSource::needs_poll` for async frame wakeup.
+    if objc2::MainThreadMarker::new().is_some()
+        && let Ok(mut player) = mirume_video::VideoPlayer::open(&dst_path)
+    {
+        let src = player.frame_source();
+        assert!(!src.is_playing());
+        assert!(src.needs_poll(), "newly opened paused video must poll for initial preroll frame");
+        player.seek_secs(0.05);
+        assert!(src.needs_poll(), "paused seek must arm needs_poll");
+        player.step_frames(1);
+        assert!(src.needs_poll(), "paused frame step must arm needs_poll");
+    }
 }

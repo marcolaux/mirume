@@ -290,6 +290,9 @@ pub struct ViewerView {
     pub log_profile: Option<LogProfile>,
     /// Active non-destructive develop recipe applied live on the GPU.
     pub recipe: EditRecipe,
+    /// True while the user is actively adjusting the Crop overlay on canvas
+    /// (renders the full uncropped oriented/straightened frame so handles can expand).
+    pub crop_editing: bool,
     /// True while dragging white balance (uses mip-level-1 moments preview).
     pub wb_dragging: bool,
     /// Before/After comparison display mode.
@@ -319,6 +322,12 @@ pub struct ViewerView {
 impl ViewerView {
     pub fn current_item(&self) -> Option<&ViewerItem> {
         self.current.and_then(|i| self.items.get(i))
+    }
+
+    /// Destination rectangle `[x, y, w, h]` of the fitted/zoomed photograph
+    /// inside a viewport of `viewport_size` (`[width, height]`).
+    pub fn canvas_image_rect(&self, viewport_size: [f32; 2], img_size: [f32; 2]) -> [f32; 4] {
+        image_rect(img_size[0], img_size[1], viewport_size[0], viewport_size[1], self.zoom)
     }
 }
 
@@ -385,6 +394,37 @@ impl ImageSizeSlot {
     }
 }
 
+/// Shared non-blocking slot carrying the unpacked RAW camera as-shot white
+/// balance `(kelvin, tint)` (`None` for non-RAW or monochrome items) from the
+/// render thread back to the UI thread.
+#[derive(Clone, Default)]
+pub struct AsShotWbSlot(Arc<Mutex<Option<(f64, f64)>>>);
+
+impl std::fmt::Debug for AsShotWbSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let wb = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("AsShotWbSlot").field("as_shot_wb", &wb).finish()
+    }
+}
+
+impl AsShotWbSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, wb: Option<(f64, f64)>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = wb;
+    }
+
+    pub fn get(&self) -> Option<(f64, f64)> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn latest(&self) -> Option<(f64, f64)> {
+        self.get()
+    }
+}
+
 /// Main-thread viewer controller.
 pub struct ViewerModel {
     items: Arc<Vec<ViewerItem>>,
@@ -394,6 +434,7 @@ pub struct ViewerModel {
     video_source: Option<VideoFrameSource>,
     log_profile: Option<LogProfile>,
     recipe: EditRecipe,
+    crop_editing: bool,
     wb_dragging: bool,
     compare: CompareMode,
     background: ViewerBackground,
@@ -427,6 +468,7 @@ impl ViewerModel {
             video_source: None,
             log_profile: None,
             recipe: EditRecipe::default(),
+            crop_editing: false,
             wb_dragging: false,
             compare: CompareMode::Off,
             background: ViewerBackground::Dark,
@@ -628,6 +670,19 @@ impl ViewerModel {
         }
     }
 
+    pub fn crop_editing(&self) -> bool {
+        self.crop_editing
+    }
+
+    /// Toggles interactive crop-editing mode: when `true`, the viewer renders
+    /// the full uncropped oriented/straightened frame so crop handles can expand.
+    pub fn set_crop_editing(&mut self, active: bool) {
+        if self.crop_editing != active {
+            self.crop_editing = active;
+            self.dirty = true;
+        }
+    }
+
     /// Sets the display-only LOG profile (invariant 2: never modifies media).
     pub fn set_log_profile(&mut self, profile: Option<LogProfile>) {
         if self.log_profile != profile {
@@ -735,6 +790,13 @@ impl ViewerModel {
         }
     }
 
+    /// Destination rectangle `[x, y, w, h]` in physical viewport pixels for an
+    /// image of `img_size` (`[width, height]`) inside `viewport_size` (`[width, height]`)
+    /// under the current zoom/pan mode.
+    pub fn canvas_image_rect(&self, viewport_size: [f32; 2], img_size: [f32; 2]) -> [f32; 4] {
+        image_rect(img_size[0], img_size[1], viewport_size[0], viewport_size[1], self.zoom)
+    }
+
     /// Returns the currently visible portion of the image in normalized image
     /// coordinates `[min_x, min_y, width, height]` (`0.0..=1.0`), for the
     /// Capture One–style Navigator overlay.
@@ -763,13 +825,21 @@ impl ViewerModel {
         }
     }
 
-    /// Toggles between Fit and 100% (1:1) centred around `anchor_px`.
+    /// Toggles between Fit and 100% (1:1) centred around `anchor_px`
+    /// (or 200% when Fit scale is already within 1% of 1:1).
     pub fn toggle_fit_or_actual(&mut self, anchor_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
         match self.zoom {
             ZoomMode::Fit => {
                 let fit = fit_scale(img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
-                let target = 1.0f32.max(fit * 2.0).min(MAX_ZOOM);
-                self.zoom_by(target / fit.max(1e-6), anchor_px, viewport_px, img_px);
+                let target =
+                    (if (fit - 1.0).abs() > 0.01 { 1.0f32 } else { 2.0 }).clamp(MIN_ZOOM, MAX_ZOOM);
+                let ratio = target / fit.max(1e-6);
+                let rel_x = anchor_px[0] - viewport_px[0] * 0.5;
+                let rel_y = anchor_px[1] - viewport_px[1] * 0.5;
+                let pan = [rel_x * (1.0 - ratio), rel_y * (1.0 - ratio)];
+                let clamped = clamp_pan(pan, target, img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
+                self.zoom = ZoomMode::Custom { scale: target, pan: clamped };
+                self.dirty = true;
             }
             ZoomMode::Custom { .. } => self.set_fit(),
         }
@@ -790,6 +860,7 @@ impl ViewerModel {
             video_source: self.video_source.clone(),
             log_profile: self.log_profile,
             recipe: self.recipe.clone(),
+            crop_editing: self.crop_editing,
             wb_dragging: self.wb_dragging,
             compare: self.compare,
             background: self.background,
@@ -925,5 +996,46 @@ mod tests {
         assert!(slot.latest().is_none());
         slot.set(Some(Arc::clone(&h)));
         assert!(Arc::ptr_eq(&slot.latest().unwrap(), &h));
+    }
+
+    #[test]
+    fn canvas_image_rect_crop_editing_and_toggle_fit_or_actual_scales() {
+        let mut m = ViewerModel::new();
+        m.set_items(items(1));
+        m.set_current(Some(0));
+
+        // 1) High-res image (fit = 0.333 < 0.99): toggle_fit_or_actual targets 1.0 (100% 1:1).
+        let vp = [1000.0, 800.0];
+        let large_img = [3000.0, 2000.0];
+        assert_eq!(m.canvas_image_rect(vp, large_img), image_rect(3000.0, 2000.0, 1000.0, 800.0, ZoomMode::Fit));
+        m.toggle_fit_or_actual([500.0, 400.0], vp, large_img);
+        assert_eq!(m.zoom(), ZoomMode::Custom { scale: 1.0, pan: [0.0, 0.0] });
+        m.toggle_fit_or_actual([500.0, 400.0], vp, large_img);
+        assert_eq!(m.zoom(), ZoomMode::Fit);
+
+        // 2) Small image (fit = 2.0 > 1.01): toggle_fit_or_actual still targets 1.0 (100% 1:1), not 4.0 or Fit.
+        let small_img = [500.0, 400.0];
+        m.toggle_fit_or_actual([500.0, 400.0], vp, small_img);
+        assert_eq!(m.zoom(), ZoomMode::Custom { scale: 1.0, pan: [0.0, 0.0] });
+        m.toggle_fit_or_actual([500.0, 400.0], vp, small_img);
+        assert_eq!(m.zoom(), ZoomMode::Fit);
+
+        // 3) Exact 1:1 image (fit = 1.0 within 0.99..=1.01): toggle_fit_or_actual targets 2.0 (200%).
+        let exact_img = [1000.0, 800.0];
+        m.toggle_fit_or_actual([500.0, 400.0], vp, exact_img);
+        assert_eq!(m.zoom(), ZoomMode::Custom { scale: 2.0, pan: [0.0, 0.0] });
+
+        // 4) crop_editing state & AsShotWbSlot publish cleanly.
+        assert!(!m.crop_editing());
+        m.set_crop_editing(true);
+        assert!(m.crop_editing());
+        assert!(m.publish());
+        assert!(m.view_slot().latest().unwrap().crop_editing);
+
+        let wb_slot = AsShotWbSlot::new();
+        assert_eq!(wb_slot.get(), None);
+        wb_slot.set(Some((5400.0, -6.5)));
+        assert_eq!(wb_slot.get(), Some((5400.0, -6.5)));
+        assert_eq!(wb_slot.latest(), Some((5400.0, -6.5)));
     }
 }

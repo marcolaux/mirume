@@ -39,6 +39,26 @@ impl Default for Params {
     }
 }
 
+/// Extra layout options beyond [`Params`] (kept separate so [`Params`] struct
+/// literals remain 100% source-compatible).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutOptions {
+    /// Additional top inset in points before the first section in [`Mode::Grid`]
+    /// so row 0 and the first day header rest cleanly below floating top bars
+    /// while scrolling edge-to-edge underneath them.
+    pub top_inset: f64,
+    /// Group items into day sections with header bands in [`Mode::Grid`].
+    /// When `false` (Filename / Size / Rating sorts), all items flow in a single
+    /// continuous headerless multi-column section.
+    pub group_by_day: bool,
+}
+
+impl Default for LayoutOptions {
+    fn default() -> Self {
+        LayoutOptions { top_inset: 0.0, group_by_day: true }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f64,
@@ -79,6 +99,7 @@ pub enum Hit {
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub params: Params,
+    options: LayoutOptions,
     pub cols: u32,
     pub pitch: f64,
     /// Left edge of the first column (grid) or top of the row (strip).
@@ -91,6 +112,12 @@ pub struct Layout {
 
 impl Layout {
     pub fn new(runs: &[Run], count: u32, params: Params) -> Layout {
+        Self::new_with_options(runs, count, params, LayoutOptions::default())
+    }
+
+    pub fn new_with_options(runs: &[Run], count: u32, params: Params, opts: LayoutOptions) -> Layout {
+        let top_inset = if opts.top_inset.is_finite() { opts.top_inset.max(0.0) } else { 0.0 };
+        let options = LayoutOptions { top_inset, group_by_day: opts.group_by_day };
         let pitch = params.tile + params.gap;
         match params.mode {
             Mode::Grid => {
@@ -98,18 +125,29 @@ impl Layout {
                 let cols = ((usable / pitch).floor() as u32).max(1);
                 let row_w = cols as f64 * pitch - params.gap;
                 let cross_origin = ((params.viewport_w - row_w) / 2.0).max(0.0);
-                let mut sections = Vec::with_capacity(runs.len());
-                let mut y = params.margin;
-                for run in runs {
-                    sections.push(Section { first: run.first, count: run.count, day: run.day, top: y });
-                    let rows = run.count.div_ceil(cols) as f64;
-                    y += params.header + rows * pitch;
-                }
-                let extent = if sections.is_empty() { 2.0 * params.margin } else { y - params.gap + params.margin };
-                Layout { params, cols, pitch, cross_origin, sections, extent, count }
+                let start_y = params.margin + top_inset;
+                let mut y = start_y;
+                let sections = if options.group_by_day {
+                    let mut sections = Vec::with_capacity(runs.len());
+                    for run in runs {
+                        sections.push(Section { first: run.first, count: run.count, day: run.day, top: y });
+                        let rows = run.count.div_ceil(cols) as f64;
+                        y += params.header + rows * pitch;
+                    }
+                    sections
+                } else if count > 0 {
+                    let rows = count.div_ceil(cols) as f64;
+                    y += rows * pitch;
+                    vec![Section { first: 0, count, day: 0, top: start_y }]
+                } else {
+                    Vec::new()
+                };
+                let extent = if sections.is_empty() { start_y + params.margin } else { y - params.gap + params.margin };
+                Layout { params, options, cols, pitch, cross_origin, sections, extent, count }
             }
             Mode::Strip => Layout {
                 params,
+                options,
                 cols: count.max(1),
                 pitch,
                 cross_origin: ((params.viewport_h - params.tile) / 2.0).max(0.0),
@@ -118,6 +156,14 @@ impl Layout {
                 count,
             },
         }
+    }
+
+    pub fn options(&self) -> LayoutOptions {
+        self.options
+    }
+
+    pub fn header_height(&self) -> f64 {
+        if self.params.mode == Mode::Grid && self.options.group_by_day { self.params.header } else { 0.0 }
     }
 
     pub fn mode(&self) -> Mode {
@@ -168,13 +214,23 @@ impl Layout {
                 let local = index - s.first;
                 let row = (local / self.cols) as f64;
                 let col = (local % self.cols) as f64;
-                Rect { x: self.cross_origin + col * self.pitch, y: s.top + self.params.header + row * self.pitch, w: tile, h: tile }
+                Rect {
+                    x: self.cross_origin + col * self.pitch,
+                    y: s.top + self.header_height() + row * self.pitch,
+                    w: tile,
+                    h: tile,
+                }
             }
         }
     }
 
     fn header_rect(&self, s: &Section) -> Rect {
-        Rect { x: self.cross_origin, y: s.top, w: self.cols as f64 * self.pitch - self.params.gap, h: self.params.header }
+        Rect {
+            x: self.cross_origin,
+            y: s.top,
+            w: self.cols as f64 * self.pitch - self.params.gap,
+            h: self.header_height(),
+        }
     }
 
     /// Everything that intersects `[from, to)` along the scroll axis, in order.
@@ -192,16 +248,19 @@ impl Layout {
                 }
             }
             Mode::Grid => {
+                let header_h = self.header_height();
                 let start = self.sections.partition_point(|s| s.top <= from).saturating_sub(1);
                 for (n, s) in self.sections[start..].iter().enumerate() {
                     if s.top >= to {
                         break;
                     }
-                    let header = self.header_rect(s);
-                    if header.y + header.h > from {
-                        f(Placed::Header { section: (start + n) as u32, rect: header });
+                    if self.options.group_by_day && header_h > 0.0 {
+                        let header = self.header_rect(s);
+                        if header.y + header.h > from {
+                            f(Placed::Header { section: (start + n) as u32, rect: header });
+                        }
                     }
-                    let body = s.top + self.params.header;
+                    let body = s.top + header_h;
                     let rows = s.count.div_ceil(self.cols);
                     let r0 = ((from - body) / self.pitch).floor().max(0.0) as u32;
                     let r1 = (((to - body) / self.pitch).ceil().max(0.0) as u32).min(rows);
@@ -217,6 +276,30 @@ impl Layout {
                 }
             }
         }
+    }
+
+    /// Visits every tile whose document-space rectangle overlaps `[x0..=x1, y0..=y1]`,
+    /// in display order (working across offscreen rows during autoscroll).
+    pub fn tiles_in_rect(&self, x0: f64, y0: f64, x1: f64, y1: f64, mut f: impl FnMut(u32, Rect)) {
+        if self.count == 0 {
+            return;
+        }
+        let (min_x, max_x) = (x0.min(x1), x0.max(x1));
+        let (min_y, max_y) = (y0.min(y1), y0.max(y1));
+        let (from, to) = match self.params.mode {
+            Mode::Grid => (min_y, (max_y + 1e-6).max(min_y + 1e-6)),
+            Mode::Strip => (min_x, (max_x + 1e-6).max(min_x + 1e-6)),
+        };
+        self.visit(from, to, |p| {
+            if let Placed::Tile { index, rect } = p
+                && rect.x + rect.w >= min_x
+                && rect.x <= max_x
+                && rect.y + rect.h >= min_y
+                && rect.y <= max_y
+            {
+                f(index, rect);
+            }
+        });
     }
 
     /// What is exactly under a document point: a tile (not the gap around
@@ -237,10 +320,11 @@ impl Layout {
             Mode::Grid => {
                 let n = self.sections.partition_point(|s| s.top <= y).checked_sub(1)?;
                 let s = &self.sections[n];
-                if self.header_rect(s).contains(x, y) {
+                let header_h = self.header_height();
+                if self.options.group_by_day && header_h > 0.0 && self.header_rect(s).contains(x, y) {
                     return Some(Hit::Header(n as u32));
                 }
-                let row = ((y - s.top - self.params.header) / self.pitch).floor();
+                let row = ((y - s.top - header_h) / self.pitch).floor();
                 let col = ((x - self.cross_origin) / self.pitch).floor();
                 if row < 0.0 || col < 0.0 || col >= self.cols as f64 {
                     return None;
@@ -265,10 +349,11 @@ impl Layout {
         Some(match self.params.mode {
             Mode::Strip => ((x - self.params.margin) / self.pitch).floor().clamp(0.0, (self.count - 1) as f64) as u32,
             Mode::Grid => {
+                let header_h = self.header_height();
                 let n = self.sections.partition_point(|s| s.top <= y).saturating_sub(1);
                 let s = &self.sections[n];
                 let rows = s.count.div_ceil(self.cols);
-                let row = ((y - s.top - self.params.header) / self.pitch).floor().clamp(0.0, (rows - 1) as f64) as u32;
+                let row = ((y - s.top - header_h) / self.pitch).floor().clamp(0.0, (rows - 1) as f64) as u32;
                 let col = ((x - self.cross_origin) / self.pitch).floor().clamp(0.0, (self.cols - 1) as f64) as u32;
                 (s.first + row * self.cols + col).min(s.first + s.count - 1)
             }
@@ -329,11 +414,16 @@ impl Layout {
                 start = s.top;
             }
         }
-        start -= pad;
+        let view = self.viewport_len();
+        let top_clear = if self.params.mode == Mode::Grid {
+            self.options.top_inset.min((view - len - 2.0 * pad).max(0.0))
+        } else {
+            0.0
+        };
+        start -= pad + top_clear;
         if start <= self.params.margin {
             start = 0.0;
         }
-        let view = self.viewport_len();
         let scroll = if start < scroll {
             start
         } else if end > scroll + view {
@@ -472,5 +562,99 @@ mod tests {
         assert_eq!(layout.nearest(10.0, 10.0), None);
         assert_eq!(layout.middle(0.0), None);
         layout.visit(0.0, 100.0, |_| panic!("nothing to visit"));
+
+        let ungrouped_empty = Layout::new_with_options(
+            &[],
+            0,
+            params(Mode::Grid),
+            LayoutOptions { top_inset: 72.0, group_by_day: false },
+        );
+        assert!(ungrouped_empty.sections().is_empty());
+        assert_eq!(ungrouped_empty.hit(50.0, 80.0), None);
+    }
+
+    #[test]
+    fn top_inset_shifts_row_zero_and_preserves_hit_testing() {
+        let items = items(&[3, 17]);
+        let runs = day_runs(&items);
+        let p = params(Mode::Grid);
+        let base = Layout::new(&runs, items.len() as u32, p);
+        let inset = 84.0;
+        let shifted = Layout::new_with_options(
+            &runs,
+            items.len() as u32,
+            p,
+            LayoutOptions { top_inset: inset, group_by_day: true },
+        );
+
+        assert_eq!(shifted.sections()[0].top, p.margin + inset);
+        assert_eq!(shifted.extent, base.extent + inset);
+
+        // Overlaid top chrome band above section 0 hits nothing.
+        assert_eq!(shifted.hit(shifted.cross_origin + 10.0, p.margin + 10.0), None);
+        assert_eq!(shifted.hit(shifted.cross_origin + 10.0, p.margin + inset - 0.5), None);
+
+        // Shifted header and every tile hit cleanly at their shifted coordinates.
+        assert_eq!(
+            shifted.hit(shifted.cross_origin + 10.0, shifted.sections()[0].top + 5.0),
+            Some(Hit::Header(0))
+        );
+        for i in 0..items.len() as u32 {
+            let rb = base.item_rect(i);
+            let rs = shifted.item_rect(i);
+            assert_eq!((rs.x, rs.y), (rb.x, rb.y + inset));
+            assert_eq!(shifted.hit(rs.x + 2.0, rs.y + 2.0), Some(Hit::Tile(i)));
+            assert_eq!(shifted.hit(rs.x + rs.w + 4.0, rs.y + 2.0).filter(|h| *h == Hit::Tile(i)), None);
+        }
+
+        // Revealing row 0 returns to scroll = 0.0 so row 0 sits below the overlaid top bar.
+        assert_eq!(shifted.reveal(0, 1200.0, 8.0), 0.0);
+    }
+
+    #[test]
+    fn group_by_day_false_produces_zero_headers_and_contiguous_rows() {
+        // 8 items spread across 5 distinct days: with day grouping this would fragment into 5 rows,
+        // whereas `group_by_day: false` packs 6 columns into row 0 and 2 columns into row 1.
+        let items = items(&[1, 1, 1, 2, 3]);
+        let runs = day_runs(&items);
+        assert_eq!(runs.len(), 5);
+        let p = params(Mode::Grid);
+        let layout = Layout::new_with_options(
+            &runs,
+            items.len() as u32,
+            p,
+            LayoutOptions { top_inset: 40.0, group_by_day: false },
+        );
+
+        assert_eq!(layout.cols, 6);
+        assert_eq!(layout.sections().len(), 1);
+        assert_eq!(layout.sections()[0], Section { first: 0, count: 8, day: 0, top: p.margin + 40.0 });
+        assert_eq!(layout.header_height(), 0.0);
+
+        let mut visited_tiles = Vec::new();
+        layout.visit(0.0, layout.extent, |placed| match placed {
+            Placed::Header { .. } => panic!("group_by_day=false must never emit Placed::Header"),
+            Placed::Tile { index, rect } => {
+                assert_eq!(rect, layout.item_rect(index));
+                visited_tiles.push(index);
+            }
+        });
+        assert_eq!(visited_tiles, (0..8).collect::<Vec<_>>());
+
+        // First 6 items (spanning 4 distinct days) share the exact same Y on row 0, starting right at `top`.
+        let row0_y = p.margin + 40.0;
+        for col in 0..6u32 {
+            let r = layout.item_rect(col);
+            assert_eq!(r.y, row0_y);
+            assert_eq!(r.x, layout.cross_origin + f64::from(col) * layout.pitch);
+            assert_eq!(layout.hit(r.x + 4.0, r.y + 4.0), Some(Hit::Tile(col)));
+        }
+        // Items 6 and 7 sit on row 1 with zero header gap between row 0 and row 1.
+        for col in 0..2u32 {
+            let idx = 6 + col;
+            let r = layout.item_rect(idx);
+            assert_eq!(r.y, row0_y + layout.pitch);
+            assert_eq!(layout.hit(r.x + 4.0, r.y + 4.0), Some(Hit::Tile(idx)));
+        }
     }
 }

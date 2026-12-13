@@ -137,9 +137,9 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let tex_dims = max(vec2<f32>(tex_dims_i), vec2<f32>(1.0));
     let zoom_scale = u.diag_params.x;
 
-    // Nearest-neighbor texel fetch above 100% zoom; linear sampling at <= 100%.
+    // Nearest-neighbor texel fetch at >= 100% zoom (including 1:1 Loupe); linear sampling below 100%.
     var base_rgb: vec3<f32>;
-    if (zoom_scale > 1.0) {
+    if (zoom_scale >= 0.999) {
         let texel_f = sample_uv * tex_dims;
         let tc = clamp(vec2<i32>(floor(texel_f)), vec2<i32>(0), max(tex_dims_i - vec2<i32>(1), vec2<i32>(0)));
         base_rgb = textureLoad(preview_tex, tc, 0).rgb;
@@ -216,6 +216,18 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
             out_rgb = vec3<f32>(1.0, 0.0, 0.0);
         } else if (hi <= 0.002 && lo <= 0.002) {
             out_rgb = vec3<f32>(0.0, 0.0, 1.0);
+        }
+    }
+
+    // Crisp 1 px hairline frame on picture-in-picture 100% Loupe inset (`diag_flags.z == 1`).
+    if (u.diag_flags.z != 0u) {
+        let edge_x = min(in.px.x, u.viewport_mode.x - in.px.x);
+        let edge_y = min(in.px.y, u.viewport_mode.y - in.px.y);
+        let edge = min(edge_x, edge_y);
+        if (edge < 1.0) {
+            out_rgb = vec3<f32>(0.015, 0.015, 0.018);
+        } else if (edge < 2.0) {
+            out_rgb = vec3<f32>(0.85, 0.85, 0.85);
         }
     }
 

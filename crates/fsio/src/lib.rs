@@ -20,7 +20,7 @@ pub mod volume;
 pub mod write;
 
 pub use copier::{CopyError, ImportCopier, ImportFile, ImportFolderScheme, ImportGroup, ImportNameScheme, ImportPreset, VerifiedCopy};
-pub use hash::content_hash_v2;
+pub use hash::{content_hash_v2, sample_hash_v2};
 pub use trash::{SystemTrashBackend, TrashBackend, TrashCandidate, TrashGate, TrashOutcome, TrashedMove};
 pub use volume::{Volume, VolumeEntry, VolumeEvent, VolumeRegistry, VolumeWatcher, eject_volume, mounted_volumes, probe};
 

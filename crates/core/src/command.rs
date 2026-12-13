@@ -300,7 +300,7 @@ pub mod catalog {
         SELECT_INDEX = "select.index", "cmd-select-index", Session, "<index>", None;
         ITEM_RATE = "item.rate", "cmd-item-rate", Session, "<0..5>", None;
         ITEM_REJECT = "item.reject", "cmd-item-reject", Session, "<true|false|toggle>", None;
-        ITEM_LABEL = "item.label", "cmd-item-label", Session, "<none|red|orange|yellow|green|blue|purple>", None;
+        ITEM_LABEL = "item.label", "cmd-item-label", Session, "<none|red|orange|yellow|green|blue|purple|pink>", None;
         ITEM_BIN = "item.bin", "cmd-item-bin", Session, "<true|false|toggle>", None;
         ITEM_NOTE = "item.note", "cmd-item-note", Session, "<text>", None;
         ITEM_TAG_ADD = "item.tag-add", "cmd-item-tag-add", Session, "<tag>", None;

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::item::{Item, Run, SortOrder, day_runs, find, locate};
-use crate::layout::{Hit, Layout, Mode, Params, Placed, Rect};
+use crate::layout::{Hit, Layout, LayoutOptions, Mode, Params, Placed, Rect};
 use crate::nav::{self, Nav};
 use crate::selection::{Modifiers, Selection};
 
@@ -97,6 +97,8 @@ pub struct GridModel {
     layout: Arc<Layout>,
     scale: f64,
     scroll: f64,
+    top_inset: f64,
+    group_by_day: bool,
     /// Kept through relayouts until the user scrolls, so a series of
     /// relayouts (a resize, a zoom drag, scan ticks) never walks the place
     /// away (the Swift grid's `placeAnchor` rule).
@@ -123,6 +125,8 @@ impl GridModel {
             layout,
             scale,
             scroll: 0.0,
+            top_inset: 0.0,
+            group_by_day: true,
             sticky: None,
             selection,
             copy_rails: Arc::new(HashMap::new()),
@@ -159,6 +163,12 @@ impl GridModel {
     }
     pub fn scroll(&self) -> f64 {
         self.scroll
+    }
+    pub fn top_inset(&self) -> f64 {
+        self.top_inset
+    }
+    pub fn group_by_day(&self) -> bool {
+        self.group_by_day
     }
     pub fn max_scroll(&self) -> f64 {
         self.layout.max_scroll()
@@ -277,7 +287,35 @@ impl GridModel {
     /// Returns `(day, item_count)` for every day section in current layout order,
     /// used by the left-edge Date Timeline Scrubber to draw proportional density bands.
     pub fn day_counts(&self) -> Vec<(i32, usize)> {
+        if !self.group_by_day {
+            return Vec::new();
+        }
         self.layout.sections().iter().map(|s| (s.day, s.count as usize)).collect()
+    }
+
+    /// Returns `(day, start_frac, end_frac)` (`0.0..=1.0`) for every laid-out day
+    /// section in [`Mode::Grid`], computed from actual section Y positions
+    /// (`top / extent .. (top + header + rows * pitch) / extent`).
+    /// Returns an empty vector when `!group_by_day` or in [`Mode::Strip`].
+    pub fn day_spans(&self) -> Vec<(i32, f32, f32)> {
+        if self.mode() != Mode::Grid || !self.group_by_day || self.layout.extent <= 0.0 {
+            return Vec::new();
+        }
+        let extent = self.layout.extent;
+        let header = self.layout.header_height();
+        let cols = self.layout.cols.max(1);
+        let pitch = self.layout.pitch;
+        self.layout
+            .sections()
+            .iter()
+            .filter(|s| s.count > 0)
+            .map(|s| {
+                let rows = f64::from(s.count.div_ceil(cols));
+                let start = (s.top / extent).clamp(0.0, 1.0) as f32;
+                let end = ((s.top + header + rows * pitch) / extent).clamp(0.0, 1.0) as f32;
+                (s.day, start, end.max(start))
+            })
+            .collect()
     }
 
     /// Fraction of the total document currently visible in the viewport (`0.0..=1.0`).
@@ -347,6 +385,10 @@ impl GridModel {
 
     // ---- relayouts (keep the place) ------------------------------------------
 
+    fn layout_options(&self) -> LayoutOptions {
+        LayoutOptions { top_inset: self.top_inset, group_by_day: self.group_by_day }
+    }
+
     fn relayout(&mut self, params: Params, items: Option<(Vec<Item>, SortOrder)>) {
         let anchor = self.sticky.or_else(|| self.anchor());
         self.sticky = anchor;
@@ -357,7 +399,8 @@ impl GridModel {
             self.order = order;
             self.selection = Arc::new(selection);
         }
-        self.layout = Arc::new(Layout::new(&self.runs, self.items.len() as u32, params));
+        let opts = self.layout_options();
+        self.layout = Arc::new(Layout::new_with_options(&self.runs, self.items.len() as u32, params, opts));
         if let Some(a) = anchor {
             // A removed anchor item keeps the place of its neighbour.
             let index = match locate(&self.items, self.order, a.key, a.id) {
@@ -371,6 +414,38 @@ impl GridModel {
         }
         self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll());
         self.dirty = true;
+    }
+
+    /// Sets the additional top inset in points before the first section in
+    /// [`Mode::Grid`] (e.g. overlaid floating top chrome), triggering a relayout
+    /// only when changed by `> 0.5` pt.
+    pub fn set_top_inset(&mut self, top_inset: f64) {
+        let next = if top_inset.is_finite() { top_inset.max(0.0) } else { 0.0 };
+        if (next - self.top_inset).abs() <= 0.5 && !(next == 0.0 && self.top_inset != 0.0) {
+            return;
+        }
+        let at_top = self.scroll <= 0.5 && self.sticky.is_none();
+        self.top_inset = next;
+        if at_top {
+            self.layout = Arc::new(Layout::new_with_options(
+                &self.runs,
+                self.items.len() as u32,
+                self.layout.params,
+                self.layout_options(),
+            ));
+            self.scroll = 0.0;
+            self.dirty = true;
+        } else {
+            self.relayout(self.layout.params, None);
+        }
+    }
+
+    /// Enables or disables day-section grouping and day headers in [`Mode::Grid`].
+    pub fn set_group_by_day(&mut self, group_by_day: bool) {
+        if self.group_by_day != group_by_day {
+            self.group_by_day = group_by_day;
+            self.relayout(self.layout.params, None);
+        }
     }
 
     /// A new viewport (points) or display scale.
@@ -501,6 +576,70 @@ impl GridModel {
         self.reveal(index);
         self.dirty = true;
         Some(index)
+    }
+
+    /// Deterministically updates selection for a document-space rubber-band
+    /// marquee rectangle `[x0..=x1, y0..=y1]`.
+    ///
+    /// Finds all overlapping tiles via [`Layout::tiles_in_rect`] (including
+    /// offscreen rows swept during edge-autoscroll) and applies them relative to
+    /// `base_selection` (`None` for plain marquee, `Some` for Shift/⌘ marquee)
+    /// without 120 Hz toggle-strobing.
+    pub fn select_marquee_doc_rect(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        base_selection: Option<&Selection>,
+        toggle: bool,
+    ) {
+        let len = self.items.len() as u32;
+        let mut next = match base_selection {
+            Some(base) if base.len() == len => base.clone(),
+            Some(base) => {
+                let mut s = Selection::new(len);
+                for idx in base.iter() {
+                    if idx < len {
+                        s.set_selected(idx, true);
+                    }
+                }
+                s.set_anchor(base.anchor());
+                s.set_focus(base.focus());
+                s
+            }
+            None => Selection::new(len),
+        };
+
+        let mut first_hit = None;
+        let mut last_hit = None;
+        self.layout.tiles_in_rect(x0, y0, x1, y1, |index, _rect| {
+            let on = if toggle {
+                let in_base = base_selection.is_some_and(|b| b.contains(index));
+                !in_base
+            } else {
+                true
+            };
+            next.set_selected(index, on);
+            if first_hit.is_none() {
+                first_hit = Some(index);
+            }
+            last_hit = Some(index);
+        });
+
+        if let Some(last) = last_hit {
+            if next.anchor().is_none() {
+                next.set_anchor(first_hit);
+            }
+            next.set_focus(Some(last));
+        } else if base_selection.is_none() {
+            next.set_focus(None);
+        }
+
+        if *self.selection != next {
+            self.selection = Arc::new(next);
+            self.dirty = true;
+        }
     }
 
     // ---- hand-over ----------------------------------------------------------------
@@ -743,6 +882,80 @@ mod tests {
             assert!((rect.x - (doc.x - m.scroll())).abs() < 1e-9);
             assert!((rect.y - doc.y).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn day_spans_reflect_laid_out_section_geometry_and_top_inset() {
+        // Day 0 has 1 item (still 1 full header + 1 row = 190 pt), Day 1 has 13 items (1 header + 3 rows = 510 pt).
+        let mut m = model(&[1, 13]);
+        m.set_top_inset(60.0);
+        assert_eq!(m.top_inset(), 60.0);
+        assert!(m.publish());
+        // Sub-0.5 pt jitter does not trigger redundant relayout.
+        m.set_top_inset(60.3);
+        assert!(!m.publish());
+
+        let spans = m.day_spans();
+        assert_eq!(spans.len(), 2);
+        let extent = m.layout().extent;
+        let s0 = m.layout().sections()[0];
+        let s1 = m.layout().sections()[1];
+        let exp0_start = (s0.top / extent) as f32;
+        let exp0_end = ((s0.top + 30.0 + 160.0) / extent) as f32;
+        let exp1_start = (s1.top / extent) as f32;
+        let exp1_end = ((s1.top + 30.0 + 3.0 * 160.0) / extent) as f32;
+
+        assert!((spans[0].1 - exp0_start).abs() < 1e-6);
+        assert!((spans[0].2 - exp0_end).abs() < 1e-6);
+        assert!((spans[1].1 - exp1_start).abs() < 1e-6);
+        assert!((spans[1].2 - exp1_end).abs() < 1e-6);
+        // 1-item day takes > 20% of actual height (header + partial row), vs 1/14 (7.1%) by raw item count.
+        assert!(spans[0].2 - spans[0].1 > 0.20);
+
+        // Disabling day grouping suppresses headers, day_counts, and day_spans.
+        m.set_group_by_day(false);
+        assert!(!m.group_by_day());
+        assert!(m.day_spans().is_empty());
+        assert!(m.day_counts().is_empty());
+        let mut headers = 0usize;
+        m.visible_headers(|_, _| headers += 1);
+        assert_eq!(headers, 0);
+    }
+
+    #[test]
+    fn marquee_doc_rect_selects_offscreen_rows_without_toggle_strobing() {
+        let mut m = model(&[60]); // 10 rows of 6 columns (extent > 1600 pt > 600 pt viewport)
+        m.set_scroll(640.0); // Scroll row 0..3 completely offscreen above viewport
+
+        let r0 = m.layout().item_rect(0);
+        let r1 = m.layout().item_rect(1);
+        let r_row6 = m.layout().item_rect(6 * 6 + 1);
+        // Document-space marquee spanning columns 0..=1 from offscreen row 0 down to onscreen row 6.
+        let (x0, y0) = (r0.x + 4.0, r0.y + 4.0);
+        let (x1, y1) = (r1.x + r1.w - 4.0, r_row6.y + r_row6.h - 4.0);
+
+        m.select_marquee_doc_rect(x0, y0, x1, y1, None, false);
+        let expected_plain: Vec<u32> = (0..=6).flat_map(|row| [row * 6, row * 6 + 1]).collect();
+        assert_eq!(m.selection().iter().collect::<Vec<_>>(), expected_plain);
+
+        // Simulate ⌘-drag toggle marquee over 120 Hz frames from a snapshot base selection `{0, 5, 12}`.
+        m.clear_selection();
+        m.click_index(0, Modifiers::TOGGLE);
+        m.click_index(5, Modifiers::TOGGLE);
+        m.click_index(12, Modifiers::TOGGLE);
+        let base = m.selection().clone();
+
+        for _frame in 0..8 {
+            m.select_marquee_doc_rect(x0, y0, x1, y1, Some(&base), true);
+        }
+        let toggled: Vec<u32> = m.selection().iter().collect();
+        // `0` and `12` were in `base` and inside marquee -> toggled OFF; `5` was outside marquee -> stays ON;
+        // all other columns 0..=1 in rows 0..=6 -> toggled ON deterministically with zero strobing!
+        assert!(!toggled.contains(&0));
+        assert!(!toggled.contains(&12));
+        assert!(toggled.contains(&5));
+        assert!(toggled.contains(&1));
+        assert!(toggled.contains(&(6 * 6 + 1)));
     }
 
     impl GridModel {

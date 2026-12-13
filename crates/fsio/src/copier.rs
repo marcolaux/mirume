@@ -350,7 +350,9 @@ impl ImportPreset {
         if pattern.is_empty() {
             return String::new();
         }
-        let needs_date = pattern.contains("{year}") || pattern.contains("{month}") || pattern.contains("{day}");
+        let needs_date = ["{year}", "{month}", "{day}", "{YYYY}", "{MM}", "{DD}"]
+            .iter()
+            .any(|tok| pattern.contains(tok));
         let replaced = if needs_date {
             let Some(ts) = unix_secs else {
                 return "Undated".to_owned();
@@ -358,8 +360,15 @@ impl ImportPreset {
             let (y, m, d) = civil_ymd_utc(ts);
             let ys = format!("{y:04}");
             let ms = format!("{m:02}");
-            let ds = format!("{ys}-{ms}-{d:02}");
-            pattern.replace("{year}", &ys).replace("{month}", &ms).replace("{day}", &ds)
+            let dd = format!("{d:02}");
+            let ds = format!("{ys}-{ms}-{dd}");
+            pattern
+                .replace("{YYYY}", &ys)
+                .replace("{MM}", &ms)
+                .replace("{DD}", &dd)
+                .replace("{year}", &ys)
+                .replace("{month}", &ms)
+                .replace("{day}", &ds)
         } else {
             pattern.to_owned()
         };
@@ -609,6 +618,14 @@ mod tests {
             }
             .subfolder(ts),
             "2026/hidden/2026-11-04 Berlin-Trip"
+        );
+        assert_eq!(
+            ImportPreset {
+                folders: ImportFolderScheme::Custom("{YYYY}/{MM}/{DD}".into()),
+                names: ImportNameScheme::Original,
+            }
+            .subfolder(ts),
+            "2026/11/04"
         );
         assert_eq!(
             ImportPreset { folders: ImportFolderScheme::Day, names: ImportNameScheme::DatePrefix }.base_name("DSC0001", ts),

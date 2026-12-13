@@ -194,6 +194,10 @@ pub fn linear_to_srgb_u8(v: f32) -> u8 {
 
 /// Converts tightly packed linear `f16` RGBA (`width * height * 4` `u16`s) into
 /// strided 8-bit sRGB `BGRA` rows for `kCVPixelFormatType_32BGRA`.
+///
+/// When `src_f16` contains HDR linear values (`> 1.0`, e.g. from `DevelopEngine`
+/// or HDR footage), applies a C1-smooth hue-preserving Reinhard highlight
+/// shoulder so highlights roll off cleanly into `[0, 255]` instead of hard-clipping.
 pub fn linear_f16_rgba_to_srgb_bgra8(
     src_f16: &[u16],
     dst_bgra: &mut [u8],
@@ -216,14 +220,48 @@ pub fn linear_f16_rgba_to_srgb_bgra8(
         return Err("destination BGRA buffer too small".into());
     }
 
+    let mut frame_peak = 0.0f32;
+    for px in src_f16[..expected_u16].as_chunks::<4>().0 {
+        for &ch_bits in &px[..3] {
+            let v = f16_to_f32(ch_bits);
+            if v.is_finite() && v > frame_peak {
+                frame_peak = v;
+            }
+        }
+    }
+
+    let has_hdr = frame_peak > 1.0 + 1e-4;
+    let knee = (2.0 - frame_peak).clamp(0.75, 1.0);
+    let span = (1.0 - knee).max(1e-6);
+
     for y in 0..height {
         let src_row = &src_f16[y * width * 4..(y + 1) * width * 4];
         let dst_row = &mut dst_bgra[y * dst_bytes_per_row..y * dst_bytes_per_row + min_row_bytes];
         for (px, dst) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
-            let r = linear_to_srgb_u8(f16_to_f32(px[0]));
-            let g = linear_to_srgb_u8(f16_to_f32(px[1]));
-            let b = linear_to_srgb_u8(f16_to_f32(px[2]));
-            let a = (f16_to_f32(px[3]).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let mut rf = f16_to_f32(px[0]);
+            let mut gf = f16_to_f32(px[1]);
+            let mut bf = f16_to_f32(px[2]);
+            rf = if rf.is_finite() { rf.max(0.0) } else { 0.0 };
+            gf = if gf.is_finite() { gf.max(0.0) } else { 0.0 };
+            bf = if bf.is_finite() { bf.max(0.0) } else { 0.0 };
+
+            if has_hdr {
+                let m = rf.max(gf).max(bf);
+                if m > knee {
+                    let t = m - knee;
+                    let mapped = knee + span * t / (span + t);
+                    let scale = mapped / m;
+                    rf *= scale;
+                    gf *= scale;
+                    bf *= scale;
+                }
+            }
+
+            let r = linear_to_srgb_u8(rf);
+            let g = linear_to_srgb_u8(gf);
+            let b = linear_to_srgb_u8(bf);
+            let af = f16_to_f32(px[3]);
+            let a = ((if af.is_finite() { af.clamp(0.0, 1.0) } else { 1.0 }) * 255.0).round() as u8;
             dst[0] = b;
             dst[1] = g;
             dst[2] = r;
@@ -303,8 +341,10 @@ mod macos {
         AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterStatus, AVFileTypeQuickTimeMovie,
         AVMediaTypeAudio, AVMediaTypeVideo, AVMetadataItem,
         AVMetadataIdentifierQuickTimeMetadataSoftware, AVMutableMetadataItem, AVURLAsset,
-        AVVideoCodecKey, AVVideoCodecTypeAppleProRes422, AVVideoCodecTypeHEVC, AVVideoHeightKey,
-        AVVideoWidthKey,
+        AVVideoCodecKey, AVVideoCodecTypeAppleProRes422, AVVideoCodecTypeHEVC,
+        AVVideoColorPrimariesKey, AVVideoColorPrimaries_ITU_R_709_2, AVVideoColorPropertiesKey,
+        AVVideoHeightKey, AVVideoTransferFunctionKey, AVVideoTransferFunction_ITU_R_709_2,
+        AVVideoWidthKey, AVVideoYCbCrMatrixKey, AVVideoYCbCrMatrix_ITU_R_709_2,
     };
     use objc2_core_foundation::{CFDictionary, CFRetained};
     use objc2_core_media::{CMFormatDescription, CMSampleBuffer, CMTime};
@@ -321,7 +361,7 @@ mod macos {
         linear_f16_rgba_to_srgb_bgra8, readback_rgba16f_texture, FrameDevelopFn, VideoExportCodec,
         VideoExportConfig, VideoExportMetadata, VideoExportReport,
     };
-    use crate::color::ColorHookParams;
+    use crate::color::{ColorHookParams, ColorTransfer};
     use crate::mac_player::{color_desc_from_attachments, inspect_video_track};
     use crate::metal_import::MetalZeroCopyImporter;
     use crate::renderer::{fit_even_dimensions, VideoRenderer};
@@ -466,9 +506,37 @@ mod macos {
         };
         let w_num = NSNumber::new_u32(out_w);
         let h_num = NSNumber::new_u32(out_h);
-        let writer_keys: [&NSString; 3] = [codec_key, width_key, height_key];
-        let writer_vals: [&AnyObject; 3] = [codec_val.as_ref(), w_num.as_ref(), h_num.as_ref()];
-        let video_settings = NSDictionary::from_slices(&writer_keys, &writer_vals);
+        let video_settings = if let (
+            Some(color_props_key),
+            Some(prim_key),
+            Some(prim_709),
+            Some(tf_key),
+            Some(tf_709),
+            Some(mat_key),
+            Some(mat_709),
+        ) = unsafe {
+            (
+                AVVideoColorPropertiesKey,
+                AVVideoColorPrimariesKey,
+                AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey,
+                AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey,
+                AVVideoYCbCrMatrix_ITU_R_709_2,
+            )
+        } {
+            let c_keys: [&NSString; 3] = [prim_key, tf_key, mat_key];
+            let c_vals: [&AnyObject; 3] = [prim_709.as_ref(), tf_709.as_ref(), mat_709.as_ref()];
+            let color_props = NSDictionary::from_slices(&c_keys, &c_vals);
+            let writer_keys: [&NSString; 4] = [codec_key, width_key, height_key, color_props_key];
+            let writer_vals: [&AnyObject; 4] =
+                [codec_val.as_ref(), w_num.as_ref(), h_num.as_ref(), color_props.as_ref()];
+            NSDictionary::from_slices(&writer_keys, &writer_vals)
+        } else {
+            let writer_keys: [&NSString; 3] = [codec_key, width_key, height_key];
+            let writer_vals: [&AnyObject; 3] = [codec_val.as_ref(), w_num.as_ref(), h_num.as_ref()];
+            NSDictionary::from_slices(&writer_keys, &writer_vals)
+        };
 
         let video_input = unsafe {
             AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
@@ -535,9 +603,8 @@ mod macos {
             }
         })?;
         let mut renderer = VideoRenderer::new(device, queue, wgpu::TextureFormat::Rgba16Float);
-        let hook = ColorHookParams {
+        let base_hook = ColorHookParams {
             log_profile: config.log_profile.or(config.color_hook.log_profile),
-            tone_map_sdr: false,
             ..config.color_hook
         };
 
@@ -618,15 +685,20 @@ mod macos {
                         }
                         if let Some(img_buf) = unsafe { sample.image_buffer() } {
                             let color = color_desc_from_attachments(&img_buf, track_info.orientation);
+                            let is_hdr = matches!(color.transfer, ColorTransfer::Pq | ColorTransfer::Hlg);
+                            let frame_hook = ColorHookParams {
+                                tone_map_sdr: base_hook.tone_map_sdr || is_hdr,
+                                ..base_hook
+                            };
                             let gpu_frame = match importer.import_pixel_buffer(device, img_buf, color) {
                                 Ok(f) => f,
                                 Err(e) => return abort(format!("zero-copy import failed: {e}")),
                             };
-                            let linear_tex = renderer.render_to_linear_texture_capped(
+                            let linear_tex = renderer.render_to_linear_texture_inner(
                                 device,
                                 queue,
                                 &gpu_frame,
-                                hook,
+                                frame_hook,
                                 config.max_long_edge,
                             );
                             let f16_pixels = match develop_fn.as_deref_mut() {

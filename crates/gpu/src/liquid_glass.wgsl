@@ -84,7 +84,7 @@ fn vs_glass(
 ) -> GlassVsOut {
     let corner = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let scale = max(u.scale_factor, 0.5);
-    let pad = ceil(18.0 * scale);
+    let pad = ceil(14.0 * scale);
     let exp_origin = rect_px.xy - vec2<f32>(pad);
     let exp_size = rect_px.zw + vec2<f32>(pad * 2.0);
     let px = exp_origin + corner * exp_size;
@@ -151,17 +151,17 @@ fn fs_glass(in: GlassVsOut) -> @location(0) vec4<f32> {
     let is_capsule = in.extra.y;
 
     // Slight compression on interactive press (0..=1).
-    let press_scale = 1.0 - 0.025 * press;
+    let press_scale = 1.0 - 0.02 * press;
     let hs = max(in.half_size * press_scale, vec2<f32>(0.5));
     let d = sdf_glass(in.local, hs, radius_px * press_scale, is_capsule);
     let body_cov = clamp(0.5 - d, 0.0, 1.0);
 
-    // Exterior soft contact/drop shadow outside d > 0.
-    let shadow_p = in.local - vec2<f32>(0.0, 2.2 * scale);
+    // Tight exterior contact shadow outside d > 0.
+    let shadow_p = in.local - vec2<f32>(0.0, 1.2 * scale);
     let d_shadow = sdf_glass(shadow_p, hs, radius_px * press_scale, is_capsule);
-    let shadow_sigma = 6.5 * scale;
+    let shadow_sigma = 3.2 * scale;
     let shadow_dist = max(d_shadow, 0.0);
-    let shadow_strength = select(0.30, 0.18, is_light);
+    let shadow_strength = select(0.14, 0.08, is_light);
     let shadow_a = exp(-(shadow_dist * shadow_dist) / (2.0 * shadow_sigma * shadow_sigma)) * shadow_strength * (1.0 - body_cov);
 
     if (body_cov <= 0.0005 && shadow_a <= 0.0005) {
@@ -183,71 +183,48 @@ fn fs_glass(in: GlassVsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(out_rgb, out_a);
     }
 
-    let normal = sdf_normal(in.local, hs, radius_px * press_scale, is_capsule);
     let vp = max(u.viewport_px, vec2<f32>(1.0));
-    let uv_base = clamp(in.px / vp, vec2<f32>(0.0), vec2<f32>(1.0));
-
-    // Optical bevel refraction in the 3.5..=5.0 * scale px rim band inside the edge.
-    let bevel_w = 4.25 * scale;
-    let edge_dist = max(-d, 0.0);
-    let t_rim = clamp(edge_dist / bevel_w, 0.0, 1.0);
-    let bevel_profile = (1.0 - t_rim) * (1.0 - t_rim);
-    let press_boost = 1.0 + 0.45 * press;
-    let refract_px = 4.5 * scale * bevel_profile * press_boost;
+    let uv = clamp(in.px / vp, vec2<f32>(0.0), vec2<f32>(1.0));
     let local_norm = in.local / max(hs, vec2<f32>(1.0));
-    let press_mag_uv = -local_norm * (press * 0.012);
-    let uv_refract = clamp(uv_base - normal * (refract_px / vp) + press_mag_uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    // Subtle chromatic dispersion (<= 0.6 px R/B offset) in the bevel band.
-    let disp_px = 0.55 * bevel_profile;
-    let disp_uv = normal * (disp_px / vp);
-    let uv_r = clamp(uv_refract + disp_uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    let uv_b = clamp(uv_refract - disp_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    // Uniform frosted Kawase blur pyramid right to the superellipse/capsule edge
+    // (calm macOS `.glassEffect(.regular)` without plastic lens warp, dispersion, or crisp rim bleed).
+    let blur_mid = textureSampleLevel(blur_mid_tex, samp, uv, 0.0).rgb;
+    let blur_far = textureSampleLevel(blur_far_tex, samp, uv, 0.0).rgb;
+    var backdrop = mix(blur_mid, blur_far, 0.65);
 
-    let crisp_r = textureSampleLevel(src_tex, samp, uv_r, 0.0).r;
-    let crisp_g = textureSampleLevel(src_tex, samp, uv_refract, 0.0).g;
-    let crisp_b = textureSampleLevel(src_tex, samp, uv_b, 0.0).b;
-    let crisp_rgb = vec3<f32>(crisp_r, crisp_g, crisp_b);
-
-    let mid_r = textureSampleLevel(blur_mid_tex, samp, uv_r, 0.0).r;
-    let mid_g = textureSampleLevel(blur_mid_tex, samp, uv_refract, 0.0).g;
-    let mid_b = textureSampleLevel(blur_mid_tex, samp, uv_b, 0.0).b;
-    let blur_mid = vec3<f32>(mid_r, mid_g, mid_b);
-    let blur_far = textureSampleLevel(blur_far_tex, samp, uv_refract, 0.0).rgb;
-    let frosted_rgb = mix(blur_mid, blur_far, 0.55);
-
-    // Crisp scene near outer rim blended into frosted Kawase mip 2/3 in the interior.
-    let rim_crisp_mix = 1.0 - smoothstep(0.0, bevel_w, edge_dist);
-    var backdrop = mix(frosted_rgb, crisp_rgb, rim_crisp_mix * 0.85);
-
-    // Subtle vibrancy saturation lift (1.18x in linear light).
-    backdrop = lift_saturation(backdrop, 1.18);
+    // Subtle vibrancy saturation lift (1.08x in linear light).
+    backdrop = lift_saturation(backdrop, 1.08);
 
     // SurroundScheme tinting: smoky dark frost vs luminous light frost.
     var glass: vec3<f32>;
     if (is_light) {
         glass = mix(backdrop * 0.62 + vec3<f32>(0.24), vec3<f32>(0.76, 0.77, 0.79), 0.48);
-        glass += vec3<f32>(0.04 * hover + 0.05 * press);
+        glass += vec3<f32>(0.025 * hover + 0.035 * press);
     } else {
         glass = mix(backdrop * 0.56, vec3<f32>(0.036, 0.039, 0.048), 0.46);
-        glass += vec3<f32>(0.025 * hover + 0.04 * press);
+        glass += vec3<f32>(0.012 * hover + 0.020 * press);
     }
 
     // Optional caller tint.
     glass = mix(glass, in.tint_rgba.rgb, clamp(in.tint_rgba.a, 0.0, 1.0));
 
-    // Subtle top inner sheen.
-    let top_sheen = smoothstep(0.4, -0.8, local_norm.y) * select(0.045, 0.075, is_light);
+    // Whisper-subtle top inner sheen in linear light (<= 0.006 dark / 0.015 light).
+    let top_sheen = smoothstep(0.4, -0.8, local_norm.y) * select(0.005, 0.014, is_light);
     glass += vec3<f32>(top_sheen);
 
-    // 1 px directional top-left (-0.6, -0.8) Fresnel specular highlight rim along abs(d) < 1.0.
+    // Subtle crisp 1 px directional top-left (-0.6, -0.8) Fresnel hairline (~0.08 dark / 0.14 light max).
+    let normal = sdf_normal(in.local, hs, radius_px * press_scale, is_capsule);
     let light_dir = normalize(vec2<f32>(-0.6, -0.8));
     let ndotl = max(dot(normal, light_dir), 0.0);
     let bounce = max(dot(normal, -light_dir), 0.0);
-    let rim_band = clamp(1.0 - abs(d) / max(1.0, 0.85 * scale), 0.0, 1.0);
-    let fresnel_spec = rim_band * (0.06 + 0.58 * pow(ndotl, 1.35) + 0.05 * bounce);
-    let spec_col = select(vec3<f32>(0.92, 0.95, 1.0), vec3<f32>(1.0, 1.0, 1.0), is_light);
-    glass += spec_col * fresnel_spec * (1.0 + 0.25 * hover + 0.35 * press);
+    let hairline_w = max(1.0, 0.65 * scale);
+    let rim_band = clamp(1.0 - abs(d + 0.35) / hairline_w, 0.0, 1.0);
+    let rim_base = select(0.012, 0.020, is_light);
+    let rim_dir = select(0.062, 0.110, is_light);
+    let rim_bounce = select(0.006, 0.010, is_light);
+    let fresnel_spec = rim_band * (rim_base + rim_dir * pow(ndotl, 1.5) + rim_bounce * bounce);
+    glass += vec3<f32>(fresnel_spec * (1.0 + 0.15 * hover + 0.20 * press));
 
     // Premultiplied output: alpha = 1.0 inside glass body, smooth contact shadow outside.
     let out_rgb = glass * body_cov * opacity;

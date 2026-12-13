@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mirume_core::{CommandError, MediaKind, ObservedFile, Outcome, Registry, catalog};
 use mirume_db::project::ProjectDocument;
-use mirume_db::{DbError, Library};
+use mirume_db::{DbError, Library, XmpIngestEntry};
 use mirume_develop::look_match::{LookMatchModel, ReferenceLookStore};
 use mirume_develop::lut::FilmLutRegistry;
 use mirume_develop::{
@@ -164,7 +164,8 @@ impl Session {
             Arc::clone(&gate),
             std::env::consts::OS,
             concat!("Mirume ", env!("CARGO_PKG_VERSION")),
-        );
+        )
+        .with_fs(Arc::clone(&fs));
         let reference_looks = library.path().and_then(|p| p.parent()).map(|dir| {
             ReferenceLookStore::with_gate(dir.join("reference_looks"), Arc::clone(&gate))
         });
@@ -272,6 +273,12 @@ impl Session {
         self.gate.protect(&folder).map_err(|e| CommandError::Failed(e.to_string()))?;
         let volume = mirume_fsio::probe(&folder).map_err(|e| CommandError::Failed(e.to_string()))?;
         self.library.add_root(&path_text, &volume).map_err(db_error)?;
+        if let Some(doc) = self.project.as_ref()
+            && !doc.is_read_only()
+        {
+            let dn = folder.file_name().and_then(|n| n.to_str());
+            let _ = doc.upsert_root_by_path(&path_text, dn);
+        }
         // Roots inside the new one stay roots of their own (their files keep
         // their rows); the new root's listing skips them.
         self.roots.push(folder);
@@ -337,11 +344,42 @@ impl Session {
     }
 
     /// Scans every root: Pass A into the library, missing files marked,
-    /// then Pass B for new and changed files.
+    /// then Pass B for new and changed files, plus read-only `.xmp` sidecar ingestion.
     pub fn scan(&mut self) -> ScanStats {
+        self.scan_roots_internal(None).unwrap_or_default()
+    }
+
+    /// Rescans a single library root (`"Rescan Folder"`), enforcing the same
+    /// volume-ID unmount safety, `export_folder` exclusion, and read-only `.xmp`
+    /// sidecar ingestion as [`Self::scan`].
+    pub fn scan_root(&mut self, root_key: i64) -> Result<ScanStats, CommandError> {
+        self.scan_roots_internal(Some(root_key))
+    }
+
+    fn scan_roots_internal(&mut self, only_root_key: Option<i64>) -> Result<ScanStats, CommandError> {
         let t0 = Instant::now();
         let mut stats = ScanStats::default();
-        let roots = self.library.roots().unwrap_or_default();
+        let all_roots = self.library.roots().map_err(db_error)?;
+        let roots: Vec<_> = match only_root_key {
+            Some(wanted) => {
+                let matched: Vec<_> = all_roots.into_iter().filter(|r| r.key == wanted).collect();
+                if matched.is_empty() {
+                    return Err(CommandError::BadArguments(format!("unknown root key {wanted}")));
+                }
+                matched
+            }
+            None => all_roots,
+        };
+
+        let export_folder_paths: Vec<PathBuf> = self
+            .library
+            .export_folder_paths()
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let export_records = self.library.export_folders().unwrap_or_default();
+
         for root in &roots {
             let root_path = PathBuf::from(&root.path);
             let Ok(volume) = mirume_fsio::probe(&root_path) else {
@@ -349,23 +387,94 @@ impl Session {
                 stats.unreadable_dirs += 1;
                 continue;
             };
+            // Volume-ID safety guard (mirrors Swift ScanCoordinator.swift:650-656):
+            // Unmounting an external SSD or NAS can leave an empty mountpoint stub
+            // on the boot disk, which probes with the boot volume's UUID. Never scan
+            // or mark files missing when the probed volume ID mismatches!
+            let effective_volume_id = if root.volume_id.trim().is_empty() {
+                let _ = self.library.record_root_volume(root.key, &volume);
+                volume.id.clone()
+            } else if volume.id != root.volume_id {
+                stats.unreadable_dirs += 1;
+                continue;
+            } else {
+                root.volume_id.clone()
+            };
+
             let t_list = Instant::now();
             let known = match self.library.known_files(root.key) {
                 Ok(k) => k,
                 Err(_) => continue,
             };
+
+            let mut excluded: Vec<PathBuf> = self
+                .roots
+                .iter()
+                .filter(|r| **r != root_path && r.starts_with(&root_path))
+                .cloned()
+                .collect();
+            let mut export_rel_prefixes: Vec<String> = Vec::new();
+            for rec in &export_records {
+                if rec.root_key == root.key {
+                    let clean_rel = rec.relative_path.replace('\\', "/").trim_matches('/').to_owned();
+                    if !clean_rel.is_empty() {
+                        let abs = root_path.join(&clean_rel);
+                        if !excluded.contains(&abs) {
+                            excluded.push(abs.clone());
+                        }
+                        if let Ok(canon) = abs.canonicalize()
+                            && !excluded.contains(&canon)
+                        {
+                            excluded.push(canon);
+                        }
+                        export_rel_prefixes.push(clean_rel);
+                    }
+                }
+            }
+            let root_canon = root_path.canonicalize().ok();
+            for exp_path in &export_folder_paths {
+                if exp_path.starts_with(&root_path) && *exp_path != root_path {
+                    if !excluded.contains(exp_path) {
+                        excluded.push(exp_path.clone());
+                    }
+                    if let Ok(rel) = exp_path.strip_prefix(&root_path) {
+                        let clean = rel.to_string_lossy().replace('\\', "/").trim_matches('/').to_owned();
+                        if !clean.is_empty() && !export_rel_prefixes.contains(&clean) {
+                            export_rel_prefixes.push(clean);
+                        }
+                    }
+                } else if let (Some(rc), Ok(ec)) = (root_canon.as_ref(), exp_path.canonicalize())
+                    && ec.starts_with(rc)
+                    && ec != *rc
+                    && let Ok(rel) = ec.strip_prefix(rc)
+                {
+                    let adj = root_path.join(rel);
+                    if !excluded.contains(&adj) {
+                        excluded.push(adj);
+                    }
+                    let clean = rel.to_string_lossy().replace('\\', "/").trim_matches('/').to_owned();
+                    if !clean.is_empty() && !export_rel_prefixes.contains(&clean) {
+                        export_rel_prefixes.push(clean);
+                    }
+                }
+            }
+
             let options = ListOptions {
                 threads: if volume.is_local { 8 } else { 16 },
-                excluded: self.roots.iter().filter(|r| **r != root_path && r.starts_with(&root_path)).cloned().collect(),
+                excluded,
                 batch: BATCH,
             };
             let mut seen: HashSet<String> = HashSet::with_capacity(known.len());
             let mut jobs: Vec<Job> = Vec::new();
+            let mut xmp_candidates: Vec<(i64, PathBuf)> = Vec::new();
             let mut write_error = None;
             let listed = mirume_ingest::list_root(Arc::clone(&self.fs), &root_path, &options, |batch| {
                 let mut inserts: Vec<ObservedFile> = Vec::new();
                 let mut updates = Vec::new();
                 for f in batch {
+                    if is_inside_export_prefix(&f.rel, &export_rel_prefixes) {
+                        continue;
+                    }
                     match known.get(&f.rel) {
                         None => inserts.push(f),
                         Some(k) => {
@@ -374,18 +483,22 @@ impl Session {
                                 stats.changed += usize::from(changed);
                                 updates.push((k.key, f.clone()));
                             }
+                            let full_path = root_path.join(&f.rel);
                             if changed || !k.metadata_current {
-                                jobs.push(Job { key: k.key, path: root_path.join(&f.rel), kind: f.kind });
+                                jobs.push(Job { key: k.key, path: full_path.clone(), kind: f.kind });
                             }
+                            xmp_candidates.push((k.key, full_path));
                             seen.insert(f.rel);
                         }
                     }
                 }
-                match self.library.apply_listing(root.key, &root.volume_id, &inserts, &updates) {
+                match self.library.apply_listing(root.key, &effective_volume_id, &inserts, &updates) {
                     Ok(keys) => {
                         stats.new += keys.len();
                         for (key, f) in keys.into_iter().zip(inserts) {
-                            jobs.push(Job { key, path: root_path.join(&f.rel), kind: f.kind });
+                            let full_path = root_path.join(&f.rel);
+                            jobs.push(Job { key, path: full_path.clone(), kind: f.kind });
+                            xmp_candidates.push((key, full_path));
                             seen.insert(f.rel);
                         }
                     }
@@ -405,11 +518,17 @@ impl Session {
             if write_error.is_some() {
                 continue;
             }
-            // Only a complete listing may mark files missing: a folder that
-            // could not be read is not evidence that its files are gone.
-            if listing.unreadable_dirs == 0 {
-                let gone: Vec<i64> =
-                    known.iter().filter(|(rel, k)| !k.missing && !seen.contains(*rel)).map(|(_, k)| k.key).collect();
+            // Only a complete listing on a still-mounted matching volume may mark files missing.
+            let still_same_volume = mirume_fsio::probe(&root_path)
+                .is_ok_and(|re_probed| re_probed.id == effective_volume_id);
+            if listing.unreadable_dirs == 0 && still_same_volume {
+                let gone: Vec<i64> = known
+                    .iter()
+                    .filter(|(rel, k)| {
+                        !k.missing && !seen.contains(*rel) && !is_inside_export_prefix(rel, &export_rel_prefixes)
+                    })
+                    .map(|(_, k)| k.key)
+                    .collect();
                 stats.missing += gone.len();
                 let _ = self.library.mark_missing(&gone);
             }
@@ -422,6 +541,10 @@ impl Session {
                 let rows: Vec<_> = done.into_iter().filter_map(|d| Some((d.key, d.meta?))).collect();
                 let _ = library.write_metadata(&rows);
             });
+            if listing.sidecars > 0 && !xmp_candidates.is_empty() {
+                let xmp_entries = read_xmp_sidecars_for_candidates(&*self.fs, &xmp_candidates);
+                let _ = self.library.import_xmp_sidecar_metadata(&xmp_entries);
+            }
             stats.metadata_read += (b.files - b.unreadable) as usize;
             stats.unreadable_files += b.unreadable as usize;
             stats.bytes_read += b.bytes_read;
@@ -432,7 +555,7 @@ impl Session {
         stats.items = self.items.len();
         stats.seconds = t0.elapsed().as_secs_f64();
         self.last_scan = Some(stats.clone());
-        stats
+        Ok(stats)
     }
 
     /// Generates thumbnails for every present library item whose thumbnail is
@@ -738,6 +861,67 @@ impl Session {
     }
 }
 
+fn is_inside_export_prefix(rel: &str, prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    let norm = rel.replace('\\', "/");
+    let norm_lower = norm.to_lowercase();
+    prefixes.iter().any(|p| {
+        let pl = p.to_lowercase();
+        norm_lower == pl || norm_lower.starts_with(&format!("{pl}/"))
+    })
+}
+
+fn read_xmp_sidecars_for_candidates(fs: &dyn SourceFs, candidates: &[(i64, PathBuf)]) -> Vec<XmpIngestEntry> {
+    let mut out = Vec::new();
+    for (file_key, media_path) in candidates {
+        let mut full_os = media_path.as_os_str().to_os_string();
+        full_os.push(".xmp");
+        let full_xmp = PathBuf::from(full_os);
+        let stem_xmp = media_path.with_extension("xmp");
+
+        let meta_opt = match mirume_media::xmp::read_sidecar(fs, &full_xmp) {
+            Ok(Some(m)) => Some(m),
+            _ if stem_xmp != *media_path => mirume_media::xmp::read_sidecar(fs, &stem_xmp).ok().flatten(),
+            _ => None,
+        };
+        let Some(meta) = meta_opt else { continue };
+        let (stars, is_rejected) = match meta.rating {
+            Some(-1) => (None, true),
+            Some(s @ 1..=5) => (Some(s as u8), false),
+            _ => (None, false),
+        };
+        let label = meta.label.as_deref().and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    mirume_core::smart_album::ColorLabel::from_xmp_label(trimmed)
+                        .map_or_else(|| trimmed.to_owned(), |c| c.xmp_name().to_owned()),
+                )
+            }
+        });
+        let keywords: Vec<String> = meta
+            .keywords
+            .into_iter()
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
+            .collect();
+        if stars.is_some() || is_rejected || label.is_some() || !keywords.is_empty() {
+            out.push(XmpIngestEntry {
+                file_key: *file_key,
+                stars,
+                is_rejected,
+                label,
+                keywords,
+            });
+        }
+    }
+    out
+}
+
 fn db_error(e: DbError) -> CommandError {
     CommandError::Failed(e.to_string())
 }
@@ -778,17 +962,15 @@ fn parse_bool_toggle(args: &[String], current: bool) -> Result<bool, CommandErro
 
 fn parse_label(args: &[String]) -> Result<Option<&'static str>, CommandError> {
     let [v] = args else {
-        return Err(CommandError::BadArguments("expected <none|red|orange|yellow|green|blue|purple>".into()));
+        return Err(CommandError::BadArguments("expected <none|red|orange|yellow|green|blue|purple|pink>".into()));
     };
-    match v.trim().to_ascii_lowercase().as_str() {
-        "" | "none" => Ok(None),
-        "red" => Ok(Some("Red")),
-        "orange" => Ok(Some("Orange")),
-        "yellow" => Ok(Some("Yellow")),
-        "green" => Ok(Some("Green")),
-        "blue" => Ok(Some("Blue")),
-        "purple" => Ok(Some("Purple")),
-        _ => Err(CommandError::BadArguments(format!("unknown label {v}"))),
+    let trimmed = v.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    match mirume_core::smart_album::ColorLabel::from_xmp_label(trimmed) {
+        Some(lbl) => Ok(Some(lbl.xmp_name())),
+        None => Err(CommandError::BadArguments(format!("unknown label {v}"))),
     }
 }
 

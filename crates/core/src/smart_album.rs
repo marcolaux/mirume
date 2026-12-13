@@ -16,12 +16,19 @@ pub const APPLE_EPOCH_OFFSET: f64 = 978_307_200.0;
 /// Capture One (`ZCOLOR_TAG_INDEX`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColorLabel {
+    #[serde(alias = "red", alias = "RED")]
     Red,
+    #[serde(alias = "orange", alias = "ORANGE")]
     Orange,
+    #[serde(alias = "yellow", alias = "YELLOW")]
     Yellow,
+    #[serde(alias = "green", alias = "GREEN")]
     Green,
+    #[serde(alias = "blue", alias = "BLUE")]
     Blue,
+    #[serde(alias = "purple", alias = "PURPLE")]
     Purple,
+    #[serde(alias = "pink", alias = "PINK")]
     Pink,
 }
 
@@ -641,10 +648,19 @@ mod tests {
 
     #[test]
     fn color_label_parses_xmp_and_capture_one() {
+        assert_eq!(ColorLabel::ALL.len(), 7);
         assert_eq!(ColorLabel::from_xmp_label("Grün"), Some(ColorLabel::Green));
         assert_eq!(ColorLabel::from_xmp_label("Review"), Some(ColorLabel::Blue));
+        assert_eq!(ColorLabel::from_xmp_label("pink"), Some(ColorLabel::Pink));
+        assert_eq!(ColorLabel::from_xmp_label("Rosa"), Some(ColorLabel::Pink));
+        assert_eq!(ColorLabel::from_xmp_label("Magenta"), Some(ColorLabel::Pink));
+        assert_eq!(ColorLabel::Pink.xmp_name(), "Pink");
+        assert_eq!(ColorLabel::Pink.capture_one_index(), 6);
         assert_eq!(ColorLabel::from_capture_one_index(1), Some(ColorLabel::Red));
         assert_eq!(ColorLabel::from_capture_one_index(6), Some(ColorLabel::Pink));
         assert_eq!(ColorLabel::from_capture_one_index(0), None);
+        let decoded: ColorLabel = serde_json::from_str("\"pink\"").expect("lowercase pink");
+        assert_eq!(decoded, ColorLabel::Pink);
+        assert_eq!(serde_json::to_string(&ColorLabel::Pink).expect("ser"), "\"Pink\"");
     }
 }

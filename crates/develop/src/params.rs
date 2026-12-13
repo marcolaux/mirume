@@ -4,8 +4,8 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::recipe::{
-    BaseToneCurve, ClarityMethod, ClarityMode, CurvePoint, Curves, EditRecipe, Layer, Levels, LevelsChannel, Mask,
-    MaskLayer, MaskShape, ProcessVersion, WhiteBalance, curve_points_are_identity,
+    BaseToneCurve, ClarityMethod, ClarityMode, CurvePoint, Curves, EditRecipe, Layer, Levels, LevelsChannel,
+    LogInterpretation, Mask, MaskLayer, MaskShape, ProcessVersion, WhiteBalance, curve_points_are_identity,
 };
 
 /// Maximum local adjustment layers evaluated in one fused pass.
@@ -143,11 +143,48 @@ pub struct StageFlags {
     pub has_extended_finish: bool,
 }
 
+/// Resolves the effective `(tone_curve, highlight_recovery, high_dynamic_range, vendor_lens_correction)`
+/// for `recipe` given whether the source asset is a scene-referred RAW (`is_raw = true`) or a
+/// display-referred raster (`is_raw = false`).
+///
+/// - When `is_raw == true`: defaults (`recipe.base == None`, including after `recipe.normalized()`)
+///   resolve to `BaseCharacteristics::default()` (`BaseToneCurve::Auto`, `highlight_recovery = true`,
+///   `vendor_lens_correction = true`, `high_dynamic_range = false`), while explicit changes to
+///   `BaseToneCurve::Linear` or `highlight_recovery = false` genuinely disable the filmic curve
+///   or highlight desaturation rolloff.
+/// - When `is_raw == false`: defaults (`recipe.base == None`) stay linear (`BaseToneCurve::Linear`,
+///   `highlight_recovery = false`) so display-referred JPEGs/PNGs/HEICs never get a double filmic
+///   S-curve, and toggling `vendor_lens_correction` or `log_interpretation` on a JPEG does NOT
+///   accidentally turn on a RAW filmic S-curve, while explicit non-normalized unit tests setting
+///   `BaseCharacteristics { tone_curve: Auto, .. }` continue to work unchanged.
+pub fn effective_base_characteristics(recipe: &EditRecipe, is_raw: bool) -> (BaseToneCurve, bool, bool, bool) {
+    if is_raw {
+        let b = recipe.base.unwrap_or_default();
+        return (b.tone_curve, b.highlight_recovery, b.high_dynamic_range, b.vendor_lens_correction);
+    }
+    match recipe.base {
+        None => (BaseToneCurve::Linear, false, false, true),
+        Some(b) => {
+            if (!b.vendor_lens_correction || b.log_interpretation != LogInterpretation::Automatic)
+                && !b.high_dynamic_range
+            {
+                (BaseToneCurve::Linear, false, false, b.vendor_lens_correction)
+            } else {
+                (b.tone_curve, b.highlight_recovery, b.high_dynamic_range, b.vendor_lens_correction)
+            }
+        }
+    }
+}
+
 impl StageFlags {
     pub fn from_recipe(recipe: &EditRecipe, has_dng_optics: bool) -> Self {
-        let explicit_base = recipe.base;
+        Self::from_recipe_with_source(recipe, has_dng_optics, false)
+    }
+
+    pub fn from_recipe_with_source(recipe: &EditRecipe, has_dng_optics: bool, is_raw: bool) -> Self {
+        let (tone_curve, _hl_recovery, _hdr_headroom, vendor_lens) =
+            effective_base_characteristics(recipe, is_raw);
         let norm = recipe.normalized();
-        let vendor_lens = explicit_base.is_none_or(|b| b.vendor_lens_correction);
         let has_pre_lens = norm.lens.is_some_and(|l| !l.is_identity()) || (has_dng_optics && vendor_lens);
         let has_noise_reduction = norm.noise_reduction.is_some_and(|nr| {
             nr.luminance.unwrap_or(0.0) > 0.0 || nr.color.unwrap_or(0.0) > 0.0
@@ -157,7 +194,7 @@ impl StageFlags {
         let has_adaptive_tone = norm.adaptive_tone.is_some_and(|a| !a.is_identity());
         let has_monochrome_structure = norm.monochrome.is_some_and(|m| m.has_structure());
 
-        let has_base_curve = explicit_base.is_some_and(|b| b.tone_curve == BaseToneCurve::Auto);
+        let has_base_curve = tone_curve == BaseToneCurve::Auto;
         let has_color_editor = norm.color_editor.as_ref().is_some_and(|e| !e.is_identity());
         let has_color_balance = norm.color_balance.is_some_and(|b| !b.is_identity());
         let has_bw_split = norm
@@ -257,9 +294,17 @@ pub struct DevelopPlan {
 
 impl DevelopPlan {
     pub fn from_recipe(recipe: &EditRecipe) -> Self {
+        Self::from_recipe_with_source(recipe, false, None)
+    }
+
+    pub fn from_recipe_with_source(
+        recipe: &EditRecipe,
+        is_raw: bool,
+        as_shot_wb: Option<(f64, f64)>,
+    ) -> Self {
         let norm = recipe.normalized();
         let wb = match norm.white_balance {
-            Some(w) => wb_multipliers(w.temperature, w.tint),
+            Some(w) => wb_multipliers_relative(w.temperature, w.tint, as_shot_wb),
             None => [1.0, 1.0, 1.0],
         };
         let exp = norm.exposure.unwrap_or_default();
@@ -358,9 +403,11 @@ impl DevelopPlan {
             ClarityMethod::Punch => 1.0,
             ClarityMethod::Neutral => 2.0,
         };
-        // Pack RAW highlight desaturation rolloff (0.4) into bw_tint[3] when BaseCharacteristics
-        // explicitly requests highlight_recovery.
-        if recipe.base.is_some_and(|b| b.highlight_recovery) {
+        // Pack RAW highlight desaturation rolloff (0.4) into bw_tint[3] when effective
+        // BaseCharacteristics enables highlight_recovery.
+        let (_tone_curve, highlight_recovery, _hdr_headroom, _vendor_lens) =
+            effective_base_characteristics(recipe, is_raw);
+        if highlight_recovery {
             u.bw_tint[3] = 0.4;
         }
 
@@ -622,15 +669,36 @@ pub fn bake_tone_lut(
 ///
 /// Exact identity `[1.0, 1.0, 1.0]` at `(None | Some(6500), None | Some(0))`.
 pub fn wb_multipliers(temperature: Option<f64>, tint: Option<f64>) -> [f32; 3] {
-    let temp = temperature.unwrap_or(WhiteBalance::NEUTRAL_TEMP).clamp(WhiteBalance::TEMP_MIN, WhiteBalance::TEMP_MAX);
-    let tint = tint.unwrap_or(0.0).clamp(WhiteBalance::TINT_MIN, WhiteBalance::TINT_MAX);
-    if (temp - WhiteBalance::NEUTRAL_TEMP).abs() < 1e-4 && tint.abs() < 1e-4 {
+    wb_multipliers_relative(temperature, tint, None)
+}
+
+/// Computes luminance-normalised linear RGB white-balance adaptation multipliers
+/// relative to `as_shot` `(shot_kelvin, shot_tint)` when provided, or relative to
+/// `(6500.0, 0.0)` when `as_shot` is `None`.
+///
+/// Exact identity `[1.0, 1.0, 1.0]` when `(temperature, tint)` matches `as_shot`
+/// (so nudging Temperature by 50 K from `as_shot` produces a smooth delta with zero jump).
+pub fn wb_multipliers_relative(
+    temperature: Option<f64>,
+    tint: Option<f64>,
+    as_shot: Option<(f64, f64)>,
+) -> [f32; 3] {
+    let (ref_temp, ref_tint) = match as_shot {
+        Some((sk, st)) => (
+            sk.clamp(WhiteBalance::TEMP_MIN, WhiteBalance::TEMP_MAX),
+            st.clamp(WhiteBalance::TINT_MIN, WhiteBalance::TINT_MAX),
+        ),
+        None => (WhiteBalance::NEUTRAL_TEMP, 0.0),
+    };
+    let temp = temperature.unwrap_or(ref_temp).clamp(WhiteBalance::TEMP_MIN, WhiteBalance::TEMP_MAX);
+    let tint = tint.unwrap_or(ref_tint).clamp(WhiteBalance::TINT_MIN, WhiteBalance::TINT_MAX);
+    if (temp - ref_temp).abs() < 1e-4 && (tint - ref_tint).abs() < 1e-4 {
         return [1.0, 1.0, 1.0];
     }
-    let mired_ref = 1_000_000.0 / WhiteBalance::NEUTRAL_TEMP;
+    let mired_ref = 1_000_000.0 / ref_temp;
     let mired = 1_000_000.0 / temp;
     let warm = (mired_ref - mired) / 250.0;
-    let magenta = tint / 150.0;
+    let magenta = (tint - ref_tint) / 150.0;
 
     let r = (2.0_f64.powf(warm * 0.55 + magenta * 0.15)) as f32;
     let g = (2.0_f64.powf(-magenta * 0.35)) as f32;

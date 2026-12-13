@@ -27,6 +27,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { id: "rust.v1.browse", run: v1_browse },
     Migration { id: "rust.v2.compat", run: v2_compat },
     Migration { id: "rust.v3.immich", run: v3_immich },
+    Migration { id: "rust.v4.xmp_dismiss", run: v4_xmp_dismiss },
 ];
 
 /// Every GRDB migration identifier shipped by the Swift app (`v1` through `v22`).
@@ -387,6 +388,17 @@ pub(crate) fn v2_compat(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )?;
 
     // Additive columns for Swift libraries upgraded from v13..v20.
+    ensure_column(tx, "virtual_copy", "stars", "INTEGER")?;
+    ensure_column(tx, "virtual_copy", "is_rejected", "BOOLEAN NOT NULL DEFAULT 0")?;
+    ensure_column(tx, "virtual_copy", "label", "TEXT")?;
+    ensure_column(tx, "virtual_copy", "rating_updated_at", "DOUBLE")?;
+    ensure_column(tx, "virtual_copy", "note", "TEXT")?;
+    ensure_column(tx, "virtual_copy", "note_updated_at", "DOUBLE")?;
+    ensure_column(tx, "virtual_copy", "log_override", "BOOLEAN NOT NULL DEFAULT 0")?;
+    ensure_column(tx, "virtual_copy", "log_profile", "TEXT")?;
+    ensure_column(tx, "virtual_copy", "edit_recipe", "BLOB")?;
+    ensure_column(tx, "virtual_copy", "edit_recipe_hash", "TEXT")?;
+    ensure_column(tx, "virtual_copy", "edit_updated_at", "DOUBLE")?;
     ensure_column(tx, "virtual_copy", "binned_at", "DOUBLE")?;
     ensure_column(tx, "album", "parent_key", "INTEGER REFERENCES album_group(key) ON DELETE SET NULL")?;
     ensure_column(tx, "album", "external_id", "TEXT")?;
@@ -522,6 +534,19 @@ pub(crate) fn v3_immich(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     ensure_column(tx, "immich_path_mapping", "kind", "TEXT NOT NULL DEFAULT 'external'")?;
     ensure_column(tx, "immich_asset", "visibility", "TEXT")?;
     Ok(())
+}
+
+/// Non-mutating foreign Lightroom `crs:` XMP acknowledgement table (`rust.v4.xmp_dismiss`).
+pub(crate) fn v4_xmp_dismiss(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS dismissed_foreign_xmp (
+            file_key   INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            crs_hash   TEXT    NOT NULL,
+            updated_at DOUBLE  NOT NULL
+        );
+        ",
+    )
 }
 
 fn ensure_column(tx: &Transaction<'_>, table: &str, column: &str, definition: &str) -> rusqlite::Result<()> {

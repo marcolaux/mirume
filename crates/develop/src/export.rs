@@ -7,12 +7,18 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mirume_fsio::write::{WriteError, WriteGate};
 use mirume_gpu::GpuContext;
+use mirume_raw::{DngFixVignetteRadial, DngWarpRectilinear};
 
-use crate::cpu::{MomentsQuality, render_cpu_tiled};
+use crate::cpu::{DevelopContext, MomentsQuality, render_cpu_tiled_with_context};
 use crate::gpu::DevelopEngine;
+use crate::lut::{FilmLutRegistry, LutResolver, bundled_film_luts};
+use crate::masks::ExternalMaskProvider;
+use crate::optics::{DngOptics, GeometryMath};
+use crate::params::StageFlags;
 use crate::recipe::EditRecipe;
 use crate::tiles::TileImage;
 
@@ -60,6 +66,7 @@ pub enum ExportError {
     Write(WriteError),
     Encode(String),
     UnsupportedFormat(String),
+    Cancelled,
 }
 
 impl std::fmt::Display for ExportError {
@@ -68,7 +75,66 @@ impl std::fmt::Display for ExportError {
             Self::Write(e) => write!(f, "{e}"),
             Self::Encode(m) => write!(f, "export encode failed: {m}"),
             Self::UnsupportedFormat(m) => write!(f, "unsupported export format: {m}"),
+            Self::Cancelled => write!(f, "export cancelled"),
         }
+    }
+}
+
+/// Optional per-asset develop context for still export (custom/bundled 3D `.cube` LUTs,
+/// external AI/Face masks, embedded DNG lens opcodes, RAW base characteristics, and
+/// as-shot white-balance baseline).
+#[derive(Clone, Default)]
+pub struct ExportDevelopContext {
+    pub lut_resolver: Option<Arc<dyn LutResolver>>,
+    pub external_masks: Option<Arc<ExternalMaskProvider>>,
+    pub dng_warp: Option<DngWarpRectilinear>,
+    pub dng_vignette: Option<DngFixVignetteRadial>,
+    pub is_raw: bool,
+    pub as_shot_wb: Option<(f64, f64)>,
+}
+
+impl std::fmt::Debug for ExportDevelopContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportDevelopContext")
+            .field("has_lut_resolver", &self.lut_resolver.is_some())
+            .field("has_external_masks", &self.external_masks.is_some())
+            .field("has_dng_warp", &self.dng_warp.is_some())
+            .field("has_dng_vignette", &self.dng_vignette.is_some())
+            .field("is_raw", &self.is_raw)
+            .field("as_shot_wb", &self.as_shot_wb)
+            .finish()
+    }
+}
+
+impl ExportDevelopContext {
+    pub fn with_lut_resolver(mut self, resolver: Option<Arc<dyn LutResolver>>) -> Self {
+        self.lut_resolver = resolver;
+        self
+    }
+
+    pub fn with_external_masks(mut self, masks: Option<Arc<ExternalMaskProvider>>) -> Self {
+        self.external_masks = masks;
+        self
+    }
+
+    pub fn with_dng_opcodes(
+        mut self,
+        warp: Option<DngWarpRectilinear>,
+        vignette: Option<DngFixVignetteRadial>,
+    ) -> Self {
+        self.dng_warp = warp;
+        self.dng_vignette = vignette;
+        self
+    }
+
+    pub fn with_is_raw(mut self, is_raw: bool) -> Self {
+        self.is_raw = is_raw;
+        self
+    }
+
+    pub fn with_as_shot_wb(mut self, wb: Option<(f64, f64)>) -> Self {
+        self.as_shot_wb = wb;
+        self
     }
 }
 
@@ -126,20 +192,84 @@ pub fn develop_upright_tiles(
     recipe: &EditRecipe,
     gpu: Option<&GpuContext>,
 ) -> (TileImage, bool) {
-    let upright = orient_tile_image(source, orientation);
-    if let Some(ctx) = gpu
-        && upright.width() <= ctx.device.limits().max_texture_dimension_2d
-        && upright.height() <= ctx.device.limits().max_texture_dimension_2d
+    develop_upright_tiles_with_context(source, orientation, recipe, gpu, &ExportDevelopContext::default())
+}
+
+/// Like [`develop_upright_tiles`], binding [`ExportDevelopContext`] (`lut_resolver` with
+/// automatic bundled `spektrafilm` fallback, `external_masks`, `dng_warp`/`dng_vignette`,
+/// `is_raw`, and `as_shot_wb`) on both GPU and CPU fallback paths.
+pub fn develop_upright_tiles_with_context(
+    source: &TileImage,
+    orientation: u16,
+    recipe: &EditRecipe,
+    gpu: Option<&GpuContext>,
+    dev_ctx: &ExportDevelopContext,
+) -> (TileImage, bool) {
+    let fallback_bundled: Option<Arc<dyn LutResolver>> = if dev_ctx.lut_resolver.is_none() && bundled_film_luts().is_none()
     {
-        let mut engine = DevelopEngine::new(ctx.device.clone(), ctx.queue.clone());
-        let flat = upright.to_rgba_f32();
-        engine.load_rgba_f32(upright.width(), upright.height(), &flat, 1);
-        match engine.export_tiled(recipe) {
-            Some((tiles, _)) => return (tiles, true),
-            None => return (render_cpu_tiled(&upright, recipe, MomentsQuality::Full), false),
+        FilmLutRegistry::load_bundled().ok().map(|r| Arc::new(r) as Arc<dyn LutResolver>)
+    } else {
+        None
+    };
+    let effective_lut_resolver = dev_ctx.lut_resolver.clone().or(fallback_bundled);
+
+    let dng = if dev_ctx.dng_warp.is_none() && dev_ctx.dng_vignette.is_none() {
+        None
+    } else {
+        Some(DngOptics {
+            warp: dev_ctx.dng_warp.clone(),
+            vignette: dev_ctx.dng_vignette.clone(),
+        })
+    };
+    let has_dng = dng.as_ref().is_some_and(|d| !d.is_empty());
+    let flags = StageFlags::from_recipe_with_source(recipe, has_dng, dev_ctx.is_raw);
+
+    // When extended stages (DNG lens opcodes in sensor space, Stage 3 LUTs/base curve, or
+    // upright LayerCompositor) are active, keep sensor pixels un-rotated on input and pass
+    // `orientation` to the engine so Stage 1 DNG opcodes run in sensor space and Stage 4b
+    // layers/masks run in upright EXIF-oriented space! On the M4 fast path, pre-orient upright.
+    let (work_tiles, engine_orient) = if flags.uses_extended_pipeline() {
+        (std::borrow::Cow::Borrowed(source), orientation.clamp(1, 8))
+    } else {
+        (std::borrow::Cow::Owned(orient_tile_image(source, orientation)), 1u16)
+    };
+
+    let (upright_w, upright_h) = GeometryMath::exif_oriented_size(work_tiles.width(), work_tiles.height(), engine_orient);
+
+    let cpu_fallback = || {
+        let cpu_ctx = DevelopContext {
+            orientation: engine_orient,
+            dng: dng.as_ref(),
+            lut_resolver: effective_lut_resolver.as_deref(),
+            external_masks: dev_ctx.external_masks.as_deref(),
+            mask_overlay: Default::default(),
+            is_raw: dev_ctx.is_raw,
+            as_shot_wb: dev_ctx.as_shot_wb,
+        };
+        render_cpu_tiled_with_context(&work_tiles, recipe, MomentsQuality::Full, cpu_ctx)
+    };
+
+    if let Some(ctx) = gpu {
+        let max_dim = ctx.device.limits().max_texture_dimension_2d;
+        if work_tiles.width() <= max_dim
+            && work_tiles.height() <= max_dim
+            && upright_w <= max_dim
+            && upright_h <= max_dim
+        {
+            let mut engine = DevelopEngine::new(ctx.device.clone(), ctx.queue.clone());
+            engine.set_is_raw(dev_ctx.is_raw);
+            engine.set_as_shot_wb(dev_ctx.as_shot_wb);
+            engine.set_dng_opcodes(dev_ctx.dng_warp.clone(), dev_ctx.dng_vignette.clone());
+            engine.set_lut_resolver(effective_lut_resolver.clone());
+            engine.set_external_masks(dev_ctx.external_masks.clone());
+            let flat = work_tiles.to_rgba_f32();
+            engine.load_rgba_f32(work_tiles.width(), work_tiles.height(), &flat, engine_orient);
+            if let Some((tiles, _)) = engine.export_tiled(recipe) {
+                return (tiles, true);
+            }
         }
     }
-    (render_cpu_tiled(&upright, recipe, MomentsQuality::Full), false)
+    (cpu_fallback(), false)
 }
 
 /// Applies `recipe` to a scene-linear [`TileImage`] (GPU tiled when `gpu` is
@@ -167,10 +297,35 @@ pub fn export_tiled_image_oriented(
     gate: &WriteGate,
     gpu: Option<&GpuContext>,
 ) -> Result<ExportOutcome, ExportError> {
+    export_tiled_image_with_context(
+        source,
+        orientation,
+        recipe,
+        dest,
+        options,
+        gate,
+        gpu,
+        &ExportDevelopContext::default(),
+    )
+}
+
+/// Full-context tiled still export binding [`ExportDevelopContext`] (`lut_resolver`,
+/// `external_masks`, `dng_warp`, `dng_vignette`, `is_raw`, `as_shot_wb`).
+#[allow(clippy::too_many_arguments)]
+pub fn export_tiled_image_with_context(
+    source: &TileImage,
+    orientation: u16,
+    recipe: &EditRecipe,
+    dest: &Path,
+    options: &ExportOptions,
+    gate: &WriteGate,
+    gpu: Option<&GpuContext>,
+    dev_ctx: &ExportDevelopContext,
+) -> Result<ExportOutcome, ExportError> {
     // Check write gate BEFORE spending time rendering!
     let checked = gate.check(dest)?;
 
-    let (developed, used_gpu) = develop_upright_tiles(source, orientation, recipe, gpu);
+    let (developed, used_gpu) = develop_upright_tiles_with_context(source, orientation, recipe, gpu, dev_ctx);
 
     let bytes = encode_tiles(&developed, options.format)?;
     let mut file = gate.create_new(&checked)?;

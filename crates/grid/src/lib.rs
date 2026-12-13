@@ -32,10 +32,10 @@ mod source;
 
 pub use edited_thumb::{
     EDITED_THUMB_JPEG_QUALITY, EDITED_THUMB_MAX_EDGE, EditedThumbJob, EditedThumbWorker,
-    render_edited_thumbnail_jpeg,
+    render_edited_thumbnail_jpeg, render_edited_thumbnail_jpeg_with_context,
 };
 pub use item::{Item, MediaKind, Run, SortOrder, day_number, day_runs, find, locate};
-pub use layout::{Hit, Layout, Mode, Params, Placed, Rect, Section};
+pub use layout::{Hit, Layout, LayoutOptions, Mode, Params, Placed, Rect, Section};
 pub use loader::{Decoder, LoaderStats};
 pub use model::{Anchor, CopyGroupRole, GridModel, View, ViewSlot};
 pub use nav::Nav;

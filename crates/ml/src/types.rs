@@ -1,7 +1,6 @@
 //! Cross-platform vision data types: sRGB RGBA views, R8 masks, multi-instance
 //! segmentation, top-left normalized face landmarks, and 768-d feature prints.
 
-use std::collections::VecDeque;
 use std::f32::consts::PI;
 
 use half::f16;
@@ -556,10 +555,13 @@ impl InstanceSegmentation {
             }
         }
 
-        // 3. Exclude every instance hit by a negative click.
+        // 3. Exclude every instance hit by a negative click (and pixel-wise subtract
+        //    excluded sub-instances so hierarchical/overlapping foreground masks are carved out).
+        let mut excluded = vec![false; self.instances.len()];
         for &[nx, ny] in negative_pts {
             if let Some(idx) = self.hit_instance_index(nx, ny) {
                 selected[idx] = false;
+                excluded[idx] = true;
             }
         }
 
@@ -581,7 +583,18 @@ impl InstanceSegmentation {
             });
         }
 
-        combined.filter(|m| !m.is_empty())
+        if let Some(mut acc) = combined {
+            for (idx, &sub) in excluded.iter().enumerate() {
+                if sub {
+                    acc = acc.subtract(&self.instances[idx].mask);
+                }
+            }
+            if !acc.is_empty() {
+                return Some(acc);
+            }
+        }
+
+        None
     }
 
     fn hit_instance_index(&self, norm_x: f32, norm_y: f32) -> Option<usize> {
@@ -616,9 +629,14 @@ fn rect_overlap_ratio(a: [f32; 4], b: [f32; 4]) -> f32 {
     inter / area_a
 }
 
-/// Salient-region fallback used when interactive selection points miss all
-/// detected foreground instances: grows a connected color-similar region from
-/// `positive_pts`, excludes regions near `negative_pts`, and respects optional `bbox`.
+/// Perceptual OKLab bilateral affinity fallback used when interactive selection
+/// points miss all detected foreground instances (e.g. sky, foliage, wall, or
+/// background), or when a `bbox` is drawn without explicit seed points.
+///
+/// Combines perceptual OKLab multi-seed positive affinity, negative-seed color
+/// & spatial exclusion, `bbox` region framing (sampling `bbox` center as positive
+/// seeds and exterior `bbox` perimeter as negative seeds when `positive_pts` is
+/// empty), and a 3×3 edge-preserving joint-bilateral feathering pass.
 pub fn salient_region_fallback(
     img: &Rgba8ImageView<'_>,
     positive_pts: &[[f32; 2]],
@@ -629,104 +647,274 @@ pub fn salient_region_fallback(
     let w = img.width as usize;
     let h = img.height as usize;
 
-    if positive_pts.is_empty() {
-        if let Some([bx, by, bw, bh]) = bbox {
-            let mut mask = R8Mask::empty(img.width, img.height);
-            let x0 = ((bx.clamp(0.0, 1.0) * w as f32).floor() as usize).min(w);
-            let y0 = ((by.clamp(0.0, 1.0) * h as f32).floor() as usize).min(h);
-            let x1 = (((bx + bw).clamp(0.0, 1.0) * w as f32).ceil() as usize).min(w);
-            let y1 = (((by + bh).clamp(0.0, 1.0) * h as f32).ceil() as usize).min(h);
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    mask.pixels[y * w + x] = 255;
-                }
-            }
-            return Ok(mask);
+    let valid_bbox = bbox.and_then(|[bx, by, bw, bh]| {
+        if bw <= 0.0 || bh <= 0.0 {
+            return None;
         }
+        let x0 = bx.clamp(0.0, 1.0);
+        let y0 = by.clamp(0.0, 1.0);
+        let x1 = (bx + bw).clamp(0.0, 1.0);
+        let y1 = (by + bh).clamp(0.0, 1.0);
+        (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+    });
+
+    if positive_pts.is_empty() && valid_bbox.is_none() {
         return Ok(R8Mask::empty(img.width, img.height));
     }
 
-    let neg_colors: Vec<[f32; 3]> = negative_pts
-        .iter()
-        .map(|&[nx, ny]| {
-            let px = ((nx.clamp(0.0, 1.0) * w as f32) as u32).min(img.width - 1);
-            let py = ((ny.clamp(0.0, 1.0) * h as f32) as u32).min(img.height - 1);
-            let p = img.pixel(px, py);
-            [p[0] as f32, p[1] as f32, p[2] as f32]
-        })
-        .collect();
+    let lin_lut = build_srgb_to_linear_lut();
+    let mut oklab = vec![[0.0f32; 3]; w * h];
+    for (slot, px) in oklab.iter_mut().zip(img.data.as_chunks::<4>().0.iter()) {
+        let r = lin_lut[px[0] as usize];
+        let g = lin_lut[px[1] as usize];
+        let b = lin_lut[px[2] as usize];
+        *slot = linear_rgb_to_oklab(r, g, b);
+    }
 
-    let mut mask = R8Mask::empty(img.width, img.height);
-    let mut visited = vec![false; w * h];
-    let mut queue = VecDeque::new();
+    // Seed tuple: `(norm_x, norm_y, oklab_color, weight)`.
+    let mut pos_seeds: Vec<(f32, f32, [f32; 3], f32)> = Vec::new();
+    let mut neg_seeds: Vec<(f32, f32, [f32; 3], f32)> = Vec::new();
 
-    let (min_x, min_y, max_x, max_y) = if let Some([bx, by, bw, bh]) = bbox {
+    for &[nx, ny] in negative_pts {
+        let cx = nx.clamp(0.0, 1.0);
+        let cy = ny.clamp(0.0, 1.0);
+        neg_seeds.push((cx, cy, sample_patch_oklab(&oklab, w, h, cx, cy), 1.0));
+    }
+
+    if !positive_pts.is_empty() {
+        for &[px, py] in positive_pts {
+            let cx = px.clamp(0.0, 1.0);
+            let cy = py.clamp(0.0, 1.0);
+            pos_seeds.push((cx, cy, sample_patch_oklab(&oklab, w, h, cx, cy), 1.0));
+        }
+        if let Some([x0, y0, x1, y1]) = valid_bbox
+            && neg_seeds.is_empty()
+        {
+            collect_exterior_bbox_seeds(&oklab, w, h, [x0, y0, x1, y1], 0.75, &mut neg_seeds);
+        }
+    } else if let Some([x0, y0, x1, y1]) = valid_bbox {
+        collect_exterior_bbox_seeds(&oklab, w, h, [x0, y0, x1, y1], 1.0, &mut neg_seeds);
+
+        let bw = x1 - x0;
+        let bh = y1 - y0;
+        let mut candidates = Vec::with_capacity(9);
+        for &fy in &[0.30f32, 0.50, 0.70] {
+            for &fx in &[0.30f32, 0.50, 0.70] {
+                let sx = (x0 + fx * bw).clamp(0.0, 1.0);
+                let sy = (y0 + fy * bh).clamp(0.0, 1.0);
+                let col = sample_patch_oklab(&oklab, w, h, sx, sy);
+                candidates.push((sx, sy, col, 1.0f32));
+            }
+        }
+        if !neg_seeds.is_empty() {
+            let distinct: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|&(_, _, c, _)| {
+                    neg_seeds.iter().all(|&(_, _, nc, _)| oklab_dist_sq(c, nc) >= 0.004)
+                })
+                .collect();
+            if !distinct.is_empty() {
+                pos_seeds = distinct;
+            } else {
+                // Uniform region inside & outside bbox (e.g. a box inside open sky):
+                // keep interior positive seeds and drop synthetic exterior negatives.
+                neg_seeds.truncate(negative_pts.len());
+                pos_seeds = candidates;
+            }
+        } else {
+            pos_seeds = candidates;
+        }
+    }
+
+    if pos_seeds.is_empty() {
+        return Ok(R8Mask::empty(img.width, img.height));
+    }
+
+    let (min_x, min_y, max_x, max_y) = if let Some([x0, y0, x1, y1]) = valid_bbox {
         (
-            ((bx.clamp(0.0, 1.0) * w as f32).floor() as usize).min(w.saturating_sub(1)),
-            ((by.clamp(0.0, 1.0) * h as f32).floor() as usize).min(h.saturating_sub(1)),
-            (((bx + bw).clamp(0.0, 1.0) * w as f32).ceil() as usize).min(w),
-            (((by + bh).clamp(0.0, 1.0) * h as f32).ceil() as usize).min(h),
+            ((x0 * w as f32).floor() as usize).min(w.saturating_sub(1)),
+            ((y0 * h as f32).floor() as usize).min(h.saturating_sub(1)),
+            ((x1 * w as f32).ceil() as usize).min(w),
+            ((y1 * h as f32).ceil() as usize).min(h),
         )
     } else {
         (0, 0, w, h)
     };
 
-    const COLOR_TOL_SQ: f32 = 42.0 * 42.0;
+    const INV_2_SIGMA_C_SQ: f32 = 1.0 / (2.0 * 0.115 * 0.115);
+    const INV_2_SIGMA_S_POS_SQ: f32 = 1.0 / (2.0 * 0.70 * 0.70);
+    const INV_2_SIGMA_S_NEG_SQ: f32 = 1.0 / (2.0 * 0.35 * 0.35);
 
-    for &[px, py] in positive_pts {
-        let sx = ((px.clamp(0.0, 1.0) * w as f32) as usize).min(w - 1);
-        let sy = ((py.clamp(0.0, 1.0) * h as f32) as usize).min(h - 1);
-        let seed_rgba = img.pixel(sx as u32, sy as u32);
-        let seed_rgb = [seed_rgba[0] as f32, seed_rgba[1] as f32, seed_rgba[2] as f32];
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
+    let feather_u = (2.0 * inv_w).max(0.005);
+    let feather_v = (2.0 * inv_h).max(0.005);
+    let mut raw_alpha = vec![0.0f32; w * h];
 
-        let start = sy * w + sx;
-        if !visited[start] {
-            visited[start] = true;
-            queue.push_back((sx, sy));
-        }
+    for y in min_y..max_y {
+        let v = (y as f32 + 0.5) * inv_h;
+        let row = y * w;
+        for x in min_x..max_x {
+            let u = (x as f32 + 0.5) * inv_w;
+            let c = oklab[row + x];
 
-        while let Some((cx, cy)) = queue.pop_front() {
-            let cur = img.pixel(cx as u32, cy as u32);
-            let cur_rgb = [cur[0] as f32, cur[1] as f32, cur[2] as f32];
-            let d_pos = rgb_dist_sq(cur_rgb, seed_rgb);
-            if d_pos > COLOR_TOL_SQ {
-                continue;
-            }
-            if neg_colors.iter().any(|&neg| rgb_dist_sq(cur_rgb, neg) < d_pos * 0.85) {
-                continue;
-            }
-            let alpha = (1.0 - (d_pos / COLOR_TOL_SQ).sqrt() * 0.35).clamp(0.0, 1.0);
-            let val = (alpha * 255.0).round() as u8;
-            let idx = cy * w + cx;
-            mask.pixels[idx] = mask.pixels[idx].max(val);
-
-            let neighbors = [
-                (cx.wrapping_sub(1), cy),
-                (cx + 1, cy),
-                (cx, cy.wrapping_sub(1)),
-                (cx, cy + 1),
-            ];
-            for (nx, ny) in neighbors {
-                if nx >= min_x && nx < max_x && ny >= min_y && ny < max_y {
-                    let nidx = ny * w + nx;
-                    if !visited[nidx] {
-                        visited[nidx] = true;
-                        queue.push_back((nx, ny));
-                    }
+            let mut a_pos = 0.0f32;
+            for &(sx, sy, sc, sw) in &pos_seeds {
+                let d_col = oklab_dist_sq(c, sc);
+                let dx = u - sx;
+                let dy = v - sy;
+                let d_sp = dx * dx + dy * dy;
+                let aff = sw * (-d_col * INV_2_SIGMA_C_SQ - d_sp * INV_2_SIGMA_S_POS_SQ).exp();
+                if aff > a_pos {
+                    a_pos = aff;
                 }
             }
+
+            let mut a_neg = 0.0f32;
+            for &(nx, ny, nc, nw) in &neg_seeds {
+                let d_col = oklab_dist_sq(c, nc);
+                let dx = u - nx;
+                let dy = v - ny;
+                let d_sp = dx * dx + dy * dy;
+                let aff = nw * (-d_col * INV_2_SIGMA_C_SQ - d_sp * INV_2_SIGMA_S_NEG_SQ).exp();
+                if aff > a_neg {
+                    a_neg = aff;
+                }
+            }
+
+            let presence = smoothstep_f32(0.14, 0.68, a_pos);
+            let not_excluded = if a_neg <= 1e-6 {
+                1.0
+            } else {
+                smoothstep_f32(0.45, 0.72, a_pos / (a_pos + a_neg))
+            };
+            let mut alpha = presence * not_excluded;
+
+            if let Some([x0, y0, x1, y1]) = valid_bbox {
+                let edge_l = if x0 > 1e-4 { ((u - x0) / feather_u).clamp(0.0, 1.0) } else { 1.0 };
+                let edge_r = if x1 < 1.0 - 1e-4 { ((x1 - u) / feather_u).clamp(0.0, 1.0) } else { 1.0 };
+                let edge_t = if y0 > 1e-4 { ((v - y0) / feather_v).clamp(0.0, 1.0) } else { 1.0 };
+                let edge_b = if y1 < 1.0 - 1e-4 { ((y1 - v) / feather_v).clamp(0.0, 1.0) } else { 1.0 };
+                alpha *= edge_l.min(edge_r).min(edge_t).min(edge_b);
+            }
+
+            raw_alpha[row + x] = alpha;
         }
     }
 
-    Ok(mask)
+    // 3×3 edge-preserving joint-bilateral feathering pass in OKLab space.
+    const K_SPATIAL: [[f32; 3]; 3] = [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]];
+    let mut pixels = vec![0u8; w * h];
+    for y in min_y..max_y {
+        let row = y * w;
+        for x in min_x..max_x {
+            let center_c = oklab[row + x];
+            let mut acc = 0.0f32;
+            let mut w_sum = 0.0f32;
+            for (ky, dy) in [-1isize, 0, 1].into_iter().enumerate() {
+                let ny = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                let nrow = ny * w;
+                for (kx, dx) in [-1isize, 0, 1].into_iter().enumerate() {
+                    let nx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                    let dc = oklab_dist_sq(center_c, oklab[nrow + nx]);
+                    let w_bilat = K_SPATIAL[ky][kx] / (1.0 + 180.0 * dc);
+                    acc += raw_alpha[nrow + nx] * w_bilat;
+                    w_sum += w_bilat;
+                }
+            }
+            let filtered = if w_sum > 0.0 { (acc / w_sum).clamp(0.0, 1.0) } else { 0.0 };
+            pixels[row + x] = (filtered * 255.0).round() as u8;
+        }
+    }
+
+    Ok(R8Mask { width: img.width, height: img.height, pixels })
+}
+
+fn build_srgb_to_linear_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let c = i as f32 / 255.0;
+        *slot = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    }
+    lut
 }
 
 #[inline]
-fn rgb_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dr = a[0] - b[0];
-    let dg = a[1] - b[1];
+fn linear_rgb_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).max(0.0).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).max(0.0).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).max(0.0).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+#[inline]
+fn oklab_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dl = a[0] - b[0];
+    let da = a[1] - b[1];
     let db = a[2] - b[2];
-    dr * dr + dg * dg + db * db
+    dl * dl + 2.2 * (da * da + db * db)
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn sample_patch_oklab(oklab: &[[f32; 3]], w: usize, h: usize, norm_x: f32, norm_y: f32) -> [f32; 3] {
+    let cx = ((norm_x.clamp(0.0, 1.0) * w as f32).floor() as isize).clamp(0, w as isize - 1);
+    let cy = ((norm_y.clamp(0.0, 1.0) * h as f32).floor() as isize).clamp(0, h as isize - 1);
+    let mut sum = [0.0f32; 3];
+    let mut count = 0.0f32;
+    for dy in -1..=1 {
+        let ny = (cy + dy).clamp(0, h as isize - 1) as usize;
+        for dx in -1..=1 {
+            let nx = (cx + dx).clamp(0, w as isize - 1) as usize;
+            let c = oklab[ny * w + nx];
+            sum[0] += c[0];
+            sum[1] += c[1];
+            sum[2] += c[2];
+            count += 1.0;
+        }
+    }
+    [sum[0] / count, sum[1] / count, sum[2] / count]
+}
+
+fn collect_exterior_bbox_seeds(
+    oklab: &[[f32; 3]],
+    w: usize,
+    h: usize,
+    [x0, y0, x1, y1]: [f32; 4],
+    weight: f32,
+    out: &mut Vec<(f32, f32, [f32; 3], f32)>,
+) {
+    let margin_x = (3.0 / w.max(1) as f32).max(0.03);
+    let margin_y = (3.0 / h.max(1) as f32).max(0.03);
+    for &t in &[0.2f32, 0.5, 0.8] {
+        let tx = x0 + (x1 - x0) * t;
+        let ty = y0 + (y1 - y0) * t;
+        if y0 > margin_y * 0.5 {
+            let py = (y0 - margin_y).max(0.0);
+            out.push((tx, py, sample_patch_oklab(oklab, w, h, tx, py), weight));
+        }
+        if y1 < 1.0 - margin_y * 0.5 {
+            let py = (y1 + margin_y).min(1.0);
+            out.push((tx, py, sample_patch_oklab(oklab, w, h, tx, py), weight));
+        }
+        if x0 > margin_x * 0.5 {
+            let px = (x0 - margin_x).max(0.0);
+            out.push((px, ty, sample_patch_oklab(oklab, w, h, px, ty), weight));
+        }
+        if x1 < 1.0 - margin_x * 0.5 {
+            let px = (x1 + margin_x).min(1.0);
+            out.push((px, ty, sample_patch_oklab(oklab, w, h, px, ty), weight));
+        }
+    }
 }
 
 // ---- Face landmarks (top-left normalized [0..1]) ---------------------------------

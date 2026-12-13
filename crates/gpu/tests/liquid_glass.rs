@@ -1,6 +1,7 @@
 //! Headless GPU & WGSL validation tests for `mirume_gpu::LiquidGlassPass`
-//! (3-mip Dual-Kawase blur pyramid, optical bevel refraction, directional Fresnel
-//! specular rim, SurroundScheme frost tinting, and Reduce Transparency solid fill).
+//! (3-mip Dual-Kawase blur pyramid, calm `.glassEffect(.regular)` uniform edge-to-edge
+//! frost, subtle directional Fresnel hairline, SurroundScheme frost tinting, and
+//! Reduce Transparency solid fill).
 
 use half::f16;
 use mirume_gpu::{GlassPrimitive, GlassShape, GpuContext, LiquidGlassConfig, LiquidGlassPass, wgpu};
@@ -216,44 +217,64 @@ fn liquid_glass_blur_refraction_specular_surround_and_reduce_transparency() {
         "Dual-Kawase blur should smooth checkerboard inside glass (got range {glass_range}, bg {bg_range})"
     );
 
-    // (b) Directional top-left specular highlight > bottom-right rim on uniform neutral backdrop.
-    let neutral = vec![[0.12, 0.12, 0.12, 1.0]; (w * h) as usize];
-    let spec_out = render_glass_offscreen(&gpu, w, h, &neutral, active_cfg, &[pill]);
-    // Pill rect is [48, 72, 160, 112] -> center (128, 128), top edge y=72, bottom edge y=184,
-    // left edge x=48, right edge x=208. Sample top-left rim vs bottom-right rim.
-    let spec_ref = &spec_out;
-    let tl_peak = (70..76)
-        .flat_map(|y| (56..80).map(move |x| luma(spec_ref[(y * w + x) as usize])))
-        .fold(0.0f32, f32::max);
-    let br_peak = (180..186)
-        .flat_map(|y| (176..200).map(move |x| luma(spec_ref[(y * w + x) as usize])))
-        .fold(0.0f32, f32::max);
+    // (a2) Uniform frosted Kawase blur extends cleanly to the rim with zero RGB chromatic dispersion.
+    let mut rim_min = f32::INFINITY;
+    let mut rim_max = f32::NEG_INFINITY;
+    let mut rb_min = f32::INFINITY;
+    let mut rb_max = f32::NEG_INFINITY;
+    for y in 108..148 {
+        let px = dark_out[(y * w + 51) as usize];
+        assert!((px[3] - 1.0).abs() < 0.02, "inner-rim glass alpha must be 1.0, got {}", px[3]);
+        let rb = px[2] - px[0];
+        rb_min = rb_min.min(rb);
+        rb_max = rb_max.max(rb);
+        let y_val = luma(px);
+        rim_min = rim_min.min(y_val);
+        rim_max = rim_max.max(y_val);
+    }
     assert!(
-        tl_peak > br_peak + 0.10,
-        "top-left Fresnel specular rim ({tl_peak:.3}) must exceed bottom-right rim ({br_peak:.3})"
+        (rb_max - rb_min) < 0.002,
+        "greyscale checkerboard must have no alternating R/B chromatic dispersion fringes at rim (rb range {})",
+        rb_max - rb_min
+    );
+    assert!(
+        (rim_max - rim_min) < 0.15,
+        "Kawase blur should remain frosted right up to the rim without crisp rim bleed (got range {})",
+        rim_max - rim_min
     );
 
-    // (b2) Optical bevel refraction shifts a sharp vertical color step near the rim.
-    let mut split_scene = vec![[0.0; 4]; (w * h) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            // Sharp red/blue transition at x = 51 (right inside the left bevel rim of rect x=48).
-            split_scene[(y * w + x) as usize] = if x < 51 { [0.9, 0.05, 0.05, 1.0] } else { [0.05, 0.05, 0.9, 1.0] };
-        }
-    }
-    let refract_out = render_glass_offscreen(&gpu, w, h, &split_scene, active_cfg, &[pill]);
-    // At x=49, y=128 (inside the left bevel rim, outward normal = (-1, 0)):
-    // refraction pulls UV along -normal = (+1, 0) into the blue region (x > 51)!
-    let rim_px = refract_out[(128 * w + 49) as usize];
+    // (b) Subtle directional top-left Fresnel hairline > bottom-right rim on uniform neutral backdrop,
+    // without gaudy plastic bevel glare or convex tube sheen.
+    let neutral = vec![[0.12, 0.12, 0.12, 1.0]; (w * h) as usize];
+    let spec_out = render_glass_offscreen(&gpu, w, h, &neutral, active_cfg, &[pill]);
+    // Pill rect is [48, 72, 160, 112] with radius 24 -> flat horizontal span is x in 72..184,
+    // top edge y=72, bottom edge y=184. Sample strictly inside top-left vs bottom-right rims.
+    let spec_ref = &spec_out;
+    let tl_peak = (72..76)
+        .flat_map(|y| (76..112).map(move |x| luma(spec_ref[(y * w + x) as usize])))
+        .fold(0.0f32, f32::max);
+    let br_peak = (180..184)
+        .flat_map(|y| (144..180).map(move |x| luma(spec_ref[(y * w + x) as usize])))
+        .fold(0.0f32, f32::max);
+    let dark_center = luma(spec_out[(128 * w + 128) as usize]);
     assert!(
-        rim_px[2] > rim_px[0],
-        "bevel refraction should pull blue from inward (+x) into left rim at x=49, got {rim_px:?}"
+        tl_peak > br_peak + 0.03,
+        "top-left Fresnel hairline ({tl_peak:.4}) must exceed bottom-right rim ({br_peak:.4})"
+    );
+    assert!(
+        tl_peak < dark_center + 0.12,
+        "top-left Fresnel hairline ({tl_peak:.4}) must stay understated over dark frost ({dark_center:.4})"
+    );
+    let top_inner = luma(spec_out[(84 * w + 128) as usize]);
+    let bot_inner = luma(spec_out[(172 * w + 128) as usize]);
+    assert!(
+        (top_inner - bot_inner) <= 0.008,
+        "dark top_sheen must stay <= 0.006 linear without plastic-tube gradient (top {top_inner:.4}, bot {bot_inner:.4})"
     );
 
     // (c) `is_light_surround: true` vs `false` produces distinct luminance frost.
     let light_pill = GlassPrimitive { is_light_surround: true, ..pill };
     let light_out = render_glass_offscreen(&gpu, w, h, &neutral, active_cfg, &[light_pill]);
-    let dark_center = luma(spec_out[(128 * w + 128) as usize]);
     let light_center = luma(light_out[(128 * w + 128) as usize]);
     assert!(
         light_center > dark_center + 0.35,

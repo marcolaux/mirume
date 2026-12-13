@@ -135,6 +135,20 @@ impl Selection {
         self.focus = index.filter(|i| *i < self.len);
     }
 
+    /// Sets the Shift-extend anchor without changing what is selected.
+    pub fn set_anchor(&mut self, index: Option<u32>) {
+        self.anchor = index.filter(|i| *i < self.len);
+        self.range = None;
+    }
+
+    /// Sets whether `index` is selected without altering `anchor` or `focus`.
+    pub fn set_selected(&mut self, index: u32, selected: bool) {
+        if index < self.len {
+            self.set(index, selected);
+            self.range = None;
+        }
+    }
+
     /// Applies a click or a key move to `index` with `mods`.
     pub fn apply(&mut self, index: u32, mods: Modifiers) {
         if mods.extend {
