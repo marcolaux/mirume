@@ -92,8 +92,12 @@ impl GpuContext {
 
     fn device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
         let limits = adapter.limits();
+        // Enable 16-bit unorm textures when the GPU supports them so 10-bit
+        // video planes (P010 / VideoToolbox x420) import zero-copy.
+        let required_features = adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("mirume"),
+            required_features,
             required_limits: wgpu::Limits {
                 max_texture_dimension_2d: limits.max_texture_dimension_2d,
                 max_texture_array_layers: limits.max_texture_array_layers,

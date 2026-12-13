@@ -282,7 +282,10 @@ pub mod catalog {
         SELECT_FIRST = "select.first", "cmd-select-first", Session, "", Some(Shortcut::bare(Key::Home));
         SELECT_LAST = "select.last", "cmd-select-last", Session, "", Some(Shortcut::bare(Key::End));
         SELECT_INDEX = "select.index", "cmd-select-index", Session, "<index>", None;
+        ITEM_RATE = "item.rate", "cmd-item-rate", Session, "<0..5>", None;
         VIEW_OPEN_SELECTED = "view.open-selected", "cmd-view-open-selected", Session, "", Some(Shortcut::bare(Key::Space));
+        VIEW_CYCLE_LOG = "view.cycle-log", "cmd-view-cycle-log", Window, "", Some(Shortcut::bare(Key::Char('l')));
+        VIDEO_TOGGLE_PLAY = "video.toggle-play", "cmd-video-toggle-play", Window, "", None;
         VIEW_TOGGLE_TEST_ANIMATION = "view.toggle-test-animation", "cmd-view-toggle-test-animation", Window, "",
             Some(Shortcut::primary(Key::Char('t')).with_alt());
         EDIT_UNDO = "edit.undo", "cmd-edit-undo", Window, "", Some(Shortcut::primary(Key::Char('z')));

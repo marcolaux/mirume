@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mirume_core::MediaKind;
+use mirume_media::log_color::LogProfile;
+use mirume_video::VideoFrameSource;
 
 /// Minimum and maximum custom zoom factor (image pixel per physical display pixel).
 pub const MIN_ZOOM: f32 = 0.05;
@@ -67,13 +69,17 @@ pub fn image_rect(img_w: f32, img_h: f32, vp_w: f32, vp_h: f32, zoom: ZoomMode) 
 }
 
 /// Immutable snapshot handed from the UI thread to the render thread.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ViewerView {
     pub items: Arc<Vec<ViewerItem>>,
     pub current: Option<usize>,
     pub zoom: ZoomMode,
     /// `+1` when stepping forward, `-1` when stepping backward.
     pub direction: i8,
+    /// Active hardware video puller when viewing a video item.
+    pub video_source: Option<VideoFrameSource>,
+    /// Optional display-only LOG profile applied in the video GPU shader.
+    pub log_profile: Option<LogProfile>,
     pub serial: u64,
 }
 
@@ -121,6 +127,8 @@ pub struct ViewerModel {
     current: Option<usize>,
     zoom: ZoomMode,
     direction: i8,
+    video_source: Option<VideoFrameSource>,
+    log_profile: Option<LogProfile>,
     serial: u64,
     dirty: bool,
     slot: ViewSlot,
@@ -139,6 +147,8 @@ impl ViewerModel {
             current: None,
             zoom: ZoomMode::Fit,
             direction: 1,
+            video_source: None,
+            log_profile: None,
             serial: 0,
             dirty: true,
             slot: ViewSlot::new(),
@@ -171,6 +181,24 @@ impl ViewerModel {
 
     pub fn zoom(&self) -> ZoomMode {
         self.zoom
+    }
+
+    pub fn log_profile(&self) -> Option<LogProfile> {
+        self.log_profile
+    }
+
+    /// Sets the display-only LOG profile (invariant 2: never modifies media).
+    pub fn set_log_profile(&mut self, profile: Option<LogProfile>) {
+        if self.log_profile != profile {
+            self.log_profile = profile;
+            self.dirty = true;
+        }
+    }
+
+    /// Attaches or clears the live hardware video frame puller for the current item.
+    pub fn set_video_source(&mut self, source: Option<VideoFrameSource>) {
+        self.video_source = source;
+        self.dirty = true;
     }
 
     /// Opens item `index` (resets zoom to Fit when switching to a different item).
@@ -290,6 +318,8 @@ impl ViewerModel {
             current: self.current,
             zoom: self.zoom,
             direction: self.direction,
+            video_source: self.video_source.clone(),
+            log_profile: self.log_profile,
             serial: self.serial,
         }));
         true

@@ -37,7 +37,8 @@ The detail lives in:
   - `c80cdb9`: milestone 1 grid concurrency fixes (wgpu 30 lazy-zero-fill deadlock fix + stress test)
   - `2917c48`: milestone 1 part 3 (`crates/media` thumbnail/preview extraction into `thumbs.sqlite`, `crates/viewer` `Rgba16Float` viewer, CLI/read-only integration)
   - `b70981e`: milestone 1 part 4 (full app integration: persisted `library.sqlite` + `thumbs.sqlite`, `GridLayer`/`ViewerLayer` wiring, rebuilt `Mirume Rust Preview.app`)
-  - M2 part 1+2 (this commit): `crates/media` display-only LOG colour math/3D LUTs & surgical `.xmp` sidecars; `crates/raw` sandboxed LibRaw unpack-only worker + 2D-texture GPU RCD/X-Trans/Monochrome demosaic + CPU parity reference
+  - `1a13565`: milestone 2 part 1+2 (`crates/media` display-only LOG colour math/3D LUTs & surgical `.xmp` sidecars; `crates/raw` sandboxed LibRaw unpack-only worker + 2D-texture GPU RCD/X-Trans/Monochrome demosaic + CPU parity reference)
+  - M2 part 3+4 (this commit): `crates/video` (macOS VideoToolbox/`AVPlayer` zero-copy `CVPixelBuffer`/`IOSurface` -> `wgpu` Metal import, 10-bit PQ/HLG HDR EDR + display-only 3D LOG LUT shader), progressive RAW + video/LOG in `crates/viewer`, `.xmp` sidecar ratings via `WriteGate::write_xmp_sidecar`, `item.rate` / `view.cycle-log` / `video.toggle-play` wired through `session`, `ui`, `app`, `cli`, and `Mirume Rust Preview.app` rebuilt with `turbojpeg` + `libraw` + `mirume-raw-worker`
 
   Commit with the CLAUDE.md form `git add <paths> && git commit -m "…" -- <paths>`.
   Nothing is pushed: the first CI run on GitHub needs a push, which the user
@@ -485,16 +486,16 @@ Run commands are in each spike's README.
   up to 100 MP+ and runs a 24 MP Bayer GPU demosaic (including upload) in
   **56–60 ms** even in debug builds.
 
-## Milestone 2 — Part 1 & 2 (2026-12-13)
+## Milestone 2 — View (2026-12-13)
 
-- **`crates/media` LOG & XMP:**
+- **`crates/media` LOG & XMP (`1a13565`):**
   - `log_color.rs`: display-only EOTF + 3×3 D65 gamut matrices for all 8 vendor
     LOG curves (Apple Log, S-Log2/3, V-Log, C-Log3, D-Log, N-Log, F-Log2),
     3D LUT generator, and `.cube` LUT parser (invariant 2: display-only).
   - `xmp.rs`: pure-Rust `.xmp` sidecar reader and surgical atomic rating/label
     writer that preserves foreign properties (`crs:`, `dc:subject`, `lr:`) and
     never touches media originals (invariant 3).
-- **`crates/raw` (unpack-only worker + GPU/CPU demosaic):**
+- **`crates/raw` (unpack-only worker + GPU/CPU demosaic, `1a13565`):**
   - `libraw_shim.cpp` + `build.rs` (optional `--features libraw`): calls **only**
     `LibRaw::open_buffer()` + `LibRaw::unpack()` + metadata extraction — never
     `dcraw_process()` or `open_file()`. Tested against Homebrew LibRaw 0.22.3.
@@ -510,11 +511,32 @@ Run commands are in each spike's README.
     Monochrome exact 1:1 passthrough (zero smoothing), pre-matrix WB, DNG
     colour matrices + Bradford D50→D65, and neutral highlight reconstruction
     (zero magenta cast).
-  - Verified: **107 workspace tests** (`--locked`, 108 with `mirume-raw/libraw`),
-    GPU/CPU parity `< 1/255` across Bayer/X-Trans/Monochrome/highlights,
-    24 MP GPU demosaic **56–60 ms** (well below the 800 ms M2 bar), Clippy
-    clean (`-D warnings`) on both feature sets, and full-workspace Windows +
-    Linux `cargo check --all-targets` clean.
+- **`crates/video` & M2 integration (this commit):**
+  - `crates/gpu`: requests `TEXTURE_FORMAT_16BIT_NORM` when supported by the
+    adapter so 10-bit video planes (`R16Unorm` / `Rg16Unorm`) import natively.
+  - `crates/video`: zero-copy macOS `AVPlayer` + `AVPlayerItemVideoOutput` +
+    `CVMetalTextureCache` -> `wgpu 30` Metal HAL import (`metal_import.rs`,
+    `mac_player.rs`, zero `CVPixelBufferLockBaseAddress`), cross-platform CPU
+    frame upload (`upload.rs`), and `video.wgsl` supporting 8/10-bit YCbCr,
+    BT.2020 PQ/HLG HDR into unclipped `Rgba16Float` EDR (> 1.0), and hardware
+    trilinear 33³ `Rgba16Float` display-only 3D LOG LUTs.
+  - `crates/viewer`: progressive RAW upgrade (`RawLoader` + `RawGpuPipeline`
+    upgrading instant embedded preview to full-res `Rgba16Float` with GPU EXIF
+    orientation), live zero-copy video rendering with zoom/pan parity, and
+    display-only LOG LUT switching.
+  - `crates/fsio`, `crates/db`, `crates/session`, `crates/ui`, `crates/app`,
+    `crates/cli`: dedicated audited `WriteGate::write_xmp_sidecar`, `item.rate`
+    (`0`–`5` keys + clickable stars in viewer HUD), `view.cycle-log` (`L` key +
+    LOG button), `video.toggle-play` (`K` key + play/pause + scrub slider),
+    `cli/tests/read_only.rs` extended with a dedicated invariant-3 rating test
+    verifying all original files remain byte/mtime/ctime identical, and
+    `scripts/rust/bundle-mac.sh` updated to bundle `mirume-raw-worker` with
+    `turbojpeg` + `libraw`.
+  - Verified: **111 workspace tests** (`--locked`, 112 with `mirume-raw/libraw`),
+    GPU/CPU RAW parity `< 1/255`, 24 MP GPU demosaic **56–60 ms** (vs. 800 ms
+    M2 bar), 10-bit PQ HDR EDR > 1.0 + LOG 3D LUT + macOS `IOSurface` zero-copy
+    tests passing, Clippy clean (`-D warnings`) on default and `turbojpeg,libraw`,
+    and full-workspace Windows + Linux `cargo check --all-targets` clean.
 
 ## Next steps, in order
 
@@ -529,18 +551,16 @@ Run commands are in each spike's README.
    and Linux (cross-checking Windows/Linux locally stops at bundled SQLite's C
    compiler, so CI is what verifies those builds).
 
-### Ready to build next (remaining M2: video + viewer/app integration)
-5. **Mains-power 120 Hz grid rerun (optional M1 check):** rerun `crates/grid` vs
-   `spikes/grid` light-scroll pacing on mains power with Low Power Mode off.
-6. **Finish M2 (`crates/video` + M2 app/viewer integration):**
-   - `crates/video`: zero-copy `CVPixelBuffer`/`IOSurface` -> `wgpu::Texture`
-     VideoToolbox playback, display-only LOG 3D LUT shader (using
-     `mirume-media::log_color`), seeking/scrubbing with a warm decoder session,
-     and audio.
-   - Viewer/session/app integration: progressive RAW full-render upgrade in
-     `crates/viewer`, video playback + transport controls, display-only LOG
-     toggle, `.xmp` star-rating writes through `WriteGate` (extending
-     `cli/tests/read_only.rs`), and HDR verification on the built-in display alone.
+### Ready to build next (M3: library compatibility, or optional M1/M2 verification)
+5. **Optional hardware checks:**
+   - Mains-power 120 Hz grid rerun (`crates/grid` vs `spikes/grid` with Low Power Mode off).
+   - HDR on glass check with only the built-in XDR display attached (real PQ/HLG clip).
+6. **Start M3 (library compatibility):**
+   - In-place upgrade of Swift-era GRDB libraries (`grdb_migrations`) with a
+     mandatory `WriteGate` backup first, preserving ratings, albums, and edits.
+   - Read and write the `.mirume-team` shared team journal in its existing
+     platform-neutral JSON formats.
+   - Sparkle update channel wiring over the Swift app.
 
 ### Later / conditional
 8. **Frame pacing under load:** try wgpu 31 with a patched egui-wgpu, and

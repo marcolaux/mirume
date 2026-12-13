@@ -126,6 +126,71 @@ impl WriteGate {
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
+
+    /// Writes or updates an `.xmp` sidecar adjacent to `media_path` (CLAUDE.md
+    /// invariant 3: ratings live in `.xmp` sidecars only, never embedded in
+    /// originals).
+    ///
+    /// Enforces:
+    /// - `sidecar_path` has the `.xmp` extension and is distinct from `media_path`;
+    /// - `sidecar_path` sits in the exact same parent directory as `media_path`;
+    /// - `media_path` resides inside a known source or allowed root;
+    /// - `sidecar_path` is not a symlink (no symlink escape);
+    /// - writes atomically via a sibling temp file + `sync_all` + `rename`
+    ///   without ever opening or modifying `media_path`.
+    pub fn write_xmp_sidecar(
+        &self,
+        media_path: &Path,
+        sidecar_path: &Path,
+        xmp_bytes: &[u8],
+    ) -> Result<PathBuf, WriteError> {
+        let ext_ok = sidecar_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xmp"));
+        if !ext_ok {
+            return Err(WriteError::NotAllowed(sidecar_path.to_path_buf()));
+        }
+        let media_resolved = resolve(media_path)?;
+        let sidecar_resolved = resolve(sidecar_path)?;
+        if sidecar_resolved == media_resolved {
+            return Err(WriteError::Protected(media_resolved));
+        }
+        if sidecar_resolved.parent() != media_resolved.parent() {
+            return Err(WriteError::NotAllowed(sidecar_resolved));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&sidecar_resolved)
+            && meta.file_type().is_symlink()
+        {
+            return Err(WriteError::NotAllowed(sidecar_resolved));
+        }
+        let in_protected = self
+            .protected
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|p| media_resolved.starts_with(p) && media_resolved != *p);
+        let in_allowed = self
+            .allowed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|a| media_resolved.starts_with(a) && media_resolved != *a);
+        if !in_protected && !in_allowed {
+            return Err(WriteError::NotAllowed(sidecar_resolved));
+        }
+
+        let mut tmp = sidecar_resolved.clone().into_os_string();
+        tmp.push(".mirume-xmp-tmp");
+        let tmp = PathBuf::from(tmp);
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+            f.write_all(xmp_bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &sidecar_resolved)?;
+        Ok(sidecar_resolved)
+    }
 }
 
 fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
@@ -193,6 +258,16 @@ mod tests {
         gate.replace_own(&cache, b"v2").unwrap();
         assert_eq!(std::fs::read(&cache).unwrap(), b"v2");
         assert_eq!(std::fs::read(src.join("a.jpg")).unwrap(), b"original");
+
+        // Dedicated XMP sidecar write works beside a protected source without touching it,
+        // while refusing non-XMP extensions or outside paths.
+        let media = src.join("a.jpg");
+        let xmp = src.join("a.xmp");
+        assert!(matches!(gate.write_xmp_sidecar(&media, &media, b"bad"), Err(WriteError::NotAllowed(_))));
+        assert!(matches!(gate.write_xmp_sidecar(&media, &src.join("b.jpg"), b"bad"), Err(WriteError::NotAllowed(_))));
+        gate.write_xmp_sidecar(&media, &xmp, b"<x:xmpmeta/>").unwrap();
+        assert_eq!(std::fs::read(&xmp).unwrap(), b"<x:xmpmeta/>");
+        assert_eq!(std::fs::read(&media).unwrap(), b"original");
     }
 
     #[cfg(unix)]

@@ -10,6 +10,7 @@ license.workspace = true
 [features]
 default = []
 turbojpeg = ["mirume-grid/turbojpeg", "mirume-media/turbojpeg", "mirume-viewer/turbojpeg"]
+libraw = ["mirume-viewer/libraw"]
 
 [[bin]]
 name = "mirume"
@@ -24,6 +25,7 @@ mirume-grid.workspace = true
 mirume-media.workspace = true
 mirume-session.workspace = true
 mirume-ui.workspace = true
+mirume-video.workspace = true
 mirume-viewer.workspace = true
 egui.workspace = true
 egui-winit.workspace = true

@@ -420,3 +420,57 @@ fn the_snapshot_catches_disguised_writes() {
         assert_ne!(before, snapshot(&root), "an xattr write went unnoticed");
     }
 }
+
+/// Invariant 3: `item.rate` writes ONLY to the adjacent `.xmp` sidecar and
+/// leaves every original media file (bytes, mtime, ctime, permissions, links)
+/// 100% untouched.
+#[test]
+fn rating_writes_only_xmp_sidecar_leaving_all_originals_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("Library");
+    std::fs::create_dir(&root).unwrap();
+    build_fixture(&root);
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let before = snapshot(&root);
+
+    let script = format!(
+        "library.add-folder \"{}\"\nlibrary.scan\nselect.first\nitem.rate 4\n",
+        root.to_str().unwrap()
+    );
+    let script_path = dir.path().join("rate.txt");
+    std::fs::write(&script_path, script).unwrap();
+    let library = dir.path().canonicalize().unwrap().join("own/library.sqlite");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_mirume-cli"))
+        .arg("run")
+        .arg("--library")
+        .arg(&library)
+        .arg(&script_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "rate session failed:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+
+    let after = snapshot(&root);
+    // Every original file that existed before must be byte/mtime/ctime identical
+    // (unless it was an existing .xmp sidecar whose rating was updated).
+    for (rel, snap_before) in &before {
+        let is_xmp = rel.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("xmp"));
+        let is_dir = snap_before.kind == "dir";
+        if !is_xmp && !is_dir {
+            assert_eq!(after.get(rel), Some(snap_before), "original modified: {}", rel.display());
+        }
+    }
+    // Every newly created file must be an `.xmp` sidecar containing `xmp:Rating="4"`.
+    let new_xmp: Vec<_> = after
+        .keys()
+        .filter(|p| !before.contains_key(*p))
+        .collect();
+    assert!(!new_xmp.is_empty(), "expected a new .xmp sidecar to be created");
+    for rel in new_xmp {
+        assert_eq!(rel.extension().and_then(|e| e.to_str()), Some("xmp"), "unexpected non-xmp file: {}", rel.display());
+        let text = std::fs::read_to_string(root.join(rel)).unwrap();
+        assert!(text.contains(r#"xmp:Rating="4""#), "sidecar missing rating: {text}");
+    }
+}

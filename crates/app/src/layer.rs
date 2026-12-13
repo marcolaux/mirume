@@ -13,7 +13,10 @@ use mirume_grid::{
     ViewSlot as GridViewSlot,
 };
 use mirume_media::ThumbnailStore;
-use mirume_viewer::{FsPreviewProvider, ViewSlot as ViewerViewSlot, ViewerLayer, ViewerOptions, ViewerRenderer};
+use mirume_viewer::{
+    FsPreviewProvider, SandboxedRawProvider, ViewSlot as ViewerViewSlot, ViewerLayer, ViewerOptions,
+    ViewerRenderer,
+};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,9 +172,17 @@ impl ContentLayer {
             return;
         }
         let Some(init) = self.viewer_cfg.take() else { return };
-        let provider = Arc::new(FsPreviewProvider::new(init.fs));
+        let provider = Arc::new(FsPreviewProvider::new(Arc::clone(&init.fs)));
+        let raw_provider = Arc::new(SandboxedRawProvider::new(init.fs));
         self.viewer = Some(ViewerLayer::new(
-            ViewerRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, provider, ViewerOptions::default()),
+            ViewerRenderer::new_with_raw(
+                &frame.gpu.device,
+                &frame.gpu.queue,
+                frame.format,
+                provider,
+                Some(raw_provider),
+                ViewerOptions::default(),
+            ),
             init.slot,
         ));
     }

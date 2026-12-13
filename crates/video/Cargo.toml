@@ -1,6 +1,6 @@
 [package]
 name = "mirume-video"
-description = "Video decoding (OS decoders first, zero-copy), audio, A/V sync, seeking."
+description = "Video decoding (macOS VideoToolbox/AVPlayer zero-copy + cross-platform GPU YUV/HDR/LOG pipeline), audio, A/V sync, seeking."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,47 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+mirume-gpu.workspace = true
+mirume-media.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSArray", "NSDictionary", "NSObject", "NSString", "NSURL", "NSValue"] }
+objc2-core-foundation = { version = "0.3", features = ["CFBase", "CFDictionary", "CFString"] }
+objc2-core-media = { version = "0.3", features = ["CMTime"] }
+objc2-io-surface = { version = "0.3", features = ["IOSurfaceRef"] }
+objc2-core-video = { version = "0.3", features = [
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVMetalTexture",
+    "CVMetalTextureCache",
+    "CVPixelBuffer",
+    "CVPixelBufferIOSurface",
+    "CVReturn",
+    "objc2",
+    "objc2-io-surface",
+    "objc2-metal",
+] }
+objc2-metal = { version = "0.3", features = [
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLTexture",
+] }
+objc2-quartz-core = { version = "0.3", features = ["CABase"] }
+objc2-av-foundation = { version = "0.3", features = [
+    "AVAsset",
+    "AVPlayer",
+    "AVPlayerItem",
+    "AVPlayerItemOutput",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
 
 [lints]
 workspace = true

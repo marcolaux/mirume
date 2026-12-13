@@ -444,6 +444,22 @@ impl Library {
         })
     }
 
+    /// Stores an item's star rating (`None` clears to unrated, `Some(1..=5)` sets stars)
+    /// in `file_metadata.external_rating`.
+    pub fn set_rating(&self, file_key: i64, rating: Option<u8>) -> Result<()> {
+        let r = rating.map(|v| i64::from(v.min(5)));
+        self.write(|tx| {
+            let t = now();
+            tx.execute(
+                "INSERT INTO file_metadata (file_key, external_rating, source_size, source_modification_date, extracted_at, origin)
+                 SELECT key, ?2, size, modification_date, ?3, 0 FROM file WHERE key = ?1
+                 ON CONFLICT(file_key) DO UPDATE SET external_rating = excluded.external_rating",
+                params![file_key, r, t],
+            )?;
+            Ok(())
+        })
+    }
+
     // ---- The grid ----
 
     /// Every present file, in grid order: modification date, then name, then
@@ -452,7 +468,7 @@ impl Library {
         self.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT f.key, f.root_key, f.relative_path, f.kind, f.size, f.modification_date,
-                        m.capture_date, m.pixel_width, m.pixel_height, m.orientation
+                        m.capture_date, m.pixel_width, m.pixel_height, m.orientation, m.external_rating
                  FROM file f INDEXED BY rust_file_on_grid_order
                  LEFT JOIN file_metadata m ON m.file_key = f.key
                  WHERE f.missing_since IS NULL
@@ -461,6 +477,7 @@ impl Library {
             let rows = st
                 .query_map([], |r| {
                     let kind: String = r.get(3)?;
+                    let rating: Option<i64> = r.get(10)?;
                     Ok(GridRow {
                         key: r.get(0)?,
                         root_key: r.get(1)?,
@@ -472,6 +489,7 @@ impl Library {
                         pixel_width: r.get(7)?,
                         pixel_height: r.get(8)?,
                         orientation: r.get(9)?,
+                        rating: rating.and_then(|v| (1..=5).contains(&v).then_some(v as u8)),
                     })
                 })?
                 .collect::<std::result::Result<_, _>>()?;
@@ -598,6 +616,7 @@ pub struct GridRow {
     pub pixel_width: Option<u32>,
     pub pixel_height: Option<u32>,
     pub orientation: Option<u16>,
+    pub rating: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

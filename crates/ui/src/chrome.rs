@@ -112,6 +112,12 @@ pub struct Frame<'a> {
     pub grid_headers: &'a [GridHeader],
     pub grid_tile: f32,
     pub viewer_zoom_pct: Option<u32>,
+    /// Video playback state when viewing a video (`Some(playing)`), else `None`.
+    pub video_playing: Option<bool>,
+    /// `(position_secs, duration_secs)` when viewing a video.
+    pub video_time: Option<(f64, f64)>,
+    /// Active display-only LOG profile label (e.g. `"S-Log3"`), or `None` when off.
+    pub log_label: Option<&'a str>,
     pub full_screen: bool,
     pub mac: bool,
     /// Room for the window buttons at the toolbar's left, in points.
@@ -141,6 +147,9 @@ pub enum Action {
     ViewerToggleZoom { pos: [f32; 2] },
     ViewerZoom { factor: f32, pos: [f32; 2] },
     ViewerPan { delta: [f32; 2] },
+    VideoTogglePlay,
+    VideoSeek(f64),
+    CycleLogProfile,
 }
 
 #[derive(Default)]
@@ -629,7 +638,6 @@ fn viewer_hud(ui: &mut egui::Ui, rect: Rect, photo: Rect, f: &Frame<'_>, out: &m
     painter.rect_filled(strip, CornerRadius::ZERO, p.toolbar);
     painter.hline(strip.x_range(), strip.min.y + 0.5, Stroke::new(1.0, p.separator));
     let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    painter.text(strip.left_center() + Vec2::new(14.0, 0.0), Align2::LEFT_CENTER, name, FontId::new(13.0, semibold()), p.text);
 
     let zoom_suffix = match f.viewer_zoom_pct {
         Some(pct) => format!(" · {pct}%"),
@@ -639,7 +647,91 @@ fn viewer_hud(ui: &mut egui::Ui, rect: Rect, photo: Rect, f: &Frame<'_>, out: &m
         Some(i) => format!("{} / {}{zoom_suffix} · {}", i + 1, f.total_items, f.tr.t("viewer-back")),
         None => format!("{}{zoom_suffix}", f.tr.t("viewer-back")),
     };
-    painter.text(strip.right_center() - Vec2::new(14.0, 0.0), Align2::RIGHT_CENTER, pos_text, FontId::proportional(12.0), p.secondary);
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(strip.shrink2(Vec2::new(10.0, 2.0))), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.label(RichText::new(name).font(FontId::new(13.0, semibold())).color(p.text));
+            ui.add_space(10.0);
+
+            // Clickable 1..=5 star rating (writes .xmp sidecar via `item.rate`).
+            let cur_rating = item.rating.unwrap_or(0);
+            for star in 1u8..=5 {
+                let filled = star <= cur_rating;
+                let glyph = if filled { "★" } else { "☆" };
+                let color = if filled { p.accent } else { p.secondary };
+                if ui
+                    .add(egui::Button::new(RichText::new(glyph).size(13.0).color(color)).frame(false))
+                    .clicked()
+                {
+                    let next = if cur_rating == star { 0 } else { star };
+                    out.actions.push(Action::Command(catalog::ITEM_RATE, vec![next.to_string()]));
+                }
+            }
+
+            // Video transport controls + display-only LOG LUT toggle.
+            if let Some(playing) = f.video_playing {
+                ui.add_space(10.0);
+                let play_glyph = if playing { "⏸" } else { "▶" };
+                if ui.small_button(play_glyph).clicked() {
+                    out.actions.push(Action::VideoTogglePlay);
+                }
+                if let Some((pos_s, dur_s)) = f.video_time
+                    && dur_s > 0.05
+                {
+                    let mut scrub = pos_s.clamp(0.0, dur_s);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut scrub, 0.0..=dur_s)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    );
+                    if resp.changed() {
+                        out.actions.push(Action::VideoSeek(scrub));
+                    }
+                    ui.label(
+                        RichText::new(format!("{}:{:02} / {}:{:02}", (pos_s as u64) / 60, (pos_s as u64) % 60, (dur_s as u64) / 60, (dur_s as u64) % 60))
+                            .size(11.0)
+                            .color(p.secondary),
+                    );
+                }
+                ui.add_space(6.0);
+                let log_text = match f.log_label {
+                    Some(lbl) => format!("LOG: {lbl}"),
+                    None => "LOG: Off".into(),
+                };
+                if ui.small_button(log_text).clicked() {
+                    out.actions.push(Action::CycleLogProfile);
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(pos_text).size(12.0).color(p.secondary));
+            });
+        });
+    });
+
+    // Number keys 0..=5 set star ratings and K toggles video playback when not editing text.
+    if !ui.ctx().egui_wants_keyboard_input() {
+        ui.ctx().input_mut(|input| {
+            let m = input.modifiers;
+            if !m.command && !m.ctrl && !m.alt {
+                for (k, r) in [
+                    (egui::Key::Num0, 0u8),
+                    (egui::Key::Num1, 1),
+                    (egui::Key::Num2, 2),
+                    (egui::Key::Num3, 3),
+                    (egui::Key::Num4, 4),
+                    (egui::Key::Num5, 5),
+                ] {
+                    if input.consume_key(egui::Modifiers::NONE, k) {
+                        out.actions.push(Action::Command(catalog::ITEM_RATE, vec![r.to_string()]));
+                    }
+                }
+                if f.video_playing.is_some() && input.consume_key(egui::Modifiers::NONE, egui::Key::K) {
+                    out.actions.push(Action::VideoTogglePlay);
+                }
+            }
+        });
+    }
 
     let resp = ui.interact(photo, ui.make_persistent_id("viewer"), Sense::click_and_drag());
     let to_local = |pos: Pos2| [pos.x - photo.min.x, pos.y - photo.min.y];

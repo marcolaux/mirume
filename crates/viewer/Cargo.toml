@@ -1,6 +1,6 @@
 [package]
 name = "mirume-viewer"
-description = "The single-image viewer: embedded preview decoding with neighbouring-image prefetch and a wgpu Layer on the Rgba16Float surface."
+description = "The single-image and video viewer: embedded preview with prefetch, progressive GPU RAW full-render upgrade, and zero-copy hardware video playback with display-only LOG LUTs on the Rgba16Float surface."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,15 @@ license.workspace = true
 [features]
 default = []
 turbojpeg = ["mirume-media/turbojpeg"]
+libraw = ["mirume-raw/libraw"]
 
 [dependencies]
 mirume-core.workspace = true
 mirume-fsio.workspace = true
 mirume-gpu.workspace = true
 mirume-media.workspace = true
+mirume-raw.workspace = true
+mirume-video.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 

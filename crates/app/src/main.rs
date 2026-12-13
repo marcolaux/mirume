@@ -24,18 +24,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use egui_winit::accesskit_winit;
-use mirume_core::{CommandId, Registry, Scope, catalog};
+use mirume_core::{CommandId, MediaKind, Registry, Scope, catalog};
 use mirume_db::Library;
 use mirume_fsio::{LocalFs, SourceFs};
 use mirume_fsio::write::WriteGate;
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{CHROME_FORMAT, FrameUpdate, GpuContext, PxRect, SurfaceOptions, WindowRenderer, wgpu};
 use mirume_grid::{GridModel, Hit, Item as GridItem, Modifiers as GridModifiers, Nav, Params, SortOrder, day_number};
+use mirume_media::log_color::LogProfile;
 use mirume_media::ThumbnailStore;
 use mirume_session::{Item as SessionItem, ScanStats, Session};
 use mirume_ui::chrome::{self, Action, GridHeader, GridKey, Settings, WindowUi};
 use mirume_ui::i18n::{Language, Tr};
 use mirume_ui::theme::{self, Palette, SystemFonts, SystemLook};
+use mirume_video::VideoPlayer;
 use mirume_viewer::{ViewerItem, ViewerModel, ZoomMode};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -186,6 +188,7 @@ fn read_snapshot(library: &Library, last_scan: Option<ScanStats>) -> LibrarySnap
                 modified_secs: r.modified,
                 pixel_size: r.pixel_width.zip(r.pixel_height),
                 orientation: r.orientation,
+                rating: r.rating,
             })
         })
         .collect();
@@ -238,6 +241,8 @@ struct Win {
     items: Vec<SessionItem>,
     selected: Option<usize>,
     viewing: bool,
+    video_player: Option<(i64, VideoPlayer)>,
+    log_profile: Option<LogProfile>,
     content_rect_pts: Option<egui::Rect>,
     ctx: egui::Context,
     state: egui_winit::State,
@@ -290,6 +295,7 @@ impl Win {
             self.viewing = false;
         }
         self.viewer.set_current(self.selected);
+        self.sync_video_player();
         if self.grid.publish() | self.viewer.publish() {
             self.renderer.request_frame();
         }
@@ -306,10 +312,84 @@ impl Win {
             self.grid.select_single(next.map(|i| i as u32));
         }
         self.viewer.set_current(next);
+        self.sync_video_player();
         if self.grid.publish() | self.viewer.publish() {
             self.renderer.request_frame();
         }
         self.dirty = true;
+    }
+
+    fn sync_video_player(&mut self) {
+        let target = self
+            .viewing
+            .then(|| self.selected.and_then(|i| self.items.get(i)))
+            .flatten()
+            .filter(|it| it.kind == MediaKind::Video);
+        match target {
+            Some(item) => {
+                if self.video_player.as_ref().is_some_and(|(k, _)| *k == item.key) {
+                    return;
+                }
+                match VideoPlayer::open(&item.path) {
+                    Ok(mut player) => {
+                        player.set_log_profile(self.log_profile);
+                        self.viewer.set_video_source(Some(player.frame_source()));
+                        self.video_player = Some((item.key, player));
+                    }
+                    Err(e) => {
+                        eprintln!("mirume: video open {}: {e}", item.path.display());
+                        self.video_player = None;
+                        self.viewer.set_video_source(None);
+                    }
+                }
+            }
+            None => {
+                if self.video_player.take().is_some() {
+                    self.viewer.set_video_source(None);
+                }
+            }
+        }
+    }
+
+    fn cycle_log_profile(&mut self) {
+        const ORDER: &[Option<LogProfile>] = &[
+            None,
+            Some(LogProfile::AppleLog),
+            Some(LogProfile::SonySLog3),
+            Some(LogProfile::SonySLog3Cine),
+            Some(LogProfile::PanasonicVLog),
+            Some(LogProfile::CanonCLog3),
+            Some(LogProfile::NikonNLog),
+            Some(LogProfile::FujiFLog2),
+            Some(LogProfile::DjiDLog),
+        ];
+        let pos = ORDER.iter().position(|p| *p == self.log_profile).unwrap_or(0);
+        self.log_profile = ORDER[(pos + 1) % ORDER.len()];
+        if let Some((_, p)) = &mut self.video_player {
+            p.set_log_profile(self.log_profile);
+        }
+        self.viewer.set_log_profile(self.log_profile);
+        if self.viewer.publish() {
+            self.renderer.request_frame();
+        }
+        self.dirty = true;
+    }
+
+    fn log_profile_label(&self) -> Option<&'static str> {
+        Some(match self.log_profile? {
+            LogProfile::AppleLog => "Apple Log",
+            LogProfile::AppleLog2 => "Apple Log 2",
+            LogProfile::SonySLog3 => "S-Log3",
+            LogProfile::SonySLog3Cine => "S-Log3.Cine",
+            LogProfile::SonySLog2 => "S-Log2",
+            LogProfile::PanasonicVLog => "V-Log",
+            LogProfile::CanonCLog3 => "C-Log3",
+            LogProfile::DjiDLog => "D-Log",
+            LogProfile::DjiDLogM => "D-Log M",
+            LogProfile::NikonNLog => "N-Log",
+            LogProfile::FujiFLog2 => "F-Log2",
+            LogProfile::UserLut => "Custom LUT",
+        })
     }
 
     fn step_selection(&mut self, delta: isize) {
@@ -645,6 +725,8 @@ impl App {
                 items: self.snapshot.items.clone(),
                 selected: None,
                 viewing: false,
+                video_player: None,
+                log_profile: None,
                 content_rect_pts: None,
                 ctx,
                 state,
@@ -769,6 +851,10 @@ impl App {
         let viewer_zoom_pct = win.viewer_zoom_pct();
         let grid_tile = win.grid.params().tile as f32;
         let viewing = win.viewing && selected_item.is_some();
+        let video_state = win.video_player.as_ref().map(|(_, p)| p.state());
+        let video_playing = video_state.map(|s| s.playing);
+        let video_time = video_state.map(|s| (s.position_secs, s.duration_secs));
+        let log_label = win.log_profile_label();
 
         let frame = chrome::Frame {
             tr: &self.tr,
@@ -783,6 +869,9 @@ impl App {
             grid_headers: &grid_headers,
             grid_tile,
             viewer_zoom_pct,
+            video_playing,
+            video_time,
+            log_label,
             full_screen: win.window.fullscreen().is_some(),
             mac: cfg!(target_os = "macos"),
             leading_inset: {
@@ -900,6 +989,10 @@ impl App {
         win.last_ticket = ticket;
         if win.ui.animate_overlay {
             win.dirty = true;
+        } else if win.video_player.as_ref().is_some_and(|(_, p)| p.is_playing()) {
+            // Keep video timecode/scrubber HUD fresh at ~10 Hz while playing.
+            let soon = Instant::now() + Duration::from_millis(100);
+            win.next_repaint = Some(win.next_repaint.map_or(soon, |prev| prev.min(soon)));
         }
         win.chrome_ms.push(t0.elapsed().as_secs_f32() * 1000.0);
         if win.chrome_ms.len() > 100_000 {
@@ -947,6 +1040,7 @@ impl App {
                         if double && matches!(hit, Some(Hit::Tile(_))) && win.selected.is_some() {
                             win.viewing = true;
                             win.layer.set_mode(ActiveMode::Viewer);
+                            win.sync_video_player();
                             win.viewer.publish();
                             win.renderer.request_frame();
                             win.dirty = true;
@@ -1064,6 +1158,29 @@ impl App {
                         }
                     }
                 }
+                Action::VideoTogglePlay => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some((_, player)) = &mut win.video_player
+                    {
+                        player.toggle_play();
+                        win.renderer.request_frame();
+                        win.dirty = true;
+                    }
+                }
+                Action::VideoSeek(secs) => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some((_, player)) = &mut win.video_player
+                    {
+                        player.seek_secs(secs);
+                        win.renderer.request_frame();
+                        win.dirty = true;
+                    }
+                }
+                Action::CycleLogProfile => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.cycle_log_profile();
+                    }
+                }
             }
         }
     }
@@ -1133,6 +1250,13 @@ impl App {
                     }
                     catalog::VIEW_TOGGLE_SIDEBAR => win.ui.sidebar = !win.ui.sidebar,
                     catalog::VIEW_TOGGLE_INSPECTOR => win.ui.inspector = !win.ui.inspector,
+                    catalog::VIEW_CYCLE_LOG => win.cycle_log_profile(),
+                    catalog::VIDEO_TOGGLE_PLAY => {
+                        if let Some((_, player)) = &mut win.video_player {
+                            player.toggle_play();
+                            win.renderer.request_frame();
+                        }
+                    }
                     catalog::EDIT_COPY => win.injected.push(egui::Event::Copy),
                     catalog::EDIT_CUT => win.injected.push(egui::Event::Cut),
                     catalog::EDIT_PASTE => {
@@ -1217,10 +1341,43 @@ impl App {
                         let mode = win.desired_mode(roots_empty);
                         win.layer.set_mode(mode);
                         win.viewer.set_current(win.selected);
+                        win.sync_video_player();
                         win.viewer.publish();
                         win.grid.publish();
                         win.renderer.request_frame();
                         win.dirty = true;
+                    }
+                }
+            }
+            catalog::ITEM_RATE => {
+                let Some(rating) = args.first().and_then(|s| s.parse::<u8>().ok()).filter(|&r| r <= 5) else {
+                    return;
+                };
+                let target_key = target
+                    .and_then(|t| self.windows.get(&t))
+                    .and_then(|w| w.selected.and_then(|i| w.items.get(i)).map(|it| it.key));
+                let Some(key) = target_key else { return };
+                if let Ok(mut s) = self.session.try_lock()
+                    && let Some(idx) = s.items().iter().position(|it| it.key == key)
+                {
+                    match s.rate_item(idx, rating) {
+                        Ok(_) => {
+                            let db_r = (rating > 0).then_some(rating);
+                            for it in &mut self.snapshot.items {
+                                if it.key == key {
+                                    it.rating = db_r;
+                                }
+                            }
+                            for win in self.windows.values_mut() {
+                                for it in &mut win.items {
+                                    if it.key == key {
+                                        it.rating = db_r;
+                                    }
+                                }
+                                win.dirty = true;
+                            }
+                        }
+                        Err(e) => eprintln!("mirume: item.rate: {e}"),
                     }
                 }
             }

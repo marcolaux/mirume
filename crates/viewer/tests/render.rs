@@ -280,3 +280,101 @@ fn renders_embedded_preview_on_rgba16float_prefetches_and_goes_idle() {
     let ph = px_f32(&buf3, 200, 200);
     assert!(ph[0] > 0.015 && ph[0] < 0.04, "placeholder pixel {ph:?}");
 }
+
+#[test]
+fn progressive_raw_upgrade_renders_full_res_rgba16float() {
+    use mirume_raw::color::Mat3;
+    use mirume_raw::{CfaPattern, RawFrame, RawMeta};
+    use mirume_viewer::{MemoryPreviews, RawProvider};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    struct SyntheticRawProvider;
+    impl RawProvider for SyntheticRawProvider {
+        fn unpack(&self, item: &ViewerItem) -> Option<RawFrame> {
+            if item.kind != MediaKind::Raw {
+                return None;
+            }
+            // Uniform bright warm-neutral Bayer frame (64×48) that demosaics to ~(0.5, 0.5, 0.5).
+            let w = 64u32;
+            let h = 48u32;
+            let pixels = vec![8192u16; (w * h) as usize];
+            Some(RawFrame {
+                meta: RawMeta {
+                    width: w,
+                    height: h,
+                    active_rect: [0, 0, w, h],
+                    cfa: CfaPattern::RGGB,
+                    black_level: [0.0; 4],
+                    white_level: [16384.0; 4],
+                    as_shot_wb: [1.0, 1.0, 1.0],
+                    cam_to_srgb: Mat3::IDENTITY.to_f32(),
+                    baseline_exposure_ev: 0.0,
+                    orientation: 1,
+                    make: "Test".into(),
+                    model: "SyntheticRaw".into(),
+                },
+                pixels,
+            })
+        }
+    }
+
+    let (w, h) = (200u32, 200u32);
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("raw viewer target"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let row_bytes = (w * 8).div_ceil(align) * align;
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("raw viewer readback"),
+        size: u64::from(row_bytes * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let off = Offscreen { target, view, readback, row_bytes, w, h, format };
+
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 42,
+        path: std::path::PathBuf::from("synthetic.dng"),
+        kind: MediaKind::Raw,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+
+    let previews = Arc::new(MemoryPreviews::default());
+    let renderer = ViewerRenderer::new_with_raw(
+        &gpu.device,
+        &gpu.queue,
+        off.format,
+        previews,
+        Some(Arc::new(SyntheticRawProvider)),
+        ViewerOptions::default(),
+    );
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+
+    let (_elapsed, buf) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let st = layer.renderer().last_stats();
+    assert!(st.ready);
+    assert!(st.full_raw, "expected progressive upgrade to full GPU RAW");
+    assert_eq!(st.image_size, Some((64, 48)));
+    assert!(!layer.animating(), "settled RAW must go idle");
+
+    let base = (100 * off.row_bytes + 100 * 8) as usize;
+    let r = f16_to_f32(u16::from_le_bytes([buf[base], buf[base + 1]]));
+    let g = f16_to_f32(u16::from_le_bytes([buf[base + 2], buf[base + 3]]));
+    let b = f16_to_f32(u16::from_le_bytes([buf[base + 4], buf[base + 5]]));
+    assert!((r - 0.5).abs() < 0.02 && (g - 0.5).abs() < 0.02 && (b - 0.5).abs() < 0.02, "RAW center ({r}, {g}, {b})");
+}

@@ -39,6 +39,7 @@ pub struct Item {
     pub modified_secs: Option<f64>,
     pub pixel_size: Option<(u32, u32)>,
     pub orientation: Option<u16>,
+    pub rating: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -239,6 +240,7 @@ impl Session {
                     modified_secs: r.modified,
                     pixel_size: r.pixel_width.zip(r.pixel_height),
                     orientation: r.orientation,
+                    rating: r.rating,
                 })
             })
             .collect();
@@ -402,6 +404,48 @@ impl Session {
         Ok(total)
     }
 
+    /// Sets the star rating (`0` clears, `1..=5` sets stars) on `index`,
+    /// writing ONLY to the adjacent `.xmp` sidecar through [`WriteGate`]
+    /// (invariant 3: never touches the original media file) and persisting the
+    /// rating in `library.sqlite`.
+    pub fn rate_item(&mut self, index: usize, rating: u8) -> Result<PathBuf, CommandError> {
+        if rating > 5 {
+            return Err(CommandError::BadArguments(format!("rating {rating} must be 0..=5")));
+        }
+        let item = self
+            .items
+            .get(index)
+            .ok_or_else(|| CommandError::BadArguments(format!("index {index} out of range")))?
+            .clone();
+        let sidecar = mirume_media::xmp::sidecar_path_for(&item.path);
+        let existing = match self.fs.open(&sidecar) {
+            Ok(mut f) => {
+                use std::io::Read;
+                let mut buf = String::new();
+                f.read_to_string(&mut buf)
+                    .map_err(|e| CommandError::Failed(format!("read {}: {e}", sidecar.display())))?;
+                Some(buf)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(CommandError::Failed(format!("open {}: {e}", sidecar.display()))),
+        };
+        let xmp_rating = (rating > 0).then_some(rating as i8);
+        if let Some(updated) = mirume_media::xmp::merge_rating(existing.as_deref(), xmp_rating, None)
+            .map_err(|e| CommandError::Failed(e.to_string()))?
+        {
+            self.gate
+                .write_xmp_sidecar(&item.path, &sidecar, updated.as_bytes())
+                .map_err(|e| CommandError::Failed(e.to_string()))?;
+        }
+        let db_rating = (rating > 0).then_some(rating);
+        self.library.set_rating(item.key, db_rating).map_err(db_error)?;
+        if let Some(slot) = self.items.get_mut(index) {
+            slot.rating = db_rating;
+        }
+        self.revision += 1;
+        Ok(sidecar)
+    }
+
     fn step(&mut self, delta: isize) {
         if self.items.is_empty() {
             return;
@@ -535,6 +579,21 @@ pub fn registry() -> Registry<Session> {
         }
         s.select(Some(index));
         Ok(Outcome::data(s.selection_json()))
+    });
+    r.on(catalog::ITEM_RATE, |s, a| {
+        let rating: u8 = match a {
+            [v] => v.parse().map_err(|_| CommandError::BadArguments(format!("{v} is not a rating 0..=5")))?,
+            _ => return Err(CommandError::BadArguments("expected rating 0..=5".into())),
+        };
+        let Some(idx) = s.selected else {
+            return Err(CommandError::Failed("no item selected".into()));
+        };
+        let sidecar = s.rate_item(idx, rating)?;
+        Ok(Outcome::data(json!({
+            "index": idx,
+            "rating": rating,
+            "sidecar": sidecar,
+        })))
     });
     r.on(catalog::VIEW_OPEN_SELECTED, |s, a| {
         no_args(a)?;

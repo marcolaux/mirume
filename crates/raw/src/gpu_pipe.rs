@@ -179,6 +179,18 @@ impl RawGpuPipeline {
         frame: &RawFrame,
         params: &RawRenderParams,
     ) -> Result<wgpu::Texture, String> {
+        self.render_with_device(&gpu.device, &gpu.queue, frame, params)
+    }
+
+    /// Device/queue entry point for renderers (such as `mirume-viewer`) that
+    /// hold cloned `wgpu::Device` and `wgpu::Queue` handles directly.
+    pub fn render_with_device(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &RawFrame,
+        params: &RawRenderParams,
+    ) -> Result<wgpu::Texture, String> {
         let meta = &frame.meta;
         let pixel_count = (meta.width as usize)
             .checked_mul(meta.height as usize)
@@ -187,7 +199,7 @@ impl RawGpuPipeline {
             return Err("raw pixel buffer shorter than width * height".into());
         }
         let (out_w, out_h) = meta.output_size();
-        let max_dim = gpu.device.limits().max_texture_dimension_2d;
+        let max_dim = device.limits().max_texture_dimension_2d;
         if meta.width > max_dim || meta.height > max_dim || out_w > max_dim || out_h > max_dim {
             return Err(format!(
                 "dimensions {}×{} exceed device limit {max_dim}",
@@ -196,17 +208,17 @@ impl RawGpuPipeline {
         }
 
         let uniforms = build_uniforms(meta, params);
-        let uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("raw params"),
             size: std::mem::size_of::<GpuParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        gpu.queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let raw_extent =
             wgpu::Extent3d { width: meta.width, height: meta.height, depth_or_array_layers: 1 };
-        let raw_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let raw_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("raw cfa u16"),
             size: raw_extent,
             mip_level_count: 1,
@@ -216,7 +228,7 @@ impl RawGpuPipeline {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        gpu.queue.write_texture(
+        queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &raw_tex,
                 mip_level: 0,
@@ -233,7 +245,7 @@ impl RawGpuPipeline {
         );
         let raw_view = raw_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let norm_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let norm_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("raw cfa norm"),
             size: raw_extent,
             mip_level_count: 1,
@@ -245,7 +257,7 @@ impl RawGpuPipeline {
         });
         let norm_view = norm_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let out_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("raw linear output"),
             size: wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -259,7 +271,7 @@ impl RawGpuPipeline {
         });
         let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let norm_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let norm_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raw norm bind"),
             layout: &self.norm_layout,
             entries: &[
@@ -268,7 +280,7 @@ impl RawGpuPipeline {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&norm_view) },
             ],
         });
-        let demosaic_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let demosaic_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raw demosaic bind"),
             layout: &self.demosaic_layout,
             entries: &[
@@ -278,8 +290,7 @@ impl RawGpuPipeline {
             ],
         });
 
-        let mut enc = gpu
-            .device
+        let mut enc = device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("raw demosaic") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -299,7 +310,7 @@ impl RawGpuPipeline {
             pass.set_bind_group(0, &demosaic_bind, &[]);
             pass.dispatch_workgroups(out_w.div_ceil(16), out_h.div_ceil(16), 1);
         }
-        gpu.queue.submit([enc.finish()]);
+        queue.submit([enc.finish()]);
         Ok(out_tex)
     }
 }
