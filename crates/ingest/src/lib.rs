@@ -13,5 +13,5 @@ pub mod pass_b;
 pub mod scheduler;
 
 pub use card::{CAMERA_CARD_LAYOUTS, CameraCard};
-pub use pass_a::{ListOptions, ListStats, list_root};
+pub use pass_a::{ListOptions, ListStats, list_root, list_root_cancellable};
 pub use scheduler::{CancelToken, Scheduler, VolumeQueue, priority};

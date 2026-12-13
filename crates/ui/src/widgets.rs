@@ -1134,8 +1134,9 @@ pub fn paint_glass_pill_shell(
     if alpha < 0.01 {
         return;
     }
-    emit_glass_pill(out, rect, scale_factor, is_light_surround, interactive_press, hover, alpha);
-    if !crate::theme::is_liquid_glass_active(painter.ctx()) {
+    if crate::theme::is_liquid_glass_active(painter.ctx()) {
+        emit_glass_pill(out, rect, scale_factor, is_light_surround, interactive_press, hover, alpha);
+    } else {
         let r = CornerRadius::same(((rect.height() * 0.5).round()).clamp(4.0, 255.0) as u8);
         let (fill, rim) = crate::theme::solid_glass_fallback_colors(is_light_surround, hover, alpha);
         painter.rect_filled(rect, r, fill);
@@ -1144,8 +1145,8 @@ pub fn paint_glass_pill_shell(
 }
 
 /// Convenience container that wraps contents inside a floating Liquid Glass capsule
-/// (`GlassPill`) and records its [`GlassPrimitive::pill_pts`] in `out.glass_primitives`.
-/// Uses `Color32::TRANSPARENT` fill and `Stroke::NONE` when Liquid Glass is active.
+/// (`GlassPill`) and records its [`GlassPrimitive::pill_pts`] in `out.glass_primitives`
+/// when Liquid Glass is active (or paints a single solid fallback frame when disabled).
 pub fn glass_pill_frame<R>(
     ui: &mut Ui,
     out: &mut Output,
@@ -1173,24 +1174,26 @@ pub fn glass_pill_frame<R>(
         ui.multiply_opacity(alpha);
         add_contents(ui)
     });
-    let rect = inner.response.rect;
-    let hovered = ui.rect_contains_pointer(rect);
-    let pressed = interactive_single_button && hovered && ui.input(|i| i.pointer.primary_down());
-    emit_glass_pill(
-        out,
-        rect,
-        ui.ctx().pixels_per_point(),
-        is_light_surround,
-        if pressed { 1.0 } else { 0.0 },
-        if hovered { 1.0 } else { 0.0 },
-        alpha,
-    );
+    if glass_active {
+        let rect = inner.response.rect;
+        let hovered = ui.rect_contains_pointer(rect);
+        let pressed = interactive_single_button && hovered && ui.input(|i| i.pointer.primary_down());
+        emit_glass_pill(
+            out,
+            rect,
+            ui.ctx().pixels_per_point(),
+            is_light_surround,
+            if pressed { 1.0 } else { 0.0 },
+            if hovered { 1.0 } else { 0.0 },
+            alpha,
+        );
+    }
     inner
 }
 
 /// Convenience container that wraps contents inside a floating Liquid Glass squircle card
-/// (`GlassCard`, `12.0 pt` radius) and records its [`GlassPrimitive::card_pts`] in `out.glass_primitives`.
-/// Uses `Color32::TRANSPARENT` fill and `Stroke::NONE` when Liquid Glass is active.
+/// (`GlassCard`, `12.0 pt` radius) and records its [`GlassPrimitive::card_pts`] in `out.glass_primitives`
+/// when Liquid Glass is active (or paints a single solid fallback frame when disabled).
 pub fn glass_card_frame<R>(
     ui: &mut Ui,
     out: &mut Output,
@@ -1217,17 +1220,19 @@ pub fn glass_card_frame<R>(
         ui.multiply_opacity(alpha);
         add_contents(ui)
     });
-    let rect = inner.response.rect;
-    let hovered = ui.rect_contains_pointer(rect);
-    emit_glass_card(
-        out,
-        rect,
-        12.0,
-        ui.ctx().pixels_per_point(),
-        is_light_surround,
-        if hovered { 1.0 } else { 0.0 },
-        alpha,
-    );
+    if glass_active {
+        let rect = inner.response.rect;
+        let hovered = ui.rect_contains_pointer(rect);
+        emit_glass_card(
+            out,
+            rect,
+            12.0,
+            ui.ctx().pixels_per_point(),
+            is_light_surround,
+            if hovered { 1.0 } else { 0.0 },
+            alpha,
+        );
+    }
     inner
 }
 

@@ -17,6 +17,9 @@ use mirume_develop::lut::{ExportLutOptions, FilmLutMeta, FilmLutRegistry, LutRes
 use mirume_develop::masks::{ExternalMask, linear_rgb_to_oklab, sample_color_range_from_patch};
 use mirume_develop::optics::estimate_auto_straighten;
 use mirume_develop::portrait::{FaceLandmarks, PortraitSliders, rasterize_face_external_mask};
+pub use mirume_develop::solvers::{
+    LinearPixelSlice, estimate_auto_wb_relative, pick_white_balance_relative,
+};
 use mirume_develop::solvers::{pick_white_balance, solve_auto_light};
 use mirume_develop::{
     ColorRange, EditRecipe, EditStyle, FacePart, FaceRegion, NormalizedPoint, NormalizedRect, StyleFile, StyleKind,
@@ -161,6 +164,43 @@ pub fn pick_white_balance_at(
     let n = patch.len() as f32;
     let sum = patch.iter().fold([0.0f32; 3], |acc, c| [acc[0] + c[0], acc[1] + c[1], acc[2] + c[2]]);
     pick_white_balance([sum[0] / n, sum[1] / n, sum[2] / n], current_wb)
+}
+
+/// Picks as-shot-relative neutral white balance from a 5×5 patch at `pt`, accepting
+/// both `&[f32]` (flat 3-channel RGB or 4-channel RGBA) and `&[[f32; 4]]`.
+pub fn pick_white_balance_at_relative<P: LinearPixelSlice + ?Sized>(
+    linear_rgb: &P,
+    width: u32,
+    height: u32,
+    pt: NormalizedPoint,
+    current: Option<WhiteBalance>,
+    as_shot_wb: Option<(f64, f64)>,
+) -> WhiteBalance {
+    let total_pixels = (width as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 || linear_rgb.pixel_rgb(0, total_pixels).is_none() {
+        return pick_white_balance_relative([0.5, 0.5, 0.5], current, as_shot_wb);
+    }
+    let cx = ((pt.x.clamp(0.0, 1.0) * f64::from(width - 1)).round() as i32).clamp(0, width as i32 - 1);
+    let cy = ((pt.y.clamp(0.0, 1.0) * f64::from(height - 1)).round() as i32).clamp(0, height as i32 - 1);
+    let mut sum = [0.0f32; 3];
+    let mut count = 0usize;
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            let x = (cx + dx).clamp(0, width as i32 - 1) as usize;
+            let y = (cy + dy).clamp(0, height as i32 - 1) as usize;
+            if let Some(p) = linear_rgb.pixel_rgb(y * width as usize + x, total_pixels) {
+                sum[0] += p[0].max(0.0);
+                sum[1] += p[1].max(0.0);
+                sum[2] += p[2].max(0.0);
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return pick_white_balance_relative([0.5, 0.5, 0.5], current, as_shot_wb);
+    }
+    let n = count as f32;
+    pick_white_balance_relative([sum[0] / n, sum[1] / n, sum[2] / n], current, as_shot_wb)
 }
 
 /// Samples a `ColorRange` mask definition in OKLab from a 5×5 patch at `point`.
@@ -511,5 +551,25 @@ impl Session {
             gate.create_allowed_root(parent).map_err(|e| CommandError::Failed(e.to_string()))?;
         }
         Ok(gate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_white_balance_at_relative_preserves_as_shot_neutral() {
+        let as_shot = Some((3200.0, 12.0));
+        let pt = NormalizedPoint { x: 0.5, y: 0.5 };
+
+        let flat_rgb = vec![0.20f32; 8 * 8 * 3];
+        let wb_flat = pick_white_balance_at_relative(flat_rgb.as_slice(), 8, 8, pt, None, as_shot);
+        assert!((wb_flat.temperature.unwrap() - 3200.0).abs() <= 15.0);
+        assert!((wb_flat.tint.unwrap() - 12.0).abs() <= 1.0);
+
+        let rgba = vec![[0.20f32, 0.20, 0.20, 1.0]; 8 * 8];
+        let wb_rgba = pick_white_balance_at_relative(&rgba, 8, 8, pt, None, as_shot);
+        assert_eq!(wb_flat, wb_rgba);
     }
 }

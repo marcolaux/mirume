@@ -145,6 +145,109 @@ pub fn source_to_screen(
     norm_to_screen(out_pt, image_rect)
 }
 
+/// Maps a screen position to pre-geometry oriented normalized coordinates without
+/// clamping to `[0, 1]^2` (used for radial mask handles extending past crop bounds).
+fn screen_to_source_unclamped(
+    pos: Pos2,
+    image_rect: Rect,
+    geometry: Option<&Geometry>,
+    keystone: Option<&Keystone>,
+    oriented_frame: (f64, f64),
+) -> NormalizedPoint {
+    let w = f64::from(image_rect.width().max(1.0));
+    let h = f64::from(image_rect.height().max(1.0));
+    let out_pt = NormalizedPoint::new(
+        f64::from(pos.x - image_rect.min.x) / w,
+        f64::from(pos.y - image_rect.min.y) / h,
+    );
+    GeometryMath::source_point(out_pt, geometry, keystone, oriented_frame)
+}
+
+/// Converts a brush / retouch radius defined as a fraction of the oriented source
+/// frame's LONG EDGE (`stroke.radius * max(src_w, src_h)`) into logical screen points
+/// inside `image_rect`, accounting for quarter turns and crop magnification
+/// (matching Swift `DevelopMaskOverlay.swift:667`).
+pub fn source_long_edge_to_screen_px(
+    radius_norm: f32,
+    image_rect: Rect,
+    geom: Option<&Geometry>,
+    frame_size: (f64, f64),
+) -> f32 {
+    let long_src = frame_size.0.max(frame_size.1).max(1.0);
+    let (turned_w, turned_h) = match geom {
+        Some(g) => GeometryMath::turned_size(frame_size, g),
+        None => frame_size,
+    };
+    let crop_w = match geom {
+        Some(g) => GeometryMath::effective_crop(g, (turned_w, turned_h)).width,
+        None => 1.0,
+    };
+    let crop_w_px = (crop_w * turned_w).max(1.0);
+    let px_scale = image_rect.width() / (crop_w_px as f32);
+    (radius_norm * (long_src as f32) * px_scale).max(2.0)
+}
+
+/// Projects an offset `(lx_px, ly_px)` in a radial gradient's unrotated local
+/// source-pixel space (rotated by `grad.angle`) through `source_to_screen`.
+fn radial_local_to_screen(
+    grad: &RadialGradient,
+    lx_px: f64,
+    ly_px: f64,
+    image_rect: Rect,
+    geom: Option<&Geometry>,
+    ks: Option<&Keystone>,
+    frame_size: (f64, f64),
+) -> Pos2 {
+    let src_w = frame_size.0.max(1.0);
+    let src_h = frame_size.1.max(1.0);
+    let (sin_a, cos_a) = grad.angle.to_radians().sin_cos();
+    let dx_px = lx_px * cos_a - ly_px * sin_a;
+    let dy_px = lx_px * sin_a + ly_px * cos_a;
+    let src_pt = NormalizedPoint::new(grad.center.x + dx_px / src_w, grad.center.y + dy_px / src_h);
+    source_to_screen(src_pt, image_rect, geom, ks, frame_size)
+}
+
+/// Maps a screen `Pos2` into a radial gradient's unrotated local source-pixel
+/// axes `(lx_px, ly_px)` relative to `grad.center`.
+fn radial_screen_to_local(
+    grad: &RadialGradient,
+    pos: Pos2,
+    image_rect: Rect,
+    geom: Option<&Geometry>,
+    ks: Option<&Keystone>,
+    frame_size: (f64, f64),
+) -> (f64, f64) {
+    let src_w = frame_size.0.max(1.0);
+    let src_h = frame_size.1.max(1.0);
+    let src = screen_to_source_unclamped(pos, image_rect, geom, ks, frame_size);
+    let dx_px = (src.x - grad.center.x) * src_w;
+    let dy_px = (src.y - grad.center.y) * src_h;
+    let (sin_a, cos_a) = grad.angle.to_radians().sin_cos();
+    (dx_px * cos_a + dy_px * sin_a, -dx_px * sin_a + dy_px * cos_a)
+}
+
+/// Samples a closed 64-segment polyline of a radial gradient ellipse at `scale`
+/// (`1.0` = outer boundary, `inner_scale` = feather ring) projected through `source_to_screen`.
+fn radial_ellipse_points(
+    grad: &RadialGradient,
+    scale: f64,
+    image_rect: Rect,
+    geom: Option<&Geometry>,
+    ks: Option<&Keystone>,
+    frame_size: (f64, f64),
+) -> Vec<Pos2> {
+    const STEPS: usize = 64;
+    let long = frame_size.0.max(frame_size.1).max(1.0);
+    let rx_px = (grad.radius_x * long * scale).max(1.0);
+    let ry_px = (grad.radius_y * long * scale).max(1.0);
+    (0..=STEPS)
+        .map(|i| {
+            let a = std::f64::consts::TAU * (i as f64 / STEPS as f64);
+            radial_local_to_screen(grad, rx_px * a.cos(), ry_px * a.sin(), image_rect, geom, ks, frame_size)
+        })
+        .collect()
+}
+
 // ---- Bare-Photo Judge Rule state -------------------------------------------------
 
 fn bare_judge_id() -> egui::Id {
@@ -1118,19 +1221,18 @@ fn show_radial_mask_overlay(
         return false;
     };
 
-    let center_px = source_to_screen(grad.center, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-    let rx_px = (grad.radius_x as f32 * image_rect.width()).max(12.0);
-    let ry_px = (grad.radius_y as f32 * image_rect.height()).max(12.0);
-    let theta = (grad.angle as f32).to_radians();
-    let (sin_t, cos_t) = theta.sin_cos();
+    let src_w = frame_size.0.max(1.0);
+    let src_h = frame_size.1.max(1.0);
+    let long = src_w.max(src_h);
+    let rx_px = (grad.radius_x * long).max(1.0);
+    let ry_px = (grad.radius_y * long).max(1.0);
+    let inner_scale = (1.0 - grad.feather / 100.0).clamp(0.05, 0.99);
 
-    let rot = |dx: f32, dy: f32| -> Pos2 {
-        Pos2::new(center_px.x + dx * cos_t - dy * sin_t, center_px.y + dx * sin_t + dy * cos_t)
-    };
-    let h_rx = rot(rx_px, 0.0);
-    let h_ry = rot(0.0, ry_px);
-    let feather_frac = (1.0 - (grad.feather as f32 / 100.0).clamp(0.0, 0.95)).max(0.08);
-    let h_feather = rot(-rx_px * feather_frac, 0.0);
+    let center_px = source_to_screen(grad.center, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+    let h_rx = radial_local_to_screen(&grad, rx_px, 0.0, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+    let h_ry = radial_local_to_screen(&grad, 0.0, ry_px, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+    let h_feather =
+        radial_local_to_screen(&grad, -rx_px * inner_scale, 0.0, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
 
     // Bare-Photo Judge Rule: hide mask & handles while dragging any slider in LayerSliderStack.
     let judging_bare = is_control_point && bare_photo_judging_active(ui.ctx());
@@ -1138,17 +1240,12 @@ fn show_radial_mask_overlay(
     let accent = f.palette.accent;
 
     if !judging_bare {
-        // Outer ellipse & inner feather ellipse.
-        paint_ellipse(&painter, center_px, rx_px, ry_px, theta, Stroke::new(2.0, Color32::from_black_alpha(120)));
-        paint_ellipse(&painter, center_px, rx_px, ry_px, theta, Stroke::new(1.3, accent));
-        paint_ellipse(
-            &painter,
-            center_px,
-            rx_px * feather_frac,
-            ry_px * feather_frac,
-            theta,
-            Stroke::new(1.0, Color32::from_white_alpha(150)),
-        );
+        // Outer ellipse & inner feather ellipse projected through `source_to_screen` (64 segments).
+        let outer_pts = radial_ellipse_points(&grad, 1.0, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        let inner_pts = radial_ellipse_points(&grad, inner_scale, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        painter.add(Shape::line(outer_pts.clone(), Stroke::new(2.0, Color32::from_black_alpha(120))));
+        painter.add(Shape::line(outer_pts, Stroke::new(1.3, accent)));
+        painter.add(Shape::line(inner_pts, Stroke::new(1.0, Color32::from_white_alpha(150))));
 
         for (pt, r, fill) in [
             (center_px, 6.0, accent),
@@ -1316,13 +1413,16 @@ fn show_radial_mask_overlay(
     }
 
     // Handle dragging on the radial handles (ignore pointer inside LayerSliderStack).
-    let pointer_in_stack = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| stack_rect.contains(p));
+    let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+    let pointer_in_stack = press_origin
+        .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()))
+        .is_some_and(|p| stack_rect.contains(p));
     let resp = ui.interact(photo_rect, drag_id, Sense::click_and_drag());
     let shift = ui.ctx().input(|i| i.modifiers.shift);
 
     if !pointer_in_stack
         && resp.drag_started()
-        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
     {
         let handle = if pos.distance(center_px) <= GRADIENT_HANDLE_HIT_SLOP {
             RadialHandle::Center
@@ -1340,7 +1440,7 @@ fn show_radial_mask_overlay(
         });
     }
 
-    if resp.dragged()
+    if (resp.dragged() || resp.drag_stopped())
         && let Some(pos) = resp.interact_pointer_pos()
         && let Some(ds) = ui.ctx().data(|d| d.get_temp::<RadialDragState>(state_id))
         && ds.handle != RadialHandle::None
@@ -1351,29 +1451,37 @@ fn show_radial_mask_overlay(
                 changed = true;
             }
             RadialHandle::RadiusX => {
-                let d = pos - center_px;
-                let dist = d.length().max(10.0);
-                grad.radius_x = f64::from(dist / image_rect.width().max(1.0)).clamp(0.02, 1.5);
-                let mut angle = f64::from(d.y.atan2(d.x).to_degrees());
+                let src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let dx_px = (src.x - grad.center.x) * src_w;
+                let dy_px = (src.y - grad.center.y) * src_h;
+                let mut angle = dy_px.atan2(dx_px).to_degrees();
                 if shift {
                     angle = (angle / 15.0).round() * 15.0;
                 }
                 grad.angle = angle;
+                let (sin_a, cos_a) = grad.angle.to_radians().sin_cos();
+                let lx_px = (dx_px * cos_a + dy_px * sin_a).abs().max(dx_px.hypot(dy_px) * 0.25);
+                grad.radius_x = (lx_px / long).clamp(0.02, 1.5);
                 if is_control_point {
                     grad.radius_y = grad.radius_x;
                 }
                 changed = true;
             }
             RadialHandle::RadiusY => {
-                let d = pos - center_px;
-                let dist = d.length().max(10.0);
-                grad.radius_y = f64::from(dist / image_rect.height().max(1.0)).clamp(0.02, 1.5);
+                let (_, ly_px) = radial_screen_to_local(&grad, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                grad.radius_y = (ly_px.abs() / long).clamp(0.02, 1.5);
+                if is_control_point {
+                    grad.radius_x = grad.radius_y;
+                }
                 changed = true;
             }
             RadialHandle::Feather => {
-                let d = (pos - center_px).length();
-                let frac = (d / rx_px.max(1.0)).clamp(0.05, 1.0);
-                grad.feather = f64::from((1.0 - frac) * 100.0).clamp(0.0, 100.0);
+                let (lx_px, ly_px) =
+                    radial_screen_to_local(&grad, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let rx_cur = (grad.radius_x * long).max(1.0);
+                let ry_cur = (grad.radius_y * long).max(1.0);
+                let frac = (lx_px / rx_cur).hypot(ly_px / ry_cur).clamp(0.0, 1.0);
+                grad.feather = ((1.0 - frac) * 100.0).clamp(0.0, 100.0);
                 changed = true;
             }
             RadialHandle::None => {}
@@ -1496,11 +1604,14 @@ fn show_brush_overlay(
     let ks = f.recipe.and_then(|r| r.keystone);
     let frame_size = frame_size_for(f);
 
-    let short_side = image_rect.width().min(image_rect.height()).max(1.0);
-    let outer_r = (st.brush_radius_norm * short_side).clamp(4.0, short_side * 0.45);
+    let outer_r = source_long_edge_to_screen_px(st.brush_radius_norm, image_rect, geom.as_ref(), frame_size);
     let inner_r = (outer_r * st.brush_hardness.clamp(0.0, 1.0)).max(1.5);
 
-    if let Some(pos) = resp.hover_pos().or_else(|| resp.interact_pointer_pos()) {
+    let brush_cursor_pos = resp
+        .hover_pos()
+        .or_else(|| resp.interact_pointer_pos())
+        .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
+    if let Some(pos) = brush_cursor_pos {
         let painter = ui.painter().with_clip_rect(photo_rect);
         let ring_col = if effective_erase {
             Color32::from_rgb(0xff, 0x5f, 0x56)
@@ -1624,8 +1735,23 @@ fn show_retouch_overlay(
 
     let painter = ui.painter().with_clip_rect(photo_rect);
     let accent = f.palette.accent;
-    let short_side = image_rect.width().min(image_rect.height()).max(1.0);
-    let pin_r = (st.brush_radius_norm * short_side).clamp(6.0, short_side * 0.45);
+    let pin_r = source_long_edge_to_screen_px(st.brush_radius_norm, image_rect, geom.as_ref(), frame_size);
+
+    // Draw stored retouch spot circles in true long-edge screen coordinates.
+    for comp in &layer.mask.components {
+        if let MaskShape::Brush(strokes) = &comp.shape {
+            for stroke in &strokes.strokes {
+                if stroke.is_eraser {
+                    continue;
+                }
+                let spot_r = source_long_edge_to_screen_px(stroke.radius as f32, image_rect, geom.as_ref(), frame_size);
+                for pt in &stroke.points {
+                    let sp = source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                    painter.circle_stroke(sp, spot_r, Stroke::new(1.0, Color32::from_white_alpha(110)));
+                }
+            }
+        }
+    }
 
     // Draw crisp source→target arrow + pins.
     painter.line_segment([source_px, target_px], Stroke::new(2.2, Color32::from_black_alpha(150)));
@@ -1648,6 +1774,14 @@ fn show_retouch_overlay(
     painter.circle_stroke(target_px, pin_r, Stroke::new(1.5, Color32::WHITE));
 
     let resp = ui.interact(photo_rect, state_id.with("hit"), Sense::click_and_drag());
+    let retouch_hover = resp
+        .hover_pos()
+        .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
+    if let Some(hover_pos) = retouch_hover {
+        ui.painter()
+            .with_clip_rect(photo_rect)
+            .circle_stroke(hover_pos, pin_r, Stroke::new(1.1, Color32::from_white_alpha(190)));
+    }
     let alt = ui.ctx().input(|i| i.modifiers.alt);
     let mut commit_recipe = false;
     let mut preview_recipe = false;
@@ -1968,13 +2102,14 @@ fn paint_active_mask_overlay_preview(
         painter.rect_filled(clip, CornerRadius::ZERO, bg);
     }
 
-    let short_side = image_rect.width().min(image_rect.height()).max(1.0);
     for comp in &layer.mask.components {
         match &comp.shape {
             MaskShape::Radial(g) => {
-                let c = source_to_screen(g.center, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                let r = ((g.radius_x as f32 * image_rect.width()) + (g.radius_y as f32 * image_rect.height())) * 0.5;
-                painter.circle_filled(c, r.max(8.0), mask_fill);
+                let mut pts = radial_ellipse_points(g, 1.0, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                pts.pop();
+                if pts.len() >= 3 {
+                    painter.add(Shape::convex_polygon(pts, mask_fill, Stroke::NONE));
+                }
             }
             MaskShape::Linear(g) => {
                 let a = source_to_screen(g.start, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
@@ -1989,7 +2124,7 @@ fn paint_active_mask_overlay_preview(
                     if stroke.is_eraser {
                         continue;
                     }
-                    let r = (stroke.radius as f32 * short_side).max(3.0);
+                    let r = source_long_edge_to_screen_px(stroke.radius as f32, image_rect, geom.as_ref(), frame_size);
                     for pt in &stroke.points {
                         let sp = source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
                         painter.circle_filled(sp, r, mask_fill);
@@ -2041,20 +2176,6 @@ fn snap_point_15_deg(origin: NormalizedPoint, target: NormalizedPoint) -> Normal
         (origin.x + len * snapped.cos()).clamp(0.0, 1.0),
         (origin.y + len * snapped.sin()).clamp(0.0, 1.0),
     )
-}
-
-fn paint_ellipse(painter: &egui::Painter, center: Pos2, rx: f32, ry: f32, angle_rad: f32, stroke: Stroke) {
-    const STEPS: usize = 48;
-    let (sin_t, cos_t) = angle_rad.sin_cos();
-    let pts: Vec<Pos2> = (0..=STEPS)
-        .map(|i| {
-            let a = std::f32::consts::TAU * (i as f32 / STEPS as f32);
-            let lx = a.cos() * rx;
-            let ly = a.sin() * ry;
-            Pos2::new(center.x + lx * cos_t - ly * sin_t, center.y + lx * sin_t + ly * cos_t)
-        })
-        .collect();
-    painter.add(Shape::line(pts, stroke));
 }
 
 fn overlay_pill_button(ui: &mut Ui, p: &Palette, label: &str, primary: bool) -> egui::Response {

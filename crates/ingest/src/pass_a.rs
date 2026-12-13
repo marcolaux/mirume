@@ -21,6 +21,8 @@ use mirume_core::{MediaKind, ObservedFile};
 use mirume_fsio::{EntryKind, SourceFs};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::scheduler::CancelToken;
+
 #[derive(Clone, Debug)]
 pub struct ListOptions {
     /// Folders listed at once. A local disk gains little past the cores; a
@@ -77,8 +79,24 @@ pub fn list_root(
     fs: Arc<dyn SourceFs>,
     root: &Path,
     options: &ListOptions,
-    mut sink: impl FnMut(Vec<ObservedFile>),
+    sink: impl FnMut(Vec<ObservedFile>),
 ) -> std::io::Result<ListStats> {
+    let (stats, _) = list_root_cancellable(fs, root, options, None, sink)?;
+    Ok(stats)
+}
+
+/// Like [`list_root`], but cooperatively aborts in-flight directory walks when
+/// `token` is cancelled, returning `(stats_so_far, was_cancelled)`.
+pub fn list_root_cancellable(
+    fs: Arc<dyn SourceFs>,
+    root: &Path,
+    options: &ListOptions,
+    token: Option<&crate::scheduler::CancelToken>,
+    mut sink: impl FnMut(Vec<ObservedFile>),
+) -> std::io::Result<(ListStats, bool)> {
+    if token.is_some_and(CancelToken::is_cancelled) {
+        return Ok((ListStats::default(), true));
+    }
     let shared = Arc::new((
         Mutex::new(Queue { dirs: VecDeque::from([(root.to_path_buf(), String::new())]), busy: 0, root_error: None }),
         Condvar::new(),
@@ -93,13 +111,16 @@ pub fn list_root(
         let excluded = options.excluded.clone();
         let batch = options.batch.max(1);
         let root = root.to_path_buf();
-        handles.push(std::thread::spawn(move || worker(&*fs, &root, &shared, &tx, &excluded, batch)));
+        let worker_token = token.cloned();
+        handles.push(std::thread::spawn(move || {
+            worker(&*fs, &root, &shared, &tx, &excluded, batch, worker_token.as_ref());
+        }));
     }
     drop(tx);
     let mut stats = ListStats::default();
     for (files, s) in rx {
         add(&mut stats, &s);
-        if !files.is_empty() {
+        if !files.is_empty() && !token.is_some_and(CancelToken::is_cancelled) {
             sink(files);
         }
     }
@@ -111,7 +132,8 @@ pub fn list_root(
     if let Some(e) = q.root_error.take() {
         return Err(e);
     }
-    Ok(stats)
+    let cancelled = token.is_some_and(CancelToken::is_cancelled);
+    Ok((stats, cancelled))
 }
 
 fn add(a: &mut ListStats, b: &ListStats) {
@@ -134,7 +156,9 @@ fn worker(
     tx: &mpsc::SyncSender<(Vec<ObservedFile>, ListStats)>,
     excluded: &[PathBuf],
     batch: usize,
+    token: Option<&CancelToken>,
 ) {
+    let is_cancelled = || token.is_some_and(CancelToken::is_cancelled);
     let (lock, cvar) = shared;
     let mut out = Vec::with_capacity(batch);
     let mut stats = ListStats::default();
@@ -142,6 +166,15 @@ fn worker(
         let (dir, rel) = {
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
+                if is_cancelled() {
+                    q.dirs.clear();
+                    cvar.notify_all();
+                    drop(q);
+                    if stats != ListStats::default() {
+                        let _ = tx.send((Vec::new(), stats));
+                    }
+                    return;
+                }
                 if let Some(d) = q.dirs.pop_front() {
                     q.busy += 1;
                     break d;
@@ -156,10 +189,16 @@ fn worker(
             }
         };
         let mut subdirs = Vec::new();
+        let mut cancelled_in_dir = false;
         match fs.list_dir(&dir) {
             Ok(entries) => {
                 stats.dirs += 1;
-                for e in entries {
+                for (idx, e) in entries.into_iter().enumerate() {
+                    if (idx & 63) == 0 && is_cancelled() {
+                        cancelled_in_dir = true;
+                        subdirs.clear();
+                        break;
+                    }
                     let bytes = e.name.as_encoded_bytes();
                     if bytes.first() == Some(&b'.') {
                         stats.hidden_skipped += 1;
@@ -204,11 +243,31 @@ fn worker(
                 }
             }
         }
-        if out.len() >= batch && tx.send((std::mem::take(&mut out), std::mem::take(&mut stats))).is_err() {
+        if cancelled_in_dir || is_cancelled() {
+            subdirs.clear();
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.busy -= 1;
+            q.dirs.clear();
+            cvar.notify_all();
+            drop(q);
+            if stats != ListStats::default() {
+                let _ = tx.send((Vec::new(), stats));
+            }
             return;
         }
+        let send_failed = out.len() >= batch
+            && tx.send((std::mem::take(&mut out), std::mem::take(&mut stats))).is_err();
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.busy -= 1;
+        if send_failed || is_cancelled() {
+            q.dirs.clear();
+            cvar.notify_all();
+            drop(q);
+            if !send_failed && stats != ListStats::default() {
+                let _ = tx.send((Vec::new(), stats));
+            }
+            return;
+        }
         q.dirs.extend(subdirs);
         cvar.notify_all();
     }
@@ -275,5 +334,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let r = list_root(Arc::new(LocalFs), &dir.path().join("nope"), &ListOptions::default(), |_| {});
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_root_cancellable_exits_promptly_before_and_during_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for d in 0..24 {
+            let sub = root.join(format!("dir_{d}/nested"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..120 {
+                std::fs::write(sub.join(format!("img_{f:03}.JPG")), b"x").unwrap();
+            }
+        }
+        let opts = ListOptions { threads: 8, excluded: Vec::new(), batch: 1 };
+
+        // 1. Pre-cancelled token exits immediately without calling sink.
+        let pre_cancelled = CancelToken::new();
+        pre_cancelled.cancel();
+        let mut pre_seen = 0usize;
+        let (pre_stats, was_cancelled) =
+            list_root_cancellable(Arc::new(LocalFs), root, &opts, Some(&pre_cancelled), |b| {
+                pre_seen += b.len();
+            })
+            .unwrap();
+        assert!(was_cancelled);
+        assert_eq!(pre_seen, 0);
+        assert_eq!(pre_stats, ListStats::default());
+
+        // 2. Cancelled inside the sink callback on the very first batch (even with batch=1
+        //    and 8 worker threads pushing into sync_channel): must drain cleanly without deadlocking.
+        let mid_token = CancelToken::new();
+        let mut mid_batches = 0usize;
+        let mut mid_seen = 0usize;
+        let (_mid_stats, mid_was_cancelled) =
+            list_root_cancellable(Arc::new(LocalFs), root, &opts, Some(&mid_token), |b| {
+                mid_batches += 1;
+                mid_seen += b.len();
+                mid_token.cancel();
+            })
+            .unwrap();
+        assert!(mid_was_cancelled);
+        assert_eq!(mid_batches, 1, "sink must not be invoked again once cancelled");
+        assert!(mid_seen < 24 * 120, "walk must abort early instead of listing all files");
     }
 }

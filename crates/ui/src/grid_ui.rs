@@ -1124,8 +1124,9 @@ pub fn paint_date_timeline_with_spans(
     if (resp.dragged() || resp.clicked())
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        let next = if travel > 0.5 {
-            ((pos.y - scrubber_rect.top() - thumb_h * 0.5) / travel).clamp(0.0, 1.0)
+        let ptr_frac = ((pos.y - scrubber_rect.top()) / track_h).clamp(0.0, 1.0);
+        let next = if vis < 0.9999 {
+            ((ptr_frac - vis * 0.5) / (1.0 - vis)).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1370,14 +1371,27 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
 
     // `\` Original Grid Mode floating pill badge at top-right of grid when active
     if st.diagnostics.grid_show_original && rect.width() > 120.0 && rect.height() > 48.0 {
+        let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
+        theme::set_liquid_glass_active(ui.ctx(), glass_active);
+        let is_light = !p.dark;
+        let ink = widgets::glass_ink_palette(p, is_light);
         let badge_rect = Rect::from_min_size(Pos2::new(rect.right() - 88.0, rect.top() + 8.0), Vec2::new(78.0, 22.0));
-        theme::emit_glass_pill(ui, out, badge_rect, false, 0.0, 0.0, 1.0);
+        widgets::paint_glass_pill_shell(
+            ui.painter(),
+            out,
+            badge_rect,
+            ui.ctx().pixels_per_point(),
+            is_light,
+            0.0,
+            0.0,
+            1.0,
+        );
         ui.painter().text(
             badge_rect.center(),
             Align2::CENTER_CENTER,
             "ORIGINAL",
             FontId::new(10.0, semibold()),
-            Color32::WHITE,
+            ink.text,
         );
     }
 
@@ -1726,26 +1740,8 @@ fn paint_tile_overlay(
         }
     }
 
-    // 2. Connected Virtual-Copy Rail bar along the top of the cell when part of a copy group
-    if let Some(&role) = st.extra.copy_group_positions.get(&item.key)
-        && role != CopyRailRole::Solo
-    {
-        let rail_painter = ui.painter().with_clip_rect(clipped_cell);
-        let rail_y = cell.top() + 1.5;
-        let x0 = match role {
-            CopyRailRole::Leading => cell.left() + 6.0,
-            CopyRailRole::Middle | CopyRailRole::Trailing => cell.left(),
-            CopyRailRole::Solo => cell.left(),
-        };
-        let x1 = match role {
-            CopyRailRole::Trailing => cell.right() - 6.0,
-            CopyRailRole::Leading | CopyRailRole::Middle => cell.right(),
-            CopyRailRole::Solo => cell.right(),
-        };
-        rail_painter.hline(x0..=x1, rail_y, Stroke::new(2.5, p.accent.gamma_multiply(0.85)));
-    }
-
-    // 3. Image-hugging badges matching `crates/grid/src/render.rs`'s exact geometry.
+    // 2. Image-hugging badges matching `crates/grid/src/render.rs`'s exact geometry
+    // (connected virtual-copy backdrop + 2.5 pt top accent rail are rendered directly by GPU `GridRenderer`).
     let img = fitted_image_rect(cell, item, thumb_aspect);
     let clipped_img = img.intersect(clipped_cell);
     if clipped_img.width() < 24.0 || clipped_img.height() < 24.0 {

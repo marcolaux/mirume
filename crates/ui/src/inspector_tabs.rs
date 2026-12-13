@@ -990,18 +990,29 @@ fn show_white_balance_section(
     let wb_mod = recipe.white_balance.is_some_and(|w| !w.is_identity());
     if widgets::collapsible_section_reset(ui, p, "adv-color-wb", "White Balance", true, wb_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 5.0;
-        let (as_shot_k, as_shot_tint) = st.extra.as_shot_wb.unwrap_or((6500.0, 0.0));
-        let def_k = (as_shot_k as f32).clamp(2000.0, 15000.0);
-        let def_tint = (as_shot_tint as f32).clamp(-150.0, 150.0);
+        let (base_k, base_tint) = if is_layer {
+            (WhiteBalance::NEUTRAL_TEMP, 0.0)
+        } else {
+            st.extra.as_shot_wb.unwrap_or((WhiteBalance::NEUTRAL_TEMP, 0.0))
+        };
+        let def_k = (base_k as f32).clamp(2000.0, 15000.0);
+        let def_tint = (base_tint as f32).clamp(-150.0, 150.0);
+        let baseline_label = if is_layer { "Neutral" } else { "As Shot" };
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
             ui.label(
-                RichText::new(if wb_mod { "Mode: Custom" } else { "Mode: As Shot" })
-                    .size(11.0)
-                    .color(p.secondary),
+                RichText::new(if wb_mod {
+                    "Mode: Custom"
+                } else if is_layer {
+                    "Mode: Neutral"
+                } else {
+                    "Mode: As Shot"
+                })
+                .size(11.0)
+                .color(p.secondary),
             );
-            if wb_mod && compact_pill(ui, p, Some(Icon::Reset), "As Shot", false).clicked() {
+            if wb_mod && compact_pill(ui, p, Some(Icon::Reset), baseline_label, false).clicked() {
                 recipe.white_balance = None;
                 delta.commit = true;
             }
@@ -1043,8 +1054,11 @@ fn show_white_balance_section(
         if r_temp.changed {
             let wb = recipe.white_balance.get_or_insert_with(WhiteBalance::default);
             wb.temperature = Some(f64::from(temp));
-            if wb.tint.is_none() && st.extra.as_shot_wb.is_some() {
-                wb.tint = Some(as_shot_tint);
+            if !is_layer && wb.tint.is_none() && st.extra.as_shot_wb.is_some() {
+                wb.tint = Some(base_tint);
+            }
+            if is_layer && (f64::from(temp) - WhiteBalance::NEUTRAL_TEMP).abs() < 1.0 && wb.tint.is_none() {
+                recipe.white_balance = None;
             }
         }
         delta.record(r_temp, true);
@@ -1070,8 +1084,11 @@ fn show_white_balance_section(
         if r_tint.changed {
             let wb = recipe.white_balance.get_or_insert_with(WhiteBalance::default);
             wb.tint = Some(f64::from(tint));
-            if wb.temperature.is_none() && st.extra.as_shot_wb.is_some() {
-                wb.temperature = Some(as_shot_k.clamp(2000.0, 15000.0));
+            if !is_layer && wb.temperature.is_none() && st.extra.as_shot_wb.is_some() {
+                wb.temperature = Some(base_k.clamp(2000.0, 15000.0));
+            }
+            if is_layer && f64::from(tint).abs() < 0.05 && wb.temperature.is_none() {
+                recipe.white_balance = None;
             }
         }
         delta.record(r_tint, true);
@@ -3227,18 +3244,8 @@ fn show_tab_color(
             }
             delta.record(r, false);
 
-            let mut bal = recipe.monochrome.map_or(0.0, |m| m.toning.balance) as f32;
-            let r = widgets::precision_slider(ui, p, "adv-bw-bal", "Balance", &mut bal, -100.0..=100.0, 0.0, 0, "");
-            if r.changed {
-                recipe.monochrome.get_or_insert_with(Monochrome::default).toning.balance = f64::from(bal);
-            }
-            delta.record(r, false);
-
             if bw_changed {
                 recipe.black_and_white = if bw.is_default() { None } else { Some(bw) };
-            }
-            if recipe.monochrome.is_some_and(|m| m.is_identity()) {
-                recipe.monochrome = None;
             }
         }) {
             recipe.black_and_white = None;

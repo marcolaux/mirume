@@ -143,6 +143,25 @@ fn lut_eval_channel(layer_idx: u32, x: f32, ch: u32) -> f32 {
     return y + (x - t);
 }
 
+fn wrap_pos_deg(deg: f32) -> f32 {
+    return ((deg % 360.0) + 360.0) % 360.0;
+}
+
+fn ce_band_weight(hue_deg: f32, bi: u32) -> f32 {
+    var centres = array<f32, 8>(29.0, 62.0, 110.0, 142.0, 195.0, 264.0, 300.0, 340.0);
+    let i = bi & 7u;
+    let centre = centres[i];
+    let prev_centre = centres[(i + 7u) & 7u];
+    let next_centre = centres[(i + 1u) & 7u];
+    let diff = wrap_pos_deg(hue_deg - centre + 180.0) - 180.0;
+    let span = select(wrap_pos_deg(centre - prev_centre), wrap_pos_deg(next_centre - centre), diff >= 0.0);
+    let d_abs = abs(diff);
+    if (span <= 0.0 || d_abs >= span) {
+        return 0.0;
+    }
+    return 0.5 * (1.0 + cos(PI * d_abs / span));
+}
+
 @group(0) @binding(0) var<uniform> du: LayerDispatchUniforms;
 @group(0) @binding(1) var<storage, read> layers: array<GpuLayerAdjust>;
 @group(0) @binding(2) var base_tex: texture_2d<f32>;
@@ -332,9 +351,8 @@ fn composite_layer(@builtin(global_invocation_id) id: vec3<u32>) {
                 if (abs(b.x) < 1e-5 && abs(b.y) < 1e-5 && abs(b.z) < 1e-5) {
                     continue;
                 }
-                let d_ang = abs(((h_deg - b.w + 540.0) % 360.0) - 180.0);
-                if (d_ang < 45.0) {
-                    let w = 0.5 * (1.0 + cos(PI * d_ang / 45.0));
+                let w = ce_band_weight(h_deg, bi);
+                if (w > 0.0) {
                     dh_deg = dh_deg + w * b.x;
                     ds = ds + w * b.y;
                     dl = dl + w * b.z;

@@ -115,13 +115,27 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
             // draggable dividers, `SplitDropGeometry` drop/tear-off, and Link pills, then
             // populates each leaf's inner Grid / Viewer chrome & GPU viewport.
             workspace_ui::show_workspace_tree(ui, rect, st, &f, &mut out);
+            let primary_press_pos = ui.ctx().input(|i| {
+                i.pointer
+                    .button_pressed(egui::PointerButton::Primary)
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            });
             let leaf_panes = out.panes.clone();
             let mut updated_panes = Vec::with_capacity(leaf_panes.len());
             for mut pane in leaf_panes {
-                pane.rect = match pane.kind {
-                    PaneContentKind::Grid => show_grid_column(ui, pane.rect, st, &f, &mut out),
-                    PaneContentKind::Viewer => viewer_ui::viewer_area(ui, pane.rect, st, &f, &mut out),
-                };
+                if !pane.focused
+                    && primary_press_pos.is_some_and(|pos| pane.rect.contains(pos))
+                    && !out.actions.contains(&Action::FocusPane(pane.pane_id))
+                {
+                    out.actions.push(Action::FocusPane(pane.pane_id));
+                }
+                pane.rect = ui
+                    .push_id(("workspace-leaf", pane.pane_id), |ui| match pane.kind {
+                        PaneContentKind::Grid => show_grid_column(ui, pane.rect, st, &f, &mut out),
+                        PaneContentKind::Viewer => viewer_ui::viewer_area(ui, pane.rect, st, &f, &mut out),
+                    })
+                    .inner;
                 updated_panes.push(pane);
             }
             if let Some(first_pane) = updated_panes.first() {
@@ -371,7 +385,7 @@ fn paint_floating_leading_chrome(
                 });
             });
             // Multi-button pill -> interactive_press MUST be 0.0!
-            if glass && opacity >= 0.01 {
+            if glass && glass_active && opacity >= 0.01 {
                 widgets::emit_glass_pill(
                     out,
                     inner.response.rect,
@@ -425,7 +439,7 @@ fn paint_floating_trailing_chrome(
             });
             // Single-button pill -> interactive_press animates smoothly on press!
             let press_t = ctx.animate_bool_with_time(egui::Id::unique("floating-trailing-press"), pressed, 0.08);
-            if glass && opacity >= 0.01 {
+            if glass && glass_active && opacity >= 0.01 {
                 widgets::emit_glass_pill(
                     out,
                     inner.response.rect,

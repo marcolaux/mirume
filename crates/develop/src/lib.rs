@@ -65,5 +65,9 @@ pub use recipe::{
     RadialGradient, Retouch, RetouchMode, Sharpening, SkinTone, Smoothing, SwiftMask, TonalityProtection,
     ToneCurve, Toning, ToningPreset, Tool, Vignette, VignetteFull, VignetteGeometry, WhiteBalance,
 };
+pub use solvers::{
+    LinearPixelSlice, estimate_auto_wb_relative, pick_white_balance, pick_white_balance_checked,
+    pick_white_balance_checked_relative, pick_white_balance_relative, solve_auto_light,
+};
 pub use style_file::{EditStyle, StyleFile, StyleFileError, StyleKind};
 pub use tiles::{MaskTile, RgbaTile, TILE_SIZE, TileImage, TileMask, TileRect};

@@ -50,6 +50,36 @@ pub struct CompositorStats {
 /// Maximum custom `ColorEditor.ranges` hue wedges evaluated per [`MaskLayer`].
 pub const MAX_LAYER_CE_RANGES: usize = 8;
 
+/// OKLCh centre hues (`0..360°`) for the 8 basic `ColorEditor` swatches (matches `ColorLut361`).
+pub const CE_BAND_CENTRES: [f32; 8] = [29.0, 62.0, 110.0, 142.0, 195.0, 264.0, 300.0, 340.0];
+
+#[inline]
+fn wrap_pos_deg(deg: f32) -> f32 {
+    deg.rem_euclid(360.0)
+}
+
+/// Asymmetric neighbor raised-cosine weight for basic `ColorEditor` swatch `band_idx` (`0..8`)
+/// at OKLCh `hue_deg`, forming an exact partition of unity (`∑ w_i = 1.0`) matching `ColorLut361`.
+#[inline]
+pub fn ce_band_weight(hue_deg: f32, band_idx: usize) -> f32 {
+    let i = band_idx & 7;
+    let centre = CE_BAND_CENTRES[i];
+    let prev_centre = CE_BAND_CENTRES[(i + 7) & 7];
+    let next_centre = CE_BAND_CENTRES[(i + 1) & 7];
+    let diff = wrap_pos_deg(hue_deg - centre + 180.0) - 180.0;
+    let span = if diff >= 0.0 {
+        wrap_pos_deg(next_centre - centre)
+    } else {
+        wrap_pos_deg(centre - prev_centre)
+    };
+    let d_abs = diff.abs();
+    if span <= 0.0 || d_abs >= span {
+        0.0
+    } else {
+        0.5 * (1.0 + (std::f32::consts::PI * d_abs / span).cos())
+    }
+}
+
 /// Packed per-layer adjustment block stored in a dynamically sized GPU storage buffer
 /// (shared identically between WGSL `compositor.wgsl` and CPU `composite_layers_cpu`).
 #[repr(C)]
@@ -523,13 +553,12 @@ fn eval_layer_pixel_cpu(
 
         if has_ce {
             let (mut dh_deg, mut ds, mut dl) = (0.0f32, 0.0f32, 0.0f32);
-            for b in &adj.ce_bands {
+            for (bi, b) in adj.ce_bands.iter().enumerate() {
                 if b[0].abs() < 1e-5 && b[1].abs() < 1e-5 && b[2].abs() < 1e-5 {
                     continue;
                 }
-                let d_ang = ((h_deg - b[3] + 540.0).rem_euclid(360.0) - 180.0).abs();
-                if d_ang < 45.0 {
-                    let w = 0.5 * (1.0 + (std::f32::consts::PI * d_ang / 45.0).cos());
+                let w = ce_band_weight(h_deg, bi);
+                if w > 0.0 {
                     dh_deg += w * b[0];
                     ds += w * b[1];
                     dl += w * b[2];
@@ -1187,5 +1216,41 @@ impl LayerCompositor {
         h: u32,
     ) -> Vec<[f32; 4]> {
         readback_rgba32f_texture(device, queue, tex, w, h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pointwise::ColorLut361;
+    use crate::recipe::{ColorAdjustment, ColorEditor};
+
+    #[test]
+    fn local_color_editor_bands_form_partition_of_unity_matching_global_lut() {
+        // 1. Strict partition of unity across 0..360° (0.25° increments + wrap boundaries).
+        for step in 0..=1440 {
+            let hue = (step as f32) * 0.25;
+            let sum: f32 = (0..8).map(|bi| ce_band_weight(hue, bi)).sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-5,
+                "8-band weights must sum to 1.0 at hue {hue}°, got {sum}"
+            );
+        }
+
+        // 2. Exact per-band match against global Stage 3 `ColorLut361`.
+        for (bi, &band) in ColorBand::ALL.iter().enumerate() {
+            let mut ce = ColorEditor::default();
+            ce.set_band(band, ColorAdjustment::new(0.0, 100.0, 0.0));
+            let global_lut = ColorLut361::bake(Some(&ce), None);
+            for deg in 0..360 {
+                let hue = deg as f32;
+                let w_local = ce_band_weight(hue, bi);
+                let w_global = global_lut.sample_row(hue, 0)[1];
+                assert!(
+                    (w_local - w_global).abs() < 1e-5,
+                    "band {band:?} mismatch at {hue}°: local={w_local} vs global={w_global}"
+                );
+            }
+        }
     }
 }

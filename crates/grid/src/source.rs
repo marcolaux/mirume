@@ -127,10 +127,50 @@ impl ThumbnailReader for MemoryThumbnails {
     }
 }
 
+type EditedThumbEntry = (std::sync::Arc<[u8]>, Option<(u32, u32)>);
+
+/// Scans JPEG marker headers (`SOF0..=SOF15` excluding `DHT`/`JPG`/`DAC`) to
+/// extract `(width, height)` without decoding entropy data.
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i < bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        let &marker = bytes.get(i)?;
+        i += 1;
+        match marker {
+            0x00 | 0xD9 | 0xDA => return None,
+            0x01 | 0xD0..=0xD8 => continue,
+            _ => {}
+        }
+        let seg_len = u16::from_be_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return None;
+        }
+        if matches!(marker, 0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC)) {
+            if seg_len < 7 {
+                return None;
+            }
+            let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
 /// Thread-safe overlay map holding rendered edited JPEG thumbnails keyed by
 /// item id (or synthetic virtual-copy id).
 #[derive(Clone, Debug, Default)]
-pub struct EditedThumbStore(std::sync::Arc<std::sync::RwLock<std::collections::HashMap<i64, Vec<u8>>>>);
+pub struct EditedThumbStore(std::sync::Arc<std::sync::RwLock<std::collections::HashMap<i64, EditedThumbEntry>>>);
 
 impl EditedThumbStore {
     pub fn new() -> Self {
@@ -138,19 +178,50 @@ impl EditedThumbStore {
     }
 
     pub fn insert(&self, id: i64, jpeg: Vec<u8>) {
-        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(id, jpeg);
+        let dims = parse_jpeg_dimensions(&jpeg);
+        let bytes: std::sync::Arc<[u8]> = jpeg.into();
+        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(id, (bytes, dims));
     }
 
     pub fn remove(&self, id: i64) -> Option<Vec<u8>> {
-        self.0.write().unwrap_or_else(|e| e.into_inner()).remove(&id)
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+            .map(|(bytes, _)| bytes.to_vec())
     }
 
     pub fn get(&self, id: i64) -> Option<Vec<u8>> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|(bytes, _)| bytes.to_vec())
+    }
+
+    fn get_arc(&self, id: i64) -> Option<std::sync::Arc<[u8]>> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|(bytes, _)| std::sync::Arc::clone(bytes))
     }
 
     pub fn contains(&self, id: i64) -> bool {
         self.0.read().unwrap_or_else(|e| e.into_inner()).contains_key(&id)
+    }
+
+    pub fn dimensions(&self, id: i64) -> Option<(u32, u32)> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .and_then(|&(_, dims)| dims)
+    }
+
+    pub fn aspect(&self, id: i64) -> Option<f32> {
+        self.dimensions(id)
+            .and_then(|(w, h)| (w > 0 && h > 0).then(|| w as f32 / h as f32))
     }
 }
 
@@ -190,7 +261,7 @@ struct DualReader {
 impl ThumbnailReader for DualReader {
     fn read(&mut self, id: i64, out: &mut Vec<u8>) -> Result<bool, SourceError> {
         out.clear();
-        if let Some(bytes) = self.edited.get(id) {
+        if let Some(bytes) = self.edited.get_arc(id) {
             out.extend_from_slice(&bytes);
             return Ok(true);
         }
@@ -237,5 +308,54 @@ mod tests {
         // A wrong schema fails at open, not on the loader threads.
         assert!(SqliteThumbnails::with_query(&path, "SELECT data FROM nope WHERE id = ?1").is_err());
         assert!(SqliteThumbnails::open(dir.path().join("missing.sqlite")).is_err());
+    }
+
+    #[test]
+    fn edited_thumb_store_tracks_jpeg_dimensions_and_aspect() {
+        let store = EditedThumbStore::new();
+
+        // 1. Real encoded JPEG from `render_edited_thumbnail_jpeg` with 90° rotation + crop.
+        let src = mirume_media::DecodedImage {
+            width: 80,
+            height: 40,
+            rgba: vec![128u8; 80 * 40 * 4],
+        };
+        let recipe = mirume_develop::EditRecipe {
+            geometry: Some(mirume_develop::Geometry {
+                quarter_turns: 1,
+                crop: Some(mirume_develop::NormalizedRect::new(0.0, 0.0, 1.0, 0.5)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let jpeg = crate::edited_thumb::render_edited_thumbnail_jpeg(&src, 1, &recipe, 512).expect("encode jpeg");
+        store.insert(10, jpeg.clone());
+        assert_eq!(store.get(10).as_deref(), Some(jpeg.as_slice()));
+        let (w, h) = store.dimensions(10).expect("parsed real JPEG dimensions");
+        assert_eq!((w, h), (40, 40));
+        assert!((store.aspect(10).expect("aspect") - 1.0).abs() < 1e-6);
+
+        // 2. Synthetic progressive SOF2 header with APP0, DHT (0xC4, ignored), and 0xFF padding bytes.
+        let synth_sof2 = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46, // APP0 (len = 4)
+            0xFF, 0xC4, 0x00, 0x05, 0x00, 0x01, 0x02, // DHT (not an SOF, len = 5)
+            0xFF, 0xFF, 0xC2, // 0xFF padding + SOF2
+            0x00, 0x0B, // Lf = 11
+            0x08, // 8-bit precision
+            0x01, 0x20, // height = 288
+            0x02, 0x00, // width = 512
+            0x01, 0x01, 0x11, 0x00, // 1 component
+            0xFF, 0xD9, // EOI
+        ];
+        store.insert(20, synth_sof2);
+        assert_eq!(store.dimensions(20), Some((512, 288)));
+        assert!((store.aspect(20).unwrap() - (512.0 / 288.0)).abs() < 1e-6);
+
+        // 3. Non-JPEG bytes remain retrievable via `get`, while `dimensions`/`aspect` return `None`.
+        store.insert(30, vec![1, 2, 3]);
+        assert_eq!(store.get(30), Some(vec![1, 2, 3]));
+        assert_eq!(store.dimensions(30), None);
+        assert_eq!(store.aspect(30), None);
     }
 }

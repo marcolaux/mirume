@@ -691,6 +691,9 @@ pub fn show_workspace_tree_with(
         return;
     }
 
+    let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
+    theme::set_liquid_glass_active(ui.ctx(), glass_active);
+
     let leaves = collect_leaves(&tree.root);
     let total_leaves = leaves.len();
     let shown_strips = leaves_showing_tab_strip(&tree.root, bounds);
@@ -972,11 +975,12 @@ fn render_leaf(
     // Floating Linked Grid <-> Viewer chain `GlassPill` ONLY on `PaneContentKind::Viewer` panes
     // (NEVER on `PaneContentKind::Grid` panes where it would cover `GridHeaderBar` buttons!).
     if kind == PaneContentKind::Viewer
+        && !ctx.st.focus_mode
         && ctx.total_leaves > 1
         && content_rect.width() >= 96.0
         && content_rect.height() >= 64.0
     {
-        paint_link_pane_pill(ui, content_rect, pane_id, linked_peer.is_some(), ctx);
+        paint_link_pane_pill(ui, content_rect, pane_id, linked_peer, ctx);
     }
 }
 
@@ -1316,39 +1320,105 @@ fn paint_link_pane_pill(
     ui: &mut Ui,
     content_rect: Rect,
     pane_id: u64,
-    linked: bool,
+    linked_peer: Option<u64>,
     ctx: &mut RenderCtx<'_, '_>,
 ) {
-    let pill_rect = Rect::from_min_size(Pos2::new(content_rect.min.x + 10.0, content_rect.min.y + 10.0), Vec2::new(28.0, 24.0));
-    let resp = ui.interact(
-        pill_rect,
-        ui.make_persistent_id(("workspace-link-pane-pill", pane_id)),
-        Sense::click(),
-    );
-    let hovered = resp.hovered();
-    let pressed = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
-    let hov_t = theme::anim_bool(
-        ui.ctx(),
-        resp.id.with("hov"),
-        hovered,
-        theme::ChromeTiming::QUICK_FADE,
-        ctx.st.extra.reduce_motion,
-    );
-    let is_light = theme::surround_is_light(ctx.f.surround_bg);
-    theme::emit_glass_pill(ui, ctx.out, pill_rect, is_light, pressed, hov_t, 1.0);
-
-    let scheme = SurroundScheme { is_light };
-    let icon_color = if linked { ctx.f.palette.accent } else { scheme.ink_primary() };
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(pill_rect.center(), Vec2::splat(13.0)),
-        Icon::Link,
-        icon_color,
-    );
-    let tip = if linked { "Unlink Pane (Grid ↔ Viewer)" } else { "Link Pane (Grid ↔ Viewer)" };
-    if resp.on_hover_text(tip).clicked() {
-        ctx.out.actions.push(Action::ToggleLinkPanes(pane_id));
+    if ctx.st.settings_open
+        || ctx.st.shortcuts_open
+        || ctx.st.about_open
+        || ctx.st.export_sheet.open
+        || ctx.st.paste_sheet.open
+        || ctx.st.multi_export_sheet.open
+    {
+        return;
     }
+
+    let linked = linked_peer.is_some();
+    let linked_to_grid = !ctx.st.focus_mode
+        && linked_peer.is_some_and(|peer_id| {
+            collect_leaves(&ctx.tree.root)
+                .iter()
+                .find(|l| l.pane_id == peer_id)
+                .is_some_and(|l| {
+                    l.tabs
+                        .iter()
+                        .find(|t| t.id == l.active_tab_id)
+                        .or_else(|| l.tabs.first())
+                        .is_some_and(|t| t.kind == PaneContentKind::Grid)
+                })
+        });
+    let left_fs_docked = !linked_to_grid
+        && !ctx.f.items.is_empty()
+        && ctx.st.filmstrip_pinned
+        && !ctx.st.focus_mode
+        && ctx.st.filmstrip_edge == crate::state::FilmstripEdge::Left;
+    let left_fs_inset = if left_fs_docked {
+        let left_max = (content_rect.width() - 120.0).clamp(70.0, 336.0);
+        ctx.st.filmstrip_left_width.clamp(70.0, left_max).round()
+    } else {
+        0.0
+    };
+    let photo_rect = Rect::from_min_max(
+        Pos2::new((content_rect.min.x + left_fs_inset).min(content_rect.max.x), content_rect.min.y),
+        content_rect.max,
+    );
+    if photo_rect.width() < 96.0 || photo_rect.height() < 64.0 {
+        return;
+    }
+
+    let touches_top_left = photo_rect.min.y <= 2.0
+        && photo_rect.min.x <= 2.0
+        && !ctx.st.sidebar
+        && !ctx.st.focus_mode
+        && !left_fs_docked;
+    let pill_x = if touches_top_left {
+        photo_rect.min.x + ctx.f.leading_inset.max(10.0) + 74.0
+    } else {
+        photo_rect.min.x + 10.0
+    };
+    let pill_y = photo_rect.min.y + 6.0;
+    let pill_size = Vec2::new(28.0, 24.0);
+
+    egui::Area::new(egui::Id::unique(("workspace-link-pane-area", pane_id)))
+        .order(Order::Foreground)
+        .fixed_pos(Pos2::new(pill_x, pill_y))
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let (pill_rect, resp) = ui.allocate_exact_size(pill_size, Sense::click());
+            let hovered = resp.hovered();
+            let pressed = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+            let hov_t = theme::anim_bool(
+                ui.ctx(),
+                resp.id.with("hov"),
+                hovered,
+                theme::ChromeTiming::QUICK_FADE,
+                ctx.st.extra.reduce_motion,
+            );
+            let is_light = theme::surround_is_light(ctx.f.surround_bg);
+            crate::widgets::paint_glass_pill_shell(
+                ui.painter(),
+                ctx.out,
+                pill_rect,
+                ui.ctx().pixels_per_point(),
+                is_light,
+                pressed,
+                hov_t,
+                1.0,
+            );
+
+            let scheme = SurroundScheme { is_light };
+            let icon_color = if linked { ctx.f.palette.accent } else { scheme.ink_primary() };
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(pill_rect.center(), Vec2::splat(13.0)),
+                Icon::Link,
+                icon_color,
+            );
+            let tip = if linked { "Unlink Pane (Grid ↔ Viewer)" } else { "Link Pane (Grid ↔ Viewer)" };
+            if resp.on_hover_text(tip).clicked() {
+                ctx.out.actions.push(Action::ToggleLinkPanes(pane_id));
+            }
+        });
 }
 
 fn paint_drop_preview(ctx: &egui::Context, p: &Palette, preview_rect: Rect) {

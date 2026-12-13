@@ -96,6 +96,18 @@ pub fn window_number(window: &Window) -> Option<isize> {
     Some(ns_window(window)?.windowNumber())
 }
 
+/// Returns the current mouse cursor position in window content coordinates
+/// (points from top-left `[x, y]`), even during an external Finder drag when
+/// AppKit owns the drag loop and winit does not emit `CursorMoved`.
+pub fn window_mouse_position_pts(window: &Window) -> Option<[f32; 2]> {
+    let (w, view) = (ns_window(window)?, ns_view(window)?);
+    let loc = w.mouseLocationOutsideOfEventStream();
+    let pt = view.convertPoint_fromView(loc, None);
+    let bounds = view.bounds();
+    let y = if view.isFlipped() { pt.y } else { bounds.size.height - pt.y };
+    Some([pt.x as f32, y as f32])
+}
+
 define_class!(
     // A drag source that offers Copy only, so a drop on Finder copies the
     // file and never moves it (invariant 1), and the Trash refuses it.

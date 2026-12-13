@@ -1,7 +1,7 @@
 //! Deterministic CPU solvers: `AutoLight` (4×4 damped Levenberg-Marquardt exposure/HDR solver)
 //! and `WhiteBalancePicker` (2×2 Newton-Raphson solver for neutral Kelvin & Tint).
 
-use crate::params::{LUMA, PIVOT, wb_multipliers};
+use crate::params::{LUMA, PIVOT, wb_multipliers, wb_multipliers_relative};
 use crate::pointwise::{sstep, to_oklab};
 use crate::recipe::{EditRecipe, Exposure, HighDynamicRange, WhiteBalance};
 
@@ -388,4 +388,294 @@ pub fn pick_white_balance_checked(
         temperature: Some(temp.round()),
         tint: Some((tint * 10.0).round() / 10.0),
     })
+}
+
+/// Abstracts over linear pixel buffers passed to [`estimate_auto_wb_relative`] and
+/// session-level relative eyedropper helpers, accepting RGBA pixel slices (`&[[f32; 4]]`),
+/// RGB pixel slices (`&[[f32; 3]]`), flat interleaved float slices (`&[f32]`, 3-channel RGB
+/// or 4-channel RGBA), and owned `Vec` / fixed-size array references.
+pub trait LinearPixelSlice {
+    fn pixel_rgb(&self, index: usize, total_pixels: usize) -> Option<[f32; 3]>;
+}
+
+impl LinearPixelSlice for [[f32; 4]] {
+    #[inline]
+    fn pixel_rgb(&self, index: usize, _total_pixels: usize) -> Option<[f32; 3]> {
+        let p = *self.get(index)?;
+        Some([p[0], p[1], p[2]])
+    }
+}
+
+impl LinearPixelSlice for Vec<[f32; 4]> {
+    #[inline]
+    fn pixel_rgb(&self, index: usize, total_pixels: usize) -> Option<[f32; 3]> {
+        self.as_slice().pixel_rgb(index, total_pixels)
+    }
+}
+
+impl<const N: usize> LinearPixelSlice for [[f32; 4]; N] {
+    #[inline]
+    fn pixel_rgb(&self, index: usize, total_pixels: usize) -> Option<[f32; 3]> {
+        self.as_slice().pixel_rgb(index, total_pixels)
+    }
+}
+
+impl LinearPixelSlice for [[f32; 3]] {
+    #[inline]
+    fn pixel_rgb(&self, index: usize, _total_pixels: usize) -> Option<[f32; 3]> {
+        self.get(index).copied()
+    }
+}
+
+impl LinearPixelSlice for Vec<[f32; 3]> {
+    #[inline]
+    fn pixel_rgb(&self, index: usize, total_pixels: usize) -> Option<[f32; 3]> {
+        self.as_slice().pixel_rgb(index, total_pixels)
+    }
+}
+
+impl<const N: usize> LinearPixelSlice for [[f32; 3]; N] {
+    #[inline]
+    fn pixel_rgb(&self, index: usize, total_pixels: usize) -> Option<[f32; 3]> {
+        self.as_slice().pixel_rgb(index, total_pixels)
+    }
+}
+
+impl LinearPixelSlice for [f32] {
+    #[inline]
+    fn pixel_rgb(&self, index: usize, total_pixels: usize) -> Option<[f32; 3]> {
+        if total_pixels == 0 {
+            return None;
+        }
+        let stride = if self.len() >= total_pixels.saturating_mul(4) {
+            4
+        } else if self.len() >= total_pixels.saturating_mul(3) {
+            3
+        } else {
+            return None;
+        };
+        let base = index.checked_mul(stride)?;
+        Some([*self.get(base)?, *self.get(base + 1)?, *self.get(base + 2)?])
+    }
+}
+
+impl LinearPixelSlice for Vec<f32> {
+    #[inline]
+    fn pixel_rgb(&self, index: usize, total_pixels: usize) -> Option<[f32; 3]> {
+        self.as_slice().pixel_rgb(index, total_pixels)
+    }
+}
+
+impl<const N: usize> LinearPixelSlice for [f32; N] {
+    #[inline]
+    fn pixel_rgb(&self, index: usize, total_pixels: usize) -> Option<[f32; 3]> {
+        self.as_slice().pixel_rgb(index, total_pixels)
+    }
+}
+
+fn fallback_relative_wb(current: Option<WhiteBalance>, as_shot_wb: Option<(f64, f64)>) -> WhiteBalance {
+    let (ref_temp, ref_tint) = match as_shot_wb {
+        Some((sk, st)) => (
+            sk.clamp(WhiteBalance::TEMP_MIN, WhiteBalance::TEMP_MAX),
+            st.clamp(WhiteBalance::TINT_MIN, WhiteBalance::TINT_MAX),
+        ),
+        None => (WhiteBalance::NEUTRAL_TEMP, 0.0),
+    };
+    WhiteBalance {
+        temperature: Some(current.and_then(|w| w.temperature).unwrap_or(ref_temp)),
+        tint: Some(current.and_then(|w| w.tint).unwrap_or(ref_tint)),
+    }
+}
+
+/// As-shot-relative 2×2 damped Newton-Raphson white-balance eyedropper solver.
+/// Finds `(temperature: 2000..=50000, tint: -150..=150)` such that
+/// `wb_multipliers_relative(Some(temp), Some(tint), as_shot_wb) * sampled_linear_rgb`
+/// is neutral achromatic (`R ≈ G ≈ B`).
+///
+/// When `sampled_linear_rgb` is already neutral `[v, v, v]` on a camera-WB'd RAW preview
+/// (`as_shot_wb = Some((shot_k, shot_tint))`), returns `~(shot_k, shot_tint)` so
+/// `wb_multipliers_relative` evaluates to `[1.0, 1.0, 1.0]` with zero orange/blue jump.
+pub fn pick_white_balance_relative(
+    sampled_linear_rgb: [f32; 3],
+    current: Option<WhiteBalance>,
+    as_shot_wb: Option<(f64, f64)>,
+) -> WhiteBalance {
+    pick_white_balance_checked_relative(sampled_linear_rgb, current, as_shot_wb)
+        .unwrap_or_else(|| fallback_relative_wb(current, as_shot_wb))
+}
+
+/// Checked variant of [`pick_white_balance_relative`], returning `None` when
+/// `sampled_linear_rgb` is black or degenerate (`<= 1e-5`).
+pub fn pick_white_balance_checked_relative(
+    sampled_linear_rgb: [f32; 3],
+    current: Option<WhiteBalance>,
+    as_shot_wb: Option<(f64, f64)>,
+) -> Option<WhiteBalance> {
+    let pr = f64::from(sampled_linear_rgb[0]);
+    let pg = f64::from(sampled_linear_rgb[1]);
+    let pb = f64::from(sampled_linear_rgb[2]);
+    if pr <= 1e-5 || pg <= 1e-5 || pb <= 1e-5 || !pr.is_finite() || !pg.is_finite() || !pb.is_finite() {
+        return None;
+    }
+
+    let (ref_temp, ref_tint) = match as_shot_wb {
+        Some((sk, st)) => (
+            sk.clamp(WhiteBalance::TEMP_MIN, WhiteBalance::TEMP_MAX),
+            st.clamp(WhiteBalance::TINT_MIN, WhiteBalance::TINT_MAX),
+        ),
+        None => (WhiteBalance::NEUTRAL_TEMP, 0.0),
+    };
+
+    let min_mired = 1_000_000.0 / WhiteBalance::TEMP_MAX;
+    let max_mired = 1_000_000.0 / WhiteBalance::TEMP_MIN;
+
+    let mut temp = current
+        .and_then(|w| w.temperature)
+        .unwrap_or(ref_temp)
+        .clamp(WhiteBalance::TEMP_MIN, WhiteBalance::TEMP_MAX);
+    let mut tint = current
+        .and_then(|w| w.tint)
+        .unwrap_or(ref_tint)
+        .clamp(WhiteBalance::TINT_MIN, WhiteBalance::TINT_MAX);
+
+    let err = |t_k: f64, tn: f64| -> (f64, f64) {
+        let wb = wb_multipliers_relative(Some(t_k), Some(tn), as_shot_wb);
+        let r = pr * f64::from(wb[0]);
+        let g = pg * f64::from(wb[1]);
+        let b = pb * f64::from(wb[2]);
+        ((r / g).ln(), (b / g).ln())
+    };
+
+    for _ in 0..16 {
+        let (ex, ey) = err(temp, tint);
+        if ex.abs() < 1e-5 && ey.abs() < 1e-5 {
+            break;
+        }
+        let mired = 1_000_000.0 / temp;
+        let dm = if mired + 4.0 <= max_mired { 4.0 } else { -4.0 };
+        let dt = if tint + 2.0 <= WhiteBalance::TINT_MAX { 2.0 } else { -2.0 };
+        let (emx, emy) = err(1_000_000.0 / (mired + dm), tint);
+        let (etx, ety) = err(temp, tint + dt);
+
+        let j11 = (emx - ex) / dm;
+        let j21 = (emy - ey) / dm;
+        let j12 = (etx - ex) / dt;
+        let j22 = (ety - ey) / dt;
+        let det = j11 * j22 - j12 * j21;
+        if det.abs() < 1e-12 {
+            break;
+        }
+
+        let step_m = (-(j22 * ex - j12 * ey) / det).clamp(-120.0, 120.0);
+        let step_t = (-(-j21 * ex + j11 * ey) / det).clamp(-60.0, 60.0);
+
+        let next_mired = (mired + step_m).clamp(min_mired, max_mired);
+        temp = (1_000_000.0 / next_mired).clamp(WhiteBalance::TEMP_MIN, WhiteBalance::TEMP_MAX);
+        tint = (tint + step_t).clamp(WhiteBalance::TINT_MIN, WhiteBalance::TINT_MAX);
+    }
+
+    Some(WhiteBalance {
+        temperature: Some(temp.round()),
+        tint: Some((tint * 10.0).round() / 10.0),
+    })
+}
+
+/// Computes an as-shot-relative automatic white balance estimate from a linear RGB/RGBA
+/// frame (`&[f32]`, `&[[f32; 4]]`, `&[[f32; 3]]`, etc.) using saturation-weighted neutral
+/// highlight/midtone Gray-World averaging fed into [`pick_white_balance_relative`].
+pub fn estimate_auto_wb_relative<P: LinearPixelSlice + ?Sized>(
+    linear_rgb: &P,
+    width: u32,
+    height: u32,
+    current: Option<WhiteBalance>,
+    as_shot_wb: Option<(f64, f64)>,
+) -> WhiteBalance {
+    let total_pixels = (width as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 || linear_rgb.pixel_rgb(0, total_pixels).is_none() {
+        return fallback_relative_wb(current, as_shot_wb);
+    }
+    let step = width.max(height).div_ceil(128).max(1) as usize;
+    let mut sum = [0.0f64; 3];
+    let mut weight_sum = 0.0f64;
+    for y in (0..height as usize).step_by(step) {
+        for x in (0..width as usize).step_by(step) {
+            let Some(p) = linear_rgb.pixel_rgb(y * width as usize + x, total_pixels) else {
+                continue;
+            };
+            let r = f64::from(p[0].max(0.0));
+            let g = f64::from(p[1].max(0.0));
+            let b = f64::from(p[2].max(0.0));
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if max_c < 0.02 || max_c > 0.96 {
+                continue;
+            }
+            let sat = (max_c - min_c) / max_c.max(1e-6);
+            let w = (1.0 - sat * 0.85).max(0.05);
+            sum[0] += r * w;
+            sum[1] += g * w;
+            sum[2] += b * w;
+            weight_sum += w;
+        }
+    }
+    if weight_sum <= 1e-6 {
+        return fallback_relative_wb(current, as_shot_wb);
+    }
+    let avg = [
+        (sum[0] / weight_sum) as f32,
+        (sum[1] / weight_sum) as f32,
+        (sum[2] / weight_sum) as f32,
+    ];
+    pick_white_balance_relative(avg, current, as_shot_wb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_white_balance_relative_recovers_as_shot_neutral_without_cast() {
+        let as_shot = Some((3200.0, 12.0));
+
+        // 1. Neutral pixel on a 3200 K / +12 camera-WB'd RAW preview recovers ~(3200 K, +12.0),
+        //    both from `current = None` and from a far initial `current = (6500 K, 0.0)`.
+        for current in [
+            None,
+            Some(WhiteBalance { temperature: Some(6500.0), tint: Some(0.0) }),
+        ] {
+            let solved = pick_white_balance_relative([0.2, 0.2, 0.2], current, as_shot);
+            let t = solved.temperature.expect("temperature");
+            let tn = solved.tint.expect("tint");
+            assert!((t - 3200.0).abs() <= 15.0, "expected ~3200 K, got {t}");
+            assert!((tn - 12.0).abs() <= 1.0, "expected ~12.0 tint, got {tn}");
+            let mult = wb_multipliers_relative(solved.temperature, solved.tint, as_shot);
+            for (ch, m) in mult.into_iter().enumerate() {
+                assert!((m - 1.0).abs() < 5e-3, "channel {ch} multiplier drifted from 1.0: {mult:?}");
+            }
+        }
+
+        // 2. Non-neutral cast pixel relative to `as_shot` solves for the exact neutralising adaptation.
+        let target_mult = wb_multipliers_relative(Some(4200.0), Some(-15.0), as_shot);
+        let cast_patch = [0.22 / target_mult[0], 0.22 / target_mult[1], 0.22 / target_mult[2]];
+        let solved_cast = pick_white_balance_relative(cast_patch, None, as_shot);
+        assert!((solved_cast.temperature.unwrap() - 4200.0).abs() <= 15.0);
+        assert!((solved_cast.tint.unwrap() - (-15.0)).abs() <= 1.0);
+        let applied = wb_multipliers_relative(solved_cast.temperature, solved_cast.tint, as_shot);
+        let neutral = [
+            cast_patch[0] * applied[0],
+            cast_patch[1] * applied[1],
+            cast_patch[2] * applied[2],
+        ];
+        assert!((neutral[0] - neutral[1]).abs() < 2e-3 && (neutral[2] - neutral[1]).abs() < 2e-3);
+
+        // 3. `estimate_auto_wb_relative` accepts both `&[f32]` and `&[[f32; 4]]` and preserves `as_shot`.
+        let flat_rgb = vec![0.25f32; 4 * 4 * 3];
+        let auto_flat = estimate_auto_wb_relative(flat_rgb.as_slice(), 4, 4, None, as_shot);
+        assert!((auto_flat.temperature.unwrap() - 3200.0).abs() <= 15.0);
+        assert!((auto_flat.tint.unwrap() - 12.0).abs() <= 1.0);
+
+        let rgba_px = vec![[0.25f32, 0.25, 0.25, 1.0]; 4 * 4];
+        let auto_rgba = estimate_auto_wb_relative(&rgba_px, 4, 4, None, as_shot);
+        assert_eq!(auto_flat, auto_rgba);
+    }
 }

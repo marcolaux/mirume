@@ -715,7 +715,12 @@ impl WorkspaceTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn title(&self, sidebar: &SidebarData, tr: &Tr) -> String {
+        self.title_with_immich(sidebar, &[], tr)
+    }
+
+    pub fn title_with_immich(&self, sidebar: &SidebarData, immich_albums: &[ImmichAlbumUi], tr: &Tr) -> String {
         match &self.scope {
             SidebarScope::AllMedia => tr.t("sidebar-all-media"),
             SidebarScope::Bin => tr.t("sidebar-bin"),
@@ -747,15 +752,29 @@ impl WorkspaceTab {
                 .file_name()
                 .map_or_else(|| "Card".to_owned(), |n| n.to_string_lossy().into_owned()),
             SidebarScope::ImmichAll => "Immich".to_owned(),
-            SidebarScope::ImmichAlbum(id) => id.clone(),
+            SidebarScope::ImmichAlbum(id) => immich_albums
+                .iter()
+                .find(|a| a.id == *id)
+                .map_or_else(|| id.clone(), |a| a.name.clone()),
             SidebarScope::ImmichBin => "Immich Bin".to_owned(),
         }
     }
 
+    #[allow(dead_code)]
     pub fn header(&self, active: bool, sidebar: &SidebarData, tr: &Tr) -> TabHeader {
+        self.header_with_immich(active, sidebar, &[], tr)
+    }
+
+    pub fn header_with_immich(
+        &self,
+        active: bool,
+        sidebar: &SidebarData,
+        immich_albums: &[ImmichAlbumUi],
+        tr: &Tr,
+    ) -> TabHeader {
         TabHeader {
             id: self.id,
-            title: self.title(sidebar, tr),
+            title: self.title_with_immich(sidebar, immich_albums, tr),
             kind: self.kind(),
             active,
             filtered: self.filter.has_active_filters(),
@@ -1564,7 +1583,12 @@ impl PaneNode {
         }
     }
 
+    #[allow(dead_code)]
     fn to_ui(&self, sidebar: &SidebarData, tr: &Tr) -> WorkspaceNodeUi {
+        self.to_ui_with_immich(sidebar, &[], tr)
+    }
+
+    fn to_ui_with_immich(&self, sidebar: &SidebarData, immich_albums: &[ImmichAlbumUi], tr: &Tr) -> WorkspaceNodeUi {
         match self {
             Self::Leaf { pane_id, tabs, active_tab_id, linked_peer } => WorkspaceNodeUi::Leaf {
                 pane_id: *pane_id,
@@ -1572,7 +1596,7 @@ impl PaneNode {
                     .iter()
                     .map(|t| WorkspaceLeafTab {
                         id: t.id,
-                        title: t.title(sidebar, tr),
+                        title: t.title_with_immich(sidebar, immich_albums, tr),
                         kind: t.pane_kind(),
                         scope: t.scope.clone(),
                         filtered: t.filter.has_active_filters(),
@@ -1585,8 +1609,8 @@ impl PaneNode {
                 split_id: *split_id,
                 axis: *axis,
                 ratio: *ratio,
-                first: Box::new(first.to_ui(sidebar, tr)),
-                second: Box::new(second.to_ui(sidebar, tr)),
+                first: Box::new(first.to_ui_with_immich(sidebar, immich_albums, tr)),
+                second: Box::new(second.to_ui_with_immich(sidebar, immich_albums, tr)),
             },
         }
     }
@@ -1970,19 +1994,43 @@ impl WorkspaceManager {
         count(&self.root)
     }
 
+    pub fn can_reopen_closed_tab(&self) -> bool {
+        !self.closed_tabs.is_empty()
+    }
+
+    #[allow(dead_code)]
     pub fn to_tree_ui(&self, sidebar: &SidebarData, tr: &Tr) -> WorkspaceTreeUi {
+        self.to_tree_ui_with_immich(sidebar, &[], tr)
+    }
+
+    pub fn to_tree_ui_with_immich(
+        &self,
+        sidebar: &SidebarData,
+        immich_albums: &[ImmichAlbumUi],
+        tr: &Tr,
+    ) -> WorkspaceTreeUi {
         WorkspaceTreeUi {
-            root: self.root.to_ui(sidebar, tr),
+            root: self.root.to_ui_with_immich(sidebar, immich_albums, tr),
             focused_pane_id: self.focused_pane_id,
             closed_tabs_count: self.closed_tabs.len(),
         }
     }
 
+    #[allow(dead_code)]
     pub fn tab_headers_for_focused_pane(&self, sidebar: &SidebarData, tr: &Tr) -> Vec<TabHeader> {
+        self.tab_headers_for_focused_pane_with_immich(sidebar, &[], tr)
+    }
+
+    pub fn tab_headers_for_focused_pane_with_immich(
+        &self,
+        sidebar: &SidebarData,
+        immich_albums: &[ImmichAlbumUi],
+        tr: &Tr,
+    ) -> Vec<TabHeader> {
         let active_id = self.focused_pane_active_tab_id();
         self.focused_pane_tabs()
             .iter()
-            .map(|t| t.header(t.id == active_id, sidebar, tr))
+            .map(|t| t.header_with_immich(t.id == active_id, sidebar, immich_albums, tr))
             .collect()
     }
 

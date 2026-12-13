@@ -364,7 +364,7 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
     let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     let now_s = ui.ctx().input(|i| i.time);
-    let peek_timer_id = egui::Id::unique("filmstrip-edge-peek-timer");
+    let peek_timer_id = ui.make_persistent_id("filmstrip-edge-peek-timer");
     let mut peek_timer = ui.ctx().data(|d| d.get_temp::<FilmstripPeekTimer>(peek_timer_id)).unwrap_or_default();
 
     // Edge-peek hover detection with 180 ms dwell (`PEEK_DWELL_SECS`) & 180 ms grace (`PEEK_GRACE_SECS`).
@@ -428,7 +428,7 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
     ui.ctx().data_mut(|d| d.insert_temp(peek_timer_id, peek_timer));
 
     let show_target = eligible && (effective_pinned || st.filmstrip_peeked);
-    let slide_t = ui.ctx().animate_bool_with_time(egui::Id::unique("filmstrip-slide"), show_target, 0.18);
+    let slide_t = ui.ctx().animate_bool_with_time(ui.make_persistent_id("filmstrip-slide"), show_target, 0.18);
 
     // Pinned docks beside/below the photo; Edge-Peek slides OVER the photo with ZERO resizing!
     let is_overlay = !effective_pinned;
@@ -485,7 +485,7 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
     }
     let elapsed = st.viewer_chrome_last_active.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
     let chrome_wanted = keep_awake || elapsed < CHROME_IDLE_SECS;
-    let chrome_alpha = ui.ctx().animate_bool_with_time(egui::Id::unique("viewer-chrome-fade"), chrome_wanted, 0.24);
+    let chrome_alpha = ui.ctx().animate_bool_with_time(ui.make_persistent_id("viewer-chrome-fade"), chrome_wanted, 0.24);
 
     // Schedule a single wake-up when resting over the middle of the photo so the
     // HUD fades out smoothly after 2.4 s without polling.
@@ -755,7 +755,7 @@ fn paint_filmstrip(
         }
 
         let sep_hot = ui.ctx().animate_bool_with_time(
-            egui::Id::unique("filmstrip-sep-hover"),
+            ui.make_persistent_id("filmstrip-sep-hover"),
             handle_resp.hovered() || handle_resp.dragged(),
             0.12,
         );
@@ -2190,7 +2190,12 @@ fn paint_floating_top_chrome(
     let is_light = f.surround_bg.is_light();
     let glass_p = hud_glass_palette(p, f.surround_bg);
     let center_y = photo.min.y + 18.0;
-    let touches_top = f.tabs.len() <= 1 && !f.split_active && photo.min.y <= 2.0;
+    let multi_pane_tree =
+        matches!(st.extra.workspace_tree.root, WorkspaceNodeUi::Split { .. }) || out.panes.len() > 1;
+    let is_split_pane = f.split_active || multi_pane_tree;
+    let touches_top = f.tabs.len() <= 1 && !is_split_pane && photo.min.y <= 2.0;
+    let touches_top_left = photo.min.y <= 2.0 && photo.min.x <= 2.0 && !st.sidebar && !left_fs_docked;
+    let touches_top_right = photo.min.y <= 2.0 && (photo.max.x - ui.ctx().content_rect().max.x).abs() <= 2.0;
 
     // Back-to-grid button (`←`) on top-left (single-button GlassPill with `interactive_press`!).
     let back_left = if touches_top && !st.sidebar && !left_fs_docked {
@@ -2199,7 +2204,7 @@ fn paint_floating_top_chrome(
         photo.min.x + 12.0
     };
     let back_rect = Rect::from_min_size(Pos2::new(back_left, center_y - 12.0), Vec2::new(28.0, 24.0));
-    if !f.split_active && back_rect.max.x < photo.max.x - 16.0 {
+    if !is_split_pane && back_rect.max.x < photo.max.x - 16.0 {
         let pointer_in_back = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| back_rect.contains(pos));
         if pointer_in_back {
             blocked = true;
@@ -2238,17 +2243,28 @@ fn paint_floating_top_chrome(
         });
     }
 
+    let link_left = if touches_top_left {
+        photo.min.x + f.leading_inset.max(10.0) + 74.0
+    } else {
+        photo.min.x + 10.0
+    };
+    let left_bound = if is_split_pane {
+        link_left + 66.0
+    } else {
+        back_rect.max.x + 10.0
+    };
+
     // Two-Home Rule: floating top-right viewer `[Info][Edit][Inspector]` controls ONLY appear
     // when the Inspector panel is CLOSED (`!st.inspector && !st.inspector_peeked`). When open,
     // the Inspector's own header & mode switch own those controls so they are never duplicated!
-    let mut trailing_used_left = photo.max.x - if touches_top && !st.inspector { 48.0 } else { 10.0 };
+    let mut trailing_used_left = photo.max.x - if touches_top_right && !st.inspector { 48.0 } else { 10.0 };
     if !st.inspector && !st.inspector_peeked {
-        let include_inspector_btn = !touches_top;
+        let include_inspector_btn = !touches_top_right;
         let btn_count = if include_inspector_btn { 3 } else { 2 };
         let tr_w = 12.0 + (btn_count as f32) * 28.0 + ((btn_count - 1) as f32) * 4.0;
         let tr_right = trailing_used_left;
         let tr_left = tr_right - tr_w;
-        if tr_left > back_rect.max.x + 140.0 {
+        if tr_left > left_bound + 130.0 {
             let tr_rect = Rect::from_min_size(Pos2::new(tr_left, center_y - 13.0), Vec2::new(tr_w, 26.0));
             trailing_used_left = tr_left - 10.0;
             let ptr_in_tr = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| tr_rect.contains(pos));
@@ -2299,7 +2315,6 @@ fn paint_floating_top_chrome(
     let Some(item) = f.selected_item else {
         return blocked;
     };
-    let left_bound = if f.split_active { photo.min.x + 10.0 } else { back_rect.max.x + 10.0 };
     let right_bound = trailing_used_left;
     let avail_w = (right_bound - left_bound).max(0.0);
     if avail_w < 120.0 {

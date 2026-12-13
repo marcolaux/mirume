@@ -197,9 +197,7 @@ impl StageFlags {
         let has_base_curve = tone_curve == BaseToneCurve::Auto;
         let has_color_editor = norm.color_editor.as_ref().is_some_and(|e| !e.is_identity());
         let has_color_balance = norm.color_balance.is_some_and(|b| !b.is_identity());
-        let has_bw_split = norm
-            .black_and_white
-            .is_some_and(|bw| bw.enabled && (bw.highlight_saturation > 1e-5 || bw.shadow_saturation > 1e-5));
+        let has_bw = norm.black_and_white.is_some_and(|bw| bw.enabled);
         let has_protection = norm.protection.is_some_and(|p| !p.is_identity());
         let has_luts = norm
             .luts
@@ -210,7 +208,7 @@ impl StageFlags {
         let has_stage3 = has_base_curve
             || has_color_editor
             || has_color_balance
-            || has_bw_split
+            || has_bw
             || has_protection
             || has_luts
             || has_look_match
@@ -864,5 +862,51 @@ mod tests {
         assert_eq!(std::mem::size_of::<DevelopUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<GuidedUniforms>(), 32);
         assert_eq!(std::mem::size_of::<LaplacianUniforms>(), 32);
+    }
+
+    #[test]
+    fn non_raw_bw_activates_stage3_with_zero_split_tone_jump() {
+        use crate::cpu::{DevelopContext, MomentsQuality, generate_synthetic_target, render_cpu_with_context};
+        use crate::recipe::BlackAndWhite;
+
+        let make_recipe = |highlight_saturation: f64| EditRecipe {
+            black_and_white: Some(BlackAndWhite {
+                enabled: true,
+                red: 50.0,
+                blue: -40.0,
+                highlight_saturation,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let r0 = make_recipe(0.0);
+        let r1 = make_recipe(0.001);
+
+        let f0 = StageFlags::from_recipe_with_source(&r0, false, false);
+        let f1 = StageFlags::from_recipe_with_source(&r1, false, false);
+        assert!(f0.has_stage3, "enabled B&W on non-RAW must always activate Stage 3");
+        assert!(f1.has_stage3);
+
+        // Verify Stage 1 legacy B&W is suppressed whenever Stage 3 handles B&W.
+        let p0 = DevelopPlan::from_recipe_with_source(&r0, false, None);
+        assert_eq!(p0.uniforms_for_extended_core(f0).levels1[3], 0.0);
+
+        let (w, h) = (64, 64);
+        let src = generate_synthetic_target(w, h);
+        let ctx = DevelopContext::default().with_is_raw(false);
+        let (out0, _, _) = render_cpu_with_context(&src, w, h, &r0, MomentsQuality::Full, ctx);
+        let (out1, _, _) = render_cpu_with_context(&src, w, h, &r1, MomentsQuality::Full, ctx);
+
+        let mut max_delta = 0.0f32;
+        for (a, b) in out0.iter().zip(&out1) {
+            for c in 0..3 {
+                max_delta = max_delta.max((a[c] - b[c]).abs());
+            }
+        }
+        assert!(
+            max_delta < 1e-3,
+            "non-RAW B&W pipeline jumped across highlight_saturation 0.0 -> 0.001: max_delta={max_delta}"
+        );
     }
 }

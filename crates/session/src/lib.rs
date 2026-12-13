@@ -17,8 +17,9 @@ pub mod team_sync;
 pub mod workflow;
 
 pub use develop_services::{
-    SessionAiMaskKind, convert_detected_faces, estimate_auto_wb, pick_white_balance_at, sample_color_range_at,
-    sample_linear_patch,
+    LinearPixelSlice, SessionAiMaskKind, convert_detected_faces, estimate_auto_wb,
+    estimate_auto_wb_relative, pick_white_balance_at, pick_white_balance_at_relative,
+    pick_white_balance_relative, sample_color_range_at, sample_linear_patch,
 };
 pub use immich_service::{ImmichConfigInput, is_under_immich_marker};
 pub use team_folder::{SegmentContents, TeamFolder, TeamFolderError};
@@ -45,6 +46,7 @@ use mirume_develop::{
 use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
 use mirume_immich::{KeyringSecretStore, SecretStore};
+pub use mirume_ingest::CancelToken;
 use mirume_ingest::pass_b::{self, Job};
 use mirume_ingest::{ListOptions, Scheduler, priority};
 use mirume_media::full_meta::MetadataReader;
@@ -99,6 +101,39 @@ pub struct ScanStats {
     pub seconds: f64,
 }
 
+/// Lock-free cooperative cancellation handle shared between the UI thread and
+/// background `Session` scan / thumbnail workers.
+#[derive(Clone, Debug, Default)]
+pub struct SessionCancelHandle(Arc<std::sync::Mutex<mirume_ingest::CancelToken>>);
+
+impl SessionCancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals cancellation to any currently running scan or thumbnail pass without needing the `Session` mutex.
+    pub fn cancel(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).cancel();
+    }
+
+    /// Replaces the active token with a fresh uncancelled `CancelToken` and returns it.
+    pub fn reset(&self) -> mirume_ingest::CancelToken {
+        let fresh = mirume_ingest::CancelToken::new();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+        fresh
+    }
+
+    /// Clones the current `CancelToken`.
+    pub fn current(&self) -> mirume_ingest::CancelToken {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Returns `true` if the current token has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_cancelled()
+    }
+}
+
 pub struct Session {
     fs: Arc<dyn SourceFs>,
     gate: Arc<WriteGate>,
@@ -106,6 +141,7 @@ pub struct Session {
     thumbs: Arc<ThumbnailStore>,
     team: TeamSync,
     scheduler: Scheduler,
+    cancel_handle: SessionCancelHandle,
     roots: Vec<PathBuf>,
     items: Vec<Item>,
     selected: Option<usize>,
@@ -176,6 +212,7 @@ impl Session {
             thumbs,
             team,
             scheduler: Scheduler::new(),
+            cancel_handle: SessionCancelHandle::new(),
             roots: Vec::new(),
             items: Vec::new(),
             selected: None,
@@ -238,6 +275,12 @@ impl Session {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+    pub fn cancel_handle(&self) -> SessionCancelHandle {
+        self.cancel_handle.clone()
+    }
+    pub fn cancel_active_work(&self) {
+        self.cancel_handle.cancel();
     }
 
     fn select(&mut self, index: Option<usize>) {
@@ -358,6 +401,7 @@ impl Session {
 
     fn scan_roots_internal(&mut self, only_root_key: Option<i64>) -> Result<ScanStats, CommandError> {
         let t0 = Instant::now();
+        let token = self.cancel_handle.current();
         let mut stats = ScanStats::default();
         let all_roots = self.library.roots().map_err(db_error)?;
         let roots: Vec<_> = match only_root_key {
@@ -371,6 +415,14 @@ impl Session {
             None => all_roots,
         };
 
+        if token.is_cancelled() {
+            self.reload_items();
+            stats.items = self.items.len();
+            stats.seconds = t0.elapsed().as_secs_f64();
+            self.last_scan = Some(stats.clone());
+            return Ok(stats);
+        }
+
         let export_folder_paths: Vec<PathBuf> = self
             .library
             .export_folder_paths()
@@ -381,6 +433,9 @@ impl Session {
         let export_records = self.library.export_folders().unwrap_or_default();
 
         for root in &roots {
+            if token.is_cancelled() {
+                break;
+            }
             let root_path = PathBuf::from(&root.path);
             let Ok(volume) = mirume_fsio::probe(&root_path) else {
                 // Unreachable (an unmounted NAS): its files are offline, not missing.
@@ -468,46 +523,61 @@ impl Session {
             let mut jobs: Vec<Job> = Vec::new();
             let mut xmp_candidates: Vec<(i64, PathBuf)> = Vec::new();
             let mut write_error = None;
-            let listed = mirume_ingest::list_root(Arc::clone(&self.fs), &root_path, &options, |batch| {
-                let mut inserts: Vec<ObservedFile> = Vec::new();
-                let mut updates = Vec::new();
-                for f in batch {
-                    if is_inside_export_prefix(&f.rel, &export_rel_prefixes) {
-                        continue;
+            let listed = mirume_ingest::list_root_cancellable(
+                Arc::clone(&self.fs),
+                &root_path,
+                &options,
+                Some(&token),
+                |batch| {
+                    if token.is_cancelled() {
+                        return;
                     }
-                    match known.get(&f.rel) {
-                        None => inserts.push(f),
-                        Some(k) => {
-                            let changed = k.size != f.size || !mirume_db::dates_equal(k.modified, f.modified);
-                            if changed || k.missing {
-                                stats.changed += usize::from(changed);
-                                updates.push((k.key, f.clone()));
+                    let mut inserts: Vec<ObservedFile> = Vec::new();
+                    let mut updates = Vec::new();
+                    for f in batch {
+                        if is_inside_export_prefix(&f.rel, &export_rel_prefixes) {
+                            continue;
+                        }
+                        match known.get(&f.rel) {
+                            None => inserts.push(f),
+                            Some(k) => {
+                                let changed = k.size != f.size || !mirume_db::dates_equal(k.modified, f.modified);
+                                if changed || k.missing {
+                                    stats.changed += usize::from(changed);
+                                    updates.push((k.key, f.clone()));
+                                }
+                                let full_path = root_path.join(&f.rel);
+                                if changed || !k.metadata_current {
+                                    jobs.push(Job { key: k.key, path: full_path.clone(), kind: f.kind });
+                                }
+                                xmp_candidates.push((k.key, full_path));
+                                seen.insert(f.rel);
                             }
-                            let full_path = root_path.join(&f.rel);
-                            if changed || !k.metadata_current {
-                                jobs.push(Job { key: k.key, path: full_path.clone(), kind: f.kind });
-                            }
-                            xmp_candidates.push((k.key, full_path));
-                            seen.insert(f.rel);
                         }
                     }
-                }
-                match self.library.apply_listing(root.key, &effective_volume_id, &inserts, &updates) {
-                    Ok(keys) => {
-                        stats.new += keys.len();
-                        for (key, f) in keys.into_iter().zip(inserts) {
-                            let full_path = root_path.join(&f.rel);
-                            jobs.push(Job { key, path: full_path.clone(), kind: f.kind });
-                            xmp_candidates.push((key, full_path));
-                            seen.insert(f.rel);
-                        }
+                    if token.is_cancelled() {
+                        return;
                     }
-                    Err(e) => write_error = Some(e),
-                }
-            });
-            let listing = match listed {
+                    match self.library.apply_listing(root.key, &effective_volume_id, &inserts, &updates) {
+                        Ok(keys) => {
+                            stats.new += keys.len();
+                            for (key, f) in keys.into_iter().zip(inserts) {
+                                let full_path = root_path.join(&f.rel);
+                                jobs.push(Job { key, path: full_path.clone(), kind: f.kind });
+                                xmp_candidates.push((key, full_path));
+                                seen.insert(f.rel);
+                            }
+                        }
+                        Err(e) => write_error = Some(e),
+                    }
+                },
+            );
+            let (listing, was_cancelled) = match listed {
                 Ok(l) => l,
                 Err(_) => {
+                    if token.is_cancelled() {
+                        break;
+                    }
                     stats.unreadable_dirs += 1;
                     continue;
                 }
@@ -515,13 +585,18 @@ impl Session {
             stats.files_seen += listing.files_seen as usize;
             stats.sidecars += listing.sidecars as usize;
             stats.unreadable_dirs += listing.unreadable_dirs as usize;
+            // CRITICAL DATA-SAFETY GUARD: never mark unscanned files missing or mark root scanned on a cancelled walk.
+            if was_cancelled || token.is_cancelled() {
+                stats.list_seconds += t_list.elapsed().as_secs_f64();
+                break;
+            }
             if write_error.is_some() {
                 continue;
             }
             // Only a complete listing on a still-mounted matching volume may mark files missing.
             let still_same_volume = mirume_fsio::probe(&root_path)
                 .is_ok_and(|re_probed| re_probed.id == effective_volume_id);
-            if listing.unreadable_dirs == 0 && still_same_volume {
+            if listing.unreadable_dirs == 0 && still_same_volume && !token.is_cancelled() {
                 let gone: Vec<i64> = known
                     .iter()
                     .filter(|(rel, k)| {
@@ -533,22 +608,42 @@ impl Session {
                 let _ = self.library.mark_missing(&gone);
             }
             stats.list_seconds += t_list.elapsed().as_secs_f64();
+            if token.is_cancelled() {
+                break;
+            }
 
             let t_meta = Instant::now();
             let queue = self.scheduler.queue(&volume);
             let library = &self.library;
-            let b = pass_b::run(Arc::clone(&self.fs), &queue, jobs, priority::SCAN, None, BATCH, |done| {
-                let rows: Vec<_> = done.into_iter().filter_map(|d| Some((d.key, d.meta?))).collect();
-                let _ = library.write_metadata(&rows);
-            });
-            if listing.sidecars > 0 && !xmp_candidates.is_empty() {
-                let xmp_entries = read_xmp_sidecars_for_candidates(&*self.fs, &xmp_candidates);
-                let _ = self.library.import_xmp_sidecar_metadata(&xmp_entries);
-            }
+            let b = pass_b::run(
+                Arc::clone(&self.fs),
+                &queue,
+                jobs,
+                priority::SCAN,
+                Some(token.clone()),
+                BATCH,
+                |done| {
+                    let rows: Vec<_> = done.into_iter().filter_map(|d| Some((d.key, d.meta?))).collect();
+                    let _ = library.write_metadata(&rows);
+                },
+            );
             stats.metadata_read += (b.files - b.unreadable) as usize;
             stats.unreadable_files += b.unreadable as usize;
             stats.bytes_read += b.bytes_read;
             stats.metadata_seconds += t_meta.elapsed().as_secs_f64();
+            if token.is_cancelled() {
+                break;
+            }
+            if listing.sidecars > 0 && !xmp_candidates.is_empty() {
+                let xmp_entries = read_xmp_sidecars_for_candidates(&*self.fs, &xmp_candidates, Some(&token));
+                if token.is_cancelled() {
+                    break;
+                }
+                let _ = self.library.import_xmp_sidecar_metadata(&xmp_entries);
+            }
+            if token.is_cancelled() {
+                break;
+            }
             let _ = self.library.mark_scanned(root.key, mirume_db::now());
         }
         self.reload_items();
@@ -570,6 +665,10 @@ impl Session {
         &mut self,
         mut on_batch: impl FnMut(u64, u64),
     ) -> Result<ThumbStats, CommandError> {
+        let token = self.cancel_handle.current();
+        if token.is_cancelled() {
+            return Ok(ThumbStats::default());
+        }
         let roots = self.library.roots().map_err(db_error)?;
         let rows = self.library.grid_rows().map_err(db_error)?;
         let mut by_root: HashMap<i64, Vec<ThumbJob>> = HashMap::new();
@@ -587,6 +686,9 @@ impl Session {
         }
         let mut total = ThumbStats::default();
         for root in &roots {
+            if token.is_cancelled() {
+                break;
+            }
             let Some(jobs) = by_root.remove(&root.key) else { continue };
             let root_path = PathBuf::from(&root.path);
             let Ok(volume) = mirume_fsio::probe(&root_path) else { continue };
@@ -597,9 +699,13 @@ impl Session {
                 &self.thumbs,
                 jobs,
                 priority::SCAN,
-                None,
+                Some(token.clone()),
                 ThumbOptions::default(),
-                &mut on_batch,
+                |done, pending| {
+                    if !token.is_cancelled() {
+                        on_batch(done, pending);
+                    }
+                },
             )
             .map_err(|e| CommandError::Failed(e.to_string()))?;
             total.requested += st.requested;
@@ -873,9 +979,16 @@ fn is_inside_export_prefix(rel: &str, prefixes: &[String]) -> bool {
     })
 }
 
-fn read_xmp_sidecars_for_candidates(fs: &dyn SourceFs, candidates: &[(i64, PathBuf)]) -> Vec<XmpIngestEntry> {
+fn read_xmp_sidecars_for_candidates(
+    fs: &dyn SourceFs,
+    candidates: &[(i64, PathBuf)],
+    token: Option<&CancelToken>,
+) -> Vec<XmpIngestEntry> {
     let mut out = Vec::new();
     for (file_key, media_path) in candidates {
+        if token.is_some_and(CancelToken::is_cancelled) {
+            break;
+        }
         let mut full_os = media_path.as_os_str().to_os_string();
         full_os.push(".xmp");
         let full_xmp = PathBuf::from(full_os);

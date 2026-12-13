@@ -701,3 +701,196 @@ LUT_3D_SIZE 2
 
     let _ = PathBuf::new();
 }
+
+#[test]
+fn cooperative_scan_and_thumbnail_cancellation_never_marks_unscanned_files_missing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use mirume_fsio::{Entry, SourceFile, SourceFs};
+    use mirume_media::{DecodedImage, DecoderScratch};
+    use mirume_session::SessionCancelHandle;
+
+    /// Wraps `LocalFs` and optionally triggers `SessionCancelHandle::cancel()` on the
+    /// N-th `list_dir` or `open` call to deterministically exercise mid-flight cancellation.
+    struct TriggerFs {
+        cancel_handle: std::sync::Mutex<Option<SessionCancelHandle>>,
+        list_calls: AtomicUsize,
+        cancel_on_list_call: AtomicUsize,
+        open_calls: AtomicUsize,
+        cancel_on_open_call: AtomicUsize,
+    }
+
+    impl TriggerFs {
+        fn new() -> Self {
+            Self {
+                cancel_handle: std::sync::Mutex::new(None),
+                list_calls: AtomicUsize::new(0),
+                cancel_on_list_call: AtomicUsize::new(0),
+                open_calls: AtomicUsize::new(0),
+                cancel_on_open_call: AtomicUsize::new(0),
+            }
+        }
+
+        fn bind_handle(&self, handle: SessionCancelHandle) {
+            *self.cancel_handle.lock().unwrap() = Some(handle);
+        }
+
+        fn arm_list_cancel_at(&self, n: usize) {
+            self.list_calls.store(0, Ordering::SeqCst);
+            self.cancel_on_list_call.store(n, Ordering::SeqCst);
+        }
+
+        fn arm_open_cancel_at(&self, n: usize) {
+            self.open_calls.store(0, Ordering::SeqCst);
+            self.cancel_on_open_call.store(n, Ordering::SeqCst);
+        }
+
+        fn disarm(&self) {
+            self.cancel_on_list_call.store(0, Ordering::SeqCst);
+            self.cancel_on_open_call.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl SourceFs for TriggerFs {
+        fn list_dir(&self, dir: &Path) -> std::io::Result<Vec<Entry>> {
+            let entries = LocalFs.list_dir(dir)?;
+            let target = self.cancel_on_list_call.load(Ordering::SeqCst);
+            if target > 0 && self.list_calls.fetch_add(1, Ordering::SeqCst) + 1 == target
+                && let Some(h) = self.cancel_handle.lock().unwrap().as_ref()
+            {
+                h.cancel();
+            }
+            Ok(entries)
+        }
+
+        fn open(&self, path: &Path) -> std::io::Result<SourceFile> {
+            let target = self.cancel_on_open_call.load(Ordering::SeqCst);
+            if target > 0 && self.open_calls.fetch_add(1, Ordering::SeqCst) + 1 == target
+                && let Some(h) = self.cancel_handle.lock().unwrap().as_ref()
+            {
+                h.cancel();
+            }
+            LocalFs.open(path)
+        }
+    }
+
+    // Build a valid decodable JPEG carrying an EXIF APP1 block so both Pass B and thumbnailing succeed.
+    let rgba = vec![180u8; 64 * 48 * 4];
+    let real_jpeg = DecoderScratch::new()
+        .encode_jpeg(&DecodedImage { width: 64, height: 48, rgba }, 85)
+        .unwrap();
+    let exif_header = mirume_ingest::fixtures::jpeg_with_exif("2026:09:01 10:00:00", None, "Sony", "ILCE-7M4", 64, 48, 1);
+    let app1_len = u16::from_be_bytes([exif_header[4], exif_header[5]]) as usize;
+    let app1_end = 4 + app1_len;
+    let mut valid_exif_jpeg = Vec::with_capacity(app1_end + real_jpeg.len());
+    valid_exif_jpeg.extend_from_slice(&exif_header[..app1_end]);
+    valid_exif_jpeg.extend_from_slice(&real_jpeg[2..]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let shoot = base.join("shoot");
+
+    // 24 folders x 2 JPEGs = 48 initial library files.
+    for d in 0..24 {
+        let sub = shoot.join(format!("sub_{d:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..2 {
+            std::fs::write(sub.join(format!("IMG_{d:02}_{f}.JPG")), &valid_exif_jpeg).unwrap();
+        }
+    }
+
+    let trigger_fs = Arc::new(TriggerFs::new());
+    let fs_dyn: Arc<dyn SourceFs> = trigger_fs.clone();
+    let gate = Arc::new(WriteGate::new());
+    let mut sess = Session::new(fs_dyn, Arc::clone(&gate));
+    let cancel_handle = sess.cancel_handle();
+    trigger_fs.bind_handle(cancel_handle.clone());
+
+    let reg = registry();
+    reg.run(&mut sess, "library.add-folder", &[shoot.to_string_lossy().into_owned()])
+        .unwrap();
+
+    // Initial full scan: 48 present items, 0 missing.
+    let initial_scan = sess.scan();
+    assert_eq!(initial_scan.items, 48);
+    assert_eq!(initial_scan.missing, 0);
+    assert!(sess.library().missing_rows().unwrap().is_empty());
+
+    // Mutate disk: delete 1 existing file AND add 4 new files (+ an XMP sidecar).
+    let deleted_path = shoot.join("sub_23/IMG_23_1.JPG");
+    std::fs::remove_file(&deleted_path).unwrap();
+    for i in 0..4 {
+        std::fs::write(shoot.join(format!("sub_{i:02}/NEW_{i}.JPG")), &valid_exif_jpeg).unwrap();
+    }
+    std::fs::write(
+        shoot.join("sub_00/NEW_0.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/>
+ </rdf:RDF>
+</x:xmpmeta>"#,
+    )
+    .unwrap();
+
+    // 1. Cancel BEFORE `session.scan()` (lock-free via `SessionCancelHandle`, without needing `&mut Session`):
+    //    MUST NOT mark any file missing (`missing_rows()` remains empty).
+    cancel_handle.cancel();
+    assert!(cancel_handle.is_cancelled());
+    let pre_cancelled_scan = sess.scan();
+    assert_eq!(pre_cancelled_scan.missing, 0);
+    assert!(
+        sess.library().missing_rows().unwrap().is_empty(),
+        "pre-cancelled scan must never mark files missing"
+    );
+    let pre_cancelled_thumbs = sess.generate_thumbnails().unwrap();
+    assert_eq!(pre_cancelled_thumbs.generated, 0);
+    assert_eq!(sess.thumbnails().count().unwrap(), 0);
+
+    // 2. Reset handle, then cancel DURING `session.scan()` mid-Pass-A directory walk
+    //    (right after root + 1 subfolder, leaving >= 16 subfolders unscanned):
+    //    CRITICAL: unscanned files AND the deleted file MUST NOT be marked missing!
+    let fresh_token = cancel_handle.reset();
+    assert!(!fresh_token.is_cancelled());
+    assert!(!cancel_handle.is_cancelled());
+    trigger_fs.arm_list_cancel_at(2);
+
+    let mid_cancelled_scan = sess.scan();
+    assert!(cancel_handle.is_cancelled(), "mid-walk trigger must cancel active token");
+    assert_eq!(mid_cancelled_scan.missing, 0, "aborted Pass A must never mark files missing");
+    assert!(
+        sess.library().missing_rows().unwrap().is_empty(),
+        "missing_rows() must be empty after mid-scan cancellation"
+    );
+    assert!(sess.missing_items().unwrap().is_empty());
+
+    // 3. Resetting `cancel_handle.reset()` allows a subsequent `session.scan()` to complete normally!
+    trigger_fs.disarm();
+    cancel_handle.reset();
+    let full_scan = sess.scan();
+    assert_eq!(full_scan.missing, 1, "complete scan now marks only the 1 genuinely deleted file missing");
+    assert_eq!(sess.library().missing_rows().unwrap().len(), 1);
+    assert_eq!(sess.items().len(), 51, "48 - 1 deleted + 4 new = 51 present items");
+    let new_0 = sess
+        .items()
+        .iter()
+        .find(|it| it.rel_path == "sub_00/NEW_0.JPG")
+        .expect("NEW_0.JPG ingested");
+    assert_eq!(new_0.rating, Some(5), "XMP sidecar rating imported on full scan");
+    assert_eq!(new_0.pixel_size, Some((64, 48)));
+
+    // 4. Cancel DURING `session.generate_thumbnails()` -> skips remaining queued jobs on `VolumeQueue`,
+    //    and a subsequent `reset()` + `generate_thumbnails()` finishes every remaining thumbnail!
+    trigger_fs.arm_open_cancel_at(1);
+    let partial_thumbs = sess.generate_thumbnails().unwrap();
+    assert!(cancel_handle.is_cancelled());
+    assert!(
+        partial_thumbs.generated < 51,
+        "mid-pass cancellation must skip queued thumbnail jobs (generated {})",
+        partial_thumbs.generated
+    );
+
+    trigger_fs.disarm();
+    cancel_handle.reset();
+    let final_thumbs = sess.generate_thumbnails().unwrap();
+    assert_eq!(sess.thumbnails().count().unwrap(), 51);
+    assert_eq!(partial_thumbs.generated + final_thumbs.generated, 51);
+}
