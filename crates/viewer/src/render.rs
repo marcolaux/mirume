@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use mirume_core::MediaKind;
-use mirume_develop::{DevelopEngine, DevelopPlan, DevelopView, EditRecipe, MomentsQuality};
+use mirume_develop::{DevelopEngine, DevelopPlan, DevelopView, MomentsQuality};
 use mirume_media::log_color::LogProfile;
 use mirume_raw::{RawGpuPipeline, RawRenderParams};
 use mirume_video::{ColorHookParams, GpuVideoFrame, VideoRenderer, f16_to_f32};
@@ -150,6 +150,8 @@ struct GpuEntry {
     height: u32,
     orientation: u16,
     full_raw: bool,
+    dng_warp: Option<mirume_raw::DngWarpRectilinear>,
+    dng_vignette: Option<mirume_raw::DngFixVignetteRadial>,
     texture: wgpu::Texture,
     touch: u64,
 }
@@ -246,6 +248,8 @@ pub struct ViewerRenderer {
     pointer_next_slot: usize,
     histogram_key: Option<(DevelopSourceKey, u64)>,
     histogram_computes: u64,
+    last_lut_serial: u64,
+    last_masks_serial: u64,
 
     video: VideoRenderer,
     active_video_id: Option<i64>,
@@ -355,6 +359,8 @@ impl ViewerRenderer {
             pointer_next_slot: 0,
             histogram_key: None,
             histogram_computes: 0,
+            last_lut_serial: 0,
+            last_masks_serial: 0,
             video,
             active_video_id: None,
             active_video_frame: None,
@@ -574,7 +580,8 @@ impl ViewerRenderer {
                     let (dw, dh) = vf.display_dimensions();
                     (dw.max(1), dh.max(1))
                 };
-                let need_develop = !view.recipe.is_visually_neutral() && compare != CompareMode::Before;
+                let need_develop = (!view.recipe.is_visually_neutral() || view.mask_overlay_layer.is_some())
+                && compare != CompareMode::Before;
                 let need_linear = need_develop
                     || diag.any_overlay_active()
                     || matches!(compare, CompareMode::Split { .. } | CompareMode::SideBySide)
@@ -712,6 +719,8 @@ impl ViewerRenderer {
                         height: rh,
                         orientation: orient,
                         full_raw: true,
+                        dng_warp: raw_frame.meta.dng_warp.clone(),
+                        dng_vignette: raw_frame.meta.dng_vignette.clone(),
                         texture: tex,
                         touch: self.clock,
                     },
@@ -744,7 +753,8 @@ impl ViewerRenderer {
             let is_full = entry.full_raw;
             let (ew, eh) = (entry.width, entry.height);
 
-            let need_develop = !view.recipe.is_visually_neutral() && compare != CompareMode::Before;
+            let need_develop = (!view.recipe.is_visually_neutral() || view.mask_overlay_layer.is_some())
+                && compare != CompareMode::Before;
             let source_key = DevelopSourceKey {
                 item_id: active_id,
                 full_raw: is_full,
@@ -871,7 +881,7 @@ impl ViewerRenderer {
         view: &ViewerView,
         need_develop: bool,
     ) -> bool {
-        let rhash = recipe_hash(&view.recipe);
+        let rhash = view_develop_hash(view);
         let hist_key = if view.want_histogram && !view.wb_dragging {
             Some((source_key, rhash))
         } else {
@@ -888,8 +898,10 @@ impl ViewerRenderer {
         let eng = self
             .develop
             .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
+        sync_engine_view_context(eng, view, &mut self.last_lut_serial, &mut self.last_masks_serial);
         if self.develop_loaded != Some(source_key) {
             eng.load_from_rgba16f_texture(&vcache.texture, tw, th, 1);
+            eng.set_dng_opcodes(None, None);
             self.develop_loaded = Some(source_key);
         }
         if !eng.has_image() {
@@ -918,7 +930,7 @@ impl ViewerRenderer {
         view: &ViewerView,
         need_develop: bool,
     ) -> bool {
-        let rhash = recipe_hash(&view.recipe);
+        let rhash = view_develop_hash(view);
         let hist_key = if view.want_histogram && !view.wb_dragging {
             Some((source_key, rhash))
         } else {
@@ -934,6 +946,11 @@ impl ViewerRenderer {
         let eng = self
             .develop
             .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
+        let (dng_warp, dng_vig) = self
+            .gpu_cache
+            .get(&source_key.item_id)
+            .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone()))
+            .unwrap_or((None, None));
         if self.develop_loaded != Some(source_key) {
             if source_key.full_raw {
                 if let Some(entry) = self.gpu_cache.get(&source_key.item_id) {
@@ -944,7 +961,9 @@ impl ViewerRenderer {
                 eng.load_rgba8_srgb(loaded.image.width, loaded.image.height, &loaded.image.rgba, orient);
                 self.develop_loaded = Some(source_key);
             }
+            eng.set_dng_opcodes(dng_warp, dng_vig);
         }
+        sync_engine_view_context(eng, view, &mut self.last_lut_serial, &mut self.last_masks_serial);
         if !eng.has_image() || self.develop_loaded != Some(source_key) {
             return false;
         }
@@ -1427,6 +1446,8 @@ impl ViewerRenderer {
                 height: img.height,
                 orientation: 1,
                 full_raw: false,
+                dng_warp: None,
+                dng_vignette: None,
                 texture: tex,
                 touch: self.clock,
             },
@@ -1491,15 +1512,40 @@ fn orient_uv_cpu(uv: [f32; 2], orient: u16) -> [f32; 2] {
     }
 }
 
-fn recipe_hash(recipe: &EditRecipe) -> u64 {
-    let plan = DevelopPlan::from_recipe(recipe);
+fn view_develop_hash(view: &ViewerView) -> u64 {
     let mut h = DefaultHasher::new();
+    view.recipe.content_hash().hash(&mut h);
+    let plan = DevelopPlan::from_recipe(&view.recipe);
     plan.moments_key().hash(&mut h);
     plan.guided_key().hash(&mut h);
     plan.llap_key().hash(&mut h);
     plan.llap_active.hash(&mut h);
     bytemuck::bytes_of(&plan.uniforms).hash(&mut h);
+    view.mask_overlay_layer.hash(&mut h);
+    view.external_masks_serial.hash(&mut h);
+    view.lut_resolver_serial.hash(&mut h);
     h.finish()
+}
+
+fn sync_engine_view_context(
+    eng: &mut DevelopEngine,
+    view: &ViewerView,
+    last_lut_serial: &mut u64,
+    last_masks_serial: &mut u64,
+) {
+    eng.set_active_layer_index(view.active_layer_index);
+    eng.set_mask_overlay(mirume_develop::compositor::MaskOverlayConfig {
+        active_layer_index: view.mask_overlay_layer,
+        ..Default::default()
+    });
+    if view.lut_resolver_serial != *last_lut_serial {
+        eng.set_lut_resolver(view.lut_resolver.clone());
+        *last_lut_serial = view.lut_resolver_serial;
+    }
+    if view.external_masks_serial != *last_masks_serial {
+        eng.set_external_masks(view.external_masks.clone());
+        *last_masks_serial = view.external_masks_serial;
+    }
 }
 
 fn viewport_scissor(vp: [f32; 4]) -> (u32, u32, u32, u32) {

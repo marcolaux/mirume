@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use mirume_core::MediaKind;
 use mirume_develop::EditRecipe;
+use mirume_develop::lut::LutResolver;
+use mirume_develop::masks::ExternalMaskProvider;
 use mirume_media::log_color::LogProfile;
 use mirume_video::VideoFrameSource;
 
@@ -301,6 +303,16 @@ pub struct ViewerView {
     /// Optional normalized image UV `(0..=1, 0..=1)` under the pointer for
     /// non-blocking 3×3 RGB & zone readout.
     pub pointer_uv: Option<[f32; 2]>,
+    /// Currently selected layer index in the Inspector (drives O(1) `below_active_cache`).
+    pub active_layer_index: Option<usize>,
+    /// Layer index visualized in ruby-red when Red Mask Overlay (`M`) is active.
+    pub mask_overlay_layer: Option<usize>,
+    /// Optional custom `.cube` LUT resolver (in addition to bundled `spektrafilm` LUTs).
+    pub lut_resolver: Option<Arc<dyn LutResolver>>,
+    pub lut_resolver_serial: u64,
+    /// Optional AI (`Subject`, `People`, `Select`) and Portrait (`Face`) R8 masks.
+    pub external_masks: Option<Arc<ExternalMaskProvider>>,
+    pub external_masks_serial: u64,
     pub serial: u64,
 }
 
@@ -388,6 +400,12 @@ pub struct ViewerModel {
     want_histogram: bool,
     diagnostics: ViewerDiagnostics,
     pointer_uv: Option<[f32; 2]>,
+    active_layer_index: Option<usize>,
+    mask_overlay_layer: Option<usize>,
+    lut_resolver: Option<Arc<dyn LutResolver>>,
+    lut_resolver_serial: u64,
+    external_masks: Option<Arc<ExternalMaskProvider>>,
+    external_masks_serial: u64,
     serial: u64,
     dirty: bool,
     slot: ViewSlot,
@@ -415,6 +433,12 @@ impl ViewerModel {
             want_histogram: false,
             diagnostics: ViewerDiagnostics::default(),
             pointer_uv: None,
+            active_layer_index: None,
+            mask_overlay_layer: None,
+            lut_resolver: None,
+            lut_resolver_serial: 0,
+            external_masks: None,
+            external_masks_serial: 0,
             serial: 0,
             dirty: true,
             slot: ViewSlot::new(),
@@ -567,6 +591,32 @@ impl ViewerModel {
             self.pointer_uv = clamped;
             self.dirty = true;
         }
+    }
+
+    pub fn set_active_layer_index(&mut self, index: Option<usize>) {
+        if self.active_layer_index != index {
+            self.active_layer_index = index;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_mask_overlay_layer(&mut self, layer: Option<usize>) {
+        if self.mask_overlay_layer != layer {
+            self.mask_overlay_layer = layer;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_lut_resolver(&mut self, resolver: Option<Arc<dyn LutResolver>>) {
+        self.lut_resolver = resolver;
+        self.lut_resolver_serial = self.lut_resolver_serial.wrapping_add(1);
+        self.dirty = true;
+    }
+
+    pub fn set_external_masks(&mut self, masks: Option<Arc<ExternalMaskProvider>>) {
+        self.external_masks = masks;
+        self.external_masks_serial = self.external_masks_serial.wrapping_add(1);
+        self.dirty = true;
     }
 
     /// Sets the active non-destructive develop recipe and drag state.
@@ -746,6 +796,12 @@ impl ViewerModel {
             want_histogram: self.want_histogram,
             diagnostics: self.diagnostics,
             pointer_uv: self.pointer_uv,
+            active_layer_index: self.active_layer_index,
+            mask_overlay_layer: self.mask_overlay_layer,
+            lut_resolver: self.lut_resolver.clone(),
+            lut_resolver_serial: self.lut_resolver_serial,
+            external_masks: self.external_masks.clone(),
+            external_masks_serial: self.external_masks_serial,
             serial: self.serial,
         }));
         true

@@ -9,8 +9,8 @@ use mirume_fsio::SourceFs;
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{FrameInfo, GpuContext, Layer, PxRect, wgpu};
 use mirume_grid::{
-    Decoder, GridLayer, GridRenderer, RenderOptions, SourceError, SqliteThumbnails, ThumbnailReader, ThumbnailSource,
-    ViewSlot as GridViewSlot,
+    Decoder, DualThumbnailSource, EditedThumbStore, GridLayer, GridRenderer, RenderOptions, SourceError,
+    SqliteThumbnails, ThumbnailReader, ThumbnailSource, ViewSlot as GridViewSlot,
 };
 use mirume_media::ThumbnailStore;
 use mirume_viewer::{
@@ -54,6 +54,8 @@ pub struct PaneLayerViewport {
 pub struct LayerHandle {
     mode: Arc<AtomicU8>,
     refresh_thumbs: Arc<AtomicBool>,
+    invalidated_thumb_ids: Arc<Mutex<Vec<i64>>>,
+    edited_thumbs: EditedThumbStore,
     split_rects: Arc<Mutex<Option<(PxRect, PxRect)>>>,
     pane_viewports: Arc<Mutex<Vec<PaneLayerViewport>>>,
     histogram_slot: HistogramSlot,
@@ -66,6 +68,8 @@ impl LayerHandle {
         Self {
             mode: Arc::new(AtomicU8::new(initial as u8)),
             refresh_thumbs: Arc::new(AtomicBool::new(false)),
+            invalidated_thumb_ids: Arc::new(Mutex::new(Vec::new())),
+            edited_thumbs: EditedThumbStore::new(),
             split_rects: Arc::new(Mutex::new(None)),
             pane_viewports: Arc::new(Mutex::new(Vec::new())),
             histogram_slot: HistogramSlot::new(),
@@ -84,6 +88,18 @@ impl LayerHandle {
 
     pub fn refresh_thumbnails(&self) {
         self.refresh_thumbs.store(true, Ordering::Release);
+    }
+
+    pub fn edited_thumbs(&self) -> EditedThumbStore {
+        self.edited_thumbs.clone()
+    }
+
+    pub fn invalidate_thumb_ids(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut guard = self.invalidated_thumb_ids.lock().unwrap_or_else(|e| e.into_inner());
+        guard.extend_from_slice(ids);
     }
 
     /// Publishes the exact physical-pixel `(grid_rect, viewer_rect)` when
@@ -225,11 +241,16 @@ impl ContentLayer {
         let decoder = Decoder::Zune;
 
         let options = RenderOptions { decoder, ..RenderOptions::default() };
+        let edited_store = self.handle.edited_thumbs();
         let grid_renderer = match init.thumbs_path.as_deref().and_then(|p| SqliteThumbnails::open(p).ok()) {
-            Some(sqlite) => GridRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, &sqlite, options),
+            Some(sqlite) => {
+                let dual = DualThumbnailSource::new(Arc::new(sqlite), edited_store);
+                GridRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, &dual, options)
+            }
             None => {
                 let fallback = StoreThumbSource(init.thumbs);
-                GridRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, &fallback, options)
+                let dual = DualThumbnailSource::new(Arc::new(fallback), edited_store);
+                GridRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, &dual, options)
             }
         }
         .ok();
@@ -308,6 +329,15 @@ impl Layer for ContentLayer {
             && let Some(grid) = self.grid.as_mut()
         {
             grid.renderer_mut().refresh_thumbnails();
+        }
+        let inv_ids = {
+            let mut guard = self.handle.invalidated_thumb_ids.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if !inv_ids.is_empty()
+            && let Some(grid) = self.grid.as_ref()
+        {
+            grid.renderer().invalidate_ids(&inv_ids);
         }
         self.prepared_panes.clear();
         self.full_target_px = (
@@ -475,6 +505,9 @@ impl Layer for ContentLayer {
 
     fn animating(&self) -> bool {
         if self.handle.refresh_thumbs.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.handle.invalidated_thumb_ids.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return true;
         }
         match self.handle.mode() {

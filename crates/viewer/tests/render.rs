@@ -1040,3 +1040,119 @@ fn live_graded_video_applies_develop_recipe_on_rgba16f() {
         "graded video should apply +1.5 EV live (neutral={neutral_px:?}, graded={graded_px:?})"
     );
 }
+
+#[test]
+fn m5_m6_tool_edits_and_mask_overlay_invalidate_viewer_develop_cache() {
+    use mirume_develop::{
+        ColorBalance, ColorBalanceZone, EditRecipe, Exposure, MaskComponent, MaskLayer, MaskShape, SwiftMask,
+    };
+    use mirume_viewer::MemoryPreviews;
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU, skipped: {e}");
+            return;
+        }
+    };
+
+    let (w, h) = (128u32, 128u32);
+    let off = make_offscreen(&gpu, w, h);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for _ in 0..(w * h) {
+        rgba.extend_from_slice(&[128, 128, 128, 255]);
+    }
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::from([(
+        77,
+        DecodedImage { width: w, height: h, rgba },
+    )]))));
+
+    let renderer = ViewerRenderer::new(&gpu.device, &gpu.queue, off.format, previews, ViewerOptions::default());
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 77,
+        path: std::path::PathBuf::from("m5_m6.jpg"),
+        kind: MediaKind::Image,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+
+    // 1) Baseline neutral render (fast path, 0 develop passes).
+    let (_, buf0) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let p0 = read_px(&off, &buf0, 64, 64);
+    assert_eq!(layer.renderer().develop_renders(), 0);
+
+    // 2) Apply an M5/M6-only tool (`ColorBalance` master tint) with zero M4 `DevelopPlan` changes:
+    //    must invalidate cache and run `DevelopEngine`.
+    let cb_warm = EditRecipe {
+        color_balance: Some(ColorBalance {
+            master: ColorBalanceZone::new(30.0, 85.0, 0.0, 0.0),
+            ..Default::default()
+        }),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(cb_warm, false);
+    let (_, buf1) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let p1 = read_px(&off, &buf1, 64, 64);
+    assert_eq!(layer.renderer().develop_renders(), 1, "first M5 ColorBalance edit must run DevelopEngine");
+    assert!(
+        (p1[0] - p0[0]).abs() > 0.03 || (p1[2] - p0[2]).abs() > 0.03,
+        "ColorBalance master tint must visibly shift neutral grey ({p0:?} -> {p1:?})"
+    );
+
+    // 3) Mutate only the ColorBalance hue (30° warm -> 240° cool blue):
+    //    previously M4 `recipe_hash` collided here; `view_develop_hash` must invalidate!
+    let cb_cool = EditRecipe {
+        color_balance: Some(ColorBalance {
+            master: ColorBalanceZone::new(240.0, 85.0, 0.0, 0.0),
+            ..Default::default()
+        }),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(cb_cool, false);
+    let (_, buf2) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let p2 = read_px(&off, &buf2, 64, 64);
+    assert_eq!(layer.renderer().develop_renders(), 2, "mutating ColorBalance hue must re-run DevelopEngine");
+    assert!(
+        p2[2] > p1[2] + 0.04,
+        "shifting ColorBalance from 30 deg to 240 deg must boost blue channel ({p1:?} -> {p2:?})"
+    );
+
+    // 4) Add a full-frame MaskLayer with neutral-ish adjustments and toggle `M` Red Mask Overlay:
+    //    toggling `mask_overlay_layer` on/off must re-render with the red overlay and restore cleanly.
+    let mask = SwiftMask {
+        components: vec![MaskComponent::new(MaskShape::Full)],
+        feather: 0.0,
+    };
+    let layer_adj = EditRecipe {
+        exposure: Some(Exposure { exposure: 0.1, ..Exposure::default() }),
+        ..EditRecipe::default()
+    };
+    let layered = EditRecipe {
+        mask_layers: Some(vec![MaskLayer::new("Layer 1", mask, layer_adj)]),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(layered, false);
+    model.set_active_layer_index(Some(0));
+    model.set_mask_overlay_layer(None);
+    let (_, buf_no_ov) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let p_no_ov = read_px(&off, &buf_no_ov, 64, 64);
+    assert!((p_no_ov[0] - p_no_ov[1]).abs() < 0.02, "without mask overlay, grey stays neutral: {p_no_ov:?}");
+
+    model.set_mask_overlay_layer(Some(0));
+    let (_, buf_ov) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let p_ov = read_px(&off, &buf_ov, 64, 64);
+    assert!(
+        p_ov[0] > p_ov[1] + 0.15 && p_ov[0] > p_ov[2] + 0.15,
+        "toggling `M` mask overlay on layer 0 must composite red tint over covered pixels: {p_ov:?}"
+    );
+
+    model.set_mask_overlay_layer(None);
+    let (_, buf_restored) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let p_restored = read_px(&off, &buf_restored, 64, 64);
+    assert!(
+        (p_restored[0] - p_no_ov[0]).abs() < 0.01 && (p_restored[1] - p_no_ov[1]).abs() < 0.01,
+        "turning mask overlay off must restore clean image: {p_restored:?} vs {p_no_ov:?}"
+    );
+}

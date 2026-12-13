@@ -32,9 +32,10 @@ use mirume_core::{CommandId, FileMetadata, MediaKind, Registry, Scope, catalog};
 use mirume_db::capture_one::CaptureOneImportOptions;
 use mirume_db::{EditSnapshotRecord, Library, VirtualCopyRecord};
 use mirume_develop::look_match::LookMatchReferenceProfile;
-use mirume_develop::lut::ExportLutOptions;
+use mirume_develop::lut::{CubeLut, ExportLutOptions, LutResolver, MemoryLutResolver};
+use mirume_develop::masks::ExternalMaskProvider;
 use mirume_develop::portrait::PortraitSliders;
-use mirume_develop::{EditHistory, EditRecipe};
+use mirume_develop::{AiSelection, EditHistory, EditRecipe, FacePart, FaceRegion};
 use mirume_fsio::copier::ImportNameScheme;
 use mirume_fsio::volume::VolumeWatcher;
 use mirume_fsio::write::WriteGate;
@@ -42,7 +43,10 @@ use mirume_fsio::{LocalFs, SourceFs};
 use mirume_gpu::liquid_glass::LiquidGlassConfig;
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{CHROME_FORMAT, FrameUpdate, GpuContext, PxRect, SurfaceOptions, WindowRenderer, wgpu};
-use mirume_grid::{CopyGroupRole, GridModel, Hit, Item as GridItem, Modifiers as GridModifiers, Nav, Params, day_number};
+use mirume_grid::{
+    CopyGroupRole, EDITED_THUMB_MAX_EDGE, GridModel, Hit, Item as GridItem, Modifiers as GridModifiers, Nav, Params,
+    day_number, render_edited_thumbnail_jpeg,
+};
 use mirume_immich::{PublishCandidate, PublishConfig, PublishFormat};
 use mirume_media::log_color::LogProfile;
 use mirume_media::log_detect::LogDetectionOutcome;
@@ -72,7 +76,7 @@ use crate::prefs::UiPrefs;
 use crate::wave3_actions::{
     OpenedFileKind, apply_brush_dab_to_recipe, apply_lut_to_recipe, build_camera_cards_ui,
     build_duplicate_groups_ui, build_film_lut_ui_list, build_reference_look_ui_list, cancel_token,
-    classify_opened_path, decode_image_file_srgb, decode_item_pixels, load_cube_metadata,
+    classify_opened_path, decode_image_file_srgb, decode_item_pixels, load_cube_lut,
     run_multi_recipe_export_job, set_ai_mask_component_on_recipe, set_color_range_on_recipe,
 };
 use crate::workspace::{
@@ -192,6 +196,8 @@ enum UserEvent {
     ImmichStatus { window: Option<WindowId>, connected: Option<bool>, status: String, refresh: bool },
     /// Background 10s TeamSync tick finished.
     TeamSyncFinished,
+    /// Background 512 px edited grid thumbnail finished rendering (or cleared).
+    EditedThumbReady { file_key: i64, jpeg: Option<Vec<u8>> },
     /// Open-File / Dock drop event from Finder (`kAEOpenDocuments`).
     OpenFiles(Vec<PathBuf>),
     /// A window's render thread presented its first frame.
@@ -339,6 +345,21 @@ impl FilmstripThumbCache {
     }
 }
 
+#[derive(Default)]
+struct SharedLutResolver(std::sync::RwLock<MemoryLutResolver>);
+
+impl SharedLutResolver {
+    fn insert(&self, lut: Arc<CubeLut>) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(lut);
+    }
+}
+
+impl LutResolver for SharedLutResolver {
+    fn resolve(&self, digest: &str) -> Option<Arc<CubeLut>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).resolve(digest)
+    }
+}
+
 // ---- per-window state ------------------------------------------------------------
 
 struct ChromeTarget {
@@ -388,6 +409,8 @@ struct Win {
     foreign_xmp_checked_key: Option<i64>,
     active_brush_stroke_open: bool,
     active_look_profile: Option<(String, LookMatchReferenceProfile)>,
+    external_masks: ExternalMaskProvider,
+    edited_thumb_dirty: bool,
     last_traffic_lights_alpha: f32,
     /// Cached metadata/notes/tags/snapshots/copies for the currently selected item.
     selected_meta: Option<SelectedMeta>,
@@ -769,6 +792,8 @@ impl Win {
             ActiveEdit { file_key, copy_id, recipe, history }
         });
         let recipe = self.active_edit.as_ref().map(|e| e.recipe.clone()).unwrap_or_default();
+        self.external_masks = ExternalMaskProvider::default();
+        self.viewer.set_external_masks(None);
         self.viewer.set_recipe(recipe, false);
         if self.viewer.publish() {
             self.renderer.request_frame();
@@ -798,6 +823,9 @@ impl Win {
             edit.history.push(norm.clone());
             edit.recipe = norm.clone();
             Win::persist_edit(library, edit.file_key, edit.copy_id.as_deref(), &norm);
+            if edit.copy_id.is_none() {
+                self.edited_thumb_dirty = true;
+            }
             self.viewer.set_recipe(norm, false);
             if self.viewer.publish() {
                 self.renderer.request_frame();
@@ -812,6 +840,9 @@ impl Win {
         {
             edit.recipe = prev.clone();
             Win::persist_edit(library, edit.file_key, edit.copy_id.as_deref(), &prev);
+            if edit.copy_id.is_none() {
+                self.edited_thumb_dirty = true;
+            }
             self.viewer.set_recipe(prev, false);
             if self.viewer.publish() {
                 self.renderer.request_frame();
@@ -828,6 +859,9 @@ impl Win {
         {
             edit.recipe = next.clone();
             Win::persist_edit(library, edit.file_key, edit.copy_id.as_deref(), &next);
+            if edit.copy_id.is_none() {
+                self.edited_thumb_dirty = true;
+            }
             self.viewer.set_recipe(next, false);
             if self.viewer.publish() {
                 self.renderer.request_frame();
@@ -844,6 +878,9 @@ impl Win {
         {
             edit.recipe = target.clone();
             Win::persist_edit(library, edit.file_key, edit.copy_id.as_deref(), &target);
+            if edit.copy_id.is_none() {
+                self.edited_thumb_dirty = true;
+            }
             self.viewer.set_recipe(target, false);
             if self.viewer.publish() {
                 self.renderer.request_frame();
@@ -876,17 +913,13 @@ impl Win {
 
     fn open_export_sheet(&mut self) {
         let count = self.selected_file_keys().len().max(1);
-        self.ui.export_sheet.open = true;
-        self.ui.export_sheet.batch_count = count;
-        self.ui.export_sheet.status = None;
-        if let Some(item) = self.selected.and_then(|i| self.items.get(i)) {
-            let stem = item
-                .path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "export".to_owned());
-            self.ui.export_sheet.filename = format!("{stem}.{}", self.ui.export_sheet.format.extension());
+        self.ui.multi_export_sheet.open = true;
+        self.ui.multi_export_sheet.batch_count = count;
+        self.ui.multi_export_sheet.status = None;
+        if let Some(item) = self.selected.and_then(|i| self.items.get(i))
+            && let Some(name) = item.path.file_name().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty())
+        {
+            self.ui.multi_export_sheet.sample_filename = name;
         }
         self.dirty = true;
     }
@@ -979,6 +1012,7 @@ struct App {
     team_sync_in_flight: Arc<AtomicBool>,
     volume_watcher: VolumeWatcher,
     last_volume_poll: Instant,
+    custom_luts: Arc<SharedLutResolver>,
 }
 
 struct Bench {
@@ -1422,6 +1456,8 @@ impl App {
             }
         }
         let id = window.id();
+        let mut viewer = viewer;
+        viewer.set_lut_resolver(Some(Arc::clone(&self.custom_luts) as Arc<dyn LutResolver>));
         let mut win = Win {
             window,
             renderer,
@@ -1443,6 +1479,8 @@ impl App {
             foreign_xmp_checked_key: None,
             active_brush_stroke_open: false,
             active_look_profile: None,
+            external_masks: ExternalMaskProvider::default(),
+            edited_thumb_dirty: false,
             last_traffic_lights_alpha: 1.0,
             selected_meta: None,
             active_copy_id: None,
@@ -1972,6 +2010,13 @@ impl App {
                 ((pos.y - r.min.y) / r.height()).clamp(0.0, 1.0),
             ])
         });
+        win.viewer.set_active_layer_index(win.ui.active_layer_idx);
+        let overlay_layer = if win.ui.show_mask_overlay {
+            win.ui.active_layer_idx
+        } else {
+            None
+        };
+        win.viewer.set_mask_overlay_layer(overlay_layer);
         win.viewer.set_pointer_uv(pointer_uv);
         win.viewer.publish();
         win.layer.set_mode(desired);
@@ -3072,6 +3117,7 @@ impl App {
                     if let Some((recipe, keys)) = payload {
                         for key in keys {
                             Win::persist_edit(&self.library, key, None, &recipe);
+                            self.schedule_edited_thumb_for_item(key, recipe.clone());
                         }
                         self.refresh_snapshot(None);
                     }
@@ -3085,6 +3131,7 @@ impl App {
                 }
                 Action::RequestAiMask { layer_idx, kind } => self.run_request_ai_mask(id, layer_idx, kind),
                 Action::SetPortraitSliders { sliders, commit } => {
+                    self.ensure_portrait_face_masks_for_window(id);
                     let lib = Arc::clone(&self.library);
                     if let Some(win) = self.windows.get_mut(&id)
                         && let Some(edit) = &win.active_edit
@@ -3149,12 +3196,15 @@ impl App {
                         .add_filter("3D LUT", &["cube"])
                         .pick_file()
                     {
-                        match load_cube_metadata(&file) {
-                            Ok((name, digest)) => {
+                        match load_cube_lut(&file) {
+                            Ok((name, digest, cube)) => {
+                                self.custom_luts.insert(cube);
                                 let lib = Arc::clone(&self.library);
                                 if let Some(win) = self.windows.get_mut(&id)
                                     && let Some(edit) = &win.active_edit
                                 {
+                                    win.viewer
+                                        .set_lut_resolver(Some(Arc::clone(&self.custom_luts) as Arc<dyn LutResolver>));
                                     let mut recipe = edit.recipe.clone();
                                     apply_lut_to_recipe(&mut recipe, slot_idx, name, digest);
                                     win.commit_recipe(&lib, recipe);
@@ -4122,20 +4172,116 @@ impl App {
                 },
                 AiMaskRequestKind::Face(part) => SessionAiMaskKind::Face(*part),
             };
-            let detected_faces = self.session.lock().ok().map(|mut s| {
-                let _ = s.compute_ai_mask(&hash, orient, &view, &req);
-                s.detect_faces_for_image(&hash, orient, &view).ok().is_some_and(|f| !f.is_empty())
+            let computed = self.session.lock().ok().map(|mut s| {
+                let mask = s.compute_ai_mask(&hash, orient, &view, &req).ok();
+                let faces = s.detect_faces_for_image(&hash, orient, &view).ok().is_some_and(|f| !f.is_empty());
+                (mask, faces)
             });
             let mut next = base;
             set_ai_mask_component_on_recipe(&mut next, layer_idx, &kind);
             let lib = Arc::clone(&self.library);
             if let Some(win) = self.windows.get_mut(&id) {
-                if let Some(has_faces) = detected_faces {
+                if let Some((mask_opt, has_faces)) = computed {
                     win.has_faces = has_faces;
+                    if let Some(mask) = mask_opt {
+                        match &kind {
+                            AiMaskRequestKind::Subject => win.external_masks.subject = Some(mask),
+                            AiMaskRequestKind::People => win.external_masks.people = Some(mask),
+                            AiMaskRequestKind::Select { positive, negative } => {
+                                let sel = AiSelection {
+                                    include: positive.clone(),
+                                    exclude: negative.clone(),
+                                };
+                                if let Some(existing) = win.external_masks.selections.iter_mut().find(|(s, _)| *s == sel) {
+                                    existing.1 = mask;
+                                } else {
+                                    win.external_masks.selections.push((sel, mask));
+                                }
+                            }
+                            AiMaskRequestKind::Face(part) => {
+                                win.external_masks
+                                    .faces
+                                    .insert(FaceRegion { part: *part, face: None }, mask);
+                            }
+                        }
+                        win.viewer.set_external_masks(Some(Arc::new(win.external_masks.clone())));
+                    }
                 }
                 win.commit_recipe(&lib, next);
             }
         }
+    }
+
+    fn ensure_portrait_face_masks_for_window(&mut self, id: WindowId) {
+        let Some((already_loaded, item)) = self.windows.get(&id).and_then(|w| {
+            let item = w.selected.and_then(|i| w.items.get(i))?.clone();
+            Some((!w.external_masks.faces.is_empty(), item))
+        }) else {
+            return;
+        };
+        if already_loaded {
+            return;
+        }
+        if let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, &item, 512) {
+            let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+            let hash = format!("item:{}:{}", item.key, item.size);
+            let orient = item.orientation.unwrap_or(1) as u8;
+            let parts = [FacePart::Skin, FacePart::Eyes, FacePart::Irises, FacePart::Teeth, FacePart::Lips];
+            let masks = self.session.lock().ok().map(|mut s| {
+                let has_faces = s.detect_faces_for_image(&hash, orient, &view).ok().is_some_and(|f| !f.is_empty());
+                let mut out = Vec::new();
+                if has_faces {
+                    for part in parts {
+                        if let Ok(m) = s.compute_ai_mask(&hash, orient, &view, &SessionAiMaskKind::Face(part)) {
+                            out.push((part, m));
+                        }
+                    }
+                }
+                (has_faces, out)
+            });
+            if let Some((has_faces, out)) = masks
+                && let Some(win) = self.windows.get_mut(&id)
+            {
+                win.has_faces = has_faces;
+                for (part, m) in out {
+                    win.external_masks.faces.insert(FaceRegion { part, face: None }, m);
+                }
+                if !win.external_masks.faces.is_empty() {
+                    win.viewer.set_external_masks(Some(Arc::new(win.external_masks.clone())));
+                }
+            }
+        }
+    }
+
+    fn schedule_edited_thumb_for_window(&self, id: WindowId) {
+        let Some((file_key, copy_id, recipe)) = self.windows.get(&id).and_then(|w| {
+            let e = w.active_edit.as_ref()?;
+            Some((e.file_key, e.copy_id.clone(), e.recipe.clone()))
+        }) else {
+            return;
+        };
+        if copy_id.is_some() {
+            return;
+        }
+        self.schedule_edited_thumb_for_item(file_key, recipe);
+    }
+
+    fn schedule_edited_thumb_for_item(&self, file_key: i64, recipe: EditRecipe) {
+        if recipe.is_visually_neutral() {
+            let _ = self.proxy.send_event(UserEvent::EditedThumbReady { file_key, jpeg: None });
+            return;
+        }
+        let thumbs = Arc::clone(&self.thumbs);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-edited-thumb".into()).spawn(move || {
+            let Ok(Some(orig_bytes)) = thumbs.get(file_key) else { return };
+            let mut scratch = DecoderScratch::new();
+            let Ok(decoded) = scratch.decode_jpeg_bytes(&orig_bytes, EDITED_THUMB_MAX_EDGE) else { return };
+            // `thumbs.sqlite` thumbnails are already upright (`orientation = 1`).
+            if let Ok(jpeg) = render_edited_thumbnail_jpeg(&decoded, 1, &recipe, EDITED_THUMB_MAX_EDGE) {
+                let _ = proxy.send_event(UserEvent::EditedThumbReady { file_key, jpeg: Some(jpeg) });
+            }
+        });
     }
 
     fn run_apply_look_match_take(&mut self, id: WindowId, take: mirume_develop::look_match::LookMatchTake) {
@@ -4189,12 +4335,15 @@ impl App {
                 OpenedFileKind::CubeLut => {
                     let target = window.or(self.focused).or_else(|| self.order.first().copied());
                     if let Some(wid) = target
-                        && let Ok((name, digest)) = load_cube_metadata(&path)
+                        && let Ok((name, digest, cube)) = load_cube_lut(&path)
                     {
+                        self.custom_luts.insert(cube);
                         let lib = Arc::clone(&self.library);
                         if let Some(win) = self.windows.get_mut(&wid)
                             && let Some(edit) = &win.active_edit
                         {
+                            win.viewer
+                                .set_lut_resolver(Some(Arc::clone(&self.custom_luts) as Arc<dyn LutResolver>));
                             let mut recipe = edit.recipe.clone();
                             apply_lut_to_recipe(&mut recipe, 0, name, digest);
                             win.commit_recipe(&lib, recipe);
@@ -5313,6 +5462,20 @@ impl ApplicationHandler<UserEvent> for App {
                 self.team_sync_in_flight.store(false, Ordering::Release);
                 self.refresh_snapshot(None);
             }
+            UserEvent::EditedThumbReady { file_key, jpeg } => {
+                for win in self.windows.values_mut() {
+                    let store = win.layer.edited_thumbs();
+                    match &jpeg {
+                        Some(bytes) => store.insert(file_key, bytes.clone()),
+                        None => {
+                            store.remove(file_key);
+                        }
+                    }
+                    win.layer.invalidate_thumb_ids(&[file_key]);
+                    win.renderer.request_frame();
+                    win.dirty = true;
+                }
+            }
             UserEvent::OpenFiles(paths) => {
                 let focused = self.focused;
                 self.handle_opened_paths(focused, paths);
@@ -5325,6 +5488,21 @@ impl ApplicationHandler<UserEvent> for App {
             let paths = std::mem::take(&mut self.pending_drops);
             let focused = self.focused;
             self.handle_opened_paths(focused, paths);
+        }
+        let dirty_thumb_wins: Vec<WindowId> = self
+            .windows
+            .iter_mut()
+            .filter_map(|(&wid, win)| {
+                if win.edited_thumb_dirty {
+                    win.edited_thumb_dirty = false;
+                    Some(wid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for wid in dirty_thumb_wins {
+            self.schedule_edited_thumb_for_window(wid);
         }
         let now = Instant::now();
 
@@ -5536,6 +5714,7 @@ fn main() {
         team_sync_in_flight: Arc::new(AtomicBool::new(false)),
         volume_watcher: VolumeWatcher::start(),
         last_volume_poll: now,
+        custom_luts: Arc::new(SharedLutResolver::default()),
         args,
     };
     if let Err(e) = event_loop.run_app(&mut app) {

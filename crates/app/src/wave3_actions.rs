@@ -30,6 +30,7 @@ use mirume_session::{Item as SessionItem, Session};
 use mirume_ui::chrome::{
     AiMaskRequestKind, CameraCardUi, DuplicateGroupUi, DuplicateMemberUi, FilmLutUi, ReferenceLookUi,
 };
+use mirume_video::VideoExportConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenedFileKind {
@@ -220,15 +221,16 @@ pub fn apply_lut_to_recipe(recipe: &mut EditRecipe, slot_idx: usize, name: Strin
     }
 }
 
-/// Loads a user `.cube` file from disk to extract its digest and display title.
-pub fn load_cube_metadata(path: &Path) -> Result<(String, String), String> {
+/// Loads a user `.cube` file from disk, returning `(display_name, digest, Arc<CubeLut>)`.
+pub fn load_cube_lut(path: &Path) -> Result<(String, String, Arc<CubeLut>), String> {
     let cube = CubeLut::load_file(path).map_err(|e| e.to_string())?;
     let name = if cube.title.trim().is_empty() {
         path.file_stem().map_or_else(|| "Custom LUT".to_owned(), |s| s.to_string_lossy().into_owned())
     } else {
-        cube.title
+        cube.title.clone()
     };
-    Ok((name, cube.digest))
+    let digest = cube.digest.clone();
+    Ok((name, digest, Arc::new(cube)))
 }
 
 /// Builds the `FilmLutUi` list from the session's bundled 20 `spektrafilm` LUTs.
@@ -322,6 +324,7 @@ pub fn run_multi_recipe_export_job(
 
     let mut plan_items = Vec::with_capacity(items.len());
     let mut scratch = DecoderScratch::new();
+    let mut raw_worker = mirume_raw::RawWorker::default_sibling().ok();
     for (idx, item) in items.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Err("Export cancelled".into());
@@ -332,10 +335,52 @@ pub fn run_multi_recipe_export_job(
             .flatten()
             .and_then(|r| EditRecipe::from_json_bytes(&r.recipe).ok())
             .unwrap_or_default();
-        let (decoded, _) = scratch
-            .load_preview(fs, &item.path, item.kind, PreviewPurpose::Viewer, u32::MAX, item.orientation)
-            .map_err(|e| format!("decode {}: {e}", item.path.display()))?;
-        let tiles = TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba);
+        let source = match item.kind {
+            MediaKind::Sidecar => continue,
+            MediaKind::Video => ExportSource::VideoFile {
+                path: item.path.clone(),
+                video_config: VideoExportConfig::default(),
+            },
+            MediaKind::Raw => {
+                // Full-resolution 16-bit linear float RAW decode via sandboxed `mirume-raw-worker`
+                // (falling back to in-process `unpack_bytes` or embedded preview for synthetic fixtures).
+                let unpacked = raw_worker
+                    .as_mut()
+                    .and_then(|w| w.unpack_file(fs, &item.path).ok())
+                    .or_else(|| {
+                        use std::io::Read;
+                        let mut f = fs.open(&item.path).ok()?;
+                        let mut bytes = Vec::new();
+                        f.read_to_end(&mut bytes).ok()?;
+                        mirume_raw::unpack_bytes(&bytes).ok()
+                    });
+                match unpacked {
+                    Some(raw_frame) => ExportSource::RawFile {
+                        path: item.path.clone(),
+                        frame: Some(raw_frame),
+                        params: None,
+                    },
+                    None => {
+                        let (decoded, _) = scratch
+                            .load_preview(fs, &item.path, item.kind, PreviewPurpose::Viewer, u32::MAX, item.orientation)
+                            .map_err(|e| format!("decode {}: {e}", item.path.display()))?;
+                        ExportSource::LinearTiles {
+                            tiles: TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba),
+                            orientation: 1,
+                        }
+                    }
+                }
+            }
+            MediaKind::Image => {
+                let (decoded, _) = scratch
+                    .load_preview(fs, &item.path, item.kind, PreviewPurpose::Viewer, u32::MAX, item.orientation)
+                    .map_err(|e| format!("decode {}: {e}", item.path.display()))?;
+                ExportSource::LinearTiles {
+                    tiles: TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba),
+                    orientation: 1,
+                }
+            }
+        };
         let stem = item
             .path
             .file_stem()
@@ -343,7 +388,7 @@ pub fn run_multi_recipe_export_job(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("photo-{}", item.key));
         plan_items.push(ExportPlanItem {
-            source: ExportSource::LinearTiles { tiles, orientation: 1 },
+            source,
             recipe,
             source_path: Some(item.path.clone()),
             source_exif_bytes: None,
