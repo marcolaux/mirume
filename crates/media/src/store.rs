@@ -200,6 +200,23 @@ impl ThumbnailStore {
         Ok(out)
     }
 
+    /// Returns stored `(width, height)` pixel dimensions for every generated thumbnail.
+    pub fn dimensions(&self) -> StoreResult<HashMap<i64, (u32, u32)>> {
+        let conn = lock(&self.writer);
+        let mut st = conn.prepare_cached("SELECT file_id, width, height FROM thumbnail WHERE width > 0 AND height > 0")?;
+        let mut out = HashMap::new();
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let w: i64 = r.get(1)?;
+            let h: i64 = r.get(2)?;
+            if w > 0 && h > 0 {
+                out.insert(id, (w as u32, h as u32));
+            }
+        }
+        Ok(out)
+    }
+
     /// Removes thumbnails for files that are no longer in the library.
     pub fn remove(&self, file_ids: &[i64]) -> StoreResult<usize> {
         if file_ids.is_empty() {

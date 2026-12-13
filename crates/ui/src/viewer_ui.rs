@@ -2932,6 +2932,10 @@ mod tests {
             grid_scroll_fraction: 0.0,
             grid_date_range: None,
             filmstrip_thumbs: thumbs,
+            filmstrip_thumb_sizes: {
+                static EMPTY: std::sync::OnceLock<HashMap<i64, [u32; 2]>> = std::sync::OnceLock::new();
+                EMPTY.get_or_init(HashMap::new)
+            },
             viewer_zoom_pct: Some(100),
             viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
             compare: CompareChoice::Split(0.5),

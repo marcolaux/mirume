@@ -28,23 +28,68 @@ const FOLDER_INDENT_STEP: f32 = 14.0;
 
 /// Renders the resizable macOS sidebar panel on the left edge of the window.
 pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
-    let p = f.palette;
-    egui::Panel::left("sidebar")
-        .resizable(true)
-        .default_size(st.sidebar_width.clamp(180.0, 340.0))
-        .min_size(180.0)
-        .max_size(340.0)
-        .show_separator_line(false)
-        .frame(egui::Frame::new().fill(p.sidebar))
-        .show(ui, |ui| {
-            let panel_rect = ui.max_rect();
-            st.sidebar_width = panel_rect.width().clamp(180.0, 340.0);
-            // Delicate 1 px right hairline matching macOS split view divider.
-            ui.painter()
-                .vline(panel_rect.max.x - 0.5, panel_rect.y_range(), Stroke::new(1.0, p.hairline.gamma_multiply(0.85)));
+    show_animated(ui, st, f, out, 1.0);
+}
 
-            // ── Top 34 pt macOS header band aligned with traffic lights (centerY = 17 pt) ──
-            sidebar_top_header_band(ui, p, f, out);
+/// Renders the left sidebar with a smooth macOS split-view slide animation (`open_t` in `0..=1`).
+/// At `open_t >= 0.999` it behaves as a normal resizable panel; during the glide it clips cleanly
+/// to the animated width while keeping the inner layout at full `st.sidebar_width` (zero reflow).
+pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, open_t: f32) {
+    let p = f.palette;
+    let target_w = st.sidebar_width.clamp(180.0, 340.0);
+    let t = open_t.clamp(0.0, 1.0);
+    if t <= 0.001 {
+        delete_album_confirmation_dialog(ui.ctx(), st, f, out);
+        return;
+    }
+
+    if t >= 0.999 {
+        egui::Panel::left("sidebar")
+            .resizable(true)
+            .default_size(target_w)
+            .min_size(180.0)
+            .max_size(340.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.sidebar))
+            .show(ui, |ui| {
+                let panel_rect = ui.max_rect();
+                st.sidebar_width = panel_rect.width().clamp(180.0, 340.0);
+                show_sidebar_contents(ui, st, f, out, panel_rect);
+            });
+    } else {
+        let ease = t * t * (3.0 - 2.0 * t);
+        let anim_w = (target_w * ease).max(1.0);
+        egui::Panel::left("sidebar-anim")
+            .resizable(false)
+            .exact_size(anim_w)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.sidebar))
+            .show(ui, |ui| {
+                let vis_rect = ui.max_rect();
+                let full_rect = Rect::from_min_max(
+                    Pos2::new(vis_rect.max.x - target_w, vis_rect.min.y),
+                    vis_rect.max,
+                );
+                ui.set_clip_rect(vis_rect.intersect(ui.clip_rect()));
+                ui.scope_builder(UiBuilder::new().max_rect(full_rect), |ui| {
+                    ui.set_clip_rect(vis_rect.intersect(ui.clip_rect()));
+                    show_sidebar_contents(ui, st, f, out, full_rect);
+                });
+            });
+    }
+
+    // Safe delete album confirmation modal (rendered above panels)
+    delete_album_confirmation_dialog(ui.ctx(), st, f, out);
+}
+
+fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, panel_rect: Rect) {
+    let p = f.palette;
+    // Delicate 1 px right hairline matching macOS split view divider.
+    ui.painter()
+        .vline(panel_rect.max.x - 0.5, panel_rect.y_range(), Stroke::new(1.0, p.hairline.gamma_multiply(0.85)));
+
+    // ── Top 34 pt macOS header band aligned with traffic lights (centerY = 17 pt) ──
+    sidebar_top_header_band(ui, p, f, out);
 
             egui::Frame::NONE
                 .inner_margin(Margin { left: 8, right: 9, top: 2, bottom: 8 })
@@ -341,10 +386,6 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                             });
                         });
                 });
-        });
-
-    // Safe delete album confirmation modal (rendered above panels)
-    delete_album_confirmation_dialog(ui.ctx(), st, f, out);
 }
 
 /// Top 34 pt header band inside the sidebar aligned with macOS traffic lights
@@ -1101,6 +1142,7 @@ mod tests {
                 grid_scroll_fraction: 0.0,
                 grid_date_range: None,
                 filmstrip_thumbs: &thumbs,
+                filmstrip_thumb_sizes: &std::collections::HashMap::new(),
                 viewer_zoom_pct: None,
                 viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
                 compare: CompareChoice::Off,

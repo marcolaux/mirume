@@ -213,6 +213,37 @@ impl ViewSlot {
     }
 }
 
+/// Lock-free slot carrying the exact GPU-rendered oriented `(width, height)` of
+/// the active viewer frame (preview, full-res RAW, or video) back to the UI
+/// thread so zoom/pan math and the Navigator overlay match on-screen pixels 1:1.
+#[derive(Clone, Debug, Default)]
+pub struct ImageSizeSlot {
+    packed: Arc<AtomicU64>,
+}
+
+impl ImageSizeSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, size: Option<(u32, u32)>) {
+        let v = match size {
+            Some((w, h)) if w > 0 && h > 0 => (u64::from(w) << 32) | u64::from(h),
+            _ => 0,
+        };
+        self.packed.store(v, Ordering::Release);
+    }
+
+    pub fn get(&self) -> Option<(u32, u32)> {
+        let v = self.packed.load(Ordering::Acquire);
+        if v == 0 {
+            None
+        } else {
+            Some(((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32))
+        }
+    }
+}
+
 /// Main-thread viewer controller.
 pub struct ViewerModel {
     items: Arc<Vec<ViewerItem>>,

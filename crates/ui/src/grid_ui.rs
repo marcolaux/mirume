@@ -700,7 +700,7 @@ pub fn grid_overlay(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
         if clipped_cell.width() < 16.0 || clipped_cell.height() < 16.0 {
             continue;
         }
-        paint_tile_overlay(ui, p, cell, clipped_cell, item);
+        paint_tile_overlay(ui, p, cell, clipped_cell, item, vt.aspect);
     }
 
     // 3. Grid pointer, drag, scroll/zoom, keyboard nav/culling, and context menu
@@ -900,7 +900,14 @@ pub fn empty_collection_state(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut 
 
 // ---- Tile overlays (Swift AssetCell parity) -------------------------------------
 
-fn paint_tile_overlay(ui: &Ui, p: &Palette, cell: Rect, clipped_cell: Rect, item: &SessionItem) {
+fn paint_tile_overlay(
+    ui: &Ui,
+    p: &Palette,
+    cell: Rect,
+    clipped_cell: Rect,
+    item: &SessionItem,
+    thumb_aspect: Option<f32>,
+) {
     // 1. Filename caption cleanly BELOW the image (never a dark scrim over the photo).
     if cell.width() >= 84.0 {
         let caption_strip = Rect::from_min_max(
@@ -928,7 +935,7 @@ fn paint_tile_overlay(ui: &Ui, p: &Palette, cell: Rect, clipped_cell: Rect, item
     }
 
     // 2. Image-hugging badges matching `crates/grid/src/render.rs`'s exact geometry.
-    let img = fitted_image_rect(cell, item);
+    let img = fitted_image_rect(cell, item, thumb_aspect);
     let clipped_img = img.intersect(clipped_cell);
     if clipped_img.width() < 24.0 || clipped_img.height() < 24.0 {
         return;
@@ -940,13 +947,18 @@ fn paint_tile_overlay(ui: &Ui, p: &Palette, cell: Rect, clipped_cell: Rect, item
         painter.rect_filled(img, CornerRadius::same(3), Color32::from_black_alpha(115));
     }
 
-    // Subtle 120 Hz hover brightening over the photograph (zero heavy borders)
+    // Crisp 120 Hz macOS hover ring around the photograph (never fogs the image's blacks)
     let tile_hov_id = ui.make_persistent_id(("grid-tile-hov", item.key));
     let tile_hovered = ui.rect_contains_pointer(clipped_img);
     let tile_hov_t = ui.ctx().animate_bool_with_time(tile_hov_id, tile_hovered, 0.10);
     if tile_hov_t > 0.01 {
-        let lift_alpha = (tile_hov_t * if p.dark { 22.0 } else { 18.0 }).round().clamp(0.0, 255.0) as u8;
-        painter.rect_filled(img, CornerRadius::same(3), Color32::from_white_alpha(lift_alpha));
+        let stroke_alpha = (tile_hov_t * if p.dark { 110.0 } else { 130.0 }).round().clamp(0.0, 255.0) as u8;
+        let stroke_col = if p.dark {
+            Color32::from_white_alpha(stroke_alpha)
+        } else {
+            Color32::from_black_alpha(stroke_alpha)
+        };
+        painter.rect_stroke(img, CornerRadius::same(3), Stroke::new(1.5, stroke_col), StrokeKind::Inside);
     }
 
     if img.width() < 46.0 || img.height() < 34.0 {
@@ -1648,8 +1660,10 @@ fn item_aspect(item: &SessionItem) -> f32 {
 /// The exact image rectangle the GPU grid draws inside `cell` (matching
 /// `crates/grid/src/render.rs`: reserves a clean 22 pt caption strip below
 /// when `cell.width() >= 84.0`, aspect-fits inside `(width, height - caption_h)`).
-fn fitted_image_rect(cell: Rect, item: &SessionItem) -> Rect {
-    let aspect = item_aspect(item);
+fn fitted_image_rect(cell: Rect, item: &SessionItem, thumb_aspect: Option<f32>) -> Rect {
+    let aspect = thumb_aspect
+        .filter(|a| a.is_finite() && *a > 0.05 && *a < 20.0)
+        .unwrap_or_else(|| item_aspect(item));
     let tile_w = cell.width();
     let caption_h = if tile_w >= 84.0 { 22.0 } else { 0.0 };
     let img_h_box = (cell.height() - caption_h).max(16.0);
@@ -1942,10 +1956,11 @@ mod tests {
             DayBand { day: 20_434, count: 9 },
         ];
         let tiles = [
-            VisibleTile { index: 0, rect: [10.0, 32.0, 160.0, 160.0], selected: true },
-            VisibleTile { index: 1, rect: [180.0, 32.0, 160.0, 160.0], selected: false },
+            VisibleTile { index: 0, rect: [10.0, 32.0, 160.0, 160.0], selected: true, aspect: None },
+            VisibleTile { index: 1, rect: [180.0, 32.0, 160.0, 160.0], selected: false, aspect: Some(2.0 / 3.0) },
         ];
         let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
 
         for dark in [true, false] {
             let palette = Palette::new(SystemLook { dark, accent: None });
@@ -1990,6 +2005,7 @@ mod tests {
                 grid_scroll_fraction: 0.35,
                 grid_date_range: Some((20_370, 20_434)),
                 filmstrip_thumbs: &thumbs,
+                filmstrip_thumb_sizes: &thumb_sizes,
                 viewer_zoom_pct: None,
                 viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
                 compare: CompareChoice::Off,

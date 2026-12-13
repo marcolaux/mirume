@@ -377,6 +377,10 @@ pub struct VisibleTile {
     pub index: usize,
     pub rect: [f32; 4],
     pub selected: bool,
+    /// Actual oriented thumbnail aspect (`width / height`) when a thumbnail exists,
+    /// matching `crates/grid/src/render.rs` pixel-for-pixel so hover highlights and
+    /// corner badges always hug portrait and landscape photos accurately.
+    pub aspect: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -601,6 +605,9 @@ pub struct Frame<'a> {
     pub grid_scroll_fraction: f32,
     pub grid_date_range: Option<(i32, i32)>,
     pub filmstrip_thumbs: &'a HashMap<i64, egui::TextureId>,
+    /// Actual decoded `[width, height]` of each thumbnail in `filmstrip_thumbs`
+    /// so the Navigator fits the exact thumbnail aspect without distortion.
+    pub filmstrip_thumb_sizes: &'a HashMap<i64, [u32; 2]>,
     pub viewer_zoom_pct: Option<u32>,
     /// Visible normalized image rect `[x, y, w, h]` (`0..=1`) for the Navigator overlay.
     pub viewer_visible_rect: [f32; 4],

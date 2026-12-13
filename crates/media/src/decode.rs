@@ -140,10 +140,20 @@ impl DecoderScratch {
 
         match container {
             Container::TiffRaw | Container::Raf | Container::Cr3 => {
-                let embedded = preview::extract_raw_preview(&mut file, purpose)?.ok_or(MediaError::NoPreview)?;
-                let orient = orientation_hint.filter(|&o| (1..=8).contains(&o)).unwrap_or(embedded.orientation);
-                let img = self.decode_jpeg_scaled(&embedded.bytes, max_edge, orient)?;
-                Ok((img, embedded.cost))
+                if let Some(embedded) = preview::extract_raw_preview(&mut file, purpose)? {
+                    let orient = orientation_hint.filter(|&o| (1..=8).contains(&o)).unwrap_or(embedded.orientation);
+                    if let Ok(img) = self.decode_jpeg_scaled(&embedded.bytes, max_edge, orient) {
+                        return Ok((img, embedded.cost));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    drop(file);
+                    if let Some(img) = crate::mac::decode_imageio_file(path, max_edge) {
+                        return Ok((img, ReadCost { bytes: 0, reads: 1 }));
+                    }
+                }
+                Err(MediaError::NoPreview)
             }
             Container::Jpeg => {
                 let (bytes, cost) = read_whole_bounded(&mut file, file_len)?;
@@ -237,7 +247,17 @@ impl DecoderScratch {
         #[cfg(not(feature = "turbojpeg"))]
         let decoded = decode_jpeg_zune(jpeg);
 
-        let (w, h, rgba) = decoded.ok_or_else(|| MediaError::DecodeFailed("invalid JPEG".into()))?;
+        let Some((w, h, rgba)) = decoded else {
+            #[cfg(target_os = "macos")]
+            if let Some(img) = crate::mac::decode_heif_bytes(jpeg, max_edge) {
+                if preview::jpeg_orientation(jpeg).is_some() || orientation == 1 {
+                    return Ok(img);
+                }
+                let (rw, rh, rpx) = orient::apply_rgba(img.width, img.height, img.rgba, orientation);
+                return self.resize_fit(rw, rh, rpx, max_edge);
+            }
+            return Err(MediaError::DecodeFailed("invalid JPEG".into()));
+        };
         let (w, h, rgba) = orient::apply_rgba(w, h, rgba, orientation);
         self.resize_fit(w, h, rgba, max_edge)
     }

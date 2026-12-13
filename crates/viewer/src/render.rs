@@ -21,8 +21,8 @@ use mirume_video::{ColorHookParams, GpuVideoFrame, VideoRenderer};
 
 use crate::loader::{LoaderOptions, LoaderStats, PreviewLoader, PreviewProvider, wanted_window};
 use crate::model::{
-    CompareMode, HistogramSlot, MAX_COMPARE_SPLIT, MIN_COMPARE_SPLIT, ViewSlot, ViewerItem, ViewerView,
-    image_rect,
+    CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MIN_COMPARE_SPLIT, ViewSlot, ViewerItem,
+    ViewerView, image_rect,
 };
 use crate::raw_loader::{RawLoader, RawProvider};
 
@@ -52,6 +52,7 @@ pub struct ViewerOptions {
     pub colors: ViewerColors,
     /// Optional pre-created histogram slot shared with the UI thread.
     pub histogram_slot: Option<HistogramSlot>,
+    pub image_size_slot: Option<ImageSizeSlot>,
 }
 
 impl Default for ViewerOptions {
@@ -61,6 +62,7 @@ impl Default for ViewerOptions {
             gpu_cache_slots: 4,
             colors: ViewerColors::default(),
             histogram_slot: None,
+            image_size_slot: None,
         }
     }
 }
@@ -126,6 +128,7 @@ pub struct ViewerRenderer {
     viewport_rect: [f32; 4],
     active_image_rect: Option<[f32; 4]>,
     histogram: HistogramSlot,
+    image_size_slot: ImageSizeSlot,
     histogram_key: Option<(i64, bool, u64)>,
     histogram_computes: u64,
     video: VideoRenderer,
@@ -221,6 +224,7 @@ impl ViewerRenderer {
         let mut video = VideoRenderer::new(device, queue, format);
         video.set_background(options.colors.background);
         let histogram = options.histogram_slot.clone().unwrap_or_default();
+        let image_size_slot = options.image_size_slot.clone().unwrap_or_default();
 
         Self {
             device: device.clone(),
@@ -243,6 +247,7 @@ impl ViewerRenderer {
             viewport_rect: [0.0, 0.0, 1.0, 1.0],
             active_image_rect: None,
             histogram,
+            image_size_slot,
             histogram_key: None,
             histogram_computes: 0,
             video,
@@ -339,6 +344,7 @@ impl ViewerRenderer {
                 rl.set_active(None);
             }
             self.write_uniforms([0.0; 4], vp_w, vp_h, 0.0, 1, bg);
+            self.image_size_slot.set(None);
             self.stats = ViewerFrameStats {
                 active_id: None,
                 ready: false,
@@ -399,6 +405,7 @@ impl ViewerRenderer {
                 if let Some(rl) = &self.raw_loader {
                     rl.set_active(None);
                 }
+                self.image_size_slot.set(Some((vw, vh)));
                 self.stats = ViewerFrameStats {
                     active_id: Some(active_id),
                     ready: true,
@@ -561,6 +568,7 @@ impl ViewerRenderer {
             && !full_raw
             && self.raw_loader.as_ref().is_some_and(|r| r.is_pending(active_id));
         self.pending = (!ready && !self.loader.is_failed(active_id)) || raw_pending;
+        self.image_size_slot.set(image_size);
         self.stats = ViewerFrameStats {
             active_id: Some(active_id),
             ready,

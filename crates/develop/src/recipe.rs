@@ -416,7 +416,11 @@ impl ToneCurve {
         if self.points.len() < 2 {
             return true;
         }
-        self.points.iter().all(|p| (p.x - p.y).abs() < 1e-5)
+        let first = self.points[0];
+        let last = self.points[self.points.len() - 1];
+        first.x.abs() < 1e-5
+            && (last.x - 1.0).abs() < 1e-5
+            && self.points.iter().all(|p| (p.x - p.y).abs() < 1e-5)
     }
 }
 
@@ -827,5 +831,16 @@ mod tests {
 
         let r = h.redo().unwrap();
         assert!((r.exposure.unwrap().exposure - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tone_curve_shifted_endpoints_are_not_identity() {
+        assert!(ToneCurve::default().is_identity());
+        let crushed = ToneCurve { points: vec![CurvePoint { x: 0.2, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }] };
+        assert!(!crushed.is_identity());
+        let clamped_diag = ToneCurve { points: vec![CurvePoint { x: 0.2, y: 0.2 }, CurvePoint { x: 1.0, y: 1.0 }] };
+        assert!(!clamped_diag.is_identity());
+        let clipped_hi = ToneCurve { points: vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 0.85, y: 1.0 }] };
+        assert!(!clipped_hi.is_identity());
     }
 }

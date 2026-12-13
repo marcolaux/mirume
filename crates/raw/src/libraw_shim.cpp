@@ -17,6 +17,7 @@ struct LrUnpackResult {
     void *processor;           // LibRaw* to free with lr_unpack_free
     uint32_t raw_width;
     uint32_t raw_height;
+    uint32_t raw_stride;       // row stride in u16 elements (>= raw_width)
     uint32_t left_margin;
     uint32_t top_margin;
     uint32_t width;
@@ -28,6 +29,7 @@ struct LrUnpackResult {
     float white_level[4];      // per 2x2 sensor quad
     float cam_mul[4];          // as-shot WB multipliers (R, G, B, G2)
     float rgb_cam[3][4];       // LibRaw camera -> sRGB matrix
+    float cam_xyz[3][3];       // LibRaw XYZ (D65) -> camera matrix fallback
     float dng_cm1[3][3];       // DNG ColorMatrix1 (XYZ -> cam) if present
     float dng_cm2[3][3];       // DNG ColorMatrix2 (XYZ -> cam) if present
     uint32_t dng_illum1;       // EXIF LightSource illuminant 1 (0 if absent)
@@ -63,6 +65,10 @@ static bool mat3_nonzero(const float m[4][3]) {
     return false;
 }
 
+struct MirumeLibRaw : LibRaw {
+    void resolve_black() { adjust_bl(); }
+};
+
 LrUnpackResult lr_unpack_buffer(const uint8_t *buf, size_t len) {
     LrUnpackResult r;
     std::memset(&r, 0, sizeof r);
@@ -71,7 +77,7 @@ LrUnpackResult lr_unpack_buffer(const uint8_t *buf, size_t len) {
         return r;
     }
 
-    LibRaw *p = new LibRaw();
+    MirumeLibRaw *p = new MirumeLibRaw();
     int e = p->open_buffer(const_cast<uint8_t *>(buf), len);
     if (e != LIBRAW_SUCCESS) {
         r.error = e;
@@ -85,6 +91,10 @@ LrUnpackResult lr_unpack_buffer(const uint8_t *buf, size_t len) {
         return r;
     }
 
+    // Resolve vendor black levels (including Panasonic RW2 makernote BlackLevel/cblack)
+    // without running dcraw_process().
+    p->resolve_black();
+
     const auto &rd = p->imgdata.rawdata;
     if (!rd.raw_image) {
         // Linear/3-channel DNGs without a Bayer/X-Trans mosaic are not raw_image.
@@ -93,7 +103,7 @@ LrUnpackResult lr_unpack_buffer(const uint8_t *buf, size_t len) {
         return r;
     }
 
-    const auto &sz = rd.sizes;
+    const auto &sz = (rd.sizes.raw_width > 0 && rd.sizes.raw_height > 0) ? rd.sizes : p->imgdata.sizes;
     const auto &id = p->imgdata.idata;
     const auto &col = p->imgdata.color;
 
@@ -101,10 +111,14 @@ LrUnpackResult lr_unpack_buffer(const uint8_t *buf, size_t len) {
     r.processor = p;
     r.raw_width = sz.raw_width;
     r.raw_height = sz.raw_height;
+    uint32_t pitch_u16 = (sz.raw_pitch >= sz.raw_width * 2u && (sz.raw_pitch % 2u) == 0u)
+                             ? (sz.raw_pitch / 2u)
+                             : sz.raw_width;
+    r.raw_stride = pitch_u16;
     r.left_margin = sz.left_margin;
     r.top_margin = sz.top_margin;
-    r.width = sz.width;
-    r.height = sz.height;
+    r.width = sz.width > 0 ? sz.width : sz.raw_width;
+    r.height = sz.height > 0 ? sz.height : sz.raw_height;
     r.orientation = flip_to_exif(sz.flip);
     r.baseline_exposure = col.dng_levels.baseline_exposure;
 
@@ -139,7 +153,9 @@ LrUnpackResult lr_unpack_buffer(const uint8_t *buf, size_t len) {
 
     // Per-2x2 sensor-quad black and white levels.
     const float base_black = static_cast<float>(col.black);
-    const float base_white = col.maximum > 0 ? static_cast<float>(col.maximum) : 65535.0f;
+    float base_white = col.maximum > 0
+                           ? static_cast<float>(col.maximum)
+                           : (col.data_maximum > 0 ? static_cast<float>(col.data_maximum) : 16383.0f);
     for (int ry = 0; ry < 2; ++ry) {
         for (int rx = 0; rx < 2; ++rx) {
             int q = ry * 2 + rx;
@@ -154,6 +170,7 @@ LrUnpackResult lr_unpack_buffer(const uint8_t *buf, size_t len) {
             }
             float wht = (col.linear_max[c4] > 0) ? static_cast<float>(col.linear_max[c4]) : base_white;
             if (wht <= blk) wht = base_white;
+            if (wht <= blk) wht = blk + 16383.0f;
             r.black_level[q] = blk;
             r.white_level[q] = wht;
         }
@@ -171,10 +188,13 @@ LrUnpackResult lr_unpack_buffer(const uint8_t *buf, size_t len) {
         }
     }
 
-    // LibRaw camera -> sRGB matrix.
+    // LibRaw camera -> sRGB matrix + XYZ(D65) -> camera fallback.
     for (int row = 0; row < 3; ++row) {
         for (int c = 0; c < 4; ++c) {
             r.rgb_cam[row][c] = col.rgb_cam[row][c];
+        }
+        for (int c = 0; c < 3; ++c) {
+            r.cam_xyz[row][c] = col.cam_xyz[row][c];
         }
     }
 

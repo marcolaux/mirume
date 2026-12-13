@@ -85,47 +85,86 @@ impl EditDelta {
 
 /// Renders the resizable macOS Inspector panel on the right edge of the window.
 pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    show_animated(ui, st, f, out, 1.0);
+}
+
+/// Renders the right Inspector with a smooth macOS split-view slide animation (`open_t` in `0..=1`).
+/// At `open_t >= 0.999` it behaves as a normal resizable panel; during the glide it clips cleanly
+/// to the animated width while keeping the inner layout at full `st.inspector_width` (zero reflow).
+pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, open_t: f32) {
     let p = f.palette;
     let remembered_w = st.inspector_width.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W);
-    egui::Panel::right("inspector")
-        .resizable(true)
-        .default_size(remembered_w)
-        .min_size(INSPECTOR_MIN_W)
-        .max_size(INSPECTOR_MAX_W)
-        .show_separator_line(false)
-        .frame(egui::Frame::new().fill(p.sidebar))
-        .show(ui, |ui| {
-            let panel_rect = ui.max_rect();
-            st.inspector_width = panel_rect.width().clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W);
-            // Crisp 1 px left hairline matching macOS split view divider.
-            ui.painter().vline(panel_rect.min.x + 0.5, panel_rect.y_range(), Stroke::new(1.0, p.hairline));
+    let t = open_t.clamp(0.0, 1.0);
+    if t <= 0.001 {
+        return;
+    }
 
-            // Top 34 pt borderless macOS header inside Inspector.
-            let header_rect = Rect::from_min_max(
-                Pos2::new(panel_rect.min.x + 1.0, panel_rect.min.y),
-                Pos2::new(panel_rect.max.x, (panel_rect.min.y + HEADER_HEIGHT).min(panel_rect.max.y)),
-            );
-            show_inspector_header(ui, header_rect, st, f, out);
-
-            let content_rect = Rect::from_min_max(
-                Pos2::new(panel_rect.min.x + 1.0, header_rect.max.y),
-                panel_rect.max,
-            );
-
-            ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| match st.inspector_face {
-                InspectorFace::Info => {
-                    egui::Frame::NONE
-                        .inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 0 })
-                        .show(ui, |ui| show_info_face(ui, st, f, out, FOOTER_HEIGHT + 12.0));
-                }
-                InspectorFace::Edit => {
-                    show_edit_face(ui, st, f, out, FOOTER_HEIGHT + 4.0);
-                }
+    if t >= 0.999 {
+        egui::Panel::right("inspector")
+            .resizable(true)
+            .default_size(remembered_w)
+            .min_size(INSPECTOR_MIN_W)
+            .max_size(INSPECTOR_MAX_W)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.sidebar))
+            .show(ui, |ui| {
+                let panel_rect = ui.max_rect();
+                st.inspector_width = panel_rect.width().clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W);
+                show_inspector_contents(ui, st, f, out, panel_rect);
             });
+    } else {
+        let ease = t * t * (3.0 - 2.0 * t);
+        let anim_w = (remembered_w * ease).max(1.0);
+        egui::Panel::right("inspector-anim")
+            .resizable(false)
+            .exact_size(anim_w)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.sidebar))
+            .show(ui, |ui| {
+                let vis_rect = ui.max_rect();
+                let full_rect = Rect::from_min_max(
+                    vis_rect.min,
+                    Pos2::new(vis_rect.min.x + remembered_w, vis_rect.max.y),
+                );
+                ui.set_clip_rect(vis_rect.intersect(ui.clip_rect()));
+                ui.scope_builder(UiBuilder::new().max_rect(full_rect), |ui| {
+                    ui.set_clip_rect(vis_rect.intersect(ui.clip_rect()));
+                    show_inspector_contents(ui, st, f, out, full_rect);
+                });
+            });
+    }
+}
 
-            // Floating icon-only segmented pills pinned at the bottom of the inspector.
-            show_footer_pills(ui, p, panel_rect, st, f);
-        });
+fn show_inspector_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, panel_rect: Rect) {
+    let p = f.palette;
+    // Crisp 1 px left hairline matching macOS split view divider.
+    ui.painter().vline(panel_rect.min.x + 0.5, panel_rect.y_range(), Stroke::new(1.0, p.hairline));
+
+    // Top 34 pt borderless macOS header inside Inspector.
+    let header_rect = Rect::from_min_max(
+        Pos2::new(panel_rect.min.x + 1.0, panel_rect.min.y),
+        Pos2::new(panel_rect.max.x, (panel_rect.min.y + HEADER_HEIGHT).min(panel_rect.max.y)),
+    );
+    show_inspector_header(ui, header_rect, st, f, out);
+
+    let content_rect = Rect::from_min_max(
+        Pos2::new(panel_rect.min.x + 1.0, header_rect.max.y),
+        panel_rect.max,
+    );
+
+    ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| match st.inspector_face {
+        InspectorFace::Info => {
+            egui::Frame::NONE
+                .inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 0 })
+                .show(ui, |ui| show_info_face(ui, st, f, out, FOOTER_HEIGHT + 12.0));
+        }
+        InspectorFace::Edit => {
+            show_edit_face(ui, st, f, out, FOOTER_HEIGHT + 4.0);
+        }
+    });
+
+    // Floating icon-only segmented pills pinned at the bottom of the inspector.
+    show_footer_pills(ui, p, panel_rect, st, f);
 }
 
 // ============================================================================
@@ -1517,14 +1556,19 @@ fn overview_fold_header(ui: &mut Ui, p: &Palette, id_salt: &str, title: &str, op
     }
 }
 
-fn navigator_fitted_rect(inner: Rect, item: &SessionItem) -> Rect {
+fn navigator_fitted_rect(inner: Rect, item: &SessionItem, thumb_size: Option<[u32; 2]>) -> Rect {
     let box_aspect = inner.width() / inner.height().max(1.0);
-    let img_aspect = match item.pixel_size {
-        Some((w, h)) if w > 0 && h > 0 => {
-            let rotated = matches!(item.orientation, Some(5..=8));
-            if rotated { h as f32 / w as f32 } else { w as f32 / h as f32 }
-        }
-        _ => box_aspect,
+    // Prefer the decoded thumbnail's exact aspect ratio (matching Swift `EditNavigator.swift`)
+    // so portrait RAW/DNG thumbnails never stretch horizontally when EXIF dimensions are absent.
+    let img_aspect = match thumb_size {
+        Some([tw, th]) if tw > 0 && th > 0 => tw as f32 / th as f32,
+        _ => match item.pixel_size {
+            Some((w, h)) if w > 0 && h > 0 => {
+                let rotated = matches!(item.orientation, Some(5..=8));
+                if rotated { h as f32 / w as f32 } else { w as f32 / h as f32 }
+            }
+            _ => box_aspect,
+        },
     };
     let (iw, ih) = if img_aspect > box_aspect {
         (inner.width(), (inner.width() / img_aspect.max(0.05)).min(inner.height()))
@@ -1548,7 +1592,8 @@ fn show_navigator_canvas(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), sense);
 
     let inner = rect.shrink(2.0);
-    let image_rect = navigator_fitted_rect(inner, item);
+    let thumb_size = f.filmstrip_thumb_sizes.get(&item.key).copied();
+    let image_rect = navigator_fitted_rect(inner, item, thumb_size);
 
     // Click or drag anywhere inside the Navigator canvas pans the viewer to that normalized point.
     if nav_active
@@ -1596,7 +1641,7 @@ fn show_navigator_canvas(
         .intersect(image_rect);
 
         if zoomed {
-            let dim = Color32::from_black_alpha(115);
+            let dim = Color32::from_black_alpha(120);
             // 4 surrounding dimmed strips outside the visible viewport rect
             let strips = [
                 // Top
@@ -1613,21 +1658,15 @@ fn show_navigator_canvas(
                     painter.rect_filled(strip, CornerRadius::ZERO, dim);
                 }
             }
-            painter.rect_stroke(
-                vis_rect.expand(0.75),
-                CornerRadius::ZERO,
-                Stroke::new(1.0, Color32::from_black_alpha(128)),
-                StrokeKind::Middle,
-            );
-            painter.rect_stroke(vis_rect, CornerRadius::ZERO, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
-        } else {
-            painter.rect_stroke(
-                image_rect,
-                CornerRadius::same(2),
-                Stroke::new(1.0, Color32::from_white_alpha(105)),
-                StrokeKind::Inside,
-            );
         }
+        // Always paint the crisp 1.5 px white viewport frame + dark halo (matching Swift `EditNavigator.swift`)
+        painter.rect_stroke(
+            vis_rect.expand(0.75),
+            CornerRadius::ZERO,
+            Stroke::new(1.0, Color32::from_black_alpha(132)),
+            StrokeKind::Middle,
+        );
+        painter.rect_stroke(vis_rect, CornerRadius::ZERO, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
     }
 
     painter.rect_stroke(rect, radius, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
@@ -3415,14 +3454,19 @@ fn show_tone_curve_editor(
     let mut modified = false;
     let mut committed = false;
 
-    // Double-click deletes an interior control point
+    // Double-click deletes an interior control point, or resets an outer endpoint back to its corner.
     if resp.double_clicked()
         && let Some(pos) = resp.interact_pointer_pos()
         && let Some(idx) = find_nearest(&points, pos)
-        && idx > 0
-        && idx + 1 < points.len()
     {
-        points.remove(idx);
+        let last = points.len() - 1;
+        if idx == 0 {
+            points[0] = CurvePoint { x: 0.0, y: 0.0 };
+        } else if idx == last {
+            points[last] = CurvePoint { x: 1.0, y: 1.0 };
+        } else {
+            points.remove(idx);
+        }
         drag_idx = None;
         modified = true;
         committed = true;
@@ -3433,7 +3477,7 @@ fn show_tone_curve_editor(
             drag_idx = Some(idx);
         } else {
             let (ux, uy) = from_screen(pos);
-            let ux = ux.clamp(0.02, 0.98);
+            let ux = ux.clamp(0.0, 1.0);
             if !points.iter().any(|pt| (pt.x - ux).abs() < 0.015) {
                 let insert_at = points.partition_point(|pt| pt.x < ux);
                 points.insert(insert_at, CurvePoint { x: ux, y: uy });
@@ -3449,10 +3493,14 @@ fn show_tone_curve_editor(
         let (ux, uy) = from_screen(pos);
         let last = points.len() - 1;
         if idx == 0 {
-            points[idx].x = 0.0;
+            // Allow dragging the black point both horizontally (crush blacks) and vertically (lift blacks).
+            let max_x = (points[1].x - 0.02).clamp(0.0, 0.98);
+            points[idx].x = ux.clamp(0.0, max_x);
             points[idx].y = uy;
         } else if idx == last {
-            points[idx].x = 1.0;
+            // Allow dragging the white point both horizontally (boost/clip whites) and vertically (dim whites).
+            let min_x = (points[last - 1].x + 0.02).clamp(0.02, 1.0);
+            points[idx].x = ux.clamp(min_x, 1.0);
             points[idx].y = uy;
         } else {
             let min_x = (points[idx - 1].x + 0.02).min(0.98);
@@ -3467,7 +3515,7 @@ fn show_tone_curve_editor(
         && find_nearest(&points, pos).is_none()
     {
         let (ux, uy) = from_screen(pos);
-        let ux = ux.clamp(0.02, 0.98);
+        let ux = ux.clamp(0.0, 1.0);
         if !points.iter().any(|pt| (pt.x - ux).abs() < 0.015) {
             let insert_at = points.partition_point(|pt| pt.x < ux);
             points.insert(insert_at, CurvePoint { x: ux, y: uy });
@@ -5530,6 +5578,7 @@ mod tests {
             grid_scroll_fraction: 0.0,
             grid_date_range: None,
             filmstrip_thumbs: &filmstrip_thumbs,
+            filmstrip_thumb_sizes: &HashMap::new(),
             viewer_zoom_pct: Some(100),
             viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
             compare: CompareChoice::Off,
@@ -5666,12 +5715,16 @@ mod tests {
     fn navigator_fitted_rect_honors_exif_rotation_and_pinned_footer_heights_are_stable() {
         let box_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(120.0, 90.0));
         let landscape = sample_item(); // 7008 x 4672, orientation 1
-        let r_land = navigator_fitted_rect(box_rect, &landscape);
+        let r_land = navigator_fitted_rect(box_rect, &landscape, None);
         assert!(r_land.width() > r_land.height());
 
         let rotated = sample_second_item(); // 1200 x 800, orientation 6 (90° CW -> portrait 800 x 1200)
-        let r_rot = navigator_fitted_rect(box_rect, &rotated);
+        let r_rot = navigator_fitted_rect(box_rect, &rotated, None);
         assert!(r_rot.height() > r_rot.width());
+
+        // Decoded portrait thumbnail overrides missing/landscape pixel_size (e.g. DNG without EXIF PixelX/Y)
+        let r_thumb = navigator_fitted_rect(box_rect, &landscape, Some([341, 512]));
+        assert!(r_thumb.height() > r_thumb.width());
 
         let mut st = WindowUi::default();
         let h_closed = pinned_footer_height(&st, false);
@@ -5735,6 +5788,7 @@ mod tests {
             grid_scroll_fraction: 0.0,
             grid_date_range: None,
             filmstrip_thumbs: &filmstrip_thumbs,
+            filmstrip_thumb_sizes: &HashMap::new(),
             viewer_zoom_pct: Some(100),
             viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
             compare: CompareChoice::Off,
@@ -5845,6 +5899,7 @@ mod tests {
             grid_scroll_fraction: 0.0,
             grid_date_range: None,
             filmstrip_thumbs: &filmstrip_thumbs,
+            filmstrip_thumb_sizes: &HashMap::new(),
             viewer_zoom_pct: Some(100),
             viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
             compare: CompareChoice::Off,

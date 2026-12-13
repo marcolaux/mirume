@@ -14,8 +14,8 @@ use mirume_grid::{
 };
 use mirume_media::ThumbnailStore;
 use mirume_viewer::{
-    FsPreviewProvider, HistogramSlot, SandboxedRawProvider, ViewSlot as ViewerViewSlot, ViewerLayer, ViewerOptions,
-    ViewerRenderer,
+    FsPreviewProvider, HistogramSlot, ImageSizeSlot, SandboxedRawProvider, ViewSlot as ViewerViewSlot, ViewerLayer,
+    ViewerOptions, ViewerRenderer,
 };
 
 #[repr(u8)]
@@ -48,6 +48,7 @@ pub struct LayerHandle {
     refresh_thumbs: Arc<AtomicBool>,
     split_rects: Arc<Mutex<Option<(PxRect, PxRect)>>>,
     histogram_slot: HistogramSlot,
+    image_size_slot: ImageSizeSlot,
 }
 
 impl LayerHandle {
@@ -57,6 +58,7 @@ impl LayerHandle {
             refresh_thumbs: Arc::new(AtomicBool::new(false)),
             split_rects: Arc::new(Mutex::new(None)),
             histogram_slot: HistogramSlot::new(),
+            image_size_slot: ImageSizeSlot::new(),
         }
     }
 
@@ -87,6 +89,11 @@ impl LayerHandle {
     /// render thread's [`ViewerRenderer`].
     pub fn histogram_slot(&self) -> HistogramSlot {
         self.histogram_slot.clone()
+    }
+
+    /// Exact GPU-rendered oriented `(width, height)` of the active viewer frame.
+    pub fn active_viewer_image_size(&self) -> Option<(u32, u32)> {
+        self.image_size_slot.get()
     }
 }
 
@@ -205,6 +212,7 @@ impl ContentLayer {
         let raw_provider = Arc::new(SandboxedRawProvider::new(init.fs));
         let options = ViewerOptions {
             histogram_slot: Some(self.handle.histogram_slot()),
+            image_size_slot: Some(self.handle.image_size_slot.clone()),
             ..ViewerOptions::default()
         };
         self.viewer = Some(ViewerLayer::new(

@@ -414,7 +414,8 @@ mod libraw_ffi {
     use std::ffi::{c_char, c_int, c_void, CStr};
 
     use crate::color::{
-        cam_to_srgb_from_dng, cam_to_srgb_from_libraw_rgb_cam, lerp_matrix, Mat3,
+        cam_to_srgb_from_dng, cam_to_srgb_from_libraw_rgb_cam, lerp_matrix, normalise_white_balance, Mat3,
+        XYZ_D65_TO_SRGB,
     };
     use crate::meta::{CfaPattern, RawFrame, RawMeta};
 
@@ -426,6 +427,7 @@ mod libraw_ffi {
         processor: *mut c_void,
         raw_width: u32,
         raw_height: u32,
+        raw_stride: u32,
         left_margin: u32,
         top_margin: u32,
         width: u32,
@@ -437,6 +439,7 @@ mod libraw_ffi {
         white_level: [f32; 4],
         cam_mul: [f32; 4],
         rgb_cam: [[f32; 4]; 3],
+        cam_xyz: [[f32; 3]; 3],
         dng_cm1: [[f32; 3]; 3],
         dng_cm2: [[f32; 3]; 3],
         dng_illum1: u32,
@@ -485,8 +488,26 @@ mod libraw_ffi {
             return Err(RawError::Decode(format!("invalid raw dimensions {}x{}", r.raw_width, r.raw_height)));
         }
 
-        // SAFETY: LibRaw allocated `raw_width * raw_height` `u16` elements owned by `r.processor`.
-        let pixels = unsafe { std::slice::from_raw_parts(r.raw_image, px_count) }.to_vec();
+        // Copy sensor mosaic tightly into `raw_width * raw_height` `u16`s, honoring
+        // `raw_stride` (`raw_pitch / 2`) for stride-padded sensors such as Panasonic RW2.
+        let rw = r.raw_width as usize;
+        let rh = r.raw_height as usize;
+        let stride = (r.raw_stride as usize).max(rw);
+        let src_len = stride
+            .checked_mul(rh)
+            .ok_or_else(|| RawError::Decode("raw stride overflow".into()))?;
+        // SAFETY: LibRaw allocated `stride * rh` `u16` elements owned by `r.processor`.
+        let src = unsafe { std::slice::from_raw_parts(r.raw_image, src_len) };
+        let pixels = if stride == rw {
+            src.to_vec()
+        } else {
+            let mut out = Vec::with_capacity(px_count);
+            for row in 0..rh {
+                let start = row * stride;
+                out.extend_from_slice(&src[start..start + rw]);
+            }
+            out
+        };
 
         let cfa = match r.cfa_kind {
             0 => CfaPattern::Bayer(r.bayer),
@@ -563,7 +584,18 @@ mod libraw_ffi {
             };
             return cam_to_srgb_from_dng(cm, None);
         }
-        cam_to_srgb_from_libraw_rgb_cam(r.rgb_cam)
+        let rgb_nonzero = r.rgb_cam.iter().flatten().any(|&v| v.abs() > 1e-6);
+        if rgb_nonzero {
+            return cam_to_srgb_from_libraw_rgb_cam(r.rgb_cam);
+        }
+        let cam_xyz_nonzero = r.cam_xyz.iter().flatten().any(|&v| v.abs() > 1e-6);
+        if cam_xyz_nonzero {
+            let xyz_to_cam = Mat3(f32_mat_to_f64(r.cam_xyz));
+            if let Some(cam_to_xyz) = xyz_to_cam.inverse() {
+                return normalise_white_balance(XYZ_D65_TO_SRGB.mul_mat(cam_to_xyz)).to_f32();
+            }
+        }
+        Mat3::IDENTITY.to_f32()
     }
 }
 

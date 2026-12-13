@@ -267,6 +267,10 @@ fn read_jpeg_span(
         buf
     };
     if !bytes.starts_with(&[0xFF, 0xD8]) {
+        // Some vendor preview tags prepend a small header before JPEG SOI.
+        if let Some(pos) = bytes.windows(3).take(64).position(|w| w == [0xFF, 0xD8, 0xFF]) {
+            return Ok(Some(bytes[pos..].to_vec()));
+        }
         return Ok(None);
     }
     Ok(Some(bytes))
@@ -707,10 +711,22 @@ fn extract_tiff_raw(
                         }
                     }
                 }
-                // Panasonic RW2 JpgFromRaw (tag 0x002E: UNDEFINED blob of JPEG bytes)
-                0x002E if is_rw2 && cnt >= 64 => {
+                // ExifIFD pointer (some RAWs store orientation or preview tags here)
+                0x8769 if cnt == 1 => {
+                    if let Some(off) = single_u32() {
+                        queue.push(u64::from(off));
+                    }
+                }
+                // Panasonic RW2 / Leica RWL JpgFromRaw (tag 0x002E: blob of JPEG bytes)
+                0x002E if cnt >= 64 => {
+                    let elem_size: u64 = match ty {
+                        3 => 2,
+                        4 => 4,
+                        _ => 1,
+                    };
+                    let byte_len = u64::from(cnt).saturating_mul(elem_size);
                     let off = u64::from(endian.u32(val_bytes));
-                    candidates.push(PreviewSpan { offset: off, length: u64::from(cnt), width: None, height: None });
+                    candidates.push(PreviewSpan { offset: off, length: byte_len, width: None, height: None });
                 }
                 _ => {}
             }
@@ -750,7 +766,105 @@ fn extract_tiff_raw(
         }
         remaining.retain(|c| *c != span);
     }
+
+    // Bounded fallback scan for vendor RAWs (such as newer Panasonic RW2 variants)
+    // whose embedded JPEG sits inside the leading 1 MiB header under a private tag.
+    if !grew_prefix && file_len > head.len() as u64 {
+        let target = LARGE_PREFIX_BYTES.min(file_len as usize);
+        head.resize(target, 0);
+        let n = read_prefix(file, head)?;
+        cost.bytes += n as u64;
+        cost.reads += 1;
+        head.truncate(n);
+    }
+    if let Some((off, bytes)) = scan_embedded_jpeg(head, is_rw2) {
+        let span = PreviewSpan { offset: off as u64, length: bytes.len() as u64, width: None, height: None };
+        let orient = orientation.or_else(|| jpeg_orientation(&bytes)).unwrap_or(1);
+        return Ok(Some(EmbeddedJpeg { bytes, orientation: orient, span, cost }));
+    }
     Ok(None)
+}
+
+/// Scans an already-read RAW header prefix for a displayable embedded JPEG
+/// (`FF D8 FF E0/E1/DB ... FF D9`), preferring the largest valid preview.
+fn scan_embedded_jpeg(buf: &[u8], prefer_largest: bool) -> Option<(usize, Vec<u8>)> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 16usize;
+    while i + 4 < buf.len() {
+        if buf[i] == 0xFF
+            && buf[i + 1] == 0xD8
+            && buf[i + 2] == 0xFF
+            && matches!(buf[i + 3], 0xE0 | 0xE1 | 0xDB)
+            && let Some(end) = find_jpeg_eoi(&buf[i..])
+            && end >= 4096
+            && !is_lossless_jpeg(&buf[i..i + end])
+        {
+            let take = match best {
+                None => true,
+                Some((_, prev_len)) => prefer_largest && end > prev_len,
+            };
+            if take {
+                best = Some((i, end));
+            }
+            i += end;
+            continue;
+        }
+        i += 1;
+    }
+    best.map(|(off, len)| (off, buf[off..off + len].to_vec()))
+}
+
+/// Finds the end offset (inclusive of `FF D9`) of a JPEG starting at `bytes[0]`.
+fn find_jpeg_eoi(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut at = 2usize;
+    let mut in_entropy = false;
+    while at + 1 < bytes.len() {
+        if !in_entropy {
+            if bytes[at] != 0xFF {
+                return None;
+            }
+            let m = bytes[at + 1];
+            if m == 0xFF {
+                at += 1;
+                continue;
+            }
+            if m == 0xD9 {
+                return Some(at + 2);
+            }
+            if m == 0xD8 || (0xD0..=0xD7).contains(&m) || m == 0x01 {
+                at += 2;
+                continue;
+            }
+            if at + 4 > bytes.len() {
+                return None;
+            }
+            let len = be16(&bytes[at + 2..at + 4]) as usize;
+            if len < 2 || at + 2 + len > bytes.len() {
+                return None;
+            }
+            at += 2 + len;
+            if m == 0xDA {
+                in_entropy = true;
+            }
+        } else if bytes[at] == 0xFF {
+            let next = bytes[at + 1];
+            if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                at += 2;
+            } else if next == 0xD9 {
+                return Some(at + 2);
+            } else if next == 0xFF {
+                at += 1;
+            } else {
+                in_entropy = false;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    None
 }
 
 /// Checks whether a JPEG bitstream uses lossless SOF3 (used by CR2/DNG RAW data,
@@ -966,5 +1080,52 @@ mod tests {
         ];
         assert_eq!(choose_preview(&c, PreviewPurpose::Grid).unwrap().offset, 1);
         assert_eq!(choose_preview(&c, PreviewPurpose::Viewer).unwrap().offset, 2);
+    }
+
+    #[test]
+    fn rw2_extracts_jpg_from_raw_and_fallback_scan() {
+        // Build a synthetic >4 KiB JPEG so both tag 0x002E and the bounded SOI/EOI scan accept it.
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpg.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        jpg.extend_from_slice(&[0xFF, 0xC0, 0, 17, 8]);
+        jpg.extend_from_slice(&1280u16.to_be_bytes());
+        jpg.extend_from_slice(&1920u16.to_be_bytes());
+        jpg.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        jpg.extend(std::iter::repeat_n(0x42, 5000));
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+
+        // 1) Standard Panasonic RW2 (`IIU\0`) with IFD0 at 0x18 and tag 0x002E (`JpgFromRaw`).
+        let ifd0_at = 24u32;
+        let jpg_at = ifd0_at + 2 + 2 * 12 + 4 + 16;
+        let mut rw2 = Vec::new();
+        rw2.extend_from_slice(b"IIU\0");
+        rw2.extend_from_slice(&ifd0_at.to_le_bytes());
+        rw2.resize(ifd0_at as usize, 0);
+        rw2.extend_from_slice(&2u16.to_le_bytes());
+        write_entry_le(&mut rw2, 0x0112, 3, 1, 6);
+        write_entry_le(&mut rw2, 0x002E, 7, jpg.len() as u32, jpg_at);
+        rw2.extend_from_slice(&0u32.to_le_bytes());
+        rw2.resize(jpg_at as usize, 0);
+        rw2.extend_from_slice(&jpg);
+
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("lumix.rw2");
+        std::fs::write(&p1, &rw2).unwrap();
+        let mut f1 = LocalFs.open(&p1).unwrap();
+        let prev1 = extract_raw_preview(&mut f1, PreviewPurpose::Viewer).unwrap().unwrap();
+        assert_eq!(prev1.bytes, jpg);
+        assert_eq!(prev1.orientation, 6);
+
+        // 2) Vendor RW2 variant without tag 0x002E -> bounded SOI/EOI scan still finds the JPEG.
+        let mut rw2_private = vec![0u8; 64];
+        rw2_private[0..4].copy_from_slice(b"IIU\0");
+        rw2_private[4..8].copy_from_slice(&24u32.to_le_bytes());
+        rw2_private.extend_from_slice(&jpg);
+        let p2 = dir.path().join("lumix_private.rw2");
+        std::fs::write(&p2, &rw2_private).unwrap();
+        let mut f2 = LocalFs.open(&p2).unwrap();
+        let prev2 = extract_raw_preview(&mut f2, PreviewPurpose::Grid).unwrap().unwrap();
+        assert_eq!(prev2.bytes, jpg);
     }
 }

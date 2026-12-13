@@ -34,6 +34,7 @@ pub struct LibrarySnapshot {
     pub style_entries: Vec<StyleEntry>,
     pub sidebar_data: SidebarData,
     pub team_status: TeamStatusUi,
+    pub thumb_sizes: HashMap<i64, (u32, u32)>,
     pub cache_bytes: u64,
     pub last_scan: Option<ScanStats>,
 }
@@ -105,6 +106,7 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
         },
         None => TeamStatusUi::default(),
     };
+    let thumb_sizes = thumbs.dimensions().unwrap_or_default();
     let cache_bytes = thumbs.total_bytes().unwrap_or(0);
 
     LibrarySnapshot {
@@ -116,6 +118,7 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
         style_entries,
         sidebar_data,
         team_status,
+        thumb_sizes,
         cache_bytes,
         last_scan,
     }

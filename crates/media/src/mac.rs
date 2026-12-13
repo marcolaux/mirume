@@ -65,6 +65,52 @@ pub(crate) fn decode_heif_bytes(bytes: &[u8], max_edge: u32) -> Option<DecodedIm
     })
 }
 
+/// Decodes a read-only preview/thumbnail from `path` via macOS `ImageIO`
+/// (`CGImageSource`), honoring EXIF orientation and capping the long edge at
+/// `max_edge`. Used as a fallback for RAW containers (such as newer Panasonic
+/// RW2 variants) when our bounded TIFF walker finds no displayable JPEG.
+pub(crate) fn decode_imageio_file(path: &Path, max_edge: u32) -> Option<DecodedImage> {
+    if max_edge == 0 {
+        return None;
+    }
+    let path_str = path.to_str()?;
+    autoreleasepool(|_| {
+        let ns_path = NSString::from_str(path_str);
+        let url = NSURL::fileURLWithPath(&ns_path);
+        // SAFETY: `NSURL` is toll-free bridged to `CFURL`; `CGImageSource::with_url` opens read-only.
+        let cf_url: &objc2_core_foundation::CFURL =
+            unsafe { &*(std::ptr::from_ref::<NSURL>(&*url).cast::<objc2_core_foundation::CFURL>()) };
+        let source = unsafe { CGImageSource::with_url(cf_url, None) }?;
+        let index = unsafe { source.primary_image_index() };
+
+        let max_px = CFNumber::new_i32(max_edge.min(i32::MAX as u32) as i32);
+        let cf_true = CFBoolean::new(true);
+        let cf_false = CFBoolean::new(false);
+
+        let keys: [&CFString; 5] = unsafe {
+            [
+                kCGImageSourceCreateThumbnailFromImageAlways,
+                kCGImageSourceCreateThumbnailWithTransform,
+                kCGImageSourceThumbnailMaxPixelSize,
+                kCGImageSourceShouldCache,
+                kCGImageSourceShouldCacheImmediately,
+            ]
+        };
+        let values: [&CFType; 5] = [
+            cf_true.as_ref(),
+            cf_true.as_ref(),
+            max_px.as_ref(),
+            cf_false.as_ref(),
+            cf_true.as_ref(),
+        ];
+        let options = CFDictionary::from_slices(&keys, &values);
+
+        // SAFETY: `source` and `options` are valid CF objects.
+        let image = unsafe { source.thumbnail_at_index(index, Some(options.as_opaque())) }?;
+        cgimage_to_rgba8(&image)
+    })
+}
+
 /// Computes the poster frame timestamp for a video of `duration_secs` seconds
 /// (same rule as `VideoThumbnailer.swift`: 10% in, clamped to `[0.5s, 3.0s]`,
 /// never past `duration - 0.05s`).

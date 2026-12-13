@@ -425,6 +425,27 @@ fn apply_exif(exif: &exif::Exif, meta: &mut Metadata) {
     {
         meta.pixel_width = Some(w);
         meta.pixel_height = Some(h);
+    } else if meta.pixel_width.is_none() {
+        // TIFF-based RAWs (DNG, RW2, ARW, NEF) often omit Exif PixelX/YDimension
+        // and carry dimensions in ImageWidth (0x0100) / ImageLength (0x0101).
+        // Pick the largest width/height pair across IFDs to skip small IFD0 thumbnails.
+        let best_w = exif
+            .fields()
+            .filter(|f| f.tag.number() == 0x0100)
+            .filter_map(|f| f.value.get_uint(0))
+            .max();
+        let best_h = exif
+            .fields()
+            .filter(|f| f.tag.number() == 0x0101)
+            .filter_map(|f| f.value.get_uint(0))
+            .max();
+        if let (Some(w), Some(h)) = (best_w, best_h)
+            && w > 0
+            && h > 0
+        {
+            meta.pixel_width = Some(w);
+            meta.pixel_height = Some(h);
+        }
     }
     meta.iso = meta.iso.or_else(|| uint(exif, 0x8827));
     meta.exposure_time_seconds = meta.exposure_time_seconds.or_else(|| rational(exif, 0x829A));

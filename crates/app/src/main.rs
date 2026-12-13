@@ -213,6 +213,7 @@ const FILMSTRIP_THUMB_MAX_EDGE: u32 = 240;
 struct FilmstripThumbCache {
     handles: HashMap<i64, egui::TextureHandle>,
     ids: HashMap<i64, egui::TextureId>,
+    sizes: HashMap<i64, [u32; 2]>,
     order: VecDeque<i64>,
     missing: std::collections::HashSet<i64>,
     scratch: DecoderScratch,
@@ -222,6 +223,7 @@ impl FilmstripThumbCache {
     fn clear(&mut self) {
         self.handles.clear();
         self.ids.clear();
+        self.sizes.clear();
         self.order.clear();
         self.missing.clear();
     }
@@ -273,6 +275,7 @@ impl FilmstripThumbCache {
                         let tid = handle.id();
                         self.handles.insert(key, handle);
                         self.ids.insert(key, tid);
+                        self.sizes.insert(key, [img.width, img.height]);
                         self.order.push_back(key);
                         decoded += 1;
                     } else {
@@ -289,6 +292,7 @@ impl FilmstripThumbCache {
             if let Some(oldest) = self.order.pop_front() {
                 self.handles.remove(&oldest);
                 self.ids.remove(&oldest);
+                self.sizes.remove(&oldest);
             } else {
                 break;
             }
@@ -353,6 +357,8 @@ struct Win {
     filmstrip_thumbs: FilmstripThumbCache,
     /// Pointer of the last rendered GPU histogram `Arc` (detects render-thread updates).
     last_histogram_ptr: usize,
+    /// Last GPU-rendered oriented viewer image size (detects preview -> full RAW upgrades).
+    last_viewer_image_size: Option<(u32, u32)>,
     content_rect_pts: Option<egui::Rect>,
     viewer_rect_pts: Option<egui::Rect>,
     ctx: egui::Context,
@@ -812,14 +818,27 @@ impl Win {
     }
 
     fn viewer_image_px(&self) -> [f32; 2] {
-        self.selected
-            .and_then(|i| self.items.get(i))
-            .and_then(|it| {
-                let (w, h) = it.pixel_size?;
+        // Prefer the exact GPU-rendered oriented texture dimensions from ViewerRenderer
+        // so zoom, pan, and the Navigator viewport rect match on-screen pixels 1:1.
+        if let Some((w, h)) = self.layer.active_viewer_image_size() {
+            return [w as f32, h as f32];
+        }
+        if let Some(it) = self.selected.and_then(|i| self.items.get(i)) {
+            if let Some((w, h)) = it.pixel_size
+                && w > 0
+                && h > 0
+            {
                 let rotated = matches!(it.orientation, Some(5..=8));
-                Some(if rotated { [h as f32, w as f32] } else { [w as f32, h as f32] })
-            })
-            .unwrap_or([1616.0, 1080.0])
+                return if rotated { [h as f32, w as f32] } else { [w as f32, h as f32] };
+            }
+            if let Some(&[tw, th]) = self.filmstrip_thumbs.sizes.get(&it.key)
+                && tw > 0
+                && th > 0
+            {
+                return [tw as f32, th as f32];
+            }
+        }
+        [1616.0, 1080.0]
     }
 
     fn viewer_zoom_pct(&self) -> Option<u32> {
@@ -1184,6 +1203,7 @@ impl App {
                 active_edit: None,
                 filmstrip_thumbs: FilmstripThumbCache::default(),
                 last_histogram_ptr: 0,
+                last_viewer_image_size: None,
                 content_rect_pts: None,
                 viewer_rect_pts: None,
                 ctx,
@@ -1339,10 +1359,16 @@ impl App {
             });
             let sel = win.grid.selection().clone();
             win.grid.visible_tiles(|index, r| {
+                let aspect = win
+                    .items
+                    .get(index as usize)
+                    .and_then(|it| self.snapshot.thumb_sizes.get(&it.key))
+                    .map(|&(tw, th)| tw as f32 / th.max(1) as f32);
                 visible_tiles.push(VisibleTile {
                     index: index as usize,
                     rect: [r.x as f32, r.y as f32, r.w as f32, r.h as f32],
                     selected: sel.contains(index),
+                    aspect,
                 });
             });
             day_bands = win
@@ -1367,6 +1393,7 @@ impl App {
 
         let latest_histogram = win.layer.histogram_slot().latest();
         win.last_histogram_ptr = latest_histogram.as_ref().map_or(0, |h| Arc::as_ptr(h) as usize);
+        win.last_viewer_image_size = win.layer.active_viewer_image_size();
 
         let selected_item = win.selected.and_then(|i| win.items.get(i));
         let selected_exif = win.selected_meta.as_ref().and_then(|m| m.exif.as_ref());
@@ -1438,6 +1465,7 @@ impl App {
             grid_scroll_fraction,
             grid_date_range,
             filmstrip_thumbs: &win.filmstrip_thumbs.ids,
+            filmstrip_thumb_sizes: &win.filmstrip_thumbs.sizes,
             viewer_zoom_pct,
             viewer_visible_rect,
             compare: win.compare,
@@ -3176,6 +3204,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::ThumbnailsUpdated => {
                 self.snapshot.cache_bytes = self.thumbs.total_bytes().unwrap_or(0);
+                self.snapshot.thumb_sizes = self.thumbs.dimensions().unwrap_or_default();
                 for win in self.windows.values_mut() {
                     win.filmstrip_thumbs.reset_missing();
                     win.layer.refresh_thumbnails();
@@ -3232,6 +3261,9 @@ impl ApplicationHandler<UserEvent> for App {
         for win in self.windows.values_mut() {
             let hist_ptr = win.layer.histogram_slot().latest().map_or(0, |h| Arc::as_ptr(&h) as usize);
             if hist_ptr != win.last_histogram_ptr {
+                win.dirty = true;
+            }
+            if win.layer.active_viewer_image_size() != win.last_viewer_image_size {
                 win.dirty = true;
             }
 

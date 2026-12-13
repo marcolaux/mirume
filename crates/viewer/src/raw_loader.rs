@@ -59,7 +59,14 @@ impl RawProvider for SandboxedRawProvider {
         let exe = self.worker_exe.as_ref()?;
         let mut guard = lock(&self.worker);
         let worker = guard.get_or_insert_with(|| RawWorker::new(exe.clone()));
-        worker.unpack_file(&*self.fs, &item.path).ok()
+        match worker.unpack_file(&*self.fs, &item.path) {
+            Ok(frame) => Some(frame),
+            Err(e) => {
+                // Log error kind only (never file or folder names).
+                eprintln!("mirume: raw unpack failed: {e}");
+                None
+            }
+        }
     }
 }
 

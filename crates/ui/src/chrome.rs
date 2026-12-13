@@ -43,14 +43,18 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     let p = f.palette;
     let window_rect = ui.max_rect();
 
-    // Borderless Swift-exact layout:
-    // - Sidebar runs edge-to-edge on the left (owning top-left traffic lights + `+` + toggle).
-    // - Inspector runs edge-to-edge on the right (works even in Focus Mode!).
-    if !st.focus_mode && st.sidebar {
-        sidebar::show(ui, st, &f, &mut out);
+    // Borderless Swift-exact layout with silky 120 Hz slide animations (0% idle CPU):
+    // - Sidebar glides edge-to-edge on the left (owning top-left traffic lights + `+` + toggle).
+    // - Inspector glides edge-to-edge on the right (works even in Focus Mode!).
+    let want_sidebar = !st.focus_mode && st.sidebar;
+    let sidebar_t = ui.ctx().animate_bool_with_time(egui::Id::unique("sidebar-panel-slide"), want_sidebar, 0.20);
+    let inspector_t = ui.ctx().animate_bool_with_time(egui::Id::unique("inspector-panel-slide"), st.inspector, 0.20);
+
+    if sidebar_t > 0.001 {
+        sidebar::show_animated(ui, st, &f, &mut out, sidebar_t);
     }
-    if st.inspector {
-        inspector::show(ui, st, &f, &mut out);
+    if inspector_t > 0.001 {
+        inspector::show_animated(ui, st, &f, &mut out, inspector_t);
     }
 
     let mut progress_anchor_rect = window_rect;
@@ -121,13 +125,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
         }
     });
 
-    // Floating corner chrome buttons when Sidebar / Inspector are closed (Swift parity).
+    // Floating corner chrome buttons cross-fade smoothly when Sidebar / Inspector close (Swift parity).
     if !st.focus_mode {
-        if !st.sidebar {
-            paint_floating_leading_chrome(ui.ctx(), window_rect, viewer_touches_top, &f, &mut out);
+        if sidebar_t < 0.98 {
+            paint_floating_leading_chrome(ui.ctx(), window_rect, viewer_touches_top, 1.0 - sidebar_t, &f, &mut out);
         }
-        if !st.inspector {
-            paint_floating_trailing_chrome(ui.ctx(), window_rect, viewer_touches_top, &f, &mut out);
+        if inspector_t < 0.98 {
+            paint_floating_trailing_chrome(ui.ctx(), window_rect, viewer_touches_top, 1.0 - inspector_t, &f, &mut out);
         }
     }
 
@@ -223,6 +227,7 @@ fn paint_floating_leading_chrome(
     ctx: &egui::Context,
     window_rect: Rect,
     glass: bool,
+    opacity: f32,
     f: &Frame<'_>,
     out: &mut Output,
 ) {
@@ -237,6 +242,7 @@ fn paint_floating_leading_chrome(
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(opacity.clamp(0.0, 1.0));
             let frame = if glass { floating_glass_frame(hover_t) } else { egui::Frame::NONE };
             frame.show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -260,6 +266,7 @@ fn paint_floating_trailing_chrome(
     ctx: &egui::Context,
     window_rect: Rect,
     glass: bool,
+    opacity: f32,
     f: &Frame<'_>,
     out: &mut Output,
 ) {
@@ -276,6 +283,7 @@ fn paint_floating_trailing_chrome(
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(opacity.clamp(0.0, 1.0));
             let frame = if glass { floating_glass_frame(hover_t) } else { egui::Frame::NONE };
             frame.show(ui, |ui| {
                 if widgets::chrome_icon_button(ui, &p, Icon::Inspector, false, &f.tr.t("toolbar-inspector-tip"))
@@ -995,6 +1003,7 @@ mod tests {
             grid_scroll_fraction: 0.0,
             grid_date_range: None,
             filmstrip_thumbs: &thumbs,
+            filmstrip_thumb_sizes: &std::collections::HashMap::new(),
             viewer_zoom_pct: None,
             viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
             compare: CompareChoice::Off,

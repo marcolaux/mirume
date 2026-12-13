@@ -12,7 +12,7 @@ pub use loader::{
     PreviewProvider,
 };
 pub use model::{
-    CompareMode, HistogramSlot, MAX_COMPARE_SPLIT, MAX_ZOOM, MIN_COMPARE_SPLIT, MIN_ZOOM,
+    CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MAX_ZOOM, MIN_COMPARE_SPLIT, MIN_ZOOM,
     ViewSlot, ViewerBackground, ViewerItem, ViewerModel, ViewerView, ZoomMode, clamp_pan,
     fit_scale, image_rect,
 };
