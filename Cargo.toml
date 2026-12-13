@@ -17,7 +17,9 @@ mirume-core = { path = "crates/core" }
 mirume-fsio = { path = "crates/fsio" }
 mirume-db = { path = "crates/db" }
 mirume-gpu = { path = "crates/gpu" }
+mirume-grid = { path = "crates/grid" }
 mirume-ingest = { path = "crates/ingest" }
+mirume-media = { path = "crates/media" }
 mirume-session = { path = "crates/session" }
 mirume-ui = { path = "crates/ui" }
 

@@ -5,9 +5,11 @@ spikes and the toolkit comparison are done. **Milestone 0 is built and
 committed** (`ad24055`): the Cargo workspace, CI, the read-only test, the
 command registry and headless runner, and the egui shell with the photo on its
 own render thread. It waits for the owner's Mac-feel go/no-go (the checklist
-is below). **Milestone 1's engine is halfway built and committed**
-(`2780131`, `de6f82a`): fast listing, metadata, the library database and the
-300,000-thumbnail grid crate. **LightCraft is judged**
+is below). **Milestone 1's engine is built and committed**
+(`2780131`, `de6f82a`, `c80cdb9`, plus `media` & `viewer`): fast listing,
+metadata, the library database, thumbnail extraction (`thumbs.sqlite`), the
+300,000-thumbnail grid crate, and the `Rgba16Float` embedded-preview viewer.
+**LightCraft is judged**
 (`docs/rust-research/10-lightcraft.md`): vendor named parts, do not depend on
 it. That is the owner's call.
 
@@ -278,15 +280,20 @@ library in memory).
 | `fsio` | macOS fast listing with `getattrlistbulk` (`mac.rs`; baseline keys only, checked against `std::fs` in a test, NFD names included). `volume::probe`: volume UUID (uppercase, as Swift stores it) or `mount:<path>`, local or network, file-system type. `WriteGate::create_allowed_root` for the library's own folder. Windows and Linux still list with `std::fs`. |
 | `ingest` | **Pass A** (`pass_a.rs`): parallel breadth-first listing, NFC `/` paths, skips hidden entries, symlinks, package bundles and excluded folders; counts unreadable folders. **Pass B** (`meta.rs`): a bounded-read container walker — JPEG APP1 and SOF, TIFF RAWs (Panasonic and Olympus magic fixed up), RAF's embedded JPEG, CR3's CMT boxes, HEIF through kamadak-exif, QuickTime/MP4 `moov` by seeking box headers — with kamadak-exif for the EXIF. Reads 256 KiB, then 1 MiB only if the EXIF did not fit. **Scheduler** (`scheduler.rs`): one queue per volume, sized by `Volume::read_budget` (cores locally, 16 on a NAS), priorities and cancel tokens. `fixtures.rs` builds synthetic JPEG/TIFF/QuickTime headers byte by byte. `examples/make_tree.rs` writes a synthetic benchmark tree (only inside `build/`). |
 | `db` | rusqlite 0.44 (bundled). Writer behind a mutex, four WAL reader connections; the update hook's rows are published to subscribers only after `COMMIT` succeeds. Schema `rust.v1.browse` mirrors the Swift library after `v13.integer-keys` column for column (`volume`, `root`, `file`, `file_metadata`), plus `rust_file_on_grid_order` (modification date, name, key; a test checks the plan has no sort step). Refuses a path the gate does not allow, a network volume, a Swift library (`grdb_migrations`; upgrading is M3) and a library with an unknown migration (newer build). |
-| `session` | The coordinator: a scan lists each root, diffs against the library (`known_files`), writes new and changed files in 2,048-row transactions, marks missing files (only after a complete listing), then runs Pass B on the volume's queue for new, changed and never-read files. Items come from the library's grid rows. A root inside another stays its own root (the outer listing skips it, nothing is deleted). A folder that holds the library, or lies inside its folder, is refused. |
-| `cli` | `run --library <file>` (else in memory) and `scan <folder>… [--library] [--repeat N]`, which prints counts and timings only, so it can run against confidential folders. The library's folder is the only one the gate allows. |
-| `cli/tests/read_only.rs` | Now runs the full session twice: library in memory and library on disk beside the fixture. The fixture files carry real headers (EXIF JPEG and RAWs, a clip with `moov` at the end), so Pass B reads deep into them; the test asserts every item's metadata was read and the rescan read none. |
+| `media` | Bounded embedded-preview locator (`preview.rs`: TIFF-based RAWs including ARW/CR2/NEF/DNG/RW2/ORF/PEF, Fujifilm RAF, Canon CR3 `PRVW` + JPEG track; medium preview for grid, largest for viewer), EXIF orientation (`orient.rs`, 1–8), SIMD downscaling & JPEG encoding (`decode.rs`, `zune-jpeg` + `image` default, optional `turbojpeg` DCT scale/encode), macOS `ImageIO` in-memory HEIF decode & `AVAssetImageGenerator` video poster frames (`mac.rs`), `ThumbnailStore` (`store.rs`, `thumbs.sqlite` WAL gated by `WriteGate` and readable by `mirume-grid::SqliteThumbnails`), and `VolumeQueue`-scheduled batch generation (`pipeline.rs`). |
+| `viewer` | Pure `ViewerModel` (`model.rs`: aspect-fit, cursor-anchored zoom, clamped pan, neighbour stepping, `ViewSlot`), `PreviewLoader` (`loader.rs`: directional neighbour prefetch + bounded RAM LRU + `settled` counter), and `ViewerRenderer` / `ViewerLayer` (`render.rs`, `viewer.wgsl`: `mirume_gpu::Layer` rendering `Rgba8UnormSrgb` previews onto the `Rgba16Float` surface with a 4-slot GPU cache and 0 idle frames). |
+| `session` | The coordinator: a scan lists each root, diffs against the library (`known_files`), writes new and changed files in 2,048-row transactions, marks missing files (only after a complete listing), then runs Pass B on the volume's queue for new, changed and never-read files. `library.thumbnails` runs scheduled thumbnail generation into `thumbs.sqlite` (skipping unchanged files). Items come from the library's grid rows. A root inside another stays its own root (the outer listing skips it, nothing is deleted). A folder that holds the library, or lies inside its folder, is refused. |
+| `cli` | `run --library <file>` (else in memory; opens `thumbs.sqlite` beside `library.sqlite`) and `scan <folder>… [--library] [--repeat N]`, which prints counts and timings only, so it can run against confidential folders. The library's folder is the only one the gate allows. |
+| `cli/tests/read_only.rs` | Runs the full session twice: library in memory and library + `thumbs.sqlite` on disk beside the fixture. Fixture JPEG and RAWs carry real EXIF + decodable embedded JPEG previews (including the 12 MB DNG); asserts Pass B reads all metadata, `library.thumbnails` generates all 4 thumbnails using bounded reads (<2 MB total), skips unchanged files on rerun, produces blobs readable by `mirume-grid::SqliteThumbnails`, and leaves every source file byte-identical with unchanged mtime and ctime. |
 
-**Checked here:** tests and clippy clean for `core`, `fsio`, `ingest`, `db`,
-`session`, `cli`; the app builds. Cross-checking from the Mac now stops at the
-bundled SQLite's C build for Windows and Linux (it needs those platforms'
-C toolchains); `fsio` and `ingest` check clean for both. CI builds natively on
-each platform, so it covers this once pushed.
+**Checked here:** all 90 workspace tests pass (`--locked`), including `media`
+(11 unit tests), `viewer` (6 unit + 1 headless `Rgba16Float` GPU test), `grid`
+(37 unit + 2 GPU), and `cli/tests/read_only.rs`; `media`, `viewer`, and `grid`
+also pass under `--features turbojpeg`; `cargo clippy --workspace --all-targets
+--locked -- -D warnings` is clean on both feature sets. Windows
+(`x86_64-pc-windows-msvc`) and Linux (`x86_64-unknown-linux-gnu`) type-check
+clean across `media`, `viewer`, `grid`, `session`, and `cli` (stubbing bundled
+SQLite's C build); native CI builds verify linking once pushed.
 
 ### Decisions taken in M1 (reversible; say if you disagree)
 
@@ -326,12 +333,10 @@ way, so more runs are needed before tuning it.
   (0.45 s for 8,072 files cold). It needs the folder the owner names; then
   `sandbox-exec -p '(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "<repo>/build/m1-nas"))' build/target/release/mirume-cli scan <folder> --library build/m1-nas/library.sqlite`
   (numbers only). Not run in this session because no folder was named.
-- **`media`:** thumbnails from embedded previews into a thumbnail SQLite file
-  the grid's `ThumbnailSource` reads. Not started.
-- **`viewer`:** the embedded preview on the float surface. Not started.
-- **The app** still opens an in-memory library; a library file under
-  Application Support, the grid in the window and a scan off the main thread
-  with progress are the integration step.
+- **The app** still opens an in-memory library; a library file + `thumbs.sqlite`
+  under Application Support, `GridLayer` + `ViewerLayer` in the window and a
+  scan + thumbnail pass off the main thread with progress are the integration
+  step.
 - **Pass B tuning:** the 5–10 s spread; read priority for what is on screen.
 - **Windows and Linux listing fast paths** (M5).
 
@@ -480,26 +485,18 @@ Run commands are in each spike's README.
    compiler, so CI is what verifies those builds).
 
 ### Ready to build next (finish M1)
-5. **`crates/media` (thumbnail extraction & store):** extract thumbnails from
-   embedded RAW previews, JPEGs/HEIFs and video frames into a second SQLite
-   file (`thumbs.sqlite`, matching `mirume_grid::SqliteThumbnails`:
-   `thumbnail(file_id INTEGER PRIMARY KEY, data BLOB NOT NULL)`), gated by
-   `WriteGate` and fed by the per-volume scheduler. Extend `cli/tests/read_only.rs`
-   to run thumbnail generation against the fixture and verify originals stay
-   byte-identical.
-6. **`crates/viewer` (embedded preview on the float surface):** implement
-   `mirume_gpu::Layer` to display an item's embedded preview (or JPEG) on the
-   `Rgba16Float` surface with aspect fit/zoom and neighbouring-image prefetch.
-   Pass bar: first preview ≤100 ms after a key press.
-7. **App integration (`crates/app`, `crates/ui`, `crates/session`):**
+5. **App integration (`crates/app`, `crates/ui`, `crates/session`):**
    - Persist `library.sqlite` and `thumbs.sqlite` under Application Support
      (only allowed root in `WriteGate`).
    - Run scans and thumbnail generation off the main thread with progress and
      live updates via `db`'s post-commit change feed.
    - Embed `GridLayer` (plus date header text labels / badges in egui over
      `GridModel`'s header rects) and `ViewerLayer` in the window.
-   - Enable `mirume-grid/turbojpeg` in macOS release builds (keeps jump fill
-     ≤17 ms; keep `zune` default for zero-dep CI).
+   - Enable `mirume-grid/turbojpeg` and `mirume-media/turbojpeg` in macOS
+     release builds (keeps jump fill ≤17 ms and speeds preview/thumbnail decode;
+     keep `zune` default for zero-dep CI).
+6. **Mains-power 120 Hz grid rerun (optional check):** rerun `crates/grid` vs
+   `spikes/grid` light-scroll pacing on mains power with Low Power Mode off.
 
 ### Later / conditional
 8. **Frame pacing under load:** try wgpu 31 with a patched egui-wgpu, and

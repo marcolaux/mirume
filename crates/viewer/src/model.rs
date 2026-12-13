@@ -1,0 +1,370 @@
+//! Pure viewer state (no GPU): active item, neighbour list, fit/zoom/pan
+//! geometry, and immutable [`ViewerView`] publishing into a [`ViewSlot`].
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use mirume_core::MediaKind;
+
+/// Minimum and maximum custom zoom factor (image pixel per physical display pixel).
+pub const MIN_ZOOM: f32 = 0.05;
+pub const MAX_ZOOM: f32 = 16.0;
+
+/// One item the viewer can display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewerItem {
+    /// The library's `file.key`.
+    pub id: i64,
+    pub path: PathBuf,
+    pub kind: MediaKind,
+    pub orientation: Option<u16>,
+}
+
+/// How the image is positioned inside the viewer viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ZoomMode {
+    /// Fit the entire image inside the viewport, preserving aspect ratio.
+    #[default]
+    Fit,
+    /// Explicit scale (`1.0` = 1:1 physical pixels) and pan offset from the
+    /// viewport centre in physical pixels.
+    Custom { scale: f32, pan: [f32; 2] },
+}
+
+/// Computes the fit scale (`display_px / image_px`) that inscribes
+/// `(img_w, img_h)` inside `(vp_w, vp_h)`.
+pub fn fit_scale(img_w: f32, img_h: f32, vp_w: f32, vp_h: f32) -> f32 {
+    if img_w <= 0.0 || img_h <= 0.0 || vp_w <= 0.0 || vp_h <= 0.0 {
+        return 1.0;
+    }
+    (vp_w / img_w).min(vp_h / img_h)
+}
+
+/// Clamps `pan` so the scaled image never drifts past the viewport edges
+/// (when an axis fits inside the viewport, it stays centred at `0.0`).
+pub fn clamp_pan(pan: [f32; 2], scale: f32, img_w: f32, img_h: f32, vp_w: f32, vp_h: f32) -> [f32; 2] {
+    let max_x = ((img_w * scale - vp_w) * 0.5).max(0.0);
+    let max_y = ((img_h * scale - vp_h) * 0.5).max(0.0);
+    [pan[0].clamp(-max_x, max_x), pan[1].clamp(-max_y, max_y)]
+}
+
+/// Destination rectangle `[x, y, w, h]` in physical viewport pixels for an image
+/// of `(img_w, img_h)` under `zoom`.
+pub fn image_rect(img_w: f32, img_h: f32, vp_w: f32, vp_h: f32, zoom: ZoomMode) -> [f32; 4] {
+    let (scale, pan) = match zoom {
+        ZoomMode::Fit => (fit_scale(img_w, img_h, vp_w, vp_h), [0.0, 0.0]),
+        ZoomMode::Custom { scale, pan } => {
+            let s = scale.clamp(MIN_ZOOM, MAX_ZOOM);
+            (s, clamp_pan(pan, s, img_w, img_h, vp_w, vp_h))
+        }
+    };
+    let w = img_w * scale;
+    let h = img_h * scale;
+    let x = (vp_w - w) * 0.5 + pan[0];
+    let y = (vp_h - h) * 0.5 + pan[1];
+    [x, y, w, h]
+}
+
+/// Immutable snapshot handed from the UI thread to the render thread.
+#[derive(Clone, Debug)]
+pub struct ViewerView {
+    pub items: Arc<Vec<ViewerItem>>,
+    pub current: Option<usize>,
+    pub zoom: ZoomMode,
+    /// `+1` when stepping forward, `-1` when stepping backward.
+    pub direction: i8,
+    pub serial: u64,
+}
+
+impl ViewerView {
+    pub fn current_item(&self) -> Option<&ViewerItem> {
+        self.current.and_then(|i| self.items.get(i))
+    }
+}
+
+/// Shared single-slot handoff from the input thread to the render thread.
+#[derive(Clone, Default)]
+pub struct ViewSlot {
+    inner: Arc<SlotInner>,
+}
+
+#[derive(Default)]
+struct SlotInner {
+    serial: AtomicU64,
+    view: Mutex<Option<Arc<ViewerView>>>,
+}
+
+impl ViewSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn publish(&self, view: Arc<ViewerView>) {
+        let serial = view.serial;
+        *self.inner.view.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+        self.inner.serial.store(serial, Ordering::Release);
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.inner.serial.load(Ordering::Acquire)
+    }
+
+    pub fn latest(&self) -> Option<Arc<ViewerView>> {
+        self.inner.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Main-thread viewer controller.
+pub struct ViewerModel {
+    items: Arc<Vec<ViewerItem>>,
+    current: Option<usize>,
+    zoom: ZoomMode,
+    direction: i8,
+    serial: u64,
+    dirty: bool,
+    slot: ViewSlot,
+}
+
+impl Default for ViewerModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewerModel {
+    pub fn new() -> Self {
+        Self {
+            items: Arc::new(Vec::new()),
+            current: None,
+            zoom: ZoomMode::Fit,
+            direction: 1,
+            serial: 0,
+            dirty: true,
+            slot: ViewSlot::new(),
+        }
+    }
+
+    pub fn view_slot(&self) -> ViewSlot {
+        self.slot.clone()
+    }
+
+    /// Replaces the item list, preserving the currently shown item by id if present.
+    pub fn set_items(&mut self, items: Arc<Vec<ViewerItem>>) {
+        let prev_id = self.current_item().map(|i| i.id);
+        self.items = items;
+        self.current = prev_id.and_then(|id| self.items.iter().position(|i| i.id == id));
+        self.dirty = true;
+    }
+
+    pub fn items(&self) -> &Arc<Vec<ViewerItem>> {
+        &self.items
+    }
+
+    pub fn current(&self) -> Option<usize> {
+        self.current
+    }
+
+    pub fn current_item(&self) -> Option<&ViewerItem> {
+        self.current.and_then(|i| self.items.get(i))
+    }
+
+    pub fn zoom(&self) -> ZoomMode {
+        self.zoom
+    }
+
+    /// Opens item `index` (resets zoom to Fit when switching to a different item).
+    pub fn set_current(&mut self, index: Option<usize>) -> bool {
+        let next = index.filter(|&i| i < self.items.len());
+        if next == self.current {
+            return false;
+        }
+        if let (Some(prev), Some(n)) = (self.current, next) {
+            self.direction = if n >= prev { 1 } else { -1 };
+        }
+        self.current = next;
+        self.zoom = ZoomMode::Fit;
+        self.dirty = true;
+        true
+    }
+
+    /// Steps forward (`+1`) or backward (`-1`) through the item list.
+    pub fn step(&mut self, delta: isize) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let last = self.items.len() as isize - 1;
+        let target = match self.current {
+            None if delta >= 0 => 0,
+            None => last,
+            Some(i) => (i as isize + delta).clamp(0, last),
+        };
+        if delta != 0 {
+            self.direction = if delta > 0 { 1 } else { -1 };
+        }
+        self.set_current(Some(target as usize))
+    }
+
+    pub fn set_fit(&mut self) {
+        if self.zoom != ZoomMode::Fit {
+            self.zoom = ZoomMode::Fit;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_actual(&mut self, scale: f32) {
+        let scale = scale.clamp(MIN_ZOOM, MAX_ZOOM);
+        let next = ZoomMode::Custom { scale, pan: [0.0, 0.0] };
+        if self.zoom != next {
+            self.zoom = next;
+            self.dirty = true;
+        }
+    }
+
+    /// Zooms by `factor` keeping the image point under `anchor_px` stationary.
+    pub fn zoom_by(&mut self, factor: f32, anchor_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let fit = fit_scale(img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
+        let (cur_scale, cur_pan) = match self.zoom {
+            ZoomMode::Fit => (fit, [0.0, 0.0]),
+            ZoomMode::Custom { scale, pan } => (scale, pan),
+        };
+        let next_scale = (cur_scale * factor).clamp(MIN_ZOOM.min(fit), MAX_ZOOM);
+        // Snap back to Fit when zooming out to or below fit scale.
+        if next_scale <= fit * 1.001 && factor < 1.0 {
+            self.set_fit();
+            return;
+        }
+        let ratio = next_scale / cur_scale.max(1e-6);
+        let rel_x = anchor_px[0] - viewport_px[0] * 0.5;
+        let rel_y = anchor_px[1] - viewport_px[1] * 0.5;
+        let pan = [
+            rel_x - (rel_x - cur_pan[0]) * ratio,
+            rel_y - (rel_y - cur_pan[1]) * ratio,
+        ];
+        let clamped = clamp_pan(pan, next_scale, img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
+        self.zoom = ZoomMode::Custom { scale: next_scale, pan: clamped };
+        self.dirty = true;
+    }
+
+    /// Pans the zoomed image by `delta_px` (in physical pixels).
+    pub fn pan_by(&mut self, delta_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
+        let ZoomMode::Custom { scale, pan } = self.zoom else { return };
+        let next_pan = clamp_pan(
+            [pan[0] + delta_px[0], pan[1] + delta_px[1]],
+            scale,
+            img_px[0],
+            img_px[1],
+            viewport_px[0],
+            viewport_px[1],
+        );
+        if next_pan != pan {
+            self.zoom = ZoomMode::Custom { scale, pan: next_pan };
+            self.dirty = true;
+        }
+    }
+
+    /// Toggles between Fit and 100% (1:1) centred around `anchor_px`.
+    pub fn toggle_fit_or_actual(&mut self, anchor_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
+        match self.zoom {
+            ZoomMode::Fit => {
+                let fit = fit_scale(img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
+                let target = 1.0f32.max(fit * 2.0).min(MAX_ZOOM);
+                self.zoom_by(target / fit.max(1e-6), anchor_px, viewport_px, img_px);
+            }
+            ZoomMode::Custom { .. } => self.set_fit(),
+        }
+    }
+
+    /// Publishes the latest snapshot to the render thread if anything changed.
+    pub fn publish(&mut self) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        self.dirty = false;
+        self.serial += 1;
+        self.slot.publish(Arc::new(ViewerView {
+            items: Arc::clone(&self.items),
+            current: self.current,
+            zoom: self.zoom,
+            direction: self.direction,
+            serial: self.serial,
+        }));
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items(n: i64) -> Arc<Vec<ViewerItem>> {
+        Arc::new(
+            (0..n)
+                .map(|id| ViewerItem {
+                    id,
+                    path: PathBuf::from(format!("{id}.jpg")),
+                    kind: MediaKind::Image,
+                    orientation: None,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn fit_rect_preserves_aspect_and_centres() {
+        // Landscape 3:2 image inside 1000×800 viewport -> 1000×666.67 centred vertically.
+        let r = image_rect(3000.0, 2000.0, 1000.0, 800.0, ZoomMode::Fit);
+        assert!((r[0] - 0.0).abs() < 1e-3);
+        assert!((r[2] - 1000.0).abs() < 1e-3);
+        assert!((r[3] - 666.6667).abs() < 1e-2);
+        assert!((r[1] - (800.0 - r[3]) * 0.5).abs() < 1e-3);
+
+        // Portrait 2:3 image inside 1000×800 viewport -> 533.33×800 centred horizontally.
+        let r = image_rect(2000.0, 3000.0, 1000.0, 800.0, ZoomMode::Fit);
+        assert!((r[1] - 0.0).abs() < 1e-3);
+        assert!((r[3] - 800.0).abs() < 1e-3);
+        assert!((r[2] - 533.3333).abs() < 1e-2);
+        assert!((r[0] - (1000.0 - r[2]) * 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn zoom_keeps_anchor_stationary_and_clamps_pan() {
+        let mut m = ViewerModel::new();
+        m.set_items(items(3));
+        m.set_current(Some(0));
+        let vp = [1000.0, 800.0];
+        let img = [3000.0, 2000.0];
+        let anchor = [750.0, 400.0];
+        let before = image_rect(img[0], img[1], vp[0], vp[1], m.zoom());
+        let uv_before = [(anchor[0] - before[0]) / before[2], (anchor[1] - before[1]) / before[3]];
+
+        m.zoom_by(3.0, anchor, vp, img);
+        let after = image_rect(img[0], img[1], vp[0], vp[1], m.zoom());
+        let uv_after = [(anchor[0] - after[0]) / after[2], (anchor[1] - after[1]) / after[3]];
+        assert!((uv_before[0] - uv_after[0]).abs() < 1e-3);
+        assert!((uv_before[1] - uv_after[1]).abs() < 1e-3);
+
+        // Extreme pan clamps to image edges.
+        m.pan_by([100_000.0, -100_000.0], vp, img);
+        let clamped = image_rect(img[0], img[1], vp[0], vp[1], m.zoom());
+        assert!(clamped[0] <= 0.5 && clamped[1] + clamped[3] >= vp[1] - 0.5);
+    }
+
+    #[test]
+    fn stepping_tracks_direction_and_resets_zoom() {
+        let mut m = ViewerModel::new();
+        m.set_items(items(5));
+        assert!(m.set_current(Some(2)));
+        m.set_actual(1.0);
+        assert!(m.step(-1));
+        assert_eq!(m.current(), Some(1));
+        assert_eq!(m.zoom(), ZoomMode::Fit);
+        assert!(m.publish());
+        let v = m.view_slot().latest().unwrap();
+        assert_eq!(v.direction, -1);
+        assert_eq!(v.current_item().unwrap().id, 1);
+    }
+}

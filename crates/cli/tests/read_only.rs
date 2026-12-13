@@ -24,6 +24,7 @@ library.status
 library.add-folder "{root}"
 library.add-folder "{sub}"
 library.scan
+library.thumbnails
 select.first
 select.next
 select.next
@@ -34,6 +35,7 @@ select.previous
 view.open-selected
 library.status
 library.scan
+library.thumbnails
 library.remove-folder "{root}"
 library.add-folder "{sub}"
 library.scan
@@ -129,17 +131,83 @@ fn bytes(seed: u32, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Real headers where Pass B looks (EXIF in the JPEG and the RAWs, `moov`
-/// at the end of the clip), so the session reads deep into the files; random
-/// bytes elsewhere.
+/// Encodes a real synthetic JPEG image (128×96) and optionally injects an EXIF
+/// APP1 segment after SOI so both Pass B metadata and thumbnail decoding work.
+fn real_jpeg(seed: u8, exif_tiff: Option<&[u8]>) -> Vec<u8> {
+    let (w, h) = (128u32, 96u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgba.extend_from_slice(&[
+                seed.wrapping_add((x * 2) as u8),
+                seed.wrapping_add((y * 2) as u8),
+                120,
+                255,
+            ]);
+        }
+    }
+    let jpg = mirume_media::DecoderScratch::new()
+        .encode_jpeg(&mirume_media::DecodedImage { width: w, height: h, rgba }, 80)
+        .unwrap();
+    let Some(tiff) = exif_tiff else { return jpg };
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    out.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+    out.extend_from_slice(b"Exif\0\0");
+    out.extend_from_slice(tiff);
+    out.extend_from_slice(&jpg[2..]);
+    out
+}
+
+/// Builds a TIFF-based RAW with EXIF (for Pass B) AND an embedded JPEG preview
+/// in IFD1 (for `mirume-media` bounded preview extraction).
+fn raw_with_preview(date: &str, make: &str, model: &str, magic: &[u8; 4], seed: u8) -> Vec<u8> {
+    use mirume_ingest::fixtures::{self, Val};
+    let preview = real_jpeg(seed, None);
+    // Start with standard EXIF TIFF (IFD0 + ExifIFD), then patch IFD0's next_ifd
+    // to point at an appended IFD1 holding JPEGInterchangeFormat/Length.
+    let mut t = fixtures::tiff(
+        &[(0x010F, Val::Ascii(make.into())), (0x0110, Val::Ascii(model.into())), (0x0112, Val::Short(6))],
+        &[(0x9003, Val::Ascii(date.into())), (0xA002, Val::Long(6000)), (0xA003, Val::Long(4000))],
+    );
+    t[..4].copy_from_slice(magic);
+    // IFD0 starts at offset 8; count is u16 at 8..10; next_ifd is at 8 + 2 + count*12.
+    let count0 = u16::from_le_bytes([t[8], t[9]]) as usize;
+    let next_ifd_pos = 8 + 2 + count0 * 12;
+    let ifd1_at = t.len() as u32;
+    t[next_ifd_pos..next_ifd_pos + 4].copy_from_slice(&ifd1_at.to_le_bytes());
+
+    let ifd1_len = 2 + 4 * 12 + 4;
+    let preview_at = ifd1_at + ifd1_len;
+    t.extend_from_slice(&4u16.to_le_bytes());
+    for (tag, val) in [
+        (0x0100u16, 128u32),
+        (0x0101u16, 96u32),
+        (0x0201u16, preview_at),
+        (0x0202u16, preview.len() as u32),
+    ] {
+        t.extend_from_slice(&tag.to_le_bytes());
+        t.extend_from_slice(&4u16.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&val.to_le_bytes());
+    }
+    t.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(t.len() as u32, preview_at);
+    t.extend_from_slice(&preview);
+    t
+}
+
+/// Real headers where Pass B and thumbnail extraction look (EXIF + decodable
+/// JPEG/embedded preview in the JPEG and RAWs, `moov` at the end of the clip),
+/// so the session reads deep into the files; random bytes elsewhere.
 fn content(name: &str, seed: u32, len: usize) -> Vec<u8> {
     use mirume_ingest::fixtures;
     let mut head = if name.ends_with(".JPG") {
-        fixtures::jpeg_with_exif("2026:01:10 09:00:00", Some("+01:00"), "Sony", "ILCE-7M3", 6000, 4000, 6)
+        let exif = fixtures::tiff_with_exif("2026:01:10 09:00:00", "Sony", "ILCE-7M3", b"II*\0");
+        real_jpeg(seed as u8, Some(&exif))
     } else if name.ends_with(".ARW") || name.ends_with(".dng") {
-        fixtures::tiff_with_exif("2026:01:10 09:00:01", "Sony", "ILCE-7M3", b"II*\0")
+        raw_with_preview("2026:01:10 09:00:01", "Sony", "ILCE-7M3", b"II*\0", seed as u8)
     } else if name.ends_with(".RW2") {
-        fixtures::tiff_with_exif("2026:02:01 12:00:00", "Panasonic", "DC-S9", b"IIU\0")
+        raw_with_preview("2026:02:01 12:00:00", "Panasonic", "DC-S9", b"IIU\0", seed as u8)
     } else if name.ends_with(".MP4") || name.ends_with(".mov") {
         fixtures::quicktime(1_768_000_000, 6000, 600, 3840, 2160, b"hvc1", true)
     } else {
@@ -148,9 +216,12 @@ fn content(name: &str, seed: u32, len: usize) -> Vec<u8> {
     if len == 0 {
         return Vec::new();
     }
-    head.truncate(len);
-    let rest = bytes(seed, len - head.len());
-    head.extend(rest);
+    if head.len() > len {
+        head.truncate(len);
+    } else {
+        let rest = bytes(seed, len - head.len());
+        head.extend(rest);
+    }
     head
 }
 
@@ -237,6 +308,33 @@ fn full_session(on_disk: bool) {
     assert_eq!(scans[2].items, 4, "{stdout}");
     assert_eq!(library.exists(), on_disk);
 
+    // Thumbnail generation really decoded the JPEG and embedded RAW previews
+    // (bounded reads: never read the 12 MB DNG payload) and skipped unchanged
+    // files on the second run.
+    let thumbs: Vec<serde_like::Thumbs> = stdout.lines().filter_map(serde_like::thumbs).collect();
+    assert_eq!(thumbs.len(), 2, "{stdout}");
+    assert_eq!(thumbs[0].generated, 4, "JPG + ARW + RW2 + DNG should all produce thumbnails: {stdout}");
+    assert!(thumbs[0].bytes_read < 2 * 1024 * 1024, "12 MB DNG must use bounded reads: {}", thumbs[0].bytes_read);
+    assert_eq!(thumbs[1].generated, 0, "second pass should skip already-cached thumbnails: {stdout}");
+    assert_eq!(thumbs[1].skipped, 4, "{stdout}");
+
+    let thumbs_db = library.parent().unwrap().join("thumbs.sqlite");
+    assert_eq!(thumbs_db.exists(), on_disk);
+    if on_disk {
+        use mirume_grid::{SqliteThumbnails, ThumbnailSource};
+        let src = SqliteThumbnails::open(&thumbs_db).unwrap();
+        let mut reader = src.open_reader().unwrap();
+        let mut blob = Vec::new();
+        let mut readable = 0;
+        for id in 1..=16 {
+            if reader.read(id, &mut blob).unwrap() {
+                assert!(blob.starts_with(&[0xFF, 0xD8]), "stored thumbnail must be a valid JPEG");
+                readable += 1;
+            }
+        }
+        assert_eq!(readable, 4, "mirume-grid should read all 4 thumbnails from thumbs.sqlite");
+    }
+
     let after = snapshot(&root);
     let changed: Vec<_> = before
         .iter()
@@ -265,6 +363,23 @@ mod serde_like {
             items: field(line, "items")?,
             sidecars: field(line, "sidecars")?,
             metadata_read: field(line, "metadata_read")?,
+            bytes_read: field(line, "bytes_read")?,
+        })
+    }
+
+    pub struct Thumbs {
+        pub generated: u64,
+        pub skipped: u64,
+        pub bytes_read: u64,
+    }
+
+    pub fn thumbs(line: &str) -> Option<Thumbs> {
+        if !line.contains(r#""command":"library.thumbnails""#) {
+            return None;
+        }
+        Some(Thumbs {
+            generated: field(line, "generated")?,
+            skipped: field(line, "skipped")?,
             bytes_read: field(line, "bytes_read")?,
         })
     }

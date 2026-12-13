@@ -29,6 +29,7 @@ cmd-view-toggle-test-animation = Testbild animieren
 cmd-library-add-folder = Ordner hinzufügen …
 cmd-library-remove-folder = Ordner entfernen
 cmd-library-scan = Mediathek neu einlesen
+cmd-library-thumbnails = Vorschaubilder erzeugen
 cmd-library-status = Status der Mediathek
 cmd-select-next = Nächstes
 cmd-select-previous = Vorheriges

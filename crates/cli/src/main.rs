@@ -29,6 +29,7 @@ use mirume_core::{CommandError, Registry, parse_line};
 use mirume_db::Library;
 use mirume_fsio::LocalFs;
 use mirume_fsio::write::WriteGate;
+use mirume_media::ThumbnailStore;
 use mirume_session::{Session, registry};
 use serde_json::json;
 
@@ -145,7 +146,8 @@ fn open_session(library: Option<&Path>) -> Result<Session, String> {
         gate.create_allowed_root(&dir).map_err(|e| e.to_string())?;
     }
     let lib = Library::open(path, &gate).map_err(|e| e.to_string())?;
-    Ok(Session::with_library(Arc::new(LocalFs), gate, lib))
+    let thumbs = ThumbnailStore::open(&dir.join("thumbs.sqlite"), &gate).map_err(|e| e.to_string())?;
+    Ok(Session::with_library_and_thumbs(Arc::new(LocalFs), gate, lib, thumbs))
 }
 
 /// Scans folders and prints numbers only: no file or folder name ever

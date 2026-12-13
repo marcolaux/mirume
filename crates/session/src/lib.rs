@@ -10,7 +10,7 @@
 //! changed files on the root's volume queue (Pass B). The items a window
 //! shows are the library's grid rows.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -21,6 +21,7 @@ use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
 use mirume_ingest::pass_b::{self, Job};
 use mirume_ingest::{ListOptions, Scheduler, priority};
+use mirume_media::{ThumbJob, ThumbOptions, ThumbStats, ThumbnailStore};
 use serde_json::json;
 
 /// Listing and metadata batches written per transaction.
@@ -60,6 +61,7 @@ pub struct Session {
     fs: Arc<dyn SourceFs>,
     gate: Arc<WriteGate>,
     library: Library,
+    thumbs: ThumbnailStore,
     scheduler: Scheduler,
     roots: Vec<PathBuf>,
     items: Vec<Item>,
@@ -77,13 +79,27 @@ impl Session {
         Self::with_library(fs, gate, library)
     }
 
-    /// A session over an opened library. Its roots are protected at once,
-    /// and the items it already holds are shown before any scan.
+    /// A session over an opened library with an in-memory thumbnail store.
+    /// Its roots are protected at once, and the items it already holds are
+    /// shown before any scan.
     pub fn with_library(fs: Arc<dyn SourceFs>, gate: Arc<WriteGate>, library: Library) -> Self {
+        let thumbs = ThumbnailStore::open_in_memory()
+            .unwrap_or_else(|e| panic!("an in-memory thumbnail store cannot fail to open: {e}"));
+        Self::with_library_and_thumbs(fs, gate, library, thumbs)
+    }
+
+    /// A session over an opened library and thumbnail cache (`thumbs.sqlite`).
+    pub fn with_library_and_thumbs(
+        fs: Arc<dyn SourceFs>,
+        gate: Arc<WriteGate>,
+        library: Library,
+        thumbs: ThumbnailStore,
+    ) -> Self {
         let mut s = Self {
             fs,
             gate,
             library,
+            thumbs,
             scheduler: Scheduler::new(),
             roots: Vec::new(),
             items: Vec::new(),
@@ -104,6 +120,9 @@ impl Session {
 
     pub fn library(&self) -> &Library {
         &self.library
+    }
+    pub fn thumbnails(&self) -> &ThumbnailStore {
+        &self.thumbs
     }
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
@@ -307,6 +326,50 @@ impl Session {
         stats
     }
 
+    /// Generates thumbnails for every present library item whose thumbnail is
+    /// missing or stale, scheduled per volume and stored in `thumbs.sqlite`.
+    pub fn generate_thumbnails(&mut self) -> Result<ThumbStats, CommandError> {
+        let roots = self.library.roots().map_err(db_error)?;
+        let rows = self.library.grid_rows().map_err(db_error)?;
+        let mut by_root: HashMap<i64, Vec<ThumbJob>> = HashMap::new();
+        let root_paths: HashMap<i64, PathBuf> = roots.iter().map(|r| (r.key, PathBuf::from(&r.path))).collect();
+        for row in rows {
+            let Some(root_path) = root_paths.get(&row.root_key) else { continue };
+            by_root.entry(row.root_key).or_default().push(ThumbJob {
+                key: row.key,
+                path: root_path.join(&row.rel),
+                kind: row.kind,
+                size: row.size,
+                modified: row.modified,
+                orientation: row.orientation,
+            });
+        }
+        let mut total = ThumbStats::default();
+        for root in &roots {
+            let Some(jobs) = by_root.remove(&root.key) else { continue };
+            let root_path = PathBuf::from(&root.path);
+            let Ok(volume) = mirume_fsio::probe(&root_path) else { continue };
+            let queue = self.scheduler.queue(&volume);
+            let st = mirume_media::generate_into_store(
+                Arc::clone(&self.fs),
+                &queue,
+                &self.thumbs,
+                jobs,
+                priority::SCAN,
+                None,
+                ThumbOptions::default(),
+            )
+            .map_err(|e| CommandError::Failed(e.to_string()))?;
+            total.requested += st.requested;
+            total.generated += st.generated;
+            total.skipped += st.skipped;
+            total.failed += st.failed;
+            total.bytes_read += st.bytes_read;
+            total.reads += st.reads;
+        }
+        Ok(total)
+    }
+
     fn step(&mut self, delta: isize) {
         if self.items.is_empty() {
             return;
@@ -387,6 +450,20 @@ pub fn registry() -> Registry<Session> {
         no_args(a)?;
         let stats = s.scan();
         Ok(Outcome::data(stats_json(&stats)))
+    });
+    r.on(catalog::LIBRARY_THUMBNAILS, |s, a| {
+        no_args(a)?;
+        let st = s.generate_thumbnails()?;
+        let cached = s.thumbs.count().unwrap_or(0);
+        Ok(Outcome::data(json!({
+            "requested": st.requested,
+            "generated": st.generated,
+            "skipped": st.skipped,
+            "failed": st.failed,
+            "bytes_read": st.bytes_read,
+            "reads": st.reads,
+            "cached": cached,
+        })))
     });
     r.on(catalog::LIBRARY_STATUS, |s, a| {
         no_args(a)?;

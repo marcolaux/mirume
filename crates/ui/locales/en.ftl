@@ -29,6 +29,7 @@ cmd-view-toggle-test-animation = Animate Test Image
 cmd-library-add-folder = Add Folder…
 cmd-library-remove-folder = Remove Folder
 cmd-library-scan = Rescan Library
+cmd-library-thumbnails = Generate Thumbnails
 cmd-library-status = Library Status
 cmd-select-next = Next
 cmd-select-previous = Previous

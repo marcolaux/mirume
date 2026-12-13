@@ -275,6 +275,7 @@ pub mod catalog {
             Some(Shortcut::primary(Key::Char('o')));
         LIBRARY_REMOVE_FOLDER = "library.remove-folder", "cmd-library-remove-folder", Session, "<folder>", None;
         LIBRARY_SCAN = "library.scan", "cmd-library-scan", Session, "", Some(Shortcut::primary(Key::Char('r')));
+        LIBRARY_THUMBNAILS = "library.thumbnails", "cmd-library-thumbnails", Session, "", None;
         LIBRARY_STATUS = "library.status", "cmd-library-status", Session, "", None;
         SELECT_NEXT = "select.next", "cmd-select-next", Session, "", Some(Shortcut::bare(Key::Right));
         SELECT_PREVIOUS = "select.previous", "cmd-select-previous", Session, "", Some(Shortcut::bare(Key::Left));

@@ -1,13 +1,42 @@
 [package]
 name = "mirume-media"
-description = "Embedded previews, EXIF, XMP sidecars, thumbnails, LOG detection."
+description = "Embedded previews, thumbnails into thumbs.sqlite, EXIF orientation, and still/video frame decoding."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# libjpeg-turbo through pkg-config: DCT-scaled JPEG decode and fast JPEG encode.
+# Off by default so CI and Windows/Linux cross checks build with zero system deps.
+turbojpeg = ["dep:turbojpeg"]
+
 [dependencies]
+mirume-core.workspace = true
+mirume-fsio.workspace = true
+mirume-ingest.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
+zune-jpeg = "0.5"
+zune-core = "0.5"
+fast_image_resize = "6"
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "webp", "gif", "bmp", "jpeg"] }
+kamadak-exif = "0.6"
+turbojpeg = { version = "1.5", default-features = false, features = ["pkg-config"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSError", "NSString", "NSURL"] }
+objc2-core-foundation = { version = "0.3", features = ["CFBase", "CFData", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3", features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+objc2-image-io = { version = "0.3", features = ["CGImageSource", "objc2-core-graphics"] }
+objc2-core-media = { version = "0.3", features = ["CMTime"] }
+objc2-av-foundation = { version = "0.3", features = ["AVAsset", "AVAssetImageGenerator", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
+
+[dev-dependencies]
+mirume-grid.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

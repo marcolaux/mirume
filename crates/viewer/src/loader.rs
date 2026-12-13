@@ -1,0 +1,387 @@
+//! Asynchronous embedded-preview loader with neighbour prefetch and a bounded
+//! in-memory LRU cache.
+//!
+//! Workers read through [`PreviewProvider`] (by default [`FsPreviewProvider`],
+//! which calls [`mirume_media::DecoderScratch::load_preview`] over read-only
+//! [`SourceFs`]) and store decoded RGBA8 images in RAM. The render thread
+//! promotes active/prefetched images to GPU textures on its own thread,
+//! avoiding any wgpu 30 `write_texture` vs `Queue::submit` contention while
+//! keeping neighbour switches instantaneous.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use mirume_fsio::SourceFs;
+use mirume_media::{DecodedImage, DecoderScratch, PreviewPurpose, VIEWER_MAX_EDGE};
+
+use crate::model::ViewerItem;
+
+/// Supplies an oriented RGBA8 preview for one [`ViewerItem`].
+pub trait PreviewProvider: Send + Sync {
+    fn load(&self, item: &ViewerItem, max_edge: u32, scratch: &mut DecoderScratch) -> Option<DecodedImage>;
+}
+
+/// Default provider: reads source media read-only through [`SourceFs`] and
+/// extracts embedded RAW previews / JPEGs / HEIFs / video posters via
+/// `mirume-media`.
+pub struct FsPreviewProvider {
+    fs: Arc<dyn SourceFs>,
+}
+
+impl FsPreviewProvider {
+    pub fn new(fs: Arc<dyn SourceFs>) -> Self {
+        Self { fs }
+    }
+}
+
+impl PreviewProvider for FsPreviewProvider {
+    fn load(&self, item: &ViewerItem, max_edge: u32, scratch: &mut DecoderScratch) -> Option<DecodedImage> {
+        scratch
+            .load_preview(&*self.fs, &item.path, item.kind, PreviewPurpose::Viewer, max_edge, item.orientation)
+            .ok()
+            .map(|(img, _)| img)
+    }
+}
+
+/// In-memory preview provider for unit and GPU integration tests.
+#[derive(Clone, Default)]
+pub struct MemoryPreviews(pub Arc<HashMap<i64, DecodedImage>>);
+
+impl PreviewProvider for MemoryPreviews {
+    fn load(&self, item: &ViewerItem, _max_edge: u32, _scratch: &mut DecoderScratch) -> Option<DecodedImage> {
+        self.0.get(&item.id).cloned()
+    }
+}
+
+/// One decoded preview held in the RAM LRU cache.
+#[derive(Clone, Debug)]
+pub struct LoadedPreview {
+    pub id: i64,
+    pub image: Arc<DecodedImage>,
+    pub decode_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoaderOptions {
+    pub threads: usize,
+    pub max_edge: u32,
+    /// Maximum decoded preview images retained in RAM (covers current + neighbours).
+    pub max_cached: usize,
+    /// Maximum total pixel bytes retained in RAM.
+    pub max_bytes: usize,
+    /// Neighbours prefetched ahead of the travel direction.
+    pub prefetch_ahead: usize,
+    /// Neighbours prefetched behind the travel direction.
+    pub prefetch_behind: usize,
+}
+
+impl Default for LoaderOptions {
+    fn default() -> Self {
+        Self {
+            threads: 3,
+            max_edge: VIEWER_MAX_EDGE,
+            max_cached: 8,
+            max_bytes: 192 * 1024 * 1024,
+            prefetch_ahead: 2,
+            prefetch_behind: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoaderStats {
+    pub decoded: u64,
+    pub failed: u64,
+    pub cached: usize,
+    pub cached_bytes: usize,
+    pub last_decode_ms: f64,
+}
+
+struct Entry {
+    preview: LoadedPreview,
+    bytes: usize,
+    touch: u64,
+}
+
+struct State {
+    queue: VecDeque<ViewerItem>,
+    in_flight: HashSet<i64>,
+    failed: HashSet<i64>,
+    cache: HashMap<i64, Entry>,
+    cached_bytes: usize,
+    clock: u64,
+    decoded: u64,
+    failed_count: u64,
+    last_decode_ms: f64,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    ready: Condvar,
+    stop: AtomicBool,
+    /// Bumped after every cache insert or final failure so the render thread
+    /// never drops the final frame once an item settles.
+    settled: AtomicU64,
+    max_edge: u32,
+    max_cached: usize,
+    max_bytes: usize,
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub struct PreviewLoader {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl PreviewLoader {
+    pub fn new(provider: Arc<dyn PreviewProvider>, options: LoaderOptions) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                queue: VecDeque::new(),
+                in_flight: HashSet::new(),
+                failed: HashSet::new(),
+                cache: HashMap::new(),
+                cached_bytes: 0,
+                clock: 0,
+                decoded: 0,
+                failed_count: 0,
+                last_decode_ms: 0.0,
+            }),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            settled: AtomicU64::new(0),
+            max_edge: options.max_edge.max(1),
+            max_cached: options.max_cached.max(1),
+            max_bytes: options.max_bytes.max(16 * 1024 * 1024),
+        });
+        let mut threads = Vec::new();
+        for n in 0..options.threads.max(1) {
+            let shared = Arc::clone(&shared);
+            let provider = Arc::clone(&provider);
+            if let Ok(h) = std::thread::Builder::new()
+                .name(format!("mirume-viewer-{n}"))
+                .spawn(move || worker(shared, provider))
+            {
+                threads.push(h);
+            }
+        }
+        Self { shared, threads }
+    }
+
+    /// Replaces the wanted list (ordered highest priority first: active item,
+    /// then neighbours ahead, then neighbours behind). Items already cached,
+    /// in flight, or known to have failed are skipped.
+    pub fn set_wanted(&self, wanted: &[ViewerItem]) {
+        let mut st = lock(&self.shared.state);
+        st.queue.clear();
+        for item in wanted {
+            if !st.cache.contains_key(&item.id) && !st.in_flight.contains(&item.id) && !st.failed.contains(&item.id) {
+                st.queue.push_back(item.clone());
+            }
+        }
+        let any = !st.queue.is_empty();
+        drop(st);
+        if any {
+            self.shared.ready.notify_all();
+        }
+    }
+
+    /// Returns a cached preview (and marks it most-recently used).
+    pub fn get(&self, id: i64) -> Option<LoadedPreview> {
+        let mut st = lock(&self.shared.state);
+        st.clock += 1;
+        let now = st.clock;
+        st.cache.get_mut(&id).map(|e| {
+            e.touch = now;
+            e.preview.clone()
+        })
+    }
+
+    pub fn is_failed(&self, id: i64) -> bool {
+        lock(&self.shared.state).failed.contains(&id)
+    }
+
+    pub fn clear_failed(&self) {
+        lock(&self.shared.state).failed.clear();
+    }
+
+    pub fn settled_count(&self) -> u64 {
+        self.shared.settled.load(Ordering::Acquire)
+    }
+
+    pub fn stats(&self) -> LoaderStats {
+        let st = lock(&self.shared.state);
+        LoaderStats {
+            decoded: st.decoded,
+            failed: st.failed_count,
+            cached: st.cache.len(),
+            cached_bytes: st.cached_bytes,
+            last_decode_ms: st.last_decode_ms,
+        }
+    }
+}
+
+impl Drop for PreviewLoader {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.ready.notify_all();
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn worker(shared: Arc<Shared>, provider: Arc<dyn PreviewProvider>) {
+    let mut scratch = DecoderScratch::new();
+    loop {
+        let item = {
+            let mut st = lock(&shared.state);
+            loop {
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(next) = st.queue.pop_front() {
+                    if st.cache.contains_key(&next.id) || st.in_flight.contains(&next.id) || st.failed.contains(&next.id) {
+                        continue;
+                    }
+                    st.in_flight.insert(next.id);
+                    break next;
+                }
+                st = shared.ready.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let t0 = Instant::now();
+        let loaded = provider.load(&item, shared.max_edge, &mut scratch);
+        let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut st = lock(&shared.state);
+        st.in_flight.remove(&item.id);
+        match loaded {
+            Some(img) => {
+                let bytes = img.rgba.len();
+                st.clock += 1;
+                let touch = st.clock;
+                st.decoded += 1;
+                st.last_decode_ms = decode_ms;
+                let entry = Entry {
+                    preview: LoadedPreview { id: item.id, image: Arc::new(img), decode_ms },
+                    bytes,
+                    touch,
+                };
+                if let Some(old) = st.cache.insert(item.id, entry) {
+                    st.cached_bytes = st.cached_bytes.saturating_sub(old.bytes);
+                }
+                st.cached_bytes += bytes;
+                evict_lru(&mut st, item.id, shared.max_cached, shared.max_bytes);
+            }
+            None => {
+                st.failed.insert(item.id);
+                st.failed_count += 1;
+            }
+        }
+        drop(st);
+        shared.settled.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn evict_lru(st: &mut State, keep_id: i64, max_cached: usize, max_bytes: usize) {
+    while st.cache.len() > max_cached || (st.cache.len() > 1 && st.cached_bytes > max_bytes) {
+        let victim = st
+            .cache
+            .iter()
+            .filter(|&(&id, _)| id != keep_id)
+            .min_by_key(|(_, e)| e.touch)
+            .map(|(&id, _)| id);
+        let Some(id) = victim else { break };
+        if let Some(old) = st.cache.remove(&id) {
+            st.cached_bytes = st.cached_bytes.saturating_sub(old.bytes);
+        }
+    }
+}
+
+/// Builds the ordered wanted list for `current` in `items`: active item first,
+/// then up to `ahead` items in `direction`, then up to `behind` items in the
+/// opposite direction.
+pub fn wanted_window(
+    items: &[ViewerItem],
+    current: usize,
+    direction: i8,
+    ahead: usize,
+    behind: usize,
+) -> Vec<ViewerItem> {
+    if current >= items.len() {
+        return Vec::new();
+    }
+    let dir: isize = if direction >= 0 { 1 } else { -1 };
+    let mut out = Vec::with_capacity(1 + ahead + behind);
+    out.push(items[current].clone());
+    for step in 1..=ahead as isize {
+        let idx = current as isize + dir * step;
+        if idx >= 0 && (idx as usize) < items.len() {
+            out.push(items[idx as usize].clone());
+        }
+    }
+    for step in 1..=behind as isize {
+        let idx = current as isize - dir * step;
+        if idx >= 0 && (idx as usize) < items.len() {
+            out.push(items[idx as usize].clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mirume_core::MediaKind;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[test]
+    fn wanted_window_orders_current_then_ahead_then_behind() {
+        let items: Vec<_> = (0..6)
+            .map(|id| ViewerItem { id, path: PathBuf::from(format!("{id}.jpg")), kind: MediaKind::Image, orientation: None })
+            .collect();
+        let fwd: Vec<_> = wanted_window(&items, 2, 1, 2, 1).into_iter().map(|i| i.id).collect();
+        assert_eq!(fwd, [2, 3, 4, 1]);
+        let back: Vec<_> = wanted_window(&items, 2, -1, 2, 1).into_iter().map(|i| i.id).collect();
+        assert_eq!(back, [2, 1, 0, 3]);
+    }
+
+    #[test]
+    fn loader_decodes_prefetches_and_evicts_lru() {
+        let mut map = HashMap::new();
+        for id in 0..5 {
+            map.insert(id, DecodedImage { width: 64, height: 64, rgba: vec![id as u8; 64 * 64 * 4] });
+        }
+        let loader = PreviewLoader::new(
+            Arc::new(MemoryPreviews(Arc::new(map))),
+            LoaderOptions { threads: 2, max_cached: 3, ..Default::default() },
+        );
+        let items: Vec<_> = (0..5)
+            .map(|id| ViewerItem { id, path: PathBuf::new(), kind: MediaKind::Image, orientation: None })
+            .collect();
+        loader.set_wanted(&items[..3]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while loader.settled_count() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(loader.get(0).is_some());
+        assert!(loader.get(1).is_some());
+        assert!(loader.get(2).is_some());
+
+        // Requesting 2 more items evicts LRU to stay within max_cached = 3.
+        loader.set_wanted(&items[3..5]);
+        while loader.settled_count() < 5 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(loader.stats().cached <= 3);
+    }
+}

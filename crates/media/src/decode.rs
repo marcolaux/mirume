@@ -1,0 +1,474 @@
+//! Image decoding, SIMD resizing, and sRGB JPEG thumbnail encoding.
+//!
+//! - Uses `zune-jpeg` by default (pure Rust, zero C dependencies) and
+//!   `turbojpeg` (DCT-scaled decode + fast encode) when the `turbojpeg`
+//!   feature is enabled.
+//! - Uses the `image` crate (with memory & dimension caps) for PNG, TIFF,
+//!   WebP, GIF and BMP.
+//! - Uses `fast_image_resize` for SIMD downscaling.
+//! - Applies EXIF orientation (`orient::apply_rgba`) before resizing.
+
+use std::io::{self, Read};
+use std::path::Path;
+
+use fast_image_resize::images::Image;
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use mirume_core::MediaKind;
+use mirume_fsio::{SourceFile, SourceFs};
+
+use crate::orient;
+use crate::preview::{self, Container, PreviewPurpose, ReadCost};
+
+/// Default long edge (in pixels) for grid thumbnails stored in `thumbs.sqlite`.
+pub const GRID_MAX_EDGE: u32 = 512;
+/// Default JPEG quality (0–100) for grid thumbnails (matches Swift's 0.80).
+pub const GRID_JPEG_QUALITY: u8 = 80;
+/// Default long edge for fast embedded previews in the viewer.
+pub const VIEWER_MAX_EDGE: u32 = 3200;
+/// Safety cap when reading a standalone still image (JPEG/PNG/HEIC/TIFF) into memory.
+const MAX_STILL_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Safety cap on decoded image dimensions (prevents decompression bombs).
+const MAX_DECODED_DIM: u32 = 20_000;
+const MAX_DECODED_ALLOC: u64 = 512 * 1024 * 1024;
+
+/// A decoded, EXIF-oriented sRGB RGBA8 image ready for resizing, encoding, or
+/// GPU texture upload.
+#[derive(Clone, Debug)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// An encoded JPEG thumbnail ready to store in `thumbs.sqlite`.
+#[derive(Clone, Debug)]
+pub struct EncodedThumbnail {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub read_cost: ReadCost,
+}
+
+#[derive(Debug)]
+pub enum MediaError {
+    Io(io::Error),
+    NoPreview,
+    DecodeFailed(String),
+    EncodeFailed(String),
+    Unsupported,
+}
+
+impl std::fmt::Display for MediaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::NoPreview => write!(f, "no embedded preview found"),
+            Self::DecodeFailed(m) => write!(f, "decode failed: {m}"),
+            Self::EncodeFailed(m) => write!(f, "encode failed: {m}"),
+            Self::Unsupported => write!(f, "unsupported media format on this platform"),
+        }
+    }
+}
+
+impl std::error::Error for MediaError {}
+
+impl From<io::Error> for MediaError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Reusable per-worker buffers and resizer so thumbnail threads avoid
+/// per-file setup cost.
+pub struct DecoderScratch {
+    resizer: Resizer,
+    #[cfg(feature = "turbojpeg")]
+    turbo_dec: Option<turbojpeg::Decompressor>,
+    #[cfg(feature = "turbojpeg")]
+    turbo_enc: Option<turbojpeg::Compressor>,
+}
+
+impl Default for DecoderScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecoderScratch {
+    pub fn new() -> Self {
+        Self {
+            resizer: Resizer::new(),
+            #[cfg(feature = "turbojpeg")]
+            turbo_dec: turbojpeg::Decompressor::new().ok(),
+            #[cfg(feature = "turbojpeg")]
+            turbo_enc: turbojpeg::Compressor::new().ok(),
+        }
+    }
+
+    /// Loads an oriented preview image from `path` (strictly read-only via `fs`),
+    /// capped at `max_edge` on the long edge.
+    ///
+    /// Used by both thumbnail generation (`PreviewPurpose::Grid`, `max_edge = 512`)
+    /// and `mirume-viewer` (`PreviewPurpose::Viewer`, `max_edge = 3200`).
+    pub fn load_preview(
+        &mut self,
+        fs: &dyn SourceFs,
+        path: &Path,
+        kind: MediaKind,
+        purpose: PreviewPurpose,
+        max_edge: u32,
+        orientation_hint: Option<u16>,
+    ) -> Result<(DecodedImage, ReadCost), MediaError> {
+        if kind == MediaKind::Sidecar {
+            return Err(MediaError::Unsupported);
+        }
+
+        if kind == MediaKind::Video {
+            return self.load_video_poster(fs, path, max_edge);
+        }
+
+        let mut file = fs.open(path)?;
+        let file_len = file.len()?;
+        if file_len == 0 {
+            return Err(MediaError::NoPreview);
+        }
+
+        // Peek header bytes to classify the real container.
+        let mut peek = [0u8; 32];
+        let peek_n = read_up_to(&mut file, &mut peek)?;
+        let container = preview::detect_container(&peek[..peek_n], kind);
+
+        match container {
+            Container::TiffRaw | Container::Raf | Container::Cr3 => {
+                let embedded = preview::extract_raw_preview(&mut file, purpose)?.ok_or(MediaError::NoPreview)?;
+                let orient = orientation_hint.filter(|&o| (1..=8).contains(&o)).unwrap_or(embedded.orientation);
+                let img = self.decode_jpeg_scaled(&embedded.bytes, max_edge, orient)?;
+                Ok((img, embedded.cost))
+            }
+            Container::Jpeg => {
+                let (bytes, cost) = read_whole_bounded(&mut file, file_len)?;
+                let orient = preview::jpeg_orientation(&bytes)
+                    .or(orientation_hint)
+                    .filter(|&o| (1..=8).contains(&o))
+                    .unwrap_or(1);
+                let img = self.decode_jpeg_scaled(&bytes, max_edge, orient)?;
+                Ok((img, cost))
+            }
+            Container::Heif => {
+                let (bytes, cost) = read_whole_bounded(&mut file, file_len)?;
+                #[cfg(target_os = "macos")]
+                {
+                    let img = crate::mac::decode_heif_bytes(&bytes, max_edge)
+                        .ok_or_else(|| MediaError::DecodeFailed("ImageIO could not decode HEIF".into()))?;
+                    Ok((img, cost))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (bytes, cost);
+                    Err(MediaError::Unsupported)
+                }
+            }
+            Container::Raster => {
+                let (bytes, cost) = read_whole_bounded(&mut file, file_len)?;
+                let orient = read_container_orientation(&bytes)
+                    .or(orientation_hint)
+                    .filter(|&o| (1..=8).contains(&o))
+                    .unwrap_or(1);
+                let img = self.decode_raster_scaled(&bytes, max_edge, orient)?;
+                Ok((img, cost))
+            }
+            Container::Video => self.load_video_poster(fs, path, max_edge),
+            Container::Unknown => Err(MediaError::Unsupported),
+        }
+    }
+
+    /// Generates an encoded JPEG thumbnail (≤ `max_edge` px, quality `quality`)
+    /// from `path`, strictly read-only via `fs`.
+    pub fn make_thumbnail(
+        &mut self,
+        fs: &dyn SourceFs,
+        path: &Path,
+        kind: MediaKind,
+        max_edge: u32,
+        quality: u8,
+        orientation_hint: Option<u16>,
+    ) -> Result<EncodedThumbnail, MediaError> {
+        let (img, read_cost) = self.load_preview(fs, path, kind, PreviewPurpose::Grid, max_edge, orientation_hint)?;
+        let data = self.encode_jpeg(&img, quality)?;
+        Ok(EncodedThumbnail { data, width: img.width, height: img.height, read_cost })
+    }
+
+    fn load_video_poster(
+        &mut self,
+        fs: &dyn SourceFs,
+        path: &Path,
+        max_edge: u32,
+    ) -> Result<(DecodedImage, ReadCost), MediaError> {
+        // Verify readability through SourceFs first so missing files return Io errors uniformly.
+        let file = fs.open(path)?;
+        let _ = file.len()?;
+        drop(file);
+        #[cfg(target_os = "macos")]
+        {
+            let img = crate::mac::decode_video_poster(path, max_edge)
+                .ok_or_else(|| MediaError::DecodeFailed("AVAssetImageGenerator produced no frame".into()))?;
+            Ok((img, ReadCost { bytes: 0, reads: 1 }))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = max_edge;
+            Err(MediaError::Unsupported)
+        }
+    }
+
+    /// Decodes a JPEG, applies EXIF orientation, and downscales to `max_edge`.
+    pub fn decode_jpeg_scaled(
+        &mut self,
+        jpeg: &[u8],
+        max_edge: u32,
+        orientation: u16,
+    ) -> Result<DecodedImage, MediaError> {
+        #[cfg(feature = "turbojpeg")]
+        let decoded = if let Some(turbo) = self.turbo_dec.as_mut() {
+            decode_jpeg_turbo(turbo, jpeg, max_edge).or_else(|| decode_jpeg_zune(jpeg))
+        } else {
+            decode_jpeg_zune(jpeg)
+        };
+        #[cfg(not(feature = "turbojpeg"))]
+        let decoded = decode_jpeg_zune(jpeg);
+
+        let (w, h, rgba) = decoded.ok_or_else(|| MediaError::DecodeFailed("invalid JPEG".into()))?;
+        let (w, h, rgba) = orient::apply_rgba(w, h, rgba, orientation);
+        self.resize_fit(w, h, rgba, max_edge)
+    }
+
+    fn decode_raster_scaled(
+        &mut self,
+        bytes: &[u8],
+        max_edge: u32,
+        orientation: u16,
+    ) -> Result<DecodedImage, MediaError> {
+        let mut reader = image::ImageReader::new(io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_DECODED_DIM);
+        limits.max_image_height = Some(MAX_DECODED_DIM);
+        limits.max_alloc = Some(MAX_DECODED_ALLOC);
+        reader.limits(limits);
+
+        let dyn_img = reader.decode().map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let (w, h, pixels) = orient::apply_rgba(w, h, rgba.into_raw(), orientation);
+        self.resize_fit(w, h, pixels, max_edge)
+    }
+
+    /// Downscales `rgba` so `max(w, h) <= max_edge`, preserving aspect ratio.
+    /// Never upscales smaller images.
+    pub fn resize_fit(&mut self, w: u32, h: u32, rgba: Vec<u8>, max_edge: u32) -> Result<DecodedImage, MediaError> {
+        if w == 0 || h == 0 {
+            return Err(MediaError::DecodeFailed("empty image dimensions".into()));
+        }
+        let long = w.max(h);
+        if max_edge == 0 || long <= max_edge {
+            return Ok(DecodedImage { width: w, height: h, rgba });
+        }
+        let scale = f64::from(max_edge) / f64::from(long);
+        let nw = ((f64::from(w) * scale).round() as u32).clamp(1, max_edge);
+        let nh = ((f64::from(h) * scale).round() as u32).clamp(1, max_edge);
+        let src = Image::from_vec_u8(w, h, rgba, PixelType::U8x4)
+            .map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
+        let mut dst = Image::new(nw, nh, PixelType::U8x4);
+        let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
+        self.resizer.resize(&src, &mut dst, &opts).map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
+        Ok(DecodedImage { width: nw, height: nh, rgba: dst.into_vec() })
+    }
+
+    /// Encodes an RGBA8 image into baseline sRGB JPEG bytes.
+    pub fn encode_jpeg(&mut self, img: &DecodedImage, quality: u8) -> Result<Vec<u8>, MediaError> {
+        let quality = quality.clamp(1, 100);
+        #[cfg(feature = "turbojpeg")]
+        if let Some(turbo) = self.turbo_enc.as_mut()
+            && turbo.set_quality(i32::from(quality)).is_ok()
+            && turbo.set_subsamp(turbojpeg::Subsamp::Sub2x2).is_ok()
+        {
+            let view = turbojpeg::Image {
+                pixels: img.rgba.as_slice(),
+                width: img.width as usize,
+                pitch: (img.width as usize) * 4,
+                height: img.height as usize,
+                format: turbojpeg::PixelFormat::RGBA,
+            };
+            if let Ok(buf) = turbo.compress_to_vec(view) {
+                return Ok(buf);
+            }
+        }
+
+        // Convert RGBA8 -> RGB8 for pure-Rust JPEG encoding.
+        let mut rgb = Vec::with_capacity((img.width as usize) * (img.height as usize) * 3);
+        for px in img.rgba.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        let mut out = Vec::with_capacity(16 * 1024);
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        encoder
+            .encode(&rgb, img.width, img.height, image::ExtendedColorType::Rgb8)
+            .map_err(|e| MediaError::EncodeFailed(e.to_string()))?;
+        Ok(out)
+    }
+}
+
+/// Convenience one-shot preview load (creates a fresh [`DecoderScratch`]).
+pub fn load_preview(
+    fs: &dyn SourceFs,
+    path: &Path,
+    kind: MediaKind,
+    purpose: PreviewPurpose,
+    max_edge: u32,
+    orientation_hint: Option<u16>,
+) -> Result<(DecodedImage, ReadCost), MediaError> {
+    DecoderScratch::new().load_preview(fs, path, kind, purpose, max_edge, orientation_hint)
+}
+
+/// Convenience one-shot thumbnail generation (creates a fresh [`DecoderScratch`]).
+pub fn make_thumbnail(
+    fs: &dyn SourceFs,
+    path: &Path,
+    kind: MediaKind,
+    max_edge: u32,
+    quality: u8,
+    orientation_hint: Option<u16>,
+) -> Result<EncodedThumbnail, MediaError> {
+    DecoderScratch::new().make_thumbnail(fs, path, kind, max_edge, quality, orientation_hint)
+}
+
+fn decode_jpeg_zune(jpeg: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use zune_core::bytestream::ZCursor;
+    use zune_core::colorspace::ColorSpace;
+    use zune_core::options::DecoderOptions;
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_max_width(MAX_DECODED_DIM as usize)
+        .set_max_height(MAX_DECODED_DIM as usize);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+    let pixels = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let (w, h) = (u32::from(info.width), u32::from(info.height));
+    (w > 0 && h > 0 && pixels.len() == (w as usize) * (h as usize) * 4).then_some((w, h, pixels))
+}
+
+#[cfg(feature = "turbojpeg")]
+fn decode_jpeg_turbo(t: &mut turbojpeg::Decompressor, jpeg: &[u8], max_edge: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let header = t.read_header(jpeg).ok()?;
+    if header.width == 0 || header.height == 0 || header.width > MAX_DECODED_DIM as usize || header.height > MAX_DECODED_DIM as usize {
+        return None;
+    }
+    let long = header.width.max(header.height);
+    let factor = if max_edge > 0 {
+        [
+            turbojpeg::ScalingFactor::ONE_EIGHTH,
+            turbojpeg::ScalingFactor::ONE_QUARTER,
+            turbojpeg::ScalingFactor::ONE_HALF,
+            turbojpeg::ScalingFactor::ONE,
+        ]
+        .into_iter()
+        .find(|f| f.scale(long) >= max_edge as usize)
+        .unwrap_or(turbojpeg::ScalingFactor::ONE)
+    } else {
+        turbojpeg::ScalingFactor::ONE
+    };
+    t.set_scaling_factor(factor).ok()?;
+    let (w, h) = (factor.scale(header.width), factor.scale(header.height));
+    let mut pixels = vec![0u8; w * h * 4];
+    let image = turbojpeg::Image {
+        pixels: &mut pixels[..],
+        width: w,
+        pitch: w * 4,
+        height: h,
+        format: turbojpeg::PixelFormat::RGBA,
+    };
+    t.decompress(jpeg, image).ok()?;
+    Some((w as u32, h as u32, pixels))
+}
+
+fn read_container_orientation(bytes: &[u8]) -> Option<u16> {
+    let mut cursor = io::Cursor::new(bytes);
+    let exif = exif::Reader::new().read_from_container(&mut cursor).ok()?;
+    let f = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+    f.value.get_uint(0).and_then(|v| u16::try_from(v).ok()).filter(|v| (1..=8).contains(v))
+}
+
+fn read_up_to(file: &mut SourceFile, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+fn read_whole_bounded(file: &mut SourceFile, file_len: u64) -> Result<(Vec<u8>, ReadCost), MediaError> {
+    if file_len > MAX_STILL_FILE_BYTES {
+        return Err(MediaError::DecodeFailed(format!("still file exceeds {} MB cap", MAX_STILL_FILE_BYTES / (1024 * 1024))));
+    }
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; file_len as usize];
+    let n = read_up_to(file, &mut buf)?;
+    buf.truncate(n);
+    Ok((buf, ReadCost { bytes: n as u64, reads: 1 }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mirume_fsio::LocalFs;
+
+    fn solid_jpeg(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        let img = DecodedImage { width: w, height: h, rgba };
+        DecoderScratch::new().encode_jpeg(&img, 90).unwrap()
+    }
+
+    #[test]
+    fn jpeg_thumbnail_downscales_and_decodes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        std::fs::write(&path, solid_jpeg(1200, 800, [180, 90, 40])).unwrap();
+
+        let thumb = make_thumbnail(&LocalFs, &path, MediaKind::Image, 512, 80, None).unwrap();
+        assert_eq!((thumb.width, thumb.height), (512, 341));
+        assert!(thumb.data.starts_with(&[0xFF, 0xD8]));
+
+        // Decode the thumbnail back and verify the color is preserved.
+        let decoded = DecoderScratch::new().decode_jpeg_scaled(&thumb.data, 0, 1).unwrap();
+        assert_eq!((decoded.width, decoded.height), (512, 341));
+        let mid = ((170 * 512 + 256) * 4) as usize;
+        assert!((decoded.rgba[mid] as i32 - 180).abs() <= 8);
+        assert!((decoded.rgba[mid + 1] as i32 - 90).abs() <= 8);
+        assert!((decoded.rgba[mid + 2] as i32 - 40).abs() <= 8);
+    }
+
+    #[test]
+    fn png_thumbnail_works_and_applies_orientation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graphic.png");
+        let mut img = image::RgbaImage::new(800, 400);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([40, 160, 220, 255]);
+        }
+        img.save(&path).unwrap();
+
+        // Rotate 90 CW via orientation hint 6 -> 400×800 -> scaled to 256×512.
+        let thumb = make_thumbnail(&LocalFs, &path, MediaKind::Image, 512, 80, Some(6)).unwrap();
+        assert_eq!((thumb.width, thumb.height), (256, 512));
+    }
+}

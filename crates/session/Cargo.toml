@@ -12,6 +12,7 @@ mirume-core.workspace = true
 mirume-fsio.workspace = true
 mirume-db.workspace = true
 mirume-ingest.workspace = true
+mirume-media.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

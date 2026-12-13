@@ -1,13 +1,28 @@
 [package]
 name = "mirume-viewer"
-description = "The single-image viewer renderer (wgpu)."
+description = "The single-image viewer: embedded preview decoding with neighbouring-image prefetch and a wgpu Layer on the Rgba16Float surface."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = []
+turbojpeg = ["mirume-media/turbojpeg"]
+
 [dependencies]
+mirume-core.workspace = true
+mirume-fsio.workspace = true
+mirume-gpu.workspace = true
+mirume-media.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+pollster.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
