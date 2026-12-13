@@ -32,6 +32,8 @@ egui.workspace = true
 egui-winit.workspace = true
 egui-wgpu.workspace = true
 winit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 rfd = "0.18"
 
 [target.'cfg(unix)'.dependencies]
@@ -42,6 +44,9 @@ muda.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
 objc2-app-kit.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

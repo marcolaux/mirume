@@ -25,6 +25,31 @@ fn hash_salt(id: impl Hash) -> u64 {
     h.finish()
 }
 
+/// Linearly blends two premultiplied egui colours with `t` clamped to `0.0..=1.0`.
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |u: u8, v: u8| -> u8 { (f32::from(u) + (f32::from(v) - f32::from(u)) * t).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgba_premultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+}
+
+/// Paints a crisp 2-segment disclosure chevron rotated by `angle` radians
+/// (`0.0` = pointing right, `FRAC_PI_2` = pointing down).
+fn paint_rotated_chevron(
+    painter: &egui::Painter,
+    center: Pos2,
+    angle: f32,
+    half_w: f32,
+    half_h: f32,
+    color: Color32,
+) {
+    let (s, c) = angle.sin_cos();
+    let rot = |dx: f32, dy: f32| -> Pos2 {
+        Pos2::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c)
+    };
+    let pts = vec![rot(-half_w, -half_h), rot(half_w, 0.0), rot(-half_w, half_h)];
+    painter.add(Shape::Path(PathShape::line(pts, Stroke::new(1.35, color))));
+}
+
 /// A 28×22 subtle rounded macOS corner chrome button with vector iconography.
 pub fn chrome_icon_button(ui: &mut Ui, p: &Palette, icon: Icon, active: bool, tooltip: &str) -> Response {
     let size = Vec2::new(28.0, 22.0);
@@ -32,40 +57,36 @@ pub fn chrome_icon_button(ui: &mut Ui, p: &Palette, icon: Icon, active: bool, to
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
-        let bg = if active {
-            if pressed {
-                p.accent.gamma_multiply(if p.dark { 0.34 } else { 0.24 })
-            } else if hovered {
-                p.accent.gamma_multiply(if p.dark { 0.28 } else { 0.20 })
-            } else {
-                p.accent.gamma_multiply(if p.dark { 0.22 } else { 0.14 })
-            }
-        } else if pressed {
-            if p.dark { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(22) }
-        } else if hovered {
-            p.hover
+        let hov_t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), hovered, 0.10);
+        let act_t = ui.ctx().animate_bool_with_time(resp.id.with("act"), active, 0.14);
+
+        let inactive_bg = if pressed {
+            if p.dark { Color32::from_white_alpha(24) } else { Color32::from_black_alpha(20) }
         } else {
-            Color32::TRANSPARENT
+            lerp_color(Color32::TRANSPARENT, p.hover, hov_t)
         };
+        let active_rest = p.accent.gamma_multiply(if p.dark { 0.20 } else { 0.13 });
+        let active_hov = p.accent.gamma_multiply(if p.dark { 0.26 } else { 0.18 });
+        let active_bg = if pressed {
+            p.accent.gamma_multiply(if p.dark { 0.32 } else { 0.22 })
+        } else {
+            lerp_color(active_rest, active_hov, hov_t)
+        };
+        let bg = lerp_color(inactive_bg, active_bg, act_t);
+
         let radius = CornerRadius::same(6);
-        if bg != Color32::TRANSPARENT {
+        if bg.a() > 0 {
             ui.painter().rect_filled(rect, radius, bg);
         }
-        if active {
-            ui.painter().rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0, p.accent.gamma_multiply(if p.dark { 0.45 } else { 0.35 })),
-                StrokeKind::Inside,
+        if act_t > 0.01 {
+            let stroke_color = lerp_color(
+                Color32::TRANSPARENT,
+                p.accent.gamma_multiply(if p.dark { 0.36 } else { 0.28 }),
+                act_t,
             );
+            ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, stroke_color), StrokeKind::Inside);
         }
-        let fg = if active {
-            p.accent
-        } else if hovered {
-            p.text
-        } else {
-            p.secondary
-        };
+        let fg = lerp_color(lerp_color(p.secondary, p.text, hov_t), p.accent, act_t);
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
         icons::paint(ui.painter(), icon_rect, icon, fg);
     }
@@ -78,8 +99,7 @@ pub fn chrome_icon_button(ui: &mut Ui, p: &Palette, icon: Icon, active: bool, to
 /// Sleek 24 pt tall pill button for the grid header bar (Rating, Type, Tags, Sort).
 pub fn toolbar_pill_button(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str, active: bool) -> Response {
     let font = if active { FontId::new(12.0, semibold()) } else { FontId::new(12.0, FontFamily::Proportional) };
-    let text_color = if active { p.accent } else { p.text };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
 
     let icon_size = 13.0;
     let icon_gap = if icon.is_some() && !label.is_empty() { 5.0 } else { 0.0 };
@@ -92,41 +112,45 @@ pub fn toolbar_pill_button(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: 
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
+        let hov_t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), hovered, 0.10);
+        let act_t = ui.ctx().animate_bool_with_time(resp.id.with("act"), active, 0.14);
         let radius = CornerRadius::same(12);
 
-        let bg = if active {
-            if pressed {
-                p.accent.gamma_multiply(if p.dark { 0.32 } else { 0.22 })
-            } else if hovered {
-                p.accent.gamma_multiply(if p.dark { 0.26 } else { 0.18 })
-            } else {
-                p.accent.gamma_multiply(if p.dark { 0.20 } else { 0.13 })
-            }
-        } else if pressed {
-            p.pill_active
-        } else if hovered {
-            if p.dark { Color32::from_rgb(0x42, 0x42, 0x47) } else { Color32::from_rgb(0xe3, 0xe3, 0xe8) }
-        } else {
-            p.pill_bg
-        };
+        let rest_fill = if p.dark { Color32::from_white_alpha(14) } else { Color32::from_black_alpha(10) };
+        let hover_fill = if p.dark { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(18) };
+        let inactive_bg = if pressed { p.pill_active } else { lerp_color(rest_fill, hover_fill, hov_t) };
 
-        let stroke = if active {
-            Stroke::new(1.0, p.accent.gamma_multiply(if p.dark { 0.55 } else { 0.45 }))
+        let active_rest = p.accent.gamma_multiply(if p.dark { 0.18 } else { 0.12 });
+        let active_hov = p.accent.gamma_multiply(if p.dark { 0.25 } else { 0.17 });
+        let active_bg = if pressed {
+            p.accent.gamma_multiply(if p.dark { 0.30 } else { 0.21 })
         } else {
-            Stroke::new(1.0, p.pill_stroke)
+            lerp_color(active_rest, active_hov, hov_t)
         };
+        let bg = lerp_color(inactive_bg, active_bg, act_t);
+
+        let inactive_stroke = lerp_color(
+            Color32::TRANSPARENT,
+            p.pill_stroke.gamma_multiply(0.70),
+            hov_t,
+        );
+        let active_stroke = p.accent.gamma_multiply(if p.dark { 0.40 } else { 0.30 });
+        let stroke_color = lerp_color(inactive_stroke, active_stroke, act_t);
 
         ui.painter().rect_filled(rect, radius, bg);
-        ui.painter().rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+        if stroke_color.a() > 0 {
+            ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, stroke_color), StrokeKind::Inside);
+        }
 
         let mut x = rect.left() + h_pad;
         if let Some(ic) = icon {
-            let fg = if active { p.accent } else if hovered { p.text } else { p.secondary };
+            let fg = lerp_color(lerp_color(p.secondary, p.text, hov_t), p.accent, act_t);
             let icon_rect = Rect::from_center_size(Pos2::new(x + icon_size * 0.5, rect.center().y), Vec2::splat(icon_size));
             icons::paint(ui.painter(), icon_rect, ic, fg);
             x += icon_size + icon_gap;
         }
         if !label.is_empty() {
+            let text_color = lerp_color(lerp_color(p.text.gamma_multiply(0.90), p.text, hov_t), p.accent, act_t);
             let text_pos = Pos2::new(x, rect.center().y - galley.size().y * 0.5);
             ui.painter().galley(text_pos, galley, text_color);
         }
@@ -136,8 +160,8 @@ pub fn toolbar_pill_button(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: 
 
 /// Floating macOS capsule segmented pill matching Swift Mirume's `ModePill`.
 ///
-/// Renders a translucent capsule with a 1 px rim stroke and an elevated active
-/// segment. Returns `true` when `*current` changes.
+/// Renders a translucent capsule with a 1 px rim stroke and a smoothly sliding
+/// active segment indicator. Returns `true` when `*current` changes.
 pub fn mode_pill<T: Copy + PartialEq>(
     ui: &mut Ui,
     p: &Palette,
@@ -154,22 +178,27 @@ pub fn mode_pill<T: Copy + PartialEq>(
     let total_height = seg_height + outer_pad * 2.0;
     let icon_size = 13.0;
 
+    // Measure using semibold width so segment bounds never jitter when switching.
     let mut seg_widths = Vec::with_capacity(items.len());
     let mut galleys = Vec::with_capacity(items.len());
     for &(val, _icon, label) in items {
-        let is_selected = *current == val;
-        let font = if is_selected {
-            FontId::new(12.0, semibold())
-        } else {
-            FontId::new(12.0, FontFamily::Proportional)
-        };
-        let color = if is_selected { p.text } else { p.secondary };
         if label.is_empty() {
             seg_widths.push(34.0);
             galleys.push(None);
         } else {
-            let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
-            let w = 9.0 + icon_size + 5.0 + galley.size().x + 10.0;
+            let is_selected = *current == val;
+            let measure_w = ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), FontId::new(12.0, semibold()), Color32::PLACEHOLDER)
+                .size()
+                .x;
+            let font = if is_selected {
+                FontId::new(12.0, semibold())
+            } else {
+                FontId::new(12.0, FontFamily::Proportional)
+            };
+            let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+            let w = 9.0 + icon_size + 5.0 + measure_w + 10.0;
             seg_widths.push(w);
             galleys.push(Some(galley));
         }
@@ -180,38 +209,74 @@ pub fn mode_pill<T: Copy + PartialEq>(
         + seg_gap * (items.len().saturating_sub(1) as f32);
 
     let (outer_rect, outer_resp) = ui.allocate_exact_size(Vec2::new(total_width, total_height), Sense::hover());
+    let pill_id = outer_resp.id;
     let outer_radius = CornerRadius::same((total_height * 0.5).round() as u8);
-    if ui.is_rect_visible(outer_rect) {
-        ui.painter().rect_filled(outer_rect, outer_radius, p.pill_bg);
-        ui.painter().rect_stroke(outer_rect, outer_radius, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
-    }
-
-    let mut changed = false;
-    let mut x = outer_rect.left() + outer_pad;
     let seg_radius = CornerRadius::same((seg_height * 0.5).round() as u8);
 
-    for (idx, (&(val, icon, label), &w)) in items.iter().zip(seg_widths.iter()).enumerate() {
-        let seg_rect = Rect::from_min_size(Pos2::new(x, outer_rect.top() + outer_pad), Vec2::new(w, seg_height));
-        let seg_id = outer_resp.id.with(("mode_pill_seg", idx));
-        let resp = ui.interact(seg_rect, seg_id, Sense::click());
-        let is_selected = *current == val;
-        let hovered = resp.hovered();
+    // Precompute segment rects & collect interactions first so clicks update `selected_idx` immediately.
+    let mut seg_rects = Vec::with_capacity(items.len());
+    let mut hovered_flags = Vec::with_capacity(items.len());
+    let mut changed = false;
+    let mut x = outer_rect.left() + outer_pad;
 
-        if resp.clicked() && !is_selected {
+    for (idx, (&(val, _icon, _label), &w)) in items.iter().zip(seg_widths.iter()).enumerate() {
+        let seg_rect = Rect::from_min_size(Pos2::new(x, outer_rect.top() + outer_pad), Vec2::new(w, seg_height));
+        let seg_id = pill_id.with(("mode_pill_seg", idx));
+        let resp = ui.interact(seg_rect, seg_id, Sense::click());
+        if resp.clicked() && *current != val {
             *current = val;
             changed = true;
         }
+        seg_rects.push(seg_rect);
+        hovered_flags.push(resp.hovered());
+        x += w + seg_gap;
+    }
 
-        if ui.is_rect_visible(seg_rect) {
-            if is_selected {
-                ui.painter().rect_filled(seg_rect, seg_radius, p.pill_active);
-                let rim = if p.dark { Color32::from_white_alpha(24) } else { Color32::from_black_alpha(18) };
-                ui.painter().rect_stroke(seg_rect, seg_radius, Stroke::new(1.0, rim), StrokeKind::Inside);
-            } else if hovered {
-                ui.painter().rect_filled(seg_rect, seg_radius, p.hover);
+    let selected_idx = items.iter().position(|&(val, _, _)| *current == val).unwrap_or(0);
+    let slide_pos = ui.ctx().animate_value_with_time(pill_id.with("slide"), selected_idx as f32, 0.16);
+
+    if ui.is_rect_visible(outer_rect) {
+        // 1. Translucent outer capsule
+        ui.painter().rect_filled(outer_rect, outer_radius, p.pill_bg);
+        ui.painter()
+            .rect_stroke(outer_rect, outer_radius, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+
+        // 2. Smooth hover highlights behind inactive segments
+        for (idx, &seg_rect) in seg_rects.iter().enumerate() {
+            let is_selected = idx == selected_idx;
+            let hov_t = ui
+                .ctx()
+                .animate_bool_with_time(pill_id.with(("mode_pill_hov", idx)), hovered_flags[idx] && !is_selected, 0.10);
+            if hov_t > 0.01 {
+                let hov_bg = lerp_color(Color32::TRANSPARENT, p.hover, hov_t);
+                ui.painter().rect_filled(seg_rect, seg_radius, hov_bg);
             }
+        }
 
-            let fg = if is_selected || hovered { p.text } else { p.secondary };
+        // 3. Sliding active segment capsule at interpolated bounds
+        let max_idx = seg_rects.len().saturating_sub(1);
+        let clamped = slide_pos.clamp(0.0, max_idx as f32);
+        let lo = (clamped.floor() as usize).min(max_idx);
+        let hi = (lo + 1).min(max_idx);
+        let frac = clamped - lo as f32;
+        let r_lo = seg_rects[lo];
+        let r_hi = seg_rects[hi];
+        let capsule_min_x = r_lo.min.x + (r_hi.min.x - r_lo.min.x) * frac;
+        let capsule_max_x = r_lo.max.x + (r_hi.max.x - r_lo.max.x) * frac;
+        let capsule_rect = Rect::from_min_max(
+            Pos2::new(capsule_min_x, outer_rect.top() + outer_pad),
+            Pos2::new(capsule_max_x, outer_rect.top() + outer_pad + seg_height),
+        );
+        ui.painter().rect_filled(capsule_rect, seg_radius, p.pill_active);
+        let rim = if p.dark { Color32::from_white_alpha(22) } else { Color32::from_black_alpha(14) };
+        ui.painter()
+            .rect_stroke(capsule_rect, seg_radius, Stroke::new(1.0, rim), StrokeKind::Inside);
+
+        // 4. Foreground icons & labels painted cleanly over the sliding capsule
+        for (idx, (&(_val, icon, _label), &seg_rect)) in items.iter().zip(seg_rects.iter()).enumerate() {
+            let sel_t = (1.0 - (slide_pos - idx as f32).abs()).clamp(0.0, 1.0);
+            let hov_t = if hovered_flags[idx] { 1.0 } else { 0.0 };
+            let fg = lerp_color(p.secondary, p.text, sel_t.max(hov_t * 0.75));
             if let Some(galley) = galleys[idx].take() {
                 let ix = seg_rect.left() + 9.0 + icon_size * 0.5;
                 let icon_rect = Rect::from_center_size(Pos2::new(ix, seg_rect.center().y), Vec2::splat(icon_size));
@@ -224,10 +289,6 @@ pub fn mode_pill<T: Copy + PartialEq>(
                 icons::paint(ui.painter(), icon_rect, icon, fg);
             }
         }
-        if label.is_empty() {
-            let _ = resp;
-        }
-        x += w + seg_gap;
     }
 
     changed
@@ -272,34 +333,26 @@ pub fn sidebar_row(
 
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
+        let hov_t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), hovered && !selected, 0.10);
+        let sel_t = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.12);
         let radius = CornerRadius::same(6);
-        let bg = if selected {
-            p.sidebar_selected
-        } else if hovered {
-            p.hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        if bg != Color32::TRANSPARENT {
+        let hov_bg = lerp_color(Color32::TRANSPARENT, p.hover, hov_t);
+        let bg = lerp_color(hov_bg, p.sidebar_selected, sel_t);
+        if bg.a() > 0 {
             ui.painter().rect_filled(rect, radius, bg);
         }
 
         let mut x = rect.left() + 8.0 + indent;
 
         if let (Some(expanded), Some(cr)) = (disclosure, chevron_rect) {
-            let chev_icon = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
-            let chev_color = if selected || hovered {
-                p.secondary
-            } else {
-                p.tertiary
-            };
-            let ic_rect = Rect::from_center_size(cr.center(), Vec2::splat(11.0));
-            icons::paint(ui.painter(), ic_rect, chev_icon, chev_color);
+            let open_t = ui.ctx().animate_bool_with_time(resp.id.with("rot"), expanded, 0.15);
+            let chev_color = lerp_color(p.tertiary, p.secondary, sel_t.max(hov_t));
+            paint_rotated_chevron(ui.painter(), cr.center(), open_t * FRAC_PI_2, 1.6, 2.8, chev_color);
             x = cr.right() + 2.0;
         }
 
         let icon_size = 14.0;
-        let icon_color = if selected { p.accent } else { p.accent.gamma_multiply(0.92) };
+        let icon_color = lerp_color(p.accent.gamma_multiply(0.88), p.accent, sel_t.max(hov_t * 0.6));
         let icon_rect = Rect::from_center_size(Pos2::new(x + icon_size * 0.5, rect.center().y), Vec2::splat(icon_size));
         icons::paint(ui.painter(), icon_rect, icon, icon_color);
         x += icon_size + 7.0;
@@ -309,7 +362,7 @@ pub fn sidebar_row(
         if let Some(n) = count {
             let count_text = n.to_string();
             let count_font = FontId::new(11.0, FontFamily::Monospace);
-            let count_color = if selected { p.secondary } else { p.tertiary };
+            let count_color = lerp_color(p.tertiary, p.secondary, sel_t);
             let count_galley = ui.painter().layout_no_wrap(count_text, count_font, count_color);
             let count_w = count_galley.size().x;
             let count_pos = Pos2::new(right_limit - count_w, rect.center().y - count_galley.size().y * 0.5);
@@ -320,7 +373,7 @@ pub fn sidebar_row(
         // Single-line truncated label
         let label_w = (right_limit - x).max(0.0);
         if label_w > 4.0 {
-            let text_color = if selected { p.text } else { p.text.gamma_multiply(0.92) };
+            let text_color = lerp_color(p.text.gamma_multiply(0.90), p.text, sel_t.max(hov_t * 0.5));
             let font = if selected {
                 FontId::new(12.5, semibold())
             } else {
@@ -390,12 +443,6 @@ fn parse_slider_input(raw: &str, suffix: &str) -> Option<f32> {
     };
     let normalized = stripped.replace(',', ".");
     normalized.parse::<f32>().ok().filter(|v| v.is_finite())
-}
-
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |u: u8, v: u8| -> u8 { (f32::from(u) + (f32::from(v) - f32::from(u)) * t).round().clamp(0.0, 255.0) as u8 };
-    Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
 }
 
 fn paint_gradient_groove(painter: &egui::Painter, groove: Rect, gradient: SliderGradient, dark: bool) {
@@ -500,7 +547,7 @@ pub fn precision_slider_gradient(
     let is_modified = (*value - default_value).abs() > span * 1e-4;
     let readout_text = format_slider_value(*value, decimals, suffix, signed);
     let readout_font = FontId::new(11.0, FontFamily::Monospace);
-    let readout_color = if is_modified { p.text } else { p.secondary };
+    let readout_color = if is_modified { p.text.gamma_multiply(0.92) } else { p.secondary.gamma_multiply(0.84) };
     let readout_galley = ui.painter().layout_no_wrap(readout_text, readout_font, readout_color);
     let readout_w = if inline_edit.is_some() {
         (readout_galley.size().x + 14.0).max(54.0).min((width * 0.55).max(54.0))
@@ -522,9 +569,9 @@ pub fn precision_slider_gradient(
 
     let mut out = PrecisionSliderOut::default();
 
-    let thumb_r = 5.5;
-    let track_left = track_rect.left() + thumb_r;
-    let track_right = (track_rect.right() - thumb_r).max(track_left + 1.0);
+    let track_pad = 6.2;
+    let track_left = track_rect.left() + track_pad;
+    let track_right = (track_rect.right() - track_pad).max(track_left + 1.0);
     let track_w = (track_right - track_left).max(1.0);
 
     // Inline numeric editor or clickable readout pill
@@ -669,14 +716,18 @@ pub fn precision_slider_gradient(
 
     // Paint
     if ui.is_rect_visible(full_rect) {
+        let hovered = track_resp.hovered();
+        let dragging = track_resp.dragged();
+        let hover_t = ui.ctx().animate_bool_with_time(base_id.with("thumb"), hovered || dragging, 0.10);
+        let drag_t = ui.ctx().animate_bool_with_time(base_id.with("drag"), dragging, 0.10);
+        let readout_hov_t = ui
+            .ctx()
+            .animate_bool_with_time(base_id.with("readout_hov"), readout_hovered, 0.10);
         let painter = ui.painter();
 
-        // Label on left (truncated if narrow)
-        let label_color = if is_modified || track_resp.hovered() || track_resp.dragged() {
-            p.text
-        } else {
-            p.secondary
-        };
+        // Label on left (soft serene contrast, smoothly brightening on interaction)
+        let rest_label = if is_modified { p.text.gamma_multiply(0.92) } else { p.secondary.gamma_multiply(0.92) };
+        let label_color = lerp_color(rest_label, p.text, hover_t * 0.85);
         let label_w = label_rect.width().max(0.0);
         if label_w > 4.0 {
             let mut job = LayoutJob::single_section(
@@ -703,8 +754,9 @@ pub fn precision_slider_gradient(
 
         // Value readout pill on right (hidden while inline TextEdit is active)
         if inline_edit.is_none() {
-            if readout_hovered {
-                painter.rect_filled(readout_rect, CornerRadius::same(4), p.hover);
+            if readout_hov_t > 0.01 {
+                let pill_bg = lerp_color(Color32::TRANSPARENT, p.hover, readout_hov_t);
+                painter.rect_filled(readout_rect, CornerRadius::same(4), pill_bg);
             }
             let readout_pos = Pos2::new(
                 readout_rect.right() - 4.0 - readout_galley.size().x,
@@ -713,21 +765,21 @@ pub fn precision_slider_gradient(
             painter.galley(readout_pos, readout_galley, readout_color);
         }
 
-        // Track groove (3 px neutral capsule or 4 px Kelvin/Tint gradient)
+        // Sleek 3.0 pt track groove with subtle default center tick
         let cy = track_rect.center().y;
         let val_t = ((*value - min) / span).clamp(0.0, 1.0);
         let def_t = ((default_value - min) / span).clamp(0.0, 1.0);
         let val_x = track_left + val_t * track_w;
         let def_x = track_left + def_t * track_w;
+        let groove = Rect::from_min_max(Pos2::new(track_left, cy - 1.5), Pos2::new(track_right, cy + 1.5));
 
         if gradient == SliderGradient::None {
-            let groove = Rect::from_min_max(Pos2::new(track_left, cy - 1.5), Pos2::new(track_right, cy + 1.5));
             painter.rect_filled(groove, CornerRadius::same(2), p.slider_track);
 
-            // Default center tick mark
+            // Subtle default center tick mark
             painter.line_segment(
-                [Pos2::new(def_x, cy - 3.5), Pos2::new(def_x, cy + 3.5)],
-                Stroke::new(1.0, p.tertiary),
+                [Pos2::new(def_x, cy - 3.0), Pos2::new(def_x, cy + 3.0)],
+                Stroke::new(1.0, p.tertiary.gamma_multiply(0.72)),
             );
 
             // Active accent bar from default_value to current value
@@ -736,34 +788,29 @@ pub fn precision_slider_gradient(
                     Pos2::new(val_x.min(def_x), cy - 1.5),
                     Pos2::new(val_x.max(def_x), cy + 1.5),
                 );
-                painter.rect_filled(fill_rect, CornerRadius::same(2), p.accent);
+                painter.rect_filled(fill_rect, CornerRadius::same(2), p.accent.gamma_multiply(0.92));
             }
         } else {
-            let groove = Rect::from_min_max(Pos2::new(track_left, cy - 2.0), Pos2::new(track_right, cy + 2.0));
             paint_gradient_groove(painter, groove, gradient, p.dark);
 
-            // Default tick mark over the gradient
+            // Subtle default tick mark over the gradient
             painter.line_segment(
-                [Pos2::new(def_x, cy - 4.0), Pos2::new(def_x, cy + 4.0)],
-                Stroke::new(1.0, Color32::from_black_alpha(if p.dark { 160 } else { 120 })),
+                [Pos2::new(def_x, cy - 3.2), Pos2::new(def_x, cy + 3.2)],
+                Stroke::new(1.0, Color32::from_black_alpha(if p.dark { 130 } else { 95 })),
             );
         }
 
-        // Crisp 11 px circular thumb with subtle shadow & border
-        let active_thumb = track_resp.hovered() || track_resp.dragged();
-        let r = if active_thumb { 6.0 } else { thumb_r };
+        // Smoothly animated circular thumb (5.0 -> 6.2 pt on hover/drag)
+        let r = 5.0 + 1.2 * hover_t;
         let thumb_center = Pos2::new(val_x, cy);
         painter.circle_filled(
-            Pos2::new(thumb_center.x, thumb_center.y + 0.9),
+            Pos2::new(thumb_center.x, thumb_center.y + 0.8),
             r,
-            Color32::from_black_alpha(if p.dark { 105 } else { 52 }),
+            Color32::from_black_alpha(if p.dark { 90 } else { 42 }),
         );
         let thumb_fill = if p.dark { Color32::from_rgb(0xf2, 0xf2, 0xf5) } else { Color32::WHITE };
-        let thumb_stroke = if track_resp.dragged() {
-            Stroke::new(1.25, p.accent)
-        } else {
-            Stroke::new(1.0, Color32::from_black_alpha(if p.dark { 120 } else { 64 }))
-        };
+        let rest_stroke = Color32::from_black_alpha(if p.dark { 105 } else { 54 });
+        let thumb_stroke = Stroke::new(1.0 + 0.25 * drag_t, lerp_color(rest_stroke, p.accent, drag_t));
         painter.circle_filled(thumb_center, r, thumb_fill);
         painter.circle_stroke(thumb_center, r, thumb_stroke);
     }
@@ -796,7 +843,8 @@ pub fn collapsible_section<R>(
         ui.ctx().data_mut(|d| d.insert_persisted(section_id, is_open));
     }
 
-    let openness = ui.ctx().animate_bool(section_id.with("anim"), is_open);
+    let open_t = ui.ctx().animate_bool_with_time(section_id.with("rot"), is_open, 0.15);
+    let hov_t = ui.ctx().animate_bool_with_time(section_id.with("hov"), resp.hovered(), 0.10);
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -807,20 +855,15 @@ pub fn collapsible_section<R>(
         );
 
         let header_bg_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 1.0), rect.max);
-        if resp.hovered() {
-            painter.rect_filled(header_bg_rect, CornerRadius::same(5), p.hover);
+        if hov_t > 0.01 {
+            let hov_bg = lerp_color(Color32::TRANSPARENT, p.hover, hov_t);
+            painter.rect_filled(header_bg_rect, CornerRadius::same(5), hov_bg);
         }
 
-        // Animated chevron rotating cleanly from right (0) to down (FRAC_PI_2)
-        let angle = openness * FRAC_PI_2;
+        // Animated chevron rotating smoothly from right (0) to down (FRAC_PI_2)
         let center = Pos2::new(rect.left() + 9.0, rect.center().y + 0.5);
-        let rot = |dx: f32, dy: f32| -> Pos2 {
-            let (s, c) = angle.sin_cos();
-            Pos2::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c)
-        };
-        let chev_pts = vec![rot(-1.8, -3.2), rot(1.8, 0.0), rot(-1.8, 3.2)];
-        let chev_color = if resp.hovered() { p.text } else { p.secondary };
-        painter.add(Shape::Path(PathShape::line(chev_pts, Stroke::new(1.35, chev_color))));
+        let chev_color = lerp_color(p.secondary, p.text, hov_t);
+        paint_rotated_chevron(painter, center, open_t * FRAC_PI_2, 1.8, 3.2, chev_color);
 
         // Semibold title
         let title_pos = Pos2::new(rect.left() + 20.0, rect.center().y + 0.5);
@@ -920,7 +963,11 @@ pub fn collapsible_section_reset(
         }
     }
 
-    let openness = ui.ctx().animate_bool(section_id.with("anim"), is_open);
+    let open_t = ui.ctx().animate_bool_with_time(section_id.with("rot"), is_open, 0.15);
+    let hov_t = ui.ctx().animate_bool_with_time(section_id.with("hov"), toggle_resp.hovered(), 0.10);
+    let reset_hov_t = ui
+        .ctx()
+        .animate_bool_with_time(section_id.with("reset_hov"), modified && reset_hovered, 0.10);
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -930,20 +977,15 @@ pub fn collapsible_section_reset(
         );
 
         let header_bg_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 1.0), rect.max);
-        if toggle_resp.hovered() {
-            painter.rect_filled(header_bg_rect, CornerRadius::same(5), p.hover);
+        if hov_t > 0.01 {
+            let hov_bg = lerp_color(Color32::TRANSPARENT, p.hover, hov_t);
+            painter.rect_filled(header_bg_rect, CornerRadius::same(5), hov_bg);
         }
 
         // Animated rotating disclosure chevron
-        let angle = openness * FRAC_PI_2;
         let center = Pos2::new(rect.left() + 9.0, rect.center().y + 0.5);
-        let rot = |dx: f32, dy: f32| -> Pos2 {
-            let (s, c) = angle.sin_cos();
-            Pos2::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c)
-        };
-        let chev_pts = vec![rot(-1.8, -3.2), rot(1.8, 0.0), rot(-1.8, 3.2)];
-        let chev_color = if toggle_resp.hovered() { p.text } else { p.secondary };
-        painter.add(Shape::Path(PathShape::line(chev_pts, Stroke::new(1.35, chev_color))));
+        let chev_color = lerp_color(p.secondary, p.text, hov_t);
+        paint_rotated_chevron(painter, center, open_t * FRAC_PI_2, 1.8, 3.2, chev_color);
 
         // Semibold title
         let title_galley = painter.layout_no_wrap(title.to_owned(), FontId::new(12.0, semibold()), p.text);
@@ -958,10 +1000,11 @@ pub fn collapsible_section_reset(
             painter.circle_filled(Pos2::new(dot_x, rect.center().y + 0.5), 2.5, p.accent);
 
             // Subtle trailing Reset micro-button
-            if reset_hovered {
-                painter.rect_filled(reset_rect, CornerRadius::same(4), p.hover);
+            if reset_hov_t > 0.01 {
+                let reset_bg = lerp_color(Color32::TRANSPARENT, p.hover, reset_hov_t);
+                painter.rect_filled(reset_rect, CornerRadius::same(4), reset_bg);
             }
-            let fg = if reset_hovered { p.text } else { p.secondary };
+            let fg = lerp_color(p.secondary, p.text, reset_hov_t);
             icons::paint(
                 painter,
                 Rect::from_center_size(reset_rect.center(), Vec2::splat(11.5)),
@@ -1415,5 +1458,14 @@ mod tests {
         assert_eq!(parse_slider_input("-0,50", ""), Some(-0.5));
         assert_eq!(parse_slider_input("5500 K", " K"), Some(5500.0));
         assert_eq!(parse_slider_input("abc", ""), None);
+    }
+
+    #[test]
+    fn lerp_color_blends_opaque_and_translucent_cleanly() {
+        let hover = Color32::from_white_alpha(15);
+        assert_eq!(lerp_color(Color32::TRANSPARENT, hover, 0.0), Color32::TRANSPARENT);
+        assert_eq!(lerp_color(Color32::TRANSPARENT, hover, 1.0), hover);
+        let mid = lerp_color(Color32::from_rgb(0, 100, 200), Color32::from_rgb(100, 200, 0), 0.5);
+        assert_eq!(mid, Color32::from_rgb(50, 150, 100));
     }
 }

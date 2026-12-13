@@ -353,10 +353,23 @@ edit-mask-radius = Radius
 edit-mask-feather = Feather
 edit-mask-low = Low
 edit-mask-high = High
+edit-navigator = Navigator
+edit-layers-title = Layers & Masks
+edit-image-layer = Image Layer
+edit-layer-applies-to-image = These tools apply to Image Layer.
+edit-show-mask = Show Mask (M)
+edit-feather = Feather
+edit-add-layer = Add Layer
+edit-delete-layer = Delete Layer
+edit-snapshots-empty = No snapshots yet. Click + to save the current look.
+edit-history-empty = No edits yet.
 
 ## Viewer, Note Popover & Selective Paste
 viewer-exit-focus = Exit Focus
 viewer-fit = Fit
+viewer-zoom-actual = 100%
+viewer-pin-filmstrip = Pin Filmstrip
+viewer-unpin-filmstrip = Unpin Filmstrip (Auto-Hide)
 viewer-volume = Volume
 viewer-back-to-grid = Back to Grid
 viewer-compare-off = Off

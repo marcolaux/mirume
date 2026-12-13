@@ -31,15 +31,17 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
     egui::Panel::left("sidebar")
         .resizable(true)
-        .default_size(228.0)
-        .min_size(190.0)
+        .default_size(st.sidebar_width.clamp(180.0, 340.0))
+        .min_size(180.0)
         .max_size(340.0)
         .show_separator_line(false)
         .frame(egui::Frame::new().fill(p.sidebar))
         .show(ui, |ui| {
             let panel_rect = ui.max_rect();
-            // Crisp 1 px right hairline matching macOS split view divider.
-            ui.painter().vline(panel_rect.max.x - 0.5, panel_rect.y_range(), Stroke::new(1.0, p.hairline));
+            st.sidebar_width = panel_rect.width().clamp(180.0, 340.0);
+            // Delicate 1 px right hairline matching macOS split view divider.
+            ui.painter()
+                .vline(panel_rect.max.x - 0.5, panel_rect.y_range(), Stroke::new(1.0, p.hairline.gamma_multiply(0.85)));
 
             // ── Top 34 pt macOS header band aligned with traffic lights (centerY = 17 pt) ──
             sidebar_top_header_band(ui, p, f, out);
@@ -315,16 +317,8 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                                 }
                             }
 
-                            // ── Bin (foot section separated by a crisp hairline) ──
-                            ui.add_space(10.0);
-                            let sep_w = ui.available_width().max(1.0);
-                            let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(sep_w, 1.0), Sense::hover());
-                            ui.painter().hline(
-                                sep_rect.left() + 4.0..=sep_rect.right() - 4.0,
-                                sep_rect.center().y,
-                                Stroke::new(1.0, p.hairline),
-                            );
-                            ui.add_space(6.0);
+                            // ── Bin (calm airy foot spacing without noisy divider) ──
+                            ui.add_space(14.0);
 
                             let bin_row = widgets::sidebar_row(
                                 ui,
@@ -858,7 +852,7 @@ fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str)
     let h = 25.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let radius = CornerRadius::same(11);
-    let fill = if p.dark { Color32::from_rgb(0x36, 0x36, 0x3a) } else { Color32::from_rgb(0xe3, 0xe3, 0xe8) };
+    let fill = if p.dark { Color32::from_white_alpha(15) } else { Color32::from_black_alpha(11) };
 
     let has_text = !text.is_empty();
     let clear_w = if has_text { 20.0 } else { 6.0 };
@@ -882,7 +876,7 @@ fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str)
                         .id_salt("sidebar-search-input")
                         .frame(egui::Frame::NONE)
                         .font(FontId::new(12.0, FontFamily::Proportional))
-                        .hint_text(RichText::new(hint).size(12.0).color(p.secondary))
+                        .hint_text(RichText::new(hint).size(12.0).color(p.tertiary))
                         .desired_width(input_rect.width()),
                 )
             },
@@ -890,28 +884,33 @@ fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str)
         .inner;
 
     let focused = edit_resp.has_focus();
-    let stroke = if focused {
-        Stroke::new(1.25, p.accent.gamma_multiply(0.85))
-    } else {
-        Stroke::new(1.0, p.pill_stroke)
-    };
+    let focus_t = ui
+        .ctx()
+        .animate_bool_with_time(ui.make_persistent_id("sidebar-search-focus"), focused, 0.12);
     ui.painter().set(bg_idx, egui::Shape::rect_filled(rect, radius, fill));
-    ui.painter()
-        .set(stroke_idx, egui::Shape::rect_stroke(rect, radius, stroke, StrokeKind::Inside));
+    if focus_t > 0.01 {
+        let stroke = Stroke::new(1.2, p.accent.gamma_multiply(0.80 * focus_t));
+        ui.painter()
+            .set(stroke_idx, egui::Shape::rect_stroke(rect, radius, stroke, StrokeKind::Inside));
+    }
 
     // Leading magnifying glass icon
     let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 13.0, rect.center().y), Vec2::splat(12.0));
-    let icon_color = if focused { p.accent } else { p.secondary };
+    let icon_color = if focused { p.accent } else { p.secondary.gamma_multiply(0.90) };
     icons::paint(ui.painter(), icon_rect, Icon::Search, icon_color);
 
     // Trailing clear × button when non-empty
     if has_text {
         let clear_rect = Rect::from_center_size(Pos2::new(rect.right() - 11.0, rect.center().y), Vec2::splat(16.0));
         let clear_resp = ui.interact(clear_rect, ui.make_persistent_id("sidebar-search-clear"), Sense::click());
-        let fg = if clear_resp.hovered() { p.text } else { p.secondary };
-        if clear_resp.hovered() {
-            ui.painter().circle_filled(clear_rect.center(), 7.0, p.hover);
+        let clear_hov = ui
+            .ctx()
+            .animate_bool_with_time(clear_resp.id.with("hov"), clear_resp.hovered(), 0.10);
+        if clear_hov > 0.01 {
+            ui.painter()
+                .circle_filled(clear_rect.center(), 7.0, p.hover.gamma_multiply(clear_hov));
         }
+        let fg = if clear_resp.hovered() { p.text } else { p.secondary };
         icons::paint(
             ui.painter(),
             Rect::from_center_size(clear_rect.center(), Vec2::splat(9.0)),
@@ -1103,6 +1102,7 @@ mod tests {
                 grid_date_range: None,
                 filmstrip_thumbs: &thumbs,
                 viewer_zoom_pct: None,
+                viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
                 compare: CompareChoice::Off,
                 surround_bg: SurroundBg::Dark,
                 histogram: None,
@@ -1132,6 +1132,7 @@ mod tests {
                 show(ui, &mut st, &frame, &mut out);
             });
             full.textures_delta.clear();
+            assert!((180.0..=340.0).contains(&st.sidebar_width));
 
             // Also verify search narrowing expands matching nested child
             st.sidebar_search = "kyoto".into();

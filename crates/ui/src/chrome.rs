@@ -226,24 +226,27 @@ fn paint_floating_leading_chrome(
     f: &Frame<'_>,
     out: &mut Output,
 ) {
-    let p = f.palette;
+    let p = if glass { floating_glass_palette(f.palette) } else { *f.palette };
     let x = window_rect.min.x + f.leading_inset.max(10.0);
     let y = window_rect.min.y + 17.0 - if glass { 13.0 } else { 11.0 };
+    let hit_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(if glass { 68.0 } else { 60.0 }, if glass { 26.0 } else { 22.0 }));
+    let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| hit_rect.expand(4.0).contains(pos));
+    let hover_t = ctx.animate_bool_with_time(egui::Id::unique("floating-leading-hover"), hovered, 0.14);
 
     egui::Area::new(egui::Id::unique("floating-leading-chrome"))
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
-            let frame = if glass { floating_glass_frame() } else { egui::Frame::NONE };
+            let frame = if glass { floating_glass_frame(hover_t) } else { egui::Frame::NONE };
             frame.show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if widgets::chrome_icon_button(ui, p, Icon::Plus, false, &f.tr.t("cmd-library-add-folder"))
+                    if widgets::chrome_icon_button(ui, &p, Icon::Plus, false, &f.tr.t("cmd-library-add-folder"))
                         .clicked()
                     {
                         out.actions.push(cmd(catalog::LIBRARY_ADD_FOLDER));
                     }
-                    if widgets::chrome_icon_button(ui, p, Icon::Sidebar, false, &f.tr.t("toolbar-sidebar-tip"))
+                    if widgets::chrome_icon_button(ui, &p, Icon::Sidebar, false, &f.tr.t("toolbar-sidebar-tip"))
                         .clicked()
                     {
                         out.actions.push(cmd(catalog::VIEW_TOGGLE_SIDEBAR));
@@ -260,19 +263,22 @@ fn paint_floating_trailing_chrome(
     f: &Frame<'_>,
     out: &mut Output,
 ) {
-    let p = f.palette;
+    let p = if glass { floating_glass_palette(f.palette) } else { *f.palette };
     let pad = if glass { 4.0 } else { 0.0 };
     let w = 28.0 + pad * 2.0;
     let x = (window_rect.max.x - 10.0 - w).max(window_rect.min.x);
     let y = window_rect.min.y + 17.0 - if glass { 13.0 } else { 11.0 };
+    let hit_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, if glass { 26.0 } else { 22.0 }));
+    let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| hit_rect.expand(4.0).contains(pos));
+    let hover_t = ctx.animate_bool_with_time(egui::Id::unique("floating-trailing-hover"), hovered, 0.14);
 
     egui::Area::new(egui::Id::unique("floating-trailing-chrome"))
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
-            let frame = if glass { floating_glass_frame() } else { egui::Frame::NONE };
+            let frame = if glass { floating_glass_frame(hover_t) } else { egui::Frame::NONE };
             frame.show(ui, |ui| {
-                if widgets::chrome_icon_button(ui, p, Icon::Inspector, false, &f.tr.t("toolbar-inspector-tip"))
+                if widgets::chrome_icon_button(ui, &p, Icon::Inspector, false, &f.tr.t("toolbar-inspector-tip"))
                     .clicked()
                 {
                     out.actions.push(cmd(catalog::VIEW_TOGGLE_INSPECTOR));
@@ -281,10 +287,23 @@ fn paint_floating_trailing_chrome(
         });
 }
 
-fn floating_glass_frame() -> egui::Frame {
+fn floating_glass_palette(p: &Palette) -> Palette {
+    Palette {
+        dark: true,
+        text: Color32::from_rgb(0xf2, 0xf2, 0xf6),
+        secondary: Color32::from_rgb(0xc8, 0xc8, 0xd0),
+        hover: Color32::from_white_alpha(28),
+        ..*p
+    }
+}
+
+fn floating_glass_frame(hover_t: f32) -> egui::Frame {
+    let t = hover_t.clamp(0.0, 1.0);
+    let bg_alpha = (176.0 + 38.0 * t).round() as u8;
+    let rim_alpha = (30.0 + 28.0 * t).round() as u8;
     egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, 188))
-        .stroke(Stroke::new(1.0, Color32::from_white_alpha(36)))
+        .fill(Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, bg_alpha))
+        .stroke(Stroke::new(1.0, Color32::from_white_alpha(rim_alpha)))
         .corner_radius(CornerRadius::same(13))
         .inner_margin(Margin::symmetric(4, 2))
 }
@@ -977,6 +996,7 @@ mod tests {
             grid_date_range: None,
             filmstrip_thumbs: &thumbs,
             viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
             compare: CompareChoice::Off,
             surround_bg: SurroundBg::Dark,
             histogram: None,

@@ -353,10 +353,23 @@ edit-mask-radius = Radius
 edit-mask-feather = Weiche Kante
 edit-mask-low = Tief
 edit-mask-high = Hoch
+edit-navigator = Navigator
+edit-layers-title = Ebenen & Masken
+edit-image-layer = Bildebene
+edit-layer-applies-to-image = Diese Werkzeuge gelten für die Bildebene.
+edit-show-mask = Maske anzeigen (M)
+edit-feather = Weiche Kante
+edit-add-layer = Ebene hinzufügen
+edit-delete-layer = Ebene löschen
+edit-snapshots-empty = Noch keine Schnappschüsse. + speichert den aktuellen Stand.
+edit-history-empty = Noch keine Bearbeitungen.
 
 ## Betrachter, Schnellnotiz & Selektives Einsetzen
 viewer-exit-focus = Fokus beenden
 viewer-fit = Einpassen
+viewer-zoom-actual = 100 %
+viewer-pin-filmstrip = Filmstreifen anheften
+viewer-unpin-filmstrip = Filmstreifen lösen (Auto-Ausblenden)
 viewer-volume = Lautstärke
 viewer-back-to-grid = Zur Übersicht
 viewer-compare-off = Aus

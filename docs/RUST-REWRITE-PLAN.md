@@ -289,12 +289,16 @@ Drag folders in and see everything sorted by modification date, fast.
   develop, snapshots, styles), viewer filmstrip/compare/focus/surround/video
   HUD/export and paste sheets, workspace tabs and Grid|Viewer Split.
 - **Status (2026-12-13): built and verified side-by-side against the isolated
-  Debug Swift app (173 workspace tests, Clippy & Win/Linux cross-check clean,
-  preview app rebuilt).** Borderless traffic-light chrome, real thumbnail
-  filmstrip, 52 pt left-edge date timeline, below-image captions, icon-only
-  inspector pills, Tone Curves, Mask geometry controls, clickable History,
-  batch/resized Export, Quick Note popover, Shortcuts sheet, General+Team
-  Settings, and 100% EN/DE localization. Ready for M5.
+  Debug Swift app + Pass 3 UX polish (178 workspace tests, Clippy clean,
+  preview app rebuilt).** Borderless traffic-light chrome, edge-peek + pinnable
+  real-thumbnail filmstrip (`Left ↔ Bottom`, per-edge sizes), serene auto-hiding
+  floating viewer pill, side-by-side foldable Histogram + Navigator (live
+  viewport box + drag-to-pan + `Fit`/`100%`), pinned Advanced `Layers & Masks`
+  panel, zero-jump Tone Curves, pinned `Snapshots` + `History` footer outside
+  tool scroll, smooth 120 Hz animations, persisted `ui_state.json` via
+  `WriteGate`, 52 pt left-edge date timeline, below-image captions, batch/resized
+  Export, Quick Note popover, Shortcuts sheet, General+Team Settings, and 100%
+  EN/DE localization (390/390 Fluent IDs). Ready for M5.
 
 ### M5: Windows and Linux beta
 

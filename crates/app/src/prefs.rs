@@ -1,0 +1,321 @@
+//! Persistent UI state (`ui_state.json` next to `library.sqlite`) saved
+//! atomically through [`WriteGate::replace_own`].
+//!
+//! Remembers sidebar open/width, inspector open/width/face/mode/tab and
+//! collapsible overview/layers/snapshots/history states, filmstrip pin/edge/
+//! per-edge size, grid tile size & sort & scope, window size, and user settings
+//! across launches (skipped cleanly in `--memory` mode).
+
+use std::path::{Path, PathBuf};
+
+use mirume_fsio::write::WriteGate;
+use mirume_ui::chrome::{
+    EditMode, EditTab, FilmstripEdge, InspectorFace, Settings, SidebarScope, SortMode, SurroundBg, WindowUi,
+};
+use mirume_ui::i18n::Language;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPrefs {
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub inspector_open: bool,
+    pub inspector_width: f32,
+    pub inspector_face: String,
+    pub edit_mode: String,
+    pub edit_tab: String,
+    pub histogram_open: bool,
+    pub navigator_open: bool,
+    pub layers_open: bool,
+    pub snapshots_open: bool,
+    pub history_open: bool,
+    pub filmstrip_pinned: bool,
+    pub filmstrip_edge: String,
+    pub filmstrip_left_width: f32,
+    pub filmstrip_bottom_height: f32,
+    pub grid_tile: f32,
+    pub grid_sort: String,
+    pub grid_scope_kind: String,
+    pub grid_scope_value: String,
+    pub window_width: f64,
+    pub window_height: f64,
+    pub language: Option<String>,
+    pub cap_60: bool,
+    pub write_xmp_ratings: bool,
+    pub default_surround_bg: String,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            sidebar_open: true,
+            sidebar_width: 220.0,
+            inspector_open: false,
+            inspector_width: 292.0,
+            inspector_face: "info".into(),
+            edit_mode: "easy".into(),
+            edit_tab: "adjust".into(),
+            histogram_open: true,
+            navigator_open: true,
+            layers_open: false,
+            snapshots_open: false,
+            history_open: false,
+            filmstrip_pinned: false,
+            filmstrip_edge: "left".into(),
+            filmstrip_left_width: 116.0,
+            filmstrip_bottom_height: 92.0,
+            grid_tile: 168.0,
+            grid_sort: "date_oldest".into(),
+            grid_scope_kind: "all".into(),
+            grid_scope_value: String::new(),
+            window_width: 1340.0,
+            window_height: 860.0,
+            language: None,
+            cap_60: false,
+            write_xmp_ratings: true,
+            default_surround_bg: "dark".into(),
+        }
+    }
+}
+
+impl UiPrefs {
+    pub fn path_for_library(library_path: Option<&Path>) -> Option<PathBuf> {
+        let dir = library_path?.parent()?;
+        Some(dir.join("ui_state.json"))
+    }
+
+    pub fn load(path: Option<&Path>) -> Self {
+        let Some(p) = path else { return Self::default() };
+        std::fs::read(p)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: Option<&Path>, gate: &WriteGate) {
+        let Some(p) = path else { return };
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            let _ = gate.replace_own(p, &bytes);
+        }
+    }
+
+    pub fn apply_to_ui(&self, ui: &mut WindowUi) {
+        ui.sidebar = self.sidebar_open;
+        ui.sidebar_width = self.sidebar_width.clamp(180.0, 340.0);
+        ui.inspector = self.inspector_open;
+        ui.inspector_width = self.inspector_width.clamp(260.0, 420.0);
+        ui.inspector_face = match self.inspector_face.as_str() {
+            "edit" => InspectorFace::Edit,
+            _ => InspectorFace::Info,
+        };
+        ui.edit_mode = match self.edit_mode.as_str() {
+            "advanced" => EditMode::Advanced,
+            _ => EditMode::Easy,
+        };
+        ui.edit_tab = match self.edit_tab.as_str() {
+            "color" => EditTab::Color,
+            "detail" => EditTab::Detail,
+            "effects" => EditTab::Effects,
+            "monochrome" => EditTab::Monochrome,
+            _ => EditTab::Adjust,
+        };
+        ui.histogram_open = self.histogram_open;
+        ui.navigator_open = self.navigator_open;
+        ui.layers_open = self.layers_open;
+        ui.snapshots_open = self.snapshots_open;
+        ui.history_open = self.history_open;
+        ui.filmstrip_pinned = self.filmstrip_pinned;
+        ui.filmstrip_edge = match self.filmstrip_edge.as_str() {
+            "bottom" => FilmstripEdge::Bottom,
+            _ => FilmstripEdge::Left,
+        };
+        ui.filmstrip_left_width = self.filmstrip_left_width.clamp(70.0, 336.0);
+        ui.filmstrip_bottom_height = self.filmstrip_bottom_height.clamp(64.0, 260.0);
+    }
+
+    pub fn capture_from(
+        ui: &WindowUi,
+        grid_tile: f32,
+        sort: SortMode,
+        scope: &SidebarScope,
+        window_size: (f64, f64),
+        settings: Settings,
+    ) -> Self {
+        let (scope_kind, scope_val) = match scope {
+            SidebarScope::AllMedia => ("all", String::new()),
+            SidebarScope::Bin => ("bin", String::new()),
+            SidebarScope::MissingFiles => ("missing", String::new()),
+            SidebarScope::UnknownCamera => ("unknown_camera", String::new()),
+            SidebarScope::Camera(c) => ("camera", c.clone()),
+            SidebarScope::Root(k) => ("root", k.to_string()),
+            SidebarScope::Album(k) => ("album", k.to_string()),
+            SidebarScope::SmartAlbum(k) => ("smart_album", k.to_string()),
+            SidebarScope::Folder { root_key, rel_prefix } => ("folder", format!("{root_key}:{rel_prefix}")),
+        };
+        Self {
+            sidebar_open: ui.sidebar,
+            sidebar_width: ui.sidebar_width.clamp(180.0, 340.0),
+            inspector_open: ui.inspector,
+            inspector_width: ui.inspector_width.clamp(260.0, 420.0),
+            inspector_face: match ui.inspector_face {
+                InspectorFace::Info => "info",
+                InspectorFace::Edit => "edit",
+            }
+            .into(),
+            edit_mode: match ui.edit_mode {
+                EditMode::Easy => "easy",
+                EditMode::Advanced => "advanced",
+            }
+            .into(),
+            edit_tab: match ui.edit_tab {
+                EditTab::Adjust => "adjust",
+                EditTab::Color => "color",
+                EditTab::Detail => "detail",
+                EditTab::Effects => "effects",
+                EditTab::Monochrome => "monochrome",
+            }
+            .into(),
+            histogram_open: ui.histogram_open,
+            navigator_open: ui.navigator_open,
+            layers_open: ui.layers_open,
+            snapshots_open: ui.snapshots_open,
+            history_open: ui.history_open,
+            filmstrip_pinned: ui.filmstrip_pinned,
+            filmstrip_edge: match ui.filmstrip_edge {
+                FilmstripEdge::Left => "left",
+                FilmstripEdge::Bottom => "bottom",
+            }
+            .into(),
+            filmstrip_left_width: ui.filmstrip_left_width.clamp(70.0, 336.0),
+            filmstrip_bottom_height: ui.filmstrip_bottom_height.clamp(64.0, 260.0),
+            grid_tile: grid_tile.clamp(64.0, 320.0),
+            grid_sort: match sort {
+                SortMode::DateOldest => "date_oldest",
+                SortMode::DateNewest => "date_newest",
+                SortMode::Filename => "filename",
+                SortMode::Rating => "rating",
+            }
+            .into(),
+            grid_scope_kind: scope_kind.into(),
+            grid_scope_value: scope_val,
+            window_width: window_size.0.clamp(780.0, 4096.0),
+            window_height: window_size.1.clamp(500.0, 2560.0),
+            language: settings.language.map(|l| match l {
+                Language::English => "en".into(),
+                Language::German => "de".into(),
+            }),
+            cap_60: settings.cap_60,
+            write_xmp_ratings: settings.write_xmp_ratings,
+            default_surround_bg: match settings.default_surround_bg {
+                SurroundBg::Black => "black",
+                SurroundBg::Dark => "dark",
+                SurroundBg::MidGrey => "mid_grey",
+                SurroundBg::White => "white",
+            }
+            .into(),
+        }
+    }
+
+    pub fn sort_mode(&self) -> SortMode {
+        match self.grid_sort.as_str() {
+            "date_newest" => SortMode::DateNewest,
+            "filename" => SortMode::Filename,
+            "rating" => SortMode::Rating,
+            _ => SortMode::DateOldest,
+        }
+    }
+
+    pub fn sidebar_scope(&self) -> SidebarScope {
+        match self.grid_scope_kind.as_str() {
+            "bin" => SidebarScope::Bin,
+            "missing" => SidebarScope::MissingFiles,
+            "unknown_camera" => SidebarScope::UnknownCamera,
+            "camera" if !self.grid_scope_value.is_empty() => SidebarScope::Camera(self.grid_scope_value.clone()),
+            "root" => self.grid_scope_value.parse::<i64>().map_or(SidebarScope::AllMedia, SidebarScope::Root),
+            "album" => self.grid_scope_value.parse::<i64>().map_or(SidebarScope::AllMedia, SidebarScope::Album),
+            "smart_album" => {
+                self.grid_scope_value.parse::<i64>().map_or(SidebarScope::AllMedia, SidebarScope::SmartAlbum)
+            }
+            "folder" => self
+                .grid_scope_value
+                .split_once(':')
+                .and_then(|(rk, p)| Some(SidebarScope::Folder { root_key: rk.parse().ok()?, rel_prefix: p.to_owned() }))
+                .unwrap_or(SidebarScope::AllMedia),
+            _ => SidebarScope::AllMedia,
+        }
+    }
+
+    pub fn to_settings(&self, auto_check_updates: bool) -> Settings {
+        Settings {
+            language: match self.language.as_deref() {
+                Some("en") => Some(Language::English),
+                Some("de") => Some(Language::German),
+                _ => None,
+            },
+            cap_60: self.cap_60,
+            animate: false,
+            auto_check_updates,
+            write_xmp_ratings: self.write_xmp_ratings,
+            default_surround_bg: match self.default_surround_bg.as_str() {
+                "black" => SurroundBg::Black,
+                "mid_grey" => SurroundBg::MidGrey,
+                "white" => SurroundBg::White,
+                _ => SurroundBg::Dark,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_prefs_round_trip_through_write_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = WriteGate::new();
+        gate.allow(dir.path()).unwrap();
+        let path = dir.path().join("ui_state.json");
+
+        let ui = WindowUi {
+            sidebar: false,
+            sidebar_width: 248.0,
+            inspector: true,
+            inspector_face: InspectorFace::Edit,
+            edit_mode: EditMode::Advanced,
+            filmstrip_pinned: true,
+            filmstrip_edge: FilmstripEdge::Bottom,
+            filmstrip_bottom_height: 110.0,
+            navigator_open: false,
+            ..WindowUi::default()
+        };
+
+        let prefs = UiPrefs::capture_from(
+            &ui,
+            210.0,
+            SortMode::DateNewest,
+            &SidebarScope::Camera("ILCE-7M4".into()),
+            (1440.0, 900.0),
+            Settings { write_xmp_ratings: false, default_surround_bg: SurroundBg::MidGrey, ..Settings::default() },
+        );
+        prefs.save(Some(&path), &gate);
+
+        let loaded = UiPrefs::load(Some(&path));
+        assert_eq!(loaded, prefs);
+        assert_eq!(loaded.sort_mode(), SortMode::DateNewest);
+        assert_eq!(loaded.sidebar_scope(), SidebarScope::Camera("ILCE-7M4".into()));
+
+        let mut restored = WindowUi::default();
+        loaded.apply_to_ui(&mut restored);
+        assert!(!restored.sidebar);
+        assert_eq!(restored.sidebar_width, 248.0);
+        assert!(restored.inspector);
+        assert_eq!(restored.inspector_face, InspectorFace::Edit);
+        assert_eq!(restored.edit_mode, EditMode::Advanced);
+        assert!(restored.filmstrip_pinned);
+        assert_eq!(restored.filmstrip_edge, FilmstripEdge::Bottom);
+        assert_eq!(restored.filmstrip_bottom_height, 110.0);
+        assert!(!restored.navigator_open);
+    }
+}

@@ -15,6 +15,7 @@
 mod layer;
 #[cfg(target_os = "macos")]
 mod mac;
+mod prefs;
 mod storage;
 mod updater;
 mod workspace;
@@ -51,6 +52,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Window, WindowId};
 
 use crate::layer::{ActiveMode, ContentConfig, ContentLayer, LayerHandle};
+use crate::prefs::UiPrefs;
 use crate::workspace::{
     ExportItemSpec, ExportRequest, LibrarySnapshot, WorkspaceTab, apply_selective_paste, filter_and_sort_items,
     rate_file_with_xmp, read_snapshot, run_export_job, to_viewer_bg, to_viewer_compare,
@@ -845,6 +847,9 @@ struct App {
     library: Arc<Library>,
     thumbs: Arc<ThumbnailStore>,
     thumbs_path: Option<PathBuf>,
+    prefs_path: Option<PathBuf>,
+    prefs: UiPrefs,
+    prefs_last_saved: Instant,
     snapshot: LibrarySnapshot,
     copied_recipe: Option<EditRecipe>,
     progress: Option<ProgressState>,
@@ -933,12 +938,40 @@ impl App {
         }
     }
 
+    fn save_prefs_from_focused(&mut self, force: bool) {
+        if self.prefs_path.is_none() {
+            return;
+        }
+        if !force && self.prefs_last_saved.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        let target = self.focused.or_else(|| self.order.first().copied());
+        let Some(win) = target.and_then(|id| self.windows.get(&id)) else { return };
+        let scale = win.window.scale_factor().max(1.0);
+        let sz = win.window.inner_size();
+        let win_size = (sz.width as f64 / scale, sz.height as f64 / scale);
+        let tab = win.tab();
+        let next = UiPrefs::capture_from(
+            &win.ui,
+            win.grid.params().tile as f32,
+            tab.filter.sort,
+            &tab.scope,
+            win_size,
+            self.settings,
+        );
+        if next != self.prefs {
+            self.prefs = next;
+            self.prefs.save(self.prefs_path.as_deref(), &self.gate);
+            self.prefs_last_saved = Instant::now();
+        }
+    }
+
     fn open_window(&mut self, event_loop: &ActiveEventLoop) {
         let n = self.order.len();
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title("Mirume")
-            .with_inner_size(winit::dpi::LogicalSize::new(1340.0, 860.0))
+            .with_inner_size(winit::dpi::LogicalSize::new(self.prefs.window_width, self.prefs.window_height))
             .with_min_inner_size(winit::dpi::LogicalSize::new(780.0, 500.0))
             .with_visible(false);
         #[cfg(target_os = "macos")]
@@ -1005,7 +1038,8 @@ impl App {
         trace(self.started, "window + gpu");
         let size = window.inner_size();
         let scale = window.scale_factor();
-        let initial_tab = WorkspaceTab::new(1, SidebarScope::AllMedia);
+        let mut initial_tab = WorkspaceTab::new(1, self.prefs.sidebar_scope());
+        initial_tab.filter.sort = self.prefs.sort_mode();
         let (initial_items, initial_order) =
             filter_and_sort_items(&self.snapshot, &initial_tab.scope, &initial_tab.filter);
         let mut grid = GridModel::new(
@@ -1014,7 +1048,7 @@ impl App {
             Params {
                 viewport_w: size.width as f64 / scale,
                 viewport_h: size.height as f64 / scale,
-                tile: 168.0,
+                tile: f64::from(self.prefs.grid_tile.clamp(64.0, 320.0)),
                 ..Params::default()
             },
             scale,
@@ -1099,11 +1133,12 @@ impl App {
         // VoiceOver: the adapter must exist before the window is shown.
         state.init_accesskit(event_loop, &window, self.proxy.clone());
         let egui = egui_wgpu::Renderer::new(&gpu.device, CHROME_FORMAT, egui_wgpu::RendererOptions::default());
-        let ui = WindowUi {
+        let mut ui = WindowUi {
             force_viewer: self.args.test_image,
             animate_overlay: self.args.chrome_anim,
             ..WindowUi::default()
         };
+        self.prefs.apply_to_ui(&mut ui);
         trace(self.started, "egui state + renderer");
         window.set_visible(true);
         window.focus_window();
@@ -1184,6 +1219,7 @@ impl App {
     }
 
     fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        self.save_prefs_from_focused(true);
         if let Some(mut win) = self.windows.remove(&id) {
             win.renderer.stop();
         }
@@ -1278,8 +1314,10 @@ impl App {
         let viewing = win.is_viewing() && win.selected.is_some() && !split_active;
         let grid_visible = (!viewing || split_active) && !win.ui.force_viewer && !roots.is_empty() && !win.items.is_empty();
 
-        // Pump real filmstrip thumbnail textures lazily when filmstrip is visible.
-        if viewing && win.ui.filmstrip_open && !win.ui.focus_mode {
+        // Pump real thumbnail textures lazily whenever filmstrip OR Navigator needs them.
+        let need_filmstrip_thumbs = viewing && !win.ui.focus_mode && (win.ui.filmstrip_pinned || win.ui.filmstrip_peeked);
+        let need_navigator_thumb = win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit && win.ui.navigator_open;
+        if need_filmstrip_thumbs || need_navigator_thumb {
             let more = win.filmstrip_thumbs.pump(&win.ctx, &thumbs, &win.items, win.selected);
             if more {
                 win.dirty = true;
@@ -1343,6 +1381,14 @@ impl App {
         let history_cursor = win.active_edit.as_ref().map_or(0, |e| e.history.cursor());
 
         let viewer_zoom_pct = win.viewer_zoom_pct();
+        let viewer_visible_rect = win
+            .viewer_rect_pts
+            .or(win.content_rect_pts)
+            .map(|rect| {
+                let s = win.window.scale_factor() as f32;
+                win.viewer.visible_normalized_rect([rect.width() * s, rect.height() * s], win.viewer_image_px())
+            })
+            .unwrap_or([0.0, 0.0, 1.0, 1.0]);
         let grid_tile = win.grid.params().tile as f32;
         let video_state = win.video_player.as_ref().map(|(_, p)| p.state());
         let video_playing = video_state.map(|s| s.playing);
@@ -1393,6 +1439,7 @@ impl App {
             grid_date_range,
             filmstrip_thumbs: &win.filmstrip_thumbs.ids,
             viewer_zoom_pct,
+            viewer_visible_rect,
             compare: win.compare,
             surround_bg: win.surround_bg,
             histogram: latest_histogram.as_ref(),
@@ -1863,6 +1910,38 @@ impl App {
                         let vp = [rect.width() * s, rect.height() * s];
                         let img = win.viewer_image_px();
                         win.viewer.toggle_fit_or_actual([pos[0] * s, pos[1] * s], vp, img);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::ViewerSetFit => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.viewer.set_fit();
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::ViewerSetActual => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.viewer.set_actual(1.0);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::ViewerPanToNormalized(center) => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(rect) = win.viewer_rect_pts.or(win.content_rect_pts)
+                    {
+                        let s = win.window.scale_factor() as f32;
+                        let vp = [rect.width() * s, rect.height() * s];
+                        let img = win.viewer_image_px();
+                        win.viewer.pan_to_normalized(center, vp, img);
                         if win.viewer.publish() {
                             win.renderer.request_frame();
                             win.dirty = true;
@@ -2639,7 +2718,7 @@ impl App {
                         }
                     }
                     catalog::VIEW_TOGGLE_FOCUS => win.ui.focus_mode = !win.ui.focus_mode,
-                    catalog::VIEW_TOGGLE_FILMSTRIP => win.ui.filmstrip_open = !win.ui.filmstrip_open,
+                    catalog::VIEW_TOGGLE_FILMSTRIP => win.ui.filmstrip_pinned = !win.ui.filmstrip_pinned,
                     catalog::VIEW_TOGGLE_COMPARE => {
                         let next = match win.compare {
                             CompareChoice::Off => CompareChoice::Split(0.5),
@@ -3188,6 +3267,7 @@ impl ApplicationHandler<UserEvent> for App {
                 wake = Some(wake.map_or(t, |w| w.min(t)));
             }
         }
+        self.save_prefs_from_focused(false);
         event_loop.set_control_flow(match wake {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
@@ -3246,15 +3326,10 @@ fn main() {
     }
 
     let updater = updater::Updater::new();
-    let settings = Settings {
-        language: None,
-        cap_60: false,
-        animate: false,
-        auto_check_updates: updater.state().auto_checks,
-        write_xmp_ratings: true,
-        default_surround_bg: SurroundBg::Dark,
-    };
-    let language = Language::from_system();
+    let prefs_path = if args.memory { None } else { UiPrefs::path_for_library(library.path()) };
+    let prefs = UiPrefs::load(prefs_path.as_deref());
+    let settings = prefs.to_settings(updater.state().auto_checks);
+    let language = settings.language.unwrap_or_else(Language::from_system);
     #[cfg(target_os = "macos")]
     let fonts = {
         let f = mac::system_fonts();
@@ -3277,6 +3352,9 @@ fn main() {
         library,
         thumbs,
         thumbs_path,
+        prefs_path,
+        prefs,
+        prefs_last_saved: Instant::now(),
         snapshot,
         copied_recipe: None,
         progress: None,

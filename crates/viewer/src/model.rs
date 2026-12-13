@@ -455,6 +455,34 @@ impl ViewerModel {
         }
     }
 
+    /// Returns the currently visible portion of the image in normalized image
+    /// coordinates `[min_x, min_y, width, height]` (`0.0..=1.0`), for the
+    /// Capture One–style Navigator overlay.
+    pub fn visible_normalized_rect(&self, viewport_px: [f32; 2], img_px: [f32; 2]) -> [f32; 4] {
+        let [ix, iy, iw, ih] = image_rect(img_px[0], img_px[1], viewport_px[0], viewport_px[1], self.zoom);
+        if iw <= 0.0 || ih <= 0.0 || viewport_px[0] <= 0.0 || viewport_px[1] <= 0.0 {
+            return [0.0, 0.0, 1.0, 1.0];
+        }
+        let x0 = (-ix / iw).clamp(0.0, 1.0);
+        let y0 = (-iy / ih).clamp(0.0, 1.0);
+        let x1 = ((viewport_px[0] - ix) / iw).clamp(x0, 1.0);
+        let y1 = ((viewport_px[1] - iy) / ih).clamp(y0, 1.0);
+        [x0, y0, (x1 - x0).clamp(0.0, 1.0), (y1 - y0).clamp(0.0, 1.0)]
+    }
+
+    /// Centres the zoomed viewport on normalized image point `center` (`0..=1`).
+    pub fn pan_to_normalized(&mut self, center: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
+        let ZoomMode::Custom { scale, pan } = self.zoom else { return };
+        let cx = center[0].clamp(0.0, 1.0);
+        let cy = center[1].clamp(0.0, 1.0);
+        let raw_pan = [(0.5 - cx) * img_px[0] * scale, (0.5 - cy) * img_px[1] * scale];
+        let clamped = clamp_pan(raw_pan, scale, img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
+        if clamped != pan {
+            self.zoom = ZoomMode::Custom { scale, pan: clamped };
+            self.dirty = true;
+        }
+    }
+
     /// Toggles between Fit and 100% (1:1) centred around `anchor_px`.
     pub fn toggle_fit_or_actual(&mut self, anchor_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
         match self.zoom {

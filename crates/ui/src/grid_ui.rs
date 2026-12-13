@@ -45,8 +45,8 @@ pub fn scrubber_inset(f: &Frame<'_>, width: f32) -> f32 {
 }
 
 /// Minimalist Swift-exact 34 pt `GridHeaderBar` with borderless Filter/Sort
-/// icon triggers on the left, Tile Size popover + expandable Search + tabular
-/// count on the right, and native window drag/double-click-zoom on empty space.
+/// icon triggers on the left, Tile Size popover + expandable Search on the
+/// right, and native window drag/double-click-zoom on empty space.
 pub fn header_bar(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
     let width = ui.available_width().max(1.0);
@@ -242,7 +242,7 @@ pub fn header_bar(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
                     }
                 });
 
-            // ── Right cluster: Search (expandable) + Tile Size popover + Count ──
+            // ── Right cluster: Search (expandable) + Tile Size popover ─────────
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
@@ -291,22 +291,6 @@ pub fn header_bar(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
                             icons::paint(ui.painter(), lg_r, Icon::Grid, p.secondary);
                         });
                     });
-
-                // Tabular count when wide enough
-                let min_count_w = if search_expanded { 520.0 } else { 360.0 };
-                if inner.width() >= min_count_w {
-                    ui.add_space(6.0);
-                    let count_text = if f.selected_count > 1 {
-                        format!("{} / {}", f.selected_count, f.total_items)
-                    } else {
-                        f.tr.count("status-items", f.total_items)
-                    };
-                    ui.label(
-                        RichText::new(count_text)
-                            .font(FontId::new(11.5, FontFamily::Monospace))
-                            .color(p.secondary),
-                    );
-                }
             });
         },
     );
@@ -610,10 +594,11 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
         Pos2::new(scrubber_rect.left() + 2.0, thumb_y),
         Vec2::new((scrubber_rect.width() - 5.0).max(8.0), thumb_h),
     );
+    let drag_t = ui.ctx().animate_bool_with_time(resp.id.with("drag"), resp.dragged(), 0.10);
     painter.rect_filled(
         thumb_rect,
         CornerRadius::same(4),
-        p.accent.gamma_multiply(if resp.dragged() { 0.30 } else { 0.20 }),
+        p.accent.gamma_multiply(0.20 + 0.10 * drag_t),
     );
     painter.rect_stroke(
         thumb_rect,
@@ -622,12 +607,19 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
         StrokeKind::Inside,
     );
 
-    // Floating frosted glass date pill on hover or drag (fits inside the 52 pt axis)
-    if active {
+    // Floating frosted glass date pill smoothly fading in/out on hover or drag
+    let pill_alpha = ui.ctx().animate_bool_with_time(resp.id.with("date_pill"), active, 0.14);
+    let last_y_id = resp.id.with("date_pill_y");
+    if let Some(pos) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
+        ui.ctx().data_mut(|d| d.insert_temp(last_y_id, pos.y));
+    }
+    if pill_alpha > 0.01 {
         let pointer_y = resp
             .interact_pointer_pos()
             .or_else(|| resp.hover_pos())
-            .map_or(thumb_rect.center().y, |pos| pos.y);
+            .map(|pos| pos.y)
+            .or_else(|| ui.ctx().data(|d| d.get_temp::<f32>(last_y_id)))
+            .unwrap_or_else(|| thumb_rect.center().y);
         let hover_frac = ((pointer_y - scrubber_rect.top()) / track_h).clamp(0.0, 1.0);
         let hovered_day = band_spans
             .iter()
@@ -641,21 +633,26 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
             let py = (pointer_y - pill_h * 0.5)
                 .clamp(scrubber_rect.top() + 2.0, (scrubber_rect.bottom() - pill_h - 2.0).max(scrubber_rect.top()));
             let pill_rect = Rect::from_min_size(Pos2::new(scrubber_rect.left() + 2.0, py), Vec2::new(pill_w, pill_h));
-            painter.rect_filled(pill_rect, CornerRadius::same(5), p.hud);
-            painter.rect_stroke(pill_rect, CornerRadius::same(5), Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+            painter.rect_filled(pill_rect, CornerRadius::same(5), p.hud.gamma_multiply(pill_alpha));
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0, p.pill_stroke.gamma_multiply(pill_alpha)),
+                StrokeKind::Inside,
+            );
             painter.text(
                 Pos2::new(pill_rect.center().x, pill_rect.top() + 9.0),
                 Align2::CENTER_CENTER,
                 dom.to_string(),
                 FontId::new(11.0, semibold()),
-                Color32::WHITE,
+                Color32::WHITE.gamma_multiply(pill_alpha),
             );
             painter.text(
                 Pos2::new(pill_rect.center().x, pill_rect.top() + 21.0),
                 Align2::CENTER_CENTER,
                 short_month(month, lang),
                 FontId::new(9.5, FontFamily::Proportional),
-                Color32::from_white_alpha(220),
+                Color32::from_white_alpha(220).gamma_multiply(pill_alpha),
             );
         }
     }
@@ -943,10 +940,20 @@ fn paint_tile_overlay(ui: &Ui, p: &Palette, cell: Rect, clipped_cell: Rect, item
         painter.rect_filled(img, CornerRadius::same(3), Color32::from_black_alpha(115));
     }
 
+    // Subtle 120 Hz hover brightening over the photograph (zero heavy borders)
+    let tile_hov_id = ui.make_persistent_id(("grid-tile-hov", item.key));
+    let tile_hovered = ui.rect_contains_pointer(clipped_img);
+    let tile_hov_t = ui.ctx().animate_bool_with_time(tile_hov_id, tile_hovered, 0.10);
+    if tile_hov_t > 0.01 {
+        let lift_alpha = (tile_hov_t * if p.dark { 22.0 } else { 18.0 }).round().clamp(0.0, 255.0) as u8;
+        painter.rect_filled(img, CornerRadius::same(3), Color32::from_white_alpha(lift_alpha));
+    }
+
     if img.width() < 46.0 || img.height() < 34.0 {
         return;
     }
 
+    let badge_bg = Color32::from_black_alpha(152);
     let badge_h = 15.0;
     let badge_bottom = img.bottom() - 5.0;
     let badge_top = badge_bottom - badge_h;
@@ -957,7 +964,7 @@ fn paint_tile_overlay(ui: &Ui, p: &Palette, cell: Rect, clipped_cell: Rect, item
         let galley = painter.layout_no_wrap(fmt_label, FontId::new(9.0, semibold()), Color32::WHITE);
         let bw = galley.size().x + 8.0;
         let badge_rect = Rect::from_min_size(Pos2::new(img.right() - 5.0 - bw, badge_top), Vec2::new(bw, badge_h));
-        painter.rect_filled(badge_rect, CornerRadius::same(3), p.badge_bg);
+        painter.rect_filled(badge_rect, CornerRadius::same(3), badge_bg);
         painter.galley(
             Pos2::new(
                 badge_rect.center().x - galley.size().x * 0.5,
@@ -1010,7 +1017,7 @@ fn paint_tile_overlay(ui: &Ui, p: &Palette, cell: Rect, clipped_cell: Rect, item
         let pill_left = img.left() + 5.0;
         if pill_left + pill_w <= format_left + 1.0 {
             let pill_rect = Rect::from_min_size(Pos2::new(pill_left, badge_top), Vec2::new(pill_w, badge_h));
-            painter.rect_filled(pill_rect, CornerRadius::same(3), p.badge_bg);
+            painter.rect_filled(pill_rect, CornerRadius::same(3), badge_bg);
 
             let cy = pill_rect.center().y;
             let mut x = pill_rect.left() + 4.0;
@@ -1349,11 +1356,12 @@ fn header_icon_button(
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
+        let hov_t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), hovered, 0.10);
         if pressed {
-            let bg = if p.dark { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(22) };
+            let bg = if p.dark { Color32::from_white_alpha(24) } else { Color32::from_black_alpha(20) };
             ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
-        } else if hovered {
-            ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover);
+        } else if hov_t > 0.01 {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover.gamma_multiply(hov_t));
         }
         let fg = if active {
             p.accent
@@ -1521,7 +1529,10 @@ fn mini_tile_slider(
             painter.rect_filled(filled, CornerRadius::same(2), p.accent.gamma_multiply(0.85));
         }
 
-        let r = if resp.hovered() || resp.dragged() { 5.5 } else { thumb_r };
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("thumb"), resp.hovered() || resp.dragged(), 0.10);
+        let r = thumb_r + 0.8 * hover_t;
         let center = Pos2::new(vx, cy);
         painter.circle_filled(
             Pos2::new(center.x, center.y + 0.8),
@@ -1980,6 +1991,7 @@ mod tests {
                 grid_date_range: Some((20_370, 20_434)),
                 filmstrip_thumbs: &thumbs,
                 viewer_zoom_pct: None,
+                viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
                 compare: CompareChoice::Off,
                 surround_bg: SurroundBg::Dark,
                 histogram: None,
