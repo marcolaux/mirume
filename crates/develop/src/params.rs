@@ -4,8 +4,8 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::recipe::{
-    ClarityMode, CurvePoint, Curves, EditRecipe, Layer, Levels, LevelsChannel, Mask, MaskLayer, MaskShape,
-    ProcessVersion, WhiteBalance, curve_points_are_identity,
+    BaseToneCurve, ClarityMethod, ClarityMode, CurvePoint, Curves, EditRecipe, Layer, Levels, LevelsChannel, Mask,
+    MaskLayer, MaskShape, ProcessVersion, WhiteBalance, curve_points_are_identity,
 };
 
 /// Maximum local adjustment layers evaluated in one fused pass.
@@ -125,6 +125,121 @@ pub struct LaplacianUniforms {
     pub p1: [f32; 4],
 }
 
+/// Stage activation flags derived from an [`EditRecipe`] + optional DNG opcodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageFlags {
+    pub has_pre_lens: bool,
+    pub has_noise_reduction: bool,
+    pub has_moire: bool,
+    pub has_dehaze: bool,
+    pub has_adaptive_tone: bool,
+    pub has_monochrome_structure: bool,
+    pub has_stage3: bool,
+    pub has_smoothing: bool,
+    pub has_compositor_layers: bool,
+    pub has_sharpening: bool,
+    pub has_purple_fringe: bool,
+    pub has_geometry: bool,
+    pub has_extended_finish: bool,
+}
+
+impl StageFlags {
+    pub fn from_recipe(recipe: &EditRecipe, has_dng_optics: bool) -> Self {
+        let explicit_base = recipe.base;
+        let norm = recipe.normalized();
+        let vendor_lens = explicit_base.is_none_or(|b| b.vendor_lens_correction);
+        let has_pre_lens = norm.lens.is_some_and(|l| !l.is_identity()) || (has_dng_optics && vendor_lens);
+        let has_noise_reduction = norm.noise_reduction.is_some_and(|nr| {
+            nr.luminance.unwrap_or(0.0) > 0.0 || nr.color.unwrap_or(0.0) > 0.0
+        });
+        let has_moire = norm.moire.is_some_and(|m| m.amount.unwrap_or(0.0) > 0.0);
+        let has_dehaze = norm.dehaze.is_some_and(|d| !d.is_identity());
+        let has_adaptive_tone = norm.adaptive_tone.is_some_and(|a| !a.is_identity());
+        let has_monochrome_structure = norm.monochrome.is_some_and(|m| m.has_structure());
+
+        let has_base_curve = explicit_base.is_some_and(|b| b.tone_curve == BaseToneCurve::Auto);
+        let has_color_editor = norm.color_editor.as_ref().is_some_and(|e| !e.is_identity());
+        let has_color_balance = norm.color_balance.is_some_and(|b| !b.is_identity());
+        let has_bw_split = norm
+            .black_and_white
+            .is_some_and(|bw| bw.enabled && (bw.highlight_saturation > 1e-5 || bw.shadow_saturation > 1e-5));
+        let has_protection = norm.protection.is_some_and(|p| !p.is_identity());
+        let has_luts = norm
+            .luts
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|e| e.is_enabled && e.intensity > 0.0 && !e.digest.is_empty()));
+        let has_look_match = norm.look_match.as_ref().is_some_and(|lm| lm.is_effective());
+        let has_toning = norm.monochrome.is_some_and(|m| !m.toning.is_identity());
+        let has_stage3 = has_base_curve
+            || has_color_editor
+            || has_color_balance
+            || has_bw_split
+            || has_protection
+            || has_luts
+            || has_look_match
+            || has_toning;
+
+        let has_smoothing = norm.smoothing.is_some_and(|s| !s.is_identity());
+        let has_compositor_layers = norm
+            .mask_layers
+            .as_ref()
+            .is_some_and(|ls| ls.iter().any(|l| l.is_effective()));
+
+        let has_sharpening = norm.sharpening.is_some_and(|s| !s.is_identity());
+        let has_purple_fringe = norm.purple_fringe.is_some_and(|p| !p.is_identity());
+        let has_geometry = norm.geometry.is_some_and(|g| !g.is_default())
+            || norm.keystone.is_some_and(|k| !k.is_identity());
+        let has_extended_finish = norm.vignette_geometry.is_some_and(|v| !v.is_default())
+            || norm.burn_edges.is_some_and(|b| !b.is_identity())
+            || norm.grain_style.is_some_and(|g| !g.is_default())
+            || (has_geometry
+                && (norm.vignette.is_some_and(|v| !v.is_identity())
+                    || norm.grain.is_some_and(|g| !g.is_identity())));
+
+        Self {
+            has_pre_lens,
+            has_noise_reduction,
+            has_moire,
+            has_dehaze,
+            has_adaptive_tone,
+            has_monochrome_structure,
+            has_stage3,
+            has_smoothing,
+            has_compositor_layers,
+            has_sharpening,
+            has_purple_fringe,
+            has_geometry,
+            has_extended_finish,
+        }
+    }
+
+    pub fn uses_extended_pipeline(&self) -> bool {
+        self.has_pre_lens
+            || self.has_noise_reduction
+            || self.has_moire
+            || self.has_dehaze
+            || self.has_adaptive_tone
+            || self.has_monochrome_structure
+            || self.has_stage3
+            || self.has_smoothing
+            || self.has_compositor_layers
+            || self.has_sharpening
+            || self.has_purple_fringe
+            || self.has_geometry
+            || self.has_extended_finish
+    }
+
+    /// True when the extended pipeline runs Stage 3 `ToneLut1024` instead of `common.wgsl`'s 256-entry LUT.
+    pub fn stage3_handles_tone_lut(&self) -> bool {
+        self.has_stage3
+    }
+
+    /// True when the extended pipeline runs Stage 3 OKLCh `ColorLut361` B&W instead of `common.wgsl`'s B&W.
+    pub fn stage3_handles_bw(&self) -> bool {
+        self.has_stage3
+    }
+}
+
 /// Baked develop plan derived once from an [`EditRecipe`], holding both the
 /// stage cache keys and the shared [`DevelopUniforms`].
 #[derive(Clone, Debug)]
@@ -237,6 +352,18 @@ impl DevelopPlan {
             u.bw_tint = [tint[0], tint[1], tint[2], 0.0];
         }
 
+        // Pack ClarityMethod into bw1[3] (0=Natural, 1=Punch, 2=Neutral).
+        u.bw1[3] = match clarity.method {
+            ClarityMethod::Natural => 0.0,
+            ClarityMethod::Punch => 1.0,
+            ClarityMethod::Neutral => 2.0,
+        };
+        // Pack RAW highlight desaturation rolloff (0.4) into bw_tint[3] when BaseCharacteristics
+        // explicitly requests highlight_recovery.
+        if recipe.base.is_some_and(|b| b.highlight_recovery) {
+            u.bw_tint[3] = 0.4;
+        }
+
         u.vignette = [
             (vignette.amount / 100.0).clamp(-1.0, 1.0) as f32,
             (vignette.midpoint / 100.0).clamp(0.0, 1.0) as f32,
@@ -309,6 +436,33 @@ impl DevelopPlan {
             self.wb[2].to_bits(),
             self.llap_sigma_r.to_bits(),
         ]
+    }
+
+    /// Returns a copy of `self.uniforms` adjusted for the core pass inside the
+    /// extended multi-stage pipeline so tools executed by Stage 2 / Stage 3 / Finish
+    /// are never double-applied.
+    pub fn uniforms_for_extended_core(&self, flags: StageFlags) -> DevelopUniforms {
+        let mut u = self.uniforms;
+        if flags.has_dehaze {
+            // Spatial dark-channel dehaze already ran in Stage 2.
+            u.tone1[3] = 0.0;
+        }
+        if flags.stage3_handles_tone_lut() {
+            u.levels1[1] = 0.0;
+            u.levels1[2] = 0.0;
+        }
+        if flags.stage3_handles_bw() {
+            u.levels1[3] = 0.0;
+        }
+        if flags.has_extended_finish {
+            u.vignette[0] = 0.0;
+            u.grain_layers[0] = 0.0;
+        }
+        if flags.has_compositor_layers {
+            // Unlimited LayerCompositor evaluates `mask_layers`, so suppress the 8-layer core fallback.
+            u.grain_layers[3] = 0.0;
+        }
+        u
     }
 }
 

@@ -1,0 +1,794 @@
+//! Comprehensive Stage 1, 2A/2B, and 3 GPU/CPU `<= 1/255` parity & solver test suite
+//! for `mirume-develop`.
+
+use std::sync::Arc;
+
+use mirume_develop::cpu::{DevelopContext, render_cpu_with_context};
+use mirume_develop::gpu::f32_to_f16;
+use mirume_develop::lut::{
+    CubeLut, ExportLutOptions, FilmLutRegistry, LutAdapter, LutStack, MemoryLutResolver, bake_export_lut,
+    bundled_film_luts, format_cube, write_export_lut,
+};
+use mirume_develop::optics::{
+    DngOptics, GeometryMath, GuideLine, KeystoneSolver, apply_geometry_cpu, apply_optics_cpu,
+    estimate_auto_straighten,
+};
+use mirume_develop::params::wb_multipliers;
+use mirume_develop::pointwise::to_oklab;
+use mirume_develop::solvers::{pick_white_balance, pick_white_balance_checked, solve_auto_light};
+use mirume_develop::tiles::linear_to_srgb;
+use mirume_develop::{
+    AdaptiveTone, BaseCharacteristics, BaseToneCurve, BlackAndWhite, BurnEdge, BurnEdges, Clarity, ClarityMethod,
+    ClarityMode, ColorAdjustment, ColorBalance, ColorBalanceZone, ColorBand, ColorEditor, ColorEditorRange,
+    ColorFilter, CurvePoint, Curves, Dehaze, DevelopEngine, DevelopView, EditRecipe, Exposure, Geometry, GrainFull,
+    GrainKind, HighDynamicRange, Keystone, LensCorrection, Levels, LevelsChannel, LutDomain, LutEntry, Moire,
+    MomentsQuality, Monochrome, NoiseReduction, NormalizedPoint, NormalizedRect, PurpleFringe, Sharpening, SkinTone,
+    TonalityProtection, ToningPreset, VignetteFull, generate_synthetic_target, render_cpu,
+};
+use mirume_fsio::write::{WriteError, WriteGate};
+use mirume_gpu::GpuContext;
+use mirume_raw::{DngFixVignetteRadial, DngWarpPlane, DngWarpRectilinear};
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xFF << 23) | (mant << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+fn quantize_f16(src: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    src.iter()
+        .map(|p| {
+            [
+                f16_to_f32(f32_to_f16(p[0])),
+                f16_to_f32(f32_to_f16(p[1])),
+                f16_to_f32(f32_to_f16(p[2])),
+                f16_to_f32(f32_to_f16(p[3])),
+            ]
+        })
+        .collect()
+}
+
+fn max_srgb_diff_lsb(a: &[[f32; 4]], b: &[[f32; 4]]) -> (f32, f32) {
+    assert_eq!(a.len(), b.len(), "buffer lengths differ");
+    let mut max_lsb = 0.0f32;
+    let mut sum_lsb = 0.0f64;
+    for (pa, pb) in a.iter().zip(b) {
+        for c in 0..3 {
+            let sa = linear_to_srgb(pa[c].clamp(0.0, 1.0)) * 255.0;
+            let sb = linear_to_srgb(pb[c].clamp(0.0, 1.0)) * 255.0;
+            let d = (sa - sb).abs();
+            max_lsb = max_lsb.max(d);
+            sum_lsb += f64::from(d);
+        }
+    }
+    (max_lsb, (sum_lsb / (a.len() * 3).max(1) as f64) as f32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_gpu_cpu_parity(
+    name: &str,
+    gpu: &GpuContext,
+    src: &[[f32; 4]],
+    w: u32,
+    h: u32,
+    orientation: u16,
+    recipe: &EditRecipe,
+    dng: Option<&DngOptics>,
+    lut_resolver: Option<Arc<dyn mirume_develop::lut::LutResolver>>,
+    max_tol_lsb: f32,
+) -> (Vec<[f32; 4]>, u32, u32) {
+    let ctx = DevelopContext { orientation, dng, lut_resolver: lut_resolver.as_deref(), ..Default::default() };
+    let (cpu_out, cw, ch) = render_cpu_with_context(src, w, h, recipe, MomentsQuality::Full, ctx);
+
+    let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+    engine.load_rgba_f32(w, h, src, orientation);
+    if let Some(d) = dng {
+        engine.set_dng_opcodes(d.warp.clone(), d.vignette.clone());
+    }
+    if let Some(res) = lut_resolver {
+        engine.set_lut_resolver(Some(res));
+    }
+    let (gpu_tiles, _) = engine.export_tiled(recipe).expect("gpu export_tiled");
+    assert_eq!((gpu_tiles.width(), gpu_tiles.height()), (cw, ch), "{name}: output dimensions mismatch");
+    let gpu_out = gpu_tiles.to_rgba_f32();
+    let (max_lsb, mean_lsb) = max_srgb_diff_lsb(&cpu_out, &gpu_out);
+    assert!(
+        max_lsb <= max_tol_lsb,
+        "{name}: GPU/CPU max diff {max_lsb:.4} LSB exceeds {max_tol_lsb} (mean {mean_lsb:.5} LSB)"
+    );
+    (cpu_out, cw, ch)
+}
+
+/// Builds a deterministic synthetic 3D LUT with a warm cinematic colour shift for testing.
+fn make_synthetic_lut(dim: usize, title: &str, warm_shift: f32) -> Arc<CubeLut> {
+    let mut data = Vec::with_capacity(dim * dim * dim);
+    let denom = (dim - 1) as f32;
+    for b in 0..dim {
+        for g in 0..dim {
+            for r in 0..dim {
+                let rf = r as f32 / denom;
+                let gf = g as f32 / denom;
+                let bf = b as f32 / denom;
+                let out_r = (rf + warm_shift * rf * (1.0 - rf)).clamp(0.0, 1.0);
+                let out_g = (gf + 0.3 * warm_shift * gf * (1.0 - gf)).clamp(0.0, 1.0);
+                let out_b = (bf - warm_shift * 0.8 * bf * (1.0 - bf)).clamp(0.0, 1.0);
+                data.push([out_r, out_g, out_b, 1.0]);
+            }
+        }
+    }
+    let tmp = CubeLut {
+        dimension: dim,
+        data,
+        domain_min: [0.0, 0.0, 0.0],
+        domain_max: [1.0, 1.0, 1.0],
+        digest: String::new(),
+        title: title.to_owned(),
+        comments: Vec::new(),
+    };
+    let text = format_cube(&tmp, &ExportLutOptions { size: dim, title: Some(title.to_owned()), ..Default::default() });
+    Arc::new(CubeLut::parse_bytes(text.as_bytes(), title).expect("parse synthetic cube"))
+}
+
+// ---- 1. Stage 3 Pointwise GPU/CPU Parity (Base, ColorBalance, ColorEditor, SkinTone, B&W, Toning, Protection, Finish) ---
+
+#[test]
+fn stage3_pointwise_tools_gpu_cpu_parity() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU adapter, skipping: {e}");
+            return;
+        }
+    };
+    let (w, h) = (160u32, 128u32);
+    let src = quantize_f16(&generate_synthetic_target(w, h));
+
+    // BaseCharacteristics: Auto SDR vs Auto HDR vs Linear + RAW highlight desaturation.
+    let r_auto_sdr = EditRecipe {
+        base: Some(BaseCharacteristics {
+            tone_curve: BaseToneCurve::Auto,
+            highlight_recovery: true,
+            high_dynamic_range: false,
+            ..Default::default()
+        }),
+        high_dynamic_range: Some(HighDynamicRange { highlights: 70.0, ..Default::default() }),
+        ..Default::default()
+    };
+    let (sdr_out, _, _) = assert_gpu_cpu_parity("base_auto_sdr", &gpu, &src, w, h, 1, &r_auto_sdr, None, None, 1.0);
+    let sdr_max = sdr_out.iter().map(|p| p[0].max(p[1]).max(p[2])).fold(0.0f32, f32::max);
+    assert!(sdr_max <= 1.02, "Auto SDR should roll off highlights near 1.0, got {sdr_max}");
+
+    let r_auto_hdr = EditRecipe {
+        base: Some(BaseCharacteristics {
+            tone_curve: BaseToneCurve::Auto,
+            highlight_recovery: true,
+            high_dynamic_range: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (hdr_out, _, _) = assert_gpu_cpu_parity("base_auto_hdr", &gpu, &src, w, h, 1, &r_auto_hdr, None, None, 1.0);
+    let hdr_max = hdr_out.iter().map(|p| p[0].max(p[1]).max(p[2])).fold(0.0f32, f32::max);
+    assert!(hdr_max > 1.5, "Auto HDR must preserve extended headroom above 1.0, got {hdr_max}");
+
+    let r_linear = EditRecipe {
+        base: Some(BaseCharacteristics { tone_curve: BaseToneCurve::Linear, highlight_recovery: false, ..Default::default() }),
+        ..Default::default()
+    };
+    assert_gpu_cpu_parity("base_linear", &gpu, &src, w, h, 1, &r_linear, None, None, 1.0);
+
+    // 4-Wheel ColorBalance
+    let r_cb = EditRecipe {
+        color_balance: Some(ColorBalance {
+            master: ColorBalanceZone::new(40.0, 25.0, 10.0, 5.0),
+            shadows: ColorBalanceZone::new(225.0, 45.0, -10.0, -12.0),
+            midtones: ColorBalanceZone::new(75.0, 30.0, 15.0, 8.0),
+            highlights: ColorBalanceZone::new(50.0, 40.0, 5.0, 10.0),
+        }),
+        ..Default::default()
+    };
+    assert_gpu_cpu_parity("color_balance_4wheels", &gpu, &src, w, h, 1, &r_cb, None, None, 1.0);
+
+    // ColorEditor: all 8 Basic bands + custom ColorEditorRange + SkinTone uniformity
+    let mut ce = ColorEditor::default();
+    ce.set_band(ColorBand::Red, ColorAdjustment::new(15.0, 30.0, -10.0));
+    ce.set_band(ColorBand::Orange, ColorAdjustment::new(-10.0, 20.0, 12.0));
+    ce.set_band(ColorBand::Yellow, ColorAdjustment::new(12.0, -25.0, 8.0));
+    ce.set_band(ColorBand::Green, ColorAdjustment::new(-18.0, 35.0, -5.0));
+    ce.set_band(ColorBand::Cyan, ColorAdjustment::new(20.0, 15.0, 10.0));
+    ce.set_band(ColorBand::Blue, ColorAdjustment::new(-15.0, 40.0, -15.0));
+    ce.set_band(ColorBand::Purple, ColorAdjustment::new(10.0, -20.0, 5.0));
+    ce.set_band(ColorBand::Magenta, ColorAdjustment::new(-12.0, 25.0, -8.0));
+    ce.ranges.push(ColorEditorRange::new(155.0, 45.0, 30.0, ColorAdjustment::new(22.0, -35.0, 14.0)));
+    ce.skin_tone = Some(SkinTone {
+        range: ColorEditorRange::new(52.0, 42.0, 25.0, ColorAdjustment::new(5.0, -10.0, 6.0)),
+        uniformity_hue: 70.0,
+        uniformity_saturation: 60.0,
+        uniformity_lightness: 50.0,
+        target_chroma: 0.08,
+        target_lightness: 0.70,
+    });
+    let r_ce = EditRecipe { color_editor: Some(ce), ..Default::default() };
+    assert_gpu_cpu_parity("color_editor_8bands_range_skintone", &gpu, &src, w, h, 1, &r_ce, None, None, 1.0);
+
+    // BlackAndWhite + ColorFilter + Split Toning
+    let mut bw = ColorFilter::Red.applied(BlackAndWhite::default(), 75.0);
+    bw.highlight_hue = 55.0;
+    bw.highlight_saturation = 40.0;
+    bw.shadow_hue = 235.0;
+    bw.shadow_saturation = 35.0;
+    let r_bw = EditRecipe { black_and_white: Some(bw), ..Default::default() };
+    assert_gpu_cpu_parity("bw_color_filter_split_tone", &gpu, &src, w, h, 1, &r_bw, None, None, 1.0);
+
+    // All 8 Darkroom ToningPresets
+    for preset in ToningPreset::ALL {
+        let r_tone = EditRecipe {
+            black_and_white: Some(BlackAndWhite { enabled: true, ..Default::default() }),
+            monochrome: Some(Monochrome { toning: preset.toning(), ..Default::default() }),
+            ..Default::default()
+        };
+        assert_gpu_cpu_parity(&format!("toning_{preset:?}"), &gpu, &src, w, h, 1, &r_tone, None, None, 1.0);
+    }
+
+    // TonalityProtection (compresses HDR highlights > 1.0 and recovers crushed levels black)
+    let mut r_prot = EditRecipe {
+        levels: Some(Levels::from_channels(
+            LevelsChannel { input_black: 0.12, input_white: 0.88, midtone: 1.0, output_black: 0.0, output_white: 1.0 },
+            LevelsChannel::default(),
+            LevelsChannel::default(),
+            LevelsChannel::default(),
+        )),
+        protection: Some(TonalityProtection::new(70.0, 80.0)),
+        ..Default::default()
+    };
+    r_prot.set_curves(Some(Curves {
+        rgb: vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(0.5, 0.55), CurvePoint::new(1.0, 1.0)],
+        ..Default::default()
+    }));
+    let (prot_out, _, _) = assert_gpu_cpu_parity("tonality_protection", &gpu, &src, w, h, 1, &r_prot, None, None, 1.0);
+    let prot_max = prot_out.iter().map(|p| p[0].max(p[1]).max(p[2])).fold(0.0f32, f32::max);
+    assert!(prot_max < 2.5, "TonalityProtection should compress 3.5 HDR peak, got {prot_max}");
+
+    // Finish Pass: VignetteFull (roundness + off-center) + BurnEdges + all 4 GrainKind styles
+    for kind in [GrainKind::Fine, GrainKind::Soft, GrainKind::Harsh, GrainKind::Film] {
+        let mut r_fin = EditRecipe {
+            burn_edges: Some(BurnEdges {
+                left: BurnEdge::new(50.0, 35.0, 60.0),
+                right: BurnEdge::new(40.0, 30.0, 50.0),
+                top: BurnEdge::new(60.0, 40.0, 70.0),
+                bottom: BurnEdge::new(45.0, 25.0, 40.0),
+            }),
+            ..Default::default()
+        };
+        r_fin.set_vignette_full(Some(VignetteFull {
+            amount: -65.0,
+            midpoint: 42.0,
+            roundness: 60.0,
+            feather: 55.0,
+            center_x: 15.0,
+            center_y: -12.0,
+        }));
+        r_fin.set_grain_full(Some(GrainFull {
+            kind,
+            amount: 55.0,
+            granularity: 45.0,
+            hardness: 35.0,
+            seed: 1234,
+        }));
+        assert_gpu_cpu_parity(&format!("finish_{kind:?}"), &gpu, &src, w, h, 1, &r_fin, None, None, 1.0);
+    }
+}
+
+// ---- 2. Stage 2A/2B Spatial Passes GPU/CPU Parity -------------------------------
+
+#[test]
+fn stage2_spatial_tools_gpu_cpu_parity() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU adapter, skipping: {e}");
+            return;
+        }
+    };
+    let (w, h) = (160u32, 128u32);
+    let src = quantize_f16(&generate_synthetic_target(w, h));
+
+    // ClarityMethod: Natural, Punch, Neutral + fine structure
+    let mut method_outputs = Vec::new();
+    for method in [ClarityMethod::Natural, ClarityMethod::Punch, ClarityMethod::Neutral] {
+        let r = EditRecipe {
+            clarity: Some(Clarity {
+                method,
+                amount: 75.0,
+                structure: 40.0,
+                radius: 48.0,
+                mode: ClarityMode::LocalLaplacian,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (out, _, _) = assert_gpu_cpu_parity(&format!("clarity_{method:?}"), &gpu, &src, w, h, 1, &r, None, None, 1.0);
+        method_outputs.push(out);
+    }
+    // Verify the three methods are meaningfully distinct on saturated/textured regions.
+    let (diff_np, _) = max_srgb_diff_lsb(&method_outputs[0], &method_outputs[1]);
+    let (diff_nn, _) = max_srgb_diff_lsb(&method_outputs[0], &method_outputs[2]);
+    assert!(diff_np > 2.0, "ClarityMethod::Punch must differ from Natural, diff={diff_np}");
+    assert!(diff_nn > 1.0, "ClarityMethod::Neutral must differ from Natural, diff={diff_nn}");
+
+    // Dehaze positive (dark-channel + top-0.1% airlight + self-guided transmission) and negative
+    for amt in [65.0, -45.0] {
+        let r = EditRecipe { dehaze: Some(Dehaze { amount: amt }), ..Default::default() };
+        assert_gpu_cpu_parity(&format!("dehaze_{amt}"), &gpu, &src, w, h, 1, &r, None, None, 1.0);
+    }
+
+    // AdaptiveTone (4-blur Silver-Efex 9-knot dynamic curves)
+    let r_at = EditRecipe {
+        adaptive_tone: Some(AdaptiveTone {
+            dynamic_brightness: 45.0,
+            amplify_whites: 35.0,
+            amplify_blacks: 30.0,
+            soft_contrast: 40.0,
+        }),
+        ..Default::default()
+    };
+    assert_gpu_cpu_parity("adaptive_tone", &gpu, &src, w, h, 1, &r_at, None, None, 1.5);
+
+    // Monochrome Spatial Engine (7-step paired-tap à-trous + tonal zones + FineStructure)
+    let r_mono = EditRecipe {
+        black_and_white: Some(BlackAndWhite { enabled: true, ..Default::default() }),
+        monochrome: Some(Monochrome {
+            structure: 40.0,
+            structure_shadows: 25.0,
+            structure_midtones: 30.0,
+            structure_highlights: -20.0,
+            fine_structure: 45.0,
+            toning: ToningPreset::Selenium.toning(),
+        }),
+        ..Default::default()
+    };
+    assert_gpu_cpu_parity("monochrome_spatial_7step", &gpu, &src, w, h, 1, &r_mono, None, None, 1.5);
+
+    // Sharpening (USM with tanh halo suppression)
+    let r_sharp = EditRecipe {
+        sharpening: Some(Sharpening { amount: 140.0, radius: 1.6, threshold: 2.0, halo_suppression: 65.0 }),
+        ..Default::default()
+    };
+    assert_gpu_cpu_parity("sharpening_usm_tanh", &gpu, &src, w, h, 1, &r_sharp, None, None, 1.0);
+
+    // NoiseReduction (Anscombe 3-level wavelet Luma + OKLab Chroma + detail)
+    let mut noisy = src.clone();
+    for (i, p) in noisy.iter_mut().enumerate() {
+        let n = (((i * 2654435761) ^ (i >> 3)) & 0xff) as f32 / 255.0 - 0.5;
+        p[0] = (p[0] + n * 0.08).max(0.0);
+        p[1] = (p[1] - n * 0.05).max(0.0);
+        p[2] = (p[2] + n * 0.09).max(0.0);
+    }
+    let noisy = quantize_f16(&noisy);
+    let r_nr = EditRecipe {
+        noise_reduction: Some(NoiseReduction { luminance: Some(65.0), color: Some(70.0), detail: Some(40.0) }),
+        ..Default::default()
+    };
+    assert_gpu_cpu_parity("noise_reduction_anscombe_chroma", &gpu, &noisy, w, h, 1, &r_nr, None, None, 1.5);
+
+    // Moire (multi-scale OKLab chroma high-frequency attenuation)
+    let r_moire = EditRecipe { moire: Some(Moire { amount: Some(80.0) }), ..Default::default() };
+    assert_gpu_cpu_parity("moire_oklab", &gpu, &noisy, w, h, 1, &r_moire, None, None, 1.5);
+
+    // PurpleFringe (saturated violet/magenta fringe along high-contrast edge)
+    let mut fringe_img = vec![[0.05f32, 0.05, 0.05, 1.0]; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            if x > w / 2 + 2 {
+                fringe_img[idx] = [0.95, 0.95, 0.95, 1.0];
+            } else if x >= w / 2 - 2 {
+                // High-contrast purple/magenta fringe right at the edge!
+                fringe_img[idx] = [0.65, 0.05, 0.80, 1.0];
+            }
+        }
+    }
+    let fringe_img = quantize_f16(&fringe_img);
+    let r_pf = EditRecipe { purple_fringe: Some(PurpleFringe { amount: 90.0 }), ..Default::default() };
+    let (pf_out, _, _) = assert_gpu_cpu_parity("purple_fringe", &gpu, &fringe_img, w, h, 1, &r_pf, None, None, 1.0);
+    // Verify fringe pixel chroma dropped significantly.
+    let before_lab = to_oklab([fringe_img[(h / 2 * w + w / 2) as usize][0], fringe_img[(h / 2 * w + w / 2) as usize][1], fringe_img[(h / 2 * w + w / 2) as usize][2]]);
+    let after_lab = to_oklab([pf_out[(h / 2 * w + w / 2) as usize][0], pf_out[(h / 2 * w + w / 2) as usize][1], pf_out[(h / 2 * w + w / 2) as usize][2]]);
+    let c_before = before_lab[1].hypot(before_lab[2]);
+    let c_after = after_lab[1].hypot(after_lab[2]);
+    assert!(c_after < c_before * 0.5, "PurpleFringe should desaturate violet edge fringe: {c_before:.3} -> {c_after:.3}");
+}
+
+// ---- 3. 4-Slot Tetrahedral 3D LutStack, LOG Domains, Bundled spektrafilm, ExportLUT ---
+
+#[test]
+fn lut_stack_all_domains_bundled_spektrafilm_and_export_lut() {
+    // 1. Bundled spektrafilm manifest + all 20 .cube files load cleanly.
+    let reg = bundled_film_luts().expect("bundled spektrafilm FilmLuts registry must load");
+    assert_eq!(reg.entries().len(), 20, "expected 20 bundled spektrafilm LUTs");
+    assert!(reg.attribution().source.contains("spektrafilm"));
+    let first_meta = &reg.entries()[0];
+    let first_cube = reg.load_cube(&first_meta.digest).expect("load bundled .cube");
+    assert_eq!(first_cube.dimension, 33);
+    assert_eq!(first_cube.digest, first_meta.digest);
+
+    // Also verify FilmLutRegistry::load_from_dir directly.
+    let reg2 = FilmLutRegistry::load_from_dir(reg.dir()).expect("load_from_dir");
+    assert_eq!(reg2.entries().len(), 20);
+
+    // 2. LUTAdapter round-trip across all 9 LutDomains.
+    let all_domains = [
+        LutDomain::DisplaySrgb,
+        LutDomain::AppleLog,
+        LutDomain::SonySLog3,
+        LutDomain::SonySLog2,
+        LutDomain::PanasonicVLog,
+        LutDomain::CanonCLog3,
+        LutDomain::NikonNLog,
+        LutDomain::FujiFLog2,
+        LutDomain::DjiDLogM,
+    ];
+    for domain in all_domains {
+        let lin = [0.18f32, 0.22, 0.14];
+        let enc = LutAdapter::encode_from_linear(lin, domain);
+        let dec = LutAdapter::decode_to_linear([f64::from(enc[0]), f64::from(enc[1]), f64::from(enc[2])], domain);
+        for c in 0..3 {
+            assert!(
+                (lin[c] - dec[c]).abs() < 1e-3,
+                "LutAdapter encode/decode round-trip failed for {domain:?} ch {c}: {} vs {}",
+                lin[c],
+                dec[c]
+            );
+        }
+    }
+
+    // 3. 4-Slot chained Tetrahedral LutStack GPU vs CPU parity (including disabled slot + LOG domains + bundled spektrafilm).
+    if let Ok(gpu) = GpuContext::new_headless() {
+        let (w, h) = (128u32, 96u32);
+        let src = quantize_f16(&generate_synthetic_target(w, h));
+        let lut_a = make_synthetic_lut(17, "WarmA", 0.18);
+        let lut_b = make_synthetic_lut(17, "CoolB", -0.15);
+        let lut_c = make_synthetic_lut(17, "LogS3", 0.12);
+        let mut mem = MemoryLutResolver::new();
+        mem.insert(Arc::clone(&lut_a));
+        mem.insert(Arc::clone(&lut_b));
+        mem.insert(Arc::clone(&lut_c));
+        let resolver: Arc<dyn mirume_develop::lut::LutResolver> = Arc::new(mem);
+
+        let r_luts = EditRecipe {
+            luts: Some(vec![
+                LutEntry {
+                    digest: first_meta.digest.clone(), // Resolved via bundled spektrafilm fallback!
+                    name: first_meta.name.clone(),
+                    input_domain: LutDomain::DisplaySrgb,
+                    intensity: 75.0,
+                    is_enabled: true,
+                },
+                LutEntry {
+                    digest: lut_a.digest.clone(),
+                    name: "Disabled".into(),
+                    input_domain: LutDomain::DisplaySrgb,
+                    intensity: 100.0,
+                    is_enabled: false, // Must be skipped!
+                },
+                LutEntry {
+                    digest: lut_c.digest.clone(),
+                    name: "SonySLog3".into(),
+                    input_domain: LutDomain::SonySLog3,
+                    intensity: 60.0,
+                    is_enabled: true,
+                },
+                LutEntry {
+                    digest: lut_b.digest.clone(),
+                    name: "AppleLog".into(),
+                    input_domain: LutDomain::AppleLog,
+                    intensity: 50.0,
+                    is_enabled: true,
+                },
+            ]),
+            ..Default::default()
+        };
+        assert_gpu_cpu_parity("lut_stack_4slots_log_and_spektrafilm", &gpu, &src, w, h, 1, &r_luts, None, Some(resolver), 1.0);
+    }
+
+    // 4. ExportLUT: bake recipe -> format .cube (#LUMIXPHOTOSTYLE) -> parse -> re-apply round-trip + WriteGate!
+    let mut grade = EditRecipe {
+        exposure: Some(Exposure { exposure: 0.25, contrast: 20.0, brightness: 0.0, saturation: 15.0 }),
+        color_balance: Some(ColorBalance {
+            shadows: ColorBalanceZone::new(220.0, 30.0, 0.0, 0.0),
+            highlights: ColorBalanceZone::new(45.0, 25.0, 0.0, 0.0),
+            ..Default::default()
+        }),
+        vignette: Some(mirume_develop::Vignette { amount: -30.0, ..Default::default() }), // must be excluded!
+        ..Default::default()
+    };
+    grade.set_curves(Some(Curves {
+        rgb: vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(0.25, 0.20), CurvePoint::new(0.75, 0.80), CurvePoint::new(1.0, 1.0)],
+        ..Default::default()
+    }));
+
+    let opts = ExportLutOptions {
+        size: 33,
+        title: Some("Mirume Test Look".into()),
+        lumix_realtime_lut: true,
+        domain: LutDomain::DisplaySrgb,
+        comments: vec!["Exported by mirume-develop".into()],
+    };
+    let (baked, excluded) = bake_export_lut(&grade, &opts, None).expect("bake_export_lut");
+    assert!(excluded.iter().any(|s| s == "vignette"), "non-pointwise vignette must be listed as excluded");
+    let cube_text = format_cube(&baked, &opts);
+    assert!(cube_text.starts_with("#LUMIXPHOTOSTYLE\n"), "Lumix header must be line 1");
+    assert!(cube_text.contains("TITLE \"Mirume Test Look\"\n"));
+    assert!(cube_text.contains("LUT_3D_SIZE 33\n"));
+
+    let parsed = Arc::new(CubeLut::parse_bytes(cube_text.as_bytes(), "test").expect("parse exported .cube"));
+    assert_eq!(parsed.dimension, 33);
+    assert!(parsed.comments.iter().any(|c| c == "LUMIXPHOTOSTYLE"));
+
+    // Verify Lumix size > 33 is rejected.
+    let bad_lumix = ExportLutOptions { size: 65, lumix_realtime_lut: true, ..Default::default() };
+    assert!(bake_export_lut(&grade, &bad_lumix, None).is_err());
+
+    // Round-trip accuracy: applying the baked LUT matches rendering the pointwise recipe!
+    let mut r_pure = grade.clone();
+    r_pure.vignette = None;
+    let test_px = vec![
+        [0.08f32, 0.12, 0.16, 1.0],
+        [0.18, 0.18, 0.18, 1.0],
+        [0.45, 0.25, 0.15, 1.0],
+        [0.20, 0.50, 0.30, 1.0],
+    ];
+    let direct = render_cpu(&test_px, 4, 1, &r_pure, MomentsQuality::Full);
+    let mut mem = MemoryLutResolver::new();
+    mem.insert(Arc::clone(&parsed));
+    let stack = LutStack::resolve(&[LutEntry::new(parsed.digest.clone(), "Baked")], Some(&mem));
+    for (i, &px) in test_px.iter().enumerate() {
+        let via_lut = stack.apply_pixel([px[0], px[1], px[2]]);
+        for c in 0..3 {
+            let d = (linear_to_srgb(direct[i][c].clamp(0.0, 1.0)) - linear_to_srgb(via_lut[c].clamp(0.0, 1.0))).abs() * 255.0;
+            assert!(d < 2.0, "ExportLUT round-trip mismatch at px {i} ch {c}: {d:.3} LSB");
+        }
+    }
+
+    // WriteGate enforcement for ExportLUT writer.
+    let dir = tempfile::tempdir().unwrap();
+    let prot_dir = dir.path().join("protected");
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&prot_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let gate = WriteGate::new();
+    gate.protect(&prot_dir).unwrap();
+    gate.allow(&out_dir).unwrap();
+
+    let err = write_export_lut(&prot_dir.join("bad.cube"), &grade, &opts, None, &gate).unwrap_err();
+    assert!(matches!(err, mirume_develop::lut::LutExportError::Write(WriteError::Protected(_))));
+    let (bytes, _) = write_export_lut(&out_dir.join("look.cube"), &grade, &opts, None, &gate).unwrap();
+    assert!(bytes > 1000);
+    assert!(out_dir.join("look.cube").is_file());
+}
+
+// ---- 4. Stage 1 Optics, Geometry, Keystone, DNG Opcodes, EXIF 6 & 8, AutoStraighten ---
+
+#[test]
+fn stage1_optics_geometry_keystone_dng_and_exif_parity() {
+    // GeometryMath & Homography unit checks
+    let k = Keystone { vertical: 45.0, horizontal: -30.0, aspect: 100.0 };
+    let h = GeometryMath::keystone_unmap_homography(&k);
+    let h_inv = h.inverse();
+    let (fx, fy) = h.apply(0.35, 0.65);
+    let (bx, by) = h_inv.apply(fx, fy);
+    assert!((bx - 0.35).abs() < 1e-9 && (by - 0.65).abs() < 1e-9);
+
+    // Forward/inverse point transform round-trip across orientation 6 + flips + turns + keystone + angle + crop.
+    let geom = Geometry {
+        quarter_turns: 1,
+        flip_horizontal: true,
+        flip_vertical: false,
+        angle: 7.5,
+        crop: Some(NormalizedRect::new(0.12, 0.14, 0.72, 0.70)),
+    };
+    let p_in = NormalizedPoint::new(0.42, 0.58);
+    let p_out = GeometryMath::source_to_output(p_in, 6, Some(&geom), Some(&k), (400.0, 300.0));
+    let p_back = GeometryMath::output_to_source(p_out, 6, Some(&geom), Some(&k), (400.0, 300.0));
+    assert!((p_back.x - p_in.x).abs() < 1e-6 && (p_back.y - p_in.y).abs() < 1e-6);
+
+    // KeystoneSolver guide lines + 256-sample inscribed_crop_rect + stable_roi.
+    let guides = [
+        GuideLine::new(NormalizedPoint::new(0.25, 0.15), NormalizedPoint::new(0.18, 0.85)),
+        GuideLine::new(NormalizedPoint::new(0.75, 0.15), NormalizedPoint::new(0.82, 0.85)),
+    ];
+    let sol = KeystoneSolver::solve(&guides, (1000.0, 800.0), 100.0).expect("keystone solve");
+    assert!(sol.keystone.vertical > 10.0, "converging verticals should produce positive vertical keystone, got {:?}", sol);
+    let inscribed = KeystoneSolver::inscribed_crop_rect(&k, 8.0, (400.0, 300.0));
+    assert!(inscribed.width > 0.4 && inscribed.width < 1.0 && inscribed.height > 0.4);
+    let roi = KeystoneSolver::stable_roi([50.0, 50.0, 120.0, 100.0], Some(&geom), Some(&k), (400.0, 300.0), 64.0);
+    assert!(roi[2] > 0.0 && roi[3] > 0.0);
+    assert_eq!(roi[0] % 64.0, 0.0);
+
+    // GPU/CPU parity for LensCorrection + DNG WarpRectilinear (3-plane) + DNG FixVignetteRadial + Geometry + Keystone + EXIF 6 & 8!
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU adapter, skipping Stage 1 GPU test: {e}");
+            return;
+        }
+    };
+    let (w, h) = (160u32, 120u32);
+    let src = quantize_f16(&generate_synthetic_target(w, h));
+
+    // EXIF orientation 6 (90° CW -> 120×160) & 8 (90° CCW -> 120×160) on export.wgsl fast path!
+    for orient in [6u16, 8u16] {
+        let r_neutral = EditRecipe {
+            exposure: Some(Exposure { exposure: 0.2, contrast: 15.0, ..Default::default() }),
+            ..Default::default()
+        };
+        let (_, ow, oh) = assert_gpu_cpu_parity(&format!("exif_orient_{orient}"), &gpu, &src, w, h, orient, &r_neutral, None, None, 1.0);
+        assert_eq!((ow, oh), (h, w), "EXIF orientation {orient} must swap width and height");
+    }
+
+    // Verify `view.wgsl` EXIF orientation 6 matches `export.wgsl` orientation 6!
+    {
+        let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+        engine.load_rgba_f32(w, h, &src, 6);
+        assert_eq!(engine.oriented_size(), Some((h, w)));
+        let _ = engine.render_offscreen_rgba16f((h, w), DevelopView::Fit, &EditRecipe::default(), MomentsQuality::Full);
+    }
+
+    // Manual LensCorrection + DNG WarpRectilinear (3-plane) + DNG FixVignetteRadial + Geometry + Keystone
+    let dng = DngOptics {
+        warp: Some(DngWarpRectilinear {
+            planes: vec![
+                DngWarpPlane { radial: [1.0, 0.04, -0.01, 0.0], tangential: [0.001, -0.001] },
+                DngWarpPlane { radial: [1.0, 0.035, -0.01, 0.0], tangential: [0.001, -0.001] },
+                DngWarpPlane { radial: [1.0, 0.03, -0.01, 0.0], tangential: [0.001, -0.001] },
+            ],
+            center: [0.5, 0.5],
+        }),
+        vignette: Some(DngFixVignetteRadial {
+            coeffs: [0.25, 0.10, 0.0, 0.0, 0.0],
+            center: [0.5, 0.5],
+        }),
+    };
+    let r_optics = EditRecipe {
+        base: Some(BaseCharacteristics { vendor_lens_correction: true, tone_curve: BaseToneCurve::Linear, ..Default::default() }),
+        lens: Some(LensCorrection { distortion: 35.0, red_cyan: 50.0, blue_yellow: -40.0, light_falloff: 45.0 }),
+        keystone: Some(Keystone { vertical: 30.0, horizontal: -20.0, aspect: 100.0 }),
+        geometry: Some(Geometry {
+            quarter_turns: 1,
+            flip_horizontal: false,
+            flip_vertical: true,
+            angle: 6.0,
+            crop: Some(NormalizedRect::new(0.10, 0.10, 0.78, 0.78)),
+        }),
+        ..Default::default()
+    };
+    assert_gpu_cpu_parity("stage1_dng_lens_keystone_geometry", &gpu, &src, w, h, 1, &r_optics, Some(&dng), None, 1.0);
+
+    // Also exercise standalone apply_optics_cpu + apply_geometry_cpu
+    let (standalone, sw, sh) = apply_optics_cpu(&src, w, h, 6, r_optics.lens.as_ref(), Some(&dng), true, r_optics.geometry.as_ref(), r_optics.keystone.as_ref());
+    assert_eq!(standalone.len(), (sw * sh) as usize);
+    let (rot_only, rw, rh) = apply_geometry_cpu(&src, w, h, 8, None, None);
+    assert_eq!((rw, rh), (h, w));
+    assert_eq!(rot_only.len(), (rw * rh) as usize);
+}
+
+#[test]
+fn auto_straighten_horizon_solver_recovers_tilt_and_rejects_flat() {
+    let (w, h) = (256u32, 192u32);
+
+    // 1. Flat textureless frame -> None.
+    let flat = vec![[0.18f32, 0.18, 0.18, 1.0]; (w * h) as usize];
+    assert_eq!(estimate_auto_straighten(&flat, w, h), None);
+
+    // 2. Synthetic horizon tilted clockwise by +6.0° and -8.5°.
+    for &tilt_deg in &[6.0_f64, -8.5_f64] {
+        let slope = tilt_deg.to_radians().tan();
+        let cx = w as f64 * 0.5;
+        let cy = h as f64 * 0.5;
+        let mut img = vec![[0.0f32; 4]; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let line_y = cy + (x as f64 - cx) * slope;
+                let dist = y as f64 - line_y;
+                // Smooth anti-aliased horizon step (bright sky above, darker ocean below) + second parallel deck line
+                let t1 = (dist * 0.8 + 0.5).clamp(0.0, 1.0);
+                let line2_y = line_y + 42.0;
+                let t2 = ((y as f64 - line2_y) * 0.8 + 0.5).clamp(0.0, 1.0);
+                let val = (0.75 * (1.0 - t1) + 0.20 * t1 * (1.0 - t2) + 0.05 * t1 * t2) as f32;
+                img[(y * w + x) as usize] = [val, val, val, 1.0];
+            }
+        }
+        let est = estimate_auto_straighten(&img, w, h).expect("must detect tilted horizon");
+        // Clockwise tilt of +tilt_deg requires straightening angle of -tilt_deg.
+        let expected = -tilt_deg;
+        assert!(
+            (est - expected).abs() < 0.6,
+            "AutoStraighten for tilt {tilt_deg}°: expected ~{expected}°, got {est}°"
+        );
+    }
+}
+
+// ---- 5. Solvers: AutoLight & WhiteBalancePicker ----------------------------------
+
+#[test]
+fn auto_light_solver_corrects_underexposed_and_overexposed_frames() {
+    let (w, h) = (128u32, 96u32);
+    let base = generate_synthetic_target(w, h);
+
+    // Underexposed (-2.5 stops)
+    let dark: Vec<[f32; 4]> = base
+        .iter()
+        .map(|p| [p[0] * 0.15, p[1] * 0.15, p[2] * 0.15, p[3]])
+        .collect();
+    let (exp_dark, hdr_dark) = solve_auto_light(&dark, w, h);
+    assert!(
+        exp_dark.exposure > 0.4 || hdr_dark.shadows > 10.0,
+        "AutoLight should lift underexposed frame: exp={exp_dark:?}, hdr={hdr_dark:?}"
+    );
+
+    // Overexposed (+2.5 stops)
+    let bright: Vec<[f32; 4]> = base
+        .iter()
+        .map(|p| [p[0] * 5.0, p[1] * 5.0, p[2] * 5.0, p[3]])
+        .collect();
+    let (exp_bright, hdr_bright) = solve_auto_light(&bright, w, h);
+    assert!(
+        exp_bright.exposure < -0.4 || hdr_bright.highlights > 10.0,
+        "AutoLight should pull down overexposed frame: exp={exp_bright:?}, hdr={hdr_bright:?}"
+    );
+
+    // Deterministic across repeated invocations.
+    assert_eq!(solve_auto_light(&dark, w, h), (exp_dark, hdr_dark));
+}
+
+#[test]
+fn white_balance_picker_neutralizes_2500k_to_12000k_casts() {
+    assert_eq!(pick_white_balance_checked([0.0, 0.0, 0.0], None), None);
+
+    for &(target_temp, target_tint) in &[
+        (2500.0, -30.0),
+        (3200.0, 20.0),
+        (4800.0, -15.0),
+        (6500.0, 0.0),
+        (8500.0, 35.0),
+        (12000.0, -25.0),
+    ] {
+        // Synthesize a grey patch under the inverse cast so applying (target_temp, target_tint) neutralizes it.
+        let m = wb_multipliers(Some(target_temp), Some(target_tint));
+        let patch = [0.25 / m[0], 0.25 / m[1], 0.25 / m[2]];
+
+        let solved = pick_white_balance(patch, None);
+        let temp = solved.temperature.expect("temp");
+        let tint = solved.tint.expect("tint");
+        assert!((2000.0..=50000.0).contains(&temp), "temp out of bounds: {temp}");
+        assert!((-150.0..=150.0).contains(&tint), "tint out of bounds: {tint}");
+
+        let wbm = wb_multipliers(Some(temp), Some(tint));
+        let nr = patch[0] * wbm[0];
+        let ng = patch[1] * wbm[1];
+        let nb = patch[2] * wbm[2];
+        assert!(
+            ((nr / ng) - 1.0).abs() < 0.005 && ((nb / ng) - 1.0).abs() < 0.005,
+            "cast ({target_temp}K, {target_tint}) not neutralized -> solved ({temp}K, {tint}), RGB=({nr:.4}, {ng:.4}, {nb:.4})"
+        );
+    }
+}

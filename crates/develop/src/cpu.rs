@@ -7,12 +7,47 @@
 //! 1. the CI parity oracle (verifying GPU/CPU agreement within `1/255`), and
 //! 2. the headless fallback renderer when no GPU adapter is available.
 
+use crate::compositor::{MaskOverlayConfig, composite_layers_cpu};
+use crate::lut::LutResolver;
+use crate::masks::ExternalMaskProvider;
+use crate::optics::{DngOptics, apply_geometry_cpu, apply_lens_cpu};
 use crate::params::{
     CURVE_LUT_LEN, DevelopPlan, DevelopUniforms, GpuLayer, LLAP_MAX_LOG, LLAP_MIN_LOG, LLAP_SAMPLES, LUMA, MAX_LAYERS,
-    PIVOT,
+    PIVOT, StageFlags,
+};
+use crate::pointwise::{
+    Stage3Plan, apply_finish_cpu, apply_stage3_cpu, compute_tonality_extremes_cpu, from_oklab, to_oklab,
 };
 use crate::recipe::EditRecipe;
+use crate::retouch::apply_smoothing_cpu;
+use crate::spatial::{
+    apply_adaptive_tone_cpu, apply_dehaze_cpu, apply_moire_cpu, apply_monochrome_structure_cpu,
+    apply_noise_reduction_cpu, apply_purple_fringe_cpu, apply_sharpening_cpu, downsample_rgba_cpu, proxy_dims,
+};
 use crate::tiles::{TILE_SIZE, TileImage};
+
+/// Optional context for [`render_cpu_with_context`] (EXIF orientation, DNG opcodes, LUT resolver,
+/// external AI/Face masks, and Red Mask Overlay `M`).
+#[derive(Clone, Copy)]
+pub struct DevelopContext<'a> {
+    pub orientation: u16,
+    pub dng: Option<&'a DngOptics>,
+    pub lut_resolver: Option<&'a dyn LutResolver>,
+    pub external_masks: Option<&'a ExternalMaskProvider>,
+    pub mask_overlay: MaskOverlayConfig,
+}
+
+impl Default for DevelopContext<'_> {
+    fn default() -> Self {
+        Self {
+            orientation: 1,
+            dng: None,
+            lut_resolver: None,
+            external_masks: None,
+            mask_overlay: MaskOverlayConfig::default(),
+        }
+    }
+}
 
 /// Selects how proxy moments are computed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -233,13 +268,23 @@ pub fn develop_pixel(
     let w_wh = smoothstep(1.0, 3.5, rel);
     let tone_delta = u.hdr[1] * 2.0 * w_sh - u.hdr[0] * 2.0 * w_hl + u.hdr[3] * 1.5 * w_bl + u.hdr[2] * 1.5 * w_wh;
 
-    // Base-relative dehaze.
+    // Base-relative dehaze (zeroed when Stage 2 spatial dehaze already ran).
     let dehaze = u.tone1[3];
     let dehaze_delta = dehaze * (0.45 * rel - 0.35 * smoothstep(0.0, -3.0, rel));
 
-    // Base compression + guided clarity + Fast Local Laplacian clarity.
+    // Base compression + guided clarity + Fast Local Laplacian clarity (ClarityMethod aware).
+    let clarity_method = u.bw1[3];
+    let mut clarity_delta = u.tone0[1] * detail + u.tone1[2] * llap_delta;
+    if clarity_method > 0.5 && clarity_method < 1.5 {
+        clarity_delta *= 1.3;
+    } else if clarity_method > 1.5 {
+        let edge2 = detail * detail + llap_delta * llap_delta;
+        clarity_delta /= 1.0 + edge2 / 2.25;
+    }
+
     let compressed = mix(base, PIVOT, u.tone0[2]) + tone_delta + dehaze_delta;
-    let mut o = compressed + (1.0 + u.tone0[1]) * detail + u.tone1[2] * llap_delta;
+    let neutral_mode = clarity_method > 1.5 && clarity_delta.abs() > 1e-6;
+    let mut o = compressed + detail + if neutral_mode { 0.0 } else { clarity_delta };
 
     // Contrast around log2(0.18) pivot + exposure + brightness.
     o = PIVOT + (o - PIVOT) * u.tone1[0];
@@ -247,6 +292,35 @@ pub fn develop_pixel(
 
     let gain = (o - i).exp2();
     let mut c = [rgb[0] * gain, rgb[1] * gain, rgb[2] * gain];
+
+    // RAW perceptual highlight desaturation rolloff (0.4 per 1.4 stops of pull, capped at 0.55).
+    if u.bw_tint[3] > 1e-5 && u.hdr[0] > 0.0 {
+        let pull = 2.0 * u.hdr[0] * w_hl;
+        let desat = (u.bw_tint[3] * pull / 1.4).min(0.55);
+        let yc = dot3(c, LUMA);
+        c = [mix(c[0], yc, desat), mix(c[1], yc, desat), mix(c[2], yc, desat)];
+    }
+
+    // ClarityMethod::Punch saturation coupling.
+    if clarity_method > 0.5 && clarity_method < 1.5 && clarity_delta.abs() > 1e-6 {
+        let lp = dot3(c, LUMA);
+        let sat_p = (1.0 + 0.5 * clarity_delta.clamp(-1.0, 1.0)).max(0.0);
+        c = [
+            mix(lp, c[0], sat_p).max(0.0),
+            mix(lp, c[1], sat_p).max(0.0),
+            mix(lp, c[2], sat_p).max(0.0),
+        ];
+    }
+
+    // ClarityMethod::Neutral strict chromaticity-preserving OKLab L contrast.
+    if neutral_mode {
+        let l_before = dot3(c, LUMA).max(1e-6);
+        let l_after = l_before * (clarity_delta * u.tone1[0]).clamp(-2.0, 2.0).exp2();
+        let mut lab = to_oklab(c);
+        lab[0] = to_oklab([l_after, l_after, l_after])[0];
+        let o_rgb = from_oklab(lab);
+        c = [o_rgb[0].max(0.0), o_rgb[1].max(0.0), o_rgb[2].max(0.0)];
+    }
 
     // Local masked adjustment layers.
     let uv = [src_px[0] / u.sizes[0].max(1.0), src_px[1] / u.sizes[1].max(1.0)];
@@ -638,18 +712,14 @@ pub fn compute_local_laplacian(moments: &[[f32; 2]], pw: u32, ph: u32, sigma_r: 
     collapsed
 }
 
-/// Full CPU develop render on a flat linear RGBA image, returning developed linear RGBA.
-///
-/// Mirrors the GPU `DevelopEngine` exactly (same proxy level, same two-stage moments,
-/// same guided filter, same Local Laplacian, same pointwise `develop_pixel`).
-pub fn render_cpu(
+fn run_core_develop_cpu(
     src: &[[f32; 4]],
     width: u32,
     height: u32,
-    recipe: &EditRecipe,
+    plan: &DevelopPlan,
+    u_override: DevelopUniforms,
     quality: MomentsQuality,
 ) -> Vec<[f32; 4]> {
-    let plan = DevelopPlan::from_recipe(recipe);
     let proxy_level = choose_proxy_level(width, height);
     let (pw, ph) = mip_size(width, height, proxy_level);
 
@@ -662,7 +732,7 @@ pub fn render_cpu(
         vec![0.0f32; pw as usize * ph as usize]
     };
 
-    let mut u = plan.uniforms;
+    let mut u = u_override;
     u.sizes = [width as f32, height as f32, pw as f32, ph as f32];
     u.view = [0.0, 0.0, 1.0, 0.0];
     u.dest = [width as f32, height as f32, 1.0, 1.0];
@@ -686,12 +756,175 @@ pub fn render_cpu(
     out
 }
 
+/// Full CPU develop render with optional EXIF orientation, DNG opcodes, and LUT resolver.
+/// Returns `(developed_linear_rgba, output_width, output_height)`.
+pub fn render_cpu_with_context(
+    src: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    recipe: &EditRecipe,
+    quality: MomentsQuality,
+    ctx: DevelopContext<'_>,
+) -> (Vec<[f32; 4]>, u32, u32) {
+    let norm = recipe.normalized();
+    let plan = DevelopPlan::from_recipe(recipe);
+    let has_dng = ctx.dng.is_some_and(|d| !d.is_empty());
+    let flags = StageFlags::from_recipe(recipe, has_dng);
+
+    if !flags.uses_extended_pipeline() && ctx.mask_overlay.active_layer_index.is_none() {
+        if ctx.orientation == 1 {
+            return (run_core_develop_cpu(src, width, height, &plan, plan.uniforms, quality), width, height);
+        }
+        // Fast path with EXIF orientation 2..=8 (mirrors `export.wgsl`).
+        let core = run_core_develop_cpu(src, width, height, &plan, plan.uniforms, quality);
+        return apply_geometry_cpu(&core, width, height, ctx.orientation, None, None);
+    }
+
+    // Extended Stage 1 -> Stage 2A/2B -> Core -> Stage 3 -> Detail -> Geometry -> Finish pipeline.
+    let mut cur = src.to_vec();
+    let mut cur_w = width;
+    let mut cur_h = height;
+
+    // 1. Pre-tone Lens Correction (DNG WarpRectilinear/FixVignetteRadial + manual LensCorrection).
+    if flags.has_pre_lens {
+        let vendor_lens = norm.base.is_none_or(|b| b.vendor_lens_correction);
+        cur = apply_lens_cpu(&cur, cur_w, cur_h, norm.lens.as_ref(), ctx.dng, vendor_lens);
+    }
+
+    // 2. Pre-tone Spatial Passes (NoiseReduction, Moire, Dehaze, AdaptiveTone, Monochrome structure).
+    if flags.has_noise_reduction
+        && let Some(nr) = norm.noise_reduction.as_ref()
+    {
+        cur = apply_noise_reduction_cpu(&cur, cur_w, cur_h, nr);
+    }
+    if flags.has_moire
+        && let Some(moire) = norm.moire.as_ref()
+    {
+        cur = apply_moire_cpu(&cur, cur_w, cur_h, moire);
+    }
+    if flags.has_dehaze
+        && let Some(dh) = norm.dehaze.as_ref()
+    {
+        cur = apply_dehaze_cpu(&cur, cur_w, cur_h, dh);
+    }
+    if flags.has_adaptive_tone
+        && let Some(at) = norm.adaptive_tone.as_ref()
+    {
+        cur = apply_adaptive_tone_cpu(&cur, cur_w, cur_h, at);
+    }
+    if flags.has_monochrome_structure
+        && let Some(mono) = norm.monochrome.as_ref()
+    {
+        cur = apply_monochrome_structure_cpu(&cur, cur_w, cur_h, mono);
+    }
+
+    // 3. Core Guided/Local-Laplacian Tone/HDR/Clarity/Layers pass.
+    let core_u = plan.uniforms_for_extended_core(flags);
+    cur = run_core_develop_cpu(&cur, cur_w, cur_h, &plan, core_u, quality);
+
+    // 4. Stage 3 Pointwise (BaseCharacteristics, ToneLut1024, ColorLut361, ColorBalance,
+    //    TonalityProtection, 4-slot 3D LutStack, Monochrome darkroom Toning).
+    let mut stage3 = Stage3Plan::from_recipe(
+        recipe,
+        ctx.lut_resolver,
+        flags.stage3_handles_tone_lut(),
+        flags.stage3_handles_bw(),
+        flags.has_extended_finish,
+    );
+    if stage3.stage3_active {
+        if stage3.uniforms.flags1[1] > 0.5 {
+            let (pw, ph) = proxy_dims(cur_w, cur_h, 192);
+            let proxy = downsample_rgba_cpu(&cur, cur_w, cur_h, pw, ph);
+            let (hi, lo) = compute_tonality_extremes_cpu(&proxy, pw, ph, &stage3);
+            stage3.set_protection_extremes(hi, lo);
+        }
+        cur = apply_stage3_cpu(&cur, cur_w, cur_h, &stage3);
+    }
+
+    // 4b. Global 3-Band Skin Smoothing + Unlimited-Layer Compositor (pre-geometry space).
+    if flags.has_smoothing
+        && let Some(sm) = norm.smoothing
+    {
+        cur = apply_smoothing_cpu(&cur, cur_w, cur_h, sm);
+    }
+    if flags.has_compositor_layers || ctx.mask_overlay.active_layer_index.is_some() {
+        let mask_layers = norm.effective_mask_layers();
+        if !mask_layers.is_empty() {
+            let (layered, _) = composite_layers_cpu(
+                &cur,
+                Some(src),
+                cur_w,
+                cur_h,
+                &mask_layers,
+                ctx.external_masks,
+                ctx.mask_overlay,
+            );
+            cur = layered;
+        }
+    }
+
+    // 5. Post-pointwise Detail Passes (Sharpening, PurpleFringe).
+    if flags.has_sharpening
+        && let Some(sh) = norm.sharpening.as_ref()
+    {
+        cur = apply_sharpening_cpu(&cur, cur_w, cur_h, sh);
+    }
+    if flags.has_purple_fringe
+        && let Some(pf) = norm.purple_fringe.as_ref()
+    {
+        cur = apply_purple_fringe_cpu(&cur, cur_w, cur_h, pf);
+    }
+
+    // 6. Stage 1 Geometry & EXIF Orientation (turns, flips, keystone, straighten, crop).
+    if flags.has_geometry || ctx.orientation != 1 {
+        let (warped, nw, nh) = apply_geometry_cpu(
+            &cur,
+            cur_w,
+            cur_h,
+            ctx.orientation,
+            norm.geometry.as_ref(),
+            norm.keystone.as_ref(),
+        );
+        cur = warped;
+        cur_w = nw;
+        cur_h = nh;
+    }
+
+    // 7. Finish Pass on final output frame (VignetteFull, BurnEdges, 4-Style GrainFull).
+    if stage3.finish_active {
+        cur = apply_finish_cpu(&cur, cur_w, cur_h, &stage3, 1.0);
+    }
+
+    (cur, cur_w, cur_h)
+}
+
+/// Full CPU develop render on a flat linear RGBA image, returning developed linear RGBA.
+///
+/// Mirrors the GPU `DevelopEngine` exactly (same Stage 1–3 passes, proxy level,
+/// two-stage moments, guided filter, Local Laplacian, and pointwise math).
+pub fn render_cpu(
+    src: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    recipe: &EditRecipe,
+    quality: MomentsQuality,
+) -> Vec<[f32; 4]> {
+    render_cpu_with_context(src, width, height, recipe, quality, DevelopContext::default()).0
+}
+
 /// Full CPU develop render operating on copy-on-write 256² [`TileImage`] tiles.
 /// Output is bit-identical to [`render_cpu`].
 pub fn render_cpu_tiled(source: &TileImage, recipe: &EditRecipe, quality: MomentsQuality) -> TileImage {
     let width = source.width();
     let height = source.height();
     let flat = source.to_rgba_f32();
+    let flags = StageFlags::from_recipe(recipe, false);
+    if flags.uses_extended_pipeline() {
+        let (out, ow, oh) =
+            render_cpu_with_context(&flat, width, height, recipe, quality, DevelopContext::default());
+        return TileImage::from_rgba_f32(ow, oh, &out);
+    }
+
     let plan = DevelopPlan::from_recipe(recipe);
     let proxy_level = choose_proxy_level(width, height);
     let (pw, ph) = mip_size(width, height, proxy_level);

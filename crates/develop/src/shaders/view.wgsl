@@ -1,5 +1,6 @@
 // Live viewer render pass: evaluates `develop()` on display pixels only,
 // with Fit/Zoom trilinear sampling or 100% level-0 `textureLoad` and EXIF orientation.
+// When `u.dest.z > 1.5`, `src` is an already-developed extended-pipeline Rgba32Float texture.
 // Output is extended-range linear RGBA16Float.
 
 @group(0) @binding(1) var src: texture_2d<f32>;
@@ -36,11 +37,34 @@ fn orient_uv(uv: vec2<f32>, orient: u32) -> vec2<f32> {
     }
 }
 
+fn sample_rgba32_bilin(tex: texture_2d<f32>, px: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    let clamped = clamp(px, vec2<f32>(0.5), size - vec2<f32>(0.5));
+    let f = clamped - vec2<f32>(0.5);
+    let i = vec2<i32>(floor(f));
+    let t = f - floor(f);
+    let hi = vec2<i32>(size) - vec2<i32>(1);
+    let c00 = textureLoad(tex, clamp(i, vec2<i32>(0), hi), 0);
+    let c10 = textureLoad(tex, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), hi), 0);
+    let c01 = textureLoad(tex, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), hi), 0);
+    let c11 = textureLoad(tex, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), hi), 0);
+    return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    // Viewport-local pixel coordinates derived from UV * dest size (viewport-offset invariant).
     let local_px = in.uv * u.dest.xy;
     let disp_px = u.view.xy + local_px * u.view.z;
+
+    // Mode 2: `src` is a pre-developed extended-pipeline Rgba32Float texture (already oriented & cropped).
+    if (u.dest.z > 1.5) {
+        let disp_size = u.sizes.xy;
+        if (any(disp_px < vec2<f32>(0.0)) || any(disp_px >= disp_size)) {
+            return vec4<f32>(0.008, 0.008, 0.009, 1.0);
+        }
+        let px = sample_rgba32_bilin(src, disp_px, disp_size);
+        return vec4<f32>(px.rgb, 1.0);
+    }
+
     let orient = u32(u.dest.w + 0.5);
     let swapped = orient >= 5u && orient <= 8u;
     let disp_size = select(u.sizes.xy, u.sizes.yx, swapped);

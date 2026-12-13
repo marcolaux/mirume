@@ -1,5 +1,1774 @@
 //! Stage 2A/2B Spatial Passes: `AdaptiveTone` (4-blur Silver-Efex 9-knot curves),
 //! `Monochrome` (1400px 7-step paired-tap à-trous + `smoothedBase` + 3200px `FineStructure`),
-//! Anscombe wavelet Luma + Chroma `NoiseReduction`, RAW `Moire`, USM `Sharpening`
-//! (`tanh` halo suppression), OKLab `PurpleFringe`, dark-channel `Dehaze`, and
+//! Anscombe wavelet Luma + OKLab Chroma `NoiseReduction`, multi-scale OKLab `Moire`,
+//! USM `Sharpening` (`tanh` halo suppression), OKLab `PurpleFringe`, dark-channel
+//! `Dehaze` (top-0.1% atmospheric airlight + self-guided transmission), and
 //! `ClarityMethod::{Natural, Punch, Neutral}`.
+
+use bytemuck::{Pod, Zeroable};
+use mirume_gpu::wgpu;
+
+use crate::params::LUMA;
+use crate::pointwise::{decode_display_scalar, decode_display3, encode_display_scalar, encode_display3, from_oklab, ok_hue, sstep, to_oklab};
+use crate::recipe::{AdaptiveTone, Clarity, ClarityMethod, Dehaze, Moire, Monochrome, NoiseReduction, PurpleFringe, Sharpening};
+
+pub(crate) const SPATIAL_WGSL: &str = include_str!("shaders/spatial.wgsl");
+
+// ---- Shared Spatial Uniforms ----------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct SpatialUniforms {
+    pub dims: [f32; 4],
+    pub p0: [f32; 4],
+    pub p1: [f32; 4],
+    pub s0: [f32; 4],
+    pub s1: [f32; 4],
+    pub w0: [f32; 4],
+    pub w1: [f32; 4],
+    pub c0: [f32; 4],
+    pub c1: [f32; 4],
+    pub n0: [f32; 4],
+    pub n1: [f32; 4],
+}
+
+// ---- Silver-Efex AdaptiveTone 9-Knot Constants ----------------------------------
+
+const ADAPTIVE_WIDE: f64 = 0.183;
+const ADAPTIVE_NARROW: f64 = 0.046;
+const ADAPTIVE_NEAR: f64 = 0.003;
+const ADAPTIVE_TEXTURE_LIMIT: f32 = 0.02;
+
+const DYNAMIC_UP_SHIFT: [f64; 9] = [0.000, 0.226, 0.213, 0.176, 0.138, 0.092, 0.006, -0.007, 0.000];
+const DYNAMIC_UP_LOCAL: [f64; 9] = [0.000, 0.223, 0.337, 0.416, 0.245, 0.314, 0.348, 0.068, 0.000];
+const DYNAMIC_DOWN_SHIFT: [f64; 9] = [0.000, -0.054, -0.086, -0.121, -0.155, -0.159, -0.253, -0.253, 0.000];
+const DYNAMIC_DOWN_LOCAL: [f64; 9] = [0.000, 0.047, 0.138, 0.388, 0.269, 0.295, 0.664, 0.338, 0.000];
+const WHITES_SHIFT: [f64; 9] = [0.000, 0.399, 0.365, 0.285, 0.199, 0.070, -0.086, -0.030, 0.000];
+const WHITES_LOCAL: [f64; 9] = [0.000, 0.774, 1.069, 1.074, 0.828, 1.302, 1.012, 0.172, 0.000];
+const BLACKS_SHIFT: [f64; 9] = [0.000, 0.042, -0.021, -0.046, -0.177, -0.239, -0.512, -0.544, 0.000];
+const BLACKS_LOCAL: [f64; 9] = [0.000, 0.296, 0.447, 1.128, 1.087, 1.227, 1.864, 1.088, 0.000];
+const SOFT_UP_SHIFT: [f64; 9] = [0.000, -0.152, -0.229, -0.187, 0.002, 0.153, 0.221, 0.150, 0.000];
+const SOFT_UP_LOCAL: [f64; 9] = [0.000, -0.223, -0.644, -1.058, -1.261, -0.727, -0.617, -0.235, 0.000];
+const SOFT_DOWN_SHIFT: [f64; 9] = [0.000, 0.207, 0.253, 0.186, -0.004, -0.168, -0.296, -0.248, 0.000];
+const SOFT_DOWN_LOCAL: [f64; 9] = [0.000, 0.351, 0.757, 1.087, 1.239, 0.852, 0.984, 0.494, 0.000];
+
+// ---- Monochrome Structure Constants (matching DevelopEngine+Monochrome.swift) ---
+
+const STRUCTURE_FRAME: f64 = 1400.0;
+const STRUCTURE_STEPS: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 48.0];
+const STRUCTURE_EDGE_TEX: f32 = 13.0 / 255.0;
+const STRUCTURE_EDGE_MAX: f32 = 42.0 / 255.0;
+const STRUCTURE_SMOOTH_WINDOW: f64 = 6.0;
+const STRUCTURE_SMOOTH_CENTRE: f64 = 32.0;
+const STRUCTURE_SMOOTH_FLAT: f32 = 4.0 / 255.0;
+
+const FINE_STEPS: [f64; 4] = [1.0, 2.0, 4.0, 8.0];
+const FINE_EDGE_TEX: f32 = 14.0 / 255.0;
+const FINE_EDGE_MAX: f32 = 28.0 / 255.0;
+const FINE_LONG_EDGE: f64 = 3200.0;
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn mirror_idx(i: i32, n: i32) -> i32 {
+    if n <= 1 {
+        return 0;
+    }
+    let mut x = i;
+    if x < 0 {
+        x = -x;
+    }
+    if x >= n {
+        x = 2 * n - 1 - x;
+    }
+    x.clamp(0, n - 1)
+}
+
+pub(crate) fn proxy_dims(w: u32, h: u32, max_long: u32) -> (u32, u32) {
+    let long = w.max(h);
+    if long <= max_long {
+        return (w, h);
+    }
+    let scale = f64::from(max_long) / f64::from(long);
+    let pw = ((f64::from(w) * scale).round() as u32).max(1);
+    let ph = ((f64::from(h) * scale).round() as u32).max(1);
+    (pw, ph)
+}
+
+fn sample_bilin_rgba(src: &[[f32; 4]], sw: u32, sh: u32, dst_px: [f32; 2], dst_size: [f32; 2]) -> [f32; 4] {
+    let fx = dst_px[0] * sw as f32 / dst_size[0].max(1.0) - 0.5;
+    let fy = dst_px[1] * sh as f32 / dst_size[1].max(1.0) - 0.5;
+    let ix = fx.floor() as i32;
+    let iy = fy.floor() as i32;
+    let tx = fx - fx.floor();
+    let ty = fy - fy.floor();
+    let mx = sw as i32 - 1;
+    let my = sh as i32 - 1;
+    let at = |x: i32, y: i32| -> [f32; 4] { src[y.clamp(0, my) as usize * sw as usize + x.clamp(0, mx) as usize] };
+    let c00 = at(ix, iy);
+    let c10 = at(ix + 1, iy);
+    let c01 = at(ix, iy + 1);
+    let c11 = at(ix + 1, iy + 1);
+    let mut out = [0.0f32; 4];
+    for c in 0..4 {
+        let top = c00[c] + (c10[c] - c00[c]) * tx;
+        let bot = c01[c] + (c11[c] - c01[c]) * tx;
+        out[c] = top + (bot - top) * ty;
+    }
+    out
+}
+
+pub(crate) fn downsample_rgba_cpu(src: &[[f32; 4]], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<[f32; 4]> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    let mut out = vec![[0.0f32; 4]; dw as usize * dh as usize];
+    for y in 0..dh {
+        for x in 0..dw {
+            out[y as usize * dw as usize + x as usize] =
+                sample_bilin_rgba(src, sw, sh, [x as f32 + 0.5, y as f32 + 0.5], [dw as f32, dh as f32]);
+        }
+    }
+    out
+}
+
+fn gaussian_blur_cpu(src: &[[f32; 4]], w: u32, h: u32, sigma: f32, mirror: bool) -> Vec<[f32; 4]> {
+    let sig = sigma.max(0.1);
+    let r = (sig * 3.0).ceil().clamp(1.0, 64.0) as i32;
+    let inv_2s2 = 0.5 / (sig * sig);
+    let wi = w as i32;
+    let hi = h as i32;
+    let mut weights = Vec::with_capacity((2 * r + 1) as usize);
+    for k in -r..=r {
+        weights.push((-((k * k) as f32) * inv_2s2).exp());
+    }
+
+    let mut tmp = vec![[0.0f32; 4]; w as usize * h as usize];
+    for y in 0..hi {
+        let row = y as usize * w as usize;
+        for x in 0..wi {
+            let mut acc = [0.0f32; 4];
+            let mut wsum = 0.0f32;
+            for (idx, &wt) in weights.iter().enumerate() {
+                let k = idx as i32 - r;
+                let sx = if mirror { mirror_idx(x + k, wi) } else { (x + k).clamp(0, wi - 1) } as usize;
+                let p = src[row + sx];
+                acc[0] += p[0] * wt;
+                acc[1] += p[1] * wt;
+                acc[2] += p[2] * wt;
+                acc[3] += p[3] * wt;
+                wsum += wt;
+            }
+            let inv = 1.0 / wsum.max(1e-6);
+            tmp[row + x as usize] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+        }
+    }
+
+    let mut out = vec![[0.0f32; 4]; w as usize * h as usize];
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut acc = [0.0f32; 4];
+            let mut wsum = 0.0f32;
+            for (idx, &wt) in weights.iter().enumerate() {
+                let k = idx as i32 - r;
+                let sy = if mirror { mirror_idx(y + k, hi) } else { (y + k).clamp(0, hi - 1) } as usize;
+                let p = tmp[sy * w as usize + x as usize];
+                acc[0] += p[0] * wt;
+                acc[1] += p[1] * wt;
+                acc[2] += p[2] * wt;
+                acc[3] += p[3] * wt;
+                wsum += wt;
+            }
+            let inv = 1.0 / wsum.max(1e-6);
+            out[y as usize * w as usize + x as usize] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+        }
+    }
+    out
+}
+
+fn box_blur_cpu(src: &[[f32; 4]], w: u32, h: u32, radius: i32) -> Vec<[f32; 4]> {
+    let r = radius.clamp(1, 64);
+    let wi = w as i32;
+    let hi = h as i32;
+    let mut tmp = vec![[0.0f32; 4]; w as usize * h as usize];
+    for y in 0..hi {
+        let row = y as usize * w as usize;
+        for x in 0..wi {
+            let lo = (x - r).max(0);
+            let hi_x = (x + r).min(wi - 1);
+            let mut acc = [0.0f32; 4];
+            for q in lo..=hi_x {
+                let p = src[row + q as usize];
+                for c in 0..4 {
+                    acc[c] += p[c];
+                }
+            }
+            let inv = 1.0 / (hi_x - lo + 1) as f32;
+            tmp[row + x as usize] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+        }
+    }
+    let mut out = vec![[0.0f32; 4]; w as usize * h as usize];
+    for y in 0..hi {
+        let lo = (y - r).max(0);
+        let hi_y = (y + r).min(hi - 1);
+        let inv = 1.0 / (hi_y - lo + 1) as f32;
+        for x in 0..wi {
+            let mut acc = [0.0f32; 4];
+            for q in lo..=hi_y {
+                let p = tmp[q as usize * w as usize + x as usize];
+                for c in 0..4 {
+                    acc[c] += p[c];
+                }
+            }
+            out[y as usize * w as usize + x as usize] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+        }
+    }
+    out
+}
+
+fn erode_x_cpu(src: &[[f32; 4]], w: u32, h: u32, radius: i32) -> Vec<[f32; 4]> {
+    let r = radius.clamp(1, 32);
+    let wi = w as i32;
+    let hi = h as i32;
+    let mut tmp = vec![[0.0f32; 4]; w as usize * h as usize];
+    for y in 0..hi {
+        let row = y as usize * w as usize;
+        for x in 0..wi {
+            let center = src[row + x as usize];
+            let mut m = center[0];
+            for k in -r..=r {
+                let sx = (x + k).clamp(0, wi - 1) as usize;
+                m = m.min(src[row + sx][0]);
+            }
+            tmp[row + x as usize] = [m, center[1], center[2], center[3]];
+        }
+    }
+    let mut out = vec![[0.0f32; 4]; w as usize * h as usize];
+    for y in 0..hi {
+        for x in 0..wi {
+            let center = tmp[y as usize * w as usize + x as usize];
+            let mut m = center[0];
+            for k in -r..=r {
+                let sy = (y + k).clamp(0, hi - 1) as usize;
+                m = m.min(tmp[sy * w as usize + x as usize][0]);
+            }
+            out[y as usize * w as usize + x as usize] = [m, center[1], center[2], center[3]];
+        }
+    }
+    out
+}
+
+#[inline]
+fn edge_aware_eval(y: f32, a: f32, b: f32, d: f32, e: f32, t0: f32, t1: f32) -> f32 {
+    let outer = 0.0625 * (1.0 - sstep(t0, t1, (a - y).abs().max((e - y).abs())));
+    let inner = 0.25 * (1.0 - sstep(t0, t1, (b - y).abs().max((d - y).abs())));
+    (0.375 * y + outer * (a + e) + inner * (b + d)) / (0.375 + 2.0 * (outer + inner))
+}
+
+fn edge_aware_step_cpu(src: &[[f32; 4]], w: u32, h: u32, step: i32, t0: f32, t1: f32) -> Vec<[f32; 4]> {
+    let wi = w as i32;
+    let hi = h as i32;
+    let mut tmp = vec![[0.0f32; 4]; w as usize * h as usize];
+    for y in 0..hi {
+        let row = y as usize * w as usize;
+        for x in 0..wi {
+            let c = src[row + x as usize][0];
+            let a = src[row + (x - 2 * step).clamp(0, wi - 1) as usize][0];
+            let b = src[row + (x - step).clamp(0, wi - 1) as usize][0];
+            let d = src[row + (x + step).clamp(0, wi - 1) as usize][0];
+            let e = src[row + (x + 2 * step).clamp(0, wi - 1) as usize][0];
+            let v = edge_aware_eval(c, a, b, d, e, t0, t1);
+            tmp[row + x as usize] = [v, v, v, 1.0];
+        }
+    }
+    let mut out = vec![[0.0f32; 4]; w as usize * h as usize];
+    for y in 0..hi {
+        for x in 0..wi {
+            let c = tmp[y as usize * w as usize + x as usize][0];
+            let a = tmp[(y - 2 * step).clamp(0, hi - 1) as usize * w as usize + x as usize][0];
+            let b = tmp[(y - step).clamp(0, hi - 1) as usize * w as usize + x as usize][0];
+            let d = tmp[(y + step).clamp(0, hi - 1) as usize * w as usize + x as usize][0];
+            let e = tmp[(y + 2 * step).clamp(0, hi - 1) as usize * w as usize + x as usize][0];
+            let v = edge_aware_eval(c, a, b, d, e, t0, t1);
+            out[y as usize * w as usize + x as usize] = [v, v, v, 1.0];
+        }
+    }
+    out
+}
+
+fn atrous_plain_step_cpu(src: &[[f32; 4]], w: u32, h: u32, step: i32) -> Vec<[f32; 4]> {
+    let wi = w as i32;
+    let hi = h as i32;
+    let mut tmp = vec![[0.0f32; 4]; w as usize * h as usize];
+    for y in 0..hi {
+        let row = y as usize * w as usize;
+        for x in 0..wi {
+            let a = src[row + (x - 2 * step).clamp(0, wi - 1) as usize][0];
+            let b = src[row + (x - step).clamp(0, wi - 1) as usize][0];
+            let c = src[row + x as usize][0];
+            let d = src[row + (x + step).clamp(0, wi - 1) as usize][0];
+            let e = src[row + (x + 2 * step).clamp(0, wi - 1) as usize][0];
+            tmp[row + x as usize] = [(a + 4.0 * b + 6.0 * c + 4.0 * d + e) * 0.0625, 0.0, 0.0, 1.0];
+        }
+    }
+    let mut out = vec![[0.0f32; 4]; w as usize * h as usize];
+    for y in 0..hi {
+        for x in 0..wi {
+            let a = tmp[(y - 2 * step).clamp(0, hi - 1) as usize * w as usize + x as usize][0];
+            let b = tmp[(y - step).clamp(0, hi - 1) as usize * w as usize + x as usize][0];
+            let c = tmp[y as usize * w as usize + x as usize][0];
+            let d = tmp[(y + step).clamp(0, hi - 1) as usize * w as usize + x as usize][0];
+            let e = tmp[(y + 2 * step).clamp(0, hi - 1) as usize * w as usize + x as usize][0];
+            out[y as usize * w as usize + x as usize] = [(a + 4.0 * b + 6.0 * c + 4.0 * d + e) * 0.0625, 0.0, 0.0, 1.0];
+        }
+    }
+    out
+}
+
+/// Resolves the top-0.1% atmospheric airlight `[Ar, Ag, Ab]` (display-encoded, clamped to `[0.35, 1.2]`)
+/// from the 256-bin fixed-point accumulator `[sum_r, sum_g, sum_b, count] * 256`.
+pub fn resolve_airlight_from_bins(bins: &[u32; 1024], total_pixels: u32) -> [f32; 3] {
+    let target = ((f64::from(total_pixels) * 0.001).ceil() as u64).max(1);
+    let mut acc_r = 0u64;
+    let mut acc_g = 0u64;
+    let mut acc_b = 0u64;
+    let mut acc_n = 0u64;
+    for b in (0..256).rev() {
+        let base = b * 4;
+        let cnt = u64::from(bins[base + 3]);
+        if cnt == 0 {
+            continue;
+        }
+        acc_r += u64::from(bins[base]);
+        acc_g += u64::from(bins[base + 1]);
+        acc_b += u64::from(bins[base + 2]);
+        acc_n += cnt;
+        if acc_n >= target {
+            break;
+        }
+    }
+    if acc_n == 0 {
+        return [0.75, 0.75, 0.75];
+    }
+    let inv = 1.0 / (acc_n as f64 * 1024.0);
+    let lin = [(acc_r as f64 * inv) as f32, (acc_g as f64 * inv) as f32, (acc_b as f64 * inv) as f32];
+    let disp = encode_display3([lin[0].max(0.0), lin[1].max(0.0), lin[2].max(0.0)]);
+    [disp[0].clamp(0.35, 1.2), disp[1].clamp(0.35, 1.2), disp[2].clamp(0.35, 1.2)]
+}
+
+// ---- Dehaze (CPU) ---------------------------------------------------------------
+
+pub fn apply_dehaze_cpu(src: &[[f32; 4]], width: u32, height: u32, dehaze: &Dehaze) -> Vec<[f32; 4]> {
+    if dehaze.is_identity() || width == 0 || height == 0 {
+        return src.to_vec();
+    }
+    let amount = (dehaze.amount / 100.0).clamp(-1.0, 1.0) as f32;
+    let (pw, ph) = proxy_dims(width, height, 512);
+    let proxy = downsample_rgba_cpu(src, width, height, pw, ph);
+    let long = pw.max(ph) as f32;
+
+    // 1. Dark channel + display luma on proxy.
+    let dark: Vec<[f32; 4]> = proxy
+        .iter()
+        .map(|p| {
+            let rgb = [p[0].max(0.0), p[1].max(0.0), p[2].max(0.0)];
+            let e = encode_display3(rgb);
+            let d = e[0].min(e[1]).min(e[2]);
+            let y = encode_display_scalar(dot3(rgb, LUMA));
+            [d, y, 0.0, 1.0]
+        })
+        .collect();
+    let erode_r = (long * 0.007).round().max(1.0) as i32;
+    let dark_eroded = erode_x_cpu(&dark, pw, ph, erode_r);
+
+    // 2. Top-0.1% atmospheric airlight via exact same 256-bin fixed-point accumulator as GPU.
+    let mut bins = [0u32; 1024];
+    for (p, de) in proxy.iter().zip(&dark_eroded) {
+        let d = de[0].clamp(0.0, 1.0);
+        let bin = ((d * 255.0 + 0.5) as usize).min(255);
+        let base = bin * 4;
+        bins[base] = bins[base].wrapping_add((p[0].clamp(0.0, 4.0) * 1024.0 + 0.5) as u32);
+        bins[base + 1] = bins[base + 1].wrapping_add((p[1].clamp(0.0, 4.0) * 1024.0 + 0.5) as u32);
+        bins[base + 2] = bins[base + 2].wrapping_add((p[2].clamp(0.0, 4.0) * 1024.0 + 0.5) as u32);
+        bins[base + 3] = bins[base + 3].wrapping_add(1);
+    }
+    let a_disp = resolve_airlight_from_bins(&bins, pw * ph);
+    let a_mean = ((a_disp[0] + a_disp[1] + a_disp[2]) / 3.0).max(0.3);
+
+    // 3. Self-guided transmission refinement on proxy (positive amount only).
+    let guided_ab = if amount >= 0.0 {
+        let moments: Vec<[f32; 4]> = dark_eroded
+            .iter()
+            .map(|dy| {
+                let d_norm = dy[0] / a_mean;
+                let t_raw = (1.0 - 0.85 * amount * d_norm).clamp(0.25, 1.0);
+                let i_g = dy[1];
+                [i_g, t_raw, i_g * i_g, i_g * t_raw]
+            })
+            .collect();
+        let gr = (long * 0.015).round().max(2.0) as i32;
+        let mean_m = box_blur_cpu(&moments, pw, ph, gr);
+        let coef: Vec<[f32; 4]> = mean_m
+            .iter()
+            .map(|m| {
+                let var_i = (m[2] - m[0] * m[0]).max(0.0);
+                let cov_it = m[3] - m[0] * m[1];
+                let a = cov_it / (var_i + 0.01);
+                let b = m[1] - a * m[0];
+                [a, b, 0.0, 1.0]
+            })
+            .collect();
+        box_blur_cpu(&coef, pw, ph, gr)
+    } else {
+        vec![[0.0, 1.0, 0.0, 1.0]; pw as usize * ph as usize]
+    };
+
+    // 4. Full-res dehaze apply.
+    let mut out = Vec::with_capacity(src.len());
+    for y in 0..height {
+        for x in 0..width {
+            let px = src[y as usize * width as usize + x as usize];
+            let rgb = [px[0].max(0.0), px[1].max(0.0), px[2].max(0.0)];
+            let i_disp = encode_display3(rgb);
+            let j = if amount >= 0.0 {
+                let ab = sample_bilin_rgba(&guided_ab, pw, ph, [x as f32 + 0.5, y as f32 + 0.5], [width as f32, height as f32]);
+                let i_g = encode_display_scalar(dot3(rgb, LUMA));
+                let t = (ab[0] * i_g + ab[1]).clamp(0.25, 1.0);
+                [
+                    (i_disp[0] - a_disp[0]) / t + a_disp[0],
+                    (i_disp[1] - a_disp[1]) / t + a_disp[1],
+                    (i_disp[2] - a_disp[2]) / t + a_disp[2],
+                ]
+            } else {
+                let t = 1.0 + 0.6 * amount;
+                [
+                    i_disp[0] * t + a_disp[0] * (1.0 - t),
+                    i_disp[1] * t + a_disp[1] * (1.0 - t),
+                    i_disp[2] * t + a_disp[2] * (1.0 - t),
+                ]
+            };
+            let o = decode_display3([j[0].max(0.0), j[1].max(0.0), j[2].max(0.0)]);
+            out.push([o[0], o[1], o[2], px[3]]);
+        }
+    }
+    out
+}
+
+// ---- AdaptiveTone (CPU) ---------------------------------------------------------
+
+pub fn bake_adaptive_curves(tone: &AdaptiveTone) -> ([f32; 9], [f32; 9], [f32; 9], [f32; 9]) {
+    let dynamic = tone.dynamic_brightness.clamp(-100.0, 100.0) / 100.0;
+    let whites = tone.amplify_whites.clamp(0.0, 100.0) / 100.0;
+    let blacks = tone.amplify_blacks.clamp(0.0, 100.0) / 100.0;
+    let soft = tone.soft_contrast.clamp(-100.0, 100.0) / 100.0;
+
+    let mut shift = [0.0f64; 9];
+    let mut wide = [0.0f64; 9];
+    let mut soft_shift = [0.0f64; 9];
+    let mut narrow = [0.0f64; 9];
+
+    let add = |dst: &mut [f64; 9], src: &[f64; 9], amt: f64| {
+        for i in 0..9 {
+            dst[i] += src[i] * amt;
+        }
+    };
+    add(&mut shift, if dynamic >= 0.0 { &DYNAMIC_UP_SHIFT } else { &DYNAMIC_DOWN_SHIFT }, dynamic.abs());
+    add(&mut wide, if dynamic >= 0.0 { &DYNAMIC_UP_LOCAL } else { &DYNAMIC_DOWN_LOCAL }, dynamic.abs());
+    add(&mut shift, &WHITES_SHIFT, whites);
+    add(&mut wide, &WHITES_LOCAL, whites);
+    add(&mut shift, &BLACKS_SHIFT, blacks);
+    add(&mut wide, &BLACKS_LOCAL, blacks);
+    add(&mut soft_shift, if soft >= 0.0 { &SOFT_UP_SHIFT } else { &SOFT_DOWN_SHIFT }, soft.abs());
+    add(&mut narrow, if soft >= 0.0 { &SOFT_UP_LOCAL } else { &SOFT_DOWN_LOCAL }, soft.abs());
+
+    (
+        shift.map(|v| v as f32),
+        wide.map(|v| v as f32),
+        soft_shift.map(|v| v as f32),
+        narrow.map(|v| v as f32),
+    )
+}
+
+#[inline]
+fn eval_knots9_cpu(k: &[f32; 9], t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0) * 8.0;
+    let i = (x.floor() as usize).min(7);
+    let f = x - i as f32;
+    k[i] + (k[i + 1] - k[i]) * f
+}
+
+pub fn apply_adaptive_tone_cpu(src: &[[f32; 4]], width: u32, height: u32, tone: &AdaptiveTone) -> Vec<[f32; 4]> {
+    if tone.is_identity() || width == 0 || height == 0 {
+        return src.to_vec();
+    }
+    let (pw, ph) = proxy_dims(width, height, 512);
+    let proxy = downsample_rgba_cpu(src, width, height, pw, ph);
+    let luma: Vec<[f32; 4]> = proxy
+        .iter()
+        .map(|p| {
+            let y = encode_display_scalar(dot3([p[0], p[1], p[2]], LUMA).max(0.0));
+            [y, y, y, 1.0]
+        })
+        .collect();
+    let long = f64::from(pw.max(ph));
+    let wide = gaussian_blur_cpu(&luma, pw, ph, (ADAPTIVE_WIDE * long).max(0.5) as f32, true);
+    let narrow = gaussian_blur_cpu(&luma, pw, ph, (ADAPTIVE_NARROW * long).max(0.5) as f32, true);
+    let near = gaussian_blur_cpu(&luma, pw, ph, (ADAPTIVE_NEAR * long).max(0.5) as f32, true);
+    let sq: Vec<[f32; 4]> = luma
+        .iter()
+        .zip(&near)
+        .map(|(a, b)| {
+            let d = a[0] - b[0];
+            [d * d, 0.0, 0.0, 1.0]
+        })
+        .collect();
+    let spread = gaussian_blur_cpu(&sq, pw, ph, (2.0 * ADAPTIVE_NEAR * long).max(1.0) as f32, true);
+
+    let (c_shift, c_wide, c_soft, c_narrow) = bake_adaptive_curves(tone);
+    let lim2 = ADAPTIVE_TEXTURE_LIMIT * ADAPTIVE_TEXTURE_LIMIT;
+    let mut out = Vec::with_capacity(src.len());
+    for y in 0..height {
+        for x in 0..width {
+            let px = src[y as usize * width as usize + x as usize];
+            let l = dot3([px[0], px[1], px[2]], LUMA);
+            if l < 1e-5 {
+                out.push(px);
+                continue;
+            }
+            let pos = [x as f32 + 0.5, y as f32 + 0.5];
+            let dst_sz = [width as f32, height as f32];
+            let wv = sample_bilin_rgba(&wide, pw, ph, pos, dst_sz)[0];
+            let nv = sample_bilin_rgba(&narrow, pw, ph, pos, dst_sz)[0];
+            let near_v = sample_bilin_rgba(&near, pw, ph, pos, dst_sz)[0];
+            let sv = sample_bilin_rgba(&spread, pw, ph, pos, dst_sz)[0];
+
+            let yd = encode_display_scalar(l);
+            let t = yd + (near_v - yd) * (1.0 - sstep(lim2, 6.25 * lim2, sv));
+            let ny = yd
+                + eval_knots9_cpu(&c_shift, t)
+                + eval_knots9_cpu(&c_wide, t) * (yd - wv)
+                + eval_knots9_cpu(&c_soft, yd)
+                + eval_knots9_cpu(&c_narrow, yd) * (yd - nv);
+            let nl = decode_display_scalar(ny.max(0.0));
+            let scale = nl / l;
+            out.push([px[0] * scale, px[1] * scale, px[2] * scale, px[3]]);
+        }
+    }
+    out
+}
+
+// ---- Monochrome 7-step Paired-Tap À-Trous Structure Engine (CPU) ----------------
+
+fn edge_aware_step_list(steps: &[f64], unit_pixels: f64, w: u32, h: u32) -> Vec<i32> {
+    let min_dim = f64::from(w.min(h));
+    let mut out = Vec::new();
+    for &step in steps {
+        let p = (step * unit_pixels).round() as i32;
+        if p >= 1 && out.last().copied() != Some(p) && f64::from(p) * 4.0 < min_dim {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Computes the 7-step paired-tap edge-aware à-trous wavelet pyramid (returning intermediate
+/// bases for `micro`/`fine`/`medium`/`coarse`/`macro` inspection or structure extraction).
+pub fn monochrome_atrous_bases_cpu(
+    luma: &[[f32; 4]],
+    w: u32,
+    h: u32,
+    steps: &[f64],
+    unit_pixels: f64,
+    edge_tex: f32,
+    edge_max: f32,
+) -> Vec<Vec<[f32; 4]>> {
+    let px_steps = edge_aware_step_list(steps, unit_pixels, w, h);
+    let mut bases = Vec::with_capacity(px_steps.len());
+    let mut current = luma.to_vec();
+    for step in px_steps {
+        current = edge_aware_step_cpu(&current, w, h, step, edge_tex, edge_max);
+        bases.push(current.clone());
+    }
+    bases
+}
+
+fn smoothed_base_cpu(base: &[[f32; 4]], luma: &[[f32; 4]], w: u32, h: u32, unit_pixels: f64) -> Vec<[f32; 4]> {
+    let window = (STRUCTURE_SMOOTH_WINDOW * unit_pixels).max(0.5) as f32;
+    let centre = (STRUCTURE_SMOOTH_CENTRE * unit_pixels).max(1.0) as f32;
+    let noise = STRUCTURE_SMOOTH_FLAT * STRUCTURE_SMOOTH_FLAT;
+    let wide = gaussian_blur_cpu(luma, w, h, centre, false);
+    let moments: Vec<[f32; 4]> = luma
+        .iter()
+        .zip(base)
+        .zip(&wide)
+        .map(|((y, t), wd)| {
+            let i = y[0] - wd[0];
+            let p = t[0] - wd[0];
+            [i, p, i * p, i * i]
+        })
+        .collect();
+    let bm = gaussian_blur_cpu(&moments, w, h, window, false);
+    let coef: Vec<[f32; 4]> = bm
+        .iter()
+        .map(|m| {
+            let a = (m[2] - m[0] * m[1]) / ((m[3] - m[0] * m[0]).max(0.0) + noise);
+            let b = m[1] - a * m[0];
+            [a, b, 0.0, 1.0]
+        })
+        .collect();
+    let ab = gaussian_blur_cpu(&coef, w, h, window, false);
+    luma.iter()
+        .zip(&wide)
+        .zip(&ab)
+        .map(|((y, wd), abv)| {
+            let v = wd[0] + abv[0] * (y[0] - wd[0]) + abv[1];
+            [v, v, v, 1.0]
+        })
+        .collect()
+}
+
+pub fn apply_monochrome_structure_cpu(
+    src: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    mono: &Monochrome,
+) -> Vec<[f32; 4]> {
+    if !mono.has_structure() || width.max(height) < 16 {
+        return src.to_vec();
+    }
+    let sh_u = (mono.structure_shadows.clamp(-100.0, 100.0) / 100.0) as f32;
+    let mid_u = (mono.structure_midtones.clamp(-100.0, 100.0) / 100.0) as f32;
+    let hi_u = (mono.structure_highlights.clamp(-100.0, 100.0) / 100.0) as f32;
+    let master_u = (mono.structure.clamp(-100.0, 100.0) / 100.0) as f32;
+    let fine_u = (mono.fine_structure.clamp(-100.0, 100.0) / 100.0) as f32;
+    let has_broad = sh_u != 0.0 || mid_u != 0.0 || hi_u != 0.0 || master_u != 0.0;
+    let has_fine = fine_u != 0.0;
+
+    let (bw, bh, broad_luma, broad_top) = if has_broad {
+        let (pw, ph) = proxy_dims(width, height, STRUCTURE_FRAME as u32);
+        let small = downsample_rgba_cpu(src, width, height, pw, ph);
+        let luma: Vec<[f32; 4]> = small
+            .iter()
+            .map(|p| {
+                let y = encode_display_scalar(dot3([p[0], p[1], p[2]], LUMA).max(0.0));
+                [y, y, y, 1.0]
+            })
+            .collect();
+        let unit_px = f64::from(pw.max(ph)) / STRUCTURE_FRAME;
+        let bases = monochrome_atrous_bases_cpu(
+            &luma,
+            pw,
+            ph,
+            &STRUCTURE_STEPS,
+            unit_px,
+            STRUCTURE_EDGE_TEX,
+            STRUCTURE_EDGE_MAX,
+        );
+        let raw_top = bases.last().cloned().unwrap_or_else(|| luma.clone());
+        let smooth_top = smoothed_base_cpu(&raw_top, &luma, pw, ph, unit_px);
+        (pw, ph, luma, smooth_top)
+    } else {
+        (1, 1, vec![[0.0; 4]], vec![[0.0; 4]])
+    };
+
+    let (fw, fh, fine_f0, fine_f1, fine_active) = if has_fine {
+        let (pw, ph) = proxy_dims(width, height, FINE_LONG_EDGE as u32);
+        let small = downsample_rgba_cpu(src, width, height, pw, ph);
+        let luma: Vec<[f32; 4]> = small
+            .iter()
+            .map(|p| {
+                let y = encode_display_scalar(dot3([p[0], p[1], p[2]], LUMA).max(0.0));
+                [y, y, y, 1.0]
+            })
+            .collect();
+        let unit_px = f64::from(pw) / f64::from(width.max(1));
+        let bases =
+            monochrome_atrous_bases_cpu(&luma, pw, ph, &FINE_STEPS, unit_px, FINE_EDGE_TEX, FINE_EDGE_MAX);
+        if bases.len() >= 2 {
+            let f0 = bases[0].clone();
+            let f1 = bases[bases.len() - 1].clone();
+            (pw, ph, f0, f1, true)
+        } else if bases.len() == 1 {
+            (pw, ph, luma, bases[0].clone(), true)
+        } else {
+            (1, 1, vec![[0.0; 4]], vec![[0.0; 4]], false)
+        }
+    } else {
+        (1, 1, vec![[0.0; 4]], vec![[0.0; 4]], false)
+    };
+
+    let mut out = Vec::with_capacity(src.len());
+    let dst_sz = [width as f32, height as f32];
+    for y in 0..height {
+        for x in 0..width {
+            let px = src[y as usize * width as usize + x as usize];
+            let l = dot3([px[0], px[1], px[2]], LUMA);
+            if l < 1e-5 {
+                out.push(px);
+                continue;
+            }
+            let pos = [x as f32 + 0.5, y as f32 + 0.5];
+            let yd = encode_display_scalar(l);
+            let mut delta = 0.0f32;
+            if has_broad {
+                let w_luma = sample_bilin_rgba(&broad_luma, bw, bh, pos, dst_sz)[0];
+                let top = sample_bilin_rgba(&broad_top, bw, bh, pos, dst_sz)[0];
+                let sub = yd - w_luma;
+                let e = sub / 0.08;
+                let detail = sub / (1.0 + e * e) + (w_luma - top);
+                let zone = top.clamp(0.0, 1.0);
+                let sh = (-(zone / 0.30).powf(1.6)).exp();
+                let hi = (-((1.0 - zone) / 0.28).powf(1.6)).exp();
+                let m = (zone - 0.5) / 0.27;
+                let mid = (-(m * m)).exp();
+                let amount = master_u + sh_u * sh + mid_u * mid + hi_u * hi;
+                let gain = if amount > 0.0 { (1.5 * amount).min(4.5) } else { (0.5 * amount).max(-1.0) };
+                delta += gain * detail;
+            }
+            if fine_active {
+                let f0 = sample_bilin_rgba(&fine_f0, fw, fh, pos, dst_sz)[0];
+                let f1 = sample_bilin_rgba(&fine_f1, fw, fh, pos, dst_sz)[0];
+                let fine_gain = if fine_u > 0.0 { 1.3 * fine_u } else { 0.3 * fine_u };
+                delta += fine_gain * (f0 - f1);
+            }
+            let nl = decode_display_scalar((yd + delta).max(0.0));
+            let s = nl / l;
+            out.push([px[0] * s, px[1] * s, px[2] * s, px[3]]);
+        }
+    }
+    out
+}
+
+// ---- Detail Passes (CPU): NoiseReduction, Moire, Sharpening, PurpleFringe, Clarity ---
+
+#[inline]
+fn shrink_band_cpu(d: f32, thr: f32, detail_keep: f32) -> f32 {
+    let ad = d.abs();
+    let s = if d >= 0.0 { 1.0 } else { -1.0 };
+    let soft = s * (ad - thr).max(0.0);
+    let r = ad / (thr * 1.5).max(1e-4);
+    let edge_preserve = 1.0 - 1.0 / (1.0 + r * r);
+    let mix_t = (detail_keep * 0.65 + edge_preserve * 0.5).clamp(0.0, 1.0);
+    soft + (d - soft) * mix_t
+}
+
+pub fn apply_noise_reduction_cpu(
+    src: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    nr: &NoiseReduction,
+) -> Vec<[f32; 4]> {
+    let lum_amt = nr.luminance.unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+    let col_amt = nr.color.unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+    let detail_keep = (nr.detail.unwrap_or(50.0).clamp(0.0, 100.0) / 100.0) as f32;
+    if lum_amt <= 0.0 && col_amt <= 0.0 {
+        return src.to_vec();
+    }
+
+    let mut cur = src.to_vec();
+
+    // 1. Anscombe 3-level à-trous wavelet luminance denoising.
+    if lum_amt > 0.0 {
+        let c0: Vec<[f32; 4]> = cur
+            .iter()
+            .map(|p| {
+                let y = dot3([p[0], p[1], p[2]], LUMA).max(0.0);
+                [2.0 * (y * 255.0 + 0.375).sqrt(), 0.0, 0.0, 1.0]
+            })
+            .collect();
+        let c1 = atrous_plain_step_cpu(&c0, width, height, 1);
+        let c2 = atrous_plain_step_cpu(&c1, width, height, 2);
+        let c3 = atrous_plain_step_cpu(&c2, width, height, 4);
+        let sig = (lum_amt / 100.0) * 1.8;
+        for i in 0..cur.len() {
+            let px = cur[i];
+            let y0 = dot3([px[0], px[1], px[2]], LUMA);
+            if y0 < 1e-6 {
+                continue;
+            }
+            let d0 = c0[i][0] - c1[i][0];
+            let d1 = c1[i][0] - c2[i][0];
+            let d2 = c2[i][0] - c3[i][0];
+            let a_out = c3[i][0]
+                + shrink_band_cpu(d0, sig * 1.0, detail_keep)
+                + shrink_band_cpu(d1, sig * 0.7, detail_keep)
+                + shrink_band_cpu(d2, sig * 0.45, detail_keep);
+            let y_out = ((a_out * 0.5) * (a_out * 0.5) - 0.375).max(0.0) / 255.0;
+            let scale = (y_out / y0).clamp(0.0, 4.0);
+            cur[i] = [px[0] * scale, px[1] * scale, px[2] * scale, px[3]];
+        }
+    }
+
+    // 2. OKLab edge-preserving chroma denoising.
+    if col_amt > 0.0 {
+        let lab: Vec<[f32; 4]> = cur
+            .iter()
+            .map(|p| {
+                let l = to_oklab([p[0], p[1], p[2]]);
+                [l[0], l[1], l[2], p[3]]
+            })
+            .collect();
+        let sigma = 1.5 + 4.0 * (col_amt / 100.0);
+        let blur = gaussian_blur_cpu(&lab, width, height, sigma, false);
+        let strength = (col_amt / 100.0 * 1.25).min(1.0);
+        for i in 0..cur.len() {
+            let o = lab[i];
+            let b = blur[i];
+            let edge = (o[0] - b[0]).abs() / b[0].max(0.02);
+            let w = strength * (1.0 - sstep(0.08, 0.4, edge));
+            let a = o[1] + (b[1] - o[1]) * w;
+            let bv = o[2] + (b[2] - o[2]) * w;
+            let rgb = from_oklab([o[0], a, bv]);
+            cur[i] = [rgb[0], rgb[1], rgb[2], o[3]];
+        }
+    }
+    cur
+}
+
+pub fn apply_moire_cpu(src: &[[f32; 4]], width: u32, height: u32, moire: &Moire) -> Vec<[f32; 4]> {
+    let amt = (moire.amount.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0) as f32;
+    if amt <= 1e-5 {
+        return src.to_vec();
+    }
+    let lab: Vec<[f32; 4]> = src
+        .iter()
+        .map(|p| {
+            let l = to_oklab([p[0], p[1], p[2]]);
+            [l[0], l[1], l[2], p[3]]
+        })
+        .collect();
+    let b1 = gaussian_blur_cpu(&lab, width, height, 2.0, false);
+    let b2 = gaussian_blur_cpu(&lab, width, height, 5.0, false);
+    let mut out = Vec::with_capacity(src.len());
+    for i in 0..src.len() {
+        let o = lab[i];
+        let s1 = b1[i];
+        let s2 = b2[i];
+        let edge_l = (o[0] - s1[0]).abs();
+        let conf = sstep(0.008, 0.06, edge_l);
+        let atten_hi = (amt * (0.35 + 0.65 * conf)).clamp(0.0, 1.0);
+        let atten_mid = (amt * 0.55 * conf).clamp(0.0, 1.0);
+        let hf_a = o[1] - s1[1];
+        let hf_b = o[2] - s1[2];
+        let mf_a = s1[1] - s2[1];
+        let mf_b = s1[2] - s2[2];
+        let a = s2[1] + mf_a * (1.0 - atten_mid) + hf_a * (1.0 - atten_hi);
+        let b = s2[2] + mf_b * (1.0 - atten_mid) + hf_b * (1.0 - atten_hi);
+        let rgb = from_oklab([o[0], a, b]);
+        out.push([rgb[0], rgb[1], rgb[2], o[3]]);
+    }
+    out
+}
+
+pub fn apply_sharpening_cpu(src: &[[f32; 4]], width: u32, height: u32, sharp: &Sharpening) -> Vec<[f32; 4]> {
+    if sharp.amount <= 0.0 {
+        return src.to_vec();
+    }
+    let sigma = sharp.radius.clamp(0.2, 3.0) as f32;
+    let gain = (sharp.amount / 100.0 * 0.6) as f32;
+    let threshold = (sharp.threshold.max(0.0) / 255.0) as f32;
+    let halo = (sharp.halo_suppression.clamp(0.0, 100.0) / 100.0) as f32;
+    let soft_limit = if halo > 0.0 { 0.25 - 0.22 * halo } else { 0.0 };
+
+    let blur = gaussian_blur_cpu(src, width, height, sigma, false);
+    let mut out = Vec::with_capacity(src.len());
+    for (px, b) in src.iter().zip(&blur) {
+        let l = dot3([px[0], px[1], px[2]], LUMA);
+        if l < 1e-5 {
+            out.push(*px);
+            continue;
+        }
+        let y = encode_display_scalar(l);
+        let yb = encode_display_scalar(dot3([b[0], b[1], b[2]], LUMA).max(0.0));
+        let d = y - yb;
+        let gate = if threshold > 0.0 { sstep(threshold * 0.5, threshold * 1.5, d.abs()) } else { 1.0 };
+        let mut delta = gain * d * gate;
+        if soft_limit > 0.0 {
+            delta = soft_limit * (delta / soft_limit).tanh();
+        }
+        let nl = decode_display_scalar(y + delta);
+        let s = (nl / l).clamp(0.0, 8.0);
+        out.push([px[0] * s, px[1] * s, px[2] * s, px[3]]);
+    }
+    out
+}
+
+pub fn apply_purple_fringe_cpu(src: &[[f32; 4]], width: u32, height: u32, fringe: &PurpleFringe) -> Vec<[f32; 4]> {
+    let amt = (fringe.amount.clamp(0.0, 100.0) / 100.0) as f32;
+    if amt <= 1e-5 {
+        return src.to_vec();
+    }
+    let blur = gaussian_blur_cpu(src, width, height, 4.0, false);
+    let mut out = Vec::with_capacity(src.len());
+    for (px, b) in src.iter().zip(&blur) {
+        let mut lab = to_oklab([px[0], px[1], px[2]]);
+        let lb = to_oklab([b[0], b[1], b[2]])[0];
+        let hue_deg = (ok_hue(lab) * 57.295_78).rem_euclid(360.0);
+        let hue_w = sstep(265.0, 280.0, hue_deg) * (1.0 - sstep(345.0, 360.0, hue_deg));
+        let edge_w = sstep(0.015, 0.09, (lab[0] - lb).abs());
+        let k = (amt * hue_w * edge_w).clamp(0.0, 1.0);
+        lab[1] *= 1.0 - k;
+        lab[2] *= 1.0 - k;
+        let rgb = from_oklab(lab);
+        out.push([rgb[0], rgb[1], rgb[2], px[3]]);
+    }
+    out
+}
+
+/// Standalone spatial clarity (`ClarityMethod::{Natural, Punch, Neutral}` + `structure`).
+pub fn apply_clarity_cpu(src: &[[f32; 4]], width: u32, height: u32, clarity: &Clarity) -> Vec<[f32; 4]> {
+    let amt = (clarity.amount.clamp(-100.0, 100.0) / 100.0) as f32;
+    let fine = (clarity.structure.clamp(-100.0, 100.0) / 100.0) as f32;
+    if amt.abs() < 1e-5 && fine.abs() < 1e-5 {
+        return src.to_vec();
+    }
+    let (pw, ph) = proxy_dims(width, height, 512);
+    let proxy = downsample_rgba_cpu(src, width, height, pw, ph);
+    let large_sigma = (f64::from(pw.max(ph)) * 0.02).max(1.0) as f32;
+    let large = gaussian_blur_cpu(&proxy, pw, ph, large_sigma, false);
+    let small = gaussian_blur_cpu(src, width, height, 3.0, false);
+
+    let mut out = Vec::with_capacity(src.len());
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y as usize * width as usize + x as usize;
+            let px = src[idx];
+            let lg = sample_bilin_rgba(&large, pw, ph, [x as f32 + 0.5, y as f32 + 0.5], [width as f32, height as f32]);
+            let sm = small[idx];
+            let c = [px[0], px[1], px[2]];
+            let l = dot3(c, LUMA).max(1e-5);
+            let ll = l.log2();
+            let d_large = ll - dot3([lg[0], lg[1], lg[2]], LUMA).max(1e-5).log2();
+            let d_small = ll - dot3([sm[0], sm[1], sm[2]], LUMA).max(1e-5).log2();
+            let mid = (l / 0.18).log2();
+            let mid_w = (-(mid * mid) / 12.5).exp();
+            let mut stops = (amt * d_large + fine * d_small) * 0.9 * mid_w;
+            let rgb = match clarity.method {
+                ClarityMethod::Neutral => {
+                    let edge = d_large.abs().max(d_small.abs());
+                    stops = (stops / (1.0 + (edge * edge) / 2.25)).clamp(-2.0, 2.0);
+                    let nl = l * stops.exp2();
+                    let mut lab = to_oklab(c);
+                    lab[0] = to_oklab([nl, nl, nl])[0];
+                    let o = from_oklab(lab);
+                    [o[0].max(0.0), o[1].max(0.0), o[2].max(0.0)]
+                }
+                ClarityMethod::Punch => {
+                    stops = (stops * 1.3).clamp(-2.0, 2.0);
+                    let f = stops.exp2();
+                    let lo = l * f;
+                    let sat_k = 1.0 + 0.5 * stops.clamp(-1.0, 1.0);
+                    [
+                        (lo + (c[0] * f - lo) * sat_k).max(0.0),
+                        (lo + (c[1] * f - lo) * sat_k).max(0.0),
+                        (lo + (c[2] * f - lo) * sat_k).max(0.0),
+                    ]
+                }
+                ClarityMethod::Natural => {
+                    stops = stops.clamp(-2.0, 2.0);
+                    let f = stops.exp2();
+                    [c[0] * f, c[1] * f, c[2] * f]
+                }
+            };
+            out.push([rgb[0], rgb[1], rgb[2], px[3]]);
+        }
+    }
+    out
+}
+
+// ---- GPU Spatial Pipelines (`SpatialGpuPass`) -----------------------------------
+
+fn make_storage_tex(device: &wgpu::Device, label: &str, w: u32, h: u32, extra: wgpu::TextureUsages) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING | extra,
+        view_formats: &[],
+    })
+}
+
+fn make_uniform_buf(device: &wgpu::Device, queue: &wgpu::Queue, u: &SpatialUniforms) -> wgpu::Buffer {
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("spatial uniform"),
+        size: std::mem::size_of::<SpatialUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buf, 0, bytemuck::bytes_of(u));
+    buf
+}
+
+fn view(tex: &wgpu::Texture) -> wgpu::TextureView {
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// GPU Stage 2A/2B spatial pipelines mirroring every CPU pass in `spatial.rs`.
+pub struct SpatialGpuPass {
+    downsample: wgpu::ComputePipeline,
+    gauss_h: wgpu::ComputePipeline,
+    gauss_v: wgpu::ComputePipeline,
+    box_h: wgpu::ComputePipeline,
+    box_v: wgpu::ComputePipeline,
+    erode_h: wgpu::ComputePipeline,
+    erode_v: wgpu::ComputePipeline,
+    display_luma: wgpu::ComputePipeline,
+    oklab_encode: wgpu::ComputePipeline,
+    edge_aware_h: wgpu::ComputePipeline,
+    edge_aware_v: wgpu::ComputePipeline,
+    atrous_plain_h: wgpu::ComputePipeline,
+    atrous_plain_v: wgpu::ComputePipeline,
+    dark_channel: wgpu::ComputePipeline,
+    dehaze_airlight_bins: wgpu::ComputePipeline,
+    dehaze_guide_moments: wgpu::ComputePipeline,
+    dehaze_guide_coef: wgpu::ComputePipeline,
+    dehaze_apply: wgpu::ComputePipeline,
+    adaptive_spread: wgpu::ComputePipeline,
+    adaptive_tone_apply: wgpu::ComputePipeline,
+    structure_moments: wgpu::ComputePipeline,
+    structure_coef: wgpu::ComputePipeline,
+    structure_smooth: wgpu::ComputePipeline,
+    monochrome_structure_apply: wgpu::ComputePipeline,
+    anscombe_fwd: wgpu::ComputePipeline,
+    nr_luma_reconstruct: wgpu::ComputePipeline,
+    nr_chroma_apply: wgpu::ComputePipeline,
+    moire_apply: wgpu::ComputePipeline,
+    sharpen_apply: wgpu::ComputePipeline,
+    purple_fringe_apply: wgpu::ComputePipeline,
+    clarity_apply: wgpu::ComputePipeline,
+}
+
+impl SpatialGpuPass {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("develop spatial"),
+            source: wgpu::ShaderSource::Wgsl(SPATIAL_WGSL.into()),
+        });
+        let p = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        Self {
+            downsample: p("downsample_rgba"),
+            gauss_h: p("gauss_h"),
+            gauss_v: p("gauss_v"),
+            box_h: p("box_h"),
+            box_v: p("box_v"),
+            erode_h: p("erode_h"),
+            erode_v: p("erode_v"),
+            display_luma: p("display_luma"),
+            oklab_encode: p("oklab_encode"),
+            edge_aware_h: p("edge_aware_h"),
+            edge_aware_v: p("edge_aware_v"),
+            atrous_plain_h: p("atrous_plain_h"),
+            atrous_plain_v: p("atrous_plain_v"),
+            dark_channel: p("dark_channel"),
+            dehaze_airlight_bins: p("dehaze_airlight_bins"),
+            dehaze_guide_moments: p("dehaze_guide_moments"),
+            dehaze_guide_coef: p("dehaze_guide_coef"),
+            dehaze_apply: p("dehaze_apply"),
+            adaptive_spread: p("adaptive_spread"),
+            adaptive_tone_apply: p("adaptive_tone_apply"),
+            structure_moments: p("structure_moments"),
+            structure_coef: p("structure_coef"),
+            structure_smooth: p("structure_smooth"),
+            monochrome_structure_apply: p("monochrome_structure_apply"),
+            anscombe_fwd: p("anscombe_fwd"),
+            nr_luma_reconstruct: p("nr_luma_reconstruct"),
+            nr_chroma_apply: p("nr_chroma_apply"),
+            moire_apply: p("moire_apply"),
+            sharpen_apply: p("sharpen_apply"),
+            purple_fringe_apply: p("purple_fringe_apply"),
+            clarity_apply: p("clarity_apply"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        pipe: &wgpu::ComputePipeline,
+        u: &SpatialUniforms,
+        inputs: &[(u32, &wgpu::TextureView)],
+        dst: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+    ) {
+        let ubuf = make_uniform_buf(device, queue, u);
+        let mut entries = Vec::with_capacity(inputs.len() + 2);
+        entries.push(wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() });
+        for &(slot, v) in inputs {
+            entries.push(wgpu::BindGroupEntry { binding: slot, resource: wgpu::BindingResource::TextureView(v) });
+        }
+        entries.push(wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(dst) });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_gauss(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        sigma: f32,
+        mirror: bool,
+    ) -> wgpu::Texture {
+        let tmp = make_storage_tex(device, "sp gauss tmp", w, h, wgpu::TextureUsages::empty());
+        let dst = make_storage_tex(device, "sp gauss dst", w, h, wgpu::TextureUsages::empty());
+        let u = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [sigma.max(0.1), if mirror { 1.0 } else { 0.0 }, 0.0, 0.0],
+            ..Default::default()
+        };
+        let tv = view(&tmp);
+        let dv = view(&dst);
+        Self::dispatch(device, queue, enc, &self.gauss_h, &u, &[(1, src)], &tv, w, h);
+        Self::dispatch(device, queue, enc, &self.gauss_v, &u, &[(1, &tv)], &dv, w, h);
+        dst
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_box(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        radius: i32,
+    ) -> wgpu::Texture {
+        let tmp = make_storage_tex(device, "sp box tmp", w, h, wgpu::TextureUsages::empty());
+        let dst = make_storage_tex(device, "sp box dst", w, h, wgpu::TextureUsages::empty());
+        let u = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [radius.clamp(1, 64) as f32, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let tv = view(&tmp);
+        let dv = view(&dst);
+        Self::dispatch(device, queue, enc, &self.box_h, &u, &[(1, src)], &tv, w, h);
+        Self::dispatch(device, queue, enc, &self.box_v, &u, &[(1, &tv)], &dv, w, h);
+        dst
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_downsample(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        sw: u32,
+        sh: u32,
+        dw: u32,
+        dh: u32,
+    ) -> wgpu::Texture {
+        let dst = make_storage_tex(device, "sp proxy", dw, dh, wgpu::TextureUsages::COPY_SRC);
+        let u = SpatialUniforms { dims: [sw as f32, sh as f32, dw as f32, dh as f32], ..Default::default() };
+        let dv = view(&dst);
+        Self::dispatch(device, queue, enc, &self.downsample, &u, &[(1, src)], &dv, dw, dh);
+        dst
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_edge_aware_step(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        step: i32,
+        t0: f32,
+        t1: f32,
+    ) -> wgpu::Texture {
+        let tmp = make_storage_tex(device, "sp ea tmp", w, h, wgpu::TextureUsages::empty());
+        let dst = make_storage_tex(device, "sp ea dst", w, h, wgpu::TextureUsages::empty());
+        let u = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [step as f32, t0, t1, 0.0],
+            ..Default::default()
+        };
+        let tv = view(&tmp);
+        let dv = view(&dst);
+        Self::dispatch(device, queue, enc, &self.edge_aware_h, &u, &[(1, src)], &tv, w, h);
+        Self::dispatch(device, queue, enc, &self.edge_aware_v, &u, &[(1, &tv)], &dv, w, h);
+        dst
+    }
+
+    /// GPU dark-channel Dehaze with top-0.1% atmospheric airlight and self-guided transmission.
+    pub fn run_dehaze(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        dehaze: &Dehaze,
+    ) -> wgpu::Texture {
+        let amount = (dehaze.amount / 100.0).clamp(-1.0, 1.0) as f32;
+        let (pw, ph) = proxy_dims(w, h, 512);
+        let long = pw.max(ph) as f32;
+
+        // Stage A: compute proxy, dark channel, erode, and 256-bin airlight histogram.
+        let bins_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dehaze airlight bins"),
+            size: 1024 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bins_read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dehaze airlight readback"),
+            size: 1024 * 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dehaze stage A") });
+        enc.clear_buffer(&bins_buf, 0, None);
+        let proxy = self.run_downsample(device, queue, &mut enc, src_view, w, h, pw, ph);
+        let proxy_v = view(&proxy);
+        let dark = make_storage_tex(device, "dehaze dark", pw, ph, wgpu::TextureUsages::empty());
+        let dark_v = view(&dark);
+        let u_p = SpatialUniforms { dims: [pw as f32, ph as f32, pw as f32, ph as f32], ..Default::default() };
+        Self::dispatch(device, queue, &mut enc, &self.dark_channel, &u_p, &[(1, &proxy_v)], &dark_v, pw, ph);
+
+        let erode_r = (long * 0.007).round().max(1.0) as i32;
+        let er_tmp = make_storage_tex(device, "dehaze er tmp", pw, ph, wgpu::TextureUsages::empty());
+        let dark_eroded = make_storage_tex(device, "dehaze er dst", pw, ph, wgpu::TextureUsages::empty());
+        let er_tv = view(&er_tmp);
+        let er_dv = view(&dark_eroded);
+        let u_er = SpatialUniforms {
+            dims: [pw as f32, ph as f32, pw as f32, ph as f32],
+            p0: [erode_r as f32, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        Self::dispatch(device, queue, &mut enc, &self.erode_h, &u_er, &[(1, &dark_v)], &er_tv, pw, ph);
+        Self::dispatch(device, queue, &mut enc, &self.erode_v, &u_er, &[(1, &er_tv)], &er_dv, pw, ph);
+
+        // Airlight bins pass
+        let ubuf = make_uniform_buf(device, queue, &u_p);
+        let bg_bins = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dehaze bins bg"),
+            layout: &self.dehaze_airlight_bins.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&proxy_v) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&er_dv) },
+                wgpu::BindGroupEntry { binding: 7, resource: bins_buf.as_entire_binding() },
+            ],
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&self.dehaze_airlight_bins);
+            pass.set_bind_group(0, &bg_bins, &[]);
+            pass.dispatch_workgroups(pw.div_ceil(16), ph.div_ceil(16), 1);
+        }
+        enc.copy_buffer_to_buffer(&bins_buf, 0, &bins_read, 0, 1024 * 4);
+        queue.submit([enc.finish()]);
+
+        let slice = bins_read.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map dehaze bins"));
+        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        let mut bins = [0u32; 1024];
+        {
+            let mapped = slice.get_mapped_range().expect("mapped dehaze bins");
+            bins.copy_from_slice(bytemuck::cast_slice(&mapped));
+        }
+        bins_read.unmap();
+
+        let a_disp = resolve_airlight_from_bins(&bins, pw * ph);
+        let a_mean = ((a_disp[0] + a_disp[1] + a_disp[2]) / 3.0).max(0.3);
+
+        // Stage B: self-guided transmission refinement + full-res apply.
+        let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dehaze stage B") });
+        let guided_ab = if amount >= 0.0 {
+            let mom = make_storage_tex(device, "dehaze mom", pw, ph, wgpu::TextureUsages::empty());
+            let mom_v = view(&mom);
+            let u_mom = SpatialUniforms {
+                dims: [pw as f32, ph as f32, pw as f32, ph as f32],
+                p0: [amount, a_mean, 0.0, 0.0],
+                ..Default::default()
+            };
+            Self::dispatch(device, queue, &mut enc2, &self.dehaze_guide_moments, &u_mom, &[(1, &er_dv)], &mom_v, pw, ph);
+            let gr = (long * 0.015).round().max(2.0) as i32;
+            let mean_m = self.run_box(device, queue, &mut enc2, &mom_v, pw, ph, gr);
+            let mean_mv = view(&mean_m);
+            let coef = make_storage_tex(device, "dehaze coef", pw, ph, wgpu::TextureUsages::empty());
+            let coef_v = view(&coef);
+            let u_c = SpatialUniforms {
+                dims: [pw as f32, ph as f32, pw as f32, ph as f32],
+                p0: [0.01, 0.0, 0.0, 0.0],
+                ..Default::default()
+            };
+            Self::dispatch(device, queue, &mut enc2, &self.dehaze_guide_coef, &u_c, &[(1, &mean_mv)], &coef_v, pw, ph);
+            self.run_box(device, queue, &mut enc2, &coef_v, pw, ph, gr)
+        } else {
+            make_storage_tex(device, "dehaze dummy ab", 1, 1, wgpu::TextureUsages::empty())
+        };
+        let ab_v = view(&guided_ab);
+        let out = make_storage_tex(device, "dehaze out", w, h, wgpu::TextureUsages::COPY_SRC);
+        let out_v = view(&out);
+        let u_app = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [amount, a_disp[0], a_disp[1], a_disp[2]],
+            ..Default::default()
+        };
+        Self::dispatch(device, queue, &mut enc2, &self.dehaze_apply, &u_app, &[(1, src_view), (2, &ab_v)], &out_v, w, h);
+        queue.submit([enc2.finish()]);
+        out
+    }
+
+    /// GPU Silver-Efex 4-blur 9-knot `AdaptiveTone`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_adaptive_tone(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        tone: &AdaptiveTone,
+    ) -> wgpu::Texture {
+        let (pw, ph) = proxy_dims(w, h, 512);
+        let proxy = self.run_downsample(device, queue, enc, src_view, w, h, pw, ph);
+        let proxy_v = view(&proxy);
+        let luma = make_storage_tex(device, "ad luma", pw, ph, wgpu::TextureUsages::empty());
+        let luma_v = view(&luma);
+        let u_p = SpatialUniforms { dims: [pw as f32, ph as f32, pw as f32, ph as f32], ..Default::default() };
+        Self::dispatch(device, queue, enc, &self.display_luma, &u_p, &[(1, &proxy_v)], &luma_v, pw, ph);
+
+        let long = f64::from(pw.max(ph));
+        let wide = self.run_gauss(device, queue, enc, &luma_v, pw, ph, (ADAPTIVE_WIDE * long).max(0.5) as f32, true);
+        let narrow = self.run_gauss(device, queue, enc, &luma_v, pw, ph, (ADAPTIVE_NARROW * long).max(0.5) as f32, true);
+        let near = self.run_gauss(device, queue, enc, &luma_v, pw, ph, (ADAPTIVE_NEAR * long).max(0.5) as f32, true);
+        let near_v = view(&near);
+
+        let sq = make_storage_tex(device, "ad sq", pw, ph, wgpu::TextureUsages::empty());
+        let sq_v = view(&sq);
+        Self::dispatch(device, queue, enc, &self.adaptive_spread, &u_p, &[(1, &luma_v), (2, &near_v)], &sq_v, pw, ph);
+        let spread = self.run_gauss(device, queue, enc, &sq_v, pw, ph, (2.0 * ADAPTIVE_NEAR * long).max(1.0) as f32, true);
+
+        let (cs, cw, cc, cn) = bake_adaptive_curves(tone);
+        let u_app = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [ADAPTIVE_TEXTURE_LIMIT, 0.0, 0.0, 0.0],
+            s0: [cs[1], cs[2], cs[3], cs[4]],
+            s1: [cs[5], cs[6], cs[7], 0.0],
+            w0: [cw[1], cw[2], cw[3], cw[4]],
+            w1: [cw[5], cw[6], cw[7], 0.0],
+            c0: [cc[1], cc[2], cc[3], cc[4]],
+            c1: [cc[5], cc[6], cc[7], 0.0],
+            n0: [cn[1], cn[2], cn[3], cn[4]],
+            n1: [cn[5], cn[6], cn[7], 0.0],
+            ..Default::default()
+        };
+        let out = make_storage_tex(device, "ad out", w, h, wgpu::TextureUsages::COPY_SRC);
+        let out_v = view(&out);
+        let wv = view(&wide);
+        let nv = view(&narrow);
+        let sv = view(&spread);
+        Self::dispatch(
+            device,
+            queue,
+            enc,
+            &self.adaptive_tone_apply,
+            &u_app,
+            &[(1, src_view), (2, &wv), (3, &nv), (4, &near_v), (5, &sv)],
+            &out_v,
+            w,
+            h,
+        );
+        out
+    }
+
+    /// GPU Monochrome 7-step paired-tap à-trous + `smoothedBase` + `FineStructure`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_monochrome_structure(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        mono: &Monochrome,
+    ) -> wgpu::Texture {
+        let sh_u = (mono.structure_shadows.clamp(-100.0, 100.0) / 100.0) as f32;
+        let mid_u = (mono.structure_midtones.clamp(-100.0, 100.0) / 100.0) as f32;
+        let hi_u = (mono.structure_highlights.clamp(-100.0, 100.0) / 100.0) as f32;
+        let master_u = (mono.structure.clamp(-100.0, 100.0) / 100.0) as f32;
+        let fine_u = (mono.fine_structure.clamp(-100.0, 100.0) / 100.0) as f32;
+        let has_broad = sh_u != 0.0 || mid_u != 0.0 || hi_u != 0.0 || master_u != 0.0;
+        let has_fine = fine_u != 0.0;
+
+        let dummy = make_storage_tex(device, "mono dummy", 1, 1, wgpu::TextureUsages::empty());
+        let (broad_luma, broad_top) = if has_broad {
+            let (pw, ph) = proxy_dims(w, h, STRUCTURE_FRAME as u32);
+            let proxy = self.run_downsample(device, queue, enc, src_view, w, h, pw, ph);
+            let proxy_v = view(&proxy);
+            let luma = make_storage_tex(device, "mono luma", pw, ph, wgpu::TextureUsages::empty());
+            let luma_v = view(&luma);
+            let u_p = SpatialUniforms { dims: [pw as f32, ph as f32, pw as f32, ph as f32], ..Default::default() };
+            Self::dispatch(device, queue, enc, &self.display_luma, &u_p, &[(1, &proxy_v)], &luma_v, pw, ph);
+
+            let unit_px = f64::from(pw.max(ph)) / STRUCTURE_FRAME;
+            let px_steps = edge_aware_step_list(&STRUCTURE_STEPS, unit_px, pw, ph);
+            let mut cur_tex: Option<wgpu::Texture> = None;
+            for step in px_steps {
+                let next = match &cur_tex {
+                    None => self.run_edge_aware_step(device, queue, enc, &luma_v, pw, ph, step, STRUCTURE_EDGE_TEX, STRUCTURE_EDGE_MAX),
+                    Some(t) => {
+                        let tv = view(t);
+                        self.run_edge_aware_step(device, queue, enc, &tv, pw, ph, step, STRUCTURE_EDGE_TEX, STRUCTURE_EDGE_MAX)
+                    }
+                };
+                cur_tex = Some(next);
+            }
+            let top_v = cur_tex.as_ref().map(view);
+            let top_ref = top_v.as_ref().unwrap_or(&luma_v);
+
+            // smoothedBase guided pass
+            let window = (STRUCTURE_SMOOTH_WINDOW * unit_px).max(0.5) as f32;
+            let centre = (STRUCTURE_SMOOTH_CENTRE * unit_px).max(1.0) as f32;
+            let wide = self.run_gauss(device, queue, enc, &luma_v, pw, ph, centre, false);
+            let wide_v = view(&wide);
+            let mom = make_storage_tex(device, "mono mom", pw, ph, wgpu::TextureUsages::empty());
+            let mom_v = view(&mom);
+            Self::dispatch(device, queue, enc, &self.structure_moments, &u_p, &[(1, &luma_v), (2, top_ref), (3, &wide_v)], &mom_v, pw, ph);
+            let bm = self.run_gauss(device, queue, enc, &mom_v, pw, ph, window, false);
+            let bm_v = view(&bm);
+            let coef = make_storage_tex(device, "mono coef", pw, ph, wgpu::TextureUsages::empty());
+            let coef_v = view(&coef);
+            let u_c = SpatialUniforms {
+                dims: [pw as f32, ph as f32, pw as f32, ph as f32],
+                p0: [STRUCTURE_SMOOTH_FLAT * STRUCTURE_SMOOTH_FLAT, 0.0, 0.0, 0.0],
+                ..Default::default()
+            };
+            Self::dispatch(device, queue, enc, &self.structure_coef, &u_c, &[(1, &bm_v)], &coef_v, pw, ph);
+            let ab = self.run_gauss(device, queue, enc, &coef_v, pw, ph, window, false);
+            let ab_v = view(&ab);
+            let smooth = make_storage_tex(device, "mono smooth", pw, ph, wgpu::TextureUsages::empty());
+            let smooth_v = view(&smooth);
+            Self::dispatch(device, queue, enc, &self.structure_smooth, &u_p, &[(1, &luma_v), (2, &wide_v), (3, &ab_v)], &smooth_v, pw, ph);
+            (Some(luma), Some(smooth))
+        } else {
+            (None, None)
+        };
+
+        let (fine_f0, fine_f1, fine_active) = if has_fine {
+            let (pw, ph) = proxy_dims(w, h, FINE_LONG_EDGE as u32);
+            let proxy = self.run_downsample(device, queue, enc, src_view, w, h, pw, ph);
+            let proxy_v = view(&proxy);
+            let luma = make_storage_tex(device, "mono fine luma", pw, ph, wgpu::TextureUsages::empty());
+            let luma_v = view(&luma);
+            let u_p = SpatialUniforms { dims: [pw as f32, ph as f32, pw as f32, ph as f32], ..Default::default() };
+            Self::dispatch(device, queue, enc, &self.display_luma, &u_p, &[(1, &proxy_v)], &luma_v, pw, ph);
+
+            let unit_px = f64::from(pw) / f64::from(w.max(1));
+            let px_steps = edge_aware_step_list(&FINE_STEPS, unit_px, pw, ph);
+            let mut bases: Vec<wgpu::Texture> = Vec::with_capacity(px_steps.len());
+            for step in px_steps {
+                let next = match bases.last() {
+                    None => self.run_edge_aware_step(device, queue, enc, &luma_v, pw, ph, step, FINE_EDGE_TEX, FINE_EDGE_MAX),
+                    Some(prev) => {
+                        let pv = view(prev);
+                        self.run_edge_aware_step(device, queue, enc, &pv, pw, ph, step, FINE_EDGE_TEX, FINE_EDGE_MAX)
+                    }
+                };
+                bases.push(next);
+            }
+            if bases.len() >= 2 {
+                let f1 = bases.pop().expect("fine_structure bases has at least 2 entries");
+                let f0 = bases.remove(0);
+                (Some(f0), Some(f1), true)
+            } else if let Some(f1) = bases.pop() {
+                (Some(luma), Some(f1), true)
+            } else {
+                (None, None, false)
+            }
+        } else {
+            (None, None, false)
+        };
+
+        let dv = view(&dummy);
+        let bl_v = broad_luma.as_ref().map(view);
+        let bt_v = broad_top.as_ref().map(view);
+        let f0_v = fine_f0.as_ref().map(view);
+        let f1_v = fine_f1.as_ref().map(view);
+
+        let u_app = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [sh_u, mid_u, hi_u, master_u],
+            p1: [fine_u, if has_broad { 1.0 } else { 0.0 }, if fine_active { 1.0 } else { 0.0 }, 0.0],
+            ..Default::default()
+        };
+        let out = make_storage_tex(device, "mono out", w, h, wgpu::TextureUsages::COPY_SRC);
+        let out_v = view(&out);
+        Self::dispatch(
+            device,
+            queue,
+            enc,
+            &self.monochrome_structure_apply,
+            &u_app,
+            &[
+                (1, src_view),
+                (2, bl_v.as_ref().unwrap_or(&dv)),
+                (3, bt_v.as_ref().unwrap_or(&dv)),
+                (4, f0_v.as_ref().unwrap_or(&dv)),
+                (5, f1_v.as_ref().unwrap_or(&dv)),
+            ],
+            &out_v,
+            w,
+            h,
+        );
+        out
+    }
+
+    /// GPU Anscombe wavelet Luma + OKLab Chroma Noise Reduction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_noise_reduction(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        nr: &NoiseReduction,
+    ) -> Option<wgpu::Texture> {
+        let lum_amt = nr.luminance.unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+        let col_amt = nr.color.unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+        let detail_keep = (nr.detail.unwrap_or(50.0).clamp(0.0, 100.0) / 100.0) as f32;
+        if lum_amt <= 0.0 && col_amt <= 0.0 {
+            return None;
+        }
+        let u_dim = SpatialUniforms { dims: [w as f32, h as f32, w as f32, h as f32], ..Default::default() };
+
+        let mut cur_tex: Option<wgpu::Texture> = None;
+
+        if lum_amt > 0.0 {
+            let c0 = make_storage_tex(device, "nr c0", w, h, wgpu::TextureUsages::empty());
+            let c0_v = view(&c0);
+            Self::dispatch(device, queue, enc, &self.anscombe_fwd, &u_dim, &[(1, src_view)], &c0_v, w, h);
+
+            let atrous = |inp: &wgpu::TextureView, step: i32, enc: &mut wgpu::CommandEncoder| -> wgpu::Texture {
+                let tmp = make_storage_tex(device, "nr at tmp", w, h, wgpu::TextureUsages::empty());
+                let dst = make_storage_tex(device, "nr at dst", w, h, wgpu::TextureUsages::empty());
+                let tv = view(&tmp);
+                let dv = view(&dst);
+                let u = SpatialUniforms {
+                    dims: [w as f32, h as f32, w as f32, h as f32],
+                    p0: [step as f32, 0.0, 0.0, 0.0],
+                    ..Default::default()
+                };
+                Self::dispatch(device, queue, enc, &self.atrous_plain_h, &u, &[(1, inp)], &tv, w, h);
+                Self::dispatch(device, queue, enc, &self.atrous_plain_v, &u, &[(1, &tv)], &dv, w, h);
+                dst
+            };
+
+            let c1 = atrous(&c0_v, 1, enc);
+            let c1_v = view(&c1);
+            let c2 = atrous(&c1_v, 2, enc);
+            let c2_v = view(&c2);
+            let c3 = atrous(&c2_v, 4, enc);
+            let c3_v = view(&c3);
+
+            let out = make_storage_tex(device, "nr luma out", w, h, wgpu::TextureUsages::COPY_SRC);
+            let out_v = view(&out);
+            let u_rec = SpatialUniforms {
+                dims: [w as f32, h as f32, w as f32, h as f32],
+                p0: [(lum_amt / 100.0) * 1.8, detail_keep, 0.0, 0.0],
+                ..Default::default()
+            };
+            Self::dispatch(
+                device,
+                queue,
+                enc,
+                &self.nr_luma_reconstruct,
+                &u_rec,
+                &[(1, src_view), (2, &c0_v), (3, &c1_v), (4, &c2_v), (5, &c3_v)],
+                &out_v,
+                w,
+                h,
+            );
+            cur_tex = Some(out);
+        }
+
+        if col_amt > 0.0 {
+            let cur_v_owned = cur_tex.as_ref().map(view);
+            let inp_v = cur_v_owned.as_ref().unwrap_or(src_view);
+            let lab = make_storage_tex(device, "nr lab", w, h, wgpu::TextureUsages::empty());
+            let lab_v = view(&lab);
+            Self::dispatch(device, queue, enc, &self.oklab_encode, &u_dim, &[(1, inp_v)], &lab_v, w, h);
+            let sigma = 1.5 + 4.0 * (col_amt / 100.0);
+            let blur = self.run_gauss(device, queue, enc, &lab_v, w, h, sigma, false);
+            let blur_v = view(&blur);
+            let out = make_storage_tex(device, "nr chroma out", w, h, wgpu::TextureUsages::COPY_SRC);
+            let out_v = view(&out);
+            let u_ch = SpatialUniforms {
+                dims: [w as f32, h as f32, w as f32, h as f32],
+                p0: [(col_amt / 100.0 * 1.25).min(1.0), 0.0, 0.0, 0.0],
+                ..Default::default()
+            };
+            Self::dispatch(device, queue, enc, &self.nr_chroma_apply, &u_ch, &[(1, &lab_v), (2, &blur_v)], &out_v, w, h);
+            cur_tex = Some(out);
+        }
+
+        cur_tex
+    }
+
+    /// GPU Multi-scale OKLab Moire suppression.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moire(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        moire: &Moire,
+    ) -> wgpu::Texture {
+        let amt = (moire.amount.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0) as f32;
+        let u_dim = SpatialUniforms { dims: [w as f32, h as f32, w as f32, h as f32], ..Default::default() };
+        let lab = make_storage_tex(device, "moire lab", w, h, wgpu::TextureUsages::empty());
+        let lab_v = view(&lab);
+        Self::dispatch(device, queue, enc, &self.oklab_encode, &u_dim, &[(1, src_view)], &lab_v, w, h);
+        let b1 = self.run_gauss(device, queue, enc, &lab_v, w, h, 2.0, false);
+        let b2 = self.run_gauss(device, queue, enc, &lab_v, w, h, 5.0, false);
+        let b1_v = view(&b1);
+        let b2_v = view(&b2);
+        let out = make_storage_tex(device, "moire out", w, h, wgpu::TextureUsages::COPY_SRC);
+        let out_v = view(&out);
+        let u_m = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [amt, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        Self::dispatch(device, queue, enc, &self.moire_apply, &u_m, &[(1, &lab_v), (2, &b1_v), (3, &b2_v)], &out_v, w, h);
+        out
+    }
+
+    /// GPU USM Sharpening with `tanh` soft-knee halo suppression.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_sharpening(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        sharp: &Sharpening,
+    ) -> wgpu::Texture {
+        let sigma = sharp.radius.clamp(0.2, 3.0) as f32;
+        let gain = (sharp.amount / 100.0 * 0.6) as f32;
+        let threshold = (sharp.threshold.max(0.0) / 255.0) as f32;
+        let halo = (sharp.halo_suppression.clamp(0.0, 100.0) / 100.0) as f32;
+        let soft_limit = if halo > 0.0 { 0.25 - 0.22 * halo } else { 0.0 };
+
+        let blur = self.run_gauss(device, queue, enc, src_view, w, h, sigma, false);
+        let blur_v = view(&blur);
+        let out = make_storage_tex(device, "sharp out", w, h, wgpu::TextureUsages::COPY_SRC);
+        let out_v = view(&out);
+        let u = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [gain, threshold, soft_limit, 0.0],
+            ..Default::default()
+        };
+        Self::dispatch(device, queue, enc, &self.sharpen_apply, &u, &[(1, src_view), (2, &blur_v)], &out_v, w, h);
+        out
+    }
+
+    /// GPU OKLab PurpleFringe removal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_purple_fringe(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        fringe: &PurpleFringe,
+    ) -> wgpu::Texture {
+        let amt = (fringe.amount.clamp(0.0, 100.0) / 100.0) as f32;
+        let blur = self.run_gauss(device, queue, enc, src_view, w, h, 4.0, false);
+        let blur_v = view(&blur);
+        let out = make_storage_tex(device, "fringe out", w, h, wgpu::TextureUsages::COPY_SRC);
+        let out_v = view(&out);
+        let u = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [amt, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        Self::dispatch(device, queue, enc, &self.purple_fringe_apply, &u, &[(1, src_view), (2, &blur_v)], &out_v, w, h);
+        out
+    }
+
+    /// GPU standalone `ClarityMethod::{Natural, Punch, Neutral}` + `structure`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_clarity(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        clarity: &Clarity,
+    ) -> wgpu::Texture {
+        let amt = (clarity.amount.clamp(-100.0, 100.0) / 100.0) as f32;
+        let fine = (clarity.structure.clamp(-100.0, 100.0) / 100.0) as f32;
+        let method = match clarity.method {
+            ClarityMethod::Natural => 0.0,
+            ClarityMethod::Punch => 1.0,
+            ClarityMethod::Neutral => 2.0,
+        };
+        let (pw, ph) = proxy_dims(w, h, 512);
+        let proxy = self.run_downsample(device, queue, enc, src_view, w, h, pw, ph);
+        let proxy_v = view(&proxy);
+        let large_sigma = (f64::from(pw.max(ph)) * 0.02).max(1.0) as f32;
+        let large = self.run_gauss(device, queue, enc, &proxy_v, pw, ph, large_sigma, false);
+        let small = self.run_gauss(device, queue, enc, src_view, w, h, 3.0, false);
+        let lv = view(&large);
+        let sv = view(&small);
+        let out = make_storage_tex(device, "clarity out", w, h, wgpu::TextureUsages::COPY_SRC);
+        let out_v = view(&out);
+        let u = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [amt, fine, method, 0.0],
+            ..Default::default()
+        };
+        Self::dispatch(device, queue, enc, &self.clarity_apply, &u, &[(1, src_view), (2, &lv), (3, &sv)], &out_v, w, h);
+        out
+    }
+}

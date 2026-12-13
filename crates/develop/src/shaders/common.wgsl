@@ -134,6 +134,37 @@ fn grain_hash(ix: u32, iy: u32, seed: u32) -> f32 {
     return f32(h & 0x00ffffffu) / 16777215.0;
 }
 
+fn c_cbrt(v: f32) -> f32 {
+    let a = abs(v);
+    if (a < 1e-12) { return 0.0; }
+    return select(-1.0, 1.0, v >= 0.0) * pow(a, 1.0 / 3.0);
+}
+
+fn c_to_oklab(c: vec3<f32>) -> vec3<f32> {
+    let l = c_cbrt(0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b);
+    let m = c_cbrt(0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b);
+    let s = c_cbrt(0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b);
+    return vec3<f32>(
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    );
+}
+
+fn c_from_oklab(lab: vec3<f32>) -> vec3<f32> {
+    let l = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+    let m = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+    let s = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+    let l3 = l * l * l;
+    let m3 = m * m * m;
+    let s3 = s * s * s;
+    return vec3<f32>(
+        4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
+        -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
+        -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3,
+    );
+}
+
 // Scene-linear RGB in, scene-linear RGB out.
 fn develop(rgb_in: vec3<f32>, ab: vec2<f32>, llap_delta: f32, src_px: vec2<f32>) -> vec3<f32> {
     let rgb = rgb_in * u.wb.rgb;
@@ -149,19 +180,54 @@ fn develop(rgb_in: vec3<f32>, ab: vec2<f32>, llap_delta: f32, src_px: vec2<f32>)
     let w_wh = sstep(1.0, 3.5, rel);
     let tone_delta = u.hdr.y * 2.0 * w_sh - u.hdr.x * 2.0 * w_hl + u.hdr.w * 1.5 * w_bl + u.hdr.z * 1.5 * w_wh;
 
-    // Base-relative dehaze.
+    // Base-relative dehaze (zeroed when Stage 2 spatial dehaze already ran).
     let dehaze = u.tone1.w;
     let dehaze_delta = dehaze * (0.45 * rel - 0.35 * sstep(0.0, -3.0, rel));
 
-    // Base compression + guided clarity + Fast Local Laplacian clarity.
+    // Base compression + guided clarity + Fast Local Laplacian clarity (ClarityMethod aware).
+    let clarity_method = u.bw1.w;
+    var clarity_delta = u.tone0.y * detail + u.tone1.z * llap_delta;
+    if (clarity_method > 0.5 && clarity_method < 1.5) {
+        // Punch: stronger local contrast (+30%).
+        clarity_delta = clarity_delta * 1.3;
+    } else if (clarity_method > 1.5) {
+        // Neutral: edge-attenuated contrast (applied in OKLab L below).
+        let edge2 = detail * detail + llap_delta * llap_delta;
+        clarity_delta = clarity_delta / (1.0 + edge2 / 2.25);
+    }
+
     let compressed = mix(base, PIVOT, u.tone0.z) + tone_delta + dehaze_delta;
-    var o = compressed + (1.0 + u.tone0.y) * detail + u.tone1.z * llap_delta;
+    let neutral_mode = clarity_method > 1.5 && abs(clarity_delta) > 1e-6;
+    var o = compressed + detail + select(clarity_delta, 0.0, neutral_mode);
 
     // Contrast around mid-grey pivot + exposure + brightness.
     o = PIVOT + (o - PIVOT) * u.tone1.x;
     o = o + u.tone0.x + u.tone1.y * 0.5;
 
     var c = rgb * exp2(o - i);
+
+    // RAW perceptual highlight desaturation rolloff (0.4 per 1.4 stops of pull, capped at 0.55).
+    if (u.bw_tint.w > 1e-5 && u.hdr.x > 0.0) {
+        let pull = 2.0 * u.hdr.x * w_hl;
+        let desat = min(u.bw_tint.w * pull / 1.4, 0.55);
+        c = mix(c, vec3<f32>(dot(c, LUMA3)), desat);
+    }
+
+    // ClarityMethod::Punch saturation coupling.
+    if (clarity_method > 0.5 && clarity_method < 1.5 && abs(clarity_delta) > 1e-6) {
+        let lp = dot(c, LUMA3);
+        let sat_p = max(1.0 + 0.5 * clamp(clarity_delta, -1.0, 1.0), 0.0);
+        c = max(mix(vec3<f32>(lp), c, sat_p), vec3<f32>(0.0));
+    }
+
+    // ClarityMethod::Neutral strict chromaticity-preserving OKLab L contrast.
+    if (neutral_mode) {
+        let l_before = max(dot(c, LUMA3), 1e-6);
+        let l_after = l_before * exp2(clamp(clarity_delta * u.tone1.x, -2.0, 2.0));
+        var lab = c_to_oklab(c);
+        lab.x = c_to_oklab(vec3<f32>(l_after)).x;
+        c = max(c_from_oklab(lab), vec3<f32>(0.0));
+    }
 
     // Local masked adjustment layers.
     let uv = src_px / max(u.sizes.xy, vec2<f32>(1.0));

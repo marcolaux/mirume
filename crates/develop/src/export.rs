@@ -59,6 +59,7 @@ pub struct ExportOutcome {
 pub enum ExportError {
     Write(WriteError),
     Encode(String),
+    UnsupportedFormat(String),
 }
 
 impl std::fmt::Display for ExportError {
@@ -66,6 +67,7 @@ impl std::fmt::Display for ExportError {
         match self {
             Self::Write(e) => write!(f, "{e}"),
             Self::Encode(m) => write!(f, "export encode failed: {m}"),
+            Self::UnsupportedFormat(m) => write!(f, "unsupported export format: {m}"),
         }
     }
 }
@@ -76,6 +78,68 @@ impl From<WriteError> for ExportError {
     fn from(e: WriteError) -> Self {
         Self::Write(e)
     }
+}
+
+/// Applies EXIF orientation `1..=8` to a row-major linear `Rgba32Float` pixel buffer,
+/// returning upright `(width, height, pixels)`. Values outside `2..=8` return the input unchanged.
+pub fn orient_rgba_f32(w: u32, h: u32, pixels: Vec<[f32; 4]>, orientation: u16) -> (u32, u32, Vec<[f32; 4]>) {
+    let expected = (w as usize).saturating_mul(h as usize);
+    if pixels.len() != expected || w == 0 || h == 0 || !(2..=8).contains(&orientation) {
+        return (w, h, pixels);
+    }
+    let (w_us, h_us) = (w as usize, h as usize);
+    let (nw, nh) = if orientation >= 5 { (h_us, w_us) } else { (w_us, h_us) };
+    let mut out = vec![[0.0f32; 4]; expected];
+    for y in 0..h_us {
+        for x in 0..w_us {
+            let (dx, dy) = match orientation {
+                2 => (w_us - 1 - x, y),
+                3 => (w_us - 1 - x, h_us - 1 - y),
+                4 => (x, h_us - 1 - y),
+                5 => (y, x),
+                6 => (h_us - 1 - y, x),
+                7 => (h_us - 1 - y, w_us - 1 - x),
+                8 => (y, w_us - 1 - x),
+                _ => (x, y),
+            };
+            out[dy * nw + dx] = pixels[y * w_us + x];
+        }
+    }
+    (nw as u32, nh as u32, out)
+}
+
+/// Returns an upright [`TileImage`] with EXIF orientation `1..=8` applied.
+pub fn orient_tile_image(source: &TileImage, orientation: u16) -> TileImage {
+    if !(2..=8).contains(&orientation) {
+        return source.clone();
+    }
+    let flat = source.to_rgba_f32();
+    let (nw, nh, oriented) = orient_rgba_f32(source.width(), source.height(), flat, orientation);
+    TileImage::from_rgba_f32(nw, nh, &oriented)
+}
+
+/// Develops an upright scene-linear [`TileImage`] using GPU when available (and
+/// within texture limits), falling back transparently to the CPU tiled oracle.
+pub fn develop_upright_tiles(
+    source: &TileImage,
+    orientation: u16,
+    recipe: &EditRecipe,
+    gpu: Option<&GpuContext>,
+) -> (TileImage, bool) {
+    let upright = orient_tile_image(source, orientation);
+    if let Some(ctx) = gpu
+        && upright.width() <= ctx.device.limits().max_texture_dimension_2d
+        && upright.height() <= ctx.device.limits().max_texture_dimension_2d
+    {
+        let mut engine = DevelopEngine::new(ctx.device.clone(), ctx.queue.clone());
+        let flat = upright.to_rgba_f32();
+        engine.load_rgba_f32(upright.width(), upright.height(), &flat, 1);
+        match engine.export_tiled(recipe) {
+            Some((tiles, _)) => return (tiles, true),
+            None => return (render_cpu_tiled(&upright, recipe, MomentsQuality::Full), false),
+        }
+    }
+    (render_cpu_tiled(&upright, recipe, MomentsQuality::Full), false)
 }
 
 /// Applies `recipe` to a scene-linear [`TileImage`] (GPU tiled when `gpu` is
@@ -89,23 +153,24 @@ pub fn export_tiled_image(
     gate: &WriteGate,
     gpu: Option<&GpuContext>,
 ) -> Result<ExportOutcome, ExportError> {
+    export_tiled_image_oriented(source, 1, recipe, dest, options, gate, gpu)
+}
+
+/// Like [`export_tiled_image`], also applying EXIF `orientation` (`1..=8`) upright
+/// on both GPU and CPU paths before developing.
+pub fn export_tiled_image_oriented(
+    source: &TileImage,
+    orientation: u16,
+    recipe: &EditRecipe,
+    dest: &Path,
+    options: &ExportOptions,
+    gate: &WriteGate,
+    gpu: Option<&GpuContext>,
+) -> Result<ExportOutcome, ExportError> {
     // Check write gate BEFORE spending time rendering!
     let checked = gate.check(dest)?;
 
-    let (developed, used_gpu) = if let Some(ctx) = gpu
-        && source.width() <= ctx.device.limits().max_texture_dimension_2d
-        && source.height() <= ctx.device.limits().max_texture_dimension_2d
-    {
-        let mut engine = DevelopEngine::new(ctx.device.clone(), ctx.queue.clone());
-        let flat = source.to_rgba_f32();
-        engine.load_rgba_f32(source.width(), source.height(), &flat, 1);
-        match engine.export_tiled(recipe) {
-            Some((tiles, _)) => (tiles, true),
-            None => (render_cpu_tiled(source, recipe, MomentsQuality::Full), false),
-        }
-    } else {
-        (render_cpu_tiled(source, recipe, MomentsQuality::Full), false)
-    };
+    let (developed, used_gpu) = develop_upright_tiles(source, orientation, recipe, gpu);
 
     let bytes = encode_tiles(&developed, options.format)?;
     let mut file = gate.create_new(&checked)?;
