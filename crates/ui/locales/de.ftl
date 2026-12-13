@@ -26,6 +26,12 @@ cmd-window-close = Fenster schließen
 cmd-window-full-screen = Vollbildmodus aktivieren
 cmd-view-toggle-sidebar = Seitenleiste ein- oder ausblenden
 cmd-view-toggle-inspector = Informationen ein- oder ausblenden
+cmd-view-toggle-edit = Bearbeiten umschalten
+cmd-view-focus-search = Mediathek durchsuchen
+cmd-view-shortcuts = Tastaturkurzbefehle
+cmd-view-zoom-toggle = Einpassen / 100 % umschalten
+cmd-item-note-popover = Notiz schreiben
+cmd-library-clear-cache = Vorschaubild-Cache leeren
 cmd-view-toggle-test-animation = Testbild animieren
 cmd-library-add-folder = Ordner hinzufügen …
 cmd-library-remove-folder = Ordner entfernen
@@ -63,6 +69,10 @@ cmd-develop-mask-add = Maske hinzufügen
 cmd-develop-mask-clear = Masken löschen
 cmd-develop-export = Bearbeitetes Bild exportieren
 cmd-develop-export-sheet = Exportieren …
+cmd-develop-copy = Anpassungen kopieren
+cmd-develop-paste = Anpassungen einsetzen
+cmd-develop-paste-selective = Anpassungen einsetzen …
+cmd-develop-sync-selected = Anpassungen auf Auswahl übertragen
 cmd-develop-snapshot-create = Neuer Schnappschuss
 cmd-develop-style-save = Stil sichern …
 cmd-copy-create = Virtuelle Kopie erstellen
@@ -73,6 +83,7 @@ cmd-view-toggle-compare = Vorher/Nachher-Vergleich umschalten
 cmd-view-toggle-filmstrip = Filmstreifen ein- oder ausblenden
 cmd-tab-new = Neuer Tab
 cmd-tab-close = Tab schließen
+cmd-tab-reopen = Geschlossenen Tab wieder öffnen
 cmd-tab-split = Geteilte Ansicht umschalten
 cmd-video-toggle-play = Video abspielen oder pausieren
 cmd-edit-undo = Widerrufen
@@ -177,7 +188,7 @@ sidebar-sources = Quellen
 sidebar-missing = Fehlend
 sidebar-albums = Alben
 sidebar-cameras = Kameras
-sidebar-bin = Papierkorb
+sidebar-bin = Aussortiert
 sidebar-filter-hint = Mediathek filtern …
 sidebar-new-album = Neues Album …
 sidebar-delete-album = Album löschen
@@ -286,3 +297,122 @@ ctx-restore-from-bin = Aus dem Papierkorb wiederherstellen
 ctx-create-copy = Virtuelle Kopie erstellen
 ctx-export = Exportieren …
 ctx-reject = Ablehnung umschalten
+ctx-write-note = Notiz schreiben …
+ctx-remove-from-album = Aus Album entfernen
+ctx-new-album-selection = Neues Album aus Auswahl …
+ctx-put-back = Zurücklegen
+ctx-paste-edits = Anpassungen einsetzen
+ctx-duplicate-tab = Tab duplizieren
+ctx-close-other-tabs = Andere Tabs schließen
+ctx-reopen-tab = Geschlossenen Tab wieder öffnen
+
+## Zusätzliche Seitenleisten- & Filter-Texte
+filter-hide-rejected = Abgelehnte ausblenden
+filter-edited-only = Nur bearbeitete
+filter-no-albums = Keine Alben
+filter-none = Keine
+sidebar-rename-album = Album umbenennen …
+sidebar-delete-album-title = Album löschen
+sidebar-delete-album-body = Möchtest du dieses Album wirklich löschen? Fotos bleiben in deiner Mediathek erhalten.
+sidebar-open-new-tab = In neuem Tab öffnen
+sidebar-open-split = In geteilter Ansicht öffnen
+
+## Leere Sammlungszustände
+empty-bin-title = Aussortiert ist leer
+empty-bin-body = Aussortierte Objekte erscheinen hier vor dem endgültigen Entfernen.
+empty-matches-title = Keine Treffer
+empty-matches-body = Passe deine aktiven Filter an oder lösche sie, um mehr Medien zu sehen.
+empty-show-all = Alle Medien anzeigen
+
+## Zusätzliche Informations- & Bearbeitungs-Texte
+inspector-bw-yellow = Gelb
+inspector-bw-cyan = Cyan
+inspector-bw-magenta = Magenta
+inspector-mode-blur = Weichzeichner
+inspector-no-selection = Keine Auswahl
+inspector-select-to-edit = Wähle ein Foto zum Bearbeiten aus.
+inspector-add-note = Notiz hinzufügen
+inspector-dimensions = Abmessungen
+inspector-folder = Ordner
+inspector-orientation = Ausrichtung
+inspector-duration = Dauer
+inspector-copy-path = Pfad kopieren
+inspector-show-in-finder = Im Finder zeigen
+inspector-save = Sichern
+edit-tone-curve = Gradationskurve
+edit-history = Verlauf
+edit-sync-selected = Auf Auswahl übertragen
+edit-original = Original
+edit-base-image = Basisbild
+edit-opacity = Deckkraft
+edit-invert-mask = Maske umkehren
+edit-mask-start = Start
+edit-mask-end = Ende
+edit-mask-center = Zentrum
+edit-mask-radius = Radius
+edit-mask-feather = Weiche Kante
+edit-mask-low = Tief
+edit-mask-high = Hoch
+
+## Betrachter, Schnellnotiz & Selektives Einsetzen
+viewer-exit-focus = Fokus beenden
+viewer-fit = Einpassen
+viewer-volume = Lautstärke
+viewer-back-to-grid = Zur Übersicht
+viewer-compare-off = Aus
+viewer-mute = Stummschalten (M)
+viewer-step-back = 5 s zurück (J)
+viewer-step-forward = 5 s vor (L)
+note-popover-title = Schnellnotiz
+note-popover-hint = Eingabe sichert · Umschalt-Eingabe für Zeilenumbruch · Esc bricht ab
+paste-group-wb = Weißabgleich
+paste-group-tone = Belichtung & Tonwerte
+paste-group-hdr = HDR-Wiederherstellung
+paste-group-clarity = Klarheit & Lokaler Kontrast
+paste-group-color-bw = Farbe & Schwarzweiß
+paste-group-effects = Vignette & Körnung
+paste-group-masks = Lokale Masken
+paste-select-all = Alle auswählen
+paste-apply = Anpassungen einsetzen
+
+## Export-Größenänderung & Stapelverarbeitung
+export-batch-title = { $count ->
+    [one] 1 ausgewähltes Foto exportieren
+   *[other] { $count } ausgewählte Fotos exportieren
+}
+export-resize = Größe ändern
+export-resize-original = Original
+export-resize-long = Lange Kante
+export-resize-short = Kurze Kante
+export-resize-percent = Prozent
+export-no-folder = Kein Ordner ausgewählt
+
+## Einstellungen-Tabs, Cache & Team
+settings-tab-general = Allgemein
+settings-tab-team = Team
+settings-xmp-ratings = Bewertungen in .xmp-Sidecars schreiben
+settings-viewer-bg = Standard-Betrachterhintergrund
+settings-cache = Vorschaubild-Cache
+settings-cache-clear = Cache leeren
+team-connected = Verbunden
+team-not-connected = Nicht verbunden
+team-name = Teamname
+team-author = Autor
+team-create = Team erstellen …
+team-join = Team beitreten …
+team-sync = Jetzt synchronisieren
+team-add-root = Geteilten Ordner hinzufügen …
+team-leave = Team verlassen
+team-pending = Ausstehende Änderungen
+
+## Tastaturkurzbefehle-Übersicht
+shortcuts-title = Tastaturkurzbefehle
+shortcuts-nav = Navigation & Ansichten
+shortcuts-cull = Bewerten & Auswählen
+shortcuts-develop = Entwickeln & Bearbeiten
+shortcuts-video = Video
+shortcuts-tabs = Tabs & Fenster
+shortcuts-raise-rating = Bewertung erhöhen
+shortcuts-video-shuttle = 5 s zurück / vor
+shortcuts-video-step = 1 s zurück / vor
+shortcuts-video-mute = Ton aus / ein

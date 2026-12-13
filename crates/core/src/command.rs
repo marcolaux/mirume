@@ -265,13 +265,22 @@ pub mod catalog {
         APP_SETTINGS = "app.settings", "cmd-app-settings", Window, "", Some(Shortcut::primary(Key::Char(',')));
         APP_QUIT = "app.quit", "cmd-app-quit", Window, "", Some(Shortcut::primary(Key::Char('q')));
         WINDOW_NEW = "window.new", "cmd-window-new", Window, "", Some(Shortcut::primary(Key::Char('n')));
-        WINDOW_CLOSE = "window.close", "cmd-window-close", Window, "", Some(Shortcut::primary(Key::Char('w')));
+        WINDOW_CLOSE = "window.close", "cmd-window-close", Window, "",
+            Some(Shortcut::primary(Key::Char('w')).with_shift());
         WINDOW_FULL_SCREEN = "window.toggle-full-screen", "cmd-window-full-screen", Window, "",
             Some(Shortcut::primary(Key::Char('f')).with_ctrl());
         VIEW_TOGGLE_SIDEBAR = "view.toggle-sidebar", "cmd-view-toggle-sidebar", Window, "",
             Some(Shortcut::primary(Key::Char('s')).with_ctrl());
         VIEW_TOGGLE_INSPECTOR = "view.toggle-inspector", "cmd-view-toggle-inspector", Window, "",
-            Some(Shortcut::primary(Key::Char('i')).with_alt());
+            Some(Shortcut::primary(Key::Char('i')));
+        VIEW_TOGGLE_EDIT = "view.toggle-edit", "cmd-view-toggle-edit", Window, "", None;
+        VIEW_FOCUS_SEARCH = "view.focus-search", "cmd-view-focus-search", Window, "",
+            Some(Shortcut::primary(Key::Char('f')));
+        VIEW_SHORTCUTS = "view.shortcuts", "cmd-view-shortcuts", Window, "",
+            Some(Shortcut::primary(Key::Char('/')));
+        VIEW_ZOOM_TOGGLE = "view.zoom-toggle", "cmd-view-zoom-toggle", Window, "", None;
+        ITEM_NOTE_POPOVER = "item.note-popover", "cmd-item-note-popover", Window, "", None;
+        LIBRARY_CLEAR_CACHE = "library.clear-cache", "cmd-library-clear-cache", Window, "", None;
         LIBRARY_ADD_FOLDER = "library.add-folder", "cmd-library-add-folder", Session, "<folder>",
             Some(Shortcut::primary(Key::Char('o')));
         LIBRARY_REMOVE_FOLDER = "library.remove-folder", "cmd-library-remove-folder", Session, "<folder>", None;
@@ -310,18 +319,27 @@ pub mod catalog {
         DEVELOP_EXPORT = "develop.export", "cmd-develop-export", Session, "<output-file> [jpeg|png8|png16|tiff16]", None;
         DEVELOP_SNAPSHOT_CREATE = "develop.snapshot-create", "cmd-develop-snapshot-create", Session, "<name>", None;
         DEVELOP_STYLE_SAVE = "develop.style-save", "cmd-develop-style-save", Session, "<name>", None;
-        COPY_CREATE = "copy.create", "cmd-copy-create", Session, "", None;
-        VIEW_OPEN_SELECTED = "view.open-selected", "cmd-view-open-selected", Session, "", Some(Shortcut::bare(Key::Space));
+        COPY_CREATE = "copy.create", "cmd-copy-create", Session, "", Some(Shortcut::primary(Key::Char('\'')));
+        VIEW_OPEN_SELECTED = "view.open-selected", "cmd-view-open-selected", Session, "", None;
         VIEW_TOGGLE_FOCUS = "view.toggle-focus", "cmd-view-toggle-focus", Window, "",
             Some(Shortcut::bare(Key::Char('f')).with_shift());
         VIEW_TOGGLE_COMPARE = "view.toggle-compare", "cmd-view-toggle-compare", Window, "", None;
         VIEW_TOGGLE_FILMSTRIP = "view.toggle-filmstrip", "cmd-view-toggle-filmstrip", Window, "", None;
         TAB_NEW = "tab.new", "cmd-tab-new", Window, "", Some(Shortcut::primary(Key::Char('t')));
-        TAB_CLOSE = "tab.close", "cmd-tab-close", Window, "", None;
+        TAB_CLOSE = "tab.close", "cmd-tab-close", Window, "", Some(Shortcut::primary(Key::Char('w')));
+        TAB_REOPEN = "tab.reopen", "cmd-tab-reopen", Window, "",
+            Some(Shortcut::primary(Key::Char('t')).with_shift());
         TAB_SPLIT = "tab.split", "cmd-tab-split", Window, "", Some(Shortcut::primary(Key::Char('d')));
         DEVELOP_EXPORT_SHEET = "develop.export-sheet", "cmd-develop-export-sheet", Window, "",
-            Some(Shortcut::primary(Key::Char('e')).with_shift());
-        VIEW_CYCLE_LOG = "view.cycle-log", "cmd-view-cycle-log", Window, "", Some(Shortcut::bare(Key::Char('l')));
+            Some(Shortcut::primary(Key::Char('e')));
+        DEVELOP_COPY = "develop.copy", "cmd-develop-copy", Window, "",
+            Some(Shortcut::primary(Key::Char('c')).with_shift());
+        DEVELOP_PASTE = "develop.paste", "cmd-develop-paste", Window, "",
+            Some(Shortcut::primary(Key::Char('v')).with_shift());
+        DEVELOP_PASTE_SELECTIVE = "develop.paste-selective", "cmd-develop-paste-selective", Window, "",
+            Some(Shortcut::primary(Key::Char('v')).with_shift().with_alt());
+        DEVELOP_SYNC_SELECTED = "develop.sync-selected", "cmd-develop-sync-selected", Window, "", None;
+        VIEW_CYCLE_LOG = "view.cycle-log", "cmd-view-cycle-log", Window, "", None;
         VIDEO_TOGGLE_PLAY = "video.toggle-play", "cmd-video-toggle-play", Window, "", None;
         VIEW_TOGGLE_TEST_ANIMATION = "view.toggle-test-animation", "cmd-view-toggle-test-animation", Window, "",
             Some(Shortcut::primary(Key::Char('t')).with_alt());

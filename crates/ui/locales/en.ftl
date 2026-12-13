@@ -26,6 +26,12 @@ cmd-window-close = Close Window
 cmd-window-full-screen = Enter Full Screen
 cmd-view-toggle-sidebar = Show or Hide Sidebar
 cmd-view-toggle-inspector = Show or Hide Inspector
+cmd-view-toggle-edit = Toggle Edit Mode
+cmd-view-focus-search = Search Library
+cmd-view-shortcuts = Keyboard Shortcuts
+cmd-view-zoom-toggle = Toggle Fit / 100%
+cmd-item-note-popover = Write Note
+cmd-library-clear-cache = Clear Thumbnail Cache
 cmd-view-toggle-test-animation = Animate Test Image
 cmd-library-add-folder = Add Folder…
 cmd-library-remove-folder = Remove Folder
@@ -63,6 +69,10 @@ cmd-develop-mask-add = Add Mask
 cmd-develop-mask-clear = Clear Masks
 cmd-develop-export = Export Edited Image
 cmd-develop-export-sheet = Export…
+cmd-develop-copy = Copy Adjustments
+cmd-develop-paste = Paste Adjustments
+cmd-develop-paste-selective = Paste Adjustments…
+cmd-develop-sync-selected = Sync Adjustments to Selected
 cmd-develop-snapshot-create = New Snapshot
 cmd-develop-style-save = Save Style…
 cmd-copy-create = Create Virtual Copy
@@ -73,6 +83,7 @@ cmd-view-toggle-compare = Toggle Before/After Compare
 cmd-view-toggle-filmstrip = Show or Hide Filmstrip
 cmd-tab-new = New Tab
 cmd-tab-close = Close Tab
+cmd-tab-reopen = Reopen Closed Tab
 cmd-tab-split = Toggle Split View
 cmd-video-toggle-play = Play or Pause Video
 cmd-edit-undo = Undo
@@ -286,3 +297,122 @@ ctx-restore-from-bin = Restore from Bin
 ctx-create-copy = Create Virtual Copy
 ctx-export = Export…
 ctx-reject = Toggle Reject
+ctx-write-note = Write Note…
+ctx-remove-from-album = Remove from Album
+ctx-new-album-selection = New Album from Selection…
+ctx-put-back = Put Back
+ctx-paste-edits = Paste Adjustments
+ctx-duplicate-tab = Duplicate Tab
+ctx-close-other-tabs = Close Other Tabs
+ctx-reopen-tab = Reopen Closed Tab
+
+## Additional Sidebar & Filter strings
+filter-hide-rejected = Hide Rejected
+filter-edited-only = Edited Only
+filter-no-albums = No Albums
+filter-none = None
+sidebar-rename-album = Rename Album…
+sidebar-delete-album-title = Delete Album
+sidebar-delete-album-body = Are you sure you want to delete this album? Photos remain in your library.
+sidebar-open-new-tab = Open in New Tab
+sidebar-open-split = Open in Split View
+
+## Empty collection states
+empty-bin-title = Bin is Empty
+empty-bin-body = Items you move to the Bin appear here before permanent removal.
+empty-matches-title = Nothing Matches
+empty-matches-body = Adjust or clear your active filters to see more media.
+empty-show-all = Show All Media
+
+## Additional Inspector & Develop strings
+inspector-bw-yellow = Yellow
+inspector-bw-cyan = Cyan
+inspector-bw-magenta = Magenta
+inspector-mode-blur = Blur
+inspector-no-selection = No Selection
+inspector-select-to-edit = Select a photo to edit adjustments.
+inspector-add-note = Add Note
+inspector-dimensions = Dimensions
+inspector-folder = Folder
+inspector-orientation = Orientation
+inspector-duration = Duration
+inspector-copy-path = Copy Path
+inspector-show-in-finder = Show in Finder
+inspector-save = Save
+edit-tone-curve = Tone Curve
+edit-history = History
+edit-sync-selected = Sync to Selected
+edit-original = Original
+edit-base-image = Base Image
+edit-opacity = Opacity
+edit-invert-mask = Invert Mask
+edit-mask-start = Start
+edit-mask-end = End
+edit-mask-center = Center
+edit-mask-radius = Radius
+edit-mask-feather = Feather
+edit-mask-low = Low
+edit-mask-high = High
+
+## Viewer, Note Popover & Selective Paste
+viewer-exit-focus = Exit Focus
+viewer-fit = Fit
+viewer-volume = Volume
+viewer-back-to-grid = Back to Grid
+viewer-compare-off = Off
+viewer-mute = Mute (M)
+viewer-step-back = Skip Back 5 s (J)
+viewer-step-forward = Skip Forward 5 s (L)
+note-popover-title = Quick Note
+note-popover-hint = Return saves · Shift-Return for new line · Esc cancels
+paste-group-wb = White Balance
+paste-group-tone = Exposure & Tone
+paste-group-hdr = HDR Recovery
+paste-group-clarity = Clarity & Local Contrast
+paste-group-color-bw = Color & Black & White
+paste-group-effects = Vignette & Grain
+paste-group-masks = Local Masks
+paste-select-all = Select All
+paste-apply = Paste Adjustments
+
+## Export Resize & Batch
+export-batch-title = Export { $count ->
+    [one] 1 Selected Photo
+   *[other] { $count } Selected Photos
+}
+export-resize = Resize
+export-resize-original = Original
+export-resize-long = Long Edge
+export-resize-short = Short Edge
+export-resize-percent = Percent
+export-no-folder = No folder selected
+
+## Settings Tabs, Cache & Team
+settings-tab-general = General
+settings-tab-team = Team
+settings-xmp-ratings = Write ratings to .xmp sidecars
+settings-viewer-bg = Default Viewer Background
+settings-cache = Thumbnail Cache
+settings-cache-clear = Clear Cache
+team-connected = Connected
+team-not-connected = Not Connected
+team-name = Team Name
+team-author = Author
+team-create = Create Team…
+team-join = Join Team…
+team-sync = Sync Now
+team-add-root = Add Shared Root…
+team-leave = Leave Team
+team-pending = Pending Changes
+
+## Keyboard Shortcuts Reference
+shortcuts-title = Keyboard Shortcuts
+shortcuts-nav = Navigation & Views
+shortcuts-cull = Rating & Culling
+shortcuts-develop = Develop & Edits
+shortcuts-video = Video
+shortcuts-tabs = Tabs & Windows
+shortcuts-raise-rating = Raise Rating
+shortcuts-video-shuttle = Skip Back / Forward 5 s
+shortcuts-video-step = Step Back / Forward 1 s
+shortcuts-video-mute = Mute / Unmute

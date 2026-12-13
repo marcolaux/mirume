@@ -20,6 +20,8 @@ fn egui_key(key: Key) -> Option<egui::Key> {
         Key::Char(c) => egui::Key::from_name(&c.to_ascii_uppercase().to_string()).or(match c {
             ',' => Some(egui::Key::Comma),
             '.' => Some(egui::Key::Period),
+            '/' => Some(egui::Key::Slash),
+            '\'' => Some(egui::Key::Quote),
             _ => None,
         })?,
     })
@@ -30,7 +32,16 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
     let typing = ctx.egui_wants_keyboard_input();
     let mut out = Vec::new();
     ctx.input_mut(|input| {
-        for spec in catalog::ALL {
+        // Match shortcuts with more modifiers first so e.g. `⇧⌘T` / `⌥⇧⌘V` / `⇧⌘W`
+        // take precedence over `⌘T` / `⇧⌘V` / `⌘W`.
+        let mut specs: Vec<_> = catalog::ALL.iter().filter(|s| s.shortcut.is_some()).collect();
+        specs.sort_by_key(|spec| {
+            let count = spec
+                .shortcut
+                .map_or(0u8, |s| u8::from(s.primary) + u8::from(s.shift) + u8::from(s.alt) + u8::from(s.ctrl));
+            std::cmp::Reverse(count)
+        });
+        for spec in specs {
             let Some(s) = spec.shortcut else { continue };
             // Mirrors `menu::accelerator`: AppKit only registers shortcuts that
             // include Cmd, Ctrl, or Alt so bare and Shift-only shortcuts (such
@@ -41,8 +52,13 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
                     spec.id,
                     catalog::VIEW_TOGGLE_FOCUS
                         | catalog::TAB_NEW
+                        | catalog::TAB_REOPEN
                         | catalog::TAB_SPLIT
                         | catalog::DEVELOP_EXPORT_SHEET
+                        | catalog::DEVELOP_COPY
+                        | catalog::DEVELOP_PASTE
+                        | catalog::DEVELOP_PASTE_SELECTIVE
+                        | catalog::COPY_CREATE
                 );
             if (suppress_while_typing && typing) || (menu_owned && menus_own_modified) {
                 continue;
@@ -59,10 +75,33 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
             }
         }
         if !typing {
-            if viewing && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
-                out.push(catalog::VIEW_OPEN_SELECTED);
+            // Global single-key Swift shortcuts (never fire while editing text).
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::I) {
+                out.push(catalog::VIEW_TOGGLE_INSPECTOR);
             }
-            if !viewing && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::E) {
+                out.push(catalog::VIEW_TOGGLE_EDIT);
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::T) {
+                out.push(catalog::ITEM_NOTE_POPOVER);
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Questionmark)
+                || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Questionmark)
+                || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Slash)
+            {
+                out.push(catalog::VIEW_SHORTCUTS);
+            }
+
+            if viewing {
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::Z) {
+                    out.push(catalog::VIEW_ZOOM_TOGGLE);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::Y) {
+                    out.push(catalog::VIEW_TOGGLE_COMPARE);
+                }
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+            {
                 out.push(catalog::VIEW_OPEN_SELECTED);
             }
         }
@@ -94,23 +133,53 @@ mod tests {
     #[test]
     fn collects_focus_tab_split_and_export_shortcuts() {
         let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
         let shift = egui::Modifiers { shift: true, ..Default::default() };
         let cmd = egui::Modifiers { command: true, ..Default::default() };
         let cmd_shift = egui::Modifiers { command: true, shift: true, ..Default::default() };
+        let cmd_shift_alt = egui::Modifiers { command: true, shift: true, alt: true, ..Default::default() };
 
         // Shift-only Focus shortcut fires on macOS (menu bar does not own Shift-only keys).
         assert_eq!(press(&ctx, egui::Key::F, shift, true, false), vec![catalog::VIEW_TOGGLE_FOCUS]);
         assert_eq!(press(&ctx, egui::Key::F, shift, false, false), vec![catalog::VIEW_TOGGLE_FOCUS]);
 
+        // Global bare shortcuts fire in both grid and viewer modes.
+        assert_eq!(press(&ctx, egui::Key::I, none, true, false), vec![catalog::VIEW_TOGGLE_INSPECTOR]);
+        assert_eq!(press(&ctx, egui::Key::E, none, true, false), vec![catalog::VIEW_TOGGLE_EDIT]);
+        assert_eq!(press(&ctx, egui::Key::T, none, true, true), vec![catalog::ITEM_NOTE_POPOVER]);
+        assert_eq!(press(&ctx, egui::Key::Questionmark, shift, true, false), vec![catalog::VIEW_SHORTCUTS]);
+
+        // Grid-only open shortcuts (`Space` / `Enter`).
+        assert_eq!(press(&ctx, egui::Key::Space, none, true, false), vec![catalog::VIEW_OPEN_SELECTED]);
+        assert_eq!(press(&ctx, egui::Key::Enter, none, true, false), vec![catalog::VIEW_OPEN_SELECTED]);
+        // In viewer, Space is left to `viewer_ui` (video play/pause vs next photo).
+        assert!(press(&ctx, egui::Key::Space, none, true, true).is_empty());
+
+        // Viewer-only shortcuts (`Z`, `Y`).
+        assert_eq!(press(&ctx, egui::Key::Z, none, true, true), vec![catalog::VIEW_ZOOM_TOGGLE]);
+        assert_eq!(press(&ctx, egui::Key::Y, none, true, true), vec![catalog::VIEW_TOGGLE_COMPARE]);
+        assert!(press(&ctx, egui::Key::Z, none, true, false).is_empty());
+
         // Cmd shortcuts fire when menus do not own modified shortcuts.
         assert_eq!(press(&ctx, egui::Key::T, cmd, false, false), vec![catalog::TAB_NEW]);
+        assert_eq!(press(&ctx, egui::Key::T, cmd_shift, false, false), vec![catalog::TAB_REOPEN]);
+        assert_eq!(press(&ctx, egui::Key::W, cmd, false, false), vec![catalog::TAB_CLOSE]);
+        assert_eq!(press(&ctx, egui::Key::W, cmd_shift, false, false), vec![catalog::WINDOW_CLOSE]);
         assert_eq!(press(&ctx, egui::Key::D, cmd, false, false), vec![catalog::TAB_SPLIT]);
-        assert_eq!(press(&ctx, egui::Key::E, cmd_shift, false, false), vec![catalog::DEVELOP_EXPORT_SHEET]);
+        assert_eq!(press(&ctx, egui::Key::E, cmd, false, false), vec![catalog::DEVELOP_EXPORT_SHEET]);
+        assert_eq!(press(&ctx, egui::Key::I, cmd, false, false), vec![catalog::VIEW_TOGGLE_INSPECTOR]);
+        assert_eq!(press(&ctx, egui::Key::F, cmd, false, false), vec![catalog::VIEW_FOCUS_SEARCH]);
+        assert_eq!(press(&ctx, egui::Key::Slash, cmd, false, false), vec![catalog::VIEW_SHORTCUTS]);
+        assert_eq!(press(&ctx, egui::Key::Quote, cmd, false, false), vec![catalog::COPY_CREATE]);
+        assert_eq!(press(&ctx, egui::Key::C, cmd_shift, false, false), vec![catalog::DEVELOP_COPY]);
+        assert_eq!(press(&ctx, egui::Key::V, cmd_shift, false, false), vec![catalog::DEVELOP_PASTE]);
+        assert_eq!(press(&ctx, egui::Key::V, cmd_shift_alt, false, false), vec![catalog::DEVELOP_PASTE_SELECTIVE]);
 
         // When macOS menu bar owns modified shortcuts, egui does not double-fire them.
         assert!(press(&ctx, egui::Key::T, cmd, true, false).is_empty());
         assert!(press(&ctx, egui::Key::D, cmd, true, false).is_empty());
-        assert!(press(&ctx, egui::Key::E, cmd_shift, true, false).is_empty());
+        assert!(press(&ctx, egui::Key::E, cmd, true, false).is_empty());
+        assert!(press(&ctx, egui::Key::Slash, cmd, true, false).is_empty());
     }
 
     #[test]
@@ -128,9 +197,13 @@ mod tests {
 
         let cases = [
             (egui::Key::F, egui::Modifiers { shift: true, ..Default::default() }),
+            (egui::Key::I, egui::Modifiers::NONE),
+            (egui::Key::E, egui::Modifiers::NONE),
+            (egui::Key::T, egui::Modifiers::NONE),
+            (egui::Key::Space, egui::Modifiers::NONE),
             (egui::Key::T, egui::Modifiers { command: true, ..Default::default() }),
             (egui::Key::D, egui::Modifiers { command: true, ..Default::default() }),
-            (egui::Key::E, egui::Modifiers { command: true, shift: true, ..Default::default() }),
+            (egui::Key::E, egui::Modifiers { command: true, ..Default::default() }),
         ];
         for (key, modifiers) in cases {
             let mut raw = egui::RawInput::default();

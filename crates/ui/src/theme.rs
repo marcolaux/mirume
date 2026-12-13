@@ -41,6 +41,8 @@ pub struct Palette {
     pub window: Color32,
     pub toolbar: Color32,
     pub sidebar: Color32,
+    /// Subtle neutral macOS source-list selection capsule in the sidebar.
+    pub sidebar_selected: Color32,
     pub content: Color32,
     pub separator: Color32,
     pub text: Color32,
@@ -84,7 +86,8 @@ impl Palette {
                 window: Color32::from_rgb(0x1e, 0x1e, 0x1e),
                 toolbar: Color32::from_rgb(0x28, 0x28, 0x2a),
                 sidebar: Color32::from_rgb(0x24, 0x24, 0x26),
-                content: Color32::from_rgb(0x14, 0x14, 0x16),
+                sidebar_selected: Color32::from_rgb(0x36, 0x36, 0x3a),
+                content: Color32::from_rgb(0x16, 0x16, 0x18),
                 separator: Color32::from_rgb(0x0e, 0x0e, 0x10),
                 text: Color32::from_rgb(0xe8, 0xe8, 0xea),
                 secondary: Color32::from_rgb(0x98, 0x98, 0x9f),
@@ -111,6 +114,7 @@ impl Palette {
                 window: Color32::from_rgb(0xff, 0xff, 0xff),
                 toolbar: Color32::from_rgb(0xf5, 0xf5, 0xf7),
                 sidebar: Color32::from_rgb(0xee, 0xee, 0xf0),
+                sidebar_selected: Color32::from_rgb(0xe0, 0xe0, 0xe5),
                 content: Color32::from_rgb(0xfa, 0xfa, 0xfb),
                 separator: Color32::from_rgb(0xd8, 0xd8, 0xdc),
                 text: Color32::from_rgb(0x1d, 0x1d, 0x1f),
@@ -283,6 +287,7 @@ mod tests {
         assert!(!light.dark);
         assert_eq!(light.accent, Color32::from_rgb(0x10, 0x20, 0x30));
         assert_ne!(dark.pill_bg, light.pill_bg);
+        assert_ne!(dark.sidebar_selected, light.sidebar_selected);
         assert_ne!(dark.surface_elevated, light.surface_elevated);
     }
 }

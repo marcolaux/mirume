@@ -264,6 +264,11 @@ impl DecoderScratch {
         self.resize_fit(w, h, pixels, max_edge)
     }
 
+    /// Decodes an already-oriented JPEG thumbnail blob into RGBA8 (capped at `max_edge`).
+    pub fn decode_jpeg_bytes(&mut self, bytes: &[u8], max_edge: u32) -> Result<DecodedImage, MediaError> {
+        self.decode_jpeg_scaled(bytes, max_edge, 1)
+    }
+
     /// Downscales `rgba` so `max(w, h) <= max_edge`, preserving aspect ratio.
     /// Never upscales smaller images.
     pub fn resize_fit(&mut self, w: u32, h: u32, rgba: Vec<u8>, max_edge: u32) -> Result<DecodedImage, MediaError> {
@@ -277,6 +282,24 @@ impl DecoderScratch {
         let scale = f64::from(max_edge) / f64::from(long);
         let nw = ((f64::from(w) * scale).round() as u32).clamp(1, max_edge);
         let nh = ((f64::from(h) * scale).round() as u32).clamp(1, max_edge);
+        self.resize_exact(w, h, rgba, nw, nh)
+    }
+
+    /// Resizes `rgba` to exact `(nw, nh)` dimensions using Catmull-Rom convolution.
+    pub fn resize_exact(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        nw: u32,
+        nh: u32,
+    ) -> Result<DecodedImage, MediaError> {
+        if w == 0 || h == 0 || nw == 0 || nh == 0 {
+            return Err(MediaError::DecodeFailed("empty image dimensions".into()));
+        }
+        if w == nw && h == nh {
+            return Ok(DecodedImage { width: w, height: h, rgba });
+        }
         let src = Image::from_vec_u8(w, h, rgba, PixelType::U8x4)
             .map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
         let mut dst = Image::new(nw, nh, PixelType::U8x4);

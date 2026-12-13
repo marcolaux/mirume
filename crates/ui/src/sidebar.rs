@@ -1,23 +1,29 @@
 //! Authentic macOS Mirume Sidebar (`SidebarView.swift` parity).
 //!
-//! Renders the resizable left scope list: compact rounded library filter,
-//! **All Media**, **Sources** (recursive folder tree opening one level at a
-//! time), **Albums** (with inline album creation), **Cameras**, and **Bin**
-//! separated by a crisp hairline at the foot.
+//! Renders the resizable left scope list: top 34 pt macOS header band aligned
+//! with the traffic lights (`+` Add Folder & Sidebar toggle), compact rounded
+//! library filter, **All Media**, **Sources** (recursive folder tree opening
+//! one level at a time + conditional Missing Files), **Albums** (collapsible
+//! album groups, smart albums, local albums with inline creation, inline
+//! rename, and safe delete confirmation), **Cameras**, and **Bin** standing
+//! cleanly at the foot.
 
 use std::collections::HashSet;
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2,
 };
 use mirume_core::catalog;
 
 use crate::icons::{self, Icon};
-use crate::state::{Action, FolderNode, Frame, Output, SidebarScope, WindowUi};
+use crate::state::{
+    Action, AlbumEntry, AlbumGroupEntry, FolderNode, Frame, Output, SidebarScope, SmartAlbumEntry, WindowUi,
+};
 use crate::theme::{Palette, semibold};
 use crate::widgets;
 
+const HEADER_BAND_HEIGHT: f32 = 34.0;
 const FOLDER_INDENT_STEP: f32 = 14.0;
 
 /// Renders the resizable macOS sidebar panel on the left edge of the window.
@@ -35,10 +41,13 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
             // Crisp 1 px right hairline matching macOS split view divider.
             ui.painter().vline(panel_rect.max.x - 0.5, panel_rect.y_range(), Stroke::new(1.0, p.hairline));
 
+            // ── Top 34 pt macOS header band aligned with traffic lights (centerY = 17 pt) ──
+            sidebar_top_header_band(ui, p, f, out);
+
             egui::Frame::NONE
-                .inner_margin(Margin { left: 8, right: 9, top: 8, bottom: 8 })
+                .inner_margin(Margin { left: 8, right: 9, top: 2, bottom: 8 })
                 .show(ui, |ui| {
-                    // Top compact sidebar filter field
+                    // Compact rounded filter field
                     sidebar_search_field(ui, p, &mut st.sidebar_search, &f.tr.t("sidebar-filter-hint"));
                     ui.add_space(6.0);
 
@@ -64,20 +73,16 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                             if all_row.clicked {
                                 out.actions.push(Action::SetScope(SidebarScope::AllMedia));
                             }
+                            if all_row.middle_clicked {
+                                out.actions.push(Action::OpenInNewTab(SidebarScope::AllMedia));
+                            }
+                            all_row.response.context_menu(|ui| {
+                                open_elsewhere_menu(ui, f, SidebarScope::AllMedia, out);
+                            });
 
                             // ── Sources ────────────────────────────────────────────
                             ui.add_space(10.0);
-                            section_header_with_action(
-                                ui,
-                                p,
-                                &f.tr.t("sidebar-sources"),
-                                Icon::Plus,
-                                false,
-                                &f.tr.t("cmd-library-add-folder"),
-                                || {
-                                    out.actions.push(Action::Command(catalog::LIBRARY_ADD_FOLDER, Vec::new()));
-                                },
-                            );
+                            section_header(ui, p, &f.tr.t("sidebar-sources"));
                             ui.add_space(2.0);
 
                             if f.sidebar_data.roots.is_empty() {
@@ -110,7 +115,8 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                                     } else {
                                         Icon::Folder
                                     };
-                                    let selected = *f.scope == SidebarScope::Root(root.key);
+                                    let scope = SidebarScope::Root(root.key);
+                                    let selected = *f.scope == scope;
                                     let row = widgets::sidebar_row(
                                         ui,
                                         p,
@@ -125,10 +131,15 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                                         toggle_expanded(&mut st.expanded_folders, key);
                                     }
                                     if row.clicked {
-                                        out.actions.push(Action::SetScope(SidebarScope::Root(root.key)));
+                                        out.actions.push(Action::SetScope(scope.clone()));
+                                    }
+                                    if row.middle_clicked {
+                                        out.actions.push(Action::OpenInNewTab(scope.clone()));
                                     }
                                     let resp = row.response.on_hover_text(root.path.display().to_string());
                                     resp.context_menu(|ui| {
+                                        open_elsewhere_menu(ui, f, scope.clone(), out);
+                                        ui.separator();
                                         if ui.button(f.tr.t("sidebar-reveal")).clicked() {
                                             out.actions.push(Action::Reveal(root.path.clone()));
                                             ui.close();
@@ -159,6 +170,32 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                                 }
                             }
 
+                            // Conditional Missing Files row (hidden at zero)
+                            if f.sidebar_data.missing_count > 0 {
+                                let missing_label = f.tr.t("sidebar-missing");
+                                if query.is_empty() || matches_query(&missing_label, &query) {
+                                    let row = widgets::sidebar_row(
+                                        ui,
+                                        p,
+                                        Icon::Reject,
+                                        &missing_label,
+                                        Some(f.sidebar_data.missing_count),
+                                        *f.scope == SidebarScope::MissingFiles,
+                                        0.0,
+                                        None,
+                                    );
+                                    if row.clicked {
+                                        out.actions.push(Action::SetScope(SidebarScope::MissingFiles));
+                                    }
+                                    if row.middle_clicked {
+                                        out.actions.push(Action::OpenInNewTab(SidebarScope::MissingFiles));
+                                    }
+                                    row.response.context_menu(|ui| {
+                                        open_elsewhere_menu(ui, f, SidebarScope::MissingFiles, out);
+                                    });
+                                }
+                            }
+
                             // ── Albums ─────────────────────────────────────────────
                             ui.add_space(10.0);
                             let mut just_opened_album = false;
@@ -184,30 +221,31 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                                 ui.add_space(2.0);
                             }
 
+                            let group_keys: HashSet<i64> =
+                                f.sidebar_data.album_groups.iter().map(|g| g.key).collect();
+
+                            // Top-level smart albums
+                            for smart in &f.sidebar_data.smart_albums {
+                                let is_top = smart.parent_key.is_none_or(|pk| !group_keys.contains(&pk));
+                                if is_top && (query.is_empty() || matches_query(&smart.name, &query)) {
+                                    render_smart_album_row(ui, f, out, smart, 0.0);
+                                }
+                            }
+
+                            // Top-level album groups (collapsible)
+                            for group in &f.sidebar_data.album_groups {
+                                let is_top = group.parent_key.is_none_or(|pk| !group_keys.contains(&pk));
+                                if is_top {
+                                    render_album_group(ui, st, f, out, group, 0.0, &query, false);
+                                }
+                            }
+
+                            // Top-level albums
                             for album in &f.sidebar_data.albums {
-                                if !query.is_empty() && !matches_query(&album.name, &query) {
-                                    continue;
+                                let is_top = album.parent_key.is_none_or(|pk| !group_keys.contains(&pk));
+                                if is_top && (query.is_empty() || matches_query(&album.name, &query)) {
+                                    render_album_row(ui, st, f, out, album, 0.0);
                                 }
-                                let row = widgets::sidebar_row(
-                                    ui,
-                                    p,
-                                    Icon::Album,
-                                    &album.name,
-                                    Some(album.count),
-                                    *f.scope == SidebarScope::Album(album.key),
-                                    0.0,
-                                    None,
-                                );
-                                if row.clicked {
-                                    out.actions.push(Action::SetScope(SidebarScope::Album(album.key)));
-                                }
-                                let resp = row.response.on_hover_text(&album.name);
-                                resp.context_menu(|ui| {
-                                    if ui.button(f.tr.t("sidebar-delete-album")).clicked() {
-                                        out.actions.push(Action::DeleteAlbum(album.key));
-                                        ui.close();
-                                    }
-                                });
                             }
 
                             // ── Cameras ────────────────────────────────────────────
@@ -230,6 +268,7 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                                         if !query.is_empty() && !matches_query(model, &query) {
                                             continue;
                                         }
+                                        let scope = SidebarScope::Camera(model.clone());
                                         let selected = matches!(f.scope, SidebarScope::Camera(m) if m == model);
                                         let row = widgets::sidebar_row(
                                             ui,
@@ -242,8 +281,14 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                                             None,
                                         );
                                         if row.clicked {
-                                            out.actions.push(Action::SetScope(SidebarScope::Camera(model.clone())));
+                                            out.actions.push(Action::SetScope(scope.clone()));
                                         }
+                                        if row.middle_clicked {
+                                            out.actions.push(Action::OpenInNewTab(scope.clone()));
+                                        }
+                                        row.response.context_menu(|ui| {
+                                            open_elsewhere_menu(ui, f, scope.clone(), out);
+                                        });
                                     }
 
                                     if show_unknown {
@@ -260,6 +305,12 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                                         if row.clicked {
                                             out.actions.push(Action::SetScope(SidebarScope::UnknownCamera));
                                         }
+                                        if row.middle_clicked {
+                                            out.actions.push(Action::OpenInNewTab(SidebarScope::UnknownCamera));
+                                        }
+                                        row.response.context_menu(|ui| {
+                                            open_elsewhere_menu(ui, f, SidebarScope::UnknownCamera, out);
+                                        });
                                     }
                                 }
                             }
@@ -288,9 +339,68 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
                             if bin_row.clicked {
                                 out.actions.push(Action::SetScope(SidebarScope::Bin));
                             }
+                            if bin_row.middle_clicked {
+                                out.actions.push(Action::OpenInNewTab(SidebarScope::Bin));
+                            }
+                            bin_row.response.context_menu(|ui| {
+                                open_elsewhere_menu(ui, f, SidebarScope::Bin, out);
+                            });
                         });
                 });
         });
+
+    // Safe delete album confirmation modal (rendered above panels)
+    delete_album_confirmation_dialog(ui.ctx(), st, f, out);
+}
+
+/// Top 34 pt header band inside the sidebar aligned with macOS traffic lights
+/// (`centerY = 17 pt`). Empty space acts as a native titlebar drag/zoom region;
+/// right-aligned controls host `+` Add Folder and the Sidebar toggle.
+fn sidebar_top_header_band(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output) {
+    let width = ui.available_width().max(1.0);
+    let (band_rect, _) = ui.allocate_exact_size(Vec2::new(width, HEADER_BAND_HEIGHT), Sense::hover());
+
+    // Native window drag & double-click zoom on empty space in the header band.
+    // Interacted first so buttons painted after sit on top.
+    let drag_resp = ui.interact(band_rect, ui.make_persistent_id("sidebar-header-drag"), Sense::click_and_drag());
+    if drag_resp.drag_started() {
+        out.actions.push(Action::StartWindowDrag);
+    }
+    if drag_resp.double_clicked() {
+        out.actions.push(Action::ZoomWindow);
+    }
+
+    let leading = if f.mac && !f.full_screen { f.leading_inset.max(76.0) } else { 8.0 };
+    let controls_rect = Rect::from_min_max(
+        Pos2::new((band_rect.left() + leading).min(band_rect.right()), band_rect.top()),
+        Pos2::new((band_rect.right() - 8.0).max(band_rect.left()), band_rect.bottom()),
+    );
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(controls_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if widgets::chrome_icon_button(ui, p, Icon::Sidebar, false, &f.tr.t("toolbar-sidebar-tip")).clicked() {
+                out.actions.push(Action::Command(catalog::VIEW_TOGGLE_SIDEBAR, Vec::new()));
+            }
+            if widgets::chrome_icon_button(ui, p, Icon::Plus, false, &f.tr.t("cmd-library-add-folder")).clicked() {
+                out.actions.push(Action::Command(catalog::LIBRARY_ADD_FOLDER, Vec::new()));
+            }
+        },
+    );
+}
+
+fn open_elsewhere_menu(ui: &mut Ui, f: &Frame<'_>, scope: SidebarScope, out: &mut Output) {
+    if ui.button(f.tr.t("sidebar-open-new-tab")).clicked() {
+        out.actions.push(Action::OpenInNewTab(scope.clone()));
+        ui.close();
+    }
+    if ui.button(f.tr.t("sidebar-open-split")).clicked() {
+        out.actions.push(Action::OpenInSplit(scope));
+        ui.close();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -319,11 +429,8 @@ fn render_folder_node(
         st.expanded_folders.contains(&key)
     };
     let icon = if has_children && is_expanded { Icon::FolderOpen } else { Icon::Folder };
-    let selected = matches!(
-        f.scope,
-        SidebarScope::Folder { root_key, rel_prefix }
-            if *root_key == node.root_key && *rel_prefix == node.rel_prefix
-    );
+    let scope = SidebarScope::Folder { root_key: node.root_key, rel_prefix: node.rel_prefix.clone() };
+    let selected = *f.scope == scope;
 
     let row = widgets::sidebar_row(
         ui,
@@ -339,12 +446,15 @@ fn render_folder_node(
         toggle_expanded(&mut st.expanded_folders, key);
     }
     if row.clicked {
-        out.actions.push(Action::SetScope(SidebarScope::Folder {
-            root_key: node.root_key,
-            rel_prefix: node.rel_prefix.clone(),
-        }));
+        out.actions.push(Action::SetScope(scope.clone()));
     }
-    let _ = row.response.on_hover_text(&node.rel_prefix);
+    if row.middle_clicked {
+        out.actions.push(Action::OpenInNewTab(scope.clone()));
+    }
+    let resp = row.response.on_hover_text(&node.rel_prefix);
+    resp.context_menu(|ui| {
+        open_elsewhere_menu(ui, f, scope.clone(), out);
+    });
 
     if has_children && is_expanded {
         for child in &node.children {
@@ -362,6 +472,324 @@ fn render_folder_node(
     }
 }
 
+fn render_smart_album_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output, smart: &SmartAlbumEntry, indent: f32) {
+    let scope = SidebarScope::SmartAlbum(smart.key);
+    let row = widgets::sidebar_row(
+        ui,
+        f.palette,
+        Icon::SmartAlbum,
+        &smart.name,
+        None,
+        *f.scope == scope,
+        indent,
+        None,
+    );
+    if row.clicked {
+        out.actions.push(Action::SetScope(scope.clone()));
+    }
+    if row.middle_clicked {
+        out.actions.push(Action::OpenInNewTab(scope.clone()));
+    }
+    let resp = row.response.on_hover_text(&smart.name);
+    resp.context_menu(|ui| {
+        open_elsewhere_menu(ui, f, scope.clone(), out);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_album_group(
+    ui: &mut Ui,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    group: &AlbumGroupEntry,
+    indent: f32,
+    query: &str,
+    ancestor_matched: bool,
+) {
+    let self_matches = query.is_empty() || matches_query(&group.name, query);
+    let child_smarts: Vec<&SmartAlbumEntry> = f
+        .sidebar_data
+        .smart_albums
+        .iter()
+        .filter(|s| s.parent_key == Some(group.key))
+        .collect();
+    let child_groups: Vec<&AlbumGroupEntry> = f
+        .sidebar_data
+        .album_groups
+        .iter()
+        .filter(|g| g.parent_key == Some(group.key))
+        .collect();
+    let child_albums: Vec<&AlbumEntry> = f
+        .sidebar_data
+        .albums
+        .iter()
+        .filter(|a| a.parent_key == Some(group.key))
+        .collect();
+
+    let any_child_matches = !query.is_empty()
+        && (child_smarts.iter().any(|s| matches_query(&s.name, query))
+            || child_albums.iter().any(|a| matches_query(&a.name, query))
+            || child_groups.iter().any(|g| album_group_matches(f, g, query)));
+
+    if !query.is_empty() && !self_matches && !any_child_matches && !ancestor_matched {
+        return;
+    }
+
+    let open_id = ui.make_persistent_id(("sidebar-album-group-open", group.key));
+    let mut is_open = if !query.is_empty() && any_child_matches {
+        true
+    } else {
+        ui.ctx().data_mut(|d| *d.get_persisted_mut_or(open_id, true))
+    };
+
+    let has_children = !child_smarts.is_empty() || !child_groups.is_empty() || !child_albums.is_empty();
+    let icon = if has_children && is_open { Icon::FolderOpen } else { Icon::Folder };
+    let row = widgets::sidebar_row(
+        ui,
+        f.palette,
+        icon,
+        &group.name,
+        None,
+        false,
+        indent,
+        has_children.then_some(is_open),
+    );
+    if row.toggle_expanded || row.clicked {
+        is_open = !is_open;
+        ui.ctx().data_mut(|d| d.insert_persisted(open_id, is_open));
+    }
+
+    if has_children && is_open {
+        let next_indent = indent + FOLDER_INDENT_STEP;
+        let matched = ancestor_matched || self_matches;
+        for smart in child_smarts {
+            if query.is_empty() || matched || matches_query(&smart.name, query) {
+                render_smart_album_row(ui, f, out, smart, next_indent);
+            }
+        }
+        for sub in child_groups {
+            render_album_group(ui, st, f, out, sub, next_indent, query, matched);
+        }
+        for album in child_albums {
+            if query.is_empty() || matched || matches_query(&album.name, query) {
+                render_album_row(ui, st, f, out, album, next_indent);
+            }
+        }
+    }
+}
+
+fn album_group_matches(f: &Frame<'_>, group: &AlbumGroupEntry, query_lower: &str) -> bool {
+    if matches_query(&group.name, query_lower) {
+        return true;
+    }
+    f.sidebar_data
+        .smart_albums
+        .iter()
+        .any(|s| s.parent_key == Some(group.key) && matches_query(&s.name, query_lower))
+        || f.sidebar_data
+            .albums
+            .iter()
+            .any(|a| a.parent_key == Some(group.key) && matches_query(&a.name, query_lower))
+        || f.sidebar_data
+            .album_groups
+            .iter()
+            .any(|g| g.parent_key == Some(group.key) && album_group_matches(f, g, query_lower))
+}
+
+fn render_album_row(
+    ui: &mut Ui,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    album: &AlbumEntry,
+    indent: f32,
+) {
+    let is_renaming = st.renaming_album.as_ref().is_some_and(|(k, _)| *k == album.key);
+    if is_renaming {
+        inline_rename_album_row(ui, st, f, out, album.key, indent);
+        return;
+    }
+
+    let scope = SidebarScope::Album(album.key);
+    let row = widgets::sidebar_row(
+        ui,
+        f.palette,
+        Icon::Album,
+        &album.name,
+        Some(album.count),
+        *f.scope == scope,
+        indent,
+        None,
+    );
+    if row.clicked {
+        out.actions.push(Action::SetScope(scope.clone()));
+    }
+    if row.middle_clicked {
+        out.actions.push(Action::OpenInNewTab(scope.clone()));
+    }
+    let resp = row.response.on_hover_text(&album.name);
+    resp.context_menu(|ui| {
+        open_elsewhere_menu(ui, f, scope.clone(), out);
+        ui.separator();
+        if ui.button(f.tr.t("sidebar-rename-album")).clicked() {
+            st.renaming_album = Some((album.key, album.name.clone()));
+            let focus_id = ui.make_persistent_id(("sidebar-rename-focus", album.key));
+            ui.ctx().data_mut(|d| d.insert_temp(focus_id, true));
+            ui.close();
+        }
+        if ui.button(f.tr.t("sidebar-delete-album")).clicked() {
+            st.confirm_delete_album = Some((album.key, album.name.clone()));
+            ui.close();
+        }
+    });
+}
+
+fn inline_rename_album_row(
+    ui: &mut Ui,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    album_key: i64,
+    indent: f32,
+) {
+    let p = f.palette;
+    let Some((_, ref mut draft)) = st.renaming_album else {
+        return;
+    };
+
+    let w = ui.available_width().max(80.0);
+    let h = 26.0;
+    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let rect = Rect::from_min_max(Pos2::new((full_rect.left() + indent).min(full_rect.right() - 40.0), full_rect.top()), full_rect.max);
+    let radius = CornerRadius::same(6);
+    let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
+
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, p.accent.gamma_multiply(0.75)),
+        StrokeKind::Inside,
+    );
+
+    let confirm_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, rect.top() + 2.0), Vec2::new(22.0, 22.0));
+    let input_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 8.0, rect.top() + 2.0),
+        Pos2::new((confirm_rect.left() - 2.0).max(rect.left() + 24.0), rect.bottom() - 2.0),
+    );
+
+    let edit_resp = ui
+        .scope_builder(
+            UiBuilder::new()
+                .max_rect(input_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(draft)
+                        .id_salt(("sidebar-rename-album-input", album_key))
+                        .frame(egui::Frame::NONE)
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .desired_width(input_rect.width()),
+                )
+            },
+        )
+        .inner;
+
+    let focus_id = ui.make_persistent_id(("sidebar-rename-focus", album_key));
+    let should_focus = ui.ctx().data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(false);
+    if should_focus {
+        edit_resp.request_focus();
+        ui.ctx().data_mut(|d| d.insert_temp(focus_id, false));
+    }
+
+    let trimmed = draft.trim().to_owned();
+    let can_save = !trimmed.is_empty();
+    let confirm_resp = ui.interact(
+        confirm_rect,
+        ui.make_persistent_id(("sidebar-rename-album-ok", album_key)),
+        Sense::click(),
+    );
+    if confirm_resp.hovered() && can_save {
+        ui.painter()
+            .rect_filled(confirm_rect, CornerRadius::same(4), p.accent.gamma_multiply(0.22));
+    }
+    let check_color = if can_save { p.accent } else { p.tertiary };
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(confirm_rect.center(), Vec2::splat(11.0)),
+        Icon::Check,
+        check_color,
+    );
+
+    let enter_pressed = (edit_resp.lost_focus() || edit_resp.has_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+    let escape_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+
+    if (enter_pressed || confirm_resp.clicked()) && can_save {
+        out.actions.push(Action::RenameAlbum { key: album_key, name: trimmed });
+        st.renaming_album = None;
+    } else if escape_pressed {
+        st.renaming_album = None;
+    }
+}
+
+/// Safe confirmation modal before deleting a local album, reassuring the user
+/// that photos are untouched and only the album entry is removed.
+fn delete_album_confirmation_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let Some((album_key, album_name)) = st.confirm_delete_album.clone() else {
+        return;
+    };
+    let p = f.palette;
+    let mut close = false;
+    let mut confirm = false;
+
+    egui::Window::new(f.tr.t("sidebar-delete-album-title"))
+        .id(egui::Id::unique("confirm-delete-album-dialog"))
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
+        .fixed_size([320.0, 0.0])
+        .show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("{} “{}”", f.tr.t("sidebar-delete-album-title"), album_name))
+                    .font(FontId::new(14.0, semibold()))
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new(f.tr.t("sidebar-delete-album-body")).size(12.5).color(p.secondary));
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let delete_btn = egui::Button::new(
+                    RichText::new(f.tr.t("sidebar-delete-album"))
+                        .font(FontId::new(12.5, semibold()))
+                        .color(Color32::WHITE),
+                )
+                .fill(p.danger);
+                if ui.add(delete_btn).clicked() {
+                    confirm = true;
+                }
+                if ui.button(f.tr.t("export-cancel")).clicked() {
+                    close = true;
+                }
+            });
+            ui.add_space(2.0);
+        });
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        close = true;
+    }
+
+    if confirm {
+        out.actions.push(Action::DeleteAlbum(album_key));
+        st.confirm_delete_album = None;
+    } else if close {
+        st.confirm_delete_album = None;
+    }
+}
+
 fn matches_query(haystack: &str, query_lower: &str) -> bool {
     haystack.to_ascii_lowercase().contains(query_lower)
 }
@@ -376,7 +804,7 @@ fn toggle_expanded(set: &mut HashSet<(i64, String)>, key: (i64, String)) {
     }
 }
 
-/// Compact macOS uppercase-style 11 pt semibold sidebar section heading.
+/// Subtle mixed-case 11 pt semibold sidebar section heading (matching macOS Finder / Swift Mirume).
 fn section_header(ui: &mut Ui, p: &Palette, title: &str) {
     let w = ui.available_width().max(40.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
@@ -384,14 +812,14 @@ fn section_header(ui: &mut Ui, p: &Palette, title: &str) {
         ui.painter().text(
             Pos2::new(rect.left() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
-            title.to_uppercase(),
+            title,
             FontId::new(11.0, semibold()),
-            p.secondary,
+            p.secondary.gamma_multiply(0.88),
         );
     }
 }
 
-/// Sidebar section heading paired with a subtle right-aligned chrome icon action button.
+/// Mixed-case sidebar section heading paired with a subtle right-aligned chrome icon action button.
 fn section_header_with_action(
     ui: &mut Ui,
     p: &Palette,
@@ -407,14 +835,14 @@ fn section_header_with_action(
         ui.painter().text(
             Pos2::new(rect.left() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
-            title.to_uppercase(),
+            title,
             FontId::new(11.0, semibold()),
-            p.secondary,
+            p.secondary.gamma_multiply(0.88),
         );
     }
     let btn_rect = Rect::from_min_size(Pos2::new(rect.right() - 28.0, rect.top()), Vec2::new(28.0, 22.0));
     let mut clicked = false;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
+    ui.scope_builder(UiBuilder::new().max_rect(btn_rect), |ui| {
         if widgets::chrome_icon_button(ui, p, icon, active, tooltip).clicked() {
             clicked = true;
         }
@@ -429,11 +857,11 @@ fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str)
     let w = ui.available_width().max(60.0);
     let h = 25.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    let radius = CornerRadius::same(7);
-    let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::from_rgb(0xe4, 0xe4, 0xe8) };
+    let radius = CornerRadius::same(11);
+    let fill = if p.dark { Color32::from_rgb(0x36, 0x36, 0x3a) } else { Color32::from_rgb(0xe3, 0xe3, 0xe8) };
 
     let has_text = !text.is_empty();
-    let clear_w = if has_text { 20.0 } else { 4.0 };
+    let clear_w = if has_text { 20.0 } else { 6.0 };
     let input_rect = Rect::from_min_max(
         Pos2::new(rect.left() + 24.0, rect.top() + 2.0),
         Pos2::new((rect.right() - clear_w).max(rect.left() + 30.0), rect.bottom() - 2.0),
@@ -445,7 +873,7 @@ fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str)
 
     let edit_resp = ui
         .scope_builder(
-            egui::UiBuilder::new()
+            UiBuilder::new()
                 .max_rect(input_rect)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
@@ -454,7 +882,7 @@ fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str)
                         .id_salt("sidebar-search-input")
                         .frame(egui::Frame::NONE)
                         .font(FontId::new(12.0, FontFamily::Proportional))
-                        .hint_text(RichText::new(hint).size(12.0).color(p.tertiary))
+                        .hint_text(RichText::new(hint).size(12.0).color(p.secondary))
                         .desired_width(input_rect.width()),
                 )
             },
@@ -465,7 +893,7 @@ fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str)
     let stroke = if focused {
         Stroke::new(1.25, p.accent.gamma_multiply(0.85))
     } else {
-        Stroke::new(1.0, p.hairline)
+        Stroke::new(1.0, p.pill_stroke)
     };
     ui.painter().set(bg_idx, egui::Shape::rect_filled(rect, radius, fill));
     ui.painter()
@@ -473,7 +901,7 @@ fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str)
 
     // Leading magnifying glass icon
     let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 13.0, rect.center().y), Vec2::splat(12.0));
-    let icon_color = if focused { p.accent } else { p.tertiary };
+    let icon_color = if focused { p.accent } else { p.secondary };
     icons::paint(ui.painter(), icon_rect, Icon::Search, icon_color);
 
     // Trailing clear × button when non-empty
@@ -521,7 +949,7 @@ fn inline_new_album_row(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut
 
     let edit_resp = ui
         .scope_builder(
-            egui::UiBuilder::new()
+            UiBuilder::new()
                 .max_rect(input_rect)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
@@ -555,8 +983,8 @@ fn inline_new_album_row(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut
         check_color,
     );
 
-    let enter_pressed = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let enter_pressed = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let escape_pressed = ui.input(|i| i.key_pressed(Key::Escape));
 
     if (enter_pressed || confirm_resp.clicked()) && can_create {
         let name = st.new_album_name.trim().to_owned();
@@ -571,12 +999,14 @@ fn inline_new_album_row(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     use super::*;
     use crate::i18n::{Language, Tr};
     use crate::state::{
-        AlbumEntry, CompareChoice, GridFilter, RootEntry, Settings, SidebarData, SurroundBg,
+        AlbumEntry, AlbumGroupEntry, CompareChoice, GridFilter, RootEntry, Settings, SidebarData, SmartAlbumEntry,
+        SurroundBg,
     };
     use crate::theme::SystemLook;
 
@@ -584,6 +1014,7 @@ mod tests {
         SidebarData {
             all_count: 142,
             binned_count: 3,
+            missing_count: 2,
             roots: vec![RootEntry {
                 key: 1,
                 name: "Pictures".into(),
@@ -603,7 +1034,12 @@ mod tests {
                     }],
                 }],
             }],
-            albums: vec![AlbumEntry { key: 10, name: "Favorites".into(), count: 12 }],
+            album_groups: vec![AlbumGroupEntry { key: 100, name: "Trips".into(), parent_key: None }],
+            albums: vec![
+                AlbumEntry { key: 10, name: "Favorites".into(), parent_key: None, count: 12 },
+                AlbumEntry { key: 11, name: "Japan".into(), parent_key: Some(100), count: 8 },
+            ],
+            smart_albums: vec![SmartAlbumEntry { key: 200, name: "5 Stars".into(), parent_key: None }],
             cameras: vec![("FUJIFILM X-T5".into(), 90), ("Leica Q3".into(), 50)],
             unknown_camera_count: 2,
             tags: vec![("street".into(), 14)],
@@ -616,6 +1052,7 @@ mod tests {
         let data = sample_sidebar_data();
         let scope = SidebarScope::AllMedia;
         let filter = GridFilter::default();
+        let thumbs = HashMap::new();
 
         for dark in [true, false] {
             let palette = Palette::new(SystemLook { dark, accent: None });
@@ -625,6 +1062,8 @@ mod tests {
             let mut st = WindowUi::default();
             st.expanded_folders.insert((1, String::new()));
             st.new_album_open = true;
+            st.renaming_album = Some((10, "Favorites".into()));
+            st.confirm_delete_album = Some((11, "Japan".into()));
 
             let frame = Frame {
                 tr: &tr,
@@ -639,6 +1078,7 @@ mod tests {
                 selected_index: None,
                 selected_count: 0,
                 selected_total_bytes: 0,
+                selected_items: &[],
                 selected_item: None,
                 selected_exif: None,
                 selected_note: None,
@@ -648,15 +1088,20 @@ mod tests {
                 active_copy_id: None,
                 styles: &[],
                 has_copied_recipe: false,
+                history_entries: &[],
+                history_cursor: 0,
                 viewing: false,
                 split_active: false,
                 last_scan: None,
                 progress: None,
                 grid_headers: &[],
                 visible_tiles: &[],
+                day_bands: &[],
+                grid_visible_fraction: 0.25,
                 grid_tile: 160.0,
                 grid_scroll_fraction: 0.0,
                 grid_date_range: None,
+                filmstrip_thumbs: &thumbs,
                 viewer_zoom_pct: None,
                 compare: CompareChoice::Off,
                 surround_bg: SurroundBg::Dark,
@@ -664,6 +1109,7 @@ mod tests {
                 video_playing: None,
                 video_time: None,
                 video_muted: false,
+                video_volume: 1.0,
                 log_label: None,
                 recipe: None,
                 can_undo_edit: false,
@@ -674,14 +1120,11 @@ mod tests {
                 surface: "EDR",
                 headroom: Some(2.0),
                 fps: Some(120.0),
+                cache_bytes: 0,
+                team_status: None,
                 updates_available: false,
                 app_version: "0.1.0",
-                settings: Settings {
-                    language: None,
-                    cap_60: false,
-                    animate: false,
-                    auto_check_updates: false,
-                },
+                settings: Settings::default(),
             };
 
             let mut out = Output::default();
@@ -692,6 +1135,8 @@ mod tests {
 
             // Also verify search narrowing expands matching nested child
             st.sidebar_search = "kyoto".into();
+            st.confirm_delete_album = None;
+            st.renaming_album = None;
             let mut full2 = ctx.run_ui(egui::RawInput::default(), |ui| {
                 show(ui, &mut st, &frame, &mut out);
             });

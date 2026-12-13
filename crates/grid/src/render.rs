@@ -9,7 +9,7 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 
 use crate::cache::{CLASS_PX, Cache, Class, PAGE, cells_per_page, class_for};
-use crate::layout::{Mode, Placed, Rect};
+use crate::layout::{Mode, Placed};
 use crate::loader::{Decoder, Loader, LoaderStats, Request, UploadTarget, lock};
 use crate::model::{View, ViewSlot};
 use crate::source::{SourceError, ThumbnailSource};
@@ -375,20 +375,15 @@ impl GridRenderer {
             Mode::Grid => (0.0, view.scroll),
             Mode::Strip => (view.scroll, 0.0),
         };
-        let to_px = |r: &Rect| -> [f32; 4] {
-            [((r.x - ox) as f32) * scale, ((r.y - oy) as f32) * scale, (r.w as f32) * scale, (r.h as f32) * scale]
-        };
         self.instances.clear();
         self.instances.push(solid([0.0, 0.0, viewport_px.0, viewport_px.1], colors.background, 0.0));
         let page = PAGE as f32;
         let focus = view.selection.focus();
         for p in &self.visible {
             match *p {
-                Placed::Header { rect, .. } => {
-                    let mut r = to_px(&rect);
-                    r[1] += 4.0 * scale;
-                    r[3] -= 8.0 * scale;
-                    self.instances.push(solid(r, colors.header, 4.0 * scale));
+                Placed::Header { .. } => {
+                    // Swift-parity day headers render cleanly as crisp typography directly
+                    // on the canvas in `grid_ui`, without a heavy dark pill background.
                 }
                 Placed::Tile { index, rect } => {
                     stats.visible += 1;
@@ -401,9 +396,18 @@ impl GridRenderer {
                     }
                     let aspect = best.map(|(r, _, _)| r.w as f32 / r.h.max(1) as f32).unwrap_or_else(|| item.aspect());
                     let tile = rect.w as f32;
-                    let (w, h) = if aspect >= 1.0 { (tile, tile / aspect) } else { (tile * aspect, tile) };
+                    // Reserve a clean 22 pt caption strip below each tile (matching Swift
+                    // `AssetCell`) when tiles are large enough for filenames, so captions
+                    // never cover the photograph on either landscape or portrait frames.
+                    let caption_h = if tile >= 84.0 { 22.0 } else { 0.0 };
+                    let img_h_box = (tile - caption_h).max(16.0);
+                    let (w, h) = if tile / img_h_box <= aspect {
+                        (tile, tile / aspect)
+                    } else {
+                        (img_h_box * aspect, img_h_box)
+                    };
                     let x = (rect.x - ox) as f32 + (tile - w) / 2.0;
-                    let y = (rect.y - oy) as f32 + (tile - h) / 2.0;
+                    let y = (rect.y - oy) as f32 + (img_h_box - h) / 2.0;
                     let px = [x * scale, y * scale, w * scale, h * scale];
                     match best {
                         Some((r, c, exact)) => {

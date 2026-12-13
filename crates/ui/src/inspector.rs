@@ -1,41 +1,59 @@
-//! Authentic macOS Mirume Inspector (`InspectorView.swift` parity).
+//! Authentic macOS Mirume Inspector (`InspectorPanel.swift` / `MetadataInspectorView.swift` /
+//! `MultiSelectionInspectorView.swift` / `EditPanel.swift` parity).
 //!
-//! Renders the resizable right panel with a floating bottom segmented pill bar
-//! switching between:
-//! - **Info Face**: Multi-selection batch summary or single-item header,
-//!   star rating, colour labels, reject toggle, persisted notes & tags editors,
-//!   2-column Camera & Exposure EXIF card, Virtual Copies manager, and Display
-//!   telemetry.
-//! - **Edit Face**: Pinned RGB+Luma histogram + develop action bar, followed by
-//!   either **Easy Mode** (Light / Color / Effects precision sliders) or
-//!   **Advanced Mode** (Capture One–style 5-icon tab bar, Layers & Masks with
-//!   per-layer sliders, Levels, Clarity operator & radius, Vignette & Grain,
-//!   6-hue Monochrome mixer + Toning, and Snapshots & Styles).
+//! Renders the resizable right panel with:
+//! - Top 34 pt borderless macOS header with native window drag/zoom, Export button,
+//!   and Inspector toggle button aligned at `centerY = 17 pt`.
+//! - Floating icon-only bottom segmented pills (`(i) | [pencil]` and `[sparkles] | [sliders]`)
+//!   with stable reserved layout so the Info/Edit pill never shifts horizontally under the cursor.
+//! - **Info Face**: Single-selection header with quick actions (Show in Finder, Copy Path/Filename),
+//!   star rating, reject toggle, colour labels, collapsible Notes editor, Tags with prefix
+//!   autocomplete, rich localized EXIF (Camera, Lens, Exposure, Capture Date, Dimensions + MP,
+//!   File Size, Modified Date, Folder, Orientation, Video Duration), and Virtual Copies; plus
+//!   Finder-style multi-selection summary (media kind breakdown, mixed-state rating & colour
+//!   labels, shared multi-tag editor, aggregated cameras, and Add to Album).
+//! - **Edit Face**: Multi-selection Sync banner, collapsible RGB+Luma histogram + 11-zone tonal
+//!   strip, compact develop toolbar, per-section Reset headers (`collapsible_section_reset`),
+//!   Kelvin/Tint gradient White Balance sliders, **Easy Mode** & **Advanced Mode** (5-icon tab bar,
+//!   interactive monotone cubic Tone Curve editor, full Linear/Radial/Luminance local mask
+//!   geometry & adjustment sliders, Levels, Clarity operator & radius, Vignette & Grain, 6-hue
+//!   Monochrome mixer + Toning), plus clickable Edit History, Snapshots, and Styles at the bottom
+//!   of both modes.
 
-use egui::epaint::{Mesh, Vertex};
+use std::collections::BTreeSet;
+
+use egui::epaint::{Mesh, PathShape, Vertex};
 use egui::{
-    Align, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Popup, PopupCloseBehavior, Pos2, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Align, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Popup, PopupCloseBehavior, Pos2,
+    Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
-use mirume_core::{FileMetadata, MediaKind};
+use mirume_core::{FileMetadata, MediaKind, catalog};
+use mirume_develop::params::bake_curve_lut;
 use mirume_develop::{
-    BlackAndWhite, Clarity, ClarityMode, Dehaze, EditRecipe, Exposure, Grain, HighDynamicRange, Layer,
-    LayerAdjustments, Levels, Mask, Vignette, WhiteBalance,
+    BlackAndWhite, Clarity, ClarityMode, CurvePoint, Dehaze, EditRecipe, Exposure, Grain, HighDynamicRange, Layer,
+    LayerAdjustments, Levels, Mask, ToneCurve, Vignette, WhiteBalance,
 };
 use mirume_session::Item as SessionItem;
 
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, CopyEntry, EditMode, EditTab, Frame, InspectorFace, Output, SnapshotEntry, StyleEntry, WindowUi,
+    Action, CopyEntry, CurveChannel, EditMode, EditTab, Frame, InspectorFace, Output, SnapshotEntry, StyleEntry,
+    WindowUi,
 };
-use crate::theme::{Palette, semibold};
-use crate::widgets::{self, PrecisionSliderOut};
+use crate::theme::{Palette, color_label_rgb, semibold};
+use crate::widgets::{self, PrecisionSliderOut, SliderGradient};
 
 const INSPECTOR_DEFAULT_W: f32 = 296.0;
 const INSPECTOR_MIN_W: f32 = 264.0;
 const INSPECTOR_MAX_W: f32 = 400.0;
-const FOOTER_SINGLE_ROW_H: f32 = 44.0;
-const FOOTER_STACKED_H: f32 = 76.0;
+const HEADER_HEIGHT: f32 = 34.0;
+const FOOTER_HEIGHT: f32 = 46.0;
+const PILL_HEIGHT: f32 = 28.0;
+const PILL_SEG_W: f32 = 34.0;
+const PILL_OUTER_PAD: f32 = 3.0;
+const PILL_SEG_GAP: f32 = 2.0;
+const PILL_PAIR_GAP: f32 = 8.0;
+const COLOR_LABELS: [&str; 6] = ["red", "orange", "yellow", "green", "blue", "purple"];
 
 #[derive(Default)]
 struct EditDelta {
@@ -73,84 +91,220 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
             // Crisp 1 px left hairline matching macOS split view divider.
             ui.painter().vline(panel_rect.min.x + 0.5, panel_rect.y_range(), Stroke::new(1.0, p.hairline));
 
-            let info_lbl = f.tr.t("inspector-tab-info");
-            let edit_lbl = f.tr.t("inspector-tab-edit");
-            let easy_lbl = f.tr.t("inspector-mode-easy");
-            let adv_lbl = f.tr.t("inspector-mode-advanced");
-
-            let primary_w = estimate_mode_pill_width(ui, &[info_lbl.as_str(), edit_lbl.as_str()]);
-            let secondary_w = estimate_mode_pill_width(ui, &[easy_lbl.as_str(), adv_lbl.as_str()]);
-            let stacked_footer = st.inspector_face == InspectorFace::Edit
-                && (primary_w + 6.0 + secondary_w) > (panel_rect.width() - 12.0);
-            let footer_h = if stacked_footer { FOOTER_STACKED_H } else { FOOTER_SINGLE_ROW_H };
-            let scroll_bottom_pad = footer_h + 10.0;
-
-            let content_rect = Rect::from_min_max(
+            // Top 34 pt borderless macOS header inside Inspector.
+            let header_rect = Rect::from_min_max(
                 Pos2::new(panel_rect.min.x + 1.0, panel_rect.min.y),
+                Pos2::new(panel_rect.max.x, (panel_rect.min.y + HEADER_HEIGHT).min(panel_rect.max.y)),
+            );
+            show_inspector_header(ui, header_rect, st, f, out);
+
+            let scroll_bottom_pad = FOOTER_HEIGHT + 12.0;
+            let content_rect = Rect::from_min_max(
+                Pos2::new(panel_rect.min.x + 1.0, header_rect.max.y),
                 panel_rect.max,
             );
 
             ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
                 egui::Frame::NONE
-                    .inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 0 })
+                    .inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 0 })
                     .show(ui, |ui| match st.inspector_face {
                         InspectorFace::Info => show_info_face(ui, st, f, out, scroll_bottom_pad),
                         InspectorFace::Edit => show_edit_face(ui, st, f, out, scroll_bottom_pad),
                     });
             });
 
-            // Floating Foot Pill Bar pinned at the bottom of the inspector column.
-            show_footer_pills(
-                ui,
-                p,
-                panel_rect,
-                footer_h,
-                stacked_footer,
-                st,
-                (&info_lbl, &edit_lbl),
-                (&easy_lbl, &adv_lbl),
-                primary_w,
-                secondary_w,
+            // Soft scroll-edge pocket fade behind the floating bottom pills (matches macOS Liquid Glass pocket).
+            let fade_h = FOOTER_HEIGHT + 16.0;
+            let fade_rect = Rect::from_min_max(
+                Pos2::new(panel_rect.min.x + 1.0, (panel_rect.max.y - fade_h).max(header_rect.max.y)),
+                panel_rect.max,
             );
+            let mut mesh = egui::Mesh::default();
+            let top_col = Color32::from_rgba_unmultiplied(p.sidebar.r(), p.sidebar.g(), p.sidebar.b(), 0);
+            let bot_col = Color32::from_rgba_unmultiplied(p.sidebar.r(), p.sidebar.g(), p.sidebar.b(), 238);
+            let idx = mesh.vertices.len() as u32;
+            mesh.colored_vertex(fade_rect.left_top(), top_col);
+            mesh.colored_vertex(fade_rect.right_top(), top_col);
+            mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
+            mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
+            mesh.add_triangle(idx, idx + 1, idx + 2);
+            mesh.add_triangle(idx, idx + 2, idx + 3);
+            ui.painter().add(egui::Shape::mesh(mesh));
+
+            // Floating icon-only segmented pills pinned at the bottom of the inspector.
+            show_footer_pills(ui, p, panel_rect, st, f);
         });
 }
 
 // ============================================================================
-// Floating Foot Pill Bar
+// Top 34 pt Borderless Header
 // ============================================================================
 
-fn estimate_mode_pill_width(ui: &Ui, labels: &[&str]) -> f32 {
-    if labels.is_empty() {
-        return 0.0;
+fn show_inspector_header(ui: &mut Ui, header_rect: Rect, st: &WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let p = f.palette;
+    // Empty area acts as native window drag & double-click zoom (interacted first so buttons sit on top).
+    let bg = ui.interact(header_rect, ui.make_persistent_id("inspector-header-drag"), Sense::click_and_drag());
+    if bg.drag_started() {
+        out.actions.push(Action::StartWindowDrag);
     }
-    let font = FontId::new(12.0, semibold());
-    let mut sum = 6.0 + 2.0 * (labels.len().saturating_sub(1) as f32);
-    for &lbl in labels {
-        if lbl.is_empty() {
-            sum += 34.0;
-        } else {
-            let galley = ui.painter().layout_no_wrap(lbl.to_owned(), font.clone(), Color32::WHITE);
-            sum += 9.0 + 13.0 + 5.0 + galley.size().x + 10.0;
-        }
+    if bg.double_clicked() {
+        out.actions.push(Action::ZoomWindow);
     }
-    sum
+
+    let trailing_rect = Rect::from_min_max(
+        Pos2::new(header_rect.min.x + 8.0, header_rect.min.y),
+        Pos2::new((header_rect.max.x - 8.0).max(header_rect.min.x + 8.0), header_rect.max.y),
+    );
+    let has_selection = f.selected_item.is_some() || f.selected_count > 0;
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(trailing_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if widgets::chrome_icon_button(ui, p, Icon::Inspector, st.inspector, &f.tr.t("toolbar-inspector-tip"))
+                .clicked()
+            {
+                out.actions.push(Action::Command(catalog::VIEW_TOGGLE_INSPECTOR, Vec::new()));
+            }
+            if has_selection
+                && widgets::chrome_icon_button(
+                    ui,
+                    p,
+                    Icon::Export,
+                    false,
+                    &f.tr.t("cmd-develop-export-sheet"),
+                )
+                .clicked()
+            {
+                out.actions.push(Action::Command(catalog::DEVELOP_EXPORT_SHEET, Vec::new()));
+            }
+        },
+    );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_footer_pills(
+// ============================================================================
+// Floating Icon-Only Bottom Segmented Pills (Zero Jump!)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+enum PillGlyph {
+    Icon(Icon),
+    Pencil,
+}
+
+fn paint_pill_glyph(painter: &egui::Painter, rect: Rect, glyph: PillGlyph, color: Color32) {
+    match glyph {
+        PillGlyph::Icon(ic) => icons::paint(painter, rect, ic, color),
+        PillGlyph::Pencil => paint_pencil_glyph(painter, rect, color),
+    }
+}
+
+/// Crisp SF Symbols–style diagonal pencil glyph matching Swift's `"pencil"` icon.
+fn paint_pencil_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    if s <= 0.5 {
+        return;
+    }
+    let sq = Rect::from_center_size(rect.center(), Vec2::splat(s));
+    let sw = (s * 0.095).clamp(1.25, 1.65);
+    let pt = |u: f32, v: f32| Pos2::new(sq.min.x + u * s, sq.min.y + v * s);
+    let stroke = Stroke::new(sw, color);
+    let thin = Stroke::new((sw * 0.85).max(1.0), color);
+
+    // Pencil body + tip closed outline
+    let body = vec![
+        pt(0.68, 0.14),
+        pt(0.86, 0.32),
+        pt(0.36, 0.82),
+        pt(0.15, 0.85),
+        pt(0.18, 0.64),
+    ];
+    painter.add(Shape::Path(PathShape::closed_line(body, stroke)));
+    // Cap separator near eraser end
+    painter.line_segment([pt(0.58, 0.24), pt(0.76, 0.42)], thin);
+    // Tip collar near nib
+    painter.line_segment([pt(0.20, 0.62), pt(0.38, 0.80)], thin);
+}
+
+fn single_icon_pill_width(count: usize) -> f32 {
+    PILL_OUTER_PAD * 2.0
+        + PILL_SEG_W * (count as f32)
+        + PILL_SEG_GAP * (count.saturating_sub(1) as f32)
+}
+
+fn icon_mode_pill<T: Copy + PartialEq>(
     ui: &mut Ui,
     p: &Palette,
-    panel_rect: Rect,
-    footer_h: f32,
-    stacked: bool,
-    st: &mut WindowUi,
-    face_labels: (&str, &str),
-    mode_labels: (&str, &str),
-    primary_w: f32,
-    secondary_w: f32,
-) {
+    id_salt: &str,
+    current: &mut T,
+    items: &[(T, PillGlyph, String)],
+) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    let seg_h = PILL_HEIGHT - PILL_OUTER_PAD * 2.0;
+    let total_w = single_icon_pill_width(items.len());
+    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, PILL_HEIGHT), Sense::hover());
+    let outer_id = ui.make_persistent_id(id_salt);
+    let outer_radius = CornerRadius::same((PILL_HEIGHT * 0.5).round() as u8);
+
+    if ui.is_rect_visible(outer_rect) {
+        // Subtle floating shadow under capsule
+        let shadow_rect = outer_rect.translate(Vec2::new(0.0, 1.5));
+        ui.painter().rect_filled(
+            shadow_rect,
+            outer_radius,
+            Color32::from_black_alpha(if p.dark { 72 } else { 28 }),
+        );
+        ui.painter().rect_filled(outer_rect, outer_radius, p.pill_bg);
+        ui.painter()
+            .rect_stroke(outer_rect, outer_radius, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+    }
+
+    let mut changed = false;
+    let mut x = outer_rect.left() + PILL_OUTER_PAD;
+    let seg_radius = CornerRadius::same((seg_h * 0.5).round() as u8);
+    let icon_size = 13.5;
+
+    for (idx, (val, glyph, tip)) in items.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(Pos2::new(x, outer_rect.top() + PILL_OUTER_PAD), Vec2::new(PILL_SEG_W, seg_h));
+        let mut resp = ui.interact(seg_rect, outer_id.with(idx), Sense::click());
+        if !tip.is_empty() {
+            resp = resp.on_hover_text(tip);
+        }
+        let is_selected = *current == *val;
+        let hovered = resp.hovered();
+
+        if resp.clicked() && !is_selected {
+            *current = *val;
+            changed = true;
+        }
+
+        if ui.is_rect_visible(seg_rect) {
+            if is_selected {
+                ui.painter().rect_filled(seg_rect, seg_radius, p.pill_active);
+                let rim = if p.dark { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(18) };
+                ui.painter()
+                    .rect_stroke(seg_rect, seg_radius, Stroke::new(1.0, rim), StrokeKind::Inside);
+            } else if hovered {
+                ui.painter().rect_filled(seg_rect, seg_radius, p.hover);
+            }
+
+            let fg = if is_selected || hovered { p.text } else { p.secondary };
+            let icon_rect = Rect::from_center_size(seg_rect.center(), Vec2::splat(icon_size));
+            paint_pill_glyph(ui.painter(), icon_rect, *glyph, fg);
+        }
+        x += PILL_SEG_W + PILL_SEG_GAP;
+    }
+
+    changed
+}
+
+fn show_footer_pills(ui: &mut Ui, p: &Palette, panel_rect: Rect, st: &mut WindowUi, f: &Frame<'_>) {
     let footer_rect = Rect::from_min_max(
-        Pos2::new(panel_rect.min.x + 1.0, (panel_rect.max.y - footer_h).max(panel_rect.min.y)),
+        Pos2::new(panel_rect.min.x + 1.0, (panel_rect.max.y - FOOTER_HEIGHT).max(panel_rect.min.y)),
         panel_rect.max,
     );
 
@@ -160,50 +314,34 @@ fn show_footer_pills(
     // Prevent clicks on empty footer space from falling through to scrolled controls beneath.
     let _ = ui.interact(footer_rect, ui.make_persistent_id("inspector-footer-blocker"), Sense::click());
 
-    let pill_h = 28.0;
+    let pill_w = single_icon_pill_width(2);
+    let pair_w = pill_w * 2.0 + PILL_PAIR_GAP;
+    let bottom_margin = 10.0;
+    let pill_top = (footer_rect.max.y - bottom_margin - PILL_HEIGHT).max(footer_rect.min.y + 4.0);
+    let pair_left = footer_rect.center().x - pair_w * 0.5;
+
+    let left_rect = Rect::from_min_size(Pos2::new(pair_left, pill_top), Vec2::new(pill_w, PILL_HEIGHT));
+    let right_rect =
+        Rect::from_min_size(Pos2::new(pair_left + pill_w + PILL_PAIR_GAP, pill_top), Vec2::new(pill_w, PILL_HEIGHT));
+
     let face_items = [
-        (InspectorFace::Info, Icon::Info, face_labels.0),
-        (InspectorFace::Edit, Icon::Sliders, face_labels.1),
+        (InspectorFace::Info, PillGlyph::Icon(Icon::Info), f.tr.t("inspector-tab-info")),
+        (InspectorFace::Edit, PillGlyph::Pencil, f.tr.t("inspector-tab-edit")),
     ];
     let mode_items = [
-        (EditMode::Easy, Icon::Sparkles, mode_labels.0),
-        (EditMode::Advanced, Icon::Wrench, mode_labels.1),
+        (EditMode::Easy, PillGlyph::Icon(Icon::Sparkles), f.tr.t("inspector-mode-easy")),
+        (EditMode::Advanced, PillGlyph::Icon(Icon::Sliders), f.tr.t("inspector-mode-advanced")),
     ];
 
-    if st.inspector_face == InspectorFace::Edit && stacked {
-        let top_y = footer_rect.top() + 8.0;
-        let row1 = Rect::from_min_size(
-            Pos2::new(footer_rect.center().x - secondary_w * 0.5, top_y),
-            Vec2::new(secondary_w, pill_h),
-        );
-        let row2 = Rect::from_min_size(
-            Pos2::new(footer_rect.center().x - primary_w * 0.5, top_y + pill_h + 6.0),
-            Vec2::new(primary_w, pill_h),
-        );
-        ui.scope_builder(UiBuilder::new().max_rect(row1), |ui| {
-            widgets::mode_pill(ui, p, &mut st.edit_mode, &mode_items);
-        });
-        ui.scope_builder(UiBuilder::new().max_rect(row2), |ui| {
-            widgets::mode_pill(ui, p, &mut st.inspector_face, &face_items);
-        });
-    } else if st.inspector_face == InspectorFace::Edit {
-        let gap = 6.0;
-        let total_w = primary_w + gap + secondary_w;
-        let row_rect = Rect::from_center_size(footer_rect.center(), Vec2::new(total_w, pill_h));
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(row_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                widgets::mode_pill(ui, p, &mut st.inspector_face, &face_items);
-                widgets::mode_pill(ui, p, &mut st.edit_mode, &mode_items);
-            },
-        );
-    } else {
-        let row_rect = Rect::from_center_size(footer_rect.center(), Vec2::new(primary_w, pill_h));
-        ui.scope_builder(UiBuilder::new().max_rect(row_rect), |ui| {
-            widgets::mode_pill(ui, p, &mut st.inspector_face, &face_items);
+    // Left pill always stays at the exact same horizontal slot (zero jump when toggling Info <-> Edit).
+    ui.scope_builder(UiBuilder::new().max_rect(left_rect), |ui| {
+        icon_mode_pill(ui, p, "inspector-face-pill", &mut st.inspector_face, &face_items);
+    });
+
+    // Right pill appears in the reserved slot only when on the Edit face.
+    if st.inspector_face == InspectorFace::Edit {
+        ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
+            icon_mode_pill(ui, p, "inspector-edit-mode-pill", &mut st.edit_mode, &mode_items);
         });
     }
 }
@@ -223,7 +361,7 @@ fn paint_footer_fade(painter: &egui::Painter, rect: Rect, base: Color32) {
     mesh.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom()), uv, color: solid });
     mesh.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom()), uv, color: solid });
     mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4]);
-    painter.add(egui::Shape::mesh(mesh));
+    painter.add(Shape::mesh(mesh));
 }
 
 // ============================================================================
@@ -232,59 +370,237 @@ fn paint_footer_fade(painter: &egui::Painter, rect: Rect, base: Color32) {
 
 fn show_info_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, bottom_pad: f32) {
     let p = f.palette;
+    if f.selected_count <= 1 && f.selected_item.is_none() {
+        show_empty_state(ui, p, Icon::Info, &f.tr.t("inspector-no-selection"), bottom_pad);
+        return;
+    }
+
     egui::ScrollArea::vertical()
         .id_salt("inspector-info-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             if f.selected_count > 1 {
-                show_multi_selection_summary(ui, f, out);
-                ui.add_space(6.0);
-                show_display_section(ui, f);
+                show_multi_selection_summary(ui, st, f, out);
             } else if let Some(item) = f.selected_item {
                 show_single_item_info(ui, st, f, item, out);
-            } else {
-                show_empty_placeholder(ui, p, Icon::Info, &f.tr.t("inspector-tab-info"), "No item selected");
-                ui.add_space(12.0);
-                show_display_section(ui, f);
             }
             ui.add_space(bottom_pad);
         });
 }
 
-fn show_multi_selection_summary(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
-    let p = f.palette;
+// ---- Multi-Selection Info --------------------------------------------------------
 
-    // Headline + formatted total size
+struct MultiSelectionStats {
+    raw_count: usize,
+    photo_count: usize,
+    video_count: usize,
+    sidecar_count: usize,
+    rated_count: usize,
+    min_stars: Option<u8>,
+    max_stars: Option<u8>,
+    uniform_stars: Option<u8>,
+    rejected_count: usize,
+    all_binned: bool,
+    any_binned: bool,
+    uniform_label: Option<Option<String>>,
+    present_labels: BTreeSet<String>,
+    cameras: Vec<String>,
+    folders: Vec<String>,
+}
+
+fn summarize_multi_selection(items: &[SessionItem], fallback_item: Option<&SessionItem>) -> MultiSelectionStats {
+    let slice: &[SessionItem] = if !items.is_empty() {
+        items
+    } else if let Some(it) = fallback_item {
+        std::slice::from_ref(it)
+    } else {
+        &[]
+    };
+
+    let mut raw_count = 0usize;
+    let mut photo_count = 0usize;
+    let mut video_count = 0usize;
+    let mut sidecar_count = 0usize;
+
+    let mut rated_count = 0usize;
+    let mut min_stars: Option<u8> = None;
+    let mut max_stars: Option<u8> = None;
+    let mut first_rating: Option<u8> = None;
+    let mut all_same_rating = !slice.is_empty();
+
+    let mut rejected_count = 0usize;
+    let mut binned_count = 0usize;
+
+    let mut first_label: Option<Option<String>> = None;
+    let mut all_same_label = !slice.is_empty();
+    let mut present_labels = BTreeSet::new();
+
+    let mut cameras = Vec::new();
+    let mut camera_seen = BTreeSet::new();
+    let mut folders = Vec::new();
+    let mut folder_seen = BTreeSet::new();
+
+    for (idx, it) in slice.iter().enumerate() {
+        match it.kind {
+            MediaKind::Raw => raw_count += 1,
+            MediaKind::Image => photo_count += 1,
+            MediaKind::Video => video_count += 1,
+            MediaKind::Sidecar => sidecar_count += 1,
+        }
+
+        let stars = it.rating.unwrap_or(0);
+        if stars > 0 {
+            rated_count += 1;
+            min_stars = Some(min_stars.map_or(stars, |m| m.min(stars)));
+            max_stars = Some(max_stars.map_or(stars, |m| m.max(stars)));
+        }
+        if idx == 0 {
+            first_rating = Some(stars);
+        } else if first_rating != Some(stars) {
+            all_same_rating = false;
+        }
+
+        if it.is_rejected {
+            rejected_count += 1;
+        }
+        if it.is_binned {
+            binned_count += 1;
+        }
+
+        let norm_lbl = it.label.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        if let Some(ref l) = norm_lbl {
+            present_labels.insert(l.clone());
+        }
+        if idx == 0 {
+            first_label = Some(norm_lbl);
+        } else if first_label.as_ref() != Some(&norm_lbl) {
+            all_same_label = false;
+        }
+
+        if let Some(cam) = format_camera(it.camera_make.as_deref(), it.camera_model.as_deref()) {
+            let key = cam.to_ascii_lowercase();
+            if camera_seen.insert(key) {
+                cameras.push(cam);
+            }
+        }
+
+        if let Some(folder) = parent_folder_name(&it.path) {
+            let key = folder.to_ascii_lowercase();
+            if folder_seen.insert(key) {
+                folders.push(folder);
+            }
+        }
+    }
+
+    let uniform_stars = if all_same_rating { first_rating } else { None };
+    let uniform_label = if all_same_label { first_label } else { None };
+
+    MultiSelectionStats {
+        raw_count,
+        photo_count,
+        video_count,
+        sidecar_count,
+        rated_count,
+        min_stars,
+        max_stars,
+        uniform_stars,
+        rejected_count,
+        all_binned: !slice.is_empty() && binned_count == slice.len(),
+        any_binned: binned_count > 0,
+        uniform_label,
+        present_labels,
+        cameras,
+        folders,
+    }
+}
+
+fn format_kind_breakdown(tr: &crate::i18n::Tr, stats: &MultiSelectionStats, total_bytes: u64) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if stats.raw_count > 0 {
+        parts.push(format!("{} {}", stats.raw_count, tr.t("kind-raw")));
+    }
+    if stats.photo_count > 0 {
+        let lbl = if stats.photo_count == 1 {
+            tr.t("kind-image")
+        } else {
+            tr.t("filter-type-photos")
+        };
+        parts.push(format!("{} {lbl}", stats.photo_count));
+    }
+    if stats.video_count > 0 {
+        parts.push(format!("{} {}", stats.video_count, tr.t("kind-video")));
+    }
+    if stats.sidecar_count > 0 {
+        parts.push(format!("{} {}", stats.sidecar_count, tr.t("kind-sidecar")));
+    }
+    let size_text = crate::chrome::format_size(total_bytes);
+    if parts.is_empty() {
+        size_text
+    } else {
+        format!("{} · {size_text}", parts.join(", "))
+    }
+}
+
+fn format_mixed_rating_summary(tr: &crate::i18n::Tr, stats: &MultiSelectionStats) -> Option<String> {
+    let mut parts = Vec::with_capacity(2);
+    if stats.uniform_stars.is_none()
+        && let (Some(lo), Some(hi)) = (stats.min_stars, stats.max_stars)
+    {
+        let stars = if lo == hi { format!("{lo}★") } else { format!("{lo}–{hi}★") };
+        parts.push(format!("{stars} ({})", stats.rated_count));
+    }
+    if stats.rejected_count > 0 {
+        parts.push(format!("{} {}", stats.rejected_count, tr.t("inspector-rejected")));
+    }
+    if parts.is_empty() { None } else { Some(parts.join(" · ")) }
+}
+
+fn show_multi_selection_summary(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let p = f.palette;
+    let stats = summarize_multi_selection(f.selected_items, f.selected_item);
+
+    // Headline + Media kind breakdown & total size
     ui.add_space(2.0);
     ui.label(
         RichText::new(f.tr.count("inspector-multi-selected", f.selected_count))
             .font(FontId::new(14.0, semibold()))
             .color(p.text),
     );
-    ui.label(
-        RichText::new(crate::chrome::format_size(f.selected_total_bytes))
-            .font(FontId::new(12.0, FontFamily::Monospace))
-            .color(p.secondary),
+    ui.add(
+        egui::Label::new(
+            RichText::new(format_kind_breakdown(f.tr, &stats, f.selected_total_bytes))
+                .size(11.5)
+                .color(p.secondary),
+        )
+        .wrap(),
     );
 
     ui.add_space(10.0);
 
-    // Batch Rating
+    // Mixed-state Rating summary + interactive star bar
     ui.label(RichText::new(f.tr.t("inspector-rating")).size(11.5).color(p.secondary));
     ui.add_space(2.0);
-    let current_rating = f.selected_item.and_then(|it| it.rating).unwrap_or(0);
-    if let Some(new_rating) = widgets::star_rating_bar(ui, p, current_rating, 15.0) {
+    let shown_rating = stats.uniform_stars.unwrap_or(0);
+    if let Some(new_rating) = widgets::star_rating_bar(ui, p, shown_rating, 15.0) {
         out.actions.push(Action::SetRating(new_rating));
+    }
+    if let Some(summary) = format_mixed_rating_summary(f.tr, &stats) {
+        ui.add_space(2.0);
+        ui.label(RichText::new(summary).size(11.0).color(p.tertiary));
     }
 
     ui.add_space(8.0);
 
-    // Batch Color Label
+    // Mixed-state Color Label picker (dot ring if mixed)
     ui.label(RichText::new(f.tr.t("inspector-label")).size(11.5).color(p.secondary));
     ui.add_space(2.0);
-    let current_label = f.selected_item.and_then(|it| it.label.as_deref());
-    if let Some(lbl) = widgets::color_label_picker(ui, p, current_label) {
+    if let Some(lbl) = multi_color_label_picker(
+        ui,
+        p,
+        stats.uniform_label.as_ref().map(|opt| opt.as_deref()),
+        &stats.present_labels,
+    ) {
         out.actions.push(Action::SetColorLabel(lbl.map(str::to_owned)));
     }
 
@@ -293,22 +609,54 @@ fn show_multi_selection_summary(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
     // Batch Reject & Batch Bin
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-        let any_rejected = f.selected_item.is_some_and(|it| it.is_rejected);
+        let any_rejected = stats.rejected_count > 0;
         if danger_pill_button(ui, p, Icon::Reject, &f.tr.t("ctx-reject"), any_rejected).clicked() {
             out.actions.push(Action::ToggleReject);
         }
-        let any_binned = f.selected_item.is_some_and(|it| it.is_binned);
-        let bin_lbl = if any_binned {
+        let bin_lbl = if stats.all_binned {
             f.tr.t("ctx-restore-from-bin")
         } else {
             f.tr.t("ctx-move-to-bin")
         };
-        if danger_pill_button(ui, p, Icon::Trash, &bin_lbl, any_binned).clicked() {
+        if danger_pill_button(ui, p, Icon::Trash, &bin_lbl, stats.any_binned).clicked() {
             out.actions.push(Action::ToggleBin);
         }
     });
 
     ui.add_space(8.0);
+
+    // Shared Multi-Tag editor
+    show_tags_section(ui, st, f, out);
+
+    // Aggregated Camera, Lens & Folder summary
+    let shared_lens = f
+        .selected_exif
+        .and_then(|e| e.lens_model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !stats.cameras.is_empty() || shared_lens.is_some() || !stats.folders.is_empty() {
+        widgets::collapsible_section(ui, p, "inspector-multi-exif-sec", &f.tr.t("inspector-exif"), true, None, |ui| {
+            egui::Grid::new("inspector-multi-exif-grid")
+                .num_columns(2)
+                .spacing([10.0, 4.0])
+                .min_col_width(64.0)
+                .show(ui, |ui| {
+                    if !stats.cameras.is_empty() {
+                        let val = stats.cameras.join(", ");
+                        exif_row(ui, p, &f.tr.t("inspector-camera"), &val, false);
+                    }
+                    if let Some(lens) = shared_lens {
+                        exif_row(ui, p, &f.tr.t("inspector-lens"), lens, false);
+                    }
+                    if !stats.folders.is_empty() {
+                        let val = stats.folders.join(", ");
+                        exif_row(ui, p, &f.tr.t("inspector-folder"), &val, false);
+                    }
+                });
+        });
+    }
+
+    ui.add_space(6.0);
 
     // Add to Album picker
     let add_album_btn =
@@ -319,7 +667,7 @@ fn show_multi_selection_summary(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
         .show(|ui| {
             ui.set_min_width(168.0);
             if f.sidebar_data.albums.is_empty() {
-                ui.label(RichText::new("No albums yet").size(12.0).color(p.tertiary));
+                ui.label(RichText::new(f.tr.t("filter-no-albums")).size(12.0).color(p.tertiary));
             } else {
                 for album in &f.sidebar_data.albums {
                     let row_lbl = format!("{} ({})", album.name, album.count);
@@ -332,6 +680,73 @@ fn show_multi_selection_summary(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
         });
 }
 
+/// Color label picker supporting mixed multi-selection states:
+/// - Uniform active label: filled dot + outer ring + white check.
+/// - Mixed present label (on some items): filled dot + crisp outer ring (no check).
+fn multi_color_label_picker(
+    ui: &mut Ui,
+    p: &Palette,
+    uniform: Option<Option<&str>>,
+    present: &BTreeSet<String>,
+) -> Option<Option<&'static str>> {
+    let dot_d = 13.0;
+    let cell = 20.0;
+    let gap = 3.0;
+    let total_w = cell * (COLOR_LABELS.len() as f32) + gap * ((COLOR_LABELS.len() - 1) as f32);
+    let (outer_rect, outer_resp) = ui.allocate_exact_size(Vec2::new(total_w, cell), Sense::hover());
+
+    let mut result = None;
+
+    for (i, &name) in COLOR_LABELS.iter().enumerate() {
+        let x = outer_rect.left() + (i as f32) * (cell + gap);
+        let cell_rect = Rect::from_min_size(Pos2::new(x, outer_rect.top()), Vec2::splat(cell));
+        let resp = ui.interact(cell_rect, outer_resp.id.with(("multi_color_label", i)), Sense::click());
+
+        let is_uniform_active = uniform.flatten().is_some_and(|c| c.eq_ignore_ascii_case(name));
+        let is_mixed_present = uniform.is_none() && present.contains(name);
+
+        if resp.clicked() {
+            result = Some(if is_uniform_active { None } else { Some(name) });
+        }
+
+        if ui.is_rect_visible(cell_rect) {
+            let fill = color_label_rgb(name).unwrap_or(p.accent);
+            let hovered = resp.hovered();
+            let radius = if hovered { dot_d * 0.5 + 0.7 } else { dot_d * 0.5 };
+            let center = cell_rect.center();
+
+            if is_uniform_active {
+                ui.painter().circle_stroke(center, radius + 2.3, Stroke::new(1.5, fill));
+            } else if is_mixed_present {
+                ui.painter()
+                    .circle_stroke(center, radius + 2.3, Stroke::new(1.4, fill.gamma_multiply(0.85)));
+            } else if hovered {
+                ui.painter().circle_stroke(center, radius + 2.0, Stroke::new(1.0, p.pill_stroke));
+            }
+            ui.painter().circle_filled(center, radius, fill);
+            ui.painter().circle_stroke(
+                center,
+                radius,
+                Stroke::new(0.8, Color32::from_black_alpha(if p.dark { 75 } else { 45 })),
+            );
+            if is_uniform_active {
+                let ck_rect = Rect::from_center_size(center, Vec2::splat(8.0));
+                icons::paint(ui.painter(), ck_rect, Icon::Check, Color32::WHITE);
+            } else if is_mixed_present {
+                // Subtle horizontal mixed dash inside dot
+                ui.painter().line_segment(
+                    [Pos2::new(center.x - 3.0, center.y), Pos2::new(center.x + 3.0, center.y)],
+                    Stroke::new(1.4, Color32::WHITE),
+                );
+            }
+        }
+    }
+
+    result
+}
+
+// ---- Single-Item Info ------------------------------------------------------------
+
 fn show_single_item_info(
     ui: &mut Ui,
     st: &mut WindowUi,
@@ -341,55 +756,96 @@ fn show_single_item_info(
 ) {
     let p = f.palette;
 
-    // ── Header ───────────────────────────────────────────────────────────────
+    // ── Filename + Quick Actions (Show in Finder & Copy Path/Filename) ───────
     let filename = item
         .path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| item.rel_path.clone());
-    ui.add(
+    let full_path = item.path.to_string_lossy().into_owned();
+
+    let name_resp = ui.add(
         egui::Label::new(
-            RichText::new(filename)
+            RichText::new(&filename)
                 .font(FontId::new(14.0, semibold()))
                 .color(p.text),
         )
-        .wrap(),
+        .wrap()
+        .sense(Sense::click()),
     );
-
-    ui.add_space(3.0);
-
-    // Kind badge + optional Virtual Copy badge + Rejected/Bin pills
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-        inline_badge(ui, &kind_label(f.tr, item.kind), None, p.surface_elevated, p.secondary, p.hairline);
-
-        if let Some(copy_id) = f.active_copy_id {
-            let copy_lbl = f
-                .selected_copies
-                .iter()
-                .find(|c| c.id == copy_id)
-                .map(|c| format!("{} {}", f.tr.t("inspector-virtual-copy"), c.number))
-                .unwrap_or_else(|| f.tr.t("inspector-virtual-copy"));
-            inline_badge(
-                ui,
-                &copy_lbl,
-                Some(Icon::VirtualCopy),
-                p.accent.gamma_multiply(if p.dark { 0.22 } else { 0.14 }),
-                p.accent,
-                p.accent.gamma_multiply(0.45),
-            );
+    name_resp.context_menu(|ui| {
+        let copy_name_lbl = format!("{} ({})", f.tr.t("cmd-edit-copy"), f.tr.t("column-name"));
+        if ui.button(copy_name_lbl).clicked() {
+            out.actions.push(Action::CopyText(filename.clone()));
+            ui.close();
         }
-
-        if item.is_rejected {
-            inline_badge(
-                ui,
-                &f.tr.t("inspector-rejected"),
-                None,
-                p.danger.gamma_multiply(if p.dark { 0.24 } else { 0.14 }),
-                p.danger,
-                p.danger.gamma_multiply(0.45),
-            );
+        if ui.button(f.tr.t("inspector-copy-path")).clicked() {
+            out.actions.push(Action::CopyText(full_path.clone()));
+            ui.close();
         }
+        if ui.button(f.tr.t("inspector-show-in-finder")).clicked() {
+            out.actions.push(Action::Reveal(item.path.clone()));
+            ui.close();
+        }
+    });
+
+    ui.add_space(4.0);
+
+    // Kind badge + optional Virtual Copy / Rejected / Binned pills + right-aligned quick actions
+    ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            inline_badge(ui, &kind_label(f.tr, item.kind), None, p.surface_elevated, p.secondary, p.hairline);
+
+            if let Some(copy_id) = f.active_copy_id {
+                let copy_lbl = f
+                    .selected_copies
+                    .iter()
+                    .find(|c| c.id == copy_id)
+                    .map(|c| format!("{} {}", f.tr.t("inspector-virtual-copy"), c.number))
+                    .unwrap_or_else(|| f.tr.t("inspector-virtual-copy"));
+                inline_badge(
+                    ui,
+                    &copy_lbl,
+                    Some(Icon::VirtualCopy),
+                    p.accent.gamma_multiply(if p.dark { 0.22 } else { 0.14 }),
+                    p.accent,
+                    p.accent.gamma_multiply(0.45),
+                );
+            }
+
+            if item.is_rejected {
+                inline_badge(
+                    ui,
+                    &f.tr.t("inspector-rejected"),
+                    None,
+                    p.danger.gamma_multiply(if p.dark { 0.24 } else { 0.14 }),
+                    p.danger,
+                    p.danger.gamma_multiply(0.45),
+                );
+            }
+
+            if item.is_binned {
+                inline_badge(
+                    ui,
+                    &f.tr.t("sidebar-bin"),
+                    Some(Icon::Trash),
+                    p.warning.gamma_multiply(if p.dark { 0.22 } else { 0.14 }),
+                    p.warning,
+                    p.warning.gamma_multiply(0.45),
+                );
+            }
+        });
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if compact_icon_button(ui, p, Icon::Copy, false, &f.tr.t("inspector-copy-path")).clicked() {
+                out.actions.push(Action::CopyText(full_path));
+            }
+            if compact_icon_button(ui, p, Icon::Folder, false, &f.tr.t("inspector-show-in-finder")).clicked() {
+                out.actions.push(Action::Reveal(item.path.clone()));
+            }
+        });
     });
 
     ui.add_space(8.0);
@@ -416,20 +872,17 @@ fn show_single_item_info(
 
     ui.add_space(8.0);
 
-    // ── Persisted Notes Editor ───────────────────────────────────────────────
+    // ── Collapsible Notes (Swift NoteEditor feel) ────────────────────────────
     show_notes_section(ui, st, f, item, out);
 
-    // ── Persisted Tags Editor ────────────────────────────────────────────────
+    // ── Tags with Autocomplete ───────────────────────────────────────────────
     show_tags_section(ui, st, f, out);
 
-    // ── Camera & Exposure EXIF Card ──────────────────────────────────────────
+    // ── Rich Localized EXIF ──────────────────────────────────────────────────
     show_exif_section(ui, f, item);
 
     // ── Virtual Copies ───────────────────────────────────────────────────────
     show_virtual_copies_section(ui, f, out);
-
-    // ── Display (collapsed by default) ───────────────────────────────────────
-    show_display_section(ui, f);
 }
 
 fn show_notes_section(
@@ -443,16 +896,27 @@ fn show_notes_section(
     if st.notes_item_key != Some(item.key) {
         st.notes_item_key = Some(item.key);
         st.notes_draft = f.selected_note.unwrap_or("").to_owned();
+        st.notes_expanded = !st.notes_draft.is_empty();
     }
 
     let persisted = f.selected_note.unwrap_or("");
     let dirty = st.notes_draft != persisted;
-    let badge = if dirty { Some("•") } else { None };
 
+    // Swift NoteEditor feel: when empty & collapsed, show a sleek compact "+ Add Note" button.
+    if st.notes_draft.is_empty() && !st.notes_expanded {
+        ui.add_space(2.0);
+        if compact_action_button(ui, p, Some(Icon::Plus), &f.tr.t("inspector-add-note"), false).clicked() {
+            st.notes_expanded = true;
+        }
+        ui.add_space(6.0);
+        return;
+    }
+
+    let badge = if dirty { Some("•") } else { None };
     widgets::collapsible_section(ui, p, "inspector-notes-sec", &f.tr.t("inspector-notes"), true, badge, |ui| {
         let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
-        let bg_idx = ui.painter().add(egui::Shape::Noop);
-        let stroke_idx = ui.painter().add(egui::Shape::Noop);
+        let bg_idx = ui.painter().add(Shape::Noop);
+        let stroke_idx = ui.painter().add(Shape::Noop);
 
         let frame_out = egui::Frame::NONE
             .inner_margin(Margin::same(6))
@@ -476,19 +940,24 @@ fn show_notes_section(
         } else {
             Stroke::new(1.0, p.hairline)
         };
-        ui.painter().set(bg_idx, egui::Shape::rect_filled(rect, radius, fill));
+        ui.painter().set(bg_idx, Shape::rect_filled(rect, radius, fill));
         ui.painter()
-            .set(stroke_idx, egui::Shape::rect_stroke(rect, radius, stroke, StrokeKind::Inside));
+            .set(stroke_idx, Shape::rect_stroke(rect, radius, stroke, StrokeKind::Inside));
 
         let is_dirty_now = st.notes_draft != persisted;
-        if edit_resp.lost_focus() && is_dirty_now {
-            out.actions.push(Action::SaveNote(st.notes_draft.clone()));
+        if edit_resp.lost_focus() {
+            if is_dirty_now {
+                out.actions.push(Action::SaveNote(st.notes_draft.clone()));
+            }
+            if st.notes_draft.trim().is_empty() {
+                st.notes_expanded = false;
+            }
         }
 
         if is_dirty_now {
             ui.add_space(4.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if compact_action_button(ui, p, None, "Save", true).clicked() {
+                if compact_action_button(ui, p, None, &f.tr.t("inspector-save"), true).clicked() {
                     out.actions.push(Action::SaveNote(st.notes_draft.clone()));
                 }
             });
@@ -520,7 +989,7 @@ fn show_tags_section(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
                 ui.add_space(6.0);
             }
 
-            if inline_text_submit_row(
+            let submitted = inline_text_submit_row(
                 ui,
                 p,
                 "inspector-add-tag-input",
@@ -528,15 +997,81 @@ fn show_tags_section(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
                 &f.tr.t("inspector-tags-hint"),
                 Icon::Plus,
                 &f.tr.t("cmd-item-tag-add"),
-            ) {
-                let trimmed = st.new_tag_text.trim().to_owned();
-                if !trimmed.is_empty() {
-                    out.actions.push(Action::AddTag(trimmed));
-                    st.new_tag_text.clear();
+            );
+            let comma_commit = st.new_tag_text.contains(',');
+            if submitted || comma_commit {
+                for raw in st.new_tag_text.split(',') {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        out.actions.push(Action::AddTag(trimmed.to_owned()));
+                    }
+                }
+                st.new_tag_text.clear();
+            }
+
+            // Prefix autocomplete suggestions from library tags not already on the item
+            let prefix = st.new_tag_text.trim().to_ascii_lowercase();
+            if !prefix.is_empty() {
+                let suggestions = matching_tag_suggestions(&prefix, &f.sidebar_data.tags, f.selected_tags);
+                if !suggestions.is_empty() {
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for suggestion in suggestions {
+                            if tag_suggestion_pill(ui, p, suggestion).clicked() {
+                                out.actions.push(Action::AddTag(suggestion.to_owned()));
+                                st.new_tag_text.clear();
+                            }
+                        }
+                    });
                 }
             }
         },
     );
+}
+
+fn matching_tag_suggestions<'a>(
+    prefix_lower: &str,
+    all_tags: &'a [(String, usize)],
+    existing: &[String],
+) -> Vec<&'a str> {
+    all_tags
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with(prefix_lower) && !existing.iter().any(|e| e.eq_ignore_ascii_case(name))
+        })
+        .take(6)
+        .collect()
+}
+
+fn tag_suggestion_pill(ui: &mut Ui, p: &Palette, tag: &str) -> Response {
+    let font = FontId::new(11.0, FontFamily::Proportional);
+    let galley = ui.painter().layout_no_wrap(tag.to_owned(), font, p.text);
+    let w = 8.0 + galley.size().x + 8.0;
+    let h = 20.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let radius = CornerRadius::same(10);
+        let bg = if hovered {
+            p.accent.gamma_multiply(if p.dark { 0.24 } else { 0.14 })
+        } else {
+            p.surface_elevated
+        };
+        let stroke = if hovered {
+            Stroke::new(1.0, p.accent.gamma_multiply(0.55))
+        } else {
+            Stroke::new(1.0, p.hairline)
+        };
+        ui.painter().rect_filled(rect, radius, bg);
+        ui.painter().rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+        let fg = if hovered { p.accent } else { p.secondary };
+        ui.painter()
+            .galley(Pos2::new(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+    }
+    resp
 }
 
 fn show_exif_section(ui: &mut Ui, f: &Frame<'_>, item: &SessionItem) {
@@ -547,7 +1082,10 @@ fn show_exif_section(ui: &mut Ui, f: &Frame<'_>, item: &SessionItem) {
             exif.and_then(|e| e.camera_make.as_deref()).or(item.camera_make.as_deref()),
             exif.and_then(|e| e.camera_model.as_deref()).or(item.camera_model.as_deref()),
         );
-        let lens = exif.and_then(|e| e.lens_model.as_deref()).filter(|s| !s.trim().is_empty());
+        let lens = exif
+            .and_then(|e| e.lens_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let exposure_line = exif.and_then(format_exposure_summary);
         let captured = exif
             .and_then(|e| e.capture_date.map(|secs| format_epoch_secs(secs, e.utc_offset_seconds)))
@@ -555,22 +1093,31 @@ fn show_exif_section(ui: &mut Ui, f: &Frame<'_>, item: &SessionItem) {
         let dims = exif
             .and_then(|e| e.pixel_width.zip(e.pixel_height))
             .or(item.pixel_size)
-            .map(|(w, h)| format!("{w} × {h}"));
+            .map(|(w, h)| format_dimensions_mp(w, h));
         let file_size = crate::chrome::format_size(item.size);
         let modified = item
             .modified
             .map(crate::chrome::format_time)
             .or_else(|| item.modified_secs.map(|s| format_epoch_secs(s, None)))
             .filter(|s| !s.is_empty());
-        let video_info = format_video_info(
-            exif.and_then(|e| e.duration_seconds).or(item.duration_seconds),
-            exif.and_then(|e| e.codec_four_cc.as_deref()),
-        );
+        let folder = parent_folder_name(&item.path);
+        let orientation = exif
+            .and_then(|e| e.orientation)
+            .or(item.orientation)
+            .and_then(format_orientation);
+        let video_info = if item.kind == MediaKind::Video || exif.and_then(|e| e.duration_seconds).is_some() {
+            format_video_info(
+                exif.and_then(|e| e.duration_seconds).or(item.duration_seconds),
+                exif.and_then(|e| e.codec_four_cc.as_deref()),
+            )
+        } else {
+            None
+        };
 
         egui::Grid::new("inspector-exif-grid")
             .num_columns(2)
             .spacing([10.0, 4.0])
-            .min_col_width(64.0)
+            .min_col_width(66.0)
             .show(ui, |ui| {
                 if let Some(cam) = camera {
                     exif_row(ui, p, &f.tr.t("inspector-camera"), &cam, false);
@@ -585,17 +1132,23 @@ fn show_exif_section(ui: &mut Ui, f: &Frame<'_>, item: &SessionItem) {
                     exif_row(ui, p, &f.tr.t("inspector-captured"), &cap, true);
                 }
                 if let Some(dim) = dims {
-                    exif_row(ui, p, "Dimensions", &dim, true);
+                    exif_row(ui, p, &f.tr.t("inspector-dimensions"), &dim, true);
                 }
                 exif_row(ui, p, &f.tr.t("column-size"), &file_size, true);
                 if let Some(mod_str) = modified {
                     exif_row(ui, p, &f.tr.t("column-date"), &mod_str, true);
                 }
+                if let Some(folder_name) = folder {
+                    exif_row(ui, p, &f.tr.t("inspector-folder"), &folder_name, false);
+                }
+                if let Some(ori) = orientation {
+                    exif_row(ui, p, &f.tr.t("inspector-orientation"), ori, true);
+                }
                 if let Some(log_lbl) = f.log_label {
                     exif_row(ui, p, "LOG", log_lbl, false);
                 }
                 if let Some(vid) = video_info {
-                    exif_row(ui, p, &f.tr.t("kind-video"), &vid, true);
+                    exif_row(ui, p, &f.tr.t("inspector-duration"), &vid, true);
                 }
             });
     });
@@ -626,15 +1179,16 @@ fn show_virtual_copies_section(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
         badge.as_deref(),
         |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
-            // Original row
+            // Master / Original row
             if selectable_list_row(
                 ui,
                 p,
-                "vcopy-original",
+                "vcopy-master",
                 Some(Icon::Camera),
-                "Original",
+                &f.tr.t("edit-original"),
                 None,
                 f.active_copy_id.is_none(),
+                false,
                 false,
             )
             .0
@@ -654,8 +1208,7 @@ fn show_virtual_copies_section(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
             }
 
             ui.add_space(4.0);
-            let add_lbl = format!("+ {}", f.tr.t("inspector-virtual-copy"));
-            if compact_action_button(ui, p, Some(Icon::VirtualCopy), &add_lbl, false).clicked() {
+            if compact_action_button(ui, p, Some(Icon::Plus), &f.tr.t("ctx-create-copy"), false).clicked() {
                 out.actions.push(Action::CreateVirtualCopy);
             }
         },
@@ -674,24 +1227,8 @@ fn show_copy_row(ui: &mut Ui, p: &Palette, f: &Frame<'_>, copy: &CopyEntry, sele
         badge,
         selected,
         true,
+        false,
     )
-}
-
-fn show_display_section(ui: &mut Ui, f: &Frame<'_>) {
-    let p = f.palette;
-    widgets::collapsible_section(ui, p, "inspector-display-sec", &f.tr.t("inspector-display"), false, None, |ui| {
-        egui::Grid::new("inspector-display-grid")
-            .num_columns(2)
-            .spacing([10.0, 4.0])
-            .min_col_width(84.0)
-            .show(ui, |ui| {
-                exif_row(ui, p, &f.tr.t("inspector-surface"), f.surface, true);
-                let headroom = f.headroom.map(|h| format!("{h:.2}×")).unwrap_or_else(|| "—".into());
-                exif_row(ui, p, &f.tr.t("inspector-headroom"), &headroom, true);
-                let fps = f.fps.map(|v| format!("{v:.0} fps")).unwrap_or_else(|| "—".into());
-                exif_row(ui, p, &f.tr.t("inspector-frames"), &fps, true);
-            });
-    });
 }
 
 // ============================================================================
@@ -701,14 +1238,20 @@ fn show_display_section(ui: &mut Ui, f: &Frame<'_>) {
 fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, bottom_pad: f32) {
     let p = f.palette;
     let (Some(recipe_ref), Some(_item)) = (f.recipe, f.selected_item) else {
-        show_empty_placeholder(ui, p, Icon::Sliders, &f.tr.t("inspector-tab-edit"), "Select a photo to edit");
+        show_empty_state(ui, p, Icon::Sliders, &f.tr.t("inspector-select-to-edit"), bottom_pad);
         return;
     };
 
     let mut recipe = recipe_ref.clone();
     let mut delta = EditDelta::default();
 
-    // ── Pinned Top Overview (above scroll) ───────────────────────────────────
+    // ── Multi-Selection Sync Banner ──────────────────────────────────────────
+    if f.selected_count > 1 {
+        show_sync_banner(ui, p, f, out);
+        ui.add_space(6.0);
+    }
+
+    // ── Pinned Collapsible Histogram + 11-Zone Tonal Strip ───────────────────
     widgets::collapsible_section(
         ui,
         p,
@@ -717,11 +1260,13 @@ fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
         true,
         None,
         |ui| {
-            widgets::histogram_widget(ui, p, f.histogram.map(|h| h.as_ref()), 76.0);
+            widgets::histogram_widget(ui, p, f.histogram.map(|h| h.as_ref()), 74.0);
+            ui.add_space(4.0);
+            widgets::zone_strip(ui, p, 12.0);
         },
     );
 
-    // Compact Develop Action Row
+    // ── Compact Edit Action Toolbar ──────────────────────────────────────────
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.add_enabled_ui(f.can_undo_edit, |ui| {
@@ -747,8 +1292,13 @@ fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
             out.actions.push(Action::CopyEdits);
         }
         ui.add_enabled_ui(f.has_copied_recipe, |ui| {
-            if widgets::chrome_icon_button(ui, p, Icon::Paste, false, &f.tr.t("inspector-paste-edits")).clicked() {
-                st.paste_sheet.open = true;
+            let paste_resp = widgets::chrome_icon_button(ui, p, Icon::Paste, false, &f.tr.t("inspector-paste-edits"));
+            if paste_resp.clicked() {
+                if ui.input(|i| i.modifiers.shift) {
+                    out.actions.push(Action::PasteEditsAll);
+                } else {
+                    st.paste_sheet.open = true;
+                }
             }
         });
 
@@ -767,7 +1317,7 @@ fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
         ui.add_space(4.0);
     }
 
-    // ── Scrollable Edit Tools ────────────────────────────────────────────────
+    // ── Scrollable Edit Tools + History / Snapshots / Styles ─────────────────
     egui::ScrollArea::vertical()
         .id_salt(("inspector-edit-scroll", st.edit_mode as u8))
         .auto_shrink([false, false])
@@ -775,8 +1325,14 @@ fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
             ui.set_min_width(ui.available_width());
             match st.edit_mode {
                 EditMode::Easy => show_easy_mode(ui, p, f, &mut recipe, &mut delta),
-                EditMode::Advanced => show_advanced_mode(ui, p, st, f, &mut recipe, &mut delta, out),
+                EditMode::Advanced => show_advanced_mode(ui, p, st, f, &mut recipe, &mut delta),
             }
+
+            // History, Snapshots & Styles accessible at the bottom of BOTH Easy and Advanced modes!
+            show_history_section(ui, p, f, out);
+            show_snapshots_section(ui, p, st, f, out);
+            show_styles_section(ui, p, st, f, out);
+
             ui.add_space(bottom_pad);
         });
 
@@ -787,42 +1343,159 @@ fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
     }
 }
 
+fn show_sync_banner(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output) {
+    let fill = p.accent.gamma_multiply(if p.dark { 0.16 } else { 0.10 });
+    let stroke = Stroke::new(1.0, p.accent.gamma_multiply(if p.dark { 0.42 } else { 0.30 }));
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin { left: 8, right: 6, top: 5, bottom: 5 })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(f.tr.count("inspector-multi-selected", f.selected_count))
+                            .size(11.5)
+                            .color(p.text),
+                    )
+                    .wrap(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if compact_action_button(ui, p, None, &f.tr.t("edit-sync-selected"), true).clicked() {
+                        out.actions.push(Action::DevelopSyncToSelected);
+                    }
+                });
+            });
+        });
+}
+
+// ---- Section Modification Helpers ------------------------------------------------
+
+fn light_group_modified(r: &EditRecipe) -> bool {
+    r.exposure.is_some_and(|e| e.exposure.abs() > 1e-5 || e.contrast.abs() > 1e-5 || e.brightness.abs() > 1e-5)
+}
+
+fn reset_light_group(r: &mut EditRecipe) {
+    if let Some(e) = r.exposure.as_mut() {
+        e.exposure = 0.0;
+        e.contrast = 0.0;
+        e.brightness = 0.0;
+        if e.is_identity() {
+            r.exposure = None;
+        }
+    }
+}
+
+fn hdr_modified(r: &EditRecipe) -> bool {
+    r.high_dynamic_range.is_some_and(|h| !h.is_identity())
+}
+
+fn wb_modified(r: &EditRecipe) -> bool {
+    r.white_balance.is_some_and(|w| !w.is_identity())
+}
+
+fn saturation_modified(r: &EditRecipe) -> bool {
+    r.exposure.is_some_and(|e| e.saturation.abs() > 1e-5)
+}
+
+fn reset_saturation(r: &mut EditRecipe) {
+    if let Some(e) = r.exposure.as_mut() {
+        e.saturation = 0.0;
+        if e.is_identity() {
+            r.exposure = None;
+        }
+    }
+}
+
 // ---- Easy Mode -------------------------------------------------------------------
 
 fn show_easy_mode(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta) {
-    // 1. Light
-    widgets::collapsible_section(ui, p, "easy-light", &f.tr.t("inspector-section-light"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        slider_exposure(ui, p, f, recipe, delta, "easy-exp");
-        slider_contrast(ui, p, f, recipe, delta, "easy-con");
-        slider_highlights(ui, p, f, recipe, delta, "easy-hl");
-        slider_shadows(ui, p, f, recipe, delta, "easy-sh");
-        slider_whites(ui, p, f, recipe, delta, "easy-wh");
-        slider_blacks(ui, p, f, recipe, delta, "easy-bl");
-    });
+    // 1. Light (Exposure + Contrast + HDR)
+    let easy_light_mod = light_group_modified(recipe) || hdr_modified(recipe);
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "easy-light",
+        &f.tr.t("inspector-section-light"),
+        true,
+        easy_light_mod,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            slider_exposure(ui, p, f, recipe, delta, "easy-exp");
+            slider_contrast(ui, p, f, recipe, delta, "easy-con");
+            slider_highlights(ui, p, f, recipe, delta, "easy-hl");
+            slider_shadows(ui, p, f, recipe, delta, "easy-sh");
+            slider_whites(ui, p, f, recipe, delta, "easy-wh");
+            slider_blacks(ui, p, f, recipe, delta, "easy-bl");
+        },
+    ) {
+        reset_light_group(recipe);
+        recipe.high_dynamic_range = None;
+        delta.commit = true;
+    }
 
-    // 2. Color
-    widgets::collapsible_section(ui, p, "easy-color", &f.tr.t("inspector-section-color"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        slider_temperature(ui, p, f, recipe, delta, "easy-temp");
-        slider_tint(ui, p, f, recipe, delta, "easy-tint");
-        slider_saturation(ui, p, f, recipe, delta, "easy-sat");
-        ui.add_space(2.0);
-        let mut bw = recipe.black_and_white.is_some_and(|b| b.enabled);
-        if ui.checkbox(&mut bw, f.tr.t("inspector-mono")).changed() {
-            recipe.black_and_white.get_or_insert_with(BlackAndWhite::default).enabled = bw;
-            delta.commit = true;
+    // 2. Color (WB Kelvin/Tint gradients + Saturation + B&W)
+    let easy_color_mod = wb_modified(recipe)
+        || saturation_modified(recipe)
+        || recipe.black_and_white.is_some_and(|b| b.enabled);
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "easy-color",
+        &f.tr.t("inspector-section-color"),
+        true,
+        easy_color_mod,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            slider_temperature(ui, p, f, recipe, delta, "easy-temp");
+            slider_tint(ui, p, f, recipe, delta, "easy-tint");
+            slider_saturation(ui, p, f, recipe, delta, "easy-sat");
+            ui.add_space(2.0);
+            let mut bw = recipe.black_and_white.is_some_and(|b| b.enabled);
+            if ui.checkbox(&mut bw, f.tr.t("inspector-mono")).changed() {
+                recipe.black_and_white.get_or_insert_with(BlackAndWhite::default).enabled = bw;
+                delta.commit = true;
+            }
+        },
+    ) {
+        recipe.white_balance = None;
+        reset_saturation(recipe);
+        if let Some(bw) = recipe.black_and_white.as_mut() {
+            bw.enabled = false;
+            if bw.is_identity() {
+                recipe.black_and_white = None;
+            }
         }
-    });
+        delta.commit = true;
+    }
 
-    // 3. Effects
-    widgets::collapsible_section(ui, p, "easy-effects", &f.tr.t("inspector-section-effects"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        slider_clarity(ui, p, f, recipe, delta, "easy-clarity");
-        slider_dehaze(ui, p, f, recipe, delta, "easy-dehaze");
-        slider_vignette_amount(ui, p, f, recipe, delta, "easy-vignette");
-        slider_grain_amount(ui, p, f, recipe, delta, "easy-grain");
-    });
+    // 3. Effects (Clarity + Dehaze + Vignette + Grain)
+    let easy_effects_mod = recipe.clarity.is_some_and(|c| !c.is_identity())
+        || recipe.dehaze.is_some_and(|d| !d.is_identity())
+        || recipe.vignette.is_some_and(|v| !v.is_identity())
+        || recipe.grain.is_some_and(|g| !g.is_identity());
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "easy-effects",
+        &f.tr.t("inspector-section-effects"),
+        true,
+        easy_effects_mod,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            slider_clarity(ui, p, f, recipe, delta, "easy-clarity");
+            slider_dehaze(ui, p, f, recipe, delta, "easy-dehaze");
+            slider_vignette_amount(ui, p, f, recipe, delta, "easy-vignette");
+            slider_grain_amount(ui, p, f, recipe, delta, "easy-grain");
+        },
+    ) {
+        recipe.clarity = None;
+        recipe.dehaze = None;
+        recipe.vignette = None;
+        recipe.grain = None;
+        delta.commit = true;
+    }
 }
 
 // ---- Advanced Mode ---------------------------------------------------------------
@@ -895,22 +1568,18 @@ fn show_advanced_mode(
     f: &Frame<'_>,
     recipe: &mut EditRecipe,
     delta: &mut EditDelta,
-    out: &mut Output,
 ) {
     // ── Layers & Masks ───────────────────────────────────────────────────────
     show_layers_section(ui, p, st, f, recipe, delta);
 
     // ── Active Tab Sections ──────────────────────────────────────────────────
     match st.edit_tab {
-        EditTab::Adjust => show_adv_adjust_tab(ui, p, f, recipe, delta),
+        EditTab::Adjust => show_adv_adjust_tab(ui, p, st, f, recipe, delta),
         EditTab::Color => show_adv_color_tab(ui, p, f, recipe, delta),
         EditTab::Detail => show_adv_detail_tab(ui, p, f, recipe, delta),
         EditTab::Effects => show_adv_effects_tab(ui, p, f, recipe, delta),
         EditTab::Monochrome => show_adv_monochrome_tab(ui, p, f, recipe, delta),
     }
-
-    // ── Snapshots & Styles at foot of Edit scroll ────────────────────────────
-    show_snapshots_and_styles_section(ui, p, st, f, out);
 }
 
 fn show_layers_section(
@@ -927,15 +1596,13 @@ fn show_layers_section(
     }
 
     let has_layers = layer_count > 0;
-    let badge = has_layers.then(|| layer_count.to_string());
-
-    widgets::collapsible_section(
+    let reset_clicked = widgets::collapsible_section_reset(
         ui,
         p,
-        ("adv-layers-sec", has_layers),
+        "adv-layers-sec",
         &f.tr.t("inspector-layers"),
         has_layers,
-        badge.as_deref(),
+        has_layers,
         |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
 
@@ -945,9 +1612,10 @@ fn show_layers_section(
                 p,
                 "layer-base-image",
                 Some(Icon::Layers),
-                "Base Image",
+                &f.tr.t("edit-base-image"),
                 None,
                 st.active_layer_idx.is_none(),
+                false,
                 false,
             )
             .0
@@ -1067,538 +1735,1273 @@ fn show_layers_section(
                 }
             });
 
-            // Per-layer adjustment sliders when a layer is selected
+            // Per-layer Mask Geometry + Adjustment controls when a layer is selected
             if let Some(idx) = st.active_layer_idx
                 && let Some(layers) = recipe.layers.as_mut()
                 && let Some(layer) = layers.get_mut(idx)
             {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
+                show_active_layer_controls(ui, p, f, idx, layer, delta);
+            }
+        },
+    );
 
-                ui.spacing_mut().item_spacing.y = 4.0;
+    if reset_clicked {
+        recipe.layers = None;
+        st.active_layer_idx = None;
+        delta.commit = true;
+    }
+}
 
-                let mut opacity_pct = (layer.opacity * 100.0) as f32;
-                let r = widgets::precision_slider(
-                    ui,
-                    p,
-                    ("layer-opacity", idx),
-                    "Opacity",
-                    &mut opacity_pct,
-                    0.0..=100.0,
-                    100.0,
-                    0,
-                    "%",
-                );
-                if r.changed {
-                    layer.opacity = f64::from(opacity_pct) / 100.0;
+fn show_active_layer_controls(
+    ui: &mut Ui,
+    p: &Palette,
+    f: &Frame<'_>,
+    idx: usize,
+    layer: &mut Layer,
+    delta: &mut EditDelta,
+) {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.y = 4.0;
+
+    // ── Mask Geometry / Luminance Range Controls ─────────────────────────────
+    ui.label(
+        RichText::new(f.tr.t("inspector-masks").to_uppercase())
+            .font(FontId::new(10.0, semibold()))
+            .color(p.tertiary),
+    );
+
+    match &mut layer.mask {
+        Mask::LinearGradient { start, end, invert } => {
+            let start_lbl = f.tr.t("edit-mask-start");
+            let end_lbl = f.tr.t("edit-mask-end");
+            let mut sx = start[0] * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-lin-sx", idx),
+                &format!("{start_lbl} X"),
+                &mut sx,
+                0.0..=100.0,
+                50.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                start[0] = (sx / 100.0).clamp(0.0, 1.0);
+            }
+            delta.record(r, false);
+
+            let mut sy = start[1] * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-lin-sy", idx),
+                &format!("{start_lbl} Y"),
+                &mut sy,
+                0.0..=100.0,
+                0.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                start[1] = (sy / 100.0).clamp(0.0, 1.0);
+            }
+            delta.record(r, false);
+
+            let mut ex = end[0] * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-lin-ex", idx),
+                &format!("{end_lbl} X"),
+                &mut ex,
+                0.0..=100.0,
+                50.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                end[0] = (ex / 100.0).clamp(0.0, 1.0);
+            }
+            delta.record(r, false);
+
+            let mut ey = end[1] * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-lin-ey", idx),
+                &format!("{end_lbl} Y"),
+                &mut ey,
+                0.0..=100.0,
+                55.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                end[1] = (ey / 100.0).clamp(0.0, 1.0);
+            }
+            delta.record(r, false);
+
+            if ui.checkbox(invert, f.tr.t("edit-invert-mask")).changed() {
+                delta.commit = true;
+            }
+        }
+        Mask::RadialGradient { center, radius, feather, invert } => {
+            let center_lbl = f.tr.t("edit-mask-center");
+            let radius_lbl = f.tr.t("edit-mask-radius");
+            let mut cx = center[0] * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-rad-cx", idx),
+                &format!("{center_lbl} X"),
+                &mut cx,
+                0.0..=100.0,
+                50.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                center[0] = (cx / 100.0).clamp(0.0, 1.0);
+            }
+            delta.record(r, false);
+
+            let mut cy = center[1] * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-rad-cy", idx),
+                &format!("{center_lbl} Y"),
+                &mut cy,
+                0.0..=100.0,
+                50.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                center[1] = (cy / 100.0).clamp(0.0, 1.0);
+            }
+            delta.record(r, false);
+
+            let mut rx = radius[0] * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-rad-rx", idx),
+                &format!("{radius_lbl} X"),
+                &mut rx,
+                2.0..=100.0,
+                35.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                radius[0] = (rx / 100.0).clamp(0.02, 1.0);
+            }
+            delta.record(r, false);
+
+            let mut ry = radius[1] * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-rad-ry", idx),
+                &format!("{radius_lbl} Y"),
+                &mut ry,
+                2.0..=100.0,
+                35.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                radius[1] = (ry / 100.0).clamp(0.02, 1.0);
+            }
+            delta.record(r, false);
+
+            let mut fth = *feather * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-rad-feather", idx),
+                &f.tr.t("edit-mask-feather"),
+                &mut fth,
+                1.0..=100.0,
+                50.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                *feather = (fth / 100.0).clamp(0.01, 1.0);
+            }
+            delta.record(r, false);
+
+            if ui.checkbox(invert, f.tr.t("edit-invert-mask")).changed() {
+                delta.commit = true;
+            }
+        }
+        Mask::LuminanceRange { low, high, feather, invert } => {
+            let mut lo = *low * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-luma-low", idx),
+                &f.tr.t("edit-mask-low"),
+                &mut lo,
+                0.0..=100.0,
+                55.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                let next_lo = (lo / 100.0).clamp(0.0, 1.0);
+                *low = next_lo;
+                if *high < next_lo {
+                    *high = next_lo;
                 }
-                delta.record(r, false);
+            }
+            delta.record(r, false);
 
-                let mut l_exp = layer.adjustments.exposure as f32;
-                let r = widgets::precision_slider(
-                    ui,
-                    p,
-                    ("layer-exp", idx),
-                    &f.tr.t("inspector-exposure"),
-                    &mut l_exp,
-                    -4.0..=4.0,
-                    0.0,
-                    2,
-                    " EV",
-                );
-                if r.changed {
-                    layer.adjustments.exposure = f64::from(l_exp);
+            let mut hi = *high * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-luma-high", idx),
+                &f.tr.t("edit-mask-high"),
+                &mut hi,
+                0.0..=100.0,
+                100.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                let next_hi = (hi / 100.0).clamp(0.0, 1.0);
+                *high = next_hi;
+                if *low > next_hi {
+                    *low = next_hi;
                 }
-                delta.record(r, false);
+            }
+            delta.record(r, false);
 
-                let mut l_con = layer.adjustments.contrast as f32;
-                let r = widgets::precision_slider(
-                    ui,
-                    p,
-                    ("layer-con", idx),
-                    &f.tr.t("inspector-contrast"),
-                    &mut l_con,
-                    -100.0..=100.0,
-                    0.0,
-                    0,
-                    "",
-                );
-                if r.changed {
-                    layer.adjustments.contrast = f64::from(l_con);
+            let mut fth = *feather * 100.0;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("layer-luma-feather", idx),
+                &f.tr.t("edit-mask-feather"),
+                &mut fth,
+                1.0..=50.0,
+                15.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                *feather = (fth / 100.0).clamp(0.01, 0.5);
+            }
+            delta.record(r, false);
+
+            if ui.checkbox(invert, f.tr.t("edit-invert-mask")).changed() {
+                delta.commit = true;
+            }
+        }
+    }
+
+    let mut opacity_pct = (layer.opacity * 100.0) as f32;
+    let r = widgets::precision_slider(
+        ui,
+        p,
+        ("layer-opacity", idx),
+        &f.tr.t("edit-opacity"),
+        &mut opacity_pct,
+        0.0..=100.0,
+        100.0,
+        0,
+        "%",
+    );
+    if r.changed {
+        layer.opacity = f64::from(opacity_pct) / 100.0;
+    }
+    delta.record(r, false);
+
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // ── Per-Layer Adjustments ────────────────────────────────────────────────
+    let mut l_exp = layer.adjustments.exposure as f32;
+    let r = widgets::precision_slider(
+        ui,
+        p,
+        ("layer-exp", idx),
+        &f.tr.t("inspector-exposure"),
+        &mut l_exp,
+        -4.0..=4.0,
+        0.0,
+        2,
+        " EV",
+    );
+    if r.changed {
+        layer.adjustments.exposure = f64::from(l_exp);
+    }
+    delta.record(r, false);
+
+    let mut l_con = layer.adjustments.contrast as f32;
+    let r = widgets::precision_slider(
+        ui,
+        p,
+        ("layer-con", idx),
+        &f.tr.t("inspector-contrast"),
+        &mut l_con,
+        -100.0..=100.0,
+        0.0,
+        0,
+        "",
+    );
+    if r.changed {
+        layer.adjustments.contrast = f64::from(l_con);
+    }
+    delta.record(r, false);
+
+    let mut l_sat = layer.adjustments.saturation as f32;
+    let r = widgets::precision_slider(
+        ui,
+        p,
+        ("layer-sat", idx),
+        &f.tr.t("inspector-saturation"),
+        &mut l_sat,
+        -100.0..=100.0,
+        0.0,
+        0,
+        "",
+    );
+    if r.changed {
+        layer.adjustments.saturation = f64::from(l_sat);
+    }
+    delta.record(r, false);
+
+    let mut l_cla = layer.adjustments.clarity as f32;
+    let r = widgets::precision_slider(
+        ui,
+        p,
+        ("layer-cla", idx),
+        &f.tr.t("inspector-clarity"),
+        &mut l_cla,
+        -100.0..=100.0,
+        0.0,
+        0,
+        "",
+    );
+    if r.changed {
+        layer.adjustments.clarity = f64::from(l_cla);
+    }
+    delta.record(r, false);
+
+    let mut l_warmth = layer.adjustments.warmth as f32;
+    let r = widgets::precision_slider_gradient(
+        ui,
+        p,
+        ("layer-warmth", idx),
+        &f.tr.t("inspector-temp"),
+        &mut l_warmth,
+        -100.0..=100.0,
+        0.0,
+        0,
+        "",
+        SliderGradient::Kelvin,
+    );
+    if r.changed {
+        layer.adjustments.warmth = f64::from(l_warmth);
+    }
+    delta.record(r, false);
+
+    let mut l_tint = layer.adjustments.tint as f32;
+    let r = widgets::precision_slider_gradient(
+        ui,
+        p,
+        ("layer-tint", idx),
+        &f.tr.t("inspector-tint"),
+        &mut l_tint,
+        -100.0..=100.0,
+        0.0,
+        0,
+        "",
+        SliderGradient::Tint,
+    );
+    if r.changed {
+        layer.adjustments.tint = f64::from(l_tint);
+    }
+    delta.record(r, false);
+}
+
+fn show_adv_adjust_tab(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    recipe: &mut EditRecipe,
+    delta: &mut EditDelta,
+) {
+    // 1. Light
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "adv-light",
+        &f.tr.t("inspector-section-light"),
+        true,
+        light_group_modified(recipe),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            slider_exposure(ui, p, f, recipe, delta, "adv-exp");
+            slider_contrast(ui, p, f, recipe, delta, "adv-con");
+            slider_brightness(ui, p, f, recipe, delta, "adv-bri");
+        },
+    ) {
+        reset_light_group(recipe);
+        delta.commit = true;
+    }
+
+    // 2. High Dynamic Range
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "adv-hdr",
+        &f.tr.t("inspector-section-hdr"),
+        true,
+        hdr_modified(recipe),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            slider_highlights(ui, p, f, recipe, delta, "adv-hl");
+            slider_shadows(ui, p, f, recipe, delta, "adv-sh");
+            slider_whites(ui, p, f, recipe, delta, "adv-wh");
+            slider_blacks(ui, p, f, recipe, delta, "adv-bl");
+        },
+    ) {
+        recipe.high_dynamic_range = None;
+        delta.commit = true;
+    }
+
+    // 3. Interactive Tone Curve Editor
+    let curve_mod = recipe.curves.as_ref().is_some_and(|c| !c.is_identity());
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "adv-curve",
+        &f.tr.t("edit-tone-curve"),
+        true,
+        curve_mod,
+        |ui| {
+            show_tone_curve_editor(ui, p, st, f, recipe, delta);
+        },
+    ) {
+        recipe.curves = None;
+        delta.commit = true;
+    }
+
+    // 4. Levels
+    let levels_mod = recipe.levels.is_some_and(|l| !l.is_identity());
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "adv-levels",
+        &f.tr.t("inspector-section-levels"),
+        true,
+        levels_mod,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let mut ib = recipe.levels.map_or(0.0, |l| l.input_black) as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-lvl-black",
+                &f.tr.t("inspector-levels-black"),
+                &mut ib,
+                0.0..=0.95,
+                0.0,
+                2,
+                "",
+            );
+            if r.changed {
+                let lv = recipe.levels.get_or_insert_with(Levels::default);
+                lv.input_black = f64::from(ib).min((lv.input_white - 0.01).max(0.0));
+            }
+            delta.record(r, false);
+
+            let mut iw = recipe.levels.map_or(1.0, |l| l.input_white) as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-lvl-white",
+                &f.tr.t("inspector-levels-white"),
+                &mut iw,
+                0.05..=1.0,
+                1.0,
+                2,
+                "",
+            );
+            if r.changed {
+                let lv = recipe.levels.get_or_insert_with(Levels::default);
+                lv.input_white = f64::from(iw).max((lv.input_black + 0.01).min(1.0));
+            }
+            delta.record(r, false);
+
+            let mut mid = recipe.levels.map_or(1.0, |l| l.midtone) as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-lvl-mid",
+                &f.tr.t("inspector-levels-midtone"),
+                &mut mid,
+                0.1..=4.0,
+                1.0,
+                2,
+                "",
+            );
+            if r.changed {
+                recipe.levels.get_or_insert_with(Levels::default).midtone = f64::from(mid);
+            }
+            delta.record(r, false);
+        },
+    ) {
+        recipe.levels = None;
+        delta.commit = true;
+    }
+}
+
+// ---- Interactive Tone Curve Editor -----------------------------------------------
+
+fn curve_channel_color(ch: CurveChannel) -> Color32 {
+    match ch {
+        CurveChannel::Rgb => Color32::from_rgb(0xf2, 0xf2, 0xf6),
+        CurveChannel::Red => Color32::from_rgb(0xff, 0x5c, 0x52),
+        CurveChannel::Green => Color32::from_rgb(0x4c, 0xd9, 0x7b),
+        CurveChannel::Blue => Color32::from_rgb(0x52, 0xa2, 0xff),
+    }
+}
+
+fn ensure_valid_curve_points(points: &mut Vec<CurvePoint>) {
+    if points.len() < 2 {
+        *points = ToneCurve::default().points;
+        return;
+    }
+    for pt in points.iter_mut() {
+        pt.x = pt.x.clamp(0.0, 1.0);
+        pt.y = pt.y.clamp(0.0, 1.0);
+    }
+    points.sort_by(|a, b| a.x.total_cmp(&b.x));
+    points.dedup_by(|b, a| (b.x - a.x).abs() < 1e-4);
+    if points.len() < 2 {
+        *points = ToneCurve::default().points;
+    }
+}
+
+fn show_tone_curve_editor(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    recipe: &mut EditRecipe,
+    delta: &mut EditDelta,
+) {
+    // Channel selector strip (RGB | R | G | B)
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let channels = [
+            (CurveChannel::Rgb, "RGB"),
+            (CurveChannel::Red, "R"),
+            (CurveChannel::Green, "G"),
+            (CurveChannel::Blue, "B"),
+        ];
+        for (ch, lbl) in channels {
+            let active = st.curve_channel == ch;
+            let tint = curve_channel_color(ch);
+            if curve_channel_button(ui, p, lbl, tint, active).clicked() {
+                st.curve_channel = ch;
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+
+    // Interactive graph canvas (at least 180 × 135 pt, responsive to inspector width)
+    let w = ui.available_width().max(180.0);
+    let h = (w * 0.72).clamp(135.0, 168.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
+
+    let plot = rect.shrink(6.0);
+    let curve_id = ui.make_persistent_id("inspector-tone-curve-canvas");
+    let drag_key = curve_id.with("drag_idx");
+    let mut drag_idx: Option<usize> = ui.ctx().data(|d| d.get_temp(drag_key));
+
+    let mut points = recipe
+        .curves
+        .as_ref()
+        .map_or_else(|| ToneCurve::default().points, |c| c.points.clone());
+    ensure_valid_curve_points(&mut points);
+
+    let to_screen = |pt: CurvePoint| -> Pos2 {
+        Pos2::new(
+            plot.left() + (pt.x as f32) * plot.width(),
+            plot.bottom() - (pt.y as f32) * plot.height(),
+        )
+    };
+    let from_screen = |pos: Pos2| -> (f64, f64) {
+        let ux = f64::from(((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0));
+        let uy = f64::from(((plot.bottom() - pos.y) / plot.height().max(1.0)).clamp(0.0, 1.0));
+        (ux, uy)
+    };
+
+    let hit_radius = 11.0;
+    let find_nearest = |pts: &[CurvePoint], pos: Pos2| -> Option<usize> {
+        pts.iter()
+            .enumerate()
+            .filter_map(|(i, &pt)| {
+                let dist = to_screen(pt).distance(pos);
+                (dist <= hit_radius).then_some((i, dist))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    };
+
+    let mut modified = false;
+    let mut committed = false;
+
+    // Double-click deletes an interior control point
+    if resp.double_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(idx) = find_nearest(&points, pos)
+        && idx > 0
+        && idx + 1 < points.len()
+    {
+        points.remove(idx);
+        drag_idx = None;
+        modified = true;
+        committed = true;
+    } else if resp.drag_started()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        if let Some(idx) = find_nearest(&points, pos) {
+            drag_idx = Some(idx);
+        } else {
+            let (ux, uy) = from_screen(pos);
+            let ux = ux.clamp(0.02, 0.98);
+            if !points.iter().any(|pt| (pt.x - ux).abs() < 0.015) {
+                let insert_at = points.partition_point(|pt| pt.x < ux);
+                points.insert(insert_at, CurvePoint { x: ux, y: uy });
+                drag_idx = Some(insert_at);
+                modified = true;
+            }
+        }
+    } else if resp.dragged()
+        && let Some(idx) = drag_idx
+        && idx < points.len()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let (ux, uy) = from_screen(pos);
+        let last = points.len() - 1;
+        if idx == 0 {
+            points[idx].x = 0.0;
+            points[idx].y = uy;
+        } else if idx == last {
+            points[idx].x = 1.0;
+            points[idx].y = uy;
+        } else {
+            let min_x = (points[idx - 1].x + 0.02).min(0.98);
+            let max_x = (points[idx + 1].x - 0.02).max(min_x);
+            points[idx].x = ux.clamp(min_x, max_x);
+            points[idx].y = uy;
+        }
+        modified = true;
+    } else if resp.clicked()
+        && !resp.double_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && find_nearest(&points, pos).is_none()
+    {
+        let (ux, uy) = from_screen(pos);
+        let ux = ux.clamp(0.02, 0.98);
+        if !points.iter().any(|pt| (pt.x - ux).abs() < 0.015) {
+            let insert_at = points.partition_point(|pt| pt.x < ux);
+            points.insert(insert_at, CurvePoint { x: ux, y: uy });
+            modified = true;
+            committed = true;
+        }
+    }
+
+    if resp.drag_stopped() {
+        if drag_idx.is_some() {
+            committed = true;
+        }
+        drag_idx = None;
+    }
+
+    ui.ctx().data_mut(|d| {
+        if let Some(i) = drag_idx {
+            d.insert_temp(drag_key, i);
+        } else {
+            d.remove_temp::<usize>(drag_key);
+        }
+    });
+
+    if modified {
+        let curve = ToneCurve { points: points.clone() };
+        if curve.is_identity() {
+            recipe.curves = None;
+        } else {
+            recipe.curves = Some(curve);
+        }
+        delta.preview = true;
+    }
+    if committed {
+        delta.commit = true;
+    }
+
+    // ── Paint Curve Graph ────────────────────────────────────────────────────
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let radius = CornerRadius::same(6);
+        let bg = if p.dark { Color32::from_rgb(0x13, 0x13, 0x15) } else { Color32::from_rgb(0x1c, 0x1c, 0x1f) };
+        painter.rect_filled(rect, radius, bg);
+
+        // Faint luma histogram backdrop (matching Swift CurveEditor)
+        if let Some(hist) = f.histogram {
+            let peak = hist.luma.iter().copied().max().unwrap_or(0) as f32;
+            if peak > 0.0 {
+                let mut mesh = Mesh::default();
+                let uv = egui::epaint::WHITE_UV;
+                let fill = Color32::from_white_alpha(20);
+                for (i, &v) in hist.luma.iter().enumerate() {
+                    let t = i as f32 / 255.0;
+                    let x = plot.left() + t * plot.width();
+                    let norm = ((v as f32) / peak).sqrt().clamp(0.0, 1.0);
+                    let y = plot.bottom() - norm * plot.height() * 0.92;
+                    mesh.vertices.push(Vertex { pos: Pos2::new(x, y), uv, color: fill });
+                    mesh.vertices.push(Vertex { pos: Pos2::new(x, plot.bottom()), uv, color: fill });
                 }
-                delta.record(r, false);
-
-                let mut l_sat = layer.adjustments.saturation as f32;
-                let r = widgets::precision_slider(
-                    ui,
-                    p,
-                    ("layer-sat", idx),
-                    &f.tr.t("inspector-saturation"),
-                    &mut l_sat,
-                    -100.0..=100.0,
-                    0.0,
-                    0,
-                    "",
-                );
-                if r.changed {
-                    layer.adjustments.saturation = f64::from(l_sat);
+                for i in 0..255u32 {
+                    let a = i * 2;
+                    mesh.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
                 }
-                delta.record(r, false);
+                painter.add(Shape::mesh(mesh));
+            }
+        }
 
-                let mut l_cla = layer.adjustments.clarity as f32;
-                let r = widgets::precision_slider(
-                    ui,
-                    p,
-                    ("layer-cla", idx),
-                    &f.tr.t("inspector-clarity"),
-                    &mut l_cla,
-                    -100.0..=100.0,
-                    0.0,
-                    0,
-                    "",
-                );
+        // Subtle 4×4 grid lines
+        let grid_stroke = Stroke::new(1.0, Color32::from_white_alpha(18));
+        for step in [0.25f32, 0.50, 0.75] {
+            let gx = plot.left() + plot.width() * step;
+            let gy = plot.top() + plot.height() * step;
+            painter.line_segment([Pos2::new(gx, plot.top()), Pos2::new(gx, plot.bottom())], grid_stroke);
+            painter.line_segment([Pos2::new(plot.left(), gy), Pos2::new(plot.right(), gy)], grid_stroke);
+        }
+
+        // Diagonal identity reference line (dashed)
+        let diag_stroke = Stroke::new(1.0, Color32::from_white_alpha(44));
+        painter.extend(Shape::dashed_line(
+            &[Pos2::new(plot.left(), plot.bottom()), Pos2::new(plot.right(), plot.top())],
+            diag_stroke,
+            4.0,
+            4.0,
+        ));
+
+        // Exact Fritsch-Carlson monotone cubic curve preview via bake_curve_lut
+        let lut = bake_curve_lut(&points);
+        let curve_color = curve_channel_color(st.curve_channel);
+        let mut poly = Vec::with_capacity(65);
+        for step in 0..=64 {
+            let idx = (step * 255) / 64;
+            let x = plot.left() + (idx as f32 / 255.0) * plot.width();
+            let y = plot.bottom() - lut[idx].clamp(0.0, 1.0) * plot.height();
+            poly.push(Pos2::new(x, y));
+        }
+        painter.add(Shape::Path(PathShape::line(poly, Stroke::new(1.65, curve_color))));
+
+        // Control points
+        let hover_idx = resp.hover_pos().and_then(|pos| find_nearest(&points, pos));
+        for (i, &pt) in points.iter().enumerate() {
+            let center = to_screen(pt);
+            let active = drag_idx == Some(i) || hover_idx == Some(i);
+            let r = if active { 5.2 } else { 4.2 };
+            let fill = if drag_idx == Some(i) { p.accent } else { curve_color };
+            painter.circle_filled(center, r, fill);
+            painter.circle_stroke(center, r, Stroke::new(1.2, Color32::from_black_alpha(195)));
+        }
+
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+    }
+
+    // Active / hovered point numeric readout
+    if let Some(active_pt) = drag_idx.and_then(|i| points.get(i)) {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let txt = format!(
+                "{:.0}% → {:.0}%",
+                (active_pt.x * 100.0).round(),
+                (active_pt.y * 100.0).round()
+            );
+            ui.label(RichText::new(txt).font(FontId::new(10.5, FontFamily::Monospace)).color(p.secondary));
+        });
+    }
+}
+
+fn curve_channel_button(ui: &mut Ui, p: &Palette, label: &str, tint: Color32, active: bool) -> Response {
+    let font = FontId::new(11.0, if active { semibold() } else { FontFamily::Proportional });
+    let fg = if active { tint } else { p.secondary };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    let w = (galley.size().x + 14.0).max(28.0);
+    let h = 20.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let radius = CornerRadius::same(5);
+        let bg = if active {
+            tint.gamma_multiply(if p.dark { 0.22 } else { 0.16 })
+        } else if resp.hovered() {
+            p.hover
+        } else {
+            p.surface_elevated
+        };
+        let stroke = if active {
+            Stroke::new(1.0, tint.gamma_multiply(0.55))
+        } else {
+            Stroke::new(1.0, p.hairline)
+        };
+        ui.painter().rect_filled(rect, radius, bg);
+        ui.painter().rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+        ui.painter().galley(
+            Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    resp
+}
+
+fn show_adv_color_tab(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta) {
+    let color_mod =
+        wb_modified(recipe) || saturation_modified(recipe) || recipe.dehaze.is_some_and(|d| !d.is_identity());
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "adv-color",
+        &f.tr.t("inspector-section-color"),
+        true,
+        color_mod,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            slider_temperature(ui, p, f, recipe, delta, "adv-temp");
+            slider_tint(ui, p, f, recipe, delta, "adv-tint");
+            slider_saturation(ui, p, f, recipe, delta, "adv-sat");
+            slider_dehaze(ui, p, f, recipe, delta, "adv-dehaze");
+        },
+    ) {
+        recipe.white_balance = None;
+        reset_saturation(recipe);
+        recipe.dehaze = None;
+        delta.commit = true;
+    }
+}
+
+fn show_adv_detail_tab(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta) {
+    let detail_mod = recipe.clarity.is_some_and(|c| !c.is_identity());
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "adv-detail",
+        &f.tr.t("inspector-section-detail"),
+        true,
+        detail_mod,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            slider_clarity(ui, p, f, recipe, delta, "adv-clarity");
+
+            // Operator selector (Local Laplacian / Guided)
+            let mut mode = recipe.clarity.map_or(ClarityMode::LocalLaplacian, |c| c.mode);
+            let prev_mode = mode;
+            let mode_label = |m: ClarityMode| match m {
+                ClarityMode::LocalLaplacian => f.tr.t("inspector-mode-llap"),
+                ClarityMode::Guided => f.tr.t("inspector-mode-guided"),
+                ClarityMode::Blur => tr_or(f.tr, "inspector-mode-blur", "Blur"),
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(f.tr.t("inspector-clarity-mode")).size(12.0).color(p.secondary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("adv-clarity-operator")
+                        .selected_text(mode_label(mode))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut mode,
+                                ClarityMode::LocalLaplacian,
+                                mode_label(ClarityMode::LocalLaplacian),
+                            );
+                            ui.selectable_value(&mut mode, ClarityMode::Guided, mode_label(ClarityMode::Guided));
+                        });
+                });
+            });
+            if mode != prev_mode {
+                recipe.clarity.get_or_insert_with(Clarity::default).mode = mode;
+                delta.commit = true;
+            }
+
+            let mut structure = recipe.clarity.map_or(0.0, |c| c.structure) as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-structure",
+                &f.tr.t("inspector-structure"),
+                &mut structure,
+                -100.0..=100.0,
+                0.0,
+                0,
+                "",
+            );
+            if r.changed {
+                recipe.clarity.get_or_insert_with(Clarity::default).structure = f64::from(structure);
+            }
+            delta.record(r, false);
+
+            let mut compress = recipe.clarity.map_or(0.0, |c| c.compress) as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-compress",
+                &f.tr.t("inspector-compress"),
+                &mut compress,
+                0.0..=100.0,
+                0.0,
+                0,
+                "",
+            );
+            if r.changed {
+                recipe.clarity.get_or_insert_with(Clarity::default).compress = f64::from(compress);
+            }
+            delta.record(r, false);
+
+            let mut radius = recipe.clarity.map_or(256.0, |c| c.radius) as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-radius",
+                &f.tr.t("inspector-radius"),
+                &mut radius,
+                16.0..=512.0,
+                256.0,
+                0,
+                " px",
+            );
+            if r.changed {
+                recipe.clarity.get_or_insert_with(Clarity::default).radius = f64::from(radius);
+            }
+            delta.record(r, false);
+        },
+    ) {
+        recipe.clarity = None;
+        delta.commit = true;
+    }
+}
+
+fn show_adv_effects_tab(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta) {
+    let vig_mod = recipe.vignette.is_some_and(|v| !v.is_identity());
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "adv-vignette-sec",
+        &f.tr.t("inspector-vignette"),
+        true,
+        vig_mod,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            slider_vignette_amount(ui, p, f, recipe, delta, "adv-vig-amt");
+
+            let mut midpoint = recipe.vignette.map_or(50.0, |v| v.midpoint) as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-vig-mid",
+                &f.tr.t("inspector-levels-midtone"),
+                &mut midpoint,
+                0.0..=100.0,
+                50.0,
+                0,
+                "",
+            );
+            if r.changed {
+                recipe.vignette.get_or_insert_with(Vignette::default).midpoint = f64::from(midpoint);
+            }
+            delta.record(r, false);
+
+            let mut feather = recipe.vignette.map_or(50.0, |v| v.feather) as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-vig-feather",
+                &f.tr.t("edit-mask-feather"),
+                &mut feather,
+                0.0..=100.0,
+                50.0,
+                0,
+                "",
+            );
+            if r.changed {
+                recipe.vignette.get_or_insert_with(Vignette::default).feather = f64::from(feather);
+            }
+            delta.record(r, false);
+        },
+    ) {
+        recipe.vignette = None;
+        delta.commit = true;
+    }
+
+    let grain_mod = recipe.grain.is_some_and(|g| !g.is_identity());
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "adv-grain-sec",
+        &f.tr.t("inspector-grain"),
+        true,
+        grain_mod,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            slider_grain_amount(ui, p, f, recipe, delta, "adv-grain-amt");
+
+            let mut size = recipe.grain.map_or(25.0, |g| g.size) as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-grain-size",
+                &f.tr.t("column-size"),
+                &mut size,
+                0.0..=100.0,
+                25.0,
+                0,
+                "",
+            );
+            if r.changed {
+                recipe.grain.get_or_insert_with(Grain::default).size = f64::from(size);
+            }
+            delta.record(r, false);
+        },
+    ) {
+        recipe.grain = None;
+        delta.commit = true;
+    }
+}
+
+fn show_adv_monochrome_tab(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta) {
+    let bw_mod = recipe.black_and_white.is_some_and(|b| !b.is_identity());
+    if widgets::collapsible_section_reset(
+        ui,
+        p,
+        "adv-bw-sec",
+        &f.tr.t("inspector-section-bw"),
+        true,
+        bw_mod,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+
+            let mut enabled = recipe.black_and_white.is_some_and(|b| b.enabled);
+            if ui.checkbox(&mut enabled, f.tr.t("inspector-mono")).changed() {
+                recipe.black_and_white.get_or_insert_with(BlackAndWhite::default).enabled = enabled;
+                delta.commit = true;
+            }
+
+            ui.add_space(4.0);
+
+            let bw = recipe.black_and_white.unwrap_or_default();
+            let mut channels = [
+                ("adv-bw-red", f.tr.t("inspector-bw-red"), bw.red as f32),
+                ("adv-bw-yellow", tr_or(f.tr, "inspector-bw-yellow", "Yellow"), bw.yellow as f32),
+                ("adv-bw-green", f.tr.t("inspector-bw-green"), bw.green as f32),
+                ("adv-bw-cyan", tr_or(f.tr, "inspector-bw-cyan", "Cyan"), bw.cyan as f32),
+                ("adv-bw-blue", f.tr.t("inspector-bw-blue"), bw.blue as f32),
+                ("adv-bw-magenta", tr_or(f.tr, "inspector-bw-magenta", "Magenta"), bw.magenta as f32),
+            ];
+
+            for (idx, (id, lbl, val)) in channels.iter_mut().enumerate() {
+                let r = widgets::precision_slider(ui, p, *id, lbl, val, -100.0..=100.0, 0.0, 0, "");
                 if r.changed {
-                    layer.adjustments.clarity = f64::from(l_cla);
-                }
-                delta.record(r, false);
-
-                let mut l_warmth = layer.adjustments.warmth as f32;
-                let r = widgets::precision_slider(
-                    ui,
-                    p,
-                    ("layer-warmth", idx),
-                    "Warmth",
-                    &mut l_warmth,
-                    -100.0..=100.0,
-                    0.0,
-                    0,
-                    "",
-                );
-                if r.changed {
-                    layer.adjustments.warmth = f64::from(l_warmth);
-                }
-                delta.record(r, false);
-
-                let mut l_tint = layer.adjustments.tint as f32;
-                let r = widgets::precision_slider(
-                    ui,
-                    p,
-                    ("layer-tint", idx),
-                    &f.tr.t("inspector-tint"),
-                    &mut l_tint,
-                    -100.0..=100.0,
-                    0.0,
-                    0,
-                    "",
-                );
-                if r.changed {
-                    layer.adjustments.tint = f64::from(l_tint);
-                }
-                delta.record(r, false);
-
-                let mut inverted = match layer.mask {
-                    Mask::LinearGradient { invert, .. }
-                    | Mask::RadialGradient { invert, .. }
-                    | Mask::LuminanceRange { invert, .. } => invert,
-                };
-                if ui.checkbox(&mut inverted, "Invert Mask").changed() {
-                    match &mut layer.mask {
-                        Mask::LinearGradient { invert, .. }
-                        | Mask::RadialGradient { invert, .. }
-                        | Mask::LuminanceRange { invert, .. } => *invert = inverted,
+                    let target = recipe.black_and_white.get_or_insert_with(BlackAndWhite::default);
+                    match idx {
+                        0 => target.red = f64::from(*val),
+                        1 => target.yellow = f64::from(*val),
+                        2 => target.green = f64::from(*val),
+                        3 => target.cyan = f64::from(*val),
+                        4 => target.blue = f64::from(*val),
+                        _ => target.magenta = f64::from(*val),
                     }
-                    delta.commit = true;
+                }
+                delta.record(r, false);
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            let mut tone_hue = bw.tone_hue as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-bw-tone-hue",
+                &f.tr.t("inspector-bw-tone"),
+                &mut tone_hue,
+                0.0..=360.0,
+                0.0,
+                0,
+                "°",
+            );
+            if r.changed {
+                recipe.black_and_white.get_or_insert_with(BlackAndWhite::default).tone_hue = f64::from(tone_hue);
+            }
+            delta.record(r, false);
+
+            let mut tone_strength = bw.tone_strength as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                "adv-bw-tone-strength",
+                &f.tr.t("inspector-bw-strength"),
+                &mut tone_strength,
+                0.0..=100.0,
+                0.0,
+                0,
+                "",
+            );
+            if r.changed {
+                recipe.black_and_white.get_or_insert_with(BlackAndWhite::default).tone_strength =
+                    f64::from(tone_strength);
+            }
+            delta.record(r, false);
+        },
+    ) {
+        recipe.black_and_white = None;
+        delta.commit = true;
+    }
+}
+
+// ---- History, Snapshots & Styles (Shared across Easy & Advanced) -----------------
+
+fn show_history_section(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output) {
+    let badge = (!f.history_entries.is_empty()).then(|| f.history_entries.len().to_string());
+    widgets::collapsible_section(
+        ui,
+        p,
+        "edit-history-sec",
+        &f.tr.t("edit-history"),
+        false,
+        badge.as_deref(),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if f.history_entries.is_empty() {
+                ui.label(RichText::new(f.tr.t("filter-none")).size(11.5).color(p.tertiary));
+                return;
+            }
+            // Show newest step on top, matching Swift HistoryPanel.
+            for (idx, entry) in f.history_entries.iter().enumerate().rev() {
+                let is_current = idx == f.history_cursor;
+                let is_future = idx > f.history_cursor;
+                let step_badge = format!("#{}", idx + 1);
+                let (clicked, _) = selectable_list_row(
+                    ui,
+                    p,
+                    ("history-row", idx),
+                    Some(if is_current { Icon::Check } else { Icon::Undo }),
+                    entry,
+                    Some(&step_badge),
+                    is_current,
+                    false,
+                    is_future,
+                );
+                if clicked && !is_current {
+                    out.actions.push(Action::DevelopJumpHistory(idx));
                 }
             }
         },
     );
 }
 
-fn show_adv_adjust_tab(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta) {
-    widgets::collapsible_section(ui, p, "adv-light", &f.tr.t("inspector-section-light"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        slider_exposure(ui, p, f, recipe, delta, "adv-exp");
-        slider_contrast(ui, p, f, recipe, delta, "adv-con");
-        slider_brightness(ui, p, f, recipe, delta, "adv-bri");
-    });
-
-    widgets::collapsible_section(ui, p, "adv-hdr", &f.tr.t("inspector-section-hdr"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        slider_highlights(ui, p, f, recipe, delta, "adv-hl");
-        slider_shadows(ui, p, f, recipe, delta, "adv-sh");
-        slider_whites(ui, p, f, recipe, delta, "adv-wh");
-        slider_blacks(ui, p, f, recipe, delta, "adv-bl");
-    });
-
-    widgets::collapsible_section(ui, p, "adv-levels", &f.tr.t("inspector-section-levels"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        let mut ib = recipe.levels.map_or(0.0, |l| l.input_black) as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-lvl-black",
-            &f.tr.t("inspector-levels-black"),
-            &mut ib,
-            0.0..=0.95,
-            0.0,
-            2,
-            "",
-        );
-        if r.changed {
-            let lv = recipe.levels.get_or_insert_with(Levels::default);
-            lv.input_black = f64::from(ib).min((lv.input_white - 0.01).max(0.0));
-        }
-        delta.record(r, false);
-
-        let mut iw = recipe.levels.map_or(1.0, |l| l.input_white) as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-lvl-white",
-            &f.tr.t("inspector-levels-white"),
-            &mut iw,
-            0.05..=1.0,
-            1.0,
-            2,
-            "",
-        );
-        if r.changed {
-            let lv = recipe.levels.get_or_insert_with(Levels::default);
-            lv.input_white = f64::from(iw).max((lv.input_black + 0.01).min(1.0));
-        }
-        delta.record(r, false);
-
-        let mut mid = recipe.levels.map_or(1.0, |l| l.midtone) as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-lvl-mid",
-            &f.tr.t("inspector-levels-midtone"),
-            &mut mid,
-            0.1..=4.0,
-            1.0,
-            2,
-            "",
-        );
-        if r.changed {
-            recipe.levels.get_or_insert_with(Levels::default).midtone = f64::from(mid);
-        }
-        delta.record(r, false);
-    });
-}
-
-fn show_adv_color_tab(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta) {
-    widgets::collapsible_section(ui, p, "adv-color", &f.tr.t("inspector-section-color"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        slider_temperature(ui, p, f, recipe, delta, "adv-temp");
-        slider_tint(ui, p, f, recipe, delta, "adv-tint");
-        slider_saturation(ui, p, f, recipe, delta, "adv-sat");
-        slider_dehaze(ui, p, f, recipe, delta, "adv-dehaze");
-    });
-}
-
-fn show_adv_detail_tab(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta) {
-    widgets::collapsible_section(ui, p, "adv-detail", &f.tr.t("inspector-section-detail"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        slider_clarity(ui, p, f, recipe, delta, "adv-clarity");
-
-        // Operator selector (Local Laplacian / Guided)
-        let mut mode = recipe.clarity.map_or(ClarityMode::LocalLaplacian, |c| c.mode);
-        let prev_mode = mode;
-        let mode_label = |m: ClarityMode| match m {
-            ClarityMode::LocalLaplacian => f.tr.t("inspector-mode-llap"),
-            ClarityMode::Guided => f.tr.t("inspector-mode-guided"),
-            ClarityMode::Blur => "Blur".to_owned(),
-        };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(f.tr.t("inspector-clarity-mode")).size(12.0).color(p.secondary));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("adv-clarity-operator")
-                    .selected_text(mode_label(mode))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut mode,
-                            ClarityMode::LocalLaplacian,
-                            mode_label(ClarityMode::LocalLaplacian),
-                        );
-                        ui.selectable_value(&mut mode, ClarityMode::Guided, mode_label(ClarityMode::Guided));
-                    });
-            });
-        });
-        if mode != prev_mode {
-            recipe.clarity.get_or_insert_with(Clarity::default).mode = mode;
-            delta.commit = true;
-        }
-
-        let mut structure = recipe.clarity.map_or(0.0, |c| c.structure) as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-structure",
-            &f.tr.t("inspector-structure"),
-            &mut structure,
-            -100.0..=100.0,
-            0.0,
-            0,
-            "",
-        );
-        if r.changed {
-            recipe.clarity.get_or_insert_with(Clarity::default).structure = f64::from(structure);
-        }
-        delta.record(r, false);
-
-        let mut compress = recipe.clarity.map_or(0.0, |c| c.compress) as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-compress",
-            &f.tr.t("inspector-compress"),
-            &mut compress,
-            0.0..=100.0,
-            0.0,
-            0,
-            "",
-        );
-        if r.changed {
-            recipe.clarity.get_or_insert_with(Clarity::default).compress = f64::from(compress);
-        }
-        delta.record(r, false);
-
-        let mut radius = recipe.clarity.map_or(256.0, |c| c.radius) as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-radius",
-            &f.tr.t("inspector-radius"),
-            &mut radius,
-            16.0..=512.0,
-            256.0,
-            0,
-            " px",
-        );
-        if r.changed {
-            recipe.clarity.get_or_insert_with(Clarity::default).radius = f64::from(radius);
-        }
-        delta.record(r, false);
-    });
-}
-
-fn show_adv_effects_tab(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta) {
-    widgets::collapsible_section(ui, p, "adv-vignette-sec", &f.tr.t("inspector-vignette"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        slider_vignette_amount(ui, p, f, recipe, delta, "adv-vig-amt");
-
-        let mut midpoint = recipe.vignette.map_or(50.0, |v| v.midpoint) as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-vig-mid",
-            "Midpoint",
-            &mut midpoint,
-            0.0..=100.0,
-            50.0,
-            0,
-            "",
-        );
-        if r.changed {
-            recipe.vignette.get_or_insert_with(Vignette::default).midpoint = f64::from(midpoint);
-        }
-        delta.record(r, false);
-
-        let mut feather = recipe.vignette.map_or(50.0, |v| v.feather) as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-vig-feather",
-            "Feather",
-            &mut feather,
-            0.0..=100.0,
-            50.0,
-            0,
-            "",
-        );
-        if r.changed {
-            recipe.vignette.get_or_insert_with(Vignette::default).feather = f64::from(feather);
-        }
-        delta.record(r, false);
-    });
-
-    widgets::collapsible_section(ui, p, "adv-grain-sec", &f.tr.t("inspector-grain"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        slider_grain_amount(ui, p, f, recipe, delta, "adv-grain-amt");
-
-        let mut size = recipe.grain.map_or(25.0, |g| g.size) as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-grain-size",
-            "Size",
-            &mut size,
-            0.0..=100.0,
-            25.0,
-            0,
-            "",
-        );
-        if r.changed {
-            recipe.grain.get_or_insert_with(Grain::default).size = f64::from(size);
-        }
-        delta.record(r, false);
-    });
-}
-
-fn show_adv_monochrome_tab(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta) {
-    widgets::collapsible_section(ui, p, "adv-bw-sec", &f.tr.t("inspector-section-bw"), true, None, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-
-        let mut enabled = recipe.black_and_white.is_some_and(|b| b.enabled);
-        if ui.checkbox(&mut enabled, f.tr.t("inspector-mono")).changed() {
-            recipe.black_and_white.get_or_insert_with(BlackAndWhite::default).enabled = enabled;
-            delta.commit = true;
-        }
-
-        ui.add_space(4.0);
-
-        let bw = recipe.black_and_white.unwrap_or_default();
-        let mut channels = [
-            ("adv-bw-red", f.tr.t("inspector-bw-red"), bw.red as f32),
-            ("adv-bw-yellow", "Yellow".to_owned(), bw.yellow as f32),
-            ("adv-bw-green", f.tr.t("inspector-bw-green"), bw.green as f32),
-            ("adv-bw-cyan", "Cyan".to_owned(), bw.cyan as f32),
-            ("adv-bw-blue", f.tr.t("inspector-bw-blue"), bw.blue as f32),
-            ("adv-bw-magenta", "Magenta".to_owned(), bw.magenta as f32),
-        ];
-
-        for (idx, (id, lbl, val)) in channels.iter_mut().enumerate() {
-            let r = widgets::precision_slider(ui, p, *id, lbl, val, -100.0..=100.0, 0.0, 0, "");
-            if r.changed {
-                let target = recipe.black_and_white.get_or_insert_with(BlackAndWhite::default);
-                match idx {
-                    0 => target.red = f64::from(*val),
-                    1 => target.yellow = f64::from(*val),
-                    2 => target.green = f64::from(*val),
-                    3 => target.cyan = f64::from(*val),
-                    4 => target.blue = f64::from(*val),
-                    _ => target.magenta = f64::from(*val),
+fn show_snapshots_section(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let badge = (!f.selected_snapshots.is_empty()).then(|| f.selected_snapshots.len().to_string());
+    widgets::collapsible_section(
+        ui,
+        p,
+        "edit-snapshots-sec",
+        &f.tr.t("inspector-snapshots"),
+        false,
+        badge.as_deref(),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            if f.selected_snapshots.is_empty() {
+                ui.label(RichText::new(f.tr.t("filter-none")).size(11.5).color(p.tertiary));
+            } else {
+                for snap in f.selected_snapshots {
+                    let (clicked, deleted) = show_snapshot_row(ui, p, snap);
+                    if deleted {
+                        out.actions.push(Action::DeleteSnapshot(snap.id.clone()));
+                    } else if clicked {
+                        out.actions.push(Action::ApplySnapshot(snap.id.clone()));
+                    }
                 }
             }
-            delta.record(r, false);
-        }
 
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        let mut tone_hue = bw.tone_hue as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-bw-tone-hue",
-            &f.tr.t("inspector-bw-tone"),
-            &mut tone_hue,
-            0.0..=360.0,
-            0.0,
-            0,
-            "°",
-        );
-        if r.changed {
-            recipe.black_and_white.get_or_insert_with(BlackAndWhite::default).tone_hue = f64::from(tone_hue);
-        }
-        delta.record(r, false);
-
-        let mut tone_strength = bw.tone_strength as f32;
-        let r = widgets::precision_slider(
-            ui,
-            p,
-            "adv-bw-tone-strength",
-            &f.tr.t("inspector-bw-strength"),
-            &mut tone_strength,
-            0.0..=100.0,
-            0.0,
-            0,
-            "",
-        );
-        if r.changed {
-            recipe.black_and_white.get_or_insert_with(BlackAndWhite::default).tone_strength = f64::from(tone_strength);
-        }
-        delta.record(r, false);
-    });
+            ui.add_space(4.0);
+            if inline_text_submit_row(
+                ui,
+                p,
+                "inspector-new-snapshot-input",
+                &mut st.new_snapshot_name,
+                &f.tr.t("inspector-new-snapshot"),
+                Icon::Plus,
+                &f.tr.t("cmd-develop-snapshot-create"),
+            ) {
+                let trimmed = st.new_snapshot_name.trim().to_owned();
+                if !trimmed.is_empty() {
+                    out.actions.push(Action::CreateSnapshot(trimmed));
+                    st.new_snapshot_name.clear();
+                }
+            }
+        },
+    );
 }
 
-fn show_snapshots_and_styles_section(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
-    let total = f.selected_snapshots.len() + f.styles.len();
-    let badge = (total > 0).then(|| total.to_string());
-    let title = format!("{} & {}", f.tr.t("inspector-snapshots"), f.tr.t("inspector-styles"));
-
-    widgets::collapsible_section(ui, p, "adv-snapshots-styles", &title, false, badge.as_deref(), |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-
-        // ── Snapshots ────────────────────────────────────────────────────────
-        ui.label(
-            RichText::new(f.tr.t("inspector-snapshots").to_uppercase())
-                .font(FontId::new(10.5, semibold()))
-                .color(p.secondary),
-        );
-
-        for snap in f.selected_snapshots {
-            let (clicked, deleted) = show_snapshot_row(ui, p, snap);
-            if deleted {
-                out.actions.push(Action::DeleteSnapshot(snap.id.clone()));
-            } else if clicked {
-                out.actions.push(Action::ApplySnapshot(snap.id.clone()));
+fn show_styles_section(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let badge = (!f.styles.is_empty()).then(|| f.styles.len().to_string());
+    widgets::collapsible_section(
+        ui,
+        p,
+        "edit-styles-sec",
+        &f.tr.t("inspector-styles"),
+        false,
+        badge.as_deref(),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            if f.styles.is_empty() {
+                ui.label(RichText::new(f.tr.t("filter-none")).size(11.5).color(p.tertiary));
+            } else {
+                for style in f.styles {
+                    let (clicked, deleted) = show_style_row(ui, p, style);
+                    if deleted {
+                        out.actions.push(Action::DeleteStyle(style.id.clone()));
+                    } else if clicked {
+                        out.actions.push(Action::ApplyStyle(style.id.clone()));
+                    }
+                }
             }
-        }
 
-        if inline_text_submit_row(
-            ui,
-            p,
-            "inspector-new-snapshot-input",
-            &mut st.new_snapshot_name,
-            &f.tr.t("inspector-new-snapshot"),
-            Icon::Plus,
-            &f.tr.t("cmd-develop-snapshot-create"),
-        ) {
-            let trimmed = st.new_snapshot_name.trim().to_owned();
-            if !trimmed.is_empty() {
-                out.actions.push(Action::CreateSnapshot(trimmed));
-                st.new_snapshot_name.clear();
+            ui.add_space(4.0);
+            if inline_text_submit_row(
+                ui,
+                p,
+                "inspector-new-style-input",
+                &mut st.new_style_name,
+                &f.tr.t("inspector-save-style"),
+                Icon::Plus,
+                &f.tr.t("cmd-develop-style-save"),
+            ) {
+                let trimmed = st.new_style_name.trim().to_owned();
+                if !trimmed.is_empty() {
+                    out.actions.push(Action::SaveStyle(trimmed));
+                    st.new_style_name.clear();
+                }
             }
-        }
-
-        ui.add_space(8.0);
-
-        // ── Styles ───────────────────────────────────────────────────────────
-        ui.label(
-            RichText::new(f.tr.t("inspector-styles").to_uppercase())
-                .font(FontId::new(10.5, semibold()))
-                .color(p.secondary),
-        );
-
-        for style in f.styles {
-            let (clicked, deleted) = show_style_row(ui, p, style);
-            if deleted {
-                out.actions.push(Action::DeleteStyle(style.id.clone()));
-            } else if clicked {
-                out.actions.push(Action::ApplyStyle(style.id.clone()));
-            }
-        }
-
-        if inline_text_submit_row(
-            ui,
-            p,
-            "inspector-new-style-input",
-            &mut st.new_style_name,
-            &f.tr.t("inspector-save-style"),
-            Icon::Plus,
-            &f.tr.t("cmd-develop-style-save"),
-        ) {
-            let trimmed = st.new_style_name.trim().to_owned();
-            if !trimmed.is_empty() {
-                out.actions.push(Action::SaveStyle(trimmed));
-                st.new_style_name.clear();
-            }
-        }
-    });
+        },
+    );
 }
 
 fn show_snapshot_row(ui: &mut Ui, p: &Palette, snap: &SnapshotEntry) -> (bool, bool) {
@@ -1616,6 +3019,7 @@ fn show_snapshot_row(ui: &mut Ui, p: &Palette, snap: &SnapshotEntry) -> (bool, b
         time_hint.as_deref(),
         false,
         true,
+        false,
     )
 }
 
@@ -1630,6 +3034,7 @@ fn show_style_row(ui: &mut Ui, p: &Palette, style: &StyleEntry) -> (bool, bool) 
         kind_badge,
         false,
         true,
+        false,
     )
 }
 
@@ -1741,17 +3146,19 @@ fn slider_temperature(
     let mut v = recipe
         .white_balance
         .and_then(|w| w.temperature)
-        .unwrap_or(WhiteBalance::NEUTRAL_TEMP) as f32;
-    let r = widgets::precision_slider(
+        .unwrap_or(WhiteBalance::NEUTRAL_TEMP)
+        .clamp(2000.0, 15000.0) as f32;
+    let r = widgets::precision_slider_gradient(
         ui,
         p,
         id,
         &f.tr.t("inspector-temp"),
         &mut v,
-        2500.0..=12000.0,
+        2000.0..=15000.0,
         WhiteBalance::NEUTRAL_TEMP as f32,
         0,
         " K",
+        SliderGradient::Kelvin,
     );
     if r.changed {
         recipe.white_balance.get_or_insert_with(WhiteBalance::default).temperature = Some(f64::from(v));
@@ -1760,8 +3167,23 @@ fn slider_temperature(
 }
 
 fn slider_tint(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecipe, delta: &mut EditDelta, id: &str) {
-    let mut v = recipe.white_balance.and_then(|w| w.tint).unwrap_or(0.0) as f32;
-    let r = widgets::precision_slider(ui, p, id, &f.tr.t("inspector-tint"), &mut v, -150.0..=150.0, 0.0, 0, "");
+    let mut v = recipe
+        .white_balance
+        .and_then(|w| w.tint)
+        .unwrap_or(0.0)
+        .clamp(-50.0, 50.0) as f32;
+    let r = widgets::precision_slider_gradient(
+        ui,
+        p,
+        id,
+        &f.tr.t("inspector-tint"),
+        &mut v,
+        -50.0..=50.0,
+        0.0,
+        0,
+        "",
+        SliderGradient::Tint,
+    );
     if r.changed {
         recipe.white_balance.get_or_insert_with(WhiteBalance::default).tint = Some(f64::from(v));
     }
@@ -1822,17 +3244,59 @@ fn slider_grain_amount(
 // Compact Custom Inspector Controls
 // ============================================================================
 
-fn show_empty_placeholder(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, subtitle: &str) {
-    ui.add_space(36.0);
-    ui.vertical_centered(|ui| {
-        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-        if ui.is_rect_visible(icon_rect) {
-            icons::paint(ui.painter(), icon_rect, icon, p.tertiary);
+fn show_empty_state(ui: &mut Ui, p: &Palette, icon: Icon, message: &str, bottom_pad: f32) {
+    let avail = ui.available_rect_before_wrap();
+    let usable_h = (avail.height() - bottom_pad).max(80.0);
+    let center_rect = Rect::from_min_size(avail.min, Vec2::new(avail.width(), usable_h));
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(center_rect)
+            .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
+        |ui| {
+            ui.vertical_centered(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                if ui.is_rect_visible(icon_rect) {
+                    icons::paint(ui.painter(), icon_rect, icon, p.tertiary);
+                }
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(message)
+                            .font(FontId::new(12.5, FontFamily::Proportional))
+                            .color(p.secondary),
+                    )
+                    .wrap(),
+                );
+            });
+        },
+    );
+}
+
+fn compact_icon_button(ui: &mut Ui, p: &Palette, icon: Icon, active: bool, tooltip: &str) -> Response {
+    let size = Vec2::new(22.0, 20.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let radius = CornerRadius::same(5);
+        if active {
+            ui.painter()
+                .rect_filled(rect, radius, p.accent.gamma_multiply(if p.dark { 0.24 } else { 0.14 }));
+        } else if hovered {
+            ui.painter().rect_filled(rect, radius, p.hover);
         }
-        ui.add_space(6.0);
-        ui.label(RichText::new(title).font(FontId::new(13.0, semibold())).color(p.secondary));
-        ui.label(RichText::new(subtitle).size(11.5).color(p.tertiary));
-    });
+        let fg = if active {
+            p.accent
+        } else if hovered {
+            p.text
+        } else {
+            p.secondary
+        };
+        icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(12.5)), icon, fg);
+    }
+    if !tooltip.is_empty() {
+        resp = resp.on_hover_text(tooltip);
+    }
+    resp
 }
 
 fn inline_badge(
@@ -1990,8 +3454,8 @@ fn inline_text_submit_row(
         Pos2::new((btn_rect.left() - 3.0).max(rect.left() + 20.0), rect.bottom() - 2.0),
     );
 
-    let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let stroke_idx = ui.painter().add(egui::Shape::Noop);
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let stroke_idx = ui.painter().add(Shape::Noop);
 
     let edit_resp = ui
         .scope_builder(
@@ -2016,9 +3480,9 @@ fn inline_text_submit_row(
     } else {
         Stroke::new(1.0, p.hairline)
     };
-    ui.painter().set(bg_idx, egui::Shape::rect_filled(rect, radius, fill));
+    ui.painter().set(bg_idx, Shape::rect_filled(rect, radius, fill));
     ui.painter()
-        .set(stroke_idx, egui::Shape::rect_stroke(rect, radius, stroke, StrokeKind::Inside));
+        .set(stroke_idx, Shape::rect_stroke(rect, radius, stroke, StrokeKind::Inside));
 
     let btn_resp = ui
         .interact(btn_rect, ui.make_persistent_id((id_salt, "submit")), Sense::click())
@@ -2046,7 +3510,7 @@ fn inline_text_submit_row(
     enter || btn_resp.clicked()
 }
 
-/// Compact selectable list row with optional icon, trailing subtitle/badge, and optional delete `×`.
+/// Compact selectable list row with optional icon, trailing subtitle/badge, dimmed style, and optional delete `×`.
 /// Returns `(row_clicked, delete_clicked)`.
 #[allow(clippy::too_many_arguments)]
 fn selectable_list_row(
@@ -2058,6 +3522,7 @@ fn selectable_list_row(
     badge: Option<&str>,
     selected: bool,
     deletable: bool,
+    dimmed: bool,
 ) -> (bool, bool) {
     let w = ui.available_width().max(80.0);
     let h = 24.0;
@@ -2087,7 +3552,13 @@ fn selectable_list_row(
 
         let mut x = rect.left() + 7.0;
         if let Some(ic) = icon {
-            let ic_fg = if selected { p.accent } else { p.secondary };
+            let ic_fg = if selected {
+                p.accent
+            } else if dimmed {
+                p.tertiary
+            } else {
+                p.secondary
+            };
             let ic_rect = Rect::from_center_size(Pos2::new(x + 6.0, rect.center().y), Vec2::splat(12.0));
             icons::paint(ui.painter(), ic_rect, ic, ic_fg);
             x += 18.0;
@@ -2111,7 +3582,13 @@ fn selectable_list_row(
         let text_w = (right_limit - x).max(0.0);
         if text_w > 4.0 {
             let font = FontId::new(12.0, if selected { semibold() } else { FontFamily::Proportional });
-            let fg = if selected { p.text } else { p.text.gamma_multiply(0.92) };
+            let fg = if selected {
+                p.text
+            } else if dimmed {
+                p.tertiary
+            } else {
+                p.text.gamma_multiply(0.92)
+            };
             let mut job = egui::text::LayoutJob::single_section(
                 label.to_owned(),
                 egui::text::TextFormat { font_id: font, color: fg, ..Default::default() },
@@ -2271,6 +3748,11 @@ fn layer_list_row(
 // Formatting Helpers
 // ============================================================================
 
+fn tr_or(tr: &crate::i18n::Tr, id: &str, fallback: &str) -> String {
+    let s = tr.t(id);
+    if s == id { fallback.to_owned() } else { s }
+}
+
 fn kind_label(tr: &crate::i18n::Tr, kind: MediaKind) -> String {
     tr.t(match kind {
         MediaKind::Image => "kind-image",
@@ -2278,6 +3760,32 @@ fn kind_label(tr: &crate::i18n::Tr, kind: MediaKind) -> String {
         MediaKind::Video => "kind-video",
         MediaKind::Sidecar => "kind-sidecar",
     })
+}
+
+fn parent_folder_name(path: &std::path::Path) -> Option<String> {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn format_dimensions_mp(w: u32, h: u32) -> String {
+    let mp = (f64::from(w) * f64::from(h)) / 1_000_000.0;
+    format!("{w} × {h} ({mp:.1} MP)")
+}
+
+fn format_orientation(ori: u16) -> Option<&'static str> {
+    match ori {
+        1 => None,
+        2 => Some("Flip H"),
+        3 => Some("180°"),
+        4 => Some("Flip V"),
+        5 => Some("90° CW + Flip"),
+        6 => Some("90° CW"),
+        7 => Some("90° CCW + Flip"),
+        8 => Some("90° CCW"),
+        _ => None,
+    }
 }
 
 fn format_camera(make: Option<&str>, model: Option<&str>) -> Option<String> {
@@ -2363,6 +3871,7 @@ fn format_video_info(duration: Option<f64>, codec: Option<&str>) -> Option<Strin
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
@@ -2400,6 +3909,30 @@ mod tests {
         }
     }
 
+    fn sample_second_item() -> SessionItem {
+        SessionItem {
+            key: 43,
+            root_key: 1,
+            path: PathBuf::from("/Photos/2026/IMG_0043.JPG"),
+            rel_path: "2026/IMG_0043.JPG".into(),
+            kind: MediaKind::Image,
+            size: 6_200_000,
+            modified: Some(UNIX_EPOCH + Duration::from_secs(1_765_548_100)),
+            modified_secs: Some(1_765_548_100.0),
+            pixel_size: Some((1200, 800)),
+            orientation: Some(6),
+            rating: Some(2),
+            is_rejected: true,
+            label: Some("red".into()),
+            camera_make: Some("Fujifilm".into()),
+            camera_model: Some("X-T5".into()),
+            has_edit: false,
+            has_note: false,
+            is_binned: false,
+            duration_seconds: None,
+        }
+    }
+
     fn sample_exif() -> FileMetadata {
         FileMetadata {
             capture_date: Some(1_765_548_000.0),
@@ -2432,24 +3965,61 @@ mod tests {
             }),
             clarity: Some(Clarity { amount: 15.0, structure: 10.0, compress: 5.0, ..Default::default() }),
             levels: Some(Levels { input_black: 0.02, input_white: 0.98, midtone: 1.05, ..Default::default() }),
-            black_and_white: Some(BlackAndWhite { enabled: false, red: 10.0, tone_hue: 42.0, tone_strength: 15.0, ..Default::default() }),
+            curves: Some(ToneCurve {
+                points: vec![
+                    CurvePoint { x: 0.0, y: 0.0 },
+                    CurvePoint { x: 0.25, y: 0.20 },
+                    CurvePoint { x: 0.75, y: 0.82 },
+                    CurvePoint { x: 1.0, y: 1.0 },
+                ],
+            }),
+            black_and_white: Some(BlackAndWhite {
+                enabled: false,
+                red: 10.0,
+                tone_hue: 42.0,
+                tone_strength: 15.0,
+                ..Default::default()
+            }),
             dehaze: Some(Dehaze { amount: 8.0 }),
             vignette: Some(Vignette { amount: -18.0, midpoint: 45.0, feather: 55.0 }),
             grain: Some(Grain { amount: 12.0, size: 30.0, seed: 7 }),
-            layers: Some(vec![Layer {
-                id: "m-1".into(),
-                name: "Sky Grad".into(),
-                enabled: true,
-                opacity: 0.85,
-                mask: Mask::LinearGradient { start: [0.5, 0.0], end: [0.5, 0.5], invert: false },
-                adjustments: LayerAdjustments { exposure: -0.75, contrast: 8.0, ..Default::default() },
-            }]),
+            layers: Some(vec![
+                Layer {
+                    id: "m-1".into(),
+                    name: "Sky Grad".into(),
+                    enabled: true,
+                    opacity: 0.85,
+                    mask: Mask::LinearGradient { start: [0.5, 0.0], end: [0.5, 0.5], invert: false },
+                    adjustments: LayerAdjustments { exposure: -0.75, contrast: 8.0, ..Default::default() },
+                },
+                Layer {
+                    id: "m-2".into(),
+                    name: "Subject Radial".into(),
+                    enabled: true,
+                    opacity: 0.9,
+                    mask: Mask::RadialGradient {
+                        center: [0.5, 0.5],
+                        radius: [0.3, 0.4],
+                        feather: 0.45,
+                        invert: false,
+                    },
+                    adjustments: LayerAdjustments { exposure: 0.4, warmth: 12.0, ..Default::default() },
+                },
+                Layer {
+                    id: "m-3".into(),
+                    name: "Highlights Luma".into(),
+                    enabled: true,
+                    opacity: 0.75,
+                    mask: Mask::LuminanceRange { low: 0.6, high: 1.0, feather: 0.15, invert: false },
+                    adjustments: LayerAdjustments { exposure: -0.5, ..Default::default() },
+                },
+            ]),
             ..Default::default()
         }
     }
 
     #[test]
-    fn exif_and_exposure_formatting() {
+    fn exif_dimensions_and_multi_stats_formatting() {
         let exif = sample_exif();
         assert_eq!(format_camera(Some("Sony"), Some("ILCE-7M4")).as_deref(), Some("Sony ILCE-7M4"));
         assert_eq!(format_camera(Some("Canon"), Some("Canon EOS R5")).as_deref(), Some("Canon EOS R5"));
@@ -2457,10 +4027,34 @@ mod tests {
             format_exposure_summary(&exif).as_deref(),
             Some("35 mm · f/2.8 · 1/250 s · ISO 100")
         );
+        assert_eq!(format_dimensions_mp(1200, 800), "1200 × 800 (1.0 MP)");
+        assert_eq!(format_orientation(1), None);
+        assert_eq!(format_orientation(6), Some("90° CW"));
         assert_eq!(format_shutter(2.0).as_deref(), Some("2 s"));
         assert_eq!(format_shutter(1.5).as_deref(), Some("1.5 s"));
         assert_eq!(format_epoch_secs(1_765_548_000.0, Some(0)), "2025-12-12 14:00");
         assert_eq!(format_video_info(Some(92.0), Some("hvc1")).as_deref(), Some("1:32 · hvc1"));
+
+        let items = [sample_item(), sample_second_item()];
+        let stats = summarize_multi_selection(&items, None);
+        assert_eq!(stats.raw_count, 1);
+        assert_eq!(stats.photo_count, 1);
+        assert_eq!(stats.min_stars, Some(2));
+        assert_eq!(stats.max_stars, Some(4));
+        assert_eq!(stats.uniform_stars, None);
+        assert_eq!(stats.rejected_count, 1);
+        assert_eq!(stats.uniform_label, None);
+        assert!(stats.present_labels.contains("blue"));
+        assert!(stats.present_labels.contains("red"));
+        assert_eq!(stats.cameras, vec!["Sony ILCE-7M4", "Fujifilm X-T5"]);
+
+        let all_tags = vec![
+            ("portrait".to_owned(), 5),
+            ("portugal".to_owned(), 2),
+            ("tokyo".to_owned(), 3),
+        ];
+        let existing = vec!["portrait".to_owned()];
+        assert_eq!(matching_tag_suggestions("por", &all_tags, &existing), vec!["portugal"]);
     }
 
     #[test]
@@ -2471,6 +4065,7 @@ mod tests {
         crate::theme::apply(&ctx, &p);
 
         let item = sample_item();
+        let multi_items = vec![sample_item(), sample_second_item()];
         let exif = sample_exif();
         let recipe = sample_recipe();
         let mut hist = Histogram::default();
@@ -2479,7 +4074,8 @@ mod tests {
 
         let sidebar_data = SidebarData {
             all_count: 10,
-            albums: vec![AlbumEntry { key: 7, name: "Selects".into(), count: 3 }],
+            albums: vec![AlbumEntry { key: 7, name: "Selects".into(), parent_key: None, count: 3 }],
+            tags: vec![("portrait".into(), 4), ("portugal".into(), 2), ("tokyo".into(), 3)],
             ..Default::default()
         };
         let scope = SidebarScope::AllMedia;
@@ -2492,7 +4088,13 @@ mod tests {
         }];
         let copies = vec![CopyEntry { id: "copy-1".into(), number: 1, has_edit: true }];
         let styles = vec![StyleEntry { id: "sty-1".into(), name: "Portra".into(), kind: "User".into() }];
-        let settings = Settings { language: None, cap_60: false, animate: false, auto_check_updates: false };
+        let history_entries = vec![
+            "Original".to_owned(),
+            "Exposure +0.35".to_owned(),
+            "Tone Curve".to_owned(),
+        ];
+        let filmstrip_thumbs = HashMap::new();
+        let settings = Settings::default();
 
         let base_frame = Frame {
             tr: &tr,
@@ -2506,7 +4108,8 @@ mod tests {
             total_items: 10,
             selected_index: Some(0),
             selected_count: 1,
-            selected_total_bytes: 96_000_000,
+            selected_total_bytes: 54_700_000,
+            selected_items: &multi_items[..1],
             selected_item: Some(&item),
             selected_exif: Some(&exif),
             selected_note: Some("Golden hour test shot"),
@@ -2516,15 +4119,20 @@ mod tests {
             active_copy_id: Some("copy-1"),
             styles: &styles,
             has_copied_recipe: true,
+            history_entries: &history_entries,
+            history_cursor: 1,
             viewing: true,
             split_active: false,
             last_scan: None,
             progress: None,
             grid_headers: &[],
             visible_tiles: &[],
+            day_bands: &[],
+            grid_visible_fraction: 1.0,
             grid_tile: 160.0,
             grid_scroll_fraction: 0.0,
             grid_date_range: None,
+            filmstrip_thumbs: &filmstrip_thumbs,
             viewer_zoom_pct: Some(100),
             compare: CompareChoice::Off,
             surround_bg: SurroundBg::Dark,
@@ -2532,16 +4140,19 @@ mod tests {
             video_playing: None,
             video_time: None,
             video_muted: false,
+            video_volume: 1.0,
             log_label: Some("S-Log3"),
             recipe: Some(&recipe),
             can_undo_edit: true,
-            can_redo_edit: false,
+            can_redo_edit: true,
             full_screen: false,
             mac: true,
             leading_inset: 78.0,
             surface: "Rgba16Float",
             headroom: Some(2.0),
             fps: Some(120.0),
+            cache_bytes: 0,
+            team_status: None,
             updates_available: false,
             app_version: "0.4.0",
             settings,
@@ -2558,21 +4169,29 @@ mod tests {
 
         let mut st = WindowUi { inspector: true, ..Default::default() };
 
-        // 1. Info face — single selection
+        // 1. Info face — single selection with note & tag autocomplete
         st.inspector_face = InspectorFace::Info;
-        let f_single = base_frame;
-        let _ = run_frame(&mut st, &f_single);
+        st.new_tag_text = "por".into();
+        let _ = run_frame(&mut st, &base_frame);
         assert_eq!(st.notes_item_key, Some(42));
         assert_eq!(st.notes_draft, "Golden hour test shot");
+        assert!(st.notes_expanded);
+
+        // 1b. Single selection with empty note (collapsed "+ Add Note" button)
+        let f_empty_note = Frame { selected_note: None, ..base_frame };
+        st.notes_item_key = None;
+        let _ = run_frame(&mut st, &f_empty_note);
+        assert!(!st.notes_expanded);
 
         // 2. Info face — multi selection
-        let f_multi = Frame { selected_count: 4, ..base_frame };
+        let f_multi = Frame { selected_count: 2, selected_items: &multi_items, ..base_frame };
         let _ = run_frame(&mut st, &f_multi);
 
         // 3. Info face — empty selection
         let f_none = Frame {
             selected_index: None,
             selected_count: 0,
+            selected_items: &[],
             selected_item: None,
             selected_exif: None,
             recipe: None,
@@ -2580,26 +4199,34 @@ mod tests {
         };
         let _ = run_frame(&mut st, &f_none);
 
-        // 4. Edit face — placeholder when no recipe
+        // 4. Edit face — placeholder when no selection/recipe
         st.inspector_face = InspectorFace::Edit;
         let _ = run_frame(&mut st, &f_none);
 
-        // 5. Edit face — Easy mode
+        // 5. Edit face — Easy mode with multi-selection Sync banner
         st.edit_mode = EditMode::Easy;
-        let _ = run_frame(&mut st, &f_single);
+        let _ = run_frame(&mut st, &f_multi);
 
-        // 6. Edit face — Advanced mode across all 5 tabs + active layer
+        // 6. Edit face — Advanced mode across all 5 tabs & all 3 mask types + curve channels
         st.edit_mode = EditMode::Advanced;
-        st.active_layer_idx = Some(0);
+        for layer_idx in 0..3 {
+            st.active_layer_idx = Some(layer_idx);
+            let _ = run_frame(&mut st, &base_frame);
+        }
         for tab in [EditTab::Adjust, EditTab::Color, EditTab::Detail, EditTab::Effects, EditTab::Monochrome] {
             st.edit_tab = tab;
-            let _ = run_frame(&mut st, &f_single);
+            let _ = run_frame(&mut st, &base_frame);
+        }
+        for ch in [CurveChannel::Rgb, CurveChannel::Red, CurveChannel::Green, CurveChannel::Blue] {
+            st.curve_channel = ch;
+            st.edit_tab = EditTab::Adjust;
+            let _ = run_frame(&mut st, &base_frame);
         }
 
-        // 7. Light palette + German locale (tests wider localized pill labels & stacked footer)
+        // 7. Light palette + German locale
         let tr_de = Tr::new(Language::German);
         let p_light = Palette::new(SystemLook { dark: false, accent: Some([0x00, 0x7a, 0xff]) });
-        let f_de = Frame { tr: &tr_de, palette: &p_light, ..f_single };
+        let f_de = Frame { tr: &tr_de, palette: &p_light, ..base_frame };
         let _ = run_frame(&mut st, &f_de);
     }
 }

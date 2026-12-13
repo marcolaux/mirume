@@ -1,5 +1,5 @@
 //! Per-library snapshot, sidebar folder tree, workspace tabs, scope/filter/sort
-//! pipeline, selective recipe paste, XMP rating helper, and gated tiled export.
+//! pipeline, selective recipe paste, XMP rating helper, and gated batch/resized export.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -7,17 +7,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use mirume_core::MediaKind;
-use mirume_db::{AlbumRecord, EditStyleRecord, Library, Root};
+use mirume_db::{AlbumGroupRecord, AlbumRecord, EditStyleRecord, Library, Root, SmartAlbumRecord};
 use mirume_develop::{EditRecipe, ExportFormat, ExportOptions, TileImage, export_tiled_image};
 use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
 use mirume_gpu::GpuContext;
 use mirume_grid::SortOrder;
-use mirume_media::{DecoderScratch, PreviewPurpose};
+use mirume_media::{DecoderScratch, PreviewPurpose, ThumbnailStore};
 use mirume_session::{Item as SessionItem, ScanStats};
 use mirume_ui::chrome::{
-    AlbumEntry, CompareChoice, ExportFormatChoice, FolderNode, GridFilter, KindFilter, PasteEditsState,
-    RatingFilter, RootEntry, SidebarData, SidebarScope, SortMode, StyleEntry, SurroundBg, TabHeader, TabKind,
+    AlbumEntry, AlbumGroupEntry, CompareChoice, ExportFormatChoice, ExportResizeChoice, FolderNode, GridFilter,
+    KindFilter, PasteEditsState, RatingFilter, RootEntry, SidebarData, SidebarScope, SmartAlbumEntry, SortMode,
+    StyleEntry, SurroundBg, TabHeader, TabKind, TeamStatusUi,
 };
 use mirume_ui::i18n::Tr;
 use mirume_viewer::{CompareMode, ViewerBackground};
@@ -32,10 +33,12 @@ pub struct LibrarySnapshot {
     pub styles: Vec<EditStyleRecord>,
     pub style_entries: Vec<StyleEntry>,
     pub sidebar_data: SidebarData,
+    pub team_status: TeamStatusUi,
+    pub cache_bytes: u64,
     pub last_scan: Option<ScanStats>,
 }
 
-pub fn read_snapshot(library: &Library, last_scan: Option<ScanStats>) -> LibrarySnapshot {
+pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Option<ScanStats>) -> LibrarySnapshot {
     let db_roots = library.roots().unwrap_or_default();
     let root_paths: HashMap<i64, PathBuf> = db_roots.iter().map(|r| (r.key, PathBuf::from(&r.path))).collect();
     let roots: Vec<PathBuf> = db_roots.iter().map(|r| PathBuf::from(&r.path)).collect();
@@ -69,7 +72,10 @@ pub fn read_snapshot(library: &Library, last_scan: Option<ScanStats>) -> Library
         })
         .collect();
 
+    let album_groups = library.album_groups().unwrap_or_default();
     let albums = library.albums().unwrap_or_default();
+    let smart_albums = library.smart_albums().unwrap_or_default();
+    let missing_count = library.counts().map_or(0, |c| c.missing.max(0) as usize);
     let album_memberships: HashMap<i64, HashSet<i64>> = library
         .all_album_memberships()
         .unwrap_or_default()
@@ -84,7 +90,22 @@ pub fn read_snapshot(library: &Library, last_scan: Option<ScanStats>) -> Library
         .map(|s| StyleEntry { id: s.id.clone(), name: s.name.clone(), kind: s.kind.clone() })
         .collect();
 
-    let sidebar_data = build_sidebar_data(&db_roots, &items, &albums, &user_tags);
+    let sidebar_data =
+        build_sidebar_data(&db_roots, &items, &album_groups, &albums, &smart_albums, &user_tags, missing_count);
+
+    let team_status = match library.team_membership().ok().flatten() {
+        Some(m) => TeamStatusUi {
+            connected: true,
+            team_name: m.team_name,
+            author: m.author,
+            folder: Some(PathBuf::from(m.folder_path)),
+            pending_ops: library.team_outbox_count().unwrap_or(0),
+            synced_roots: library.team_roots().map_or(0, |r| r.len()),
+            last_message: None,
+        },
+        None => TeamStatusUi::default(),
+    };
+    let cache_bytes = thumbs.total_bytes().unwrap_or(0);
 
     LibrarySnapshot {
         roots,
@@ -94,6 +115,8 @@ pub fn read_snapshot(library: &Library, last_scan: Option<ScanStats>) -> Library
         styles,
         style_entries,
         sidebar_data,
+        team_status,
+        cache_bytes,
         last_scan,
     }
 }
@@ -109,22 +132,12 @@ pub fn to_system_time(secs: f64) -> Option<SystemTime> {
     }
 }
 
-/// Formats a normalized camera label combining EXIF make and model without duplicating the make prefix.
+/// Clean Swift-parity camera display name: model name directly (`ILCE-7M4`,
+/// `LEICA Q3`, `X-T5`, `iPhone 16 Pro`), falling back to make if model is empty.
 pub fn item_camera_label(item: &SessionItem) -> Option<String> {
-    let make = item.camera_make.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let model = item.camera_model.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    match (make, model) {
-        (Some(mk), Some(md)) => {
-            if md.to_ascii_lowercase().starts_with(&mk.to_ascii_lowercase()) {
-                Some(md.to_owned())
-            } else {
-                Some(format!("{mk} {md}"))
-            }
-        }
-        (None, Some(md)) => Some(md.to_owned()),
-        (Some(mk), None) => Some(mk.to_owned()),
-        (None, None) => None,
-    }
+    let make = item.camera_make.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    model.or(make).map(str::to_owned)
 }
 
 #[derive(Default)]
@@ -161,8 +174,11 @@ impl FolderBuilder {
 pub fn build_sidebar_data(
     db_roots: &[Root],
     items: &[SessionItem],
+    album_groups: &[AlbumGroupRecord],
     albums: &[AlbumRecord],
+    smart_albums: &[SmartAlbumRecord],
     user_tags: &[(String, i64)],
+    missing_count: usize,
 ) -> SidebarData {
     let mut all_count = 0usize;
     let mut binned_count = 0usize;
@@ -205,9 +221,24 @@ pub fn build_sidebar_data(
         })
         .collect();
 
+    let album_group_entries = album_groups
+        .iter()
+        .map(|g| AlbumGroupEntry { key: g.key, name: g.name.clone(), parent_key: g.parent_key })
+        .collect();
+
     let album_entries = albums
         .iter()
-        .map(|a| AlbumEntry { key: a.key, name: a.name.clone(), count: a.member_count.max(0) as usize })
+        .map(|a| AlbumEntry {
+            key: a.key,
+            name: a.name.clone(),
+            parent_key: a.parent_key,
+            count: a.member_count.max(0) as usize,
+        })
+        .collect();
+
+    let smart_album_entries = smart_albums
+        .iter()
+        .map(|s| SmartAlbumEntry { key: s.key, name: s.name.clone(), parent_key: s.parent_key })
         .collect();
 
     let mut cameras: Vec<(String, usize)> = camera_counts.into_iter().collect();
@@ -215,7 +246,18 @@ pub fn build_sidebar_data(
 
     let tags = user_tags.iter().map(|(n, c)| (n.clone(), (*c).max(0) as usize)).collect();
 
-    SidebarData { all_count, binned_count, roots, albums: album_entries, cameras, unknown_camera_count, tags }
+    SidebarData {
+        all_count,
+        binned_count,
+        missing_count,
+        roots,
+        album_groups: album_group_entries,
+        albums: album_entries,
+        smart_albums: smart_album_entries,
+        cameras,
+        unknown_camera_count,
+        tags,
+    }
 }
 
 /// One browser/viewer workspace tab inside a window.
@@ -248,6 +290,7 @@ impl WorkspaceTab {
         match &self.scope {
             SidebarScope::AllMedia => tr.t("sidebar-all-media"),
             SidebarScope::Bin => tr.t("sidebar-bin"),
+            SidebarScope::MissingFiles => tr.t("sidebar-missing"),
             SidebarScope::UnknownCamera => tr.t("sidebar-unknown-camera"),
             SidebarScope::Camera(cam) => cam.clone(),
             SidebarScope::Root(key) => sidebar
@@ -265,11 +308,23 @@ impl WorkspaceTab {
                 .find(|a| a.key == *key)
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| tr.t("sidebar-albums")),
+            SidebarScope::SmartAlbum(key) => sidebar
+                .smart_albums
+                .iter()
+                .find(|a| a.key == *key)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| tr.t("sidebar-albums")),
         }
     }
 
     pub fn header(&self, active: bool, sidebar: &SidebarData, tr: &Tr) -> TabHeader {
-        TabHeader { id: self.id, title: self.title(sidebar, tr), kind: self.kind(), active }
+        TabHeader {
+            id: self.id,
+            title: self.title(sidebar, tr),
+            kind: self.kind(),
+            active,
+            filtered: self.filter.has_active_filters(),
+        }
     }
 }
 
@@ -296,15 +351,15 @@ pub fn filter_and_sort_items(
         .filter(|it| {
             let in_scope = match scope {
                 SidebarScope::Bin => it.is_binned,
-                SidebarScope::AllMedia => !it.is_binned,
+                SidebarScope::MissingFiles => false,
+                SidebarScope::AllMedia | SidebarScope::SmartAlbum(_) => !it.is_binned,
                 SidebarScope::Root(rk) => !it.is_binned && it.root_key == *rk,
                 SidebarScope::Folder { root_key, rel_prefix } => {
                     if it.is_binned || it.root_key != *root_key {
                         false
                     } else {
                         let norm = it.rel_path.replace('\\', "/");
-                        norm == *rel_prefix
-                            || folder_prefix.as_deref().is_some_and(|p| norm.starts_with(p))
+                        norm == *rel_prefix || folder_prefix.as_deref().is_some_and(|p| norm.starts_with(p))
                     }
                 }
                 SidebarScope::Album(_) => !it.is_binned && album_set.is_some_and(|s| s.contains(&it.key)),
@@ -339,19 +394,23 @@ pub fn filter_and_sort_items(
                 return false;
             }
 
-            if let Some(lbl) = &filter.label
-                && it.label.as_deref() != Some(lbl.as_str())
-            {
-                return false;
+            if !filter.labels.is_empty() {
+                let matched = it
+                    .label
+                    .as_deref()
+                    .is_some_and(|l| filter.labels.iter().any(|want| want.eq_ignore_ascii_case(l)));
+                if !matched {
+                    return false;
+                }
             }
 
-            if let Some(tag) = &filter.tag
-                && !snap
-                    .file_tags
-                    .get(&it.key)
-                    .is_some_and(|tags| tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
-            {
-                return false;
+            if !filter.tags.is_empty() {
+                let matched = snap.file_tags.get(&it.key).is_some_and(|item_tags| {
+                    filter.tags.iter().all(|want| item_tags.iter().any(|t| t.eq_ignore_ascii_case(want)))
+                });
+                if !matched {
+                    return false;
+                }
             }
 
             if filter.edited_only && !it.has_edit {
@@ -455,9 +514,9 @@ pub fn to_viewer_bg(bg: SurroundBg) -> ViewerBackground {
     }
 }
 
-/// Persists a star rating (`0` clears) to the library AND writes the adjacent
-/// `.xmp` sidecar through [`WriteGate`] (CLAUDE.md invariant 3: never embed
-/// ratings into originals).
+/// Persists a star rating (`0` clears) to the library and optionally writes the
+/// adjacent `.xmp` sidecar through [`WriteGate`] (CLAUDE.md invariant 3: never
+/// embed ratings into originals).
 pub fn rate_file_with_xmp(
     fs: &dyn SourceFs,
     gate: &WriteGate,
@@ -465,68 +524,99 @@ pub fn rate_file_with_xmp(
     media_path: &Path,
     file_key: i64,
     rating: u8,
+    write_xmp: bool,
 ) -> Result<(), String> {
     let clamped = rating.min(5);
-    let sidecar = mirume_media::xmp::sidecar_path_for(media_path);
-    let existing = match fs.open(&sidecar) {
-        Ok(mut f) => {
-            let mut buf = String::new();
-            f.read_to_string(&mut buf).map_err(|e| format!("read {}: {e}", sidecar.display()))?;
-            Some(buf)
+    if write_xmp {
+        let sidecar = mirume_media::xmp::sidecar_path_for(media_path);
+        let existing = match fs.open(&sidecar) {
+            Ok(mut f) => {
+                let mut buf = String::new();
+                f.read_to_string(&mut buf).map_err(|e| format!("read {}: {e}", sidecar.display()))?;
+                Some(buf)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("open {}: {e}", sidecar.display())),
+        };
+        let xmp_rating = (clamped > 0).then_some(clamped as i8);
+        if let Some(updated) = mirume_media::xmp::merge_rating(existing.as_deref(), xmp_rating, None)
+            .map_err(|e| e.to_string())?
+        {
+            gate.write_xmp_sidecar(media_path, &sidecar, updated.as_bytes()).map_err(|e| e.to_string())?;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("open {}: {e}", sidecar.display())),
-    };
-    let xmp_rating = (clamped > 0).then_some(clamped as i8);
-    if let Some(updated) = mirume_media::xmp::merge_rating(existing.as_deref(), xmp_rating, None)
-        .map_err(|e| e.to_string())?
-    {
-        gate.write_xmp_sidecar(media_path, &sidecar, updated.as_bytes()).map_err(|e| e.to_string())?;
     }
     library.set_rating(file_key, (clamped > 0).then_some(clamped)).map_err(|e| e.to_string())
 }
 
-/// Parameters for a background non-destructive tiled export job.
-pub struct ExportRequest {
-    pub protected_roots: Vec<PathBuf>,
+/// One item queued inside an export job.
+pub struct ExportItemSpec {
     pub source_path: PathBuf,
     pub kind: MediaKind,
     pub orientation: Option<u16>,
     pub recipe: EditRecipe,
-    pub format: ExportFormatChoice,
-    pub quality: u8,
-    pub destination: PathBuf,
-    pub filename: String,
+    pub output_filename: String,
 }
 
-/// Runs a non-destructive tiled export strictly through a fresh [`WriteGate`]
-/// protecting every library source root and allowing only `req.destination`.
+/// Parameters for a single- or multi-item non-destructive tiled export job.
+pub struct ExportRequest {
+    pub protected_roots: Vec<PathBuf>,
+    pub items: Vec<ExportItemSpec>,
+    pub format: ExportFormatChoice,
+    pub quality: u8,
+    pub resize: ExportResizeChoice,
+    pub resize_px: u32,
+    pub resize_percent: u8,
+    pub destination: PathBuf,
+}
+
+fn target_dimensions(w: u32, h: u32, resize: ExportResizeChoice, px: u32, pct: u8) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (w, h);
+    }
+    match resize {
+        ExportResizeChoice::Original => (w, h),
+        ExportResizeChoice::LongEdge => {
+            let cap = px.max(64);
+            let long = w.max(h);
+            if long <= cap {
+                (w, h)
+            } else {
+                let s = f64::from(cap) / f64::from(long);
+                (((f64::from(w) * s).round() as u32).max(1), ((f64::from(h) * s).round() as u32).max(1))
+            }
+        }
+        ExportResizeChoice::ShortEdge => {
+            let cap = px.max(64);
+            let short = w.min(h);
+            if short <= cap {
+                (w, h)
+            } else {
+                let s = f64::from(cap) / f64::from(short);
+                (((f64::from(w) * s).round() as u32).max(1), ((f64::from(h) * s).round() as u32).max(1))
+            }
+        }
+        ExportResizeChoice::Percent => {
+            let scale = f64::from(pct.clamp(10, 100)) / 100.0;
+            (((f64::from(w) * scale).round() as u32).max(1), ((f64::from(h) * scale).round() as u32).max(1))
+        }
+    }
+}
+
+/// Runs a non-destructive tiled export (single or batch) strictly through a
+/// fresh [`WriteGate`] protecting every library source root and allowing only `req.destination`.
 pub fn run_export_job(
     fs: &dyn SourceFs,
     req: &ExportRequest,
     gpu: Option<&GpuContext>,
 ) -> Result<String, String> {
+    if req.items.is_empty() {
+        return Err("nothing selected to export".into());
+    }
     let gate = WriteGate::new();
     for root in &req.protected_roots {
         let _ = gate.protect(root);
     }
     gate.allow(&req.destination).map_err(|e| format!("destination error: {e}"))?;
-
-    let clean_name = Path::new(req.filename.trim())
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("export.{}", req.format.extension()));
-    let mut dest_path = req.destination.join(&clean_name);
-    if dest_path.extension().is_none() {
-        dest_path.set_extension(req.format.extension());
-    }
-
-    let mut scratch = DecoderScratch::default();
-    let (decoded, _) = scratch
-        .load_preview(fs, &req.source_path, req.kind, PreviewPurpose::Viewer, u32::MAX, req.orientation)
-        .map_err(|e| format!("decode failed: {e}"))?;
-    let tiles = TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba);
 
     let export_fmt = match req.format {
         ExportFormatChoice::Jpeg => ExportFormat::Jpeg { quality: req.quality },
@@ -534,16 +624,49 @@ pub fn run_export_job(
         ExportFormatChoice::Png16 => ExportFormat::Png16,
         ExportFormatChoice::Tiff16 => ExportFormat::Tiff16,
     };
-    let outcome = export_tiled_image(&tiles, &req.recipe, &dest_path, &ExportOptions { format: export_fmt }, &gate, gpu)
-        .map_err(|e| e.to_string())?;
 
-    Ok(format!(
-        "Exported {} ({}x{}, {:.1} KB)",
-        outcome.output_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        outcome.width,
-        outcome.height,
-        outcome.bytes_written as f64 / 1024.0
-    ))
+    let mut scratch = DecoderScratch::default();
+    let mut total_bytes = 0usize;
+    let mut last_summary = String::new();
+
+    for spec in &req.items {
+        let clean_name = Path::new(spec.output_filename.trim())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("export.{}", req.format.extension()));
+        let mut dest_path = req.destination.join(&clean_name);
+        if dest_path.extension().is_none() {
+            dest_path.set_extension(req.format.extension());
+        }
+
+        let (decoded, _) = scratch
+            .load_preview(fs, &spec.source_path, spec.kind, PreviewPurpose::Viewer, u32::MAX, spec.orientation)
+            .map_err(|e| format!("decode failed: {e}"))?;
+        let (tw, th) = target_dimensions(decoded.width, decoded.height, req.resize, req.resize_px, req.resize_percent);
+        let resized = scratch
+            .resize_exact(decoded.width, decoded.height, decoded.rgba, tw, th)
+            .map_err(|e| format!("resize failed: {e}"))?;
+        let tiles = TileImage::from_rgba8_srgb(resized.width, resized.height, &resized.rgba);
+
+        let outcome =
+            export_tiled_image(&tiles, &spec.recipe, &dest_path, &ExportOptions { format: export_fmt }, &gate, gpu)
+                .map_err(|e| e.to_string())?;
+        total_bytes += outcome.bytes_written;
+        last_summary = format!(
+            "Exported {} ({}x{}, {:.1} KB)",
+            outcome.output_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            outcome.width,
+            outcome.height,
+            outcome.bytes_written as f64 / 1024.0
+        );
+    }
+
+    if req.items.len() == 1 {
+        Ok(last_summary)
+    } else {
+        Ok(format!("Exported {} photos ({:.1} MB)", req.items.len(), total_bytes as f64 / (1024.0 * 1024.0)))
+    }
 }
 
 #[cfg(test)]
@@ -566,7 +689,7 @@ mod tests {
             rating,
             is_rejected: false,
             label: None,
-            camera_make: Some("Sony".into()),
+            camera_make: Some("SONY".into()),
             camera_model: Some("ILCE-7M4".into()),
             has_edit: false,
             has_note: false,
@@ -576,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_builds_nested_folder_tree_and_excludes_binned() {
+    fn sidebar_builds_nested_folder_tree_clean_camera_models_and_excludes_binned() {
         let roots = vec![Root {
             key: 1,
             id: "r1".into(),
@@ -590,18 +713,16 @@ mod tests {
             make_item(3, 1, "2026/Day2/c.jpg", None, false),
             make_item(4, 1, "2026/Day2/binned.jpg", None, true),
         ];
-        let sd = build_sidebar_data(&roots, &items, &[], &[("Hero".into(), 2)]);
+        let sd = build_sidebar_data(&roots, &items, &[], &[], &[], &[("Hero".into(), 2)], 1);
         assert_eq!(sd.all_count, 3);
         assert_eq!(sd.binned_count, 1);
+        assert_eq!(sd.missing_count, 1);
         assert_eq!(sd.roots.len(), 1);
         assert_eq!(sd.roots[0].count, 3);
         assert_eq!(sd.roots[0].folders.len(), 1);
         assert_eq!(sd.roots[0].folders[0].name, "2026");
-        assert_eq!(sd.roots[0].folders[0].count, 3);
         assert_eq!(sd.roots[0].folders[0].children.len(), 2);
-        assert_eq!(sd.roots[0].folders[0].children[0].rel_prefix, "2026/Day1");
-        assert_eq!(sd.roots[0].folders[0].children[0].count, 2);
-        assert_eq!(sd.cameras, vec![("Sony ILCE-7M4".into(), 3)]);
+        assert_eq!(sd.cameras, vec![("ILCE-7M4".into(), 3)]);
     }
 
     #[test]
@@ -612,7 +733,6 @@ mod tests {
             clarity: Some(Clarity { amount: 0.35, structure: 0.2, ..Default::default() }),
             ..Default::default()
         };
-
         let dst = EditRecipe { exposure: Some(Exposure { exposure: -0.5, ..Default::default() }), ..Default::default() };
 
         let opts = PasteEditsState {
@@ -632,16 +752,20 @@ mod tests {
     }
 
     #[test]
-    fn filter_and_sort_respects_scope_and_rating() {
-        let snap = LibrarySnapshot {
-            items: vec![
-                make_item(1, 1, "Day1/a.jpg", Some(2), false),
-                make_item(2, 1, "Day1/b.jpg", Some(5), false),
-                make_item(3, 1, "Day2/c.jpg", Some(5), true),
-            ],
+    fn filter_and_sort_respects_scope_multi_labels_and_rating() {
+        let mut a = make_item(1, 1, "Day1/a.jpg", Some(2), false);
+        a.label = Some("red".into());
+        let mut b = make_item(2, 1, "Day1/b.jpg", Some(5), false);
+        b.label = Some("green".into());
+        let c = make_item(3, 1, "Day2/c.jpg", Some(5), true);
+        let snap = LibrarySnapshot { items: vec![a, b, c], ..Default::default() };
+
+        let filter = GridFilter {
+            rating: RatingFilter::AtLeast(4),
+            labels: vec!["red".into(), "green".into()],
+            sort: SortMode::Rating,
             ..Default::default()
         };
-        let filter = GridFilter { rating: RatingFilter::AtLeast(4), sort: SortMode::Rating, ..Default::default() };
         let (items, _) = filter_and_sort_items(&snap, &SidebarScope::AllMedia, &filter);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].key, 2);

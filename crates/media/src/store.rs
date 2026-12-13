@@ -223,6 +223,20 @@ impl ThumbnailStore {
         let n: i64 = conn.query_row("SELECT count(*) FROM thumbnail", [], |r| r.get(0))?;
         Ok(n.max(0) as usize)
     }
+
+    /// Approximate total bytes stored in the thumbnail cache.
+    pub fn total_bytes(&self) -> StoreResult<u64> {
+        let conn = lock(&self.writer);
+        let n: i64 = conn.query_row("SELECT COALESCE(SUM(length(data)), 0) FROM thumbnail", [], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// Removes every cached thumbnail (source files, ratings, and edits are untouched).
+    pub fn clear(&self) -> StoreResult<usize> {
+        let conn = lock(&self.writer);
+        let deleted = conn.execute("DELETE FROM thumbnail", [])?;
+        Ok(deleted)
+    }
 }
 
 fn configure(c: &Connection, on_disk: bool) -> StoreResult<()> {

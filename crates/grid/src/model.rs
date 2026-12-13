@@ -189,16 +189,38 @@ impl GridModel {
     /// The headers on screen, with their day and rectangle in viewport
     /// points, for the UI to draw the date labels over the grid.
     pub fn visible_headers(&self, mut f: impl FnMut(i32, Rect)) {
+        self.visible_headers_with_counts(|day, _count, rect| f(day, rect));
+    }
+
+    /// Like [`Self::visible_headers`], also passing the number of items in each day section.
+    pub fn visible_headers_with_counts(&self, mut f: impl FnMut(i32, usize, Rect)) {
         if self.mode() != Mode::Grid {
             return;
         }
         let view = self.layout.viewport_len();
         self.layout.visit(self.scroll, self.scroll + view, |p| {
             if let Placed::Header { section, rect } = p {
-                let day = self.layout.sections()[section as usize].day;
-                f(day, Rect { y: rect.y - self.scroll, ..rect });
+                let sec = &self.layout.sections()[section as usize];
+                f(sec.day, sec.count as usize, Rect { y: rect.y - self.scroll, ..rect });
             }
         });
+    }
+
+    /// Returns `(day, item_count)` for every day section in current layout order,
+    /// used by the left-edge Date Timeline Scrubber to draw proportional density bands.
+    pub fn day_counts(&self) -> Vec<(i32, usize)> {
+        self.layout.sections().iter().map(|s| (s.day, s.count as usize)).collect()
+    }
+
+    /// Fraction of the total document currently visible in the viewport (`0.0..=1.0`).
+    pub fn visible_fraction(&self) -> f64 {
+        let total = self.layout.extent;
+        let view = self.layout.viewport_len();
+        if total <= 0.0 || view <= 0.0 {
+            1.0
+        } else {
+            (view / total).clamp(0.0, 1.0)
+        }
     }
 
     /// The tiles on screen, with their item index and rectangle in viewport

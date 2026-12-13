@@ -11,8 +11,8 @@ use std::ops::RangeInclusive;
 use egui::epaint::{Mesh, PathShape, Vertex};
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
-    Vec2,
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2,
 };
 use mirume_develop::Histogram;
 
@@ -274,7 +274,7 @@ pub fn sidebar_row(
         let hovered = resp.hovered();
         let radius = CornerRadius::same(6);
         let bg = if selected {
-            p.accent.gamma_multiply(if p.dark { 0.28 } else { 0.16 })
+            p.sidebar_selected
         } else if hovered {
             p.hover
         } else {
@@ -288,10 +288,8 @@ pub fn sidebar_row(
 
         if let (Some(expanded), Some(cr)) = (disclosure, chevron_rect) {
             let chev_icon = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
-            let chev_color = if selected {
-                p.accent
-            } else if hovered {
-                p.text
+            let chev_color = if selected || hovered {
+                p.secondary
             } else {
                 p.tertiary
             };
@@ -301,7 +299,7 @@ pub fn sidebar_row(
         }
 
         let icon_size = 14.0;
-        let icon_color = if selected { p.accent } else { p.secondary };
+        let icon_color = if selected { p.accent } else { p.accent.gamma_multiply(0.92) };
         let icon_rect = Rect::from_center_size(Pos2::new(x + icon_size * 0.5, rect.center().y), Vec2::splat(icon_size));
         icons::paint(ui.painter(), icon_rect, icon, icon_color);
         x += icon_size + 7.0;
@@ -311,7 +309,7 @@ pub fn sidebar_row(
         if let Some(n) = count {
             let count_text = n.to_string();
             let count_font = FontId::new(11.0, FontFamily::Monospace);
-            let count_color = if selected { p.text.gamma_multiply(0.85) } else { p.tertiary };
+            let count_color = if selected { p.secondary } else { p.tertiary };
             let count_galley = ui.painter().layout_no_wrap(count_text, count_font, count_color);
             let count_w = count_galley.size().x;
             let count_pos = Pos2::new(right_limit - count_w, rect.center().y - count_galley.size().y * 0.5);
@@ -347,12 +345,30 @@ pub fn sidebar_row(
     SidebarRowOut { clicked, middle_clicked, toggle_expanded, response: resp }
 }
 
-/// Interaction output of [`precision_slider`].
+/// Track gradient style for [`precision_slider_gradient`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SliderGradient {
+    #[default]
+    None,
+    Kelvin,
+    Tint,
+}
+
+/// Interaction output of [`precision_slider`] and [`precision_slider_gradient`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PrecisionSliderOut {
     pub changed: bool,
     pub dragging: bool,
     pub stopped: bool,
+}
+
+/// Alias for [`PrecisionSliderOut`].
+pub type SliderResult = PrecisionSliderOut;
+
+#[derive(Clone, Debug, Default)]
+struct InlineSliderEdit {
+    draft: String,
+    just_started: bool,
 }
 
 fn format_slider_value(v: f32, decimals: usize, suffix: &str, signed: bool) -> String {
@@ -365,12 +381,74 @@ fn format_slider_value(v: f32, decimals: usize, suffix: &str, signed: bool) -> S
     }
 }
 
-/// Capture One / Swift Mirume precision slider.
-///
-/// Features a crisp label + tabular numeric readout on top (click or double-click
-/// the readout, or double-click the label/track, to reset to `default_value`),
-/// a 3 px groove with a default tick mark, an accent bar from `default_value`
-/// to `value`, an 11 px circular thumb, and Option/Alt fine-adjustment dragging.
+fn parse_slider_input(raw: &str, suffix: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    let stripped = if !suffix.is_empty() {
+        trimmed.strip_suffix(suffix.trim()).unwrap_or(trimmed).trim()
+    } else {
+        trimmed
+    };
+    let normalized = stripped.replace(',', ".");
+    normalized.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |u: u8, v: u8| -> u8 { (f32::from(u) + (f32::from(v) - f32::from(u)) * t).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+}
+
+fn paint_gradient_groove(painter: &egui::Painter, groove: Rect, gradient: SliderGradient, dark: bool) {
+    let (c_left, c_mid, c_right) = match gradient {
+        SliderGradient::None => return,
+        SliderGradient::Kelvin => (
+            Color32::from_rgb(0x4e, 0x89, 0xff),
+            Color32::from_rgb(0xe8, 0xe8, 0xec),
+            Color32::from_rgb(0xff, 0xaa, 0x44),
+        ),
+        SliderGradient::Tint => (
+            Color32::from_rgb(0x46, 0xc4, 0x78),
+            Color32::from_rgb(0xe8, 0xe8, 0xec),
+            Color32::from_rgb(0xe0, 0x58, 0xb0),
+        ),
+    };
+
+    let cap_r = (groove.height() * 0.5).max(1.5);
+    let inner_left = groove.left() + cap_r;
+    let inner_right = (groove.right() - cap_r).max(inner_left);
+
+    // Rounded endcaps matching the outer stops.
+    painter.circle_filled(Pos2::new(inner_left, groove.center().y), cap_r, c_left);
+    painter.circle_filled(Pos2::new(inner_right, groove.center().y), cap_r, c_right);
+
+    let segments = 16usize;
+    let mut mesh = Mesh::default();
+    let span_w = (inner_right - inner_left).max(0.5);
+    for i in 0..=segments {
+        let t = i as f32 / segments as f32;
+        let x = inner_left + t * span_w;
+        let color = if t <= 0.5 {
+            lerp_color(c_left, c_mid, t * 2.0)
+        } else {
+            lerp_color(c_mid, c_right, (t - 0.5) * 2.0)
+        };
+        mesh.vertices.push(Vertex { pos: Pos2::new(x, groove.top()), uv: egui::epaint::WHITE_UV, color });
+        mesh.vertices.push(Vertex { pos: Pos2::new(x, groove.bottom()), uv: egui::epaint::WHITE_UV, color });
+    }
+    for i in 0..segments as u32 {
+        let a = i * 2;
+        mesh.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+    }
+    painter.add(Shape::mesh(mesh));
+    painter.rect_stroke(
+        groove,
+        CornerRadius::same(cap_r.round() as u8),
+        Stroke::new(0.75, Color32::from_black_alpha(if dark { 80 } else { 42 })),
+        StrokeKind::Inside,
+    );
+}
+
+/// Capture One / Swift Mirume precision slider (delegates to [`precision_slider_gradient`]).
 #[allow(clippy::too_many_arguments)]
 pub fn precision_slider(
     ui: &mut Ui,
@@ -383,14 +461,34 @@ pub fn precision_slider(
     decimals: usize,
     suffix: &str,
 ) -> PrecisionSliderOut {
+    precision_slider_gradient(ui, p, id, label, value, range, default_value, decimals, suffix, SliderGradient::None)
+}
+
+/// Capture One / Swift Mirume precision slider with optional Kelvin/Tint gradient
+/// track, click-to-edit inline numeric input, double-click reset on label/track,
+/// Option/Alt fine drag, and Option/Alt + scroll wheel nudging.
+#[allow(clippy::too_many_arguments)]
+pub fn precision_slider_gradient(
+    ui: &mut Ui,
+    p: &Palette,
+    id: impl Hash,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    default_value: f32,
+    decimals: usize,
+    suffix: &str,
+    gradient: SliderGradient,
+) -> PrecisionSliderOut {
     let min = *range.start();
     let max = *range.end();
     let span = (max - min).max(1e-6);
     let signed = min < 0.0 && max > 0.0;
 
     let base_id = ui.make_persistent_id(hash_salt(id));
+    let edit_state_id = base_id.with("inline_edit");
     let width = ui.available_width().max(80.0);
-    let header_h = 16.0;
+    let header_h = 17.0;
     let track_h = 16.0;
     let total_h = header_h + track_h;
 
@@ -398,12 +496,17 @@ pub fn precision_slider(
     let header_rect = Rect::from_min_size(full_rect.min, Vec2::new(width, header_h));
     let track_rect = Rect::from_min_size(Pos2::new(full_rect.left(), full_rect.top() + header_h), Vec2::new(width, track_h));
 
+    let mut inline_edit: Option<InlineSliderEdit> = ui.ctx().data(|d| d.get_temp(edit_state_id));
     let is_modified = (*value - default_value).abs() > span * 1e-4;
     let readout_text = format_slider_value(*value, decimals, suffix, signed);
     let readout_font = FontId::new(11.0, FontFamily::Monospace);
     let readout_color = if is_modified { p.text } else { p.secondary };
     let readout_galley = ui.painter().layout_no_wrap(readout_text, readout_font, readout_color);
-    let readout_w = (readout_galley.size().x + 8.0).max(36.0);
+    let readout_w = if inline_edit.is_some() {
+        (readout_galley.size().x + 14.0).max(54.0).min((width * 0.55).max(54.0))
+    } else {
+        (readout_galley.size().x + 8.0).max(36.0)
+    };
 
     let readout_rect = Rect::from_min_max(
         Pos2::new(header_rect.right() - readout_w, header_rect.top()),
@@ -415,7 +518,6 @@ pub fn precision_slider(
     );
 
     let label_resp = ui.interact(label_rect, base_id.with("label"), Sense::click());
-    let readout_resp = ui.interact(readout_rect, base_id.with("readout"), Sense::click());
     let track_resp = ui.interact(track_rect, base_id.with("track"), Sense::click_and_drag());
 
     let mut out = PrecisionSliderOut::default();
@@ -425,13 +527,78 @@ pub fn precision_slider(
     let track_right = (track_rect.right() - thumb_r).max(track_left + 1.0);
     let track_w = (track_right - track_left).max(1.0);
 
-    // Reset on readout click/double-click, label double-click, or track double-click
-    let reset_requested = readout_resp.clicked()
-        || readout_resp.double_clicked()
-        || label_resp.double_clicked()
-        || track_resp.double_clicked();
+    // Inline numeric editor or clickable readout pill
+    let mut readout_hovered = false;
+    if let Some(mut edit) = inline_edit.take() {
+        let radius = CornerRadius::same(4);
+        let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
+        ui.painter().rect_filled(readout_rect, radius, fill);
+        ui.painter()
+            .rect_stroke(readout_rect, radius, Stroke::new(1.1, p.accent.gamma_multiply(0.85)), StrokeKind::Inside);
+
+        let inner_edit = readout_rect.shrink2(Vec2::new(4.0, 1.0));
+        let edit_resp = ui
+            .scope_builder(
+                UiBuilder::new()
+                    .max_rect(inner_edit)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut edit.draft)
+                            .id(base_id.with("inline_text_edit"))
+                            .frame(egui::Frame::NONE)
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .align(Align2::RIGHT_CENTER)
+                            .desired_width(inner_edit.width().max(20.0)),
+                    )
+                },
+            )
+            .inner;
+
+        if edit.just_started {
+            edit_resp.request_focus();
+            edit.just_started = false;
+        }
+
+        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        let escape = ui.input(|i| i.key_pressed(Key::Escape));
+
+        if escape {
+            ui.ctx().data_mut(|d| d.remove_temp::<InlineSliderEdit>(edit_state_id));
+        } else if enter && (edit_resp.has_focus() || edit_resp.lost_focus()) {
+            if let Some(parsed) = parse_slider_input(&edit.draft, suffix) {
+                let clamped = parsed.clamp(min, max);
+                if (clamped - *value).abs() > 1e-7 {
+                    *value = clamped;
+                    out.changed = true;
+                }
+                out.stopped = true;
+            }
+            ui.ctx().data_mut(|d| d.remove_temp::<InlineSliderEdit>(edit_state_id));
+        } else if edit_resp.lost_focus() {
+            // Losing focus without Enter cancels.
+            ui.ctx().data_mut(|d| d.remove_temp::<InlineSliderEdit>(edit_state_id));
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(edit_state_id, edit.clone()));
+            inline_edit = Some(edit);
+        }
+    } else {
+        let readout_resp = ui.interact(readout_rect, base_id.with("readout"), Sense::click());
+        readout_hovered = readout_resp.hovered();
+        if readout_resp.clicked() {
+            let clean = if value.abs() < 0.5 * 10f32.powi(-(decimals as i32)).min(1e-5) { 0.0 } else { *value };
+            let draft = format!("{clean:.decimals$}");
+            let state = InlineSliderEdit { draft, just_started: true };
+            ui.ctx().data_mut(|d| d.insert_temp(edit_state_id, state.clone()));
+            inline_edit = Some(state);
+        }
+    }
+
+    // Double-click on label or track resets to default.
+    let reset_requested = label_resp.double_clicked() || track_resp.double_clicked();
 
     if reset_requested {
+        ui.ctx().data_mut(|d| d.remove_temp::<InlineSliderEdit>(edit_state_id));
         let clamped_def = default_value.clamp(min, max);
         if (*value - clamped_def).abs() > 1e-7 {
             *value = clamped_def;
@@ -470,6 +637,36 @@ pub fn precision_slider(
         out.stopped = true;
     }
 
+    // Option/Alt + scroll wheel while hovering nudges smoothly by 0.5% of range per tick.
+    let slider_hovered = inline_edit.is_none()
+        && (track_resp.hovered()
+            || label_resp.hovered()
+            || readout_hovered
+            || ui.rect_contains_pointer(full_rect));
+    if slider_hovered && ui.input(|i| i.modifiers.alt) {
+        let mut nudge_y = 0.0f32;
+        ui.ctx().input_mut(|i| {
+            let dy = i.smooth_scroll_delta.y;
+            if dy.abs() > 0.01 {
+                nudge_y = dy;
+                i.smooth_scroll_delta.y = 0.0;
+            }
+        });
+        if nudge_y.abs() > 0.01 {
+            let ticks = if nudge_y.abs() >= 10.0 {
+                (nudge_y / 12.0).clamp(-6.0, 6.0)
+            } else {
+                nudge_y.signum()
+            };
+            let next = (*value + ticks * span * 0.005).clamp(min, max);
+            if (next - *value).abs() > 1e-7 {
+                *value = next;
+                out.changed = true;
+                out.stopped = true;
+            }
+        }
+    }
+
     // Paint
     if ui.is_rect_visible(full_rect) {
         let painter = ui.painter();
@@ -504,39 +701,52 @@ pub fn precision_slider(
             );
         }
 
-        // Value readout pill on right
-        if readout_resp.hovered() {
-            painter.rect_filled(readout_rect, CornerRadius::same(4), p.hover);
+        // Value readout pill on right (hidden while inline TextEdit is active)
+        if inline_edit.is_none() {
+            if readout_hovered {
+                painter.rect_filled(readout_rect, CornerRadius::same(4), p.hover);
+            }
+            let readout_pos = Pos2::new(
+                readout_rect.right() - 4.0 - readout_galley.size().x,
+                readout_rect.center().y - readout_galley.size().y * 0.5,
+            );
+            painter.galley(readout_pos, readout_galley, readout_color);
         }
-        let readout_pos = Pos2::new(
-            readout_rect.right() - 4.0 - readout_galley.size().x,
-            readout_rect.center().y - readout_galley.size().y * 0.5,
-        );
-        painter.galley(readout_pos, readout_galley, readout_color);
 
-        // Track groove (3 px tall capsule)
+        // Track groove (3 px neutral capsule or 4 px Kelvin/Tint gradient)
         let cy = track_rect.center().y;
-        let groove = Rect::from_min_max(Pos2::new(track_left, cy - 1.5), Pos2::new(track_right, cy + 1.5));
-        painter.rect_filled(groove, CornerRadius::same(2), p.slider_track);
-
         let val_t = ((*value - min) / span).clamp(0.0, 1.0);
         let def_t = ((default_value - min) / span).clamp(0.0, 1.0);
         let val_x = track_left + val_t * track_w;
         let def_x = track_left + def_t * track_w;
 
-        // Default center tick mark
-        painter.line_segment(
-            [Pos2::new(def_x, cy - 3.5), Pos2::new(def_x, cy + 3.5)],
-            Stroke::new(1.0, p.tertiary),
-        );
+        if gradient == SliderGradient::None {
+            let groove = Rect::from_min_max(Pos2::new(track_left, cy - 1.5), Pos2::new(track_right, cy + 1.5));
+            painter.rect_filled(groove, CornerRadius::same(2), p.slider_track);
 
-        // Active accent bar from default_value to current value
-        if (val_x - def_x).abs() > 0.75 {
-            let fill_rect = Rect::from_min_max(
-                Pos2::new(val_x.min(def_x), cy - 1.5),
-                Pos2::new(val_x.max(def_x), cy + 1.5),
+            // Default center tick mark
+            painter.line_segment(
+                [Pos2::new(def_x, cy - 3.5), Pos2::new(def_x, cy + 3.5)],
+                Stroke::new(1.0, p.tertiary),
             );
-            painter.rect_filled(fill_rect, CornerRadius::same(2), p.accent);
+
+            // Active accent bar from default_value to current value
+            if (val_x - def_x).abs() > 0.75 {
+                let fill_rect = Rect::from_min_max(
+                    Pos2::new(val_x.min(def_x), cy - 1.5),
+                    Pos2::new(val_x.max(def_x), cy + 1.5),
+                );
+                painter.rect_filled(fill_rect, CornerRadius::same(2), p.accent);
+            }
+        } else {
+            let groove = Rect::from_min_max(Pos2::new(track_left, cy - 2.0), Pos2::new(track_right, cy + 2.0));
+            paint_gradient_groove(painter, groove, gradient, p.dark);
+
+            // Default tick mark over the gradient
+            painter.line_segment(
+                [Pos2::new(def_x, cy - 4.0), Pos2::new(def_x, cy + 4.0)],
+                Stroke::new(1.0, Color32::from_black_alpha(if p.dark { 160 } else { 120 })),
+            );
         }
 
         // Crisp 11 px circular thumb with subtle shadow & border
@@ -661,6 +871,116 @@ pub fn collapsible_section<R>(
     } else {
         None
     }
+}
+
+/// Collapsible inspector section with an active-modification 5 pt accent dot
+/// beside the title and a trailing `Icon::Reset` micro-button when `modified`
+/// is true. Returns `true` when the reset micro-button is clicked.
+pub fn collapsible_section_reset(
+    ui: &mut Ui,
+    p: &Palette,
+    id: impl Hash,
+    title: &str,
+    default_open: bool,
+    modified: bool,
+    add_body: impl FnOnce(&mut Ui),
+) -> bool {
+    let section_id = ui.make_persistent_id(hash_salt(id));
+    let mut is_open = ui
+        .ctx()
+        .data_mut(|d| *d.get_persisted_mut_or(section_id, default_open));
+
+    let width = ui.available_width().max(40.0);
+    let header_h = 26.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, header_h), Sense::hover());
+
+    let reset_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 24.0, rect.center().y - 9.5 + 0.5),
+        Vec2::new(22.0, 19.0),
+    );
+    let toggle_rect = if modified {
+        Rect::from_min_max(rect.min, Pos2::new((reset_rect.left() - 2.0).max(rect.left()), rect.max.y))
+    } else {
+        rect
+    };
+
+    let toggle_resp = ui.interact(toggle_rect, section_id.with("toggle"), Sense::click());
+    if toggle_resp.clicked() {
+        is_open = !is_open;
+        ui.ctx().data_mut(|d| d.insert_persisted(section_id, is_open));
+    }
+
+    let mut reset_clicked = false;
+    let mut reset_hovered = false;
+    if modified {
+        let reset_resp = ui.interact(reset_rect, section_id.with("reset"), Sense::click());
+        reset_hovered = reset_resp.hovered();
+        if reset_resp.clicked() {
+            reset_clicked = true;
+        }
+    }
+
+    let openness = ui.ctx().animate_bool(section_id.with("anim"), is_open);
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.line_segment(
+            [Pos2::new(rect.left(), rect.top() + 0.5), Pos2::new(rect.right(), rect.top() + 0.5)],
+            Stroke::new(1.0, p.hairline),
+        );
+
+        let header_bg_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 1.0), rect.max);
+        if toggle_resp.hovered() {
+            painter.rect_filled(header_bg_rect, CornerRadius::same(5), p.hover);
+        }
+
+        // Animated rotating disclosure chevron
+        let angle = openness * FRAC_PI_2;
+        let center = Pos2::new(rect.left() + 9.0, rect.center().y + 0.5);
+        let rot = |dx: f32, dy: f32| -> Pos2 {
+            let (s, c) = angle.sin_cos();
+            Pos2::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c)
+        };
+        let chev_pts = vec![rot(-1.8, -3.2), rot(1.8, 0.0), rot(-1.8, 3.2)];
+        let chev_color = if toggle_resp.hovered() { p.text } else { p.secondary };
+        painter.add(Shape::Path(PathShape::line(chev_pts, Stroke::new(1.35, chev_color))));
+
+        // Semibold title
+        let title_galley = painter.layout_no_wrap(title.to_owned(), FontId::new(12.0, semibold()), p.text);
+        let title_x = rect.left() + 20.0;
+        let title_y = rect.center().y + 0.5 - title_galley.size().y * 0.5;
+        let title_w = title_galley.size().x;
+        painter.galley(Pos2::new(title_x, title_y), title_galley, p.text);
+
+        if modified {
+            // 5 pt accent dot beside the title
+            let dot_x = (title_x + title_w + 7.5).min(reset_rect.left() - 6.0);
+            painter.circle_filled(Pos2::new(dot_x, rect.center().y + 0.5), 2.5, p.accent);
+
+            // Subtle trailing Reset micro-button
+            if reset_hovered {
+                painter.rect_filled(reset_rect, CornerRadius::same(4), p.hover);
+            }
+            let fg = if reset_hovered { p.text } else { p.secondary };
+            icons::paint(
+                painter,
+                Rect::from_center_size(reset_rect.center(), Vec2::splat(11.5)),
+                Icon::Reset,
+                fg,
+            );
+        }
+    }
+
+    if is_open {
+        ui.scope(|ui| {
+            ui.add_space(2.0);
+            egui::Frame::NONE
+                .inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 8 })
+                .show(ui, |ui| add_body(ui));
+        });
+    }
+
+    reset_clicked
 }
 
 fn smooth_bins(raw: &[u32; 256]) -> [f32; 256] {
@@ -816,6 +1136,46 @@ pub fn histogram_widget(ui: &mut Ui, p: &Palette, hist: Option<&Histogram>, heig
     }
 
     painter.rect_stroke(rect, radius, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+}
+
+/// 11-segment Ansel Adams Zone System tonal reference strip (`Zone 0` black
+/// through `Zone X` pure white) drawn directly beneath the histogram.
+pub fn zone_strip(ui: &mut Ui, p: &Palette, height: f32) {
+    let h = height.max(6.0);
+    let w = ui.available_width().max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let seg_w = rect.width() / 11.0;
+        for i in 0..11usize {
+            let x0 = rect.left() + (i as f32) * seg_w;
+            let x1 = if i == 10 { rect.right() } else { rect.left() + ((i + 1) as f32) * seg_w };
+            let seg = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
+            let luma = ((i as f32 / 10.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+            let fill = Color32::from_gray(luma);
+            let cr = match i {
+                0 => CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 },
+                10 => CornerRadius { nw: 0, sw: 0, ne: 3, se: 3 },
+                _ => CornerRadius::ZERO,
+            };
+            painter.rect_filled(seg, cr, fill);
+            if i > 0 {
+                let divider = if i <= 5 { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(44) };
+                painter.line_segment([Pos2::new(x0, rect.top() + 0.5), Pos2::new(x0, rect.bottom() - 0.5)], Stroke::new(0.75, divider));
+            }
+        }
+        painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+    }
+
+    if let Some(pos) = resp.hover_pos() {
+        let idx = (((pos.x - rect.left()) / rect.width().max(1.0)) * 11.0).floor().clamp(0.0, 10.0) as usize;
+        const ZONES: [&str; 11] = [
+            "Zone 0", "Zone I", "Zone II", "Zone III", "Zone IV", "Zone V", "Zone VI", "Zone VII", "Zone VIII",
+            "Zone IX", "Zone X",
+        ];
+        resp.on_hover_text(ZONES[idx]);
+    }
 }
 
 /// Compact removable filter pill chip (`label ×`). Returns `true` when dismissed.
@@ -998,12 +1358,45 @@ mod tests {
                 assert!(!row.clicked);
                 let s = precision_slider(ui, &p, "exp", "Exposure", &mut exposure, -5.0..=5.0, 0.0, 2, " EV");
                 assert!(!s.changed);
+                let mut kelvin = 5500.0f32;
+                let sk = precision_slider_gradient(
+                    ui,
+                    &p,
+                    "temp",
+                    "Temp",
+                    &mut kelvin,
+                    2500.0..=12000.0,
+                    5500.0,
+                    0,
+                    " K",
+                    SliderGradient::Kelvin,
+                );
+                assert!(!sk.changed);
+                let mut tint = 0.0f32;
+                let st = precision_slider_gradient(
+                    ui,
+                    &p,
+                    "tint",
+                    "Tint",
+                    &mut tint,
+                    -150.0..=150.0,
+                    0.0,
+                    0,
+                    "",
+                    SliderGradient::Tint,
+                );
+                assert!(!st.changed);
                 let body = collapsible_section(ui, &p, "sec_light", "Light", true, Some("2"), |ui| {
                     histogram_widget(ui, &p, Some(&hist), 76.0);
+                    zone_strip(ui, &p, 8.0);
                     histogram_widget(ui, &p, None, 60.0);
                     42
                 });
                 assert_eq!(body, Some(42));
+                let reset = collapsible_section_reset(ui, &p, "sec_color", "Color", true, true, |ui| {
+                    ui.label("color body");
+                });
+                assert!(!reset);
                 assert!(!filter_chip(ui, &p, "5★"));
                 assert_eq!(star_rating_bar(ui, &p, 3, 14.0), None);
                 assert_eq!(color_label_picker(ui, &p, Some("blue")), None);
@@ -1018,5 +1411,9 @@ mod tests {
         assert_eq!(format_slider_value(1.25, 2, " EV", true), "+1.25 EV");
         assert_eq!(format_slider_value(-0.5, 2, " EV", true), "-0.50 EV");
         assert_eq!(format_slider_value(5500.0, 0, " K", false), "5500 K");
+        assert_eq!(parse_slider_input("+1.25 EV", " EV"), Some(1.25));
+        assert_eq!(parse_slider_input("-0,50", ""), Some(-0.5));
+        assert_eq!(parse_slider_input("5500 K", " K"), Some(5500.0));
+        assert_eq!(parse_slider_input("abc", ""), None);
     }
 }

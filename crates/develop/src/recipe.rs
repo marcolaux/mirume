@@ -699,6 +699,75 @@ impl EditHistory {
         Some(&self.states[self.cursor])
     }
 
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn jump(&mut self, index: usize) -> Option<&EditRecipe> {
+        if index >= self.states.len() {
+            return None;
+        }
+        self.cursor = index;
+        Some(&self.states[self.cursor])
+    }
+
+    /// Short human-readable description for each history step, comparing each
+    /// state against the preceding one.
+    pub fn step_labels(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.states.len());
+        for (idx, state) in self.states.iter().enumerate() {
+            if idx == 0 {
+                out.push(if state.is_identity() { "Original".to_owned() } else { "Initial Edit".to_owned() });
+                continue;
+            }
+            let prev = &self.states[idx - 1];
+            let mut changed = Vec::new();
+            if state.white_balance != prev.white_balance {
+                changed.push("White Balance");
+            }
+            if state.exposure != prev.exposure {
+                changed.push("Exposure");
+            }
+            if state.high_dynamic_range != prev.high_dynamic_range {
+                changed.push("HDR");
+            }
+            if state.clarity != prev.clarity {
+                changed.push("Clarity");
+            }
+            if state.levels != prev.levels {
+                changed.push("Levels");
+            }
+            if state.curves != prev.curves {
+                changed.push("Tone Curve");
+            }
+            if state.black_and_white != prev.black_and_white {
+                changed.push("B&W");
+            }
+            if state.dehaze != prev.dehaze {
+                changed.push("Dehaze");
+            }
+            if state.vignette != prev.vignette {
+                changed.push("Vignette");
+            }
+            if state.grain != prev.grain {
+                changed.push("Grain");
+            }
+            if state.layers != prev.layers {
+                changed.push("Masks");
+            }
+            if state.is_identity() {
+                out.push("Reset All".to_owned());
+            } else if changed.is_empty() {
+                out.push(format!("Step {idx}"));
+            } else if changed.len() <= 2 {
+                out.push(changed.join(" + "));
+            } else {
+                out.push(format!("{} (+{})", changed[0], changed.len() - 1));
+            }
+        }
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.states.len()
     }

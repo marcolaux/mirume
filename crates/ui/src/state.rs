@@ -1,6 +1,7 @@
-//! Shared UI state, view-model snapshots, and actions for the macOS-parity
-//! egui chrome (`sidebar`, `grid_ui`, `inspector`, `viewer_ui`, `chrome`).
+//! Shared UI state, view-model snapshots, and actions for the Swift-parity
+//! macOS egui chrome (`sidebar`, `grid_ui`, `inspector`, `viewer_ui`, `chrome`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,8 +22,10 @@ pub enum SidebarScope {
     Root(i64),
     Folder { root_key: i64, rel_prefix: String },
     Album(i64),
+    SmartAlbum(i64),
     Camera(String),
     UnknownCamera,
+    MissingFiles,
     Bin,
 }
 
@@ -57,8 +60,10 @@ pub enum SortMode {
 pub struct GridFilter {
     pub rating: RatingFilter,
     pub kind: KindFilter,
-    pub label: Option<String>,
-    pub tag: Option<String>,
+    /// Multi-selectable color label filter keys (empty = any).
+    pub labels: Vec<String>,
+    /// Multi-selectable user tag filter names (empty = any).
+    pub tags: Vec<String>,
     pub edited_only: bool,
     pub hide_rejected: bool,
     pub sort: SortMode,
@@ -69,8 +74,8 @@ impl GridFilter {
     pub fn has_active_filters(&self) -> bool {
         self.rating != RatingFilter::Any
             || self.kind != KindFilter::All
-            || self.label.is_some()
-            || self.tag.is_some()
+            || !self.labels.is_empty()
+            || !self.tags.is_empty()
             || self.edited_only
             || self.hide_rejected
             || !self.search.trim().is_empty()
@@ -79,11 +84,27 @@ impl GridFilter {
     pub fn clear_filters(&mut self) {
         self.rating = RatingFilter::Any;
         self.kind = KindFilter::All;
-        self.label = None;
-        self.tag = None;
+        self.labels.clear();
+        self.tags.clear();
         self.edited_only = false;
         self.hide_rejected = false;
         self.search.clear();
+    }
+
+    pub fn toggle_label(&mut self, key: &str) {
+        if let Some(pos) = self.labels.iter().position(|l| l.eq_ignore_ascii_case(key)) {
+            self.labels.remove(pos);
+        } else {
+            self.labels.push(key.to_owned());
+        }
+    }
+
+    pub fn toggle_tag(&mut self, tag: &str) {
+        if let Some(pos) = self.tags.iter().position(|t| t.eq_ignore_ascii_case(tag)) {
+            self.tags.remove(pos);
+        } else {
+            self.tags.push(tag.to_owned());
+        }
     }
 }
 
@@ -113,7 +134,16 @@ pub enum EditTab {
     Monochrome,
 }
 
-// ---- Viewer, Filmstrip, Tabs, Export ---------------------------------------------
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CurveChannel {
+    #[default]
+    Rgb,
+    Red,
+    Green,
+    Blue,
+}
+
+// ---- Viewer, Filmstrip, Tabs, Export, Settings -----------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FilmstripEdge {
@@ -153,6 +183,14 @@ pub struct TabHeader {
     pub title: String,
     pub kind: TabKind,
     pub active: bool,
+    pub filtered: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Team,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -183,13 +221,26 @@ impl ExportFormatChoice {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportResizeChoice {
+    #[default]
+    Original,
+    LongEdge,
+    ShortEdge,
+    Percent,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportSheetState {
     pub open: bool,
     pub format: ExportFormatChoice,
     pub quality: u8,
+    pub resize: ExportResizeChoice,
+    pub resize_px: u32,
+    pub resize_percent: u8,
     pub destination: Option<PathBuf>,
     pub filename: String,
+    pub batch_count: usize,
     pub status: Option<String>,
 }
 
@@ -199,8 +250,12 @@ impl Default for ExportSheetState {
             open: false,
             format: ExportFormatChoice::Jpeg,
             quality: 92,
+            resize: ExportResizeChoice::Original,
+            resize_px: 2048,
+            resize_percent: 50,
             destination: None,
             filename: String::new(),
+            batch_count: 1,
             status: None,
         }
     }
@@ -233,6 +288,18 @@ impl Default for PasteEditsState {
     }
 }
 
+/// Snapshot of `.mirume-team` membership shown in Settings -> Team.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TeamStatusUi {
+    pub connected: bool,
+    pub team_name: String,
+    pub author: String,
+    pub folder: Option<PathBuf>,
+    pub pending_ops: usize,
+    pub synced_roots: usize,
+    pub last_message: Option<String>,
+}
+
 // ---- Sidebar & Grid read-only snapshots ------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,25 +324,51 @@ pub struct RootEntry {
 pub struct AlbumEntry {
     pub key: i64,
     pub name: String,
+    pub parent_key: Option<i64>,
     pub count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlbumGroupEntry {
+    pub key: i64,
+    pub name: String,
+    pub parent_key: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmartAlbumEntry {
+    pub key: i64,
+    pub name: String,
+    pub parent_key: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct SidebarData {
     pub all_count: usize,
     pub binned_count: usize,
+    pub missing_count: usize,
     pub roots: Vec<RootEntry>,
+    pub album_groups: Vec<AlbumGroupEntry>,
     pub albums: Vec<AlbumEntry>,
+    pub smart_albums: Vec<SmartAlbumEntry>,
     pub cameras: Vec<(String, usize)>,
     pub unknown_camera_count: usize,
     pub tags: Vec<(String, usize)>,
 }
 
-/// One visible day header rectangle from `GridModel::visible_headers`, in content-relative points.
+/// One visible day header rectangle from `GridModel`, in content-relative points.
 #[derive(Clone, Copy, Debug)]
 pub struct GridHeader {
     pub day: i32,
+    pub count: usize,
     pub rect: [f32; 4],
+}
+
+/// One day section count for the left-edge Date Timeline Scrubber.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DayBand {
+    pub day: i32,
+    pub count: usize,
 }
 
 /// One visible tile rectangle from `GridModel::visible_tiles`, in content-relative points.
@@ -327,6 +420,21 @@ pub struct Settings {
     pub cap_60: bool,
     pub animate: bool,
     pub auto_check_updates: bool,
+    pub write_xmp_ratings: bool,
+    pub default_surround_bg: SurroundBg,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: None,
+            cap_60: false,
+            animate: false,
+            auto_check_updates: false,
+            write_xmp_ratings: true,
+            default_surround_bg: SurroundBg::Dark,
+        }
+    }
 }
 
 /// Per-window persistent chrome state (non-blocking UI state).
@@ -336,23 +444,34 @@ pub struct WindowUi {
     pub inspector_face: InspectorFace,
     pub edit_mode: EditMode,
     pub edit_tab: EditTab,
+    pub curve_channel: CurveChannel,
     pub active_layer_idx: Option<usize>,
     pub sidebar_search: String,
     pub expanded_folders: std::collections::HashSet<(i64, String)>,
     pub new_album_open: bool,
     pub new_album_name: String,
+    pub renaming_album: Option<(i64, String)>,
+    pub confirm_delete_album: Option<(i64, String)>,
     pub new_snapshot_name: String,
     pub new_style_name: String,
     pub new_tag_text: String,
     pub notes_draft: String,
     pub notes_item_key: Option<i64>,
+    pub notes_expanded: bool,
+    pub note_popover_open: bool,
+    pub search_focus_requested: bool,
     pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub team_name_draft: String,
+    pub team_author_draft: String,
+    pub shortcuts_open: bool,
     pub about_open: bool,
     pub export_sheet: ExportSheetState,
     pub paste_sheet: PasteEditsState,
     pub filmstrip_open: bool,
     pub filmstrip_edge: FilmstripEdge,
     pub filmstrip_size: f32,
+    pub last_filmstrip_selected: Option<usize>,
     pub focus_mode: bool,
     pub hovered_files: usize,
     pub force_viewer: bool,
@@ -370,23 +489,34 @@ impl Default for WindowUi {
             inspector_face: InspectorFace::Info,
             edit_mode: EditMode::Easy,
             edit_tab: EditTab::Adjust,
+            curve_channel: CurveChannel::Rgb,
             active_layer_idx: None,
             sidebar_search: String::new(),
             expanded_folders: std::collections::HashSet::new(),
             new_album_open: false,
             new_album_name: String::new(),
+            renaming_album: None,
+            confirm_delete_album: None,
             new_snapshot_name: String::new(),
             new_style_name: String::new(),
             new_tag_text: String::new(),
             notes_draft: String::new(),
             notes_item_key: None,
+            notes_expanded: false,
+            note_popover_open: false,
+            search_focus_requested: false,
             settings_open: false,
+            settings_tab: SettingsTab::General,
+            team_name_draft: String::new(),
+            team_author_draft: String::new(),
+            shortcuts_open: false,
             about_open: false,
             export_sheet: ExportSheetState::default(),
             paste_sheet: PasteEditsState::default(),
             filmstrip_open: true,
             filmstrip_edge: FilmstripEdge::Left,
-            filmstrip_size: 118.0,
+            filmstrip_size: 116.0,
+            last_filmstrip_selected: None,
             focus_mode: false,
             hovered_files: 0,
             force_viewer: false,
@@ -413,6 +543,7 @@ pub struct Frame<'a> {
     pub selected_index: Option<usize>,
     pub selected_count: usize,
     pub selected_total_bytes: u64,
+    pub selected_items: &'a [SessionItem],
     pub selected_item: Option<&'a SessionItem>,
     pub selected_exif: Option<&'a FileMetadata>,
     pub selected_note: Option<&'a str>,
@@ -422,15 +553,20 @@ pub struct Frame<'a> {
     pub active_copy_id: Option<&'a str>,
     pub styles: &'a [StyleEntry],
     pub has_copied_recipe: bool,
+    pub history_entries: &'a [String],
+    pub history_cursor: usize,
     pub viewing: bool,
     pub split_active: bool,
     pub last_scan: Option<&'a ScanStats>,
     pub progress: Option<&'a str>,
     pub grid_headers: &'a [GridHeader],
     pub visible_tiles: &'a [VisibleTile],
+    pub day_bands: &'a [DayBand],
+    pub grid_visible_fraction: f32,
     pub grid_tile: f32,
     pub grid_scroll_fraction: f32,
     pub grid_date_range: Option<(i32, i32)>,
+    pub filmstrip_thumbs: &'a HashMap<i64, egui::TextureId>,
     pub viewer_zoom_pct: Option<u32>,
     pub compare: CompareChoice,
     pub surround_bg: SurroundBg,
@@ -438,6 +574,7 @@ pub struct Frame<'a> {
     pub video_playing: Option<bool>,
     pub video_time: Option<(f64, f64)>,
     pub video_muted: bool,
+    pub video_volume: f32,
     pub log_label: Option<&'a str>,
     pub recipe: Option<&'a EditRecipe>,
     pub can_undo_edit: bool,
@@ -448,6 +585,8 @@ pub struct Frame<'a> {
     pub surface: &'a str,
     pub headroom: Option<f32>,
     pub fps: Option<f32>,
+    pub cache_bytes: u64,
+    pub team_status: Option<&'a TeamStatusUi>,
     pub updates_available: bool,
     pub app_version: &'a str,
     pub settings: Settings,
@@ -461,17 +600,23 @@ pub enum Action {
     StartWindowDrag,
     ZoomWindow,
     Reveal(PathBuf),
+    CopyText(String),
     Settings(Settings),
     // Sidebar & Filter
     SetScope(SidebarScope),
+    OpenInNewTab(SidebarScope),
+    OpenInSplit(SidebarScope),
     SetFilter(GridFilter),
     SearchChanged(String),
     CreateAlbum(String),
+    NewAlbumWithSelected(String),
+    RenameAlbum { key: i64, name: String },
     DeleteAlbum(i64),
     AddSelectedToAlbum(i64),
     RemoveSelectedFromAlbum(i64),
     // Grid interactions
     GridClick { pos: [f32; 2], shift: bool, toggle: bool, double: bool },
+    GridSelectIndex(usize),
     GridDragStart { pos: [f32; 2] },
     GridContextReveal { pos: [f32; 2] },
     GridScroll { delta_y: f32, zoom: bool },
@@ -480,6 +625,7 @@ pub enum Action {
     GridNav { key: GridKey, shift: bool, toggle: bool },
     // Item triage & metadata
     SetRating(u8),
+    RaiseRating,
     ToggleReject,
     SetColorLabel(Option<String>),
     ToggleBin,
@@ -488,6 +634,7 @@ pub enum Action {
     RemoveTag(String),
     // Viewer & Filmstrip
     SelectFilmstripIndex(usize),
+    ViewerClose,
     ViewerToggleZoom { pos: [f32; 2] },
     ViewerZoom { factor: f32, pos: [f32; 2] },
     ViewerPan { delta: [f32; 2] },
@@ -496,15 +643,20 @@ pub enum Action {
     ToggleFocusMode,
     VideoTogglePlay,
     VideoSeek(f64),
+    VideoStepSecs(f64),
     VideoToggleMute,
+    VideoSetVolume(f32),
     CycleLogProfile,
     // Develop & History/Snapshots/Styles/Copies
     DevelopPreview { recipe: EditRecipe, wb_dragging: bool },
     DevelopCommit(EditRecipe),
     DevelopUndo,
     DevelopRedo,
+    DevelopJumpHistory(usize),
     DevelopReset,
+    DevelopSyncToSelected,
     CopyEdits,
+    PasteEditsAll,
     PasteEditsSelective(PasteEditsState),
     CreateSnapshot(String),
     ApplySnapshot(String),
@@ -518,12 +670,30 @@ pub enum Action {
     // Export Sheet
     OpenExportSheet,
     PickExportDestination,
-    RunExport { format: ExportFormatChoice, quality: u8, destination: PathBuf, filename: String },
+    RunExport {
+        format: ExportFormatChoice,
+        quality: u8,
+        resize: ExportResizeChoice,
+        resize_px: u32,
+        resize_percent: u8,
+        destination: PathBuf,
+        filename: String,
+    },
     // Tabs & Splits
     NewTab,
+    DuplicateTab(u64),
     SelectTab(u64),
     CloseTab(u64),
+    CloseOtherTabs(u64),
+    ReopenClosedTab,
     ToggleSplit,
+    // Settings / Cache / Team
+    ClearThumbnailCache,
+    TeamCreate { name: String, author: String },
+    TeamJoin { author: String },
+    TeamAddRoot,
+    TeamSync,
+    TeamLeave,
 }
 
 #[derive(Default)]

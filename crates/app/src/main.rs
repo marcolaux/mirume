@@ -19,7 +19,7 @@ mod storage;
 mod updater;
 mod workspace;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,12 +34,12 @@ use mirume_fsio::{LocalFs, SourceFs};
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{CHROME_FORMAT, FrameUpdate, GpuContext, PxRect, SurfaceOptions, WindowRenderer, wgpu};
 use mirume_grid::{GridModel, Hit, Item as GridItem, Modifiers as GridModifiers, Nav, Params, day_number};
-use mirume_media::ThumbnailStore;
 use mirume_media::log_color::LogProfile;
+use mirume_media::{DecoderScratch, ThumbnailStore};
 use mirume_session::{Item as SessionItem, ScanStats, Session};
 use mirume_ui::chrome::{
-    self, Action, CompareChoice, CopyEntry, GridHeader, GridKey, InspectorFace, Settings, SidebarScope, SnapshotEntry,
-    SurroundBg, VisibleTile, WindowUi,
+    self, Action, CompareChoice, CopyEntry, DayBand, GridHeader, GridKey, InspectorFace, Settings, SidebarScope,
+    SnapshotEntry, SurroundBg, VisibleTile, WindowUi,
 };
 use mirume_ui::i18n::{Language, Tr};
 use mirume_ui::theme::{self, Palette, SystemFonts, SystemLook};
@@ -52,8 +52,8 @@ use winit::window::{Window, WindowId};
 
 use crate::layer::{ActiveMode, ContentConfig, ContentLayer, LayerHandle};
 use crate::workspace::{
-    ExportRequest, LibrarySnapshot, WorkspaceTab, apply_selective_paste, filter_and_sort_items, rate_file_with_xmp,
-    read_snapshot, run_export_job, to_viewer_bg, to_viewer_compare,
+    ExportItemSpec, ExportRequest, LibrarySnapshot, WorkspaceTab, apply_selective_paste, filter_and_sort_items,
+    rate_file_with_xmp, read_snapshot, run_export_job, to_viewer_bg, to_viewer_compare,
 };
 
 // ---- arguments -------------------------------------------------------------------
@@ -201,6 +201,100 @@ fn union_px(a: PxRect, b: PxRect) -> PxRect {
     PxRect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
 }
 
+// ---- Filmstrip thumbnail texture cache -------------------------------------------
+
+const FILMSTRIP_MAX_CACHED: usize = 96;
+const FILMSTRIP_DECODE_BUDGET_PER_FRAME: usize = 6;
+const FILMSTRIP_THUMB_MAX_EDGE: u32 = 240;
+
+#[derive(Default)]
+struct FilmstripThumbCache {
+    handles: HashMap<i64, egui::TextureHandle>,
+    ids: HashMap<i64, egui::TextureId>,
+    order: VecDeque<i64>,
+    missing: std::collections::HashSet<i64>,
+    scratch: DecoderScratch,
+}
+
+impl FilmstripThumbCache {
+    fn clear(&mut self) {
+        self.handles.clear();
+        self.ids.clear();
+        self.order.clear();
+        self.missing.clear();
+    }
+
+    fn reset_missing(&mut self) {
+        self.missing.clear();
+    }
+
+    /// Lazily decodes up to [`FILMSTRIP_DECODE_BUDGET_PER_FRAME`] visible filmstrip
+    /// thumbnails from `thumbs` into egui textures. Returns `true` if more remain.
+    fn pump(
+        &mut self,
+        ctx: &egui::Context,
+        thumbs: &ThumbnailStore,
+        items: &[SessionItem],
+        selected: Option<usize>,
+    ) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let center = selected.unwrap_or(0).min(items.len() - 1);
+        let start = center.saturating_sub(20);
+        let end = (center + 28).min(items.len());
+
+        let mut decoded = 0usize;
+        let mut more_pending = false;
+
+        // Prioritize the selected item and nearest neighbors outward.
+        let mut indices: Vec<usize> = (start..end).collect();
+        indices.sort_by_key(|&i| i.abs_diff(center));
+
+        for idx in indices {
+            let key = items[idx].key;
+            if self.ids.contains_key(&key) || self.missing.contains(&key) {
+                continue;
+            }
+            if decoded >= FILMSTRIP_DECODE_BUDGET_PER_FRAME {
+                more_pending = true;
+                break;
+            }
+            match thumbs.get(key) {
+                Ok(Some(bytes)) => {
+                    if let Ok(img) = self.scratch.decode_jpeg_bytes(&bytes, FILMSTRIP_THUMB_MAX_EDGE) {
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                            [img.width as usize, img.height as usize],
+                            &img.rgba,
+                        );
+                        let handle = ctx.load_texture(format!("filmstrip-{key}"), color_img, egui::TextureOptions::LINEAR);
+                        let tid = handle.id();
+                        self.handles.insert(key, handle);
+                        self.ids.insert(key, tid);
+                        self.order.push_back(key);
+                        decoded += 1;
+                    } else {
+                        self.missing.insert(key);
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    self.missing.insert(key);
+                }
+            }
+        }
+
+        while self.handles.len() > FILMSTRIP_MAX_CACHED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.handles.remove(&oldest);
+                self.ids.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        more_pending
+    }
+}
+
 // ---- per-window state ------------------------------------------------------------
 
 struct ChromeTarget {
@@ -235,6 +329,7 @@ struct Win {
     grid: GridModel,
     viewer: ViewerModel,
     tabs: Vec<WorkspaceTab>,
+    closed_tabs: Vec<WorkspaceTab>,
     active_tab: usize,
     next_tab_id: u64,
     /// Filtered & sorted view of `App::snapshot.items` shown in the active tab.
@@ -242,6 +337,7 @@ struct Win {
     selected: Option<usize>,
     video_player: Option<(i64, VideoPlayer)>,
     video_muted: bool,
+    video_volume: f32,
     log_profile: Option<LogProfile>,
     compare: CompareChoice,
     surround_bg: SurroundBg,
@@ -251,6 +347,8 @@ struct Win {
     active_copy_id: Option<String>,
     /// Loaded edit state for `(file_key, active_copy_id)`.
     active_edit: Option<ActiveEdit>,
+    /// Bounded egui texture cache for real thumbnails in the viewer filmstrip.
+    filmstrip_thumbs: FilmstripThumbCache,
     /// Pointer of the last rendered GPU histogram `Arc` (detects render-thread updates).
     last_histogram_ptr: usize,
     content_rect_pts: Option<egui::Rect>,
@@ -343,6 +441,7 @@ impl Win {
         let next_key = next.and_then(|i| self.items.get(i)).map(|it| it.key);
         if prev_key != next_key {
             self.active_copy_id = None;
+            self.ui.notes_expanded = false;
         }
         self.selected = next;
         self.tab_mut().selected_key = next_key;
@@ -373,6 +472,21 @@ impl Win {
             keys.push(it.key);
         }
         keys
+    }
+
+    fn selected_items_cloned(&self) -> Vec<SessionItem> {
+        let mut items: Vec<SessionItem> = self
+            .grid
+            .selection()
+            .iter()
+            .filter_map(|i| self.items.get(i as usize).cloned())
+            .collect();
+        if items.is_empty()
+            && let Some(it) = self.selected.and_then(|i| self.items.get(i))
+        {
+            items.push(it.clone());
+        }
+        items
     }
 
     fn selected_count_and_bytes(&self) -> (usize, u64) {
@@ -406,6 +520,7 @@ impl Win {
                 match VideoPlayer::open(&item.path) {
                     Ok(mut player) => {
                         player.set_log_profile(self.log_profile);
+                        player.set_volume(self.video_volume);
                         player.set_muted(self.video_muted);
                         self.viewer.set_video_source(Some(player.frame_source()));
                         self.video_player = Some((item.key, player));
@@ -482,7 +597,7 @@ impl Win {
     fn desired_mode(&self, roots_empty: bool) -> ActiveMode {
         if self.ui.force_viewer {
             ActiveMode::TestPattern
-        } else if roots_empty {
+        } else if roots_empty || self.items.is_empty() {
             ActiveMode::Empty
         } else if self.is_split() && !self.ui.focus_mode {
             ActiveMode::Split
@@ -641,6 +756,20 @@ impl Win {
         false
     }
 
+    fn jump_edit_history(&mut self, library: &Library, index: usize) {
+        if let Some(edit) = &mut self.active_edit
+            && let Some(target) = edit.history.jump(index).cloned()
+        {
+            edit.recipe = target.clone();
+            Win::persist_edit(library, edit.file_key, edit.copy_id.as_deref(), &target);
+            self.viewer.set_recipe(target, false);
+            if self.viewer.publish() {
+                self.renderer.request_frame();
+            }
+            self.dirty = true;
+        }
+    }
+
     fn set_compare(&mut self, choice: CompareChoice) {
         let clamped = match choice {
             CompareChoice::Split(p) => CompareChoice::Split(p.clamp(0.05, 0.95)),
@@ -664,7 +793,9 @@ impl Win {
     }
 
     fn open_export_sheet(&mut self) {
+        let count = self.selected_file_keys().len().max(1);
         self.ui.export_sheet.open = true;
+        self.ui.export_sheet.batch_count = count;
         self.ui.export_sheet.status = None;
         if let Some(item) = self.selected.and_then(|i| self.items.get(i)) {
             let stem = item
@@ -721,6 +852,8 @@ struct App {
     registry: Arc<Registry<Session>>,
     busy: Arc<AtomicBool>,
     queued: Vec<(CommandId, Vec<String>)>,
+    /// `--exec` commands waiting until the initial `--open` scan finishes.
+    after_scan_exec: Vec<(CommandId, Vec<String>)>,
     pending_drops: Vec<PathBuf>,
     tr: Tr,
     settings: Settings,
@@ -791,7 +924,7 @@ impl App {
 
     fn refresh_snapshot(&mut self, last_scan: Option<ScanStats>) {
         let scan = last_scan.or_else(|| self.snapshot.last_scan.clone());
-        self.snapshot = read_snapshot(&self.library, scan);
+        self.snapshot = read_snapshot(&self.library, &self.thumbs, scan);
         for root in &self.snapshot.roots {
             let _ = self.gate.protect(root);
         }
@@ -881,19 +1014,20 @@ impl App {
             Params {
                 viewport_w: size.width as f64 / scale,
                 viewport_h: size.height as f64 / scale,
-                tile: 150.0,
+                tile: 168.0,
                 ..Params::default()
             },
             scale,
         );
         grid.publish();
         let mut viewer = ViewerModel::new();
+        viewer.set_background(to_viewer_bg(self.settings.default_surround_bg));
         viewer.set_items(Arc::new(initial_items.iter().map(to_viewer_item).collect()));
         viewer.publish();
 
         let initial_mode = if self.args.test_image {
             ActiveMode::TestPattern
-        } else if self.snapshot.roots.is_empty() {
+        } else if self.snapshot.roots.is_empty() || initial_items.is_empty() {
             ActiveMode::Empty
         } else {
             ActiveMode::Grid
@@ -965,7 +1099,11 @@ impl App {
         // VoiceOver: the adapter must exist before the window is shown.
         state.init_accesskit(event_loop, &window, self.proxy.clone());
         let egui = egui_wgpu::Renderer::new(&gpu.device, CHROME_FORMAT, egui_wgpu::RendererOptions::default());
-        let ui = WindowUi { force_viewer: self.args.test_image, animate_overlay: self.args.chrome_anim, ..WindowUi::default() };
+        let ui = WindowUi {
+            force_viewer: self.args.test_image,
+            animate_overlay: self.args.chrome_anim,
+            ..WindowUi::default()
+        };
         trace(self.started, "egui state + renderer");
         window.set_visible(true);
         window.focus_window();
@@ -995,18 +1133,21 @@ impl App {
                 grid,
                 viewer,
                 tabs: vec![initial_tab],
+                closed_tabs: Vec::new(),
                 active_tab: 0,
                 next_tab_id: 2,
                 items: initial_items,
                 selected: None,
                 video_player: None,
                 video_muted: false,
+                video_volume: 1.0,
                 log_profile: None,
                 compare: CompareChoice::Off,
-                surround_bg: SurroundBg::Dark,
+                surround_bg: self.settings.default_surround_bg,
                 selected_meta: None,
                 active_copy_id: None,
                 active_edit: None,
+                filmstrip_thumbs: FilmstripThumbCache::default(),
                 last_histogram_ptr: 0,
                 content_rect_pts: None,
                 viewer_rect_pts: None,
@@ -1096,8 +1237,11 @@ impl App {
         let sidebar_data = &self.snapshot.sidebar_data;
         let styles = &self.snapshot.style_entries;
         let last_scan = self.snapshot.last_scan.as_ref();
+        let cache_bytes = self.snapshot.cache_bytes;
+        let team_status = &self.snapshot.team_status;
         let has_copied_recipe = self.copied_recipe.is_some();
         let library = Arc::clone(&self.library);
+        let thumbs = Arc::clone(&self.thumbs);
         let win = self.windows.get_mut(&id)?;
         let t0 = Instant::now();
         if std::env::var_os("MIRUME_DEBUG_REPAINT").is_some() {
@@ -1132,7 +1276,15 @@ impl App {
 
         let split_active = win.is_split() && !win.ui.focus_mode && !roots.is_empty();
         let viewing = win.is_viewing() && win.selected.is_some() && !split_active;
-        let grid_visible = (!viewing || split_active) && !win.ui.force_viewer && !roots.is_empty();
+        let grid_visible = (!viewing || split_active) && !win.ui.force_viewer && !roots.is_empty() && !win.items.is_empty();
+
+        // Pump real filmstrip thumbnail textures lazily when filmstrip is visible.
+        if viewing && win.ui.filmstrip_open && !win.ui.focus_mode {
+            let more = win.filmstrip_thumbs.pump(&win.ctx, &thumbs, &win.items, win.selected);
+            if more {
+                win.dirty = true;
+            }
+        }
 
         let want_hist = win.ui.inspector
             && win.ui.inspector_face == InspectorFace::Edit
@@ -1141,9 +1293,11 @@ impl App {
 
         let mut grid_headers = Vec::new();
         let mut visible_tiles = Vec::new();
+        let mut day_bands = Vec::new();
+        let mut grid_visible_fraction = 1.0f32;
         if grid_visible {
-            win.grid.visible_headers(|day, r| {
-                grid_headers.push(GridHeader { day, rect: [r.x as f32, r.y as f32, r.w as f32, r.h as f32] });
+            win.grid.visible_headers_with_counts(|day, count, r| {
+                grid_headers.push(GridHeader { day, count, rect: [r.x as f32, r.y as f32, r.w as f32, r.h as f32] });
             });
             let sel = win.grid.selection().clone();
             win.grid.visible_tiles(|index, r| {
@@ -1153,10 +1307,18 @@ impl App {
                     selected: sel.contains(index),
                 });
             });
+            day_bands = win
+                .grid
+                .day_counts()
+                .into_iter()
+                .map(|(day, count)| DayBand { day, count })
+                .collect();
+            grid_visible_fraction = win.grid.visible_fraction() as f32;
         }
         let grid_scroll_fraction = win.grid.scroll_fraction() as f32;
         let grid_date_range = win.grid.items().first().zip(win.grid.items().last()).map(|(a, b)| (a.day, b.day));
         let (selected_count, selected_total_bytes) = win.selected_count_and_bytes();
+        let selected_items = win.selected_items_cloned();
 
         let tab_headers: Vec<chrome::TabHeader> = win
             .tabs
@@ -1175,6 +1337,10 @@ impl App {
         let selected_snapshots: &[SnapshotEntry] = win.selected_meta.as_ref().map_or(&[], |m| &m.snapshot_entries);
         let selected_copies: &[CopyEntry] = win.selected_meta.as_ref().map_or(&[], |m| &m.copy_entries);
         let active_copy_id = win.active_copy_id.as_deref();
+
+        let history_entries: Vec<String> =
+            win.active_edit.as_ref().map(|e| e.history.step_labels()).unwrap_or_default();
+        let history_cursor = win.active_edit.as_ref().map_or(0, |e| e.history.cursor());
 
         let viewer_zoom_pct = win.viewer_zoom_pct();
         let grid_tile = win.grid.params().tile as f32;
@@ -1202,6 +1368,7 @@ impl App {
             selected_index: win.selected,
             selected_count,
             selected_total_bytes,
+            selected_items: &selected_items,
             selected_item,
             selected_exif,
             selected_note,
@@ -1211,15 +1378,20 @@ impl App {
             active_copy_id,
             styles,
             has_copied_recipe,
+            history_entries: &history_entries,
+            history_cursor,
             viewing,
             split_active,
             last_scan,
             progress: progress_owned.as_deref(),
             grid_headers: &grid_headers,
             visible_tiles: &visible_tiles,
+            day_bands: &day_bands,
+            grid_visible_fraction,
             grid_tile,
             grid_scroll_fraction,
             grid_date_range,
+            filmstrip_thumbs: &win.filmstrip_thumbs.ids,
             viewer_zoom_pct,
             compare: win.compare,
             surround_bg: win.surround_bg,
@@ -1227,6 +1399,7 @@ impl App {
             video_playing,
             video_time,
             video_muted: win.video_muted,
+            video_volume: win.video_volume,
             log_label,
             recipe: active_recipe,
             can_undo_edit,
@@ -1246,6 +1419,8 @@ impl App {
             surface: &win.surface_label,
             headroom: win.headroom,
             fps: win.fps,
+            cache_bytes,
+            team_status: Some(team_status),
             updates_available: self.updater.state().available,
             app_version: &self.updater.state().version_description,
             settings: self.settings,
@@ -1311,14 +1486,11 @@ impl App {
             }
         };
         if grid_before.1 <= 0.5 && win.grid.scroll() > 0.0 {
-            // Resizing a browser that sits at the top keeps the first day header visible.
             win.grid.set_scroll(0.0);
         }
         win.grid.publish();
         win.viewer.publish();
         win.layer.set_mode(desired);
-        // A viewport relayout moved the tiles under this frame's overlay: draw
-        // the chrome again so badges, captions, and day headers line up.
         if (win.grid.params(), win.grid.scroll()) != grid_before {
             win.dirty = true;
         }
@@ -1379,7 +1551,6 @@ impl App {
         if win.ui.animate_overlay {
             win.dirty = true;
         } else if win.video_player.as_ref().is_some_and(|(_, p)| p.is_playing()) {
-            // Keep video timecode/scrubber HUD fresh at ~10 Hz while playing.
             let soon = Instant::now() + Duration::from_millis(100);
             win.next_repaint = Some(win.next_repaint.map_or(soon, |prev| prev.min(soon)));
         }
@@ -1414,6 +1585,11 @@ impl App {
                     }
                 }
                 Action::Reveal(path) => reveal_path(&path),
+                Action::CopyText(text) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ctx.copy_text(text);
+                    }
+                }
                 Action::Settings(s) => self.apply_settings(s),
 
                 // ---- Sidebar & Filter ----
@@ -1422,6 +1598,27 @@ impl App {
                         win.tab_mut().scope = scope;
                         win.tab_mut().viewing = false;
                         win.sync_items(&self.snapshot);
+                    }
+                }
+                Action::OpenInNewTab(scope) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let tid = win.next_tab_id;
+                        win.next_tab_id += 1;
+                        win.tabs.push(WorkspaceTab::new(tid, scope));
+                        win.active_tab = win.tabs.len() - 1;
+                        win.sync_items(&self.snapshot);
+                    }
+                }
+                Action::OpenInSplit(scope) => {
+                    let roots_empty = self.snapshot.roots.is_empty();
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.tab_mut().scope = scope;
+                        win.tab_mut().split = true;
+                        win.tab_mut().viewing = false;
+                        win.ui.focus_mode = false;
+                        win.sync_items(&self.snapshot);
+                        let mode = win.desired_mode(roots_empty);
+                        win.layer.set_mode(mode);
                     }
                 }
                 Action::SetFilter(filter) => {
@@ -1449,6 +1646,24 @@ impl App {
                             }
                             Err(e) => eprintln!("mirume: create_album: {e}"),
                         }
+                    }
+                }
+                Action::NewAlbumWithSelected(name) => {
+                    let trimmed = name.trim();
+                    let keys = self.windows.get(&id).map(Win::selected_file_keys).unwrap_or_default();
+                    if !trimmed.is_empty()
+                        && let Ok(rec) = self.library.create_album(trimmed, None)
+                    {
+                        for k in keys {
+                            let _ = self.library.add_to_album(rec.key, k);
+                        }
+                        self.refresh_snapshot(None);
+                    }
+                }
+                Action::RenameAlbum { key, name } => {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() && self.library.rename_album(key, trimmed).is_ok() {
+                        self.refresh_snapshot(None);
                     }
                 }
                 Action::DeleteAlbum(album_key) => {
@@ -1496,6 +1711,11 @@ impl App {
                             win.renderer.request_frame();
                             win.dirty = true;
                         }
+                    }
+                }
+                Action::GridSelectIndex(idx) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.set_selected(Some(idx), true);
                     }
                 }
                 Action::GridDragStart { pos } => {
@@ -1579,6 +1799,15 @@ impl App {
 
                 // ---- Item triage & metadata ----
                 Action::SetRating(rating) => self.apply_rating_to_selected(id, rating),
+                Action::RaiseRating => {
+                    let cur = self
+                        .windows
+                        .get(&id)
+                        .and_then(|w| w.selected.and_then(|i| w.items.get(i)).and_then(|it| it.rating))
+                        .unwrap_or(0);
+                    let next = (cur + 1).min(5);
+                    self.apply_rating_to_selected(id, next);
+                }
                 Action::ToggleReject => self.toggle_reject_selected(id),
                 Action::SetColorLabel(label) => self.set_label_selected(id, label.as_deref()),
                 Action::ToggleBin => self.toggle_bin_selected(id),
@@ -1611,6 +1840,19 @@ impl App {
                 Action::SelectFilmstripIndex(idx) => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.set_selected(Some(idx), true);
+                    }
+                }
+                Action::ViewerClose => {
+                    let roots_empty = self.snapshot.roots.is_empty();
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.tab_mut().viewing = false;
+                        win.ui.focus_mode = false;
+                        let mode = win.desired_mode(roots_empty);
+                        win.layer.set_mode(mode);
+                        win.sync_video_player();
+                        win.grid.publish();
+                        win.renderer.request_frame();
+                        win.dirty = true;
                     }
                 }
                 Action::ViewerToggleZoom { pos } => {
@@ -1689,10 +1931,32 @@ impl App {
                         win.dirty = true;
                     }
                 }
+                Action::VideoStepSecs(delta) => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some((_, player)) = &mut win.video_player
+                    {
+                        let st = player.state();
+                        let next = (st.position_secs + delta).clamp(0.0, st.duration_secs.max(0.0));
+                        player.seek_secs(next);
+                        win.renderer.request_frame();
+                        win.dirty = true;
+                    }
+                }
                 Action::VideoToggleMute => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.video_muted = !win.video_muted;
                         if let Some((_, player)) = &mut win.video_player {
+                            player.set_muted(win.video_muted);
+                        }
+                        win.dirty = true;
+                    }
+                }
+                Action::VideoSetVolume(vol) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.video_volume = vol.clamp(0.0, 1.0);
+                        win.video_muted = win.video_volume <= 0.001;
+                        if let Some((_, player)) = &mut win.video_player {
+                            player.set_volume(win.video_volume);
                             player.set_muted(win.video_muted);
                         }
                         win.dirty = true;
@@ -1735,10 +1999,29 @@ impl App {
                         win.redo_edit(&lib);
                     }
                 }
+                Action::DevelopJumpHistory(index) => {
+                    let lib = Arc::clone(&self.library);
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.jump_edit_history(&lib, index);
+                    }
+                }
                 Action::DevelopReset => {
                     let lib = Arc::clone(&self.library);
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.commit_recipe(&lib, EditRecipe::default());
+                    }
+                }
+                Action::DevelopSyncToSelected => {
+                    let payload = self.windows.get(&id).and_then(|win| {
+                        let recipe = win.active_edit.as_ref()?.recipe.normalized();
+                        let keys = win.selected_file_keys();
+                        (!keys.is_empty()).then_some((recipe, keys))
+                    });
+                    if let Some((recipe, keys)) = payload {
+                        for key in keys {
+                            Win::persist_edit(&self.library, key, None, &recipe);
+                        }
+                        self.refresh_snapshot(None);
                     }
                 }
                 Action::CopyEdits => {
@@ -1749,6 +2032,14 @@ impl App {
                     {
                         self.copied_recipe = Some(recipe);
                         self.mark_all_dirty();
+                    }
+                }
+                Action::PasteEditsAll => {
+                    if let Some(src) = self.copied_recipe.clone() {
+                        let lib = Arc::clone(&self.library);
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.commit_recipe(&lib, src);
+                        }
                     }
                 }
                 Action::PasteEditsSelective(opts) => {
@@ -1837,7 +2128,7 @@ impl App {
                     }
                 }
 
-                // ---- Export Sheet ----
+                // ---- Export Sheet (single & batch + resize) ----
                 Action::OpenExportSheet => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.open_export_sheet();
@@ -1853,22 +2144,61 @@ impl App {
                         win.dirty = true;
                     }
                 }
-                Action::RunExport { format, quality, destination, filename } => {
+                Action::RunExport { format, quality, resize, resize_px, resize_percent, destination, filename } => {
                     let req = self.windows.get_mut(&id).and_then(|win| {
-                        let item = win.selected.and_then(|i| win.items.get(i))?;
-                        let recipe = win.active_edit.as_ref().map(|e| e.recipe.clone()).unwrap_or_default();
+                        let selected = win.selected_items_cloned();
+                        if selected.is_empty() {
+                            return None;
+                        }
+                        let ext = format.extension();
+                        let specs: Vec<ExportItemSpec> = if selected.len() == 1 {
+                            let item = &selected[0];
+                            let recipe = win.active_edit.as_ref().map(|e| e.recipe.clone()).unwrap_or_default();
+                            vec![ExportItemSpec {
+                                source_path: item.path.clone(),
+                                kind: item.kind,
+                                orientation: item.orientation,
+                                recipe,
+                                output_filename: filename,
+                            }]
+                        } else {
+                            selected
+                                .iter()
+                                .map(|item| {
+                                    let recipe = self
+                                        .library
+                                        .file_edit(item.key)
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|r| EditRecipe::from_json_bytes(&r.recipe).ok())
+                                        .unwrap_or_default();
+                                    let stem = item
+                                        .path
+                                        .file_stem()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| format!("photo-{}", item.key));
+                                    ExportItemSpec {
+                                        source_path: item.path.clone(),
+                                        kind: item.kind,
+                                        orientation: item.orientation,
+                                        recipe,
+                                        output_filename: format!("{stem}.{ext}"),
+                                    }
+                                })
+                                .collect()
+                        };
                         win.ui.export_sheet.status = Some("Exporting…".to_owned());
                         win.dirty = true;
                         Some(ExportRequest {
                             protected_roots: self.snapshot.roots.clone(),
-                            source_path: item.path.clone(),
-                            kind: item.kind,
-                            orientation: item.orientation,
-                            recipe,
+                            items: specs,
                             format,
                             quality,
+                            resize,
+                            resize_px,
+                            resize_percent,
                             destination,
-                            filename,
                         })
                     });
                     if let Some(req) = req {
@@ -1893,6 +2223,19 @@ impl App {
                         win.sync_items(&self.snapshot);
                     }
                 }
+                Action::DuplicateTab(tab_id) => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(orig) = win.tabs.iter().find(|t| t.id == tab_id).cloned()
+                    {
+                        let tid = win.next_tab_id;
+                        win.next_tab_id += 1;
+                        let mut dup = orig;
+                        dup.id = tid;
+                        win.tabs.push(dup);
+                        win.active_tab = win.tabs.len() - 1;
+                        win.sync_items(&self.snapshot);
+                    }
+                }
                 Action::SelectTab(tab_id) => {
                     if let Some(win) = self.windows.get_mut(&id)
                         && let Some(pos) = win.tabs.iter().position(|t| t.id == tab_id)
@@ -1908,11 +2251,45 @@ impl App {
                         && win.tabs.len() > 1
                         && let Some(pos) = win.tabs.iter().position(|t| t.id == tab_id)
                     {
-                        win.tabs.remove(pos);
+                        let removed = win.tabs.remove(pos);
+                        win.closed_tabs.push(removed);
                         if win.active_tab >= win.tabs.len() {
                             win.active_tab = win.tabs.len() - 1;
                         }
                         win.active_copy_id = None;
+                        win.sync_items(&self.snapshot);
+                    }
+                }
+                Action::CloseOtherTabs(keep_id) => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && win.tabs.len() > 1
+                    {
+                        let mut kept = Vec::new();
+                        for tab in std::mem::take(&mut win.tabs) {
+                            if tab.id == keep_id {
+                                kept.push(tab);
+                            } else {
+                                win.closed_tabs.push(tab);
+                            }
+                        }
+                        if kept.is_empty() {
+                            kept.push(WorkspaceTab::new(win.next_tab_id, SidebarScope::AllMedia));
+                            win.next_tab_id += 1;
+                        }
+                        win.tabs = kept;
+                        win.active_tab = 0;
+                        win.active_copy_id = None;
+                        win.sync_items(&self.snapshot);
+                    }
+                }
+                Action::ReopenClosedTab => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(mut tab) = win.closed_tabs.pop()
+                    {
+                        tab.id = win.next_tab_id;
+                        win.next_tab_id += 1;
+                        win.tabs.push(tab);
+                        win.active_tab = win.tabs.len() - 1;
                         win.sync_items(&self.snapshot);
                     }
                 }
@@ -1936,6 +2313,56 @@ impl App {
                         win.dirty = true;
                     }
                 }
+
+                // ---- Settings: Cache & Team ----
+                Action::ClearThumbnailCache => {
+                    if self.thumbs.clear().is_ok() {
+                        for win in self.windows.values_mut() {
+                            win.filmstrip_thumbs.clear();
+                            win.layer.refresh_thumbnails();
+                            win.renderer.request_frame();
+                        }
+                        self.refresh_snapshot(None);
+                        self.spawn_session_job(vec![(catalog::LIBRARY_THUMBNAILS, vec![])]);
+                    }
+                }
+                Action::TeamCreate { name, author } => {
+                    if let Some(folder) = rfd::FileDialog::new().set_title(self.tr.t("team-create")).pick_folder() {
+                        let team_name = if name.trim().is_empty() { "Team".to_owned() } else { name.trim().to_owned() };
+                        let who = if author.trim().is_empty() { "Member".to_owned() } else { author.trim().to_owned() };
+                        self.spawn_session_job(vec![(
+                            catalog::TEAM_CREATE,
+                            vec![folder.to_string_lossy().into_owned(), team_name, who],
+                        )]);
+                    }
+                }
+                Action::TeamJoin { author } => {
+                    if let Some(folder) = rfd::FileDialog::new().set_title(self.tr.t("team-join")).pick_folder() {
+                        let who = if author.trim().is_empty() { "Member".to_owned() } else { author.trim().to_owned() };
+                        self.spawn_session_job(vec![(
+                            catalog::TEAM_JOIN,
+                            vec![folder.to_string_lossy().into_owned(), who],
+                        )]);
+                    }
+                }
+                Action::TeamAddRoot => {
+                    if let Some(folder) = rfd::FileDialog::new().set_title(self.tr.t("team-add-root")).pick_folder() {
+                        let label = folder
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Root".to_owned());
+                        self.spawn_session_job(vec![(
+                            catalog::TEAM_ADD_ROOT,
+                            vec![folder.to_string_lossy().into_owned(), label],
+                        )]);
+                    }
+                }
+                Action::TeamSync => {
+                    self.spawn_session_job(vec![(catalog::TEAM_SYNC, vec![])]);
+                }
+                Action::TeamLeave => {
+                    self.spawn_session_job(vec![(catalog::TEAM_LEAVE, vec![])]);
+                }
             }
         }
     }
@@ -1958,8 +2385,11 @@ impl App {
         }
         let clamped = rating.min(5);
         let db_r = (clamped > 0).then_some(clamped);
+        let write_xmp = self.settings.write_xmp_ratings;
         for (key, path) in &targets {
-            if let Err(e) = rate_file_with_xmp(&*self.fs, &self.gate, &self.library, path, *key, clamped) {
+            if let Err(e) =
+                rate_file_with_xmp(&*self.fs, &self.gate, &self.library, path, *key, clamped, write_xmp)
+            {
                 eprintln!("mirume: item.rate: {e}");
                 continue;
             }
@@ -2094,6 +2524,9 @@ impl App {
                 win.renderer.with_layer(move |layer| layer.set_animating(on));
                 win.fps = None;
             }
+            if s.default_surround_bg != old.default_surround_bg {
+                win.set_surround_bg(s.default_surround_bg);
+            }
             win.dirty = true;
         }
     }
@@ -2119,16 +2552,8 @@ impl App {
                     let single_tab = self.windows.get(&t).is_some_and(|w| w.tabs.len() <= 1);
                     if single_tab {
                         self.close_window(event_loop, t);
-                    } else if let Some(win) = self.windows.get_mut(&t) {
-                        let active_id = win.tab().id;
-                        if let Some(pos) = win.tabs.iter().position(|tab| tab.id == active_id) {
-                            win.tabs.remove(pos);
-                            if win.active_tab >= win.tabs.len() {
-                                win.active_tab = win.tabs.len() - 1;
-                            }
-                            win.active_copy_id = None;
-                            win.sync_items(&self.snapshot);
-                        }
+                    } else if let Some(active_id) = self.windows.get(&t).map(|w| w.tab().id) {
+                        self.handle_actions(event_loop, t, vec![Action::CloseTab(active_id)], Vec::new());
                     }
                 }
             }
@@ -2137,9 +2562,34 @@ impl App {
                     self.handle_actions(event_loop, t, vec![Action::NewTab], Vec::new());
                 }
             }
+            catalog::TAB_REOPEN => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::ReopenClosedTab], Vec::new());
+                }
+            }
             catalog::TAB_SPLIT => {
                 if let Some(t) = target {
                     self.handle_actions(event_loop, t, vec![Action::ToggleSplit], Vec::new());
+                }
+            }
+            catalog::DEVELOP_COPY => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::CopyEdits], Vec::new());
+                }
+            }
+            catalog::DEVELOP_PASTE => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::PasteEditsAll], Vec::new());
+                }
+            }
+            catalog::DEVELOP_SYNC_SELECTED => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::DevelopSyncToSelected], Vec::new());
+                }
+            }
+            catalog::LIBRARY_CLEAR_CACHE => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::ClearThumbnailCache], Vec::new());
                 }
             }
             catalog::VIEW_TOGGLE_TEST_ANIMATION => {
@@ -2154,12 +2604,40 @@ impl App {
                 match id {
                     catalog::APP_ABOUT => win.ui.about_open = true,
                     catalog::APP_SETTINGS => win.ui.settings_open = true,
+                    catalog::VIEW_SHORTCUTS => win.ui.shortcuts_open = !win.ui.shortcuts_open,
                     catalog::WINDOW_FULL_SCREEN => {
                         let fs = win.window.fullscreen().is_some();
                         win.window.set_fullscreen((!fs).then_some(winit::window::Fullscreen::Borderless(None)));
                     }
                     catalog::VIEW_TOGGLE_SIDEBAR => win.ui.sidebar = !win.ui.sidebar,
                     catalog::VIEW_TOGGLE_INSPECTOR => win.ui.inspector = !win.ui.inspector,
+                    catalog::VIEW_TOGGLE_EDIT => {
+                        if win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit {
+                            win.ui.inspector = false;
+                        } else {
+                            win.ui.inspector = true;
+                            win.ui.inspector_face = InspectorFace::Edit;
+                        }
+                    }
+                    catalog::VIEW_FOCUS_SEARCH => {
+                        win.ui.search_focus_requested = true;
+                    }
+                    catalog::VIEW_ZOOM_TOGGLE => {
+                        if let Some(rect) = win.viewer_rect_pts.or(win.content_rect_pts) {
+                            let s = win.window.scale_factor() as f32;
+                            let vp = [rect.width() * s, rect.height() * s];
+                            let img = win.viewer_image_px();
+                            win.viewer.toggle_fit_or_actual([vp[0] * 0.5, vp[1] * 0.5], vp, img);
+                            if win.viewer.publish() {
+                                win.renderer.request_frame();
+                            }
+                        }
+                    }
+                    catalog::ITEM_NOTE_POPOVER => {
+                        if win.selected.is_some() {
+                            win.ui.note_popover_open = !win.ui.note_popover_open;
+                        }
+                    }
                     catalog::VIEW_TOGGLE_FOCUS => win.ui.focus_mode = !win.ui.focus_mode,
                     catalog::VIEW_TOGGLE_FILMSTRIP => win.ui.filmstrip_open = !win.ui.filmstrip_open,
                     catalog::VIEW_TOGGLE_COMPARE => {
@@ -2171,6 +2649,11 @@ impl App {
                         win.set_compare(next);
                     }
                     catalog::DEVELOP_EXPORT_SHEET => win.open_export_sheet(),
+                    catalog::DEVELOP_PASTE_SELECTIVE => {
+                        if self.copied_recipe.is_some() {
+                            win.ui.paste_sheet.open = true;
+                        }
+                    }
                     catalog::VIEW_CYCLE_LOG => win.cycle_log_profile(),
                     catalog::VIDEO_TOGGLE_PLAY => {
                         if let Some((_, player)) = &mut win.video_player {
@@ -2181,20 +2664,14 @@ impl App {
                     catalog::EDIT_COPY => {
                         if win.ctx.egui_wants_keyboard_input() {
                             win.injected.push(egui::Event::Copy);
-                        } else if let Some(edit) = &win.active_edit {
-                            let recipe = edit.recipe.normalized();
-                            self.copied_recipe = Some(recipe);
-                            self.mark_all_dirty();
+                        } else if let Some(item) = win.selected.and_then(|i| win.items.get(i)) {
+                            win.ctx.copy_text(item.path.to_string_lossy().into_owned());
                         }
                     }
                     catalog::EDIT_CUT => win.injected.push(egui::Event::Cut),
                     catalog::EDIT_PASTE => {
-                        if win.ctx.egui_wants_keyboard_input() {
-                            if let Some(text) = win.state.clipboard_text() {
-                                win.injected.push(egui::Event::Paste(text));
-                            }
-                        } else if self.copied_recipe.is_some() {
-                            win.ui.paste_sheet.open = true;
+                        if let Some(text) = win.state.clipboard_text() {
+                            win.injected.push(egui::Event::Paste(text));
                         }
                     }
                     catalog::EDIT_SELECT_ALL => {
@@ -2474,7 +2951,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
         trace(self.started, "menu");
         self.open_window(event_loop);
-        if !self.args.open.is_empty() {
+        let has_initial_scan = !self.args.open.is_empty();
+        if has_initial_scan {
             let mut jobs: Vec<_> = self
                 .args
                 .open
@@ -2487,28 +2965,26 @@ impl ApplicationHandler<UserEvent> for App {
             }
             self.spawn_session_job(jobs);
         } else if !self.snapshot.roots.is_empty() && self.args.bench.is_none() {
-            // Reopened persisted library: show cached items at once, then catch up
-            // on any changes and missing thumbnails in the background.
             self.spawn_session_job(vec![(catalog::LIBRARY_SCAN, vec![]), (catalog::LIBRARY_THUMBNAILS, vec![])]);
         }
-        let mut window_cmds = Vec::new();
-        let mut session_cmds = Vec::new();
+        let mut parsed_exec = Vec::new();
         for line in self.args.exec.clone() {
             match mirume_core::parse_line(&line) {
                 Ok(Some((id, args))) => match self.registry.spec(&id).copied() {
-                    Some(spec) if spec.scope == Scope::Session => session_cmds.push((spec.id, args)),
-                    Some(spec) => window_cmds.push((spec.id, args)),
+                    Some(spec) => parsed_exec.push((spec.id, args)),
                     None => eprintln!("mirume: unknown command {id}"),
                 },
                 Ok(None) => {}
                 Err(e) => eprintln!("mirume: {line}: {e}"),
             }
         }
-        if !session_cmds.is_empty() {
-            self.spawn_session_job(session_cmds);
-        }
-        for (id, args) in window_cmds {
-            self.dispatch(event_loop, None, id, args);
+        if has_initial_scan {
+            // Defer `--exec` until the `--open` scan has populated window items.
+            self.after_scan_exec.extend(parsed_exec);
+        } else {
+            for (id, args) in parsed_exec {
+                self.dispatch(event_loop, None, id, args);
+            }
         }
         if let Some(mode) = self.args.bench {
             let now = Instant::now();
@@ -2620,9 +3096,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh_snapshot(None);
             }
             UserEvent::ThumbnailsUpdated => {
+                self.snapshot.cache_bytes = self.thumbs.total_bytes().unwrap_or(0);
                 for win in self.windows.values_mut() {
+                    win.filmstrip_thumbs.reset_missing();
                     win.layer.refresh_thumbnails();
                     win.renderer.request_frame();
+                    win.dirty = true;
                 }
             }
             UserEvent::Progress(p) => {
@@ -2631,6 +3110,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::SessionChanged(last_scan) => {
                 self.refresh_snapshot(last_scan);
+                if !self.after_scan_exec.is_empty() {
+                    let cmds = std::mem::take(&mut self.after_scan_exec);
+                    for (id, args) in cmds {
+                        self.dispatch(event_loop, None, id, args);
+                    }
+                }
                 if !self.queued.is_empty() {
                     let jobs = std::mem::take(&mut self.queued);
                     self.spawn_session_job(jobs);
@@ -2666,7 +3151,6 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         let mut wake: Option<Instant> = self.bench.as_ref().map(|b| if b.recording { b.end_at } else { b.record_at });
         for win in self.windows.values_mut() {
-            // Repaint chrome whenever the render thread publishes a fresh GPU histogram.
             let hist_ptr = win.layer.histogram_slot().latest().map_or(0, |h| Arc::as_ptr(&h) as usize);
             if hist_ptr != win.last_histogram_ptr {
                 win.dirty = true;
@@ -2756,7 +3240,7 @@ fn main() {
         Arc::clone(&library),
         Arc::clone(&thumbs),
     )));
-    let snapshot = read_snapshot(&library, None);
+    let snapshot = read_snapshot(&library, &thumbs, None);
     for root in &snapshot.roots {
         let _ = gate.protect(root);
     }
@@ -2767,6 +3251,8 @@ fn main() {
         cap_60: false,
         animate: false,
         auto_check_updates: updater.state().auto_checks,
+        write_xmp_ratings: true,
+        default_surround_bg: SurroundBg::Dark,
     };
     let language = Language::from_system();
     #[cfg(target_os = "macos")]
@@ -2798,6 +3284,7 @@ fn main() {
         registry: Arc::new(mirume_session::registry()),
         busy: Arc::new(AtomicBool::new(false)),
         queued: Vec::new(),
+        after_scan_exec: Vec::new(),
         pending_drops: Vec::new(),
         tr: Tr::new(language),
         settings,

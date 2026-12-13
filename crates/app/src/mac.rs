@@ -157,15 +157,13 @@ pub fn probe_hit_test(window: &Window) {
     eprintln!("content layout height {h}, frame height {}", full.height);
 }
 
-/// Gives the window an empty unified toolbar, so AppKit draws a 52 pt title
-/// bar with the window buttons centred in it and the system's toolbar-window
-/// corner radius. The egui toolbar is drawn in that band; the band's clicks
-/// still reach our view (checked with `probe_hit_test`).
+/// Configures the borderless full-size titlebar to match Swift's
+/// `LibraryWindowController`: no 52 pt `NSToolbar`, so traffic lights sit
+/// cleanly centered in the 34 pt top sidebar band (`centerY ≈ 14.5 pt`) and
+/// grid headers / viewer panes run edge-to-edge to the top of the window.
 pub fn install_unified_toolbar(window: &Window) {
-    let (Some(mtm), Some(w)) = (mtm(), ns_window(window)) else { return };
-    let toolbar = objc2_app_kit::NSToolbar::initWithIdentifier(objc2_app_kit::NSToolbar::alloc(mtm), ns_string!("mirume.main"));
-    w.setToolbar(Some(&toolbar));
-    w.setToolbarStyle(objc2_app_kit::NSWindowToolbarStyle::Unified);
+    let Some(w) = ns_window(window) else { return };
+    w.setToolbar(None);
     w.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None);
 }
 

@@ -41,7 +41,7 @@ The detail lives in:
   - `b8ca638`: milestone 2 part 3+4 (`crates/video` macOS VideoToolbox/`AVPlayer` zero-copy `CVPixelBuffer`/`IOSurface` -> `wgpu` Metal import, 10-bit PQ/HLG HDR EDR + display-only 3D LOG LUT shader; progressive RAW + video/LOG in `crates/viewer`; `.xmp` sidecar ratings via `WriteGate::write_xmp_sidecar`; `Mirume Rust Preview.app` rebuilt with `turbojpeg` + `libraw` + `mirume-raw-worker`)
   - `7d987d0`: milestone 3 (Swift-era GRDB `v13`..`v22` in-place upgrade with backup/verification/`zz.rust-owned` sentinel, `.mirume-team` shared team journal + sync engine + per-tool edit merge, Sparkle 2 `objc2` runtime updater bridge)
   - M4 (`52171a1`): `crates/develop` non-destructive GPU/CPU edit engine — guided base + Fast Local Laplacian clarity (Aubry 2014, unit-strength delta cached so clarity drag runs 0 compute passes), two-stage moments cache with mip-level-1 white-balance drag preview & full-resolution release refinement, versioned `EditRecipe` (`ProcessVersion::V1`, Swift-compatible canonical JSON preserving unknown Swift groups), 256² copy-on-write `TileImage`/`TileMask`, local masks (linear, radial, luminance range), workgroup-privatised GPU histogram, `WriteGate`-gated tiled export (JPEG/PNG8/PNG16/TIFF16), GPU/CPU parity `<= 1/255` across all 11 tool suites, full `viewer`/`session`/`ui`/`app`/`cli` integration, `mirume-cli develop-bench`, and rebuilt `Mirume Rust Preview.app`
-  - M4.5 (this commit): macOS UI/UX parity pass with the Swift app — full sidebar, grid header/filters/badges/timeline, Info|Edit inspector, viewer filmstrip/compare/focus/export/paste sheets, workspace tabs + Grid|Viewer Split (see "macOS UI/UX parity" below)
+  - M4.5 (`a833e46` + this commit): full macOS UI/UX parity with the Swift app, verified side-by-side against the isolated Debug Swift app on synthetic EXIF JPEGs (`build/parity-photos`) — borderless titlebar aligned with traffic lights, real thumbnail filmstrip + auto-scroll, 52 pt left-edge date timeline scrubber, Swift `AssetCell` below-image captions + format pills, minimalist grid header, icon-only floating inspector pills with scroll-edge pocket, interactive Tone Curves, full Mask geometry/range controls, clickable Edit History, Kelvin/Tint gradient sliders with inline numeric entry & Option+scroll, per-section Reset, batch + resized export, Quick Note popover (`T`), Keyboard Shortcuts sheet (`⌘/`), General+Team Settings, and 100% EN/DE localization (see "macOS UI/UX parity" below)
 
   Commit with the CLAUDE.md form `git add <paths> && git commit -m "…" -- <paths>`.
   Nothing is pushed: the first CI run on GitHub needs a push, which the user
@@ -625,15 +625,11 @@ all four pillars in scope.
   `WriteGate` that protects every library root and allows only the picked
   folder. Chrome redraws when a viewport relayout or a new GPU histogram lands;
   a browser at the top stays at the top while scans stream in.
-- **Verified:** **171 workspace tests** (`--locked`), Clippy clean
-  (`-D warnings`) on default and `turbojpeg,libraw`, Windows + Linux
-  full-workspace `cargo check --all-targets --locked` clean,
-  `build/Mirume Rust Preview.app` rebuilt; window-only screenshots of the grid
-  and Split + inspector on synthetic `build/m0-library` checked by eye
-  (synthetic files are random bytes, so tiles show placeholders).
-- **Still open (owner's eye needed):** a side-by-side feel check against the
-  Swift app on real photos; the Edit inspector face and export sheet were
-  unit-rendered but not yet screenshotted in the running app.
+- **Verified (side-by-side pass against isolated Debug Swift app on synthetic `build/parity-photos`, 16 EXIF JPEGs):**
+  - Captured and compared window-only screenshots of the isolated Debug Swift app (`MIRUME_LIBRARY_DIR=/tmp/mirume-swift-parity-lib`) vs the Rust app across Grid, Viewer + real thumbnail Filmstrip + Edit Inspector, Split + Info Inspector, Export Sheet, Keyboard Shortcuts sheet, and General/Team Settings.
+  - Closed every high-impact visual and functional gap found in the audit: removed the 52 pt `NSToolbar` mismatch & permanent global top/bottom bars, put traffic lights + `+` + sidebar toggle in the 34 pt sidebar header, switched the date timeline scrubber to a 52 pt left-edge column with proportional day-density bands & month labels, moved tile captions cleanly below the image for both landscape & portrait frames (with transparent day headers showing full localized dates + counts), decoded real thumbnails from `ThumbnailStore` into a bounded egui texture cache for the filmstrip (with auto-scroll, bottom wheel conversion, and context menus), fixed right-click grid context menu targeting, added contextual Empty Bin / Nothing Matches views, upgraded precision sliders (inline numeric typing, Option+scroll, Kelvin/Tint gradient tracks, per-section Reset), added interactive RGB/R/G/B Tone Curves + full Mask geometry/range sliders + 11-zone strip + clickable Edit History + multi-selection summary & Edit Sync, added batch & resized export, Quick Note popover (`T`), Keyboard Shortcuts sheet (`⌘/`), General + Team Settings, aligned shortcuts (`Space` next/play, `⌘W` close tab, `⇧⌘T` reopen tab, `⌘E` export, `I`/`E`/`Z`/`Y`/`T`), and localized every string in EN + DE (`Aussortiert` for Bin in DE).
+  - **173 workspace tests** (`--locked`), Clippy clean (`-D warnings`) on default and `turbojpeg,libraw`, Windows + Linux full-workspace `cargo check --all-targets --locked` clean, `build/Mirume Rust Preview.app` rebuilt.
+- **Still open (later / optional Swift features):** on-canvas interactive Crop/Keystone/Brush overlays, Color Wheels/HSL/LUTs/Portrait tools, Capture One/Immich/Camera Card importers, and `.mirume` multi-window session persistence. Ready for M5 (Windows & Linux beta) whenever the owner says go.
 
 ## Next steps, in order
 
