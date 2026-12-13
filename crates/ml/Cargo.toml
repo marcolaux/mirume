@@ -1,0 +1,55 @@
+[package]
+name = "mirume-ml"
+description = "Cross-platform vision segmentation, face landmarking, 768-d feature print extraction (macOS Vision via objc2-vision), and SQLite R8 mask caching."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+mirume-core.workspace = true
+mirume-fsio.workspace = true
+half.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSIndexSet", "NSObject", "NSRange", "NSString", "NSURL", "NSValue"] }
+objc2-core-foundation = { version = "0.3", features = ["CFBase", "CFData", "CFDictionary", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3", features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage"] }
+objc2-core-video = { version = "0.3", features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-vision = { workspace = true, features = [
+    "VNDetectFaceLandmarksRequest",
+    "VNDetectFaceRectanglesRequest",
+    "VNDetectHorizonRequest",
+    "VNError",
+    "VNFaceLandmarks",
+    "VNFaceObservationAccepting",
+    "VNGenerateForegroundInstanceMaskRequest",
+    "VNGenerateImageFeaturePrintRequest",
+    "VNGeneratePersonInstanceMaskRequest",
+    "VNGeneratePersonSegmentationRequest",
+    "VNGeometry",
+    "VNGeometryUtils",
+    "VNObservation",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNRequestRevisionProviding",
+    "VNStatefulRequest",
+    "VNTargetedImageRequest",
+    "VNTypes",
+    "VNUtils",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-video",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

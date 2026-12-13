@@ -1,0 +1,26 @@
+[package]
+name = "mirume-immich"
+description = "Immich server client, Keychain SecretStore, 15-min library/album/bin mirror, External Libraries path mapper ('Find Mine'), 1440px preview resolver, and non-destructive __edit stack publisher."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+mirume-core.workspace = true
+mirume-db.workspace = true
+mirume-develop.workspace = true
+mirume-fsio.workspace = true
+mirume-media.workspace = true
+keyring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+unicode-normalization.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

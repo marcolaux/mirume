@@ -7,23 +7,40 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = []
+libraw = ["mirume-raw/libraw"]
+
 [dependencies]
 mirume-core.workspace = true
 mirume-fsio.workspace = true
 mirume-gpu.workspace = true
+mirume-media.workspace = true
+mirume-raw.workspace = true
+mirume-video.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 uuid.workspace = true
 half.workspace = true
 rayon.workspace = true
 moxcms.workspace = true
 img-parts.workspace = true
 quick-xml.workspace = true
+fast_image_resize = "6"
+kamadak-exif = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "jpeg"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
+objc2-core-foundation = { version = "0.3", features = ["CFBase", "CFData", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3", features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage"] }
+objc2-image-io = { version = "0.3", features = ["CGImageDestination", "CGImageProperties", "CGImageSource", "objc2-core-graphics"] }
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }

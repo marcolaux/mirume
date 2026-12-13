@@ -19,8 +19,10 @@ mirume-fsio = { path = "crates/fsio" }
 mirume-db = { path = "crates/db" }
 mirume-gpu = { path = "crates/gpu" }
 mirume-grid = { path = "crates/grid" }
+mirume-immich = { path = "crates/immich" }
 mirume-ingest = { path = "crates/ingest" }
 mirume-media = { path = "crates/media" }
+mirume-ml = { path = "crates/ml" }
 mirume-raw = { path = "crates/raw" }
 mirume-session = { path = "crates/session" }
 mirume-ui = { path = "crates/ui" }
@@ -51,7 +53,7 @@ rayon = "1.12"
 moxcms = "0.8"
 quick-xml = "0.41"
 img-parts = "0.4"
-ureq = "3.6"
+ureq = { version = "3.6", default-features = false, features = ["platform-verifier", "gzip", "json"] }
 keyring = "4.2"
 objc2 = "0.6"
 block2 = "0.6"

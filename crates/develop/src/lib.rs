@@ -14,12 +14,24 @@
 //!   baking are shared by `gpu::DevelopEngine` and `cpu::render_cpu`, verified
 //!   within `1/255`.
 
+pub mod brush;
+pub mod compositor;
 pub mod cpu;
 pub mod crs_import;
 pub mod export;
+pub mod export_plan;
 pub mod gpu;
+pub mod look_match;
+pub mod lut;
+pub mod masks;
+pub mod optics;
 pub mod params;
+pub mod pointwise;
+pub mod portrait;
 pub mod recipe;
+pub mod retouch;
+pub mod solvers;
+pub mod spatial;
 pub mod style_file;
 pub mod tiles;
 
