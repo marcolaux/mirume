@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mirume_core::MediaKind;
+use mirume_develop::EditRecipe;
 use mirume_media::log_color::LogProfile;
 use mirume_video::VideoFrameSource;
 
@@ -80,6 +81,10 @@ pub struct ViewerView {
     pub video_source: Option<VideoFrameSource>,
     /// Optional display-only LOG profile applied in the video GPU shader.
     pub log_profile: Option<LogProfile>,
+    /// Active non-destructive develop recipe applied live on the GPU.
+    pub recipe: EditRecipe,
+    /// True while dragging white balance (uses mip-level-1 moments preview).
+    pub wb_dragging: bool,
     pub serial: u64,
 }
 
@@ -129,6 +134,8 @@ pub struct ViewerModel {
     direction: i8,
     video_source: Option<VideoFrameSource>,
     log_profile: Option<LogProfile>,
+    recipe: EditRecipe,
+    wb_dragging: bool,
     serial: u64,
     dirty: bool,
     slot: ViewSlot,
@@ -149,6 +156,8 @@ impl ViewerModel {
             direction: 1,
             video_source: None,
             log_profile: None,
+            recipe: EditRecipe::default(),
+            wb_dragging: false,
             serial: 0,
             dirty: true,
             slot: ViewSlot::new(),
@@ -185,6 +194,19 @@ impl ViewerModel {
 
     pub fn log_profile(&self) -> Option<LogProfile> {
         self.log_profile
+    }
+
+    pub fn recipe(&self) -> &EditRecipe {
+        &self.recipe
+    }
+
+    /// Sets the active non-destructive develop recipe and drag state.
+    pub fn set_recipe(&mut self, recipe: EditRecipe, wb_dragging: bool) {
+        if self.recipe != recipe || self.wb_dragging != wb_dragging {
+            self.recipe = recipe;
+            self.wb_dragging = wb_dragging;
+            self.dirty = true;
+        }
     }
 
     /// Sets the display-only LOG profile (invariant 2: never modifies media).
@@ -320,6 +342,8 @@ impl ViewerModel {
             direction: self.direction,
             video_source: self.video_source.clone(),
             log_profile: self.log_profile,
+            recipe: self.recipe.clone(),
+            wb_dragging: self.wb_dragging,
             serial: self.serial,
         }));
         true

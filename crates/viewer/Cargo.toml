@@ -14,6 +14,7 @@ libraw = ["mirume-raw/libraw"]
 
 [dependencies]
 mirume-core.workspace = true
+mirume-develop.workspace = true
 mirume-fsio.workspace = true
 mirume-gpu.workspace = true
 mirume-media.workspace = true

@@ -290,6 +290,14 @@ pub mod catalog {
         SELECT_LAST = "select.last", "cmd-select-last", Session, "", Some(Shortcut::bare(Key::End));
         SELECT_INDEX = "select.index", "cmd-select-index", Session, "<index>", None;
         ITEM_RATE = "item.rate", "cmd-item-rate", Session, "<0..5>", None;
+        DEVELOP_STATUS = "develop.status", "cmd-develop-status", Session, "", None;
+        DEVELOP_SET = "develop.set", "cmd-develop-set", Session, "<param> <value>", None;
+        DEVELOP_RESET = "develop.reset", "cmd-develop-reset", Session, "", None;
+        DEVELOP_UNDO = "develop.undo", "cmd-develop-undo", Session, "", None;
+        DEVELOP_REDO = "develop.redo", "cmd-develop-redo", Session, "", None;
+        DEVELOP_MASK_ADD = "develop.mask-add", "cmd-develop-mask-add", Session, "<linear|radial|luma> [exposure]", None;
+        DEVELOP_MASK_CLEAR = "develop.mask-clear", "cmd-develop-mask-clear", Session, "", None;
+        DEVELOP_EXPORT = "develop.export", "cmd-develop-export", Session, "<output-file> [jpeg|png8|png16|tiff16]", None;
         VIEW_OPEN_SELECTED = "view.open-selected", "cmd-view-open-selected", Session, "", Some(Shortcut::bare(Key::Space));
         VIEW_CYCLE_LOG = "view.cycle-log", "cmd-view-cycle-log", Window, "", Some(Shortcut::bare(Key::Char('l')));
         VIDEO_TOGGLE_PLAY = "video.toggle-play", "cmd-video-toggle-play", Window, "", None;

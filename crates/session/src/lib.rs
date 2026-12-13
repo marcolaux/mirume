@@ -23,11 +23,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mirume_core::{CommandError, MediaKind, ObservedFile, Outcome, Registry, catalog};
 use mirume_db::{DbError, Library};
+use mirume_develop::{
+    BlackAndWhite, Clarity, ClarityMode, Dehaze, EditHistory, EditRecipe, ExportFormat, ExportOptions, Exposure,
+    Grain, HighDynamicRange, Layer, LayerAdjustments, Mask, TileImage, Vignette, WhiteBalance, export_tiled_image,
+};
 use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
 use mirume_ingest::pass_b::{self, Job};
 use mirume_ingest::{ListOptions, Scheduler, priority};
-use mirume_media::{ThumbJob, ThumbOptions, ThumbStats, ThumbnailStore};
+use mirume_media::{DecoderScratch, PreviewPurpose, ThumbJob, ThumbOptions, ThumbStats, ThumbnailStore};
 use serde_json::json;
 
 /// Listing and metadata batches written per transaction.
@@ -79,6 +83,7 @@ pub struct Session {
     selected: Option<usize>,
     viewing: bool,
     last_scan: Option<ScanStats>,
+    edit_histories: HashMap<i64, EditHistory>,
     /// Bumped on every change, so a UI knows when to rebuild.
     revision: u64,
 }
@@ -135,6 +140,7 @@ impl Session {
             selected: None,
             viewing: false,
             last_scan: None,
+            edit_histories: HashMap::new(),
             revision: 0,
         };
         for r in s.library.roots().unwrap_or_default() {
@@ -466,6 +472,188 @@ impl Session {
         Ok(sidecar)
     }
 
+    // ---- Develop (non-destructive edits, history, gated tiled export) ----
+
+    fn selected_item_cloned(&self) -> Result<Item, CommandError> {
+        let idx = self.selected.ok_or_else(|| CommandError::Failed("no item selected".into()))?;
+        self.items
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| CommandError::Failed("selected index out of range".into()))
+    }
+
+    fn history_for_mut(&mut self, file_key: i64) -> &mut EditHistory {
+        self.edit_histories.entry(file_key).or_insert_with(|| {
+            let initial = self
+                .library
+                .file_edit(file_key)
+                .ok()
+                .flatten()
+                .and_then(|rec| EditRecipe::from_json_bytes(&rec.recipe).ok())
+                .unwrap_or_default();
+            EditHistory::new(initial)
+        })
+    }
+
+    pub fn current_recipe(&mut self, file_key: i64) -> EditRecipe {
+        self.history_for_mut(file_key).current().clone()
+    }
+
+    fn persist_recipe(&mut self, file_key: i64, recipe: &EditRecipe) -> Result<String, CommandError> {
+        let norm = recipe.normalized();
+        let hash = norm.content_hash();
+        if norm.is_identity() {
+            self.library.delete_file_edit(file_key).map_err(db_error)?;
+        } else {
+            let bytes = norm.canonical_json_bytes().map_err(|e| CommandError::Failed(e.to_string()))?;
+            self.library.set_file_edit(file_key, &bytes, &hash).map_err(db_error)?;
+        }
+        self.revision += 1;
+        Ok(hash)
+    }
+
+    pub fn set_recipe(&mut self, file_key: i64, recipe: EditRecipe) -> Result<String, CommandError> {
+        self.history_for_mut(file_key).push(recipe.clone());
+        self.persist_recipe(file_key, &recipe)
+    }
+
+    fn develop_set_param(&mut self, param: &str, value: &str) -> Result<serde_json::Value, CommandError> {
+        let item = self.selected_item_cloned()?;
+        let mut recipe = self.current_recipe(item.key);
+        let parse_f64 = |v: &str| -> Result<f64, CommandError> {
+            v.parse::<f64>().map_err(|_| CommandError::BadArguments(format!("{v} is not a number")))
+        };
+        match param {
+            "exposure" => {
+                let e = recipe.exposure.get_or_insert_with(Exposure::default);
+                e.exposure = parse_f64(value)?.clamp(-4.0, 4.0);
+            }
+            "contrast" => {
+                let e = recipe.exposure.get_or_insert_with(Exposure::default);
+                e.contrast = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "brightness" => {
+                let e = recipe.exposure.get_or_insert_with(Exposure::default);
+                e.brightness = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "saturation" => {
+                let e = recipe.exposure.get_or_insert_with(Exposure::default);
+                e.saturation = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "highlights" => {
+                let h = recipe.high_dynamic_range.get_or_insert_with(HighDynamicRange::default);
+                h.highlights = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "shadows" => {
+                let h = recipe.high_dynamic_range.get_or_insert_with(HighDynamicRange::default);
+                h.shadows = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "whites" => {
+                let h = recipe.high_dynamic_range.get_or_insert_with(HighDynamicRange::default);
+                h.whites = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "blacks" => {
+                let h = recipe.high_dynamic_range.get_or_insert_with(HighDynamicRange::default);
+                h.blacks = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "clarity" => {
+                let c = recipe.clarity.get_or_insert_with(Clarity::default);
+                c.amount = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "structure" => {
+                let c = recipe.clarity.get_or_insert_with(Clarity::default);
+                c.structure = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "compress" => {
+                let c = recipe.clarity.get_or_insert_with(Clarity::default);
+                c.compress = parse_f64(value)?.clamp(0.0, 100.0);
+            }
+            "radius" => {
+                let c = recipe.clarity.get_or_insert_with(Clarity::default);
+                c.radius = parse_f64(value)?.clamp(8.0, 1024.0);
+            }
+            "eps" => {
+                let c = recipe.clarity.get_or_insert_with(Clarity::default);
+                c.eps = parse_f64(value)?.clamp(1e-4, 4.0);
+            }
+            "clarity-mode" => {
+                let c = recipe.clarity.get_or_insert_with(Clarity::default);
+                c.mode = match value {
+                    "llap" | "local-laplacian" => ClarityMode::LocalLaplacian,
+                    "guided" => ClarityMode::Guided,
+                    "blur" => ClarityMode::Blur,
+                    _ => return Err(CommandError::BadArguments(format!("unknown clarity-mode {value}"))),
+                };
+            }
+            "temperature" => {
+                let w = recipe.white_balance.get_or_insert_with(WhiteBalance::default);
+                w.temperature = Some(parse_f64(value)?.clamp(WhiteBalance::TEMP_MIN, WhiteBalance::TEMP_MAX));
+            }
+            "tint" => {
+                let w = recipe.white_balance.get_or_insert_with(WhiteBalance::default);
+                w.tint = Some(parse_f64(value)?.clamp(WhiteBalance::TINT_MIN, WhiteBalance::TINT_MAX));
+            }
+            "dehaze" => {
+                let d = recipe.dehaze.get_or_insert_with(Dehaze::default);
+                d.amount = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "vignette" => {
+                let v = recipe.vignette.get_or_insert_with(Vignette::default);
+                v.amount = parse_f64(value)?.clamp(-100.0, 100.0);
+            }
+            "grain" => {
+                let g = recipe.grain.get_or_insert_with(Grain::default);
+                g.amount = parse_f64(value)?.clamp(0.0, 100.0);
+            }
+            "bw" => {
+                let b = recipe.black_and_white.get_or_insert_with(BlackAndWhite::default);
+                b.enabled = matches!(value, "1" | "true" | "on" | "yes");
+            }
+            _ => return Err(CommandError::BadArguments(format!("unknown develop parameter {param}"))),
+        }
+        let hash = self.set_recipe(item.key, recipe.clone())?;
+        let norm = recipe.normalized();
+        let (can_undo, can_redo) = {
+            let h = self.history_for_mut(item.key);
+            (h.can_undo(), h.can_redo())
+        };
+        Ok(json!({
+            "file_key": item.key,
+            "hash": hash,
+            "is_identity": norm.is_identity(),
+            "can_undo": can_undo,
+            "can_redo": can_redo,
+            "recipe": norm,
+        }))
+    }
+
+    fn develop_export_selected(&mut self, dest: &Path, format: ExportFormat) -> Result<serde_json::Value, CommandError> {
+        let item = self.selected_item_cloned()?;
+        let recipe = self.current_recipe(item.key);
+        let mut scratch = DecoderScratch::new();
+        let (decoded, _) = scratch
+            .load_preview(&*self.fs, &item.path, item.kind, PreviewPurpose::Viewer, 16384, item.orientation)
+            .map_err(|e| CommandError::Failed(format!("decode {}: {e}", item.path.display())))?;
+        let tiles = TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba);
+        let outcome = export_tiled_image(
+            &tiles,
+            &recipe,
+            dest,
+            &ExportOptions { format },
+            &self.gate,
+            None,
+        )
+        .map_err(|e| CommandError::Failed(e.to_string()))?;
+        Ok(json!({
+            "output": outcome.output_path,
+            "width": outcome.width,
+            "height": outcome.height,
+            "bytes": outcome.bytes_written,
+            "tiles": outcome.tiles,
+            "used_gpu": outcome.used_gpu,
+        }))
+    }
+
     fn step(&mut self, delta: isize) {
         if self.items.is_empty() {
             return;
@@ -690,6 +878,124 @@ pub fn registry() -> Registry<Session> {
             "rating": rating,
             "sidecar": sidecar,
         })))
+    });
+    r.on(catalog::DEVELOP_STATUS, |s, a| {
+        no_args(a)?;
+        let item = s.selected_item_cloned()?;
+        let recipe = s.current_recipe(item.key).normalized();
+        let (can_undo, can_redo) = {
+            let h = s.history_for_mut(item.key);
+            (h.can_undo(), h.can_redo())
+        };
+        Ok(Outcome::data(json!({
+            "file_key": item.key,
+            "hash": recipe.content_hash(),
+            "is_identity": recipe.is_identity(),
+            "can_undo": can_undo,
+            "can_redo": can_redo,
+            "layers": recipe.layers.as_ref().map_or(0, Vec::len),
+            "recipe": recipe,
+        })))
+    });
+    r.on(catalog::DEVELOP_SET, |s, a| {
+        let [param, value] = a else {
+            return Err(CommandError::BadArguments("expected <param> <value>".into()));
+        };
+        Ok(Outcome::data(s.develop_set_param(param, value)?))
+    });
+    r.on(catalog::DEVELOP_RESET, |s, a| {
+        no_args(a)?;
+        let item = s.selected_item_cloned()?;
+        let hash = s.set_recipe(item.key, EditRecipe::default())?;
+        Ok(Outcome::data(json!({ "file_key": item.key, "hash": hash, "is_identity": true })))
+    });
+    r.on(catalog::DEVELOP_UNDO, |s, a| {
+        no_args(a)?;
+        let item = s.selected_item_cloned()?;
+        let prev = s.history_for_mut(item.key).undo().cloned();
+        let Some(recipe) = prev else {
+            return Ok(Outcome::data(json!({ "changed": false })));
+        };
+        let hash = s.persist_recipe(item.key, &recipe)?;
+        Ok(Outcome::data(json!({
+            "changed": true,
+            "file_key": item.key,
+            "hash": hash,
+            "is_identity": recipe.is_identity(),
+            "recipe": recipe,
+        })))
+    });
+    r.on(catalog::DEVELOP_REDO, |s, a| {
+        no_args(a)?;
+        let item = s.selected_item_cloned()?;
+        let next = s.history_for_mut(item.key).redo().cloned();
+        let Some(recipe) = next else {
+            return Ok(Outcome::data(json!({ "changed": false })));
+        };
+        let hash = s.persist_recipe(item.key, &recipe)?;
+        Ok(Outcome::data(json!({
+            "changed": true,
+            "file_key": item.key,
+            "hash": hash,
+            "is_identity": recipe.is_identity(),
+            "recipe": recipe,
+        })))
+    });
+    r.on(catalog::DEVELOP_MASK_ADD, |s, a| {
+        let (kind, exposure) = match a {
+            [k] => (k.as_str(), -0.5_f64),
+            [k, exp] => {
+                let v = exp.parse::<f64>().map_err(|_| CommandError::BadArguments(format!("{exp} is not a number")))?;
+                (k.as_str(), v.clamp(-4.0, 4.0))
+            }
+            _ => return Err(CommandError::BadArguments("expected <linear|radial|luma> [exposure]".into())),
+        };
+        let mask = match kind {
+            "linear" => Mask::LinearGradient { start: [0.5, 0.0], end: [0.5, 0.55], invert: false },
+            "radial" => Mask::RadialGradient { center: [0.5, 0.5], radius: [0.35, 0.35], feather: 0.5, invert: false },
+            "luma" => Mask::LuminanceRange { low: 0.5, high: 1.0, feather: 0.15, invert: false },
+            _ => return Err(CommandError::BadArguments(format!("unknown mask kind {kind}"))),
+        };
+        let item = s.selected_item_cloned()?;
+        let mut recipe = s.current_recipe(item.key);
+        let layers = recipe.layers.get_or_insert_with(Vec::new);
+        let idx = layers.len() + 1;
+        layers.push(Layer {
+            id: format!("mask-{idx}"),
+            name: format!("{kind} {idx}"),
+            enabled: true,
+            opacity: 1.0,
+            mask,
+            adjustments: LayerAdjustments { exposure, ..Default::default() },
+        });
+        let count = layers.len();
+        let hash = s.set_recipe(item.key, recipe)?;
+        Ok(Outcome::data(json!({ "file_key": item.key, "layers": count, "hash": hash })))
+    });
+    r.on(catalog::DEVELOP_MASK_CLEAR, |s, a| {
+        no_args(a)?;
+        let item = s.selected_item_cloned()?;
+        let mut recipe = s.current_recipe(item.key);
+        recipe.layers = None;
+        let hash = s.set_recipe(item.key, recipe)?;
+        Ok(Outcome::data(json!({ "file_key": item.key, "layers": 0, "hash": hash })))
+    });
+    r.on(catalog::DEVELOP_EXPORT, |s, a| {
+        let (path, fmt) = match a {
+            [p] => (PathBuf::from(p), ExportFormat::Jpeg { quality: 92 }),
+            [p, f] => {
+                let fmt = match f.as_str() {
+                    "jpeg" | "jpg" => ExportFormat::Jpeg { quality: 92 },
+                    "png8" | "png" => ExportFormat::Png8,
+                    "png16" => ExportFormat::Png16,
+                    "tiff16" | "tiff" => ExportFormat::Tiff16,
+                    _ => return Err(CommandError::BadArguments(format!("unknown export format {f}"))),
+                };
+                (PathBuf::from(p), fmt)
+            }
+            _ => return Err(CommandError::BadArguments("expected <output-file> [jpeg|png8|png16|tiff16]".into())),
+        };
+        Ok(Outcome::data(s.develop_export_selected(&path, fmt)?))
     });
     r.on(catalog::VIEW_OPEN_SELECTED, |s, a| {
         no_args(a)?;

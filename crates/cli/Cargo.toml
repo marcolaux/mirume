@@ -13,11 +13,16 @@ path = "src/main.rs"
 
 [dependencies]
 mirume-core.workspace = true
+mirume-develop.workspace = true
 mirume-fsio.workspace = true
+mirume-gpu.workspace = true
 mirume-media.workspace = true
 mirume-session.workspace = true
 mirume-db.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 mirume-grid.workspace = true

@@ -266,6 +266,20 @@ Drag folders in and see everything sorted by modification date, fast.
   - slider-to-present p95 ≤8.3 ms at 120 Hz on 100 MP;
   - memory ≤3 GB;
   - the GPU and CPU paths agree within 1/255.
+- **Status (2026-12-13): built and verified (140 workspace tests, Clippy & Win/Linux cross-check clean).**
+  `crates/develop` implements the guided-base + Fast Local Laplacian (Aubry 2014)
+  edit engine, two-stage moments cache with mip-level-1 white-balance drag
+  preview and full-resolution release refinement, versioned `EditRecipe`
+  (`ProcessVersion::V1`, Swift-compatible canonical JSON), copy-on-write 256²
+  `TileImage`/`TileMask`, local masks (linear, radial, luminance range), live
+  GPU histogram, and `WriteGate`-gated tiled export (JPEG/PNG8/PNG16/TIFF16),
+  wired end-to-end into `core`, `db`, `viewer`, `session`, `ui` (EN + DE), `app`,
+  and `cli`. Measured on M2 Max (101.8 MP `11648×8736`, `2800×1736`
+  `Rgba16Float`, Mac-only evidence): Local Laplacian clarity + exposure drag p95
+  **1.40 ms**, radius drag p95 **3.65 ms**, WB drag (mip-1 moments) p95
+  **7.75 ms**, WB release (full moments) **7.89 ms**, 101.8 MP tiled apply
+  **14.79 ms**, ~1.21 GB total memory (56.5 MB RSS + ~1.15 GB GPU textures),
+  GPU/CPU parity `<= 1/255` across all 11 tool suites, and `read_only.rs` green.
 
 ### M5: Windows and Linux beta
 

@@ -607,3 +607,85 @@ fn cli_upgrade_upgrades_swift_library_and_prints_numbers_only() {
     assert!(!stdout.contains("SECRET"), "upgrade output must never print library names: {stdout}");
     assert!(!stdout.contains("CONFIDENTIAL"), "upgrade output must never print album names: {stdout}");
 }
+
+/// M4: Non-destructive develop edits, masks, undo/redo, and gated tiled export
+/// write ONLY to `library.sqlite` and the explicit `--export-dir`, refuse
+/// exporting inside the source root, and leave every source file byte/mtime/ctime
+/// identical.
+#[test]
+fn develop_edits_and_export_leave_all_sources_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("Library");
+    let export_dir = dir.path().canonicalize().unwrap().join("Exports");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&export_dir).unwrap();
+    build_fixture(&root);
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let before = snapshot(&root);
+
+    let out_jpg = export_dir.join("developed.jpg");
+    let out_png16 = export_dir.join("developed16.png");
+    let bad_src_out = root.join("forbidden.jpg");
+
+    let script = format!(
+        "library.add-folder \"{}\"\n\
+         library.scan\n\
+         select.first\n\
+         develop.set exposure 0.5\n\
+         develop.set clarity 60\n\
+         develop.set temperature 7200\n\
+         develop.mask-add linear -0.5\n\
+         develop.undo\n\
+         develop.redo\n\
+         develop.status\n\
+         develop.export \"{}\" jpeg\n\
+         develop.export \"{}\" png16\n",
+        root.to_str().unwrap(),
+        out_jpg.to_str().unwrap(),
+        out_png16.to_str().unwrap(),
+    );
+    let script_path = dir.path().join("develop.txt");
+    std::fs::write(&script_path, script).unwrap();
+    let library = dir.path().canonicalize().unwrap().join("own/library.sqlite");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_mirume-cli"))
+        .arg("run")
+        .arg("--library")
+        .arg(&library)
+        .arg("--export-dir")
+        .arg(&export_dir)
+        .arg(&script_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "develop session failed:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out_jpg.is_file() && std::fs::metadata(&out_jpg).unwrap().len() > 100);
+    assert!(out_png16.is_file() && std::fs::metadata(&out_png16).unwrap().len() > 100);
+    assert!(stdout.contains(r#""layers":1"#), "{stdout}");
+
+    // Exporting into the protected source folder must be refused!
+    let refused = Command::new(env!("CARGO_BIN_EXE_mirume-cli"))
+        .arg("run")
+        .arg("--library")
+        .arg(&library)
+        .arg("--export-dir")
+        .arg(&export_dir)
+        .args([
+            "-e",
+            &format!("library.add-folder \"{}\"", root.to_str().unwrap()),
+            "-e",
+            "library.scan",
+            "-e",
+            "select.first",
+            "-e",
+            &format!("develop.export \"{}\" jpeg", bad_src_out.to_str().unwrap()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "export inside source folder must fail");
+    assert!(!bad_src_out.exists(), "must never create a file inside source folder");
+
+    let after = snapshot(&root);
+    assert_eq!(before, after, "develop edits/export modified source tree");
+}

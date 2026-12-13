@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 mirume-core.workspace = true
 mirume-db.workspace = true
+mirume-develop.workspace = true
 mirume-fsio.workspace = true
 mirume-gpu.workspace = true
 mirume-grid.workspace = true

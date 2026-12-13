@@ -2003,6 +2003,7 @@ dependencies = [
  "libc",
  "mirume-core",
  "mirume-db",
+ "mirume-develop",
  "mirume-fsio",
  "mirume-gpu",
  "mirume-grid",
@@ -2023,9 +2024,12 @@ dependencies = [
 name = "mirume-cli"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "mirume-core",
  "mirume-db",
+ "mirume-develop",
  "mirume-fsio",
+ "mirume-gpu",
  "mirume-grid",
  "mirume-ingest",
  "mirume-media",
@@ -2064,6 +2068,20 @@ dependencies = [
 [[package]]
 name = "mirume-develop"
 version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "image",
+ "mirume-core",
+ "mirume-fsio",
+ "mirume-gpu",
+ "naga",
+ "pollster 0.4.0",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "wgpu",
+]
 
 [[package]]
 name = "mirume-fsio"
@@ -2165,6 +2183,7 @@ version = "0.0.0"
 dependencies = [
  "mirume-core",
  "mirume-db",
+ "mirume-develop",
  "mirume-fsio",
  "mirume-ingest",
  "mirume-media",
@@ -2179,6 +2198,7 @@ dependencies = [
  "egui",
  "fluent-bundle",
  "mirume-core",
+ "mirume-develop",
  "mirume-session",
  "muda",
  "sys-locale",
@@ -2211,6 +2231,7 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "mirume-core",
+ "mirume-develop",
  "mirume-fsio",
  "mirume-gpu",
  "mirume-media",

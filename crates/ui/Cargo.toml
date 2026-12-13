@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 mirume-core.workspace = true
+mirume-develop.workspace = true
 mirume-session.workspace = true
 egui.workspace = true
 fluent-bundle.workspace = true

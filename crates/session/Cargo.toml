@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 mirume-core.workspace = true
+mirume-develop.workspace = true
 mirume-fsio.workspace = true
 mirume-db.workspace = true
 mirume-ingest.workspace = true

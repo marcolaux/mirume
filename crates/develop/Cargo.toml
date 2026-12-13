@@ -1,6 +1,6 @@
 [package]
 name = "mirume-develop"
-description = "The edit engine: edit graph, 256² copy-on-write tiles, GPU/CPU kernel pairs."
+description = "The edit engine: guided-base and Local Laplacian clarity, 256² copy-on-write tiles, versioned processing, tiled export, and GPU/CPU kernel pairs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,20 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+mirume-core.workspace = true
+mirume-fsio.workspace = true
+mirume-gpu.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "jpeg"] }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

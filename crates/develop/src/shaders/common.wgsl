@@ -1,0 +1,275 @@
+// Shared pointwise develop shader (Design Rule 5: exact mirror of `cpu::develop_pixel`).
+// Concatenated with `view.wgsl`, `export.wgsl`, and `histogram.wgsl`.
+
+struct GpuLayer {
+    mask_cfg: vec4<f32>,
+    geom: vec4<f32>,
+    adj0: vec4<f32>,
+    adj1: vec4<f32>,
+};
+
+struct DevelopUniforms {
+    wb: vec4<f32>,
+    tone0: vec4<f32>,
+    tone1: vec4<f32>,
+    hdr: vec4<f32>,
+    levels0: vec4<f32>,
+    levels1: vec4<f32>,
+    bw0: vec4<f32>,
+    bw1: vec4<f32>,
+    bw_tint: vec4<f32>,
+    vignette: vec4<f32>,
+    grain_layers: vec4<f32>,
+    sizes: vec4<f32>,
+    view: vec4<f32>,
+    dest: vec4<f32>,
+    layers: array<GpuLayer, 8>,
+    curve_lut: array<vec4<f32>, 64>,
+};
+
+@group(0) @binding(0) var<uniform> u: DevelopUniforms;
+
+const LUMA3: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+const PIVOT: f32 = -2.473931; // log2(0.18)
+
+// Safe smoothstep that handles both ascending (e0 < e1) and descending (e0 > e1) edges.
+fn sstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let d = edge1 - edge0;
+    if (abs(d) < 1e-7) {
+        return select(0.0, 1.0, x >= edge1);
+    }
+    let t = clamp((x - edge0) / d, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn linear_to_srgb_scalar(v: f32) -> f32 {
+    let x = max(v, 0.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_to_linear_scalar(v: f32) -> f32 {
+    let x = max(v, 0.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+// Bilinear (a, b) lookup via textureLoad (needs no FLOAT32_FILTERABLE, exact CPU parity).
+fn coefficients(ab: texture_2d<f32>, src_px: vec2<f32>) -> vec2<f32> {
+    let f = src_px * u.sizes.zw / u.sizes.xy - vec2<f32>(0.5);
+    let i = vec2<i32>(floor(f));
+    let t = f - floor(f);
+    let hi = vec2<i32>(u.sizes.zw) - vec2<i32>(1);
+    let c00 = textureLoad(ab, clamp(i, vec2<i32>(0), hi), 0).xy;
+    let c10 = textureLoad(ab, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), hi), 0).xy;
+    let c01 = textureLoad(ab, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), hi), 0).xy;
+    let c11 = textureLoad(ab, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), hi), 0).xy;
+    return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
+
+// Bilinear scalar lookup for the proxy Fast Local Laplacian delta field.
+fn sample_llap(llap: texture_2d<f32>, src_px: vec2<f32>) -> f32 {
+    let f = src_px * u.sizes.zw / u.sizes.xy - vec2<f32>(0.5);
+    let i = vec2<i32>(floor(f));
+    let t = f - floor(f);
+    let hi = vec2<i32>(u.sizes.zw) - vec2<i32>(1);
+    let c00 = textureLoad(llap, clamp(i, vec2<i32>(0), hi), 0).x;
+    let c10 = textureLoad(llap, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), hi), 0).x;
+    let c01 = textureLoad(llap, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), hi), 0).x;
+    let c11 = textureLoad(llap, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), hi), 0).x;
+    return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
+
+fn curve_at(idx: u32) -> f32 {
+    let v = u.curve_lut[idx >> 2u];
+    let lane = idx & 3u;
+    if (lane == 0u) { return v.x; }
+    if (lane == 1u) { return v.y; }
+    if (lane == 2u) { return v.z; }
+    return v.w;
+}
+
+fn sample_curve_lut(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0) * 255.0;
+    let i0 = min(u32(floor(t)), 255u);
+    let i1 = min(i0 + 1u, 255u);
+    let frac = t - floor(t);
+    return mix(curve_at(i0), curve_at(i1), frac);
+}
+
+fn eval_mask(layer: GpuLayer, uv: vec2<f32>, y_linear: f32) -> f32 {
+    let kind = layer.mask_cfg.x;
+    let opacity = layer.mask_cfg.y;
+    let invert = layer.mask_cfg.z;
+    let feather = layer.mask_cfg.w;
+    if (kind < 0.5 || opacity <= 0.0) {
+        return 0.0;
+    }
+    var m = 0.0;
+    if (kind < 1.5) {
+        let d = layer.geom.zw - layer.geom.xy;
+        let len2 = max(dot(d, d), 1e-6);
+        let proj = dot(uv - layer.geom.xy, d) / len2;
+        m = 1.0 - sstep(0.0, 1.0, proj);
+    } else if (kind < 2.5) {
+        let r = max(layer.geom.zw, vec2<f32>(1e-4));
+        let n = (uv - layer.geom.xy) / r;
+        let dist = length(n);
+        let inner = clamp(1.0 - feather, 0.0, 0.99);
+        m = 1.0 - sstep(inner, 1.0, dist);
+    } else {
+        let y_disp = linear_to_srgb_scalar(clamp(y_linear, 0.0, 1.0));
+        let lo = layer.geom.x;
+        let hi = max(layer.geom.y, lo + 1e-4);
+        let fe = max(feather, 1e-3);
+        let up = sstep(lo - fe, lo, y_disp);
+        let dn = 1.0 - sstep(hi, hi + fe, y_disp);
+        m = up * dn;
+    }
+    if (invert > 0.5) {
+        m = 1.0 - m;
+    }
+    return clamp(m * opacity, 0.0, 1.0);
+}
+
+fn grain_hash(ix: u32, iy: u32, seed: u32) -> f32 {
+    var h = (ix * 374761393u) ^ (iy * 668265263u) ^ (seed * 2246822519u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return f32(h & 0x00ffffffu) / 16777215.0;
+}
+
+// Scene-linear RGB in, scene-linear RGB out.
+fn develop(rgb_in: vec3<f32>, ab: vec2<f32>, llap_delta: f32, src_px: vec2<f32>) -> vec3<f32> {
+    let rgb = rgb_in * u.wb.rgb;
+    let i = log2(max(dot(rgb, LUMA3), 1e-6));
+    let base = ab.x * i + ab.y;
+    let detail = i - base;
+    let rel = base - PIVOT;
+
+    // Base-relative HDR tone recovery (halo-free).
+    let w_sh = sstep(0.5, -2.5, rel);
+    let w_hl = sstep(-0.5, 2.5, rel);
+    let w_bl = sstep(-1.5, -4.5, rel);
+    let w_wh = sstep(1.0, 3.5, rel);
+    let tone_delta = u.hdr.y * 2.0 * w_sh - u.hdr.x * 2.0 * w_hl + u.hdr.w * 1.5 * w_bl + u.hdr.z * 1.5 * w_wh;
+
+    // Base-relative dehaze.
+    let dehaze = u.tone1.w;
+    let dehaze_delta = dehaze * (0.45 * rel - 0.35 * sstep(0.0, -3.0, rel));
+
+    // Base compression + guided clarity + Fast Local Laplacian clarity.
+    let compressed = mix(base, PIVOT, u.tone0.z) + tone_delta + dehaze_delta;
+    var o = compressed + (1.0 + u.tone0.y) * detail + u.tone1.z * llap_delta;
+
+    // Contrast around mid-grey pivot + exposure + brightness.
+    o = PIVOT + (o - PIVOT) * u.tone1.x;
+    o = o + u.tone0.x + u.tone1.y * 0.5;
+
+    var c = rgb * exp2(o - i);
+
+    // Local masked adjustment layers.
+    let uv = src_px / max(u.sizes.xy, vec2<f32>(1.0));
+    let layer_count = min(u32(u.grain_layers.w), 8u);
+    for (var idx = 0u; idx < layer_count; idx = idx + 1u) {
+        let layer = u.layers[idx];
+        let y_cur = dot(c, LUMA3);
+        let m = eval_mask(layer, uv, y_cur);
+        if (m > 1e-5) {
+            let lrgb = c * layer.adj1.rgb;
+            let li = log2(max(dot(lrgb, LUMA3), 1e-6));
+            let lo = PIVOT + (li + layer.adj0.w * detail - PIVOT) * layer.adj0.y + layer.adj0.x;
+            var lc = lrgb * exp2(lo - li);
+            let ly = dot(lc, LUMA3);
+            lc = max(mix(vec3<f32>(ly), lc, layer.adj0.z), vec3<f32>(0.0));
+            c = mix(c, lc, m);
+        }
+    }
+
+    // Levels (preserves chromaticity & HDR headroom above 1.0).
+    if (u.levels1.y > 0.5) {
+        let y = max(dot(c, LUMA3), 1e-6);
+        let yd = linear_to_srgb_scalar(min(y, 1.0));
+        let denom = max(u.levels0.y - u.levels0.x, 1e-4);
+        let norm = clamp((yd - u.levels0.x) / denom, 0.0, 1.0);
+        let shaped = pow(norm, 1.0 / max(u.levels0.z, 0.05));
+        let mapped_d = mix(u.levels0.w, u.levels1.x, shaped);
+        let mapped_lin = srgb_to_linear_scalar(mapped_d);
+        let hdr_extra = max(y - 1.0, 0.0);
+        let scale = (mapped_lin + hdr_extra) / y;
+        c = c * scale;
+    }
+
+    // Tone curve 1D LUT.
+    if (u.levels1.z > 0.5) {
+        let y = max(dot(c, LUMA3), 1e-6);
+        let yd = linear_to_srgb_scalar(min(y, 1.0));
+        let mapped_d = sample_curve_lut(yd);
+        let mapped_lin = srgb_to_linear_scalar(mapped_d);
+        let hdr_extra = max(y - 1.0, 0.0);
+        let scale = (mapped_lin + hdr_extra) / y;
+        c = c * scale;
+    }
+
+    // Saturation (+ gentle dehaze vibrance lift).
+    let y = dot(c, LUMA3);
+    let sat = max(u.tone0.w + dehaze * 0.15, 0.0);
+    c = max(mix(vec3<f32>(y), c, sat), vec3<f32>(0.0));
+
+    // Black & White 6-hue mixer + optional toning.
+    if (u.levels1.w > 0.5) {
+        let y0 = dot(c, LUMA3);
+        let max_c = max(c.r, max(c.g, c.b));
+        let min_c = min(c.r, min(c.g, c.b));
+        let chroma = max_c - min_c;
+        var adj = 0.0;
+        if (chroma > 1e-5) {
+            let r_w = max(c.r - max(c.g, c.b), 0.0);
+            let g_w = max(c.g - max(c.r, c.b), 0.0);
+            let b_w = max(c.b - max(c.r, c.g), 0.0);
+            let y_w = max(min(c.r, c.g) - c.b, 0.0);
+            let c_w = max(min(c.g, c.b) - c.r, 0.0);
+            let m_w = max(min(c.r, c.b) - c.g, 0.0);
+            adj = (r_w * u.bw0.x
+                + y_w * u.bw0.y
+                + g_w * u.bw0.z
+                + c_w * u.bw0.w
+                + b_w * u.bw1.x
+                + m_w * u.bw1.y) * 0.8;
+        }
+        let bw_y = max(y0 + adj, 0.0);
+        let mono = vec3<f32>(bw_y);
+        let tinted = vec3<f32>(bw_y) * u.bw_tint.rgb;
+        c = mix(mono, tinted, u.bw1.z);
+    }
+
+    // Vignette.
+    if (abs(u.vignette.x) > 1e-5) {
+        let d = (uv - vec2<f32>(0.5)) * 2.0;
+        let dist = length(d) / 1.41421356;
+        let mid = u.vignette.y;
+        let fe = max(u.vignette.z, 0.02);
+        let falloff = sstep(mid - fe * 0.5, max(mid + fe * 0.5, mid + 0.02), dist);
+        let vg = exp2(u.vignette.x * 2.5 * falloff);
+        c = c * vg;
+    }
+
+    // Procedural seeded film grain in image pixel space.
+    if (u.grain_layers.x > 1e-5) {
+        let scale = max(u.grain_layers.y, 1.0);
+        let gx = u32(max(floor(src_px.x / scale), 0.0));
+        let gy = u32(max(floor(src_px.y / scale), 0.0));
+        let seed = u32(u.grain_layers.z);
+        let n = grain_hash(gx, gy, seed) + grain_hash(gx + 17u, gy + 31u, seed ^ 0x5a5au) - 1.0;
+        let y_g = dot(c, LUMA3);
+        let mid_weight = sstep(0.0, 0.05, y_g) * (1.0 - sstep(0.8, 2.0, y_g));
+        let factor = exp2(n * u.grain_layers.x * 0.35 * mid_weight);
+        c = max(c * factor, vec3<f32>(0.0));
+    }
+
+    return c;
+}

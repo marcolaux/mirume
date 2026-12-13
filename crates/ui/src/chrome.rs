@@ -9,6 +9,10 @@ use std::path::PathBuf;
 
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use mirume_core::{CommandId, MediaKind, catalog};
+use mirume_develop::{
+    BlackAndWhite, Clarity, ClarityMode, Dehaze, EditRecipe, Exposure, Grain, HighDynamicRange, Layer,
+    LayerAdjustments, Mask, Vignette, WhiteBalance,
+};
 use mirume_session::{Item as SessionItem, ScanStats};
 
 use crate::i18n::{Language, Tr};
@@ -52,9 +56,6 @@ pub struct WindowUi {
     pub about_open: bool,
     pub search: String,
     pub notes: String,
-    pub adjust: [f32; 4],
-    pub mono: bool,
-    pub look: usize,
     /// Number of files hovering over the window during a drag in, 0 if none.
     pub hovered_files: usize,
     /// Show the test image in the centre whatever is selected (benchmarks,
@@ -75,9 +76,6 @@ impl Default for WindowUi {
             about_open: false,
             search: String::new(),
             notes: String::new(),
-            adjust: [0.0; 4],
-            mono: false,
-            look: 0,
             hovered_files: 0,
             force_viewer: false,
             animate_overlay: false,
@@ -119,6 +117,10 @@ pub struct Frame<'a> {
     pub video_time: Option<(f64, f64)>,
     /// Active display-only LOG profile label (e.g. `"S-Log3"`), or `None` when off.
     pub log_label: Option<&'a str>,
+    /// Active non-destructive develop recipe for the selected item.
+    pub recipe: Option<&'a EditRecipe>,
+    pub can_undo_edit: bool,
+    pub can_redo_edit: bool,
     pub full_screen: bool,
     pub mac: bool,
     /// Room for the window buttons at the toolbar's left, in points.
@@ -153,6 +155,13 @@ pub enum Action {
     VideoTogglePlay,
     VideoSeek(f64),
     CycleLogProfile,
+    /// Live slider preview (does not commit undo/DB yet; `wb_dragging` selects mip-1 moments).
+    DevelopPreview { recipe: EditRecipe, wb_dragging: bool },
+    /// Committed edit (pushes undo history, persists to `library.sqlite`, settles full moments).
+    DevelopCommit(EditRecipe),
+    DevelopUndo,
+    DevelopRedo,
+    DevelopReset,
 }
 
 #[derive(Default)]
@@ -176,7 +185,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
         sidebar(ui, &f, &mut out);
     }
     if st.inspector {
-        inspector(ui, st, &f);
+        inspector(ui, st, &f, &mut out);
     }
     egui::CentralPanel::no_frame().show(ui, |ui| {
         let rect = ui.max_rect();
@@ -415,7 +424,7 @@ fn section(ui: &mut egui::Ui, p: &Palette, title: &str) {
     ui.label(RichText::new(title).font(FontId::new(11.0, semibold())).color(p.secondary));
 }
 
-fn inspector(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>) {
+fn inspector(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
     egui::Panel::right("inspector")
         .resizable(false)
@@ -457,23 +466,256 @@ fn inspector(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>) {
                 });
 
                 section(ui, p, &f.tr.t("inspector-adjust"));
-                let names = ["inspector-exposure", "inspector-contrast", "inspector-highlights", "inspector-shadows"];
-                for (value, name) in st.adjust.iter_mut().zip(names) {
+                if let Some(base_recipe) = f.recipe {
+                    let mut recipe = base_recipe.clone();
+                    let mut preview_changed = false;
+                    let mut wb_dragging = false;
+                    let mut commit_now = false;
+
+                    // Undo / Redo / Reset row
                     ui.horizontal(|ui| {
-                        form_label(ui, f.tr.t(name));
-                        ui.add(egui::Slider::new(value, -100.0..=100.0).show_value(true).fixed_decimals(0));
-                    });
-                }
-                ui.checkbox(&mut st.mono, f.tr.t("inspector-mono"));
-                let looks = ["inspector-look-natural", "inspector-look-vivid", "inspector-look-film"];
-                ui.horizontal(|ui| {
-                    form_label(ui, f.tr.t("inspector-look"));
-                    egui::ComboBox::from_id_salt("look").selected_text(f.tr.t(looks[st.look])).show_ui(ui, |ui| {
-                        for (i, l) in looks.iter().enumerate() {
-                            ui.selectable_value(&mut st.look, i, f.tr.t(l));
+                        if ui.add_enabled(f.can_undo_edit, egui::Button::new(f.tr.t("cmd-edit-undo")).small()).clicked() {
+                            out.actions.push(Action::DevelopUndo);
+                        }
+                        if ui.add_enabled(f.can_redo_edit, egui::Button::new(f.tr.t("cmd-edit-redo")).small()).clicked() {
+                            out.actions.push(Action::DevelopRedo);
+                        }
+                        if ui.add_enabled(!recipe.is_visually_neutral(), egui::Button::new(f.tr.t("inspector-reset")).small()).clicked() {
+                            out.actions.push(Action::DevelopReset);
                         }
                     });
-                });
+                    ui.add_space(4.0);
+
+                    // White Balance (mip-level-1 moments while dragging, full-res on release)
+                    let mut temp = recipe.white_balance.and_then(|w| w.temperature).unwrap_or(WhiteBalance::NEUTRAL_TEMP) as f32;
+                    let mut tint = recipe.white_balance.and_then(|w| w.tint).unwrap_or(0.0) as f32;
+                    ui.horizontal(|ui| {
+                        form_label(ui, f.tr.t("inspector-temp"));
+                        let r = ui.add(egui::Slider::new(&mut temp, 2500.0..=12000.0).fixed_decimals(0));
+                        if r.changed() {
+                            let w = recipe.white_balance.get_or_insert_with(WhiteBalance::default);
+                            w.temperature = Some(f64::from(temp));
+                            preview_changed = true;
+                        }
+                        if r.dragged() {
+                            wb_dragging = true;
+                        }
+                        if r.drag_stopped() {
+                            commit_now = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        form_label(ui, f.tr.t("inspector-tint"));
+                        let r = ui.add(egui::Slider::new(&mut tint, -150.0..=150.0).fixed_decimals(0));
+                        if r.changed() {
+                            let w = recipe.white_balance.get_or_insert_with(WhiteBalance::default);
+                            w.tint = Some(f64::from(tint));
+                            preview_changed = true;
+                        }
+                        if r.dragged() {
+                            wb_dragging = true;
+                        }
+                        if r.drag_stopped() {
+                            commit_now = true;
+                        }
+                    });
+
+                    // Tone: Exposure, Contrast, Brightness, Saturation
+                    let mut exp = recipe.exposure.map_or(0.0, |e| e.exposure) as f32;
+                    let mut con = recipe.exposure.map_or(0.0, |e| e.contrast) as f32;
+                    let mut sat = recipe.exposure.map_or(0.0, |e| e.saturation) as f32;
+                    for (label, val, range, dec, apply) in [
+                        ("inspector-exposure", &mut exp, -4.0f32..=4.0, 2usize, 0u8),
+                        ("inspector-contrast", &mut con, -100.0..=100.0, 0, 1),
+                        ("inspector-saturation", &mut sat, -100.0..=100.0, 0, 2),
+                    ] {
+                        ui.horizontal(|ui| {
+                            form_label(ui, f.tr.t(label));
+                            let r = ui.add(egui::Slider::new(val, range).fixed_decimals(dec));
+                            if r.changed() {
+                                let e = recipe.exposure.get_or_insert_with(Exposure::default);
+                                match apply {
+                                    0 => e.exposure = f64::from(*val),
+                                    1 => e.contrast = f64::from(*val),
+                                    _ => e.saturation = f64::from(*val),
+                                }
+                                preview_changed = true;
+                            }
+                            if r.drag_stopped() {
+                                commit_now = true;
+                            }
+                        });
+                    }
+
+                    // HDR: Highlights, Shadows, Whites, Blacks
+                    let mut hl = recipe.high_dynamic_range.map_or(0.0, |h| h.highlights) as f32;
+                    let mut sh = recipe.high_dynamic_range.map_or(0.0, |h| h.shadows) as f32;
+                    let mut wh = recipe.high_dynamic_range.map_or(0.0, |h| h.whites) as f32;
+                    let mut bl = recipe.high_dynamic_range.map_or(0.0, |h| h.blacks) as f32;
+                    for (label, val, idx) in [
+                        ("inspector-highlights", &mut hl, 0u8),
+                        ("inspector-shadows", &mut sh, 1),
+                        ("inspector-whites", &mut wh, 2),
+                        ("inspector-blacks", &mut bl, 3),
+                    ] {
+                        ui.horizontal(|ui| {
+                            form_label(ui, f.tr.t(label));
+                            let r = ui.add(egui::Slider::new(val, -100.0..=100.0).fixed_decimals(0));
+                            if r.changed() {
+                                let h = recipe.high_dynamic_range.get_or_insert_with(HighDynamicRange::default);
+                                match idx {
+                                    0 => h.highlights = f64::from(*val),
+                                    1 => h.shadows = f64::from(*val),
+                                    2 => h.whites = f64::from(*val),
+                                    _ => h.blacks = f64::from(*val),
+                                }
+                                preview_changed = true;
+                            }
+                            if r.drag_stopped() {
+                                commit_now = true;
+                            }
+                        });
+                    }
+
+                    // Local contrast: Clarity (Local Laplacian / Guided), Structure, Compress, Dehaze
+                    let mut cl = recipe.clarity.map_or(0.0, |c| c.amount) as f32;
+                    let mut st_v = recipe.clarity.map_or(0.0, |c| c.structure) as f32;
+                    let mut cmp = recipe.clarity.map_or(0.0, |c| c.compress) as f32;
+                    let mut dh = recipe.dehaze.map_or(0.0, |d| d.amount) as f32;
+                    let mut cl_mode = recipe.clarity.map_or(ClarityMode::LocalLaplacian, |c| c.mode);
+                    for (label, val, range, idx) in [
+                        ("inspector-clarity", &mut cl, -100.0f32..=100.0, 0u8),
+                        ("inspector-structure", &mut st_v, -100.0..=100.0, 1),
+                        ("inspector-compress", &mut cmp, 0.0..=100.0, 2),
+                        ("inspector-dehaze", &mut dh, -100.0..=100.0, 3),
+                    ] {
+                        ui.horizontal(|ui| {
+                            form_label(ui, f.tr.t(label));
+                            let r = ui.add(egui::Slider::new(val, range).fixed_decimals(0));
+                            if r.changed() {
+                                match idx {
+                                    0 => recipe.clarity.get_or_insert_with(Clarity::default).amount = f64::from(*val),
+                                    1 => recipe.clarity.get_or_insert_with(Clarity::default).structure = f64::from(*val),
+                                    2 => recipe.clarity.get_or_insert_with(Clarity::default).compress = f64::from(*val),
+                                    _ => recipe.dehaze.get_or_insert_with(Dehaze::default).amount = f64::from(*val),
+                                }
+                                preview_changed = true;
+                            }
+                            if r.drag_stopped() {
+                                commit_now = true;
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        form_label(ui, f.tr.t("inspector-clarity-mode"));
+                        let mode_lbl = |m: ClarityMode| match m {
+                            ClarityMode::LocalLaplacian => f.tr.t("inspector-mode-llap"),
+                            ClarityMode::Guided => f.tr.t("inspector-mode-guided"),
+                            ClarityMode::Blur => "Blur".to_owned(),
+                        };
+                        let prev_mode = cl_mode;
+                        egui::ComboBox::from_id_salt("clarity-mode")
+                            .selected_text(mode_lbl(cl_mode))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut cl_mode, ClarityMode::LocalLaplacian, mode_lbl(ClarityMode::LocalLaplacian));
+                                ui.selectable_value(&mut cl_mode, ClarityMode::Guided, mode_lbl(ClarityMode::Guided));
+                            });
+                        if cl_mode != prev_mode {
+                            recipe.clarity.get_or_insert_with(Clarity::default).mode = cl_mode;
+                            commit_now = true;
+                        }
+                    });
+
+                    // Monochrome, Vignette, Grain
+                    let mut mono = recipe.black_and_white.is_some_and(|b| b.enabled);
+                    if ui.checkbox(&mut mono, f.tr.t("inspector-mono")).changed() {
+                        recipe.black_and_white.get_or_insert_with(BlackAndWhite::default).enabled = mono;
+                        commit_now = true;
+                    }
+                    let mut vig = recipe.vignette.map_or(0.0, |v| v.amount) as f32;
+                    let mut gr = recipe.grain.map_or(0.0, |g| g.amount) as f32;
+                    ui.horizontal(|ui| {
+                        form_label(ui, f.tr.t("inspector-vignette"));
+                        let r = ui.add(egui::Slider::new(&mut vig, -100.0..=100.0).fixed_decimals(0));
+                        if r.changed() {
+                            recipe.vignette.get_or_insert_with(Vignette::default).amount = f64::from(vig);
+                            preview_changed = true;
+                        }
+                        if r.drag_stopped() {
+                            commit_now = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        form_label(ui, f.tr.t("inspector-grain"));
+                        let r = ui.add(egui::Slider::new(&mut gr, 0.0..=100.0).fixed_decimals(0));
+                        if r.changed() {
+                            recipe.grain.get_or_insert_with(Grain::default).amount = f64::from(gr);
+                            preview_changed = true;
+                        }
+                        if r.drag_stopped() {
+                            commit_now = true;
+                        }
+                    });
+
+                    // Local Masks quick controls
+                    section(ui, p, &f.tr.t("inspector-masks"));
+                    let mask_count = recipe.layers.as_ref().map_or(0, Vec::len);
+                    ui.horizontal(|ui| {
+                        if ui.small_button(f.tr.t("inspector-mask-linear")).clicked() {
+                            let layers = recipe.layers.get_or_insert_with(Vec::new);
+                            layers.push(Layer {
+                                id: format!("m-{}", layers.len() + 1),
+                                name: "Linear".into(),
+                                enabled: true,
+                                opacity: 1.0,
+                                mask: Mask::LinearGradient { start: [0.5, 0.0], end: [0.5, 0.55], invert: false },
+                                adjustments: LayerAdjustments { exposure: -0.6, ..Default::default() },
+                            });
+                            commit_now = true;
+                        }
+                        if ui.small_button(f.tr.t("inspector-mask-radial")).clicked() {
+                            let layers = recipe.layers.get_or_insert_with(Vec::new);
+                            layers.push(Layer {
+                                id: format!("m-{}", layers.len() + 1),
+                                name: "Radial".into(),
+                                enabled: true,
+                                opacity: 1.0,
+                                mask: Mask::RadialGradient { center: [0.5, 0.5], radius: [0.35, 0.35], feather: 0.5, invert: false },
+                                adjustments: LayerAdjustments { exposure: 0.5, ..Default::default() },
+                            });
+                            commit_now = true;
+                        }
+                        if ui.small_button(f.tr.t("inspector-mask-luma")).clicked() {
+                            let layers = recipe.layers.get_or_insert_with(Vec::new);
+                            layers.push(Layer {
+                                id: format!("m-{}", layers.len() + 1),
+                                name: "Luma".into(),
+                                enabled: true,
+                                opacity: 1.0,
+                                mask: Mask::LuminanceRange { low: 0.55, high: 1.0, feather: 0.15, invert: false },
+                                adjustments: LayerAdjustments { exposure: -0.5, ..Default::default() },
+                            });
+                            commit_now = true;
+                        }
+                    });
+                    if mask_count > 0 {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{mask_count} active")).size(11.0).color(p.secondary));
+                            if ui.small_button(f.tr.t("inspector-mask-clear")).clicked() {
+                                recipe.layers = None;
+                                commit_now = true;
+                            }
+                        });
+                    }
+
+                    if commit_now {
+                        out.actions.push(Action::DevelopCommit(recipe));
+                    } else if preview_changed {
+                        out.actions.push(Action::DevelopPreview { recipe, wb_dragging });
+                    }
+                } else {
+                    ui.label(RichText::new("—").color(p.tertiary));
+                }
 
                 section(ui, p, &f.tr.t("inspector-display"));
                 egui::Grid::new("display-info").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
@@ -918,7 +1160,7 @@ fn about_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
             ui.vertical_centered(|ui| {
                 ui.add_space(10.0);
                 ui.label(RichText::new(f.tr.t("app-name")).font(FontId::new(22.0, semibold())));
-                ui.label(RichText::new(format!("{} (rust-rewrite, M3)", env!("CARGO_PKG_VERSION"))).color(f.palette.secondary));
+                ui.label(RichText::new(format!("{} (rust-rewrite, M4)", env!("CARGO_PKG_VERSION"))).color(f.palette.secondary));
                 ui.add_space(8.0);
                 ui.label(f.tr.t("about-body"));
                 ui.add_space(10.0);

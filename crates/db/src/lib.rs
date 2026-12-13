@@ -694,6 +694,13 @@ impl Library {
         })
     }
 
+    pub fn delete_file_edit(&self, file_key: i64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM file_edit WHERE file_key = ?1", [file_key])?;
+            Ok(())
+        })
+    }
+
     pub fn virtual_copies(&self, file_key: i64) -> Result<Vec<VirtualCopyRecord>> {
         self.read(|c| {
             let mut st = c.prepare_cached(

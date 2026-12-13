@@ -39,7 +39,8 @@ The detail lives in:
   - `b70981e`: milestone 1 part 4 (full app integration: persisted `library.sqlite` + `thumbs.sqlite`, `GridLayer`/`ViewerLayer` wiring, rebuilt `Mirume Rust Preview.app`)
   - `1a13565`: milestone 2 part 1+2 (`crates/media` display-only LOG colour math/3D LUTs & surgical `.xmp` sidecars; `crates/raw` sandboxed LibRaw unpack-only worker + 2D-texture GPU RCD/X-Trans/Monochrome demosaic + CPU parity reference)
   - `b8ca638`: milestone 2 part 3+4 (`crates/video` macOS VideoToolbox/`AVPlayer` zero-copy `CVPixelBuffer`/`IOSurface` -> `wgpu` Metal import, 10-bit PQ/HLG HDR EDR + display-only 3D LOG LUT shader; progressive RAW + video/LOG in `crates/viewer`; `.xmp` sidecar ratings via `WriteGate::write_xmp_sidecar`; `Mirume Rust Preview.app` rebuilt with `turbojpeg` + `libraw` + `mirume-raw-worker`)
-  - M3 (this commit): Swift-era GRDB library in-place upgrade (`v13.integer-keys`..`v22.team`) with mandatory `WriteGate`-validated `VACUUM INTO` backup, `quick_check`/`integrity_check`, table row-count verification, `zz.rust-owned` cutover sentinel, and upgrade log; full `rust.v2.compat` schema preserving ratings, albums/groups/smart albums, edits/virtual copies/snapshots/styles, notes, tags, bin; `.mirume-team` platform-neutral JSON wire format + `WriteGate` team allow-list + two-device sync engine + per-tool edit merge + v2 content hash fallback; Sparkle 2 `objc2` runtime updater bridge + `--release-channel` bundle support + `mirume-cli upgrade` + rebuilt `Mirume Rust Preview.app`
+  - `7d987d0`: milestone 3 (Swift-era GRDB `v13`..`v22` in-place upgrade with backup/verification/`zz.rust-owned` sentinel, `.mirume-team` shared team journal + sync engine + per-tool edit merge, Sparkle 2 `objc2` runtime updater bridge)
+  - M4 (this commit): `crates/develop` non-destructive GPU/CPU edit engine — guided base + Fast Local Laplacian clarity (Aubry 2014, unit-strength delta cached so clarity drag runs 0 compute passes), two-stage moments cache with mip-level-1 white-balance drag preview & full-resolution release refinement, versioned `EditRecipe` (`ProcessVersion::V1`, Swift-compatible canonical JSON preserving unknown Swift groups), 256² copy-on-write `TileImage`/`TileMask`, local masks (linear, radial, luminance range), workgroup-privatised GPU histogram, `WriteGate`-gated tiled export (JPEG/PNG8/PNG16/TIFF16), GPU/CPU parity `<= 1/255` across all 11 tool suites, full `viewer`/`session`/`ui`/`app`/`cli` integration, `mirume-cli develop-bench`, and rebuilt `Mirume Rust Preview.app`
 
   Commit with the CLAUDE.md form `git add <paths> && git commit -m "…" -- <paths>`.
   Nothing is pushed: the first CI run on GitHub needs a push, which the user
@@ -554,6 +555,29 @@ Run commands are in each spike's README.
   - Wired `app.check-updates` into the macOS `Mirume` menu bar and Settings (EN + DE), and extended `scripts/rust/bundle-mac.sh` with `--release-channel` + optional `--sparkle <Sparkle.framework>` embedding and inside-out code signing.
 - **Verified:** **124 workspace tests** (`--locked`), including Swift `v21` & `v13` in-place upgrades with backup verification, two-device `.mirume-team` sync with per-tool merge + Swift segment interop + parked ops + v2 content-hash rename matching, and two new read-only CLI integration tests (`team_sync_writes_only_inside_dot_mirume_team_leaving_sources_untouched`, `cli_upgrade_upgrades_swift_library_and_prints_numbers_only`); Clippy clean (`-D warnings`) on default and `turbojpeg,libraw`; Windows + Linux full-workspace `cargo check --all-targets --locked` clean; `build/Mirume Rust Preview.app` rebuilt.
 
+## Milestone 4 — Develop (2026-12-13)
+
+- **`crates/develop` (`recipe.rs`, `params.rs`, `tiles.rs`, `cpu.rs`, `gpu.rs`, `export.rs`, `shaders/*.wgsl`):**
+  - **Versioned processing (Design Rule 6):** `EditRecipe` records `processVersion: "v1"` (`ProcessVersion::V1`, frozen look) with Swift-compatible camelCase canonical JSON (`whiteBalance`, `exposure`, `highDynamicRange`, `clarity`, `levels`, `curves`, `blackAndWhite`, `dehaze`, `vignette`, `grain`, `layers`), `extra` pass-through so unknown Swift tool groups survive round-trips, SHA-256 `content_hash`, and bounded `EditHistory` undo/redo.
+  - **Copy-on-write 256² tiles (Design Rule 4):** `TileImage` and `TileMask` back arbitrary resolutions with `Arc<RgbaTile>` / `Arc<MaskTile>` blocks so cloning for undo/snapshots is O(tiles) pointer bumps and mutating one tile clones only that tile.
+  - **Guided base + Fast Local Laplacian clarity:** self-guided filter (`box_h`/`box_v` in workgroup memory) plus Aubry et al. 2014 Fast Local Laplacian on the proxy (9 reference intensities, 4-level pyramid). Because the remapping delta is linear in clarity gain, the unit-strength delta field is cached by `(wb, sigma_r)` so dragging the Local Laplacian clarity slider reruns **0 compute passes** (view pass only), while holding step-edge halos `< 0.08` stops (vs `> 1.5` stops for plain blur).
+  - **Moments cache with mip-level-1 WB drag preview:** two-stage moments reduction caches `(mean I, mean I²)` by WB, reading mip level 1 (`MomentsQuality::Drag`) during WB drags and refining once from full resolution (`MomentsQuality::Full`) on release and export (never downgrading an already-exact full cache).
+  - **Shared GPU/CPU parameters & parity (Design Rule 5):** `DevelopUniforms`, `GpuLayer` (up to 8 local linear/radial/luminance-range masks), Kelvin/tint WB multipliers, and 256-entry Fritsch-Carlson monotone curve LUT are baked once in `DevelopPlan` and executed identically by WGSL (`common.wgsl`, reading `var<uniform> u` from module scope to avoid register/stack spills) and `cpu::develop_pixel`.
+  - **Live GPU histogram & gated tiled export:** workgroup-privatised 256-bin R/G/B/Luma GPU histogram (4 KiB readback), plus `export_tiled_image` writing JPEG, PNG8, PNG16, and TIFF16 strictly through `WriteGate::create_new` (refusing protected source roots and overwrites, with CPU tiled fallback).
+- **Workspace integration (`core`, `db`, `viewer`, `session`, `ui`, `app`, `cli`):**
+  - Added 8 session commands (`develop.status`, `develop.set`, `develop.reset`, `develop.undo`, `develop.redo`, `develop.mask-add`, `develop.mask-clear`, `develop.export`) and `Library::delete_file_edit`.
+  - `crates/viewer`: `ViewerRenderer` runs `DevelopEngine` live on the `Rgba16Float` swapchain (zero-CPU-copy `load_from_rgba16f_texture` for demosaiced RAWs, mip-1 WB drag vs full settle, 0 overhead on neutral images).
+  - `crates/ui` & `crates/app`: full Inspector Develop panel (WB Temp/Tint with drag-vs-release tracking, Exposure/Contrast/Saturation, HDR Highlights/Shadows/Whites/Blacks, Clarity + Local Laplacian/Guided toggle + Structure/Compress/Dehaze, B&W, Vignette, Grain, Local Masks quick-add/clear, Undo/Redo/Reset, EN + DE) persisted live to `library.sqlite`.
+  - `crates/cli`: added `--export-dir` to `run`, `mirume-cli develop-bench [--size 100mp|24mp] [--frames N]`, and extended `crates/cli/tests/read_only.rs` (`develop_edits_and_export_leave_all_sources_untouched`).
+- **Results (M2 Max, 101.8 MP `11648×8736` synthetic target, `2800×1736` `Rgba16Float`, Mac-only evidence; `mirume-cli develop-bench --size 100mp --frames 60`):**
+  - **Local Laplacian clarity + exposure drag:** p50 **1.21 ms**, p95 **1.40 ms**, max **1.50 ms** (pass bar `<= 8.3 ms`)
+  - **Guided radius drag (rebuilds guided base):** p50 **1.27 ms**, p95 **3.65 ms**, max **4.07 ms** (pass bar `<= 8.3 ms`)
+  - **White-balance drag (mip-1 moments + guided + Local Laplacian):** p50 **3.89 ms**, p95 **7.75 ms** (pass bar `<= 8.3 ms`)
+  - **White-balance release refinement (full-res moments):** **7.89 ms**
+  - **Full 101.8 MP tiled apply (30 × 2048² tiles):** **14.79 ms** wall
+  - **Memory:** **56.5 MB** process RSS + **~1.15 GB** GPU textures (~1.21 GB total; pass bar `<= 3 GB`)
+  - **Parity:** **140 workspace tests** (`--locked`), including `gpu_and_cpu_agree_within_one_255th_across_all_tools` (`<= 1/255` across all 11 tool suites at 320×270 and 1280×960), `tiled_cpu_matches_untiled_cpu_bit_for_bit`, `guided_and_local_laplacian_prevent_halos_unlike_blur`, `gpu_two_stage_moments_and_wb_drag_refinement_cache_behave_correctly`, `gpu_histogram_matches_cpu_histogram`, `tiled_export_enforces_write_gate_and_formats`, and `develop_edits_and_export_leave_all_sources_untouched`; Clippy clean (`-D warnings`) on default and `turbojpeg,libraw`; Windows + Linux full-workspace `cargo check --all-targets --locked` clean; `build/Mirume Rust Preview.app` rebuilt.
+
 ## Next steps, in order
 
 ### Waiting on the owner
@@ -567,14 +591,14 @@ Run commands are in each spike's README.
    and Linux (cross-checking Windows/Linux locally stops at bundled SQLite's C
    compiler, so CI is what verifies those builds).
 
-### Ready to build next (M4: develop, or optional M1/M2/M3 verification)
+### Ready to build next (M5: Windows and Linux beta, or optional M1/M2/M3 hardware checks)
 5. **Optional hardware / debug-library checks:**
    - Run `build/target/release/mirume-cli upgrade <copy-of-debug-library.sqlite>` on a copy of the Swift debug library (counts & timings only).
    - Mains-power 120 Hz grid rerun (`crates/grid` vs `spikes/grid` with Low Power Mode off).
    - HDR on glass check with only the built-in XDR display attached (real PQ/HLG clip).
-6. **Start M4 (develop):**
-   - Guided-base + pointwise `develop` edit engine and tiled export (`crates/develop`).
-   - Moments cache with mip-level-1 preview during white-balance drag, Local Laplacian clarity, versioned processing, copy-on-write 256² tiles, and GPU/CPU parity within 1/255.
+6. **Start M5 (Windows and Linux beta):**
+   - Per-platform fast listing (`FindFirstFileExW` on Windows, `getdents64` + `statx` on Linux) and OS Trash gates in `crates/fsio`.
+   - Platform video/HEIF decoders, CI/packaging (signed Windows installer, Linux AppImage), and beta-tester benchmark hand-off via `mirume-cli`.
 
 ### Later / conditional
 8. **Frame pacing under load:** try wgpu 31 with a patched egui-wgpu, and

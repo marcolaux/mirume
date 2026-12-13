@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use mirume_core::MediaKind;
+use mirume_develop::{DevelopEngine, DevelopView, MomentsQuality};
 use mirume_raw::{RawGpuPipeline, RawRenderParams};
 use mirume_video::{ColorHookParams, GpuVideoFrame, VideoRenderer};
 
@@ -84,7 +85,7 @@ struct GpuEntry {
     height: u32,
     orientation: u16,
     full_raw: bool,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     touch: u64,
 }
@@ -92,6 +93,7 @@ struct GpuEntry {
 pub struct ViewerRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    surface_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -101,6 +103,9 @@ pub struct ViewerRenderer {
     loader: PreviewLoader,
     raw_loader: Option<RawLoader>,
     raw_pipe: Option<RawGpuPipeline>,
+    develop: Option<DevelopEngine>,
+    develop_loaded: Option<(i64, bool)>,
+    develop_active: bool,
     video: VideoRenderer,
     active_video_id: Option<i64>,
     active_video_frame: Option<GpuVideoFrame>,
@@ -190,6 +195,7 @@ impl ViewerRenderer {
         Self {
             device: device.clone(),
             queue: queue.clone(),
+            surface_format: format,
             pipeline,
             uniforms,
             sampler,
@@ -198,6 +204,9 @@ impl ViewerRenderer {
             loader,
             raw_loader,
             raw_pipe,
+            develop: None,
+            develop_loaded: None,
+            develop_active: false,
             video,
             active_video_id: None,
             active_video_frame: None,
@@ -261,6 +270,7 @@ impl ViewerRenderer {
             self.active_video_frame = None;
             self.active_video_bind = None;
             self.video_playing = false;
+            self.develop_active = false;
             self.pending = false;
             self.loader.set_wanted(&[]);
             if let Some(rl) = &self.raw_loader {
@@ -317,6 +327,7 @@ impl ViewerRenderer {
                     Some(rect),
                 );
                 self.active_video_bind = Some(bind);
+                self.develop_active = false;
                 self.pending = false;
                 if let Some(rl) = &self.raw_loader {
                     rl.set_active(None);
@@ -372,7 +383,7 @@ impl ViewerRenderer {
                         height: rh,
                         orientation: orient,
                         full_raw: true,
-                        _texture: tex,
+                        texture: tex,
                         bind_group,
                         touch: self.clock,
                     },
@@ -392,6 +403,7 @@ impl ViewerRenderer {
             }
         }
 
+        self.develop_active = false;
         let (ready, full_raw, image_size) = if let Some(entry) = self.gpu_cache.get_mut(&active_id) {
             entry.touch = self.clock;
             let orient = entry.orientation;
@@ -401,8 +413,37 @@ impl ViewerRenderer {
                 (entry.width, entry.height)
             };
             let is_full = entry.full_raw;
+            let (ew, eh) = (entry.width, entry.height);
             let rect = image_rect(dw as f32, dh as f32, vp_w, vp_h, view.zoom);
-            self.write_uniforms(rect, vp_w, vp_h, 2.0, orient);
+            if !view.recipe.is_visually_neutral() {
+                let eng = self
+                    .develop
+                    .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
+                if self.develop_loaded != Some((active_id, is_full)) {
+                    if is_full {
+                        eng.load_from_rgba16f_texture(&entry.texture, ew, eh, orient);
+                        self.develop_loaded = Some((active_id, true));
+                    } else if let Some(loaded) = self.loader.get(active_id) {
+                        eng.load_rgba8_srgb(loaded.image.width, loaded.image.height, &loaded.image.rgba, orient);
+                        self.develop_loaded = Some((active_id, false));
+                    }
+                }
+                if eng.has_image() && self.develop_loaded.is_some_and(|(id, _)| id == active_id) {
+                    let quality = if view.wb_dragging { MomentsQuality::Drag } else { MomentsQuality::Full };
+                    let actual_pixels = matches!(view.zoom, crate::model::ZoomMode::Custom { scale, .. } if scale >= 0.95);
+                    eng.prepare_view(
+                        self.surface_format,
+                        (vp_w.round() as u32, vp_h.round() as u32),
+                        DevelopView::Rect { rect, actual_pixels },
+                        &view.recipe,
+                        quality,
+                    );
+                    self.develop_active = true;
+                }
+            }
+            if !self.develop_active {
+                self.write_uniforms(rect, vp_w, vp_h, 2.0, orient);
+            }
             (true, is_full, Some((dw, dh)))
         } else {
             let pw = (vp_w * 0.5).min(vp_h * 0.75);
@@ -433,6 +474,12 @@ impl ViewerRenderer {
             self.video.draw(pass, vbind);
             return;
         }
+        if self.develop_active
+            && let Some(eng) = &self.develop
+        {
+            eng.draw_view(pass, self.surface_format);
+            return;
+        }
         let bind = self
             .active_id
             .and_then(|id| self.gpu_cache.get(&id))
@@ -458,7 +505,7 @@ impl ViewerRenderer {
                 height: img.height,
                 orientation: 1,
                 full_raw: false,
-                _texture: tex,
+                texture: tex,
                 bind_group,
                 touch: self.clock,
             },

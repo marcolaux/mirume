@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui_winit::accesskit_winit;
 use mirume_core::{CommandId, MediaKind, Registry, Scope, catalog};
 use mirume_db::Library;
+use mirume_develop::{EditHistory, EditRecipe};
 use mirume_fsio::{LocalFs, SourceFs};
 use mirume_fsio::write::WriteGate;
 use mirume_gpu::test_pattern::TestPattern;
@@ -244,6 +245,8 @@ struct Win {
     viewing: bool,
     video_player: Option<(i64, VideoPlayer)>,
     log_profile: Option<LogProfile>,
+    /// Loaded edit state for the currently selected item `(file_key, live_recipe, history)`.
+    active_edit: Option<(i64, EditRecipe, EditHistory)>,
     content_rect_pts: Option<egui::Rect>,
     ctx: egui::Context,
     state: egui_winit::State,
@@ -415,6 +418,39 @@ impl Win {
             ActiveMode::Viewer
         } else {
             ActiveMode::Grid
+        }
+    }
+
+    fn sync_edit_for_selection(&mut self, library: &Library) {
+        let cur_key = self.selected.and_then(|i| self.items.get(i)).map(|it| it.key);
+        let loaded_key = self.active_edit.as_ref().map(|(k, _, _)| *k);
+        if cur_key == loaded_key {
+            return;
+        }
+        self.active_edit = cur_key.map(|key| {
+            let recipe = library
+                .file_edit(key)
+                .ok()
+                .flatten()
+                .and_then(|rec| EditRecipe::from_json_bytes(&rec.recipe).ok())
+                .unwrap_or_default();
+            let history = EditHistory::new(recipe.clone());
+            (key, recipe, history)
+        });
+        let recipe = self.active_edit.as_ref().map(|(_, r, _)| r.clone()).unwrap_or_default();
+        self.viewer.set_recipe(recipe, false);
+        if self.viewer.publish() {
+            self.renderer.request_frame();
+        }
+    }
+
+    fn persist_edit(library: &Library, key: i64, recipe: &EditRecipe) {
+        let norm = recipe.normalized();
+        if norm.is_identity() {
+            let _ = library.delete_file_edit(key);
+        } else if let Ok(bytes) = norm.canonical_json_bytes() {
+            let hash = norm.content_hash();
+            let _ = library.set_file_edit(key, &bytes, &hash);
         }
     }
 
@@ -729,6 +765,7 @@ impl App {
                 viewing: false,
                 video_player: None,
                 log_profile: None,
+                active_edit: None,
                 content_rect_pts: None,
                 ctx,
                 state,
@@ -849,6 +886,8 @@ impl App {
                 grid_headers.push(GridHeader { day, rect: [r.x as f32, r.y as f32, r.w as f32, r.h as f32] });
             });
         }
+        let library = Arc::clone(&self.library);
+        win.sync_edit_for_selection(&library);
         let selected_item = win.selected.and_then(|i| win.items.get(i));
         let viewer_zoom_pct = win.viewer_zoom_pct();
         let grid_tile = win.grid.params().tile as f32;
@@ -857,6 +896,9 @@ impl App {
         let video_playing = video_state.map(|s| s.playing);
         let video_time = video_state.map(|s| (s.position_secs, s.duration_secs));
         let log_label = win.log_profile_label();
+        let active_recipe = win.active_edit.as_ref().map(|(_, r, _)| r);
+        let can_undo_edit = win.active_edit.as_ref().is_some_and(|(_, _, h)| h.can_undo());
+        let can_redo_edit = win.active_edit.as_ref().is_some_and(|(_, _, h)| h.can_redo());
 
         let frame = chrome::Frame {
             tr: &self.tr,
@@ -874,6 +916,9 @@ impl App {
             video_playing,
             video_time,
             log_label,
+            recipe: active_recipe,
+            can_undo_edit,
+            can_redo_edit,
             full_screen: win.window.fullscreen().is_some(),
             mac: cfg!(target_os = "macos"),
             leading_inset: {
@@ -1183,6 +1228,80 @@ impl App {
                 Action::CycleLogProfile => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.cycle_log_profile();
+                    }
+                }
+                Action::DevelopPreview { recipe, wb_dragging } => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some((_, live, _)) = &mut win.active_edit
+                    {
+                        *live = recipe.clone();
+                        win.viewer.set_recipe(recipe, wb_dragging);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                        }
+                        win.dirty = true;
+                    }
+                }
+                Action::DevelopCommit(recipe) => {
+                    let lib = Arc::clone(&self.library);
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some((key, live, hist)) = &mut win.active_edit
+                    {
+                        let norm = recipe.normalized();
+                        hist.push(norm.clone());
+                        *live = norm.clone();
+                        Win::persist_edit(&lib, *key, &norm);
+                        win.viewer.set_recipe(norm, false);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                        }
+                        win.dirty = true;
+                    }
+                }
+                Action::DevelopUndo => {
+                    let lib = Arc::clone(&self.library);
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some((key, live, hist)) = &mut win.active_edit
+                        && let Some(prev) = hist.undo().cloned()
+                    {
+                        *live = prev.clone();
+                        Win::persist_edit(&lib, *key, &prev);
+                        win.viewer.set_recipe(prev, false);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                        }
+                        win.dirty = true;
+                    }
+                }
+                Action::DevelopRedo => {
+                    let lib = Arc::clone(&self.library);
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some((key, live, hist)) = &mut win.active_edit
+                        && let Some(next) = hist.redo().cloned()
+                    {
+                        *live = next.clone();
+                        Win::persist_edit(&lib, *key, &next);
+                        win.viewer.set_recipe(next, false);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                        }
+                        win.dirty = true;
+                    }
+                }
+                Action::DevelopReset => {
+                    let lib = Arc::clone(&self.library);
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some((key, live, hist)) = &mut win.active_edit
+                    {
+                        let empty = EditRecipe::default();
+                        hist.push(empty.clone());
+                        *live = empty.clone();
+                        Win::persist_edit(&lib, *key, &empty);
+                        win.viewer.set_recipe(empty, false);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                        }
+                        win.dirty = true;
                     }
                 }
             }
