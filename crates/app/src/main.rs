@@ -16,6 +16,7 @@ mod layer;
 #[cfg(target_os = "macos")]
 mod mac;
 mod storage;
+mod updater;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -466,6 +467,7 @@ struct App {
     fonts: (Option<Vec<u8>>, Option<Vec<u8>>),
     #[cfg(target_os = "macos")]
     menu: Option<mirume_ui::menu::MenuBar>,
+    updater: updater::Updater,
     bench: Option<Bench>,
     first_present: bool,
 }
@@ -887,6 +889,8 @@ impl App {
             surface: &win.surface_label,
             headroom: win.headroom,
             fps: win.fps,
+            updates_available: self.updater.state().available,
+            app_version: &self.updater.state().version_description,
             settings: self.settings,
         };
         let mut output = chrome::Output::default();
@@ -1205,6 +1209,9 @@ impl App {
             self.tr = Tr::new(self.language());
             self.rebuild_menu();
         }
+        if s.auto_check_updates != old.auto_check_updates {
+            self.updater.set_auto_checks(s.auto_check_updates);
+        }
         for win in self.windows.values_mut() {
             if s.cap_60 != old.cap_60 {
                 win.renderer.set_max_fps(s.cap_60.then_some(60.0));
@@ -1227,6 +1234,7 @@ impl App {
         }
         match id {
             catalog::APP_QUIT => event_loop.exit(),
+            catalog::APP_CHECK_UPDATES => self.updater.check_for_updates(),
             catalog::WINDOW_NEW => self.open_window(event_loop),
             catalog::WINDOW_CLOSE => {
                 if let Some(t) = target {
@@ -1300,7 +1308,14 @@ impl App {
                 self.spawn_session_job(vec![(id, args), (catalog::LIBRARY_SCAN, vec![]), (catalog::LIBRARY_THUMBNAILS, vec![])])
             }
             catalog::LIBRARY_SCAN => self.spawn_session_job(vec![(id, args), (catalog::LIBRARY_THUMBNAILS, vec![])]),
-            catalog::LIBRARY_REMOVE_FOLDER | catalog::LIBRARY_THUMBNAILS => self.spawn_session_job(vec![(id, args)]),
+            catalog::LIBRARY_REMOVE_FOLDER
+            | catalog::LIBRARY_THUMBNAILS
+            | catalog::TEAM_STATUS
+            | catalog::TEAM_CREATE
+            | catalog::TEAM_JOIN
+            | catalog::TEAM_ADD_ROOT
+            | catalog::TEAM_SYNC
+            | catalog::TEAM_LEAVE => self.spawn_session_job(vec![(id, args)]),
             // Per-window navigation and viewing commands work live even while a
             // background scan or thumbnail job holds the session mutex.
             catalog::SELECT_NEXT => {
@@ -1795,7 +1810,13 @@ fn main() {
     )));
     let snapshot = read_snapshot(&library, None);
 
-    let settings = Settings { language: None, cap_60: false, animate: false };
+    let updater = updater::Updater::new();
+    let settings = Settings {
+        language: None,
+        cap_60: false,
+        animate: false,
+        auto_check_updates: updater.state().auto_checks,
+    };
     let language = Language::from_system();
     #[cfg(target_os = "macos")]
     let fonts = {
@@ -1832,6 +1853,7 @@ fn main() {
         fonts,
         #[cfg(target_os = "macos")]
         menu: None,
+        updater,
         bench: None,
         first_present: false,
         args,

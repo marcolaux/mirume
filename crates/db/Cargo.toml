@@ -11,7 +11,10 @@ license.workspace = true
 mirume-core.workspace = true
 mirume-fsio.workspace = true
 rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
-uuid = { version = "1", features = ["v4"] }
+serde_json.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

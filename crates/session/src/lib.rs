@@ -10,6 +10,12 @@
 //! changed files on the root's volume queue (Pass B). The items a window
 //! shows are the library's grid rows.
 
+pub mod team_folder;
+pub mod team_sync;
+
+pub use team_folder::{SegmentContents, TeamFolder, TeamFolderError};
+pub use team_sync::{ClaimOutcome, TeamPhase, TeamStatus, TeamSync};
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -66,6 +72,7 @@ pub struct Session {
     gate: Arc<WriteGate>,
     library: Arc<Library>,
     thumbs: Arc<ThumbnailStore>,
+    team: TeamSync,
     scheduler: Scheduler,
     roots: Vec<PathBuf>,
     items: Vec<Item>,
@@ -110,11 +117,18 @@ impl Session {
         library: Arc<Library>,
         thumbs: Arc<ThumbnailStore>,
     ) -> Self {
+        let team = TeamSync::new(
+            Arc::clone(&library),
+            Arc::clone(&gate),
+            std::env::consts::OS,
+            concat!("Mirume ", env!("CARGO_PKG_VERSION")),
+        );
         let mut s = Self {
             fs,
             gate,
             library,
             thumbs,
+            team,
             scheduler: Scheduler::new(),
             roots: Vec::new(),
             items: Vec::new(),
@@ -144,6 +158,12 @@ impl Session {
     }
     pub fn thumbnails_arc(&self) -> Arc<ThumbnailStore> {
         Arc::clone(&self.thumbs)
+    }
+    pub fn team(&self) -> &TeamSync {
+        &self.team
+    }
+    pub fn team_mut(&mut self) -> &mut TeamSync {
+        &mut self.team
     }
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
@@ -511,6 +531,37 @@ fn stats_json(s: &ScanStats) -> serde_json::Value {
     })
 }
 
+fn team_status_json(st: &TeamStatus) -> serde_json::Value {
+    let phase = match &st.phase {
+        TeamPhase::NotJoined => "not-joined",
+        TeamPhase::Offline => "offline",
+        TeamPhase::Idle => "idle",
+        TeamPhase::Failed(_) => "failed",
+    };
+    let error = match &st.phase {
+        TeamPhase::Failed(e) => Some(e.as_str()),
+        _ => None,
+    };
+    json!({
+        "phase": phase,
+        "error": error,
+        "team": st.membership.as_ref().map(|m| json!({
+            "id": m.team_id,
+            "name": m.team_name,
+            "folder": m.folder_path,
+            "device": m.device.as_str(),
+            "author": m.author,
+        })),
+        "roots": st.roots.len(),
+        "members": st.members.len(),
+        "claims": st.claims.len(),
+        "outbox": st.outbox,
+        "parked": st.parked.values().sum::<usize>(),
+        "last_applied": st.last_applied,
+        "unreadable_lines": st.unreadable_lines,
+    })
+}
+
 /// The registry with every session command's handler.
 pub fn registry() -> Registry<Session> {
     let mut r: Registry<Session> = Registry::new();
@@ -549,9 +600,54 @@ pub fn registry() -> Registry<Session> {
             "library": s.library.counts().ok().map(|c| json!({
                 "roots": c.roots, "present": c.present, "missing": c.missing, "with_metadata": c.with_metadata,
             })),
+            "compat": s.library.compat_counts().ok().map(|c| json!({
+                "ratings": c.ratings, "albums": c.albums, "album_members": c.album_members,
+                "file_edits": c.file_edits, "virtual_copies": c.virtual_copies,
+                "edit_snapshots": c.edit_snapshots, "edit_styles": c.edit_styles,
+                "notes": c.notes, "user_tags": c.user_tags, "binned": c.binned,
+            })),
             "selection": s.selection_json(),
             "last_scan": s.last_scan.as_ref().map(stats_json),
         })))
+    });
+    r.on(catalog::TEAM_STATUS, |s, a| {
+        no_args(a)?;
+        Ok(Outcome::data(team_status_json(s.team.status())))
+    });
+    r.on(catalog::TEAM_CREATE, |s, a| {
+        let [parent, name, author] = a else {
+            return Err(CommandError::BadArguments("expected <folder> <name> <author>".into()));
+        };
+        let st = s.team.create_team(Path::new(parent), name, author).map_err(CommandError::Failed)?;
+        s.reload_items();
+        Ok(Outcome::data(team_status_json(&st)))
+    });
+    r.on(catalog::TEAM_JOIN, |s, a| {
+        let [folder, author] = a else {
+            return Err(CommandError::BadArguments("expected <folder> <author>".into()));
+        };
+        let st = s.team.join_team(Path::new(folder), author).map_err(CommandError::Failed)?;
+        s.reload_items();
+        Ok(Outcome::data(team_status_json(&st)))
+    });
+    r.on(catalog::TEAM_ADD_ROOT, |s, a| {
+        let [folder, name] = a else {
+            return Err(CommandError::BadArguments("expected <folder> <name>".into()));
+        };
+        let root_id = s.team.add_root(Path::new(folder), name).map_err(CommandError::Failed)?;
+        s.reload_items();
+        Ok(Outcome::data(json!({ "root_id": root_id.as_str(), "status": team_status_json(s.team.status()) })))
+    });
+    r.on(catalog::TEAM_SYNC, |s, a| {
+        no_args(a)?;
+        let st = s.team.sync();
+        s.reload_items();
+        Ok(Outcome::data(team_status_json(&st)))
+    });
+    r.on(catalog::TEAM_LEAVE, |s, a| {
+        no_args(a)?;
+        s.team.leave_team().map_err(CommandError::Failed)?;
+        Ok(Outcome::data(team_status_json(s.team.status())))
     });
     let select = |delta: Option<isize>, to_end: Option<bool>| {
         move |s: &mut Session, a: &[String]| {
@@ -702,5 +798,226 @@ mod tests {
         assert!(last.path.ends_with("day1/0.jpg"), "newest modification date last");
         let c = s.library().counts().unwrap();
         assert_eq!((c.present, c.missing, c.with_metadata), (5, 1, 6));
+    }
+
+    #[test]
+    fn team_journal_syncs_two_devices_merges_tools_and_reads_swift_segments() {
+        use mirume_core::team::{TeamDeviceId, TeamField, TeamFileRef, TeamOperation, TeamStamp};
+
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().canonicalize().unwrap().join("share");
+        let photos = share.join("Kunden/2026/Hochzeit M\u{00FC}ller");
+        std::fs::create_dir_all(&photos).unwrap();
+        let p1 = photos.join("IMG_0001.JPG");
+        let p2 = photos.join("A7S_0412.ARW");
+        std::fs::write(&p1, mirume_ingest::fixtures::jpeg_with_exif("2026:06:01 12:00:00", None, "Sony", "ILCE-7M4", 6000, 4000, 1)).unwrap();
+        std::fs::write(&p2, mirume_ingest::fixtures::tiff_with_exif("2026:06:01 12:01:00", "Sony", "ILCE-7M4", b"II*\0")).unwrap();
+        set_mtime(&p1, 1_760_000_100);
+        set_mtime(&p2, 1_760_000_200);
+
+        let kunden = share.join("Kunden");
+
+        // Device A ("Anna")
+        let own_a = dir.path().canonicalize().unwrap().join("mac_a");
+        std::fs::create_dir_all(&own_a).unwrap();
+        let gate_a = Arc::new(WriteGate::new());
+        gate_a.allow(&own_a).unwrap();
+        let lib_a = Library::open(&own_a.join("library.sqlite"), &gate_a).unwrap();
+        let mut sess_a = Session::with_library(Arc::new(LocalFs), Arc::clone(&gate_a), lib_a);
+        let reg = registry();
+        reg.run(&mut sess_a, "library.add-folder", &[kunden.to_string_lossy().into_owned()]).unwrap();
+        sess_a.scan();
+        assert_eq!(sess_a.items().len(), 2);
+        let key1_a = sess_a.items()[0].key;
+
+        // Anna creates the team in `share` (creating `share/.mirume-team`), shares `Kunden`.
+        let st_a = sess_a.team_mut().create_team(&share, "Studio", "Anna").unwrap();
+        assert_eq!(st_a.phase, TeamPhase::Idle);
+        let team_root_id = sess_a.team_mut().add_root(&kunden, "Kunden").unwrap();
+
+        // Anna sets rating, label, note, album + membership, and exposure edit.
+        sess_a.library().set_rating(key1_a, Some(4)).unwrap();
+        sess_a.library().set_label(key1_a, Some("Green")).unwrap();
+        sess_a.library().set_note(key1_a, Some("Hero wedding frame")).unwrap();
+        let album = sess_a.library().create_album("Selects", None).unwrap();
+        sess_a.library().add_to_album(album.key, key1_a).unwrap();
+        sess_a
+            .library()
+            .set_file_edit(key1_a, br#"{"exposure":{"exposure":0.7},"schema":1}"#, "hash-a1")
+            .unwrap();
+
+        // Anna claims the shoot folder for review and syncs.
+        assert_eq!(
+            sess_a.team_mut().start_review(&team_root_id, "2026/Hochzeit M\u{00FC}ller", false).unwrap(),
+            ClaimOutcome::Started
+        );
+        let st_a = sess_a.team_mut().sync();
+        assert_eq!(st_a.phase, TeamPhase::Idle);
+        assert_eq!(st_a.outbox, 0);
+
+        // Verify on-disk `.mirume-team` layout matches Swift wire format.
+        let team_dir = share.join(".mirume-team");
+        assert!(team_dir.join("team.json").is_file());
+        let anna_dev = st_a.membership.as_ref().unwrap().device.clone();
+        let seg1 = team_dir.join("journal").join(anna_dev.as_str()).join("0000000001.jsonl");
+        assert!(seg1.is_file(), "immutable segment 0000000001.jsonl must exist");
+        let seg_text = std::fs::read_to_string(&seg1).unwrap();
+        assert!(seg_text.contains(r#""v":1"#) && !seg_text.contains("\\/"), "{seg_text}");
+
+        // Device B ("Ben") has its own separate library and joins the team.
+        let own_b = dir.path().canonicalize().unwrap().join("mac_b");
+        std::fs::create_dir_all(&own_b).unwrap();
+        let gate_b = Arc::new(WriteGate::new());
+        gate_b.allow(&own_b).unwrap();
+        let lib_b = Library::open(&own_b.join("library.sqlite"), &gate_b).unwrap();
+        let mut sess_b = Session::with_library(Arc::new(LocalFs), Arc::clone(&gate_b), lib_b);
+        reg.run(&mut sess_b, "library.add-folder", &[kunden.to_string_lossy().into_owned()]).unwrap();
+        sess_b.scan();
+        let key1_b = sess_b.items()[0].key;
+        let key2_b = sess_b.items()[1].key;
+
+        let st_b = sess_b.team_mut().join_team(&share, "Ben").unwrap();
+        assert_eq!(st_b.phase, TeamPhase::Idle);
+        assert!(st_b.last_applied >= 5, "Ben should apply Anna's operations: {st_b:?}");
+
+        // Ben sees Anna's rating, label, note, album, membership, and exposure edit.
+        let r1_b = sess_b.library().rating(key1_b).unwrap().unwrap();
+        assert_eq!((r1_b.stars, r1_b.label.as_deref()), (Some(4), Some("Green")));
+        assert_eq!(sess_b.library().note(key1_b).unwrap().as_deref(), Some("Hero wedding frame"));
+        let albums_b = sess_b.library().albums().unwrap();
+        assert_eq!(albums_b.len(), 1);
+        assert_eq!(albums_b[0].name, "Selects");
+        assert_eq!(sess_b.library().album_members(albums_b[0].key).unwrap(), vec![key1_b]);
+        let edit_b: serde_json::Value =
+            serde_json::from_slice(&sess_b.library().file_edit(key1_b).unwrap().unwrap().recipe).unwrap();
+        assert_eq!(edit_b["exposure"]["exposure"], 0.7);
+
+        // Ben cannot silently steal Anna's live claim without take_over.
+        assert!(matches!(
+            sess_b.team_mut().start_review(&team_root_id, "2026/hochzeit m\u{00FC}ller", false).unwrap(),
+            ClaimOutcome::HeldBy(c) if c.author == "Anna"
+        ));
+
+        // Ben adjusts a DIFFERENT develop tool (whiteBalance) and adds a user tag.
+        sess_b
+            .library()
+            .set_file_edit(
+                key1_b,
+                br#"{"exposure":{"exposure":0.7},"schema":1,"whiteBalance":{"temp":5800}}"#,
+                "hash-b1",
+            )
+            .unwrap();
+        sess_b.library().set_user_tag(key1_b, "Wedding", true).unwrap();
+        let st_b = sess_b.team_mut().sync();
+        assert_eq!(st_b.phase, TeamPhase::Idle);
+
+        // Also drop a synthetic Swift-originated segment with a valid v1 op AND a future v9 line
+        // to prove Rust reads Swift segments verbatim and skips/counts unknown future versions.
+        let swift_dev = TeamDeviceId::new("d-swift-colleague");
+        let swift_dir = team_dir.join("journal").join(swift_dev.as_str());
+        std::fs::create_dir_all(&swift_dir).unwrap();
+        let swift_op = TeamOperation {
+            stamp: TeamStamp::new((mirume_db::now() * 1000.0) as i64 + 10_000, 0, swift_dev.clone()),
+            author: "Clara (Swift)".into(),
+            file: Some(TeamFileRef::new(team_root_id.clone(), "2026/Hochzeit M\u{00FC}ller/A7S_0412.ARW")),
+            field: TeamField::RATING.into(),
+            value: Some(json!({"rejected": false, "stars": 5})),
+        };
+        let mut swift_seg = swift_op.encoded_line().unwrap();
+        swift_seg.push(b'\n');
+        swift_seg.extend_from_slice(br#"{"v":9,"t":"0001765540000999-0000-d-swift","by":"Future","field":"rating","value":null}"#);
+        swift_seg.push(b'\n');
+        std::fs::write(swift_dir.join("0000000001.jsonl"), swift_seg).unwrap();
+
+        // Anna syncs: receives Ben's whiteBalance merged WITH Anna's exposure, Ben's tag,
+        // Clara's 5-star Swift rating on photo 2, and counts 1 skipped future line.
+        let st_a = sess_a.team_mut().sync();
+        assert_eq!(st_a.phase, TeamPhase::Idle);
+        assert_eq!(st_a.unreadable_lines, 1);
+        let edit_a: serde_json::Value =
+            serde_json::from_slice(&sess_a.library().file_edit(key1_a).unwrap().unwrap().recipe).unwrap();
+        assert_eq!(edit_a["exposure"]["exposure"], 0.7, "Anna's exposure must survive");
+        assert_eq!(edit_a["whiteBalance"]["temp"], 5800, "Ben's whiteBalance must merge in");
+        assert_eq!(sess_a.library().user_tags(key1_a).unwrap(), vec!["Wedding"]);
+        let key2_a = sess_a.items()[1].key;
+        assert_eq!(sess_a.library().rating(key2_a).unwrap().unwrap().stars, Some(5));
+
+        // Ben also sees Clara's rating when Ben syncs.
+        let st_b = sess_b.team_mut().sync();
+        assert_eq!(st_b.unreadable_lines, 1);
+        assert_eq!(sess_b.library().rating(key2_b).unwrap().unwrap().stars, Some(5));
+
+        // Anna ends review and leaves cleanly.
+        sess_a.team_mut().end_review(&team_root_id, "2026/Hochzeit M\u{00FC}ller").unwrap();
+        sess_a.team_mut().leave_team().unwrap();
+        assert!(sess_a.library().team_membership().unwrap().is_none());
+        // Local data remains intact after leaving team.
+        assert_eq!(sess_a.library().rating(key1_a).unwrap().unwrap().stars, Some(4));
+    }
+
+    #[test]
+    fn team_parks_missing_files_and_matches_renamed_files_by_v2_content_hash() {
+        use mirume_core::team::{ContentKey, TeamDeviceId, TeamField, TeamFileRef, TeamOperation, TeamStamp};
+
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().canonicalize().unwrap().join("share");
+        let photos = share.join("Shoot");
+        std::fs::create_dir_all(&photos).unwrap();
+
+        let own = dir.path().canonicalize().unwrap().join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let gate = Arc::new(WriteGate::new());
+        gate.allow(&own).unwrap();
+        let lib = Library::open(&own.join("library.sqlite"), &gate).unwrap();
+        let mut sess = Session::with_library(Arc::new(LocalFs), Arc::clone(&gate), lib);
+        let reg = registry();
+        reg.run(&mut sess, "library.add-folder", &[photos.to_string_lossy().into_owned()]).unwrap();
+        sess.scan();
+
+        sess.team_mut().create_team(&share, "Studio", "Anna").unwrap();
+        let root_id = sess.team_mut().add_root(&photos, "Shoot").unwrap();
+
+        // Incoming operation arrives BEFORE `late.jpg` has been scanned: must park.
+        let colleague = TeamDeviceId::new("d-colleague");
+        let now_ms = (mirume_db::now() * 1000.0) as i64 + 1000;
+        let op_late = TeamOperation {
+            stamp: TeamStamp::new(now_ms, 0, colleague.clone()),
+            author: "Ben".into(),
+            file: Some(TeamFileRef::new(root_id.clone(), "late.jpg")),
+            field: TeamField::RATING.into(),
+            value: Some(json!({"stars": 5, "rejected": false})),
+        };
+        let report = sess.library().apply_team_operations(&[op_late]).unwrap();
+        assert_eq!((report.applied, report.parked), (0, 1));
+
+        // Now `late.jpg` arrives on disk and is scanned; next sync retries parked ops.
+        let late_path = photos.join("late.jpg");
+        std::fs::write(&late_path, mirume_ingest::fixtures::jpeg_with_exif("2026:07:01 10:00:00", None, "Sony", "A7", 100, 100, 1)).unwrap();
+        sess.scan();
+        let st = sess.team_mut().sync();
+        assert_eq!(st.parked.values().sum::<usize>(), 0);
+        let late_key = sess.items()[0].key;
+        assert_eq!(sess.library().rating(late_key).unwrap().unwrap().stars, Some(5));
+
+        // Content hash v2 fallback: store v2 hash for `late.jpg`, then receive an op
+        // referring to its old filename `renamed_away.jpg` with the same v2 hash + size.
+        let (digest, size) = mirume_fsio::content_hash_v2(&LocalFs, &late_path).unwrap();
+        sess.library().set_content_hash(late_key, ContentKey::ALGO_SAMPLED_HEAD_TAIL_V2, &digest).unwrap();
+        let hash_text = ContentKey::v2(digest.to_vec()).hash_text().unwrap();
+        let op_renamed = TeamOperation {
+            stamp: TeamStamp::new(now_ms + 5000, 0, colleague),
+            author: "Ben".into(),
+            file: Some(TeamFileRef {
+                root: root_id,
+                path: "renamed_away.jpg".into(),
+                size: Some(size as i64),
+                hash: Some(hash_text),
+            }),
+            field: TeamField::NOTE.into(),
+            value: Some(json!("Matched across rename via v2 hash")),
+        };
+        let report2 = sess.library().apply_team_operations(&[op_renamed]).unwrap();
+        assert_eq!(report2.applied, 1);
+        assert_eq!(sess.library().note(late_key).unwrap().as_deref(), Some("Matched across rename via v2 hash"));
     }
 }

@@ -93,6 +93,7 @@ pub struct Settings {
     pub language: Option<Language>,
     pub cap_60: bool,
     pub animate: bool,
+    pub auto_check_updates: bool,
 }
 
 /// What this frame of the chrome is drawn from. All reads are non-blocking
@@ -125,6 +126,8 @@ pub struct Frame<'a> {
     pub surface: &'a str,
     pub headroom: Option<f32>,
     pub fps: Option<f32>,
+    pub updates_available: bool,
+    pub app_version: &'a str,
     pub settings: Settings,
 }
 
@@ -880,6 +883,19 @@ fn settings_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &
                 ui.label("");
                 ui.checkbox(&mut s.animate, f.tr.t("settings-animate"));
                 ui.end_row();
+                ui.label(f.tr.t("settings-updates"));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(f.app_version).color(f.palette.secondary));
+                    if f.updates_available {
+                        ui.checkbox(&mut s.auto_check_updates, f.tr.t("settings-auto-check"));
+                        if ui.button(f.tr.t("settings-check-now")).clicked() {
+                            out.actions.push(cmd(catalog::APP_CHECK_UPDATES));
+                        }
+                    } else {
+                        ui.label(RichText::new(f.tr.t("settings-updates-unavailable")).size(11.5).color(f.palette.secondary));
+                    }
+                });
+                ui.end_row();
             });
         });
     st.settings_open = open;
@@ -902,7 +918,7 @@ fn about_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
             ui.vertical_centered(|ui| {
                 ui.add_space(10.0);
                 ui.label(RichText::new(f.tr.t("app-name")).font(FontId::new(22.0, semibold())));
-                ui.label(RichText::new(format!("{} (rust-rewrite, M1)", env!("CARGO_PKG_VERSION"))).color(f.palette.secondary));
+                ui.label(RichText::new(format!("{} (rust-rewrite, M3)", env!("CARGO_PKG_VERSION"))).color(f.palette.secondary));
                 ui.add_space(8.0);
                 ui.label(f.tr.t("about-body"));
                 ui.add_space(10.0);

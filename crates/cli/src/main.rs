@@ -35,7 +35,7 @@ use serde_json::json;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: mirume-cli commands\n       mirume-cli run [--keep-going] [--library <file>] (<script> | -e '<command>' …)\n       mirume-cli scan <folder>… [--library <file>] [--repeat N]"
+        "usage: mirume-cli commands\n       mirume-cli run [--keep-going] [--library <file>] (<script> | -e '<command>' …)\n       mirume-cli scan <folder>… [--library <file>] [--repeat N]\n       mirume-cli upgrade <library.sqlite>"
     );
     ExitCode::from(2)
 }
@@ -53,6 +53,7 @@ fn main() -> ExitCode {
         }
         Some("run") => run(&args[1..]),
         Some("scan") => scan(&args[1..]),
+        Some("upgrade") => upgrade(&args[1..]),
         _ => usage(),
     }
 }
@@ -211,4 +212,59 @@ fn scan(args: &[String]) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+/// Upgrades a Swift-era GRDB library in place (with mandatory `WriteGate`
+/// backup and row-count verification). Prints counts and timings only — no
+/// file or folder names from inside the library ever reach stdout.
+fn upgrade(args: &[String]) -> ExitCode {
+    let [lib_arg] = args else { return usage() };
+    let path = PathBuf::from(lib_arg);
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let gate = WriteGate::new();
+    if let Err(e) = gate.allow(&dir) {
+        eprintln!("mirume-cli: {e}");
+        return ExitCode::from(2);
+    }
+    match Library::open_with_upgrade_report(&path, &gate) {
+        Ok((lib, report)) => {
+            let counts = lib.counts().unwrap_or_default();
+            let compat = lib.compat_counts().unwrap_or_default();
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(
+                out,
+                "{}",
+                json!({
+                    "upgraded": report.is_some(),
+                    "seconds": report.as_ref().map(|r| r.seconds),
+                    "backup_created": report.as_ref().is_some_and(|r| r.backup.is_file()),
+                    "log_created": report.as_ref().is_some_and(|r| r.log.is_file()),
+                    "counts": {
+                        "roots": counts.roots,
+                        "present": counts.present,
+                        "missing": counts.missing,
+                        "with_metadata": counts.with_metadata,
+                        "ratings": compat.ratings,
+                        "albums": compat.albums,
+                        "album_members": compat.album_members,
+                        "file_edits": compat.file_edits,
+                        "virtual_copies": compat.virtual_copies,
+                        "edit_snapshots": compat.edit_snapshots,
+                        "edit_styles": compat.edit_styles,
+                        "notes": compat.notes,
+                        "user_tags": compat.user_tags,
+                        "binned": compat.binned,
+                    }
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("mirume-cli: upgrade failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

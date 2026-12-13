@@ -243,6 +243,14 @@ Drag folders in and see everything sorted by modification date, fast.
 - **Updates:** Sparkle over the Swift app.
 - **Pass:** a copy of the debug library upgrades with every rating, album and
   edit intact.
+- **Status (2026-12-13): built and verified (124 workspace tests, Clippy & Win/Linux cross-check clean).**
+  In-place Swift GRDB (`v13`..`v22`) upgrade with mandatory `WriteGate`-validated
+  `VACUUM INTO` backup + integrity/row-count verification + `zz.rust-owned`
+  cutover sentinel + `mirume-cli upgrade`, byte-compatible `.mirume-team`
+  journal I/O & two-device sync engine with per-tool edit merging and v2 content
+  hash fallback, and Sparkle 2 `objc2` runtime updater wiring (`--release-channel`
+  bundle support over `wtf.laux.Mirume`). Ready to run `mirume-cli upgrade` on a
+  copy of the owner's debug library.
 
 ### M4: develop
 

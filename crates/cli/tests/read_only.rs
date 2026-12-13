@@ -474,3 +474,136 @@ fn rating_writes_only_xmp_sidecar_leaving_all_originals_untouched() {
         assert!(text.contains(r#"xmp:Rating="4""#), "sidecar missing rating: {text}");
     }
 }
+
+/// M3: Creating/syncing a `.mirume-team` folder inside a shared media folder
+/// writes ONLY inside `.mirume-team/`, leaves every source media file byte-,
+/// mtime-, and ctime-identical, and stays hidden from `library.scan`.
+#[test]
+fn team_sync_writes_only_inside_dot_mirume_team_leaving_sources_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("Library");
+    std::fs::create_dir(&root).unwrap();
+    build_fixture(&root);
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let before = snapshot(&root);
+
+    let r = root.to_str().unwrap();
+    let script = format!(
+        "library.add-folder \"{r}\"\nlibrary.scan\nteam.create \"{r}\" \"Studio\" \"Anna\"\nteam.add-root \"{r}\" \"Library\"\nteam.sync\nlibrary.scan\nteam.leave\n"
+    );
+    let script_path = dir.path().join("team.txt");
+    std::fs::write(&script_path, script).unwrap();
+    let library = dir.path().canonicalize().unwrap().join("own/library.sqlite");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_mirume-cli"))
+        .arg("run")
+        .arg("--library")
+        .arg(&library)
+        .arg(&script_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "team session failed:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+
+    // Second scan must still see the exact same 8 media items (`.mirume-team` hidden from scan).
+    let scans: Vec<serde_like::Scan> = stdout.lines().filter_map(serde_like::scan).collect();
+    assert_eq!(scans.len(), 2, "{stdout}");
+    assert_eq!(scans[0].items, 8);
+    assert_eq!(scans[1].items, 8);
+
+    let after = snapshot(&root);
+    // Every pre-existing non-directory entry (every media file, sidecar, link) is untouched.
+    for (rel, snap_before) in &before {
+        if snap_before.kind != "dir" {
+            assert_eq!(after.get(rel), Some(snap_before), "source modified: {}", rel.display());
+        }
+    }
+    // Every newly created entry must live inside `.mirume-team`.
+    let new_entries: Vec<_> = after.keys().filter(|p| !before.contains_key(*p)).collect();
+    assert!(!new_entries.is_empty(), "expected .mirume-team files to be created");
+    for rel in new_entries {
+        assert!(
+            rel.starts_with(".mirume-team"),
+            "unexpected write outside .mirume-team: {}",
+            rel.display()
+        );
+    }
+}
+
+/// M3: `mirume-cli upgrade <swift.sqlite>` backs up and upgrades a Swift-era
+/// GRDB library in place, reporting counts and timings only (never leaking file
+/// or folder names).
+#[test]
+fn cli_upgrade_upgrades_swift_library_and_prints_numbers_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().canonicalize().unwrap().join("own");
+    std::fs::create_dir_all(&own).unwrap();
+    let swift_path = own.join("library.sqlite");
+
+    // Minimal Swift v21 library with confidential-looking names that must NEVER appear on stdout.
+    {
+        let conn = rusqlite::Connection::open(&swift_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+            INSERT INTO grdb_migrations VALUES ('v1.initial'), ('v13.integer-keys'), ('v21.smart-albums-and-groups');
+            CREATE TABLE volume (id TEXT PRIMARY KEY NOT NULL, mount_point TEXT NOT NULL, name TEXT,
+                is_local BOOLEAN NOT NULL, supports_persistent_ids BOOLEAN NOT NULL DEFAULT 0,
+                first_seen_at DOUBLE NOT NULL, last_seen_at DOUBLE NOT NULL, is_card BOOLEAN NOT NULL DEFAULT 0);
+            CREATE TABLE root (key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                volume_id TEXT NOT NULL REFERENCES volume(id), path TEXT NOT NULL,
+                display_name TEXT, bookmark BLOB, added_at DOUBLE NOT NULL, last_scanned_at DOUBLE);
+            CREATE TABLE file (key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                root_key INTEGER NOT NULL REFERENCES root(key), relative_path TEXT NOT NULL,
+                filename TEXT NOT NULL, filename_lower TEXT NOT NULL, file_extension TEXT NOT NULL,
+                kind TEXT NOT NULL, volume_id TEXT NOT NULL REFERENCES volume(id), size INTEGER NOT NULL,
+                modification_date DOUBLE, creation_date DOUBLE, inode INTEGER, document_id INTEGER,
+                generation_id BLOB, content_hash BLOB, hash_algo_version INTEGER,
+                first_seen_at DOUBLE NOT NULL, last_seen_at DOUBLE NOT NULL, missing_since DOUBLE);
+            CREATE TABLE file_metadata (file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+                capture_date DOUBLE, capture_date_source INTEGER, utc_offset_seconds INTEGER,
+                camera_make TEXT, camera_model TEXT, lens_model TEXT, pixel_width INTEGER,
+                pixel_height INTEGER, orientation INTEGER, iso INTEGER, exposure_time_seconds DOUBLE,
+                f_number DOUBLE, focal_length_mm DOUBLE, duration_seconds DOUBLE, frame_rate DOUBLE,
+                codec_four_cc TEXT, bits_per_component INTEGER, is_playable BOOLEAN,
+                external_rating INTEGER, external_label TEXT, source_size INTEGER NOT NULL,
+                source_modification_date DOUBLE, source_generation_id BLOB,
+                extracted_at DOUBLE NOT NULL, origin INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE rating (file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+                stars INTEGER, is_rejected BOOLEAN NOT NULL DEFAULT 0, label TEXT,
+                updated_at DOUBLE NOT NULL, sidecar_modification_date DOUBLE, sidecar_written_at DOUBLE);
+            CREATE TABLE album (key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL, created_at DOUBLE NOT NULL, parent_key INTEGER, external_id TEXT);
+            CREATE TABLE album_member (album_key INTEGER NOT NULL, file_key INTEGER NOT NULL,
+                PRIMARY KEY (album_key, file_key)) WITHOUT ROWID;
+            CREATE TABLE file_edit (file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+                recipe BLOB NOT NULL, recipe_hash TEXT NOT NULL, updated_at DOUBLE NOT NULL);
+
+            INSERT INTO volume VALUES ('V1', '/', 'HD', 1, 1, 1.0, 1.0, 0);
+            INSERT INTO root (key, id, volume_id, path, added_at) VALUES (1, 'R1', 'V1', '/Volumes/SECRET_CLIENT_NAS', 1.0);
+            INSERT INTO file (key, id, root_key, relative_path, filename, filename_lower, file_extension, kind, volume_id, size, modification_date, first_seen_at, last_seen_at)
+                VALUES (1, 'F1', 1, 'TOP_SECRET_SHOOT.ARW', 'TOP_SECRET_SHOOT.ARW', 'top_secret_shoot.arw', 'arw', 'raw', 'V1', 100, 10.0, 1.0, 1.0);
+            INSERT INTO rating (file_key, stars, is_rejected, updated_at) VALUES (1, 5, 0, 2.0);
+            INSERT INTO album (key, id, name, created_at) VALUES (1, 'A1', 'CONFIDENTIAL_ALBUM', 2.0);
+            INSERT INTO album_member VALUES (1, 1);
+            INSERT INTO file_edit VALUES (1, CAST('{\"exposure\":{\"exposure\":0.4},\"schema\":1}' AS BLOB), 'h1', 2.0);
+            ",
+        )
+        .unwrap();
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_mirume-cli"))
+        .args(["upgrade", swift_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "upgrade failed:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains(r#""upgraded":true"#), "{stdout}");
+    assert!(stdout.contains(r#""backup_created":true"#), "{stdout}");
+    assert!(stdout.contains(r#""ratings":1"#), "{stdout}");
+    assert!(stdout.contains(r#""albums":1"#), "{stdout}");
+    assert!(stdout.contains(r#""file_edits":1"#), "{stdout}");
+    assert!(!stdout.contains("SECRET"), "upgrade output must never print library names: {stdout}");
+    assert!(!stdout.contains("CONFIDENTIAL"), "upgrade output must never print album names: {stdout}");
+}

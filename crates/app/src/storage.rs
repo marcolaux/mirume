@@ -74,7 +74,15 @@ fn open_on_disk(lib_path: &Path, dir: &Path, gate: &WriteGate) -> Result<(Librar
     if !dir.exists() {
         gate.create_allowed_root(dir).map_err(|e| e.to_string())?;
     }
-    let lib = Library::open(lib_path, gate).map_err(|e| e.to_string())?;
+    let (lib, upgrade) = Library::open_with_upgrade_report(lib_path, gate).map_err(|e| e.to_string())?;
+    if let Some(report) = upgrade {
+        eprintln!(
+            "mirume: upgraded Swift-era library in {:.2} s (backup: {}, log: {})",
+            report.seconds,
+            report.backup.display(),
+            report.log.display(),
+        );
+    }
     let thumbs_path = dir.join("thumbs.sqlite");
     let thumbs = ThumbnailStore::open(&thumbs_path, gate).map_err(|e| e.to_string())?;
     Ok((lib, thumbs, thumbs_path))

@@ -11,11 +11,13 @@
 //! attributes that cost 250–315× on NFS (Finder info, access rights, total
 //! size, resource fork).
 
+pub mod hash;
 #[cfg(target_os = "macos")]
 mod mac;
 pub mod volume;
 pub mod write;
 
+pub use hash::content_hash_v2;
 pub use volume::{Volume, probe};
 
 use std::ffi::OsString;

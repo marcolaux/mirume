@@ -98,10 +98,21 @@ fn reopens_and_refuses_what_it_must() {
     }
     assert!(matches!(Library::open(&path, &gate), Err(DbError::Newer(_))));
 
-    // A Swift-era library.
+    // A Swift-era library predating v13.integer-keys is refused as too old.
     let swift = dir.path().join("own/swift.sqlite");
-    Connection::open(&swift).unwrap().execute_batch("CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY)").unwrap();
-    assert!(matches!(Library::open(&swift, &gate), Err(DbError::SwiftLibrary)));
+    Connection::open(&swift)
+        .unwrap()
+        .execute_batch("CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY); INSERT INTO grdb_migrations VALUES ('v12.card-volumes');")
+        .unwrap();
+    assert!(matches!(Library::open(&swift, &gate), Err(DbError::SwiftLibraryTooOld)));
+
+    // A Swift-era library with an unknown future GRDB migration is refused as newer.
+    let swift_future = dir.path().join("own/swift-future.sqlite");
+    Connection::open(&swift_future)
+        .unwrap()
+        .execute_batch("CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY); INSERT INTO grdb_migrations VALUES ('v13.integer-keys'), ('v99.future');")
+        .unwrap();
+    assert!(matches!(Library::open(&swift_future, &gate), Err(DbError::Newer(_))));
 }
 
 #[test]
@@ -152,4 +163,351 @@ fn grid_query_walks_the_index() {
         .unwrap();
     assert!(plan.iter().any(|p| p.contains("rust_file_on_grid_order")), "{plan:?}");
     assert!(!plan.iter().any(|p| p.contains("TEMP B-TREE")), "no sort step: {plan:?}");
+}
+
+/// Builds a faithful Swift-era GRDB library at `v21.smart-albums-and-groups`
+/// (exact table shapes from `Sources/MirumeDB/LibrarySchema.swift` +
+/// `LibrarySchema+IntegerKeys.swift`) populated with ratings, albums, groups,
+/// smart albums, edits, virtual copies, snapshots, styles, notes, tags, and bin.
+fn build_swift_v21_fixture(path: &Path) {
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(
+        "
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+        INSERT INTO grdb_migrations VALUES
+            ('v1.initial'), ('v2.not-log-is-an-answer'), ('v3.indexes-the-planner-uses'),
+            ('v4.notes'), ('v5.immich-mirror'), ('v6.immich-folder-kinds'),
+            ('v7.virtual-copies'), ('v8.edits'), ('v9.published-renders'),
+            ('v10.immich-bin'), ('v11.albums-tags'), ('v12.card-volumes'),
+            ('v13.integer-keys'), ('v14.project-history'), ('v15.local-bin'),
+            ('v16.export-folders'), ('v17.edit-snapshots'), ('v18.look-references'),
+            ('v19.remove-look-references'), ('v20.virtual-copy-bin'),
+            ('v21.smart-albums-and-groups');
+
+        CREATE TABLE volume (
+            id TEXT PRIMARY KEY NOT NULL, mount_point TEXT NOT NULL, name TEXT,
+            is_local BOOLEAN NOT NULL, supports_persistent_ids BOOLEAN NOT NULL DEFAULT 0,
+            first_seen_at DOUBLE NOT NULL, last_seen_at DOUBLE NOT NULL,
+            is_card BOOLEAN NOT NULL DEFAULT 0
+        );
+        CREATE TABLE root (
+            key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+            volume_id TEXT NOT NULL REFERENCES volume(id), path TEXT NOT NULL,
+            display_name TEXT, bookmark BLOB, added_at DOUBLE NOT NULL, last_scanned_at DOUBLE
+        );
+        CREATE TABLE file (
+            key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+            root_key INTEGER NOT NULL REFERENCES root(key), relative_path TEXT NOT NULL,
+            filename TEXT NOT NULL, filename_lower TEXT NOT NULL, file_extension TEXT NOT NULL,
+            kind TEXT NOT NULL, volume_id TEXT NOT NULL REFERENCES volume(id),
+            size INTEGER NOT NULL, modification_date DOUBLE, creation_date DOUBLE,
+            inode INTEGER, document_id INTEGER, generation_id BLOB,
+            content_hash BLOB, hash_algo_version INTEGER,
+            first_seen_at DOUBLE NOT NULL, last_seen_at DOUBLE NOT NULL, missing_since DOUBLE,
+            CHECK ((content_hash IS NULL) = (hash_algo_version IS NULL))
+        );
+        CREATE UNIQUE INDEX file_on_location ON file(root_key, relative_path);
+        CREATE TABLE file_metadata (
+            file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            capture_date DOUBLE, capture_date_source INTEGER, utc_offset_seconds INTEGER,
+            camera_make TEXT, camera_model TEXT, lens_model TEXT,
+            pixel_width INTEGER, pixel_height INTEGER, orientation INTEGER,
+            iso INTEGER, exposure_time_seconds DOUBLE, f_number DOUBLE, focal_length_mm DOUBLE,
+            duration_seconds DOUBLE, frame_rate DOUBLE, codec_four_cc TEXT,
+            bits_per_component INTEGER, is_playable BOOLEAN, external_rating INTEGER,
+            external_label TEXT, source_size INTEGER NOT NULL, source_modification_date DOUBLE,
+            source_generation_id BLOB, extracted_at DOUBLE NOT NULL, origin INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE rating (
+            file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            stars INTEGER, is_rejected BOOLEAN NOT NULL DEFAULT 0, label TEXT,
+            updated_at DOUBLE NOT NULL, sidecar_modification_date DOUBLE, sidecar_written_at DOUBLE,
+            CHECK (stars IS NULL OR (stars >= 0 AND stars <= 5))
+        );
+        CREATE TABLE log_detection (
+            file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            profile TEXT, confidence INTEGER NOT NULL, origin TEXT NOT NULL, detected_at DOUBLE NOT NULL
+        );
+        CREATE TABLE camera_log_override (
+            camera_model TEXT PRIMARY KEY NOT NULL, camera_make TEXT, profile TEXT, updated_at DOUBLE NOT NULL
+        );
+        CREATE TABLE file_note (
+            file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            body TEXT NOT NULL, updated_at DOUBLE NOT NULL, CHECK (body <> '')
+        );
+        CREATE TABLE file_edit (
+            file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            recipe BLOB NOT NULL, recipe_hash TEXT NOT NULL, updated_at DOUBLE NOT NULL
+        );
+        CREATE TABLE virtual_copy (
+            id TEXT PRIMARY KEY NOT NULL, file_key INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE,
+            number INTEGER NOT NULL, created_at DOUBLE NOT NULL,
+            stars INTEGER, is_rejected BOOLEAN NOT NULL DEFAULT 0, label TEXT, rating_updated_at DOUBLE,
+            note TEXT, note_updated_at DOUBLE, log_override BOOLEAN NOT NULL DEFAULT 0, log_profile TEXT,
+            edit_recipe BLOB, edit_recipe_hash TEXT, edit_updated_at DOUBLE, binned_at DOUBLE,
+            UNIQUE (file_key, number)
+        );
+        CREATE TABLE edit_snapshot (
+            id TEXT PRIMARY KEY NOT NULL,
+            file_key INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+            copy_id TEXT REFERENCES virtual_copy(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+            name TEXT NOT NULL CHECK (name <> ''), recipe BLOB, created_at DOUBLE NOT NULL
+        );
+        CREATE TABLE edit_style (
+            id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+            recipe BLOB NOT NULL, sort_index INTEGER NOT NULL DEFAULT 0, created_at DOUBLE NOT NULL,
+            CHECK (name <> ''), CHECK (kind IN ('style', 'preset'))
+        );
+        CREATE TABLE album_group (
+            key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            parent_key INTEGER REFERENCES album_group(key) ON DELETE SET NULL,
+            external_id TEXT, created_at DOUBLE NOT NULL
+        );
+        CREATE TABLE album (
+            key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            created_at DOUBLE NOT NULL, parent_key INTEGER REFERENCES album_group(key) ON DELETE SET NULL,
+            external_id TEXT, CHECK (name <> '')
+        );
+        CREATE TABLE album_member (
+            album_key INTEGER NOT NULL REFERENCES album(key) ON DELETE CASCADE,
+            file_key INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE,
+            PRIMARY KEY (album_key, file_key)
+        ) WITHOUT ROWID;
+        CREATE TABLE smart_album (
+            key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            parent_key INTEGER REFERENCES album_group(key) ON DELETE SET NULL,
+            external_id TEXT, predicate_json TEXT NOT NULL, created_at DOUBLE NOT NULL, updated_at DOUBLE NOT NULL
+        );
+        CREATE TABLE tag (
+            key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            name_key TEXT NOT NULL UNIQUE, created_at DOUBLE NOT NULL, CHECK (name <> '')
+        );
+        CREATE TABLE file_tag (
+            file_key INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE,
+            tag_key INTEGER NOT NULL REFERENCES tag(key) ON DELETE CASCADE,
+            source INTEGER NOT NULL CHECK (source IN (0, 1)), updated_at DOUBLE NOT NULL,
+            PRIMARY KEY (file_key, tag_key)
+        ) WITHOUT ROWID;
+        CREATE TABLE file_bin (
+            file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            binned_at DOUBLE NOT NULL
+        );
+        CREATE TABLE export_folder (
+            root_key INTEGER NOT NULL REFERENCES root(key) ON DELETE CASCADE,
+            relative_path TEXT NOT NULL, created_at DOUBLE NOT NULL,
+            PRIMARY KEY (root_key, relative_path)
+        );
+
+        -- Populate realistic Swift-era user data.
+        INSERT INTO volume VALUES ('VOL-SWIFT-1', '/', 'Macintosh HD', 1, 1, 1700000000.0, 1700000100.0, 0);
+        INSERT INTO root (key, id, volume_id, path, added_at) VALUES
+            (1, 'R1111111-1111-1111-1111-111111111111', 'VOL-SWIFT-1', '/Users/test/Photos', 1700000000.0);
+        INSERT INTO file (key, id, root_key, relative_path, filename, filename_lower, file_extension, kind, volume_id, size, modification_date, first_seen_at, last_seen_at) VALUES
+            (1, 'F1111111-1111-1111-1111-111111111111', 1, '2026/IMG_0001.ARW', 'IMG_0001.ARW', 'img_0001.arw', 'arw', 'raw', 'VOL-SWIFT-1', 25000000, 1760000100.0, 1760000100.0, 1760000100.0),
+            (2, 'F2222222-2222-2222-2222-222222222222', 1, '2026/IMG_0002.JPG', 'IMG_0002.JPG', 'img_0002.jpg', 'jpg', 'photo', 'VOL-SWIFT-1', 4200000, 1760000200.0, 1760000200.0, 1760000200.0),
+            (3, 'F3333333-3333-3333-3333-333333333333', 1, '2026/C0001.MP4', 'C0001.MP4', 'c0001.mp4', 'mp4', 'video', 'VOL-SWIFT-1', 88000000, 1760000300.0, 1760000300.0, 1760000300.0);
+        INSERT INTO file_metadata (file_key, capture_date, pixel_width, pixel_height, orientation, source_size, source_modification_date, extracted_at, origin) VALUES
+            (1, 1760000100.0, 6000, 4000, 1, 25000000, 1760000100.0, 1760000105.0, 0),
+            (2, 1760000200.0, 4000, 3000, 1, 4200000, 1760000200.0, 1760000205.0, 0);
+
+        INSERT INTO rating (file_key, stars, is_rejected, label, updated_at) VALUES
+            (1, 5, 0, 'Green', 1760001000.0),
+            (2, 3, 0, 'Red', 1760001100.0),
+            (3, NULL, 1, NULL, 1760001200.0);
+
+        INSERT INTO album_group (key, id, name, parent_key, created_at) VALUES
+            (1, 'G1111111-1111-1111-1111-111111111111', '2026 Clients', NULL, 1760002000.0);
+        INSERT INTO album (key, id, name, created_at, parent_key) VALUES
+            (1, 'A1111111-1111-1111-1111-111111111111', 'Hochzeit Müller', 1760002100.0, 1);
+        INSERT INTO album_member (album_key, file_key) VALUES (1, 1), (1, 2);
+        INSERT INTO smart_album (key, id, name, parent_key, predicate_json, created_at, updated_at) VALUES
+            (1, 'S1111111-1111-1111-1111-111111111111', '5-Star Picks', 1, '{\"minRating\":5}', 1760002200.0, 1760002200.0);
+
+        INSERT INTO file_edit (file_key, recipe, recipe_hash, updated_at) VALUES
+            (1, CAST('{\"exposure\":{\"exposure\":0.75},\"schema\":1}' AS BLOB), 'swift-opaque-sha256-abc123', 1760003000.0);
+        INSERT INTO virtual_copy (id, file_key, number, created_at, stars, is_rejected, label, note, edit_recipe, edit_recipe_hash, edit_updated_at, binned_at) VALUES
+            ('VC111111-1111-1111-1111-111111111111', 1, 1, 1760003100.0, 4, 0, 'Blue', 'B&W print crop', CAST('{\"mono\":{\"enabled\":true},\"schema\":1}' AS BLOB), 'swift-vc-hash-999', 1760003150.0, 1760003200.0);
+        INSERT INTO edit_snapshot (id, file_key, copy_id, name, recipe, created_at) VALUES
+            ('SN111111-1111-1111-1111-111111111111', 1, NULL, 'Before warmth', CAST('{\"exposure\":{\"exposure\":0.5},\"schema\":1}' AS BLOB), 1760003050.0);
+        INSERT INTO edit_style (id, name, kind, recipe, sort_index, created_at) VALUES
+            ('ST111111-1111-1111-1111-111111111111', 'Portra Warm', 'style', CAST('{\"schema\":1,\"whiteBalance\":{\"temp\":5600}}' AS BLOB), 0, 1760003300.0);
+
+        INSERT INTO file_note (file_key, body, updated_at) VALUES (1, 'Hero cover frame', 1760004000.0);
+        INSERT INTO tag (key, id, name, name_key, created_at) VALUES (1, 'T1111111-1111-1111-1111-111111111111', 'Portfolio', 'portfolio', 1760004100.0);
+        INSERT INTO file_tag (file_key, tag_key, source, updated_at) VALUES (1, 1, 1, 1760004100.0);
+        INSERT INTO file_bin (file_key, binned_at) VALUES (3, 1760004200.0);
+        ",
+    )
+    .unwrap();
+}
+
+#[test]
+fn upgrades_swift_v21_library_in_place_preserving_ratings_albums_and_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("own");
+    std::fs::create_dir_all(&own).unwrap();
+    let lib_path = own.join("library.sqlite");
+    build_swift_v21_fixture(&lib_path);
+
+    let gate = WriteGate::new();
+    gate.allow(&own).unwrap();
+
+    // First open upgrades in place with a mandatory verified backup + log.
+    let (lib, report) = Library::open_with_upgrade_report(&lib_path, &gate).unwrap();
+    let report = report.expect("expected UpgradeReport for Swift-era library");
+    assert!(report.backup.is_file(), "backup must exist on disk");
+    assert!(report.log.is_file(), "upgrade log must exist on disk");
+    let log_text = std::fs::read_to_string(&report.log).unwrap();
+    assert!(log_text.contains("integrity_check after: ok"), "{log_text}");
+
+    // Backup is a clean pre-upgrade snapshot without `zz.rust-owned`.
+    let backup_conn = Connection::open_with_flags(&report.backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let backup_has_sentinel: bool = backup_conn
+        .query_row("SELECT 1 FROM grdb_migrations WHERE identifier = 'zz.rust-owned'", [], |_| Ok(true))
+        .optional()
+        .unwrap()
+        .unwrap_or(false);
+    assert!(!backup_has_sentinel, "backup must remain untouched Swift pre-cutover");
+
+    // Live DB records the Swift cutover sentinel so older Swift builds refuse it.
+    let live_has_sentinel: bool = lib
+        .read(|c| {
+            Ok(c.query_row("SELECT 1 FROM grdb_migrations WHERE identifier = 'zz.rust-owned'", [], |_| Ok(true))
+                .optional()?
+                .unwrap_or(false))
+        })
+        .unwrap();
+    assert!(live_has_sentinel, "live DB must record zz.rust-owned cutover sentinel");
+
+    // Every rating, album, album group, smart album, edit, virtual copy,
+    // snapshot, style, note, tag, and bin entry is intact.
+    let counts = lib.compat_counts().unwrap();
+    assert_eq!(counts.ratings, 3);
+    assert_eq!(counts.albums, 1);
+    assert_eq!(counts.album_members, 2);
+    assert_eq!(counts.file_edits, 1);
+    assert_eq!(counts.virtual_copies, 1);
+    assert_eq!(counts.edit_snapshots, 1);
+    assert_eq!(counts.edit_styles, 1);
+    assert_eq!(counts.notes, 1);
+    assert_eq!(counts.user_tags, 1);
+    assert_eq!(counts.binned, 1);
+
+    let grid = lib.grid_rows().unwrap();
+    assert_eq!(grid.len(), 3);
+    assert_eq!(grid[0].rating, Some(5));
+    assert_eq!(grid[1].rating, Some(3));
+    assert_eq!(grid[2].rating, None);
+
+    let r1 = lib.rating(1).unwrap().unwrap();
+    assert_eq!((r1.stars, r1.is_rejected, r1.label.as_deref()), (Some(5), false, Some("Green")));
+    let r3 = lib.rating(3).unwrap().unwrap();
+    assert_eq!((r3.stars, r3.is_rejected), (None, true));
+
+    let groups = lib.album_groups().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "2026 Clients");
+    let albums = lib.albums().unwrap();
+    assert_eq!(albums.len(), 1);
+    assert_eq!(albums[0].name, "Hochzeit Müller");
+    assert_eq!(albums[0].parent_key, Some(groups[0].key));
+    assert_eq!(albums[0].member_count, 2);
+    assert_eq!(lib.album_members(albums[0].key).unwrap(), vec![1, 2]);
+    let smarts = lib.smart_albums().unwrap();
+    assert_eq!(smarts.len(), 1);
+    assert_eq!(smarts[0].predicate_json, r#"{"minRating":5}"#);
+
+    let edit = lib.file_edit(1).unwrap().unwrap();
+    assert_eq!(edit.recipe_hash, "swift-opaque-sha256-abc123", "opaque Swift hash must stay verbatim");
+    assert_eq!(edit.recipe, br#"{"exposure":{"exposure":0.75},"schema":1}"#);
+
+    let copies = lib.virtual_copies(1).unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].note.as_deref(), Some("B&W print crop"));
+    assert_eq!(copies[0].edit_recipe_hash.as_deref(), Some("swift-vc-hash-999"));
+    assert!(copies[0].binned_at.is_some());
+
+    assert_eq!(lib.edit_snapshots(1).unwrap()[0].name, "Before warmth");
+    assert_eq!(lib.edit_styles().unwrap()[0].name, "Portra Warm");
+    assert_eq!(lib.note(1).unwrap().as_deref(), Some("Hero cover frame"));
+    assert_eq!(lib.user_tags(1).unwrap(), vec!["Portfolio"]);
+    assert!(lib.is_binned(3).unwrap());
+    drop(lib);
+
+    // Reopening the upgraded library is idempotent and writes no second backup.
+    let (_lib2, report2) = Library::open_with_upgrade_report(&lib_path, &gate).unwrap();
+    assert!(report2.is_none());
+}
+
+#[test]
+fn upgrades_swift_v13_floor_library_additively() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("own");
+    std::fs::create_dir_all(&own).unwrap();
+    let lib_path = own.join("v13.sqlite");
+    {
+        let c = Connection::open(&lib_path).unwrap();
+        c.execute_batch(
+            "
+            CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+            INSERT INTO grdb_migrations VALUES ('v1.initial'), ('v13.integer-keys');
+            CREATE TABLE volume (id TEXT PRIMARY KEY NOT NULL, mount_point TEXT NOT NULL, name TEXT,
+                is_local BOOLEAN NOT NULL, supports_persistent_ids BOOLEAN NOT NULL DEFAULT 0,
+                first_seen_at DOUBLE NOT NULL, last_seen_at DOUBLE NOT NULL);
+            CREATE TABLE root (key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                volume_id TEXT NOT NULL REFERENCES volume(id), path TEXT NOT NULL,
+                display_name TEXT, bookmark BLOB, added_at DOUBLE NOT NULL, last_scanned_at DOUBLE);
+            CREATE TABLE file (key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                root_key INTEGER NOT NULL REFERENCES root(key), relative_path TEXT NOT NULL,
+                filename TEXT NOT NULL, filename_lower TEXT NOT NULL, file_extension TEXT NOT NULL,
+                kind TEXT NOT NULL, volume_id TEXT NOT NULL REFERENCES volume(id), size INTEGER NOT NULL,
+                modification_date DOUBLE, creation_date DOUBLE, inode INTEGER, document_id INTEGER,
+                generation_id BLOB, content_hash BLOB, hash_algo_version INTEGER,
+                first_seen_at DOUBLE NOT NULL, last_seen_at DOUBLE NOT NULL, missing_since DOUBLE);
+            CREATE TABLE file_metadata (file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+                capture_date DOUBLE, capture_date_source INTEGER, utc_offset_seconds INTEGER,
+                camera_make TEXT, camera_model TEXT, lens_model TEXT, pixel_width INTEGER,
+                pixel_height INTEGER, orientation INTEGER, iso INTEGER, exposure_time_seconds DOUBLE,
+                f_number DOUBLE, focal_length_mm DOUBLE, duration_seconds DOUBLE, frame_rate DOUBLE,
+                codec_four_cc TEXT, bits_per_component INTEGER, is_playable BOOLEAN,
+                external_rating INTEGER, external_label TEXT, source_size INTEGER NOT NULL,
+                source_modification_date DOUBLE, source_generation_id BLOB,
+                extracted_at DOUBLE NOT NULL, origin INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE rating (file_key INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+                stars INTEGER, is_rejected BOOLEAN NOT NULL DEFAULT 0, label TEXT,
+                updated_at DOUBLE NOT NULL, sidecar_modification_date DOUBLE, sidecar_written_at DOUBLE);
+            CREATE TABLE album (key INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL, created_at DOUBLE NOT NULL);
+            CREATE TABLE album_member (album_key INTEGER NOT NULL REFERENCES album(key) ON DELETE CASCADE,
+                file_key INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE,
+                PRIMARY KEY (album_key, file_key)) WITHOUT ROWID;
+            CREATE TABLE virtual_copy (id TEXT PRIMARY KEY NOT NULL,
+                file_key INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE,
+                number INTEGER NOT NULL, created_at DOUBLE NOT NULL,
+                stars INTEGER, is_rejected BOOLEAN NOT NULL DEFAULT 0, label TEXT, rating_updated_at DOUBLE,
+                note TEXT, note_updated_at DOUBLE, log_override BOOLEAN NOT NULL DEFAULT 0, log_profile TEXT,
+                edit_recipe BLOB, edit_recipe_hash TEXT, edit_updated_at DOUBLE);
+
+            INSERT INTO volume VALUES ('V1', '/', 'HD', 1, 1, 1.0, 1.0);
+            INSERT INTO root (key, id, volume_id, path, added_at) VALUES (1, 'R1', 'V1', '/photos', 1.0);
+            INSERT INTO file (key, id, root_key, relative_path, filename, filename_lower, file_extension, kind, volume_id, size, modification_date, first_seen_at, last_seen_at)
+                VALUES (1, 'F1', 1, 'a.jpg', 'a.jpg', 'a.jpg', 'jpg', 'photo', 'V1', 100, 10.0, 1.0, 1.0);
+            INSERT INTO rating (file_key, stars, is_rejected, updated_at) VALUES (1, 4, 0, 2.0);
+            INSERT INTO album (key, id, name, created_at) VALUES (1, 'A1', 'Old Album', 2.0);
+            INSERT INTO album_member VALUES (1, 1);
+            ",
+        )
+        .unwrap();
+    }
+
+    let gate = WriteGate::new();
+    gate.allow(&own).unwrap();
+    let (lib, report) = Library::open_with_upgrade_report(&lib_path, &gate).unwrap();
+    assert!(report.is_some());
+    assert_eq!(lib.grid_rows().unwrap()[0].rating, Some(4));
+    assert_eq!(lib.albums().unwrap()[0].name, "Old Album");
+    // Newly added post-v13 tables work immediately.
+    lib.set_note(1, Some("Added after v13 upgrade")).unwrap();
+    assert_eq!(lib.note(1).unwrap().as_deref(), Some("Added after v13 upgrade"));
 }

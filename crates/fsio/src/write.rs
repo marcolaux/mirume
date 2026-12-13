@@ -44,6 +44,11 @@ impl From<io::Error> for WriteError {
 pub struct WriteGate {
     allowed: RwLock<Vec<PathBuf>>,
     protected: RwLock<Vec<PathBuf>>,
+    /// Explicitly joined/created `.mirume-team` directories. A `.mirume-team`
+    /// folder may sit inside a shared media share (which is a protected source
+    /// root), so it has its own narrow allow-list that permits only files
+    /// strictly inside `.mirume-team` and never touches media originals.
+    team_roots: RwLock<Vec<PathBuf>>,
 }
 
 impl WriteGate {
@@ -191,6 +196,120 @@ impl WriteGate {
         std::fs::rename(&tmp, &sidecar_resolved)?;
         Ok(sidecar_resolved)
     }
+
+    /// Registers an explicit `.mirume-team` directory for team journal writes
+    /// (docs/TEAM-SYNC.md write inventory).
+    ///
+    /// Enforces that the directory's final component is literally `.mirume-team`
+    /// and is not a symlink.
+    pub fn allow_team_folder(&self, team_dir: &Path) -> Result<PathBuf, WriteError> {
+        let name_ok = team_dir.file_name().and_then(|n| n.to_str()) == Some(".mirume-team");
+        if !name_ok {
+            return Err(WriteError::NotAllowed(team_dir.to_path_buf()));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(team_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(WriteError::NotAllowed(team_dir.to_path_buf()));
+        }
+        let resolved = resolve(team_dir)?;
+        if resolved.file_name().and_then(|n| n.to_str()) != Some(".mirume-team") {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        let mut guard = write_lock(&self.team_roots);
+        if !guard.contains(&resolved) {
+            guard.push(resolved.clone());
+        }
+        Ok(resolved)
+    }
+
+    /// Verifies `path` lies inside (or equals, when `allow_root_itself` is true)
+    /// an explicitly registered `.mirume-team` directory and is not a symlink.
+    pub fn check_team_path(&self, path: &Path, allow_root_itself: bool) -> Result<PathBuf, WriteError> {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(WriteError::NotAllowed(path.to_path_buf()));
+        }
+        let resolved = resolve(path)?;
+        let roots = self.team_roots.read().unwrap_or_else(|e| e.into_inner());
+        let allowed = roots.iter().any(|root| {
+            if allow_root_itself && resolved == *root {
+                true
+            } else {
+                resolved.starts_with(root) && resolved != *root
+            }
+        });
+        if !allowed {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        Ok(resolved)
+    }
+
+    /// Creates a directory inside a registered `.mirume-team` folder (or the
+    /// `.mirume-team` folder itself).
+    pub fn create_team_dir(&self, dir: &Path) -> Result<PathBuf, WriteError> {
+        let resolved = self.check_team_path(dir, true)?;
+        std::fs::create_dir_all(&resolved)?;
+        Ok(resolved)
+    }
+
+    /// Writes a file atomically inside a registered `.mirume-team` folder via
+    /// a hidden sibling temp file (`sync_all` + `rename`).
+    ///
+    /// When `create_only` is true (e.g. `team.json`, immutable journal segments),
+    /// refuses to overwrite an existing file.
+    pub fn write_team_file(&self, path: &Path, bytes: &[u8], create_only: bool) -> Result<PathBuf, WriteError> {
+        let resolved = self.check_team_path(path, false)?;
+        if create_only && resolved.exists() {
+            return Err(WriteError::Io(io::Error::new(io::ErrorKind::AlreadyExists, "team file already exists")));
+        }
+        let parent = resolved.parent().ok_or_else(|| WriteError::NotAllowed(resolved.clone()))?;
+        let fname = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| WriteError::NotAllowed(resolved.clone()))?;
+        let tmp = parent.join(format!(".{fname}.{}.tmp", uuid::Uuid::new_v4().hyphenated()));
+        let _ = self.check_team_path(&tmp, false)?;
+        let write_result = (|| -> io::Result<()> {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(WriteError::Io(e));
+        }
+        if create_only && resolved.exists() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(WriteError::Io(io::Error::new(io::ErrorKind::AlreadyExists, "team file already exists")));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &resolved) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(WriteError::Io(e));
+        }
+        Ok(resolved)
+    }
+
+    /// Removes an advisory claim file (`claims/c-*.json`) inside a registered
+    /// `.mirume-team` folder. Refuses any other path or file type.
+    pub fn remove_team_claim(&self, path: &Path) -> Result<(), WriteError> {
+        let resolved = self.check_team_path(path, false)?;
+        let in_claims = resolved.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("claims");
+        let is_claim = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("c-") && n.ends_with(".json"));
+        if !in_claims || !is_claim {
+            return Err(WriteError::NotAllowed(resolved));
+        }
+        match std::fs::remove_file(&resolved) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(WriteError::Io(e)),
+        }
+    }
 }
 
 fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
@@ -283,5 +402,40 @@ mod tests {
         gate.allow(&own).unwrap();
         gate.protect(&src).unwrap();
         assert!(matches!(gate.create_new(&own.join("link/x")), Err(WriteError::Protected(_))));
+    }
+
+    #[test]
+    fn team_gate_allows_only_registered_dot_mirume_team_and_claim_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        std::fs::write(share.join("photo.jpg"), b"original").unwrap();
+
+        let gate = WriteGate::new();
+        gate.protect(&share).unwrap();
+
+        // Must be literally named `.mirume-team`.
+        assert!(matches!(gate.allow_team_folder(&share.join("not-team")), Err(WriteError::NotAllowed(_))));
+
+        let team = share.join(".mirume-team");
+        gate.allow_team_folder(&team).unwrap();
+        gate.create_team_dir(&team.join("claims")).unwrap();
+        gate.create_team_dir(&team.join("journal/d-1")).unwrap();
+
+        // Immutable create_only write works once and refuses overwrite.
+        let seg = team.join("journal/d-1/0000000001.jsonl");
+        gate.write_team_file(&seg, b"{}\n", true).unwrap();
+        assert!(matches!(gate.write_team_file(&seg, b"{}\n", true), Err(WriteError::Io(_))));
+
+        // Cannot write outside `.mirume-team`, even via `..`.
+        assert!(matches!(gate.write_team_file(&team.join("../photo.jpg"), b"x", false), Err(WriteError::Io(_) | WriteError::NotAllowed(_))));
+
+        // Only `claims/c-*.json` may be removed.
+        assert!(matches!(gate.remove_team_claim(&seg), Err(WriteError::NotAllowed(_))));
+        let claim = team.join("claims/c-0123456789abcdef01234567.json");
+        gate.write_team_file(&claim, b"{}", false).unwrap();
+        gate.remove_team_claim(&claim).unwrap();
+        assert!(!claim.exists());
+        assert_eq!(std::fs::read(share.join("photo.jpg")).unwrap(), b"original");
     }
 }

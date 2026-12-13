@@ -261,6 +261,7 @@ pub mod catalog {
 
     commands! {
         APP_ABOUT = "app.about", "cmd-app-about", Window, "", None;
+        APP_CHECK_UPDATES = "app.check-updates", "cmd-app-check-updates", Window, "", None;
         APP_SETTINGS = "app.settings", "cmd-app-settings", Window, "", Some(Shortcut::primary(Key::Char(',')));
         APP_QUIT = "app.quit", "cmd-app-quit", Window, "", Some(Shortcut::primary(Key::Char('q')));
         WINDOW_NEW = "window.new", "cmd-window-new", Window, "", Some(Shortcut::primary(Key::Char('n')));
@@ -277,6 +278,12 @@ pub mod catalog {
         LIBRARY_SCAN = "library.scan", "cmd-library-scan", Session, "", Some(Shortcut::primary(Key::Char('r')));
         LIBRARY_THUMBNAILS = "library.thumbnails", "cmd-library-thumbnails", Session, "", None;
         LIBRARY_STATUS = "library.status", "cmd-library-status", Session, "", None;
+        TEAM_STATUS = "team.status", "cmd-team-status", Session, "", None;
+        TEAM_CREATE = "team.create", "cmd-team-create", Session, "<folder> <name> <author>", None;
+        TEAM_JOIN = "team.join", "cmd-team-join", Session, "<folder> <author>", None;
+        TEAM_ADD_ROOT = "team.add-root", "cmd-team-add-root", Session, "<folder> <name>", None;
+        TEAM_SYNC = "team.sync", "cmd-team-sync", Session, "", None;
+        TEAM_LEAVE = "team.leave", "cmd-team-leave", Session, "", None;
         SELECT_NEXT = "select.next", "cmd-select-next", Session, "", Some(Shortcut::bare(Key::Right));
         SELECT_PREVIOUS = "select.previous", "cmd-select-previous", Session, "", Some(Shortcut::bare(Key::Left));
         SELECT_FIRST = "select.first", "cmd-select-first", Session, "", Some(Shortcut::bare(Key::Home));

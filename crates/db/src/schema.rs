@@ -1,15 +1,18 @@
 //! Schema and migrations.
 //!
-//! The tables mirror the Swift library after `v13.integer-keys` column for
-//! column (`volume`, `root`, `file`, `file_metadata`), so that milestone 3
-//! can open a Swift-era library in place: the shapes already agree, and the
-//! Rust build only adds its own indexes. Dates are `DOUBLE` seconds since
-//! 1970, ids uppercase UUID text next to integer keys, booleans 0/1.
+//! `rust.v1.browse` mirrors the Swift library after `v13.integer-keys` column
+//! for column (`volume`, `root`, `file`, `file_metadata`).
+//! `rust.v2.compat` adds the remaining Swift-era user tables (`rating`,
+//! `file_note`, `file_edit`, `virtual_copy`, `edit_snapshot`, `edit_style`,
+//! `album_group`, `album`, `album_member`, `smart_album`, `tag`, `file_tag`,
+//! `file_bin`, `log_detection`, `camera_log_override`, `export_folder`,
+//! `team_*` tables and triggers) so fresh Rust libraries and upgraded Swift
+//! libraries share one uniform schema.
 //!
-//! Rules (research report 05): no `WITHOUT ROWID` tables and no `DELETE`
-//! without `WHERE` (the update hook is silent for both); migrations are
-//! additive. Applied migrations are recorded in `mirume_migrations`, apart
-//! from GRDB's `grdb_migrations`, so a Swift build is never confused by them.
+//! Rules (research report 05): no `WITHOUT ROWID` tables on Rust-created
+//! tables, no `DELETE` without `WHERE` (the update hook is silent for both);
+//! migrations are additive. Applied migrations are recorded in
+//! `mirume_migrations`, apart from GRDB's `grdb_migrations`.
 
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
@@ -20,21 +23,59 @@ pub struct Migration {
     pub run: fn(&Transaction<'_>) -> rusqlite::Result<()>,
 }
 
-pub const MIGRATIONS: &[Migration] = &[Migration { id: "rust.v1.browse", run: v1_browse }];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration { id: "rust.v1.browse", run: v1_browse },
+    Migration { id: "rust.v2.compat", run: v2_compat },
+];
+
+/// Every GRDB migration identifier shipped by the Swift app (`v1` through `v22`).
+pub const KNOWN_SWIFT_MIGRATIONS: &[&str] = &[
+    "v1.initial",
+    "v2.not-log-is-an-answer",
+    "v3.indexes-the-planner-uses",
+    "v4.notes",
+    "v5.immich-mirror",
+    "v6.immich-folder-kinds",
+    "v7.virtual-copies",
+    "v8.edits",
+    "v9.published-renders",
+    "v10.immich-bin",
+    "v11.albums-tags",
+    "v12.card-volumes",
+    "v13.integer-keys",
+    "v14.project-history",
+    "v15.local-bin",
+    "v16.export-folders",
+    "v17.edit-snapshots",
+    "v18.look-references",
+    "v19.remove-look-references",
+    "v20.virtual-copy-bin",
+    "v21.smart-albums-and-groups",
+    "v22.team",
+];
+
+/// Minimum Swift migration required for in-place upgrade.
+pub const SWIFT_FLOOR_MIGRATION: &str = "v13.integer-keys";
+
+/// Cutover sentinel written to `grdb_migrations` on upgrade so older Swift
+/// builds refuse the upgraded library via `hasBeenSuperseded` instead of
+/// running with a half-compatible schema.
+pub const RUST_CUTOVER_SENTINEL: &str = "zz.rust-owned";
 
 fn v1_browse(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "
-        CREATE TABLE volume (
+        CREATE TABLE IF NOT EXISTS volume (
             id                      TEXT    PRIMARY KEY NOT NULL,
             mount_point             TEXT    NOT NULL,
             name                    TEXT,
             is_local                BOOLEAN NOT NULL,
             supports_persistent_ids BOOLEAN NOT NULL DEFAULT 0,
             first_seen_at           DOUBLE  NOT NULL,
-            last_seen_at            DOUBLE  NOT NULL
+            last_seen_at            DOUBLE  NOT NULL,
+            is_card                 BOOLEAN NOT NULL DEFAULT 0
         );
-        CREATE TABLE root (
+        CREATE TABLE IF NOT EXISTS root (
             key             INTEGER PRIMARY KEY AUTOINCREMENT,
             id              TEXT   NOT NULL UNIQUE,
             volume_id       TEXT   NOT NULL REFERENCES volume(id),
@@ -44,8 +85,8 @@ fn v1_browse(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             added_at        DOUBLE NOT NULL,
             last_scanned_at DOUBLE
         );
-        CREATE INDEX root_on_volume ON root(volume_id);
-        CREATE TABLE file (
+        CREATE INDEX IF NOT EXISTS root_on_volume ON root(volume_id);
+        CREATE TABLE IF NOT EXISTS file (
             key               INTEGER PRIMARY KEY AUTOINCREMENT,
             id                TEXT    NOT NULL UNIQUE,
             root_key          INTEGER NOT NULL REFERENCES root(key),
@@ -68,10 +109,10 @@ fn v1_browse(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             missing_since     DOUBLE,
             CHECK ((content_hash IS NULL) = (hash_algo_version IS NULL))
         );
-        CREATE UNIQUE INDEX file_on_location ON file(root_key, relative_path);
-        CREATE INDEX file_on_filename_size ON file(filename_lower, size);
-        CREATE INDEX file_on_missing ON file(missing_since) WHERE missing_since IS NOT NULL;
-        CREATE TABLE file_metadata (
+        CREATE UNIQUE INDEX IF NOT EXISTS file_on_location ON file(root_key, relative_path);
+        CREATE INDEX IF NOT EXISTS file_on_filename_size ON file(filename_lower, size);
+        CREATE INDEX IF NOT EXISTS file_on_missing ON file(missing_since) WHERE missing_since IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS file_metadata (
             file_key                 INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
             capture_date             DOUBLE,
             capture_date_source      INTEGER,
@@ -101,31 +142,404 @@ fn v1_browse(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         );
         -- The grid's order is one index walk: modification date (never
         -- creation date: copies reset it), then name, then key.
-        CREATE INDEX rust_file_on_grid_order ON file(modification_date, filename_lower, key)
+        CREATE INDEX IF NOT EXISTS rust_file_on_grid_order ON file(modification_date, filename_lower, key)
             WHERE missing_since IS NULL;
         ",
     )
 }
 
-/// Applies every migration not yet applied, each in its own transaction.
+/// Additive schema matching Swift post-`v22.team` for ratings, notes, edits,
+/// virtual copies, snapshots, styles, albums, groups, smart albums, tags, bin,
+/// log overrides, export folders, and `.mirume-team` sync tables + triggers.
+pub(crate) fn v2_compat(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    // Ensure columns added in later Swift migrations exist on upgraded tables.
+    ensure_column(tx, "volume", "is_card", "BOOLEAN NOT NULL DEFAULT 0")?;
+
+    tx.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS file_on_content_hash ON file(hash_algo_version, content_hash)
+            WHERE content_hash IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS rust_file_on_grid_order ON file(modification_date, filename_lower, key)
+            WHERE missing_since IS NULL;
+
+        CREATE TABLE IF NOT EXISTS rating (
+            file_key                  INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            stars                     INTEGER,
+            is_rejected               BOOLEAN NOT NULL DEFAULT 0,
+            label                     TEXT,
+            updated_at                DOUBLE  NOT NULL,
+            sidecar_modification_date DOUBLE,
+            sidecar_written_at        DOUBLE,
+            CHECK (stars IS NULL OR (stars >= 0 AND stars <= 5))
+        );
+
+        CREATE TABLE IF NOT EXISTS log_detection (
+            file_key    INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            profile     TEXT,
+            confidence  INTEGER NOT NULL,
+            origin      TEXT    NOT NULL,
+            detected_at DOUBLE  NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS camera_log_override (
+            camera_model TEXT   PRIMARY KEY NOT NULL,
+            camera_make  TEXT,
+            profile      TEXT,
+            updated_at   DOUBLE NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS file_note (
+            file_key   INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            body       TEXT   NOT NULL,
+            updated_at DOUBLE NOT NULL,
+            CHECK (body <> '')
+        );
+
+        CREATE TABLE IF NOT EXISTS file_edit (
+            file_key    INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            recipe      BLOB   NOT NULL,
+            recipe_hash TEXT   NOT NULL,
+            updated_at  DOUBLE NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS virtual_copy (
+            id                TEXT    PRIMARY KEY NOT NULL,
+            file_key          INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE,
+            number            INTEGER NOT NULL,
+            created_at        DOUBLE  NOT NULL,
+            stars             INTEGER,
+            is_rejected       BOOLEAN NOT NULL DEFAULT 0,
+            label             TEXT,
+            rating_updated_at DOUBLE,
+            note              TEXT,
+            note_updated_at   DOUBLE,
+            log_override      BOOLEAN NOT NULL DEFAULT 0,
+            log_profile       TEXT,
+            edit_recipe       BLOB,
+            edit_recipe_hash  TEXT,
+            edit_updated_at   DOUBLE,
+            binned_at         DOUBLE,
+            CHECK (stars IS NULL OR (stars >= 0 AND stars <= 5)),
+            CHECK (note IS NULL OR note <> ''),
+            CHECK (log_override = 1 OR log_profile IS NULL),
+            UNIQUE (file_key, number)
+        );
+
+        CREATE TABLE IF NOT EXISTS edit_snapshot (
+            id          TEXT    PRIMARY KEY NOT NULL,
+            file_key    INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+            copy_id     TEXT    REFERENCES virtual_copy(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+            name        TEXT    NOT NULL CHECK (name <> ''),
+            recipe      BLOB,
+            created_at  DOUBLE  NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS edit_snapshot_owner ON edit_snapshot(file_key, copy_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS edit_style (
+            id         TEXT    PRIMARY KEY NOT NULL,
+            name       TEXT    NOT NULL,
+            kind       TEXT    NOT NULL,
+            recipe     BLOB    NOT NULL,
+            sort_index INTEGER NOT NULL DEFAULT 0,
+            created_at DOUBLE  NOT NULL,
+            CHECK (name <> ''),
+            CHECK (kind IN ('style', 'preset'))
+        );
+
+        CREATE TABLE IF NOT EXISTS album_group (
+            key         INTEGER PRIMARY KEY AUTOINCREMENT,
+            id          TEXT    NOT NULL UNIQUE,
+            name        TEXT    NOT NULL,
+            parent_key  INTEGER REFERENCES album_group(key) ON DELETE SET NULL,
+            external_id TEXT,
+            created_at  DOUBLE  NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS album_group_on_external_id ON album_group(external_id)
+            WHERE external_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS album (
+            key         INTEGER PRIMARY KEY AUTOINCREMENT,
+            id          TEXT    NOT NULL UNIQUE,
+            name        TEXT    NOT NULL,
+            created_at  DOUBLE  NOT NULL,
+            parent_key  INTEGER REFERENCES album_group(key) ON DELETE SET NULL,
+            external_id TEXT,
+            CHECK (name <> '')
+        );
+
+        CREATE TABLE IF NOT EXISTS album_member (
+            album_key INTEGER NOT NULL REFERENCES album(key) ON DELETE CASCADE,
+            file_key  INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE,
+            PRIMARY KEY (album_key, file_key)
+        );
+        CREATE INDEX IF NOT EXISTS album_member_on_file ON album_member(file_key);
+
+        CREATE TABLE IF NOT EXISTS smart_album (
+            key            INTEGER PRIMARY KEY AUTOINCREMENT,
+            id             TEXT    NOT NULL UNIQUE,
+            name           TEXT    NOT NULL,
+            parent_key     INTEGER REFERENCES album_group(key) ON DELETE SET NULL,
+            external_id    TEXT,
+            predicate_json TEXT    NOT NULL,
+            created_at     DOUBLE  NOT NULL,
+            updated_at     DOUBLE  NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS smart_album_on_external_id ON smart_album(external_id)
+            WHERE external_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS tag (
+            key        INTEGER PRIMARY KEY AUTOINCREMENT,
+            id         TEXT   NOT NULL UNIQUE,
+            name       TEXT   NOT NULL,
+            name_key   TEXT   NOT NULL UNIQUE,
+            created_at DOUBLE NOT NULL,
+            CHECK (name <> '')
+        );
+
+        CREATE TABLE IF NOT EXISTS file_tag (
+            file_key   INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE,
+            tag_key    INTEGER NOT NULL REFERENCES tag(key) ON DELETE CASCADE,
+            source     INTEGER NOT NULL CHECK (source IN (0, 1)),
+            updated_at DOUBLE  NOT NULL,
+            PRIMARY KEY (file_key, tag_key)
+        );
+        CREATE INDEX IF NOT EXISTS file_tag_on_tag ON file_tag(tag_key);
+
+        CREATE TABLE IF NOT EXISTS file_bin (
+            file_key   INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
+            binned_at  DOUBLE  NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS export_folder (
+            root_key       INTEGER NOT NULL REFERENCES root(key) ON DELETE CASCADE,
+            relative_path  TEXT    NOT NULL,
+            created_at     DOUBLE  NOT NULL,
+            PRIMARY KEY (root_key, relative_path)
+        );
+
+        -- Team sync tables (compatible with Swift v22.team).
+        CREATE TABLE IF NOT EXISTS team_membership (
+            id              INTEGER PRIMARY KEY CHECK (id = 1),
+            team_id         TEXT    NOT NULL,
+            team_name       TEXT    NOT NULL,
+            folder_path     TEXT    NOT NULL,
+            folder_bookmark BLOB,
+            device_id       TEXT    NOT NULL,
+            author          TEXT    NOT NULL,
+            joined_at       DOUBLE  NOT NULL,
+            clock_wall      INTEGER NOT NULL DEFAULT 0,
+            clock_counter   INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS team_root (
+            id                 TEXT   PRIMARY KEY NOT NULL,
+            name               TEXT   NOT NULL,
+            anchor             TEXT,
+            immich_server_path TEXT,
+            local_path         TEXT,
+            mapped_by          TEXT   CHECK (mapped_by IN ('anchor', 'immich', 'user')),
+            seeded_at          DOUBLE,
+            CHECK ((local_path IS NULL) = (mapped_by IS NULL))
+        );
+
+        CREATE TABLE IF NOT EXISTS team_field_clock (
+            file_key INTEGER NOT NULL REFERENCES file(key) ON DELETE CASCADE,
+            field    TEXT    NOT NULL,
+            stamp    TEXT    NOT NULL,
+            digest   TEXT    NOT NULL,
+            PRIMARY KEY (file_key, field)
+        );
+
+        CREATE TABLE IF NOT EXISTS team_entity_clock (
+            field TEXT PRIMARY KEY NOT NULL,
+            stamp TEXT NOT NULL,
+            value BLOB
+        );
+
+        CREATE TABLE IF NOT EXISTS team_outbox (
+            seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+            operation BLOB    NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_cursor (
+            device_id TEXT    PRIMARY KEY NOT NULL,
+            segment   INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_parked (
+            root_id   TEXT NOT NULL,
+            path_key  TEXT NOT NULL,
+            field     TEXT NOT NULL,
+            stamp     TEXT NOT NULL,
+            operation BLOB NOT NULL,
+            PRIMARY KEY (root_id, path_key, field)
+        );
+
+        CREATE TABLE IF NOT EXISTS team_dirty_file (
+            file_key INTEGER PRIMARY KEY
+        );
+
+        CREATE TABLE IF NOT EXISTS team_dirty_entity (
+            field TEXT PRIMARY KEY NOT NULL
+        );
+        ",
+    )?;
+
+    // Additive columns for Swift libraries upgraded from v13..v20.
+    ensure_column(tx, "virtual_copy", "binned_at", "DOUBLE")?;
+    ensure_column(tx, "album", "parent_key", "INTEGER REFERENCES album_group(key) ON DELETE SET NULL")?;
+    ensure_column(tx, "album", "external_id", "TEXT")?;
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS album_on_external_id ON album(external_id) WHERE external_id IS NOT NULL;",
+    )?;
+
+    // Team sync dirty-marking triggers (idempotent via IF NOT EXISTS, matching v22.team).
+    install_team_triggers(tx)?;
+    Ok(())
+}
+
+fn ensure_column(tx: &Transaction<'_>, table: &str, column: &str, definition: &str) -> rusqlite::Result<()> {
+    let mut st = tx.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+    let exists = st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name == column);
+    if !exists {
+        tx.execute(&format!("ALTER TABLE \"{table}\" ADD COLUMN {column} {definition}"), [])?;
+    }
+    Ok(())
+}
+
+fn install_team_triggers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let in_team = "EXISTS (SELECT 1 FROM team_membership)";
+    let file_trigger = |table: &str, event: &str, when: Option<&str>| {
+        let row = if event == "DELETE" { "OLD" } else { "NEW" };
+        let ev_lower = event.split_whitespace().next().unwrap_or(event).to_ascii_lowercase();
+        let name = format!("team_{table}_{ev_lower}");
+        let cond = match when {
+            Some(w) => format!("{in_team} AND ({w})"),
+            None => in_team.to_owned(),
+        };
+        format!(
+            "CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON {table}
+             WHEN {cond}
+             BEGIN
+                 INSERT INTO team_dirty_file (file_key) SELECT {row}.file_key
+                 WHERE NOT EXISTS (SELECT 1 FROM team_dirty_file WHERE file_key = {row}.file_key);
+             END;"
+        )
+    };
+    let entity_trigger = |table: &str, event: &str, key_expr: String| {
+        let ev_lower = event.split_whitespace().next().unwrap_or(event).to_ascii_lowercase();
+        let name = format!("team_{table}_{ev_lower}");
+        format!(
+            "CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON {table}
+             WHEN {in_team}
+             BEGIN
+                 INSERT INTO team_dirty_entity (field) SELECT {key_expr}
+                 WHERE NOT EXISTS (SELECT 1 FROM team_dirty_entity WHERE field = {key_expr});
+             END;"
+        )
+    };
+
+    let mut stmts = vec![
+        file_trigger("rating", "INSERT", None),
+        file_trigger("rating", "DELETE", None),
+        file_trigger(
+            "rating",
+            "UPDATE",
+            Some("NEW.stars IS NOT OLD.stars OR NEW.is_rejected IS NOT OLD.is_rejected OR NEW.label IS NOT OLD.label"),
+        ),
+    ];
+    for table in ["file_note", "file_edit", "file_bin", "virtual_copy", "edit_snapshot"] {
+        stmts.push(file_trigger(table, "INSERT", None));
+        stmts.push(file_trigger(table, "DELETE", None));
+        stmts.push(file_trigger(table, "UPDATE", None));
+    }
+    stmts.push(file_trigger("album_member", "INSERT", None));
+    stmts.push(file_trigger("album_member", "DELETE", None));
+    stmts.push(file_trigger("file_tag", "INSERT", Some("NEW.source = 1")));
+    stmts.push(file_trigger("file_tag", "DELETE", Some("OLD.source = 1")));
+    stmts.push(file_trigger("file_tag", "UPDATE", Some("NEW.source = 1 OR OLD.source = 1")));
+    stmts.push(file_trigger("log_detection", "INSERT", Some("NEW.origin = 'userPerClip'")));
+    stmts.push(file_trigger("log_detection", "DELETE", Some("OLD.origin = 'userPerClip'")));
+    stmts.push(file_trigger("log_detection", "UPDATE", Some("NEW.origin = 'userPerClip' OR OLD.origin = 'userPerClip'")));
+
+    for (table, prefix) in [("album", "album:"), ("album_group", "group:"), ("smart_album", "smart:"), ("edit_style", "style:")] {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            let row = if event == "DELETE" { "OLD" } else { "NEW" };
+            stmts.push(entity_trigger(table, event, format!("'{prefix}' || {row}.id")));
+        }
+    }
+    for event in ["INSERT", "UPDATE", "DELETE"] {
+        let row = if event == "DELETE" { "OLD" } else { "NEW" };
+        stmts.push(entity_trigger("camera_log_override", event, format!("'cameraLog:' || {row}.camera_model")));
+        stmts.push(entity_trigger("export_folder", event, format!("'x:' || {row}.root_key || ':' || {row}.relative_path")));
+    }
+
+    for sql in stmts {
+        tx.execute_batch(&sql)?;
+    }
+    Ok(())
+}
+
+/// Checks whether `grdb_migrations` exists in `conn`.
+pub(crate) fn has_grdb_migrations(conn: &Connection) -> Result<bool, DbError> {
+    Ok(conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grdb_migrations'", [], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Reads all applied GRDB migration identifiers from `grdb_migrations`.
+pub(crate) fn grdb_applied(conn: &Connection) -> Result<Vec<String>, DbError> {
+    if !has_grdb_migrations(conn)? {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare("SELECT identifier FROM grdb_migrations ORDER BY identifier")?;
+    let rows = st.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+    Ok(rows)
+}
+
+/// Validates a Swift library's `grdb_migrations` identifiers against the floor
+/// (`v13.integer-keys`) and known set.
+pub(crate) fn validate_swift_migrations(applied: &[String]) -> Result<(), DbError> {
+    for id in applied {
+        if id != RUST_CUTOVER_SENTINEL && !KNOWN_SWIFT_MIGRATIONS.contains(&id.as_str()) {
+            return Err(DbError::Newer(id.clone()));
+        }
+    }
+    if !applied.iter().any(|id| id == SWIFT_FLOOR_MIGRATION) {
+        return Err(DbError::SwiftLibraryTooOld);
+    }
+    Ok(())
+}
+
+/// Applies every Rust migration not yet applied, each in its own transaction.
+///
+/// For Swift-era libraries (`grdb_migrations` present without prior Rust
+/// upgrade), call [`crate::upgrade::upgrade_if_needed`] first so the mandatory
+/// `WriteGate` backup and verification run before any write.
 pub fn migrate(conn: &mut Connection) -> Result<Vec<&'static str>, DbError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS mirume_migrations (identifier TEXT PRIMARY KEY NOT NULL, applied_at DOUBLE NOT NULL)",
     )?;
-    let has_grdb: bool = conn
-        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grdb_migrations'", [], |_| Ok(true))
-        .optional()?
-        .unwrap_or(false);
-    if has_grdb {
-        // Milestone 3 upgrades a Swift-era library (with a backup first).
-        return Err(DbError::SwiftLibrary);
-    }
     let applied: Vec<String> = {
         let mut st = conn.prepare("SELECT identifier FROM mirume_migrations")?;
         st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
     };
     if let Some(unknown) = applied.iter().find(|a| !MIGRATIONS.iter().any(|m| m.id == a.as_str())) {
         return Err(DbError::Newer(unknown.clone()));
+    }
+    if has_grdb_migrations(conn)? {
+        let grdb = grdb_applied(conn)?;
+        validate_swift_migrations(&grdb)?;
+        // A Swift library that has not gone through `upgrade_if_needed` (which
+        // records `rust.v1.browse` + `zz.rust-owned` after creating a verified
+        // backup) must not be silently mutated without a backup.
+        if !applied.iter().any(|a| a == "rust.v1.browse") {
+            return Err(DbError::SwiftLibrary);
+        }
     }
     let mut ran = Vec::new();
     for m in MIGRATIONS {

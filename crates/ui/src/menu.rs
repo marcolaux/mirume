@@ -75,6 +75,7 @@ pub fn build(tr: &Tr) -> Result<MenuBar, muda::Error> {
         true,
         &[
             &item(catalog::APP_ABOUT),
+            &item(catalog::APP_CHECK_UPDATES),
             &sep(),
             &item(catalog::APP_SETTINGS),
             &sep(),

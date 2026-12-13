@@ -38,7 +38,8 @@ The detail lives in:
   - `2917c48`: milestone 1 part 3 (`crates/media` thumbnail/preview extraction into `thumbs.sqlite`, `crates/viewer` `Rgba16Float` viewer, CLI/read-only integration)
   - `b70981e`: milestone 1 part 4 (full app integration: persisted `library.sqlite` + `thumbs.sqlite`, `GridLayer`/`ViewerLayer` wiring, rebuilt `Mirume Rust Preview.app`)
   - `1a13565`: milestone 2 part 1+2 (`crates/media` display-only LOG colour math/3D LUTs & surgical `.xmp` sidecars; `crates/raw` sandboxed LibRaw unpack-only worker + 2D-texture GPU RCD/X-Trans/Monochrome demosaic + CPU parity reference)
-  - M2 part 3+4 (this commit): `crates/video` (macOS VideoToolbox/`AVPlayer` zero-copy `CVPixelBuffer`/`IOSurface` -> `wgpu` Metal import, 10-bit PQ/HLG HDR EDR + display-only 3D LOG LUT shader), progressive RAW + video/LOG in `crates/viewer`, `.xmp` sidecar ratings via `WriteGate::write_xmp_sidecar`, `item.rate` / `view.cycle-log` / `video.toggle-play` wired through `session`, `ui`, `app`, `cli`, and `Mirume Rust Preview.app` rebuilt with `turbojpeg` + `libraw` + `mirume-raw-worker`
+  - `b8ca638`: milestone 2 part 3+4 (`crates/video` macOS VideoToolbox/`AVPlayer` zero-copy `CVPixelBuffer`/`IOSurface` -> `wgpu` Metal import, 10-bit PQ/HLG HDR EDR + display-only 3D LOG LUT shader; progressive RAW + video/LOG in `crates/viewer`; `.xmp` sidecar ratings via `WriteGate::write_xmp_sidecar`; `Mirume Rust Preview.app` rebuilt with `turbojpeg` + `libraw` + `mirume-raw-worker`)
+  - M3 (this commit): Swift-era GRDB library in-place upgrade (`v13.integer-keys`..`v22.team`) with mandatory `WriteGate`-validated `VACUUM INTO` backup, `quick_check`/`integrity_check`, table row-count verification, `zz.rust-owned` cutover sentinel, and upgrade log; full `rust.v2.compat` schema preserving ratings, albums/groups/smart albums, edits/virtual copies/snapshots/styles, notes, tags, bin; `.mirume-team` platform-neutral JSON wire format + `WriteGate` team allow-list + two-device sync engine + per-tool edit merge + v2 content hash fallback; Sparkle 2 `objc2` runtime updater bridge + `--release-channel` bundle support + `mirume-cli upgrade` + rebuilt `Mirume Rust Preview.app`
 
   Commit with the CLAUDE.md form `git add <paths> && git commit -m "…" -- <paths>`.
   Nothing is pushed: the first CI run on GitHub needs a push, which the user
@@ -538,6 +539,21 @@ Run commands are in each spike's README.
     tests passing, Clippy clean (`-D warnings`) on default and `turbojpeg,libraw`,
     and full-workspace Windows + Linux `cargo check --all-targets` clean.
 
+## Milestone 3 — Library compatibility (2026-12-13)
+
+- **Swift-era GRDB library in-place upgrade (`crates/db/src/schema.rs`, `crates/db/src/upgrade.rs`, `crates/db/src/lib.rs`, `crates/cli/src/main.rs`):**
+  - Detects Swift `grdb_migrations`, enforces the `v13.integer-keys` floor (`SwiftLibraryTooOld`) and rejects unknown future GRDB migrations (`Newer`), runs pre-upgrade `PRAGMA quick_check`, takes a mandatory `WriteGate`-validated self-contained backup (`VACUUM INTO library-pre-rust-YYYY-MM-DD.sqlite`) verified read-only before any mutation, runs the additive `rust.v2.compat` upgrade in one atomic transaction, inserts `zz.rust-owned` into `grdb_migrations` (cutover guard so older Swift builds refuse with `libraryIsNewer`), runs post-upgrade `PRAGMA integrity_check` + per-table row-count equality check against the backup, and writes `library-rust-upgrade.log`.
+  - Preserves every rating (`rating` table + `COALESCE(r.stars, m.external_rating)` in `grid_rows`), album, album group, album member, smart album, edit (`file_edit` canonical JSON + verbatim opaque Swift `recipe_hash`), virtual copy, edit snapshot, edit style, note, user tag, bin entry, log override, and export folder.
+  - Added `mirume-cli upgrade <library.sqlite>` printing JSON counts and timings only (safe on confidential libraries).
+- **`.mirume-team` shared team journal (`crates/core/src/team.rs`, `crates/fsio/src/hash.rs`, `crates/fsio/src/write.rs`, `crates/db/src/team.rs`, `crates/session/src/team_folder.rs`, `crates/session/src/team_sync.rs`, `crates/session/src/lib.rs`):**
+  - Byte-for-byte wire compatibility with Swift `MirumeCore/Team` and `MirumeTeam/TeamFolder`: UTF-8 JSON with recursively sorted keys and unescaped `/`, Unicode NFC + SFM private-use unmapping (`TeamPath`), fixed-width HLC timestamps (`TeamStamp`/`TeamClock`), `v2:<hex>` partial content hash (`SHA-256(u64_le(size) || head 1 MiB || tail 256 KiB)` via read-only `SourceFs`), `"v": 1` versioning (skipping and counting newer lines), immutable 2000-op segments (`0000000001.jsonl`), advisory review claims (`claims/c-*.json`), editing presence (`editing/<device>.json`), and relative root anchors.
+  - Audited `WriteGate` `.mirume-team` allow-list (`allow_team_folder`, `create_team_dir`, `write_team_file`, `remove_team_claim`) — never modifies source media, never overwrites existing immutable segments, and only allows removing `claims/c-*.json`.
+  - Full DB trigger + publisher + LWW applier + per-tool non-destructive recipe merge + parked-op retry + v2 content-hash rename matching, exposed via `team.create`, `team.join`, `team.add-root`, `team.sync`, `team.status`, and `team.leave` commands.
+- **Sparkle 2 update channel over the Swift app (`crates/app/src/updater.rs`, `crates/ui/src/menu.rs`, `crates/ui/src/chrome.rs`, `crates/ui/locales/{en,de}.ftl`, `scripts/rust/bundle-mac.sh`):**
+  - Runtime `objc2` bridge dynamically loading `Contents/Frameworks/Sparkle.framework` (`SPUStandardUpdaterController`) with zero link-time dependency, sharing the Swift app's `wtf.laux.Mirume` bundle ID, `SUFeedURL`, and `SUPublicEDKey`.
+  - Wired `app.check-updates` into the macOS `Mirume` menu bar and Settings (EN + DE), and extended `scripts/rust/bundle-mac.sh` with `--release-channel` + optional `--sparkle <Sparkle.framework>` embedding and inside-out code signing.
+- **Verified:** **124 workspace tests** (`--locked`), including Swift `v21` & `v13` in-place upgrades with backup verification, two-device `.mirume-team` sync with per-tool merge + Swift segment interop + parked ops + v2 content-hash rename matching, and two new read-only CLI integration tests (`team_sync_writes_only_inside_dot_mirume_team_leaving_sources_untouched`, `cli_upgrade_upgrades_swift_library_and_prints_numbers_only`); Clippy clean (`-D warnings`) on default and `turbojpeg,libraw`; Windows + Linux full-workspace `cargo check --all-targets --locked` clean; `build/Mirume Rust Preview.app` rebuilt.
+
 ## Next steps, in order
 
 ### Waiting on the owner
@@ -551,16 +567,14 @@ Run commands are in each spike's README.
    and Linux (cross-checking Windows/Linux locally stops at bundled SQLite's C
    compiler, so CI is what verifies those builds).
 
-### Ready to build next (M3: library compatibility, or optional M1/M2 verification)
-5. **Optional hardware checks:**
+### Ready to build next (M4: develop, or optional M1/M2/M3 verification)
+5. **Optional hardware / debug-library checks:**
+   - Run `build/target/release/mirume-cli upgrade <copy-of-debug-library.sqlite>` on a copy of the Swift debug library (counts & timings only).
    - Mains-power 120 Hz grid rerun (`crates/grid` vs `spikes/grid` with Low Power Mode off).
    - HDR on glass check with only the built-in XDR display attached (real PQ/HLG clip).
-6. **Start M3 (library compatibility):**
-   - In-place upgrade of Swift-era GRDB libraries (`grdb_migrations`) with a
-     mandatory `WriteGate` backup first, preserving ratings, albums, and edits.
-   - Read and write the `.mirume-team` shared team journal in its existing
-     platform-neutral JSON formats.
-   - Sparkle update channel wiring over the Swift app.
+6. **Start M4 (develop):**
+   - Guided-base + pointwise `develop` edit engine and tiled export (`crates/develop`).
+   - Moments cache with mip-level-1 preview during white-balance drag, Local Laplacian clarity, versioned processing, copy-on-write 256² tiles, and GPU/CPU parity within 1/255.
 
 ### Later / conditional
 8. **Frame pacing under load:** try wgpu 31 with a patched egui-wgpu, and

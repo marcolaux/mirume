@@ -2030,6 +2030,7 @@ dependencies = [
  "mirume-ingest",
  "mirume-media",
  "mirume-session",
+ "rusqlite",
  "serde_json",
  "sha2",
  "tempfile",
@@ -2041,7 +2042,9 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "unicode-normalization",
+ "uuid",
 ]
 
 [[package]]
@@ -2051,7 +2054,10 @@ dependencies = [
  "mirume-core",
  "mirume-fsio",
  "rusqlite",
+ "serde_json",
+ "sha2",
  "tempfile",
+ "unicode-normalization",
  "uuid",
 ]
 
@@ -2064,7 +2070,9 @@ name = "mirume-fsio"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "sha2",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]

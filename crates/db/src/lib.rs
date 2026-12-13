@@ -14,6 +14,11 @@
 //! The schema mirrors the Swift library (see [`schema`]).
 
 pub mod schema;
+pub mod team;
+pub mod upgrade;
+
+pub use team::{TeamApplyReport, TeamMembership, TeamRootMappedBy, TeamRootState};
+pub use upgrade::UpgradeReport;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -34,8 +39,17 @@ pub enum DbError {
     Refused(String),
     /// The library is on a network volume.
     NetworkVolume(PathBuf),
-    /// A Swift-era library: upgrading one is milestone 3.
+    /// A Swift-era library reached `migrate` without running backup/upgrade first.
     SwiftLibrary,
+    /// A Swift-era library predates `v13.integer-keys` and must be opened once
+    /// in the latest Mirume 0.x first.
+    SwiftLibraryTooOld,
+    /// Pre-upgrade `PRAGMA quick_check` reported corruption; file left untouched.
+    Damaged(String),
+    /// Creating or verifying the pre-upgrade backup failed; file left untouched.
+    BackupFailed(String),
+    /// Upgrade committed, but post-upgrade check disagreed (backup preserved).
+    UpgradeCheckFailed { detail: String, backup: PathBuf },
     /// Written by a newer build (an unknown migration is recorded).
     Newer(String),
 }
@@ -46,7 +60,18 @@ impl std::fmt::Display for DbError {
             Self::Sqlite(e) => write!(f, "{e}"),
             Self::Refused(e) => write!(f, "{e}"),
             Self::NetworkVolume(p) => write!(f, "{} is on a network volume; the library must be on a local disk", p.display()),
-            Self::SwiftLibrary => write!(f, "this is a library of the Swift app; opening one comes in a later milestone"),
+            Self::SwiftLibrary => write!(f, "this Swift library must be upgraded with a backup first"),
+            Self::SwiftLibraryTooOld => write!(
+                f,
+                "this Swift library predates v13.integer-keys; open it once in the latest Mirume 0.x first"
+            ),
+            Self::Damaged(d) => write!(f, "library failed integrity check and was left untouched: {d}"),
+            Self::BackupFailed(d) => write!(f, "pre-upgrade backup failed; library was left untouched: {d}"),
+            Self::UpgradeCheckFailed { detail, backup } => write!(
+                f,
+                "upgrade post-check failed ({detail}); original backup preserved at {}",
+                backup.display()
+            ),
             Self::Newer(m) => write!(f, "this library was written by a newer Mirume ({m})"),
         }
     }
@@ -128,8 +153,17 @@ const READERS: usize = 4;
 
 impl Library {
     /// Opens (or creates) the library at `path`. The path must be allowed by
-    /// the write gate and lie on a local volume.
+    /// the write gate and lie on a local volume. Swift-era GRDB libraries
+    /// (`v13.integer-keys` or newer) are backed up through `gate` and upgraded
+    /// in place automatically.
     pub fn open(path: &Path, gate: &WriteGate) -> Result<Self> {
+        let (lib, _report) = Self::open_with_upgrade_report(path, gate)?;
+        Ok(lib)
+    }
+
+    /// Like [`Self::open`], also returning the [`UpgradeReport`] when a
+    /// Swift-era GRDB library was backed up and upgraded in place.
+    pub fn open_with_upgrade_report(path: &Path, gate: &WriteGate) -> Result<(Self, Option<UpgradeReport>)> {
         let checked = gate.check(path).map_err(|e| DbError::Refused(e.to_string()))?;
         let dir = checked.parent().unwrap_or(&checked);
         if let Ok(v) = mirume_fsio::probe(dir)
@@ -143,6 +177,9 @@ impl Library {
             p.push(suffix);
             gate.check(Path::new(&p)).map_err(|e| DbError::Refused(e.to_string()))?;
         }
+        // If this is a Swift-era GRDB library, back it up and upgrade it in
+        // place before opening the normal WAL pool.
+        let report = upgrade::upgrade_if_needed(&checked, gate)?;
         let mut writer = Connection::open(&checked)?;
         configure(&writer, true)?;
         writer.pragma_update(None, "journal_mode", "WAL")?;
@@ -156,7 +193,7 @@ impl Library {
             configure(&r, false)?;
             readers.push(Mutex::new(r));
         }
-        Self::assemble(writer, readers, Some(checked))
+        Ok((Self::assemble(writer, readers, Some(checked))?, report))
     }
 
     /// A library that lives in memory only: headless runs and tests. Reads
@@ -444,19 +481,412 @@ impl Library {
         })
     }
 
-    /// Stores an item's star rating (`None` clears to unrated, `Some(1..=5)` sets stars)
-    /// in `file_metadata.external_rating`.
+    /// Stores an item's star rating (`None` clears to unrated, `Some(1..=5)`
+    /// sets stars) in the `rating` table (matching Swift's `rating` table and
+    /// firing team triggers when in a team).
     pub fn set_rating(&self, file_key: i64, rating: Option<u8>) -> Result<()> {
         let r = rating.map(|v| i64::from(v.min(5)));
         self.write(|tx| {
             let t = now();
             tx.execute(
-                "INSERT INTO file_metadata (file_key, external_rating, source_size, source_modification_date, extracted_at, origin)
-                 SELECT key, ?2, size, modification_date, ?3, 0 FROM file WHERE key = ?1
-                 ON CONFLICT(file_key) DO UPDATE SET external_rating = excluded.external_rating",
+                "INSERT INTO rating (file_key, stars, is_rejected, label, updated_at)
+                 VALUES (?1, ?2, 0, NULL, ?3)
+                 ON CONFLICT(file_key) DO UPDATE SET stars = excluded.stars, updated_at = excluded.updated_at",
                 params![file_key, r, t],
             )?;
             Ok(())
+        })
+    }
+
+    pub fn set_rejected(&self, file_key: i64, rejected: bool) -> Result<()> {
+        self.write(|tx| {
+            let t = now();
+            tx.execute(
+                "INSERT INTO rating (file_key, stars, is_rejected, label, updated_at)
+                 VALUES (?1, NULL, ?2, NULL, ?3)
+                 ON CONFLICT(file_key) DO UPDATE SET is_rejected = excluded.is_rejected, updated_at = excluded.updated_at",
+                params![file_key, rejected, t],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn set_label(&self, file_key: i64, label: Option<&str>) -> Result<()> {
+        self.write(|tx| {
+            let t = now();
+            tx.execute(
+                "INSERT INTO rating (file_key, stars, is_rejected, label, updated_at)
+                 VALUES (?1, NULL, 0, ?2, ?3)
+                 ON CONFLICT(file_key) DO UPDATE SET label = excluded.label, updated_at = excluded.updated_at",
+                params![file_key, label, t],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn rating(&self, file_key: i64) -> Result<Option<RatingRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT file_key, stars, is_rejected, label, updated_at FROM rating WHERE file_key = ?1",
+            )?;
+            Ok(st
+                .query_row([file_key], |r| {
+                    let stars: Option<i64> = r.get(1)?;
+                    Ok(RatingRecord {
+                        file_key: r.get(0)?,
+                        stars: stars.and_then(|v| (0..=5).contains(&v).then_some(v as u8)),
+                        is_rejected: r.get::<_, bool>(2)?,
+                        label: r.get(3)?,
+                        updated_at: r.get(4)?,
+                    })
+                })
+                .optional()?)
+        })
+    }
+
+    pub fn set_content_hash(&self, file_key: i64, algo_version: i32, digest: &[u8]) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE file SET content_hash = ?2, hash_algo_version = ?3 WHERE key = ?1",
+                params![file_key, digest, algo_version],
+            )?;
+            Ok(())
+        })
+    }
+
+    // ---- Albums, groups & smart albums ----
+
+    pub fn album_groups(&self) -> Result<Vec<AlbumGroupRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT key, id, name, parent_key, created_at FROM album_group ORDER BY name COLLATE NOCASE, key",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(AlbumGroupRecord {
+                        key: r.get(0)?,
+                        id: r.get(1)?,
+                        name: r.get(2)?,
+                        parent_key: r.get(3)?,
+                        created_at: r.get(4)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn albums(&self) -> Result<Vec<AlbumRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT a.key, a.id, a.name, a.parent_key, a.created_at,
+                        (SELECT count(*) FROM album_member m WHERE m.album_key = a.key)
+                 FROM album a ORDER BY a.name COLLATE NOCASE, a.key",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(AlbumRecord {
+                        key: r.get(0)?,
+                        id: r.get(1)?,
+                        name: r.get(2)?,
+                        parent_key: r.get(3)?,
+                        created_at: r.get(4)?,
+                        member_count: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn album_members(&self, album_key: i64) -> Result<Vec<i64>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT file_key FROM album_member WHERE album_key = ?1 ORDER BY file_key")?;
+            let rows = st.query_map([album_key], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn create_album(&self, name: &str, parent_key: Option<i64>) -> Result<AlbumRecord> {
+        let id = new_id();
+        let created_at = now();
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO album (id, name, created_at, parent_key) VALUES (?1, ?2, ?3, ?4)",
+                params![id, name, created_at, parent_key],
+            )?;
+            let key = tx.last_insert_rowid();
+            Ok(AlbumRecord { key, id, name: name.to_owned(), parent_key, created_at, member_count: 0 })
+        })
+    }
+
+    pub fn add_to_album(&self, album_key: i64, file_key: i64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO album_member (album_key, file_key) VALUES (?1, ?2)",
+                params![album_key, file_key],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn remove_from_album(&self, album_key: i64, file_key: i64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM album_member WHERE album_key = ?1 AND file_key = ?2",
+                params![album_key, file_key],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn smart_albums(&self) -> Result<Vec<SmartAlbumRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT key, id, name, parent_key, predicate_json, created_at, updated_at
+                 FROM smart_album ORDER BY name COLLATE NOCASE, key",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(SmartAlbumRecord {
+                        key: r.get(0)?,
+                        id: r.get(1)?,
+                        name: r.get(2)?,
+                        parent_key: r.get(3)?,
+                        predicate_json: r.get(4)?,
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    // ---- Edits, virtual copies, snapshots, styles, notes, tags, bin ----
+
+    pub fn file_edit(&self, file_key: i64) -> Result<Option<FileEditRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT file_key, recipe, recipe_hash, updated_at FROM file_edit WHERE file_key = ?1")?;
+            Ok(st
+                .query_row([file_key], |r| {
+                    Ok(FileEditRecord {
+                        file_key: r.get(0)?,
+                        recipe: r.get(1)?,
+                        recipe_hash: r.get(2)?,
+                        updated_at: r.get(3)?,
+                    })
+                })
+                .optional()?)
+        })
+    }
+
+    pub fn set_file_edit(&self, file_key: i64, recipe: &[u8], recipe_hash: &str) -> Result<()> {
+        self.write(|tx| {
+            let t = now();
+            tx.execute(
+                "INSERT INTO file_edit (file_key, recipe, recipe_hash, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(file_key) DO UPDATE SET recipe = excluded.recipe, recipe_hash = excluded.recipe_hash,
+                   updated_at = excluded.updated_at",
+                params![file_key, recipe, recipe_hash, t],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn virtual_copies(&self, file_key: i64) -> Result<Vec<VirtualCopyRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, file_key, number, created_at, stars, is_rejected, label, note,
+                        log_override, log_profile, edit_recipe, edit_recipe_hash, edit_updated_at, binned_at
+                 FROM virtual_copy WHERE file_key = ?1 ORDER BY number",
+            )?;
+            let rows = st
+                .query_map([file_key], |r| {
+                    let stars: Option<i64> = r.get(4)?;
+                    Ok(VirtualCopyRecord {
+                        id: r.get(0)?,
+                        file_key: r.get(1)?,
+                        number: r.get(2)?,
+                        created_at: r.get(3)?,
+                        stars: stars.and_then(|v| (0..=5).contains(&v).then_some(v as u8)),
+                        is_rejected: r.get(5)?,
+                        label: r.get(6)?,
+                        note: r.get(7)?,
+                        log_override: r.get(8)?,
+                        log_profile: r.get(9)?,
+                        edit_recipe: r.get(10)?,
+                        edit_recipe_hash: r.get(11)?,
+                        edit_updated_at: r.get(12)?,
+                        binned_at: r.get(13)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn edit_snapshots(&self, file_key: i64) -> Result<Vec<EditSnapshotRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, file_key, copy_id, name, recipe, created_at
+                 FROM edit_snapshot WHERE file_key = ?1 ORDER BY created_at",
+            )?;
+            let rows = st
+                .query_map([file_key], |r| {
+                    Ok(EditSnapshotRecord {
+                        id: r.get(0)?,
+                        file_key: r.get(1)?,
+                        copy_id: r.get(2)?,
+                        name: r.get(3)?,
+                        recipe: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn edit_styles(&self) -> Result<Vec<EditStyleRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, name, kind, recipe, sort_index, created_at FROM edit_style ORDER BY sort_index, created_at",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(EditStyleRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        kind: r.get(2)?,
+                        recipe: r.get(3)?,
+                        sort_index: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn note(&self, file_key: i64) -> Result<Option<String>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT body FROM file_note WHERE file_key = ?1")?;
+            Ok(st.query_row([file_key], |r| r.get(0)).optional()?)
+        })
+    }
+
+    pub fn set_note(&self, file_key: i64, body: Option<&str>) -> Result<()> {
+        let trimmed = body.map(str::trim).filter(|s| !s.is_empty());
+        self.write(|tx| {
+            match trimmed {
+                Some(text) => {
+                    tx.execute(
+                        "INSERT INTO file_note (file_key, body, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(file_key) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
+                        params![file_key, text, now()],
+                    )?;
+                }
+                None => {
+                    tx.execute("DELETE FROM file_note WHERE file_key = ?1", [file_key])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn user_tags(&self, file_key: i64) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT t.name FROM file_tag ft JOIN tag t ON t.key = ft.tag_key
+                 WHERE ft.file_key = ?1 AND ft.source = 1 ORDER BY t.name COLLATE NOCASE",
+            )?;
+            let rows = st.query_map([file_key], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn set_user_tag(&self, file_key: i64, name: &str, present: bool) -> Result<()> {
+        let trimmed = name.trim();
+        let key = trimmed.to_lowercase();
+        if key.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let t = now();
+            if present {
+                tx.execute(
+                    "INSERT OR IGNORE INTO tag (id, name, name_key, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![new_id(), trimmed, key, t],
+                )?;
+                let tag_key: i64 = tx.query_row("SELECT key FROM tag WHERE name_key = ?1", [&key], |r| r.get(0))?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO file_tag (file_key, tag_key, source, updated_at) VALUES (?1, ?2, 1, ?3)",
+                    params![file_key, tag_key, t],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM file_tag WHERE file_key = ?1 AND source = 1
+                     AND tag_key IN (SELECT key FROM tag WHERE name_key = ?2)",
+                    params![file_key, key],
+                )?;
+                tx.execute("DELETE FROM tag WHERE key NOT IN (SELECT DISTINCT tag_key FROM file_tag)", [])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn is_binned(&self, file_key: i64) -> Result<bool> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT 1 FROM file_bin WHERE file_key = ?1")?;
+            Ok(st.query_row([file_key], |_| Ok(true)).optional()?.unwrap_or(false))
+        })
+    }
+
+    pub fn set_binned(&self, file_key: i64, binned: bool) -> Result<()> {
+        self.write(|tx| {
+            if binned {
+                tx.execute(
+                    "INSERT INTO file_bin (file_key, binned_at) VALUES (?1, ?2)
+                     ON CONFLICT(file_key) DO UPDATE SET binned_at = excluded.binned_at",
+                    params![file_key, now()],
+                )?;
+            } else {
+                tx.execute("DELETE FROM file_bin WHERE file_key = ?1", [file_key])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn compat_counts(&self) -> Result<CompatCounts> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT count(*) FROM rating),
+                        (SELECT count(*) FROM album),
+                        (SELECT count(*) FROM album_member),
+                        (SELECT count(*) FROM file_edit),
+                        (SELECT count(*) FROM virtual_copy),
+                        (SELECT count(*) FROM edit_snapshot),
+                        (SELECT count(*) FROM edit_style),
+                        (SELECT count(*) FROM file_note),
+                        (SELECT count(*) FROM file_tag WHERE source = 1),
+                        (SELECT count(*) FROM file_bin)",
+                [],
+                |r| {
+                    Ok(CompatCounts {
+                        ratings: r.get(0)?,
+                        albums: r.get(1)?,
+                        album_members: r.get(2)?,
+                        file_edits: r.get(3)?,
+                        virtual_copies: r.get(4)?,
+                        edit_snapshots: r.get(5)?,
+                        edit_styles: r.get(6)?,
+                        notes: r.get(7)?,
+                        user_tags: r.get(8)?,
+                        binned: r.get(9)?,
+                    })
+                },
+            )?)
         })
     }
 
@@ -468,9 +898,11 @@ impl Library {
         self.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT f.key, f.root_key, f.relative_path, f.kind, f.size, f.modification_date,
-                        m.capture_date, m.pixel_width, m.pixel_height, m.orientation, m.external_rating
+                        m.capture_date, m.pixel_width, m.pixel_height, m.orientation,
+                        COALESCE(r.stars, m.external_rating)
                  FROM file f INDEXED BY rust_file_on_grid_order
                  LEFT JOIN file_metadata m ON m.file_key = f.key
+                 LEFT JOIN rating r ON r.file_key = f.key
                  WHERE f.missing_since IS NULL
                  ORDER BY f.modification_date, f.filename_lower, f.key",
             )?;
@@ -625,6 +1057,105 @@ pub struct Counts {
     pub present: i64,
     pub missing: i64,
     pub with_metadata: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompatCounts {
+    pub ratings: i64,
+    pub albums: i64,
+    pub album_members: i64,
+    pub file_edits: i64,
+    pub virtual_copies: i64,
+    pub edit_snapshots: i64,
+    pub edit_styles: i64,
+    pub notes: i64,
+    pub user_tags: i64,
+    pub binned: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RatingRecord {
+    pub file_key: i64,
+    pub stars: Option<u8>,
+    pub is_rejected: bool,
+    pub label: Option<String>,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlbumGroupRecord {
+    pub key: i64,
+    pub id: String,
+    pub name: String,
+    pub parent_key: Option<i64>,
+    pub created_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlbumRecord {
+    pub key: i64,
+    pub id: String,
+    pub name: String,
+    pub parent_key: Option<i64>,
+    pub created_at: f64,
+    pub member_count: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmartAlbumRecord {
+    pub key: i64,
+    pub id: String,
+    pub name: String,
+    pub parent_key: Option<i64>,
+    pub predicate_json: String,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileEditRecord {
+    pub file_key: i64,
+    pub recipe: Vec<u8>,
+    pub recipe_hash: String,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VirtualCopyRecord {
+    pub id: String,
+    pub file_key: i64,
+    pub number: i64,
+    pub created_at: f64,
+    pub stars: Option<u8>,
+    pub is_rejected: bool,
+    pub label: Option<String>,
+    pub note: Option<String>,
+    pub log_override: bool,
+    pub log_profile: Option<String>,
+    pub edit_recipe: Option<Vec<u8>>,
+    pub edit_recipe_hash: Option<String>,
+    pub edit_updated_at: Option<f64>,
+    pub binned_at: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditSnapshotRecord {
+    pub id: String,
+    pub file_key: i64,
+    pub copy_id: Option<String>,
+    pub name: String,
+    pub recipe: Option<Vec<u8>>,
+    pub created_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditStyleRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub recipe: Vec<u8>,
+    pub sort_index: i64,
+    pub created_at: f64,
 }
 
 #[cfg(test)]
