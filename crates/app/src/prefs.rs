@@ -152,6 +152,10 @@ impl UiPrefs {
             SidebarScope::Album(k) => ("album", k.to_string()),
             SidebarScope::SmartAlbum(k) => ("smart_album", k.to_string()),
             SidebarScope::Folder { root_key, rel_prefix } => ("folder", format!("{root_key}:{rel_prefix}")),
+            SidebarScope::CameraCard(p) => ("camera_card", p.to_string_lossy().into_owned()),
+            SidebarScope::ImmichAll => ("immich_all", String::new()),
+            SidebarScope::ImmichAlbum(id) => ("immich_album", id.clone()),
+            SidebarScope::ImmichBin => ("immich_bin", String::new()),
         };
         Self {
             sidebar_open: ui.sidebar,
@@ -211,6 +215,7 @@ impl UiPrefs {
                 SurroundBg::Black => "black",
                 SurroundBg::Dark => "dark",
                 SurroundBg::MidGrey => "mid_grey",
+                SurroundBg::LightGrey => "light_grey",
                 SurroundBg::White => "white",
             }
             .into(),
@@ -260,9 +265,11 @@ impl UiPrefs {
             default_surround_bg: match self.default_surround_bg.as_str() {
                 "black" => SurroundBg::Black,
                 "mid_grey" => SurroundBg::MidGrey,
+                "light_grey" => SurroundBg::LightGrey,
                 "white" => SurroundBg::White,
                 _ => SurroundBg::Dark,
             },
+            ..Settings::default()
         }
     }
 }

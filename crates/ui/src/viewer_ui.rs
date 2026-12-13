@@ -1589,7 +1589,7 @@ fn paint_compare_pill(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output)
     let current = match f.compare {
         CompareChoice::Off => CmpSeg::Off,
         CompareChoice::Before => CmpSeg::Before,
-        CompareChoice::Split(_) => CmpSeg::Split,
+        CompareChoice::Split(_) | CompareChoice::SideBySide => CmpSeg::Split,
     };
 
     let labels = [
@@ -1682,10 +1682,11 @@ fn paint_surround_bg_button(ui: &mut Ui, p: &Palette, bg: SurroundBg, tooltip: &
             ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover.gamma_multiply(hover_t));
         }
         let swatch = match bg {
-            SurroundBg::Black => Color32::from_rgb(0x06, 0x06, 0x07),
-            SurroundBg::Dark => Color32::from_rgb(0x1b, 0x1b, 0x1e),
-            SurroundBg::MidGrey => Color32::from_rgb(0x7d, 0x7d, 0x82),
-            SurroundBg::White => Color32::from_rgb(0xf4, 0xf4, 0xf6),
+            SurroundBg::Black => Color32::from_rgb(0x00, 0x00, 0x00),
+            SurroundBg::Dark => Color32::from_rgb(0x33, 0x33, 0x33),
+            SurroundBg::MidGrey => Color32::from_rgb(0x80, 0x80, 0x80),
+            SurroundBg::LightGrey => Color32::from_rgb(0xcc, 0xcc, 0xcc),
+            SurroundBg::White => Color32::from_rgb(0xff, 0xff, 0xff),
         };
         let center = rect.center();
         ui.painter().circle_filled(center, 5.5, swatch);
@@ -1727,21 +1728,17 @@ fn paint_zoom_badge(ui: &mut Ui, p: &Palette, label: &str, zoomed: bool, tooltip
 }
 
 fn next_surround_bg(bg: SurroundBg) -> SurroundBg {
-    match bg {
-        SurroundBg::Dark => SurroundBg::Black,
-        SurroundBg::Black => SurroundBg::MidGrey,
-        SurroundBg::MidGrey => SurroundBg::White,
-        SurroundBg::White => SurroundBg::Dark,
-    }
+    bg.next()
 }
 
 fn surround_bg_label(f: &Frame<'_>, bg: SurroundBg) -> String {
-    f.tr.t(match bg {
-        SurroundBg::Black => "viewer-bg-black",
-        SurroundBg::Dark => "viewer-bg-dark",
-        SurroundBg::MidGrey => "viewer-bg-grey",
-        SurroundBg::White => "viewer-bg-white",
-    })
+    match bg {
+        SurroundBg::Black => f.tr.t("viewer-bg-black"),
+        SurroundBg::Dark => f.tr.t("viewer-bg-dark"),
+        SurroundBg::MidGrey => f.tr.t("viewer-bg-grey"),
+        SurroundBg::LightGrey => "Light Grey".to_owned(),
+        SurroundBg::White => f.tr.t("viewer-bg-white"),
+    }
 }
 
 // ---- Compare Split Overlay, Photo Gestures & Floating Top StatusStrip ------
@@ -2205,7 +2202,7 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &mut 
         } else if input.consume_key(Modifiers::NONE, Key::Backslash) {
             let next = match f.compare {
                 CompareChoice::Off => CompareChoice::Before,
-                CompareChoice::Before | CompareChoice::Split(_) => CompareChoice::Off,
+                CompareChoice::Before | CompareChoice::Split(_) | CompareChoice::SideBySide => CompareChoice::Off,
             };
             out.actions.push(Action::SetCompare(next));
         }

@@ -12,9 +12,14 @@ mirume-core.workspace = true
 mirume-develop.workspace = true
 mirume-fsio.workspace = true
 mirume-db.workspace = true
+mirume-immich.workspace = true
 mirume-ingest.workspace = true
 mirume-media.workspace = true
+mirume-ml.workspace = true
+mirume-raw.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

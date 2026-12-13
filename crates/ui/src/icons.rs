@@ -62,6 +62,21 @@ pub enum Icon {
     Palette,
     Wrench,
     Focus,
+    Crop,
+    Keystone,
+    Brush,
+    Heal,
+    Eyedropper,
+    Person,
+    Link,
+    Cloud,
+    Eject,
+    Warning,
+    StepBack,
+    StepForward,
+    SplitVertical,
+    Activity,
+    Film,
 }
 
 impl Icon {
@@ -117,6 +132,21 @@ impl Icon {
         Icon::Palette,
         Icon::Wrench,
         Icon::Focus,
+        Icon::Crop,
+        Icon::Keystone,
+        Icon::Brush,
+        Icon::Heal,
+        Icon::Eyedropper,
+        Icon::Person,
+        Icon::Link,
+        Icon::Cloud,
+        Icon::Eject,
+        Icon::Warning,
+        Icon::StepBack,
+        Icon::StepForward,
+        Icon::SplitVertical,
+        Icon::Activity,
+        Icon::Film,
     ];
 }
 
@@ -181,6 +211,21 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Palette => paint_palette(&c),
         Icon::Wrench => paint_wrench(&c),
         Icon::Focus => paint_focus(&c),
+        Icon::Crop => paint_crop(&c),
+        Icon::Keystone => paint_keystone(&c),
+        Icon::Brush => paint_brush(&c),
+        Icon::Heal => paint_heal(&c),
+        Icon::Eyedropper => paint_eyedropper(&c),
+        Icon::Person => paint_person(&c),
+        Icon::Link => paint_link(&c),
+        Icon::Cloud => paint_cloud(&c),
+        Icon::Eject => paint_eject(&c),
+        Icon::Warning => paint_warning(&c),
+        Icon::StepBack => paint_step_back(&c),
+        Icon::StepForward => paint_step_forward(&c),
+        Icon::SplitVertical => paint_split_vertical(&c),
+        Icon::Activity => paint_activity(&c),
+        Icon::Film => paint_film(&c),
     }
 }
 
@@ -653,6 +698,92 @@ fn paint_focus(c: &Canvas<'_>) {
     c.circle_fill(0.50, 0.50, 0.06);
 }
 
+fn paint_crop(c: &Canvas<'_>) {
+    c.polyline(&[(0.28, 0.12), (0.28, 0.72), (0.88, 0.72)]);
+    c.polyline(&[(0.12, 0.28), (0.72, 0.28), (0.72, 0.88)]);
+}
+
+fn paint_keystone(c: &Canvas<'_>) {
+    c.closed_poly(&[(0.26, 0.18), (0.74, 0.18), (0.86, 0.82), (0.14, 0.82)]);
+    c.thin_line(0.50, 0.18, 0.50, 0.82);
+}
+
+fn paint_brush(c: &Canvas<'_>) {
+    c.line(0.78, 0.16, 0.44, 0.50);
+    c.closed_poly(&[(0.40, 0.48), (0.52, 0.60), (0.34, 0.82), (0.16, 0.84), (0.22, 0.66)]);
+}
+
+fn paint_heal(c: &Canvas<'_>) {
+    c.closed_poly(&[(0.34, 0.16), (0.84, 0.66), (0.66, 0.84), (0.16, 0.34)]);
+    c.circle_fill(0.45, 0.45, 0.04);
+    c.circle_fill(0.55, 0.55, 0.04);
+}
+
+fn paint_eyedropper(c: &Canvas<'_>) {
+    c.line(0.62, 0.22, 0.78, 0.38);
+    c.polyline(&[(0.72, 0.32), (0.32, 0.72), (0.18, 0.82), (0.28, 0.68), (0.68, 0.28)]);
+    c.line(0.54, 0.30, 0.70, 0.46);
+}
+
+fn paint_person(c: &Canvas<'_>) {
+    c.circle_stroke(0.50, 0.31, 0.14);
+    c.arc(0.50, 0.86, 0.30, 1.08 * PI, 1.92 * PI, 14);
+}
+
+fn paint_link(c: &Canvas<'_>) {
+    c.arc(0.36, 0.50, 0.16, 0.5 * PI, 1.5 * PI, 12);
+    c.line(0.36, 0.34, 0.46, 0.34);
+    c.line(0.36, 0.66, 0.46, 0.66);
+    c.arc(0.64, 0.50, 0.16, -0.5 * PI, 0.5 * PI, 12);
+    c.line(0.54, 0.34, 0.64, 0.34);
+    c.line(0.54, 0.66, 0.64, 0.66);
+    c.line(0.38, 0.50, 0.62, 0.50);
+}
+
+fn paint_cloud(c: &Canvas<'_>) {
+    c.arc(0.34, 0.58, 0.15, 0.5 * PI, 1.65 * PI, 12);
+    c.arc(0.52, 0.44, 0.19, 1.05 * PI, 1.95 * PI, 12);
+    c.arc(0.70, 0.58, 0.14, 1.45 * PI, 2.5 * PI, 12);
+    c.line(0.34, 0.72, 0.70, 0.72);
+}
+
+fn paint_eject(c: &Canvas<'_>) {
+    c.closed_poly(&[(0.50, 0.20), (0.80, 0.56), (0.20, 0.56)]);
+    c.line(0.20, 0.74, 0.80, 0.74);
+}
+
+fn paint_warning(c: &Canvas<'_>) {
+    c.closed_poly(&[(0.50, 0.16), (0.86, 0.80), (0.14, 0.80)]);
+    c.line(0.50, 0.40, 0.50, 0.60);
+    c.circle_fill(0.50, 0.71, 0.04);
+}
+
+fn paint_step_back(c: &Canvas<'_>) {
+    c.line(0.24, 0.24, 0.24, 0.76);
+    c.closed_poly(&[(0.76, 0.24), (0.36, 0.50), (0.76, 0.76)]);
+}
+
+fn paint_step_forward(c: &Canvas<'_>) {
+    c.line(0.76, 0.24, 0.76, 0.76);
+    c.closed_poly(&[(0.24, 0.24), (0.64, 0.50), (0.24, 0.76)]);
+}
+
+fn paint_split_vertical(c: &Canvas<'_>) {
+    c.rounded_rect_stroke(0.14, 0.18, 0.86, 0.82, 0.10);
+    c.line(0.14, 0.50, 0.86, 0.50);
+}
+
+fn paint_activity(c: &Canvas<'_>) {
+    c.polyline(&[(0.12, 0.52), (0.30, 0.52), (0.42, 0.22), (0.58, 0.78), (0.70, 0.52), (0.88, 0.52)]);
+}
+
+fn paint_film(c: &Canvas<'_>) {
+    c.rounded_rect_stroke(0.16, 0.18, 0.84, 0.82, 0.08);
+    c.thin_line(0.32, 0.18, 0.32, 0.82);
+    c.thin_line(0.68, 0.18, 0.68, 0.82);
+    c.thin_line(0.16, 0.50, 0.84, 0.50);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,6 +800,6 @@ mod tests {
             }
         });
         out.textures_delta.clear();
-        assert_eq!(Icon::ALL.len(), 50);
+        assert_eq!(Icon::ALL.len(), 65);
     }
 }

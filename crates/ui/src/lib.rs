@@ -5,17 +5,21 @@
 //! layer goes ([`chrome::Output::content`]).
 
 pub mod chrome;
+pub mod dialogs;
 pub mod grid_ui;
 pub mod i18n;
 pub mod icons;
 pub mod inspector;
+pub mod inspector_tabs;
 #[cfg(target_os = "macos")]
 pub mod menu;
+pub mod overlays;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod state;
 pub mod theme;
 pub mod viewer_ui;
 pub mod widgets;
+pub mod workspace_ui;
 
 pub use egui;

@@ -317,6 +317,12 @@ impl WorkspaceTab {
                 .find(|a| a.key == *key)
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| tr.t("sidebar-albums")),
+            SidebarScope::CameraCard(p) => p
+                .file_name()
+                .map_or_else(|| "Card".to_owned(), |n| n.to_string_lossy().into_owned()),
+            SidebarScope::ImmichAll => "Immich".to_owned(),
+            SidebarScope::ImmichAlbum(id) => id.clone(),
+            SidebarScope::ImmichBin => "Immich Bin".to_owned(),
         }
     }
 
@@ -368,6 +374,8 @@ pub fn filter_and_sort_items(
                 SidebarScope::Album(_) => !it.is_binned && album_set.is_some_and(|s| s.contains(&it.key)),
                 SidebarScope::Camera(cam) => !it.is_binned && item_camera_label(it).as_deref() == Some(cam.as_str()),
                 SidebarScope::UnknownCamera => !it.is_binned && item_camera_label(it).is_none(),
+                SidebarScope::CameraCard(_) | SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) => !it.is_binned,
+                SidebarScope::ImmichBin => it.is_binned,
             };
             if !in_scope {
                 return false;
@@ -505,6 +513,7 @@ pub fn to_viewer_compare(choice: CompareChoice) -> CompareMode {
         CompareChoice::Off => CompareMode::Off,
         CompareChoice::Before => CompareMode::Before,
         CompareChoice::Split(p) => CompareMode::Split { position: p }.clamped(),
+        CompareChoice::SideBySide => CompareMode::SideBySide,
     }
 }
 
@@ -513,6 +522,7 @@ pub fn to_viewer_bg(bg: SurroundBg) -> ViewerBackground {
         SurroundBg::Black => ViewerBackground::Black,
         SurroundBg::Dark => ViewerBackground::Dark,
         SurroundBg::MidGrey => ViewerBackground::MidGrey,
+        SurroundBg::LightGrey => ViewerBackground::LightGrey,
         SurroundBg::White => ViewerBackground::White,
     }
 }

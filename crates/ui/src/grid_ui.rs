@@ -1707,6 +1707,12 @@ fn scope_chip_label(f: &Frame<'_>) -> String {
         SidebarScope::UnknownCamera => f.tr.t("sidebar-unknown-camera"),
         SidebarScope::MissingFiles => f.tr.t("sidebar-missing"),
         SidebarScope::Bin => f.tr.t("sidebar-bin"),
+        SidebarScope::CameraCard(p) => p
+            .file_name()
+            .map_or_else(|| "Card".to_owned(), |n| n.to_string_lossy().into_owned()),
+        SidebarScope::ImmichAll => "Immich".to_owned(),
+        SidebarScope::ImmichAlbum(id) => id.clone(),
+        SidebarScope::ImmichBin => "Immich Bin".to_owned(),
     }
 }
 

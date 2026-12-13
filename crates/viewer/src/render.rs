@@ -555,7 +555,7 @@ impl ViewerRenderer {
                     }
                 }
             }
-            if !self.develop_active || matches!(self.compare, CompareMode::Split { .. }) {
+            if !self.develop_active || matches!(self.compare, CompareMode::Split { .. } | CompareMode::SideBySide) {
                 self.write_uniforms(rect, vp_w, vp_h, 2.0, orient, bg);
             }
             (true, is_full, Some((dw, dh)))
@@ -645,6 +645,18 @@ impl ViewerRenderer {
                     pass.set_bind_group(0, &self.bg_bind, &[]);
                     pass.draw(0..3, 0..1);
 
+                    if img_sc.2 > 0 && img_sc.3 > 0 {
+                        pass.set_scissor_rect(img_sc.0, img_sc.1, img_sc.2, img_sc.3);
+                        eng.draw_view(pass, self.surface_format);
+                        pass.set_scissor_rect(vp.0, vp.1, vp.2, vp.3);
+                    }
+                    return;
+                }
+                CompareMode::SideBySide => {
+                    // Wave 3-A upgrades SideBySide to dual synchronized sub-viewports.
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &self.bg_bind, &[]);
+                    pass.draw(0..3, 0..1);
                     if img_sc.2 > 0 && img_sc.3 > 0 {
                         pass.set_scissor_rect(img_sc.0, img_sc.1, img_sc.2, img_sc.3);
                         eng.draw_view(pass, self.surface_format);

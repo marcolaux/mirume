@@ -21,6 +21,7 @@
 //! a half-drawn texture.
 
 mod compose;
+pub mod liquid_glass;
 pub mod stats;
 pub mod test_pattern;
 

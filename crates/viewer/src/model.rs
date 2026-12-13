@@ -29,6 +29,9 @@ pub enum CompareMode {
     /// Vertical split screen: left = untouched Before, right = live After.
     /// `position` is a fraction of viewport width clamped to `0.05..=0.95`.
     Split { position: f32 },
+    /// Two side-by-side panes inside the viewer viewport: left = untouched Before,
+    /// right = live After, sharing synchronized zoom and pan.
+    SideBySide,
 }
 
 impl CompareMode {
@@ -54,18 +57,25 @@ pub enum ViewerBackground {
     #[default]
     Dark,
     MidGrey,
+    LightGrey,
     White,
 }
 
 impl ViewerBackground {
-    /// Scene-linear RGBA colour matching this surround preset.
+    /// Scene-linear RGBA colour matching this surround preset (`alpha = 1.0` strictly opaque).
     pub const fn linear_rgba(self) -> [f32; 4] {
         match self {
             Self::Black => [0.0, 0.0, 0.0, 1.0],
             Self::Dark => [0.008, 0.008, 0.009, 1.0],
             Self::MidGrey => [0.18, 0.18, 0.18, 1.0],
+            Self::LightGrey => [0.6038, 0.6038, 0.6038, 1.0],
             Self::White => [0.85, 0.85, 0.85, 1.0],
         }
+    }
+
+    /// True on mid/light/white surrounds so floating glass switches to dark-on-light frost.
+    pub const fn is_light(self) -> bool {
+        matches!(self, Self::MidGrey | Self::LightGrey | Self::White)
     }
 }
 
@@ -341,7 +351,7 @@ impl ViewerModel {
     pub fn toggle_compare(&mut self) {
         self.compare = match self.compare {
             CompareMode::Off => CompareMode::Before,
-            CompareMode::Before | CompareMode::Split { .. } => CompareMode::Off,
+            CompareMode::Before | CompareMode::Split { .. } | CompareMode::SideBySide => CompareMode::Off,
         };
         self.dirty = true;
     }

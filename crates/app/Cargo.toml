@@ -10,7 +10,7 @@ license.workspace = true
 [features]
 default = []
 turbojpeg = ["mirume-grid/turbojpeg", "mirume-media/turbojpeg", "mirume-viewer/turbojpeg"]
-libraw = ["mirume-viewer/libraw"]
+libraw = ["mirume-viewer/libraw", "mirume-develop/libraw"]
 
 [[bin]]
 name = "mirume"
@@ -23,7 +23,10 @@ mirume-develop.workspace = true
 mirume-fsio.workspace = true
 mirume-gpu.workspace = true
 mirume-grid.workspace = true
+mirume-immich.workspace = true
 mirume-media.workspace = true
+mirume-ml.workspace = true
+mirume-raw.workspace = true
 mirume-session.workspace = true
 mirume-ui.workspace = true
 mirume-video.workspace = true
@@ -34,6 +37,7 @@ egui-wgpu.workspace = true
 winit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 rfd = "0.18"
 
 [target.'cfg(unix)'.dependencies]
@@ -41,9 +45,12 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda.workspace = true
+block2.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
 objc2-app-kit.workspace = true
+objc2-avf-audio.workspace = true
+objc2-quartz-core.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

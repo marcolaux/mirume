@@ -16,7 +16,10 @@ turbojpeg = ["dep:turbojpeg"]
 
 [dependencies]
 mirume-core.workspace = true
+mirume-develop.workspace = true
+mirume-fsio.workspace = true
 mirume-gpu.workspace = true
+mirume-media.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 # The thumbnail cache file is read only; the `links = "sqlite3"` rule means

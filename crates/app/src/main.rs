@@ -2470,6 +2470,7 @@ impl App {
                 Action::TeamLeave => {
                     self.spawn_session_job(vec![(catalog::TEAM_LEAVE, vec![])]);
                 }
+                _ => {}
             }
         }
     }
@@ -2749,7 +2750,8 @@ impl App {
                     catalog::VIEW_TOGGLE_FILMSTRIP => win.ui.filmstrip_pinned = !win.ui.filmstrip_pinned,
                     catalog::VIEW_TOGGLE_COMPARE => {
                         let next = match win.compare {
-                            CompareChoice::Off => CompareChoice::Split(0.5),
+                            CompareChoice::Off => CompareChoice::SideBySide,
+                            CompareChoice::SideBySide => CompareChoice::Split(0.5),
                             CompareChoice::Split(_) => CompareChoice::Before,
                             CompareChoice::Before => CompareChoice::Off,
                         };

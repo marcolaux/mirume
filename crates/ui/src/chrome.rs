@@ -22,13 +22,7 @@ use crate::theme::{Palette, semibold};
 use crate::viewer_ui;
 use crate::widgets;
 
-pub use crate::state::{
-    Action, AlbumEntry, AlbumGroupEntry, CompareChoice, CopyEntry, CurveChannel, DayBand, EditMode, EditTab,
-    ExportFormatChoice, ExportResizeChoice, ExportSheetState, FilmstripEdge, FolderNode, Frame, GridFilter,
-    GridHeader, GridKey, InspectorFace, KindFilter, Output, PasteEditsState, RatingFilter, RootEntry, Settings,
-    SettingsTab, SidebarData, SidebarScope, SmartAlbumEntry, SnapshotEntry, SortMode, StyleEntry, SurroundBg,
-    TabHeader, TabKind, TeamStatusUi, VisibleTile, WindowUi,
-};
+pub use crate::state::*;
 
 pub const TOOLBAR_HEIGHT: f32 = grid_ui::GRID_HEADER_HEIGHT;
 pub const STATUS_HEIGHT: f32 = 24.0;
@@ -506,6 +500,7 @@ fn settings_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &
 
             match st.settings_tab {
                 SettingsTab::General => settings_general_tab(ui, p, &mut s, f, out),
+                SettingsTab::Immich => {}
                 SettingsTab::Team => settings_team_tab(ui, p, st, f, out),
             }
         });
@@ -552,10 +547,11 @@ fn settings_general_tab(ui: &mut Ui, p: &Palette, s: &mut Settings, f: &Frame<'_
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let choices = [
-                (SurroundBg::Black, Color32::from_rgb(0x06, 0x06, 0x07), f.tr.t("viewer-bg-black")),
-                (SurroundBg::Dark, Color32::from_rgb(0x1b, 0x1b, 0x1e), f.tr.t("viewer-bg-dark")),
-                (SurroundBg::MidGrey, Color32::from_rgb(0x7d, 0x7d, 0x82), f.tr.t("viewer-bg-grey")),
-                (SurroundBg::White, Color32::from_rgb(0xf4, 0xf4, 0xf6), f.tr.t("viewer-bg-white")),
+                (SurroundBg::Black, Color32::from_rgb(0x00, 0x00, 0x00), f.tr.t("viewer-bg-black")),
+                (SurroundBg::Dark, Color32::from_rgb(0x33, 0x33, 0x33), f.tr.t("viewer-bg-dark")),
+                (SurroundBg::MidGrey, Color32::from_rgb(0x80, 0x80, 0x80), f.tr.t("viewer-bg-grey")),
+                (SurroundBg::LightGrey, Color32::from_rgb(0xcc, 0xcc, 0xcc), "Light Grey".to_owned()),
+                (SurroundBg::White, Color32::from_rgb(0xff, 0xff, 0xff), f.tr.t("viewer-bg-white")),
             ];
             for (bg, swatch, tip) in choices {
                 let selected = s.default_surround_bg == bg;

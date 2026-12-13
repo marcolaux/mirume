@@ -2415,6 +2415,7 @@ dependencies = [
 name = "mirume-app"
 version = "0.0.0"
 dependencies = [
+ "block2 0.6.2",
  "egui",
  "egui-wgpu",
  "egui-winit",
@@ -2425,7 +2426,10 @@ dependencies = [
  "mirume-fsio",
  "mirume-gpu",
  "mirume-grid",
+ "mirume-immich",
  "mirume-media",
+ "mirume-ml",
+ "mirume-raw",
  "mirume-session",
  "mirume-ui",
  "mirume-video",
@@ -2433,11 +2437,14 @@ dependencies = [
  "muda",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-avf-audio",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "rfd",
  "serde",
  "serde_json",
  "tempfile",
+ "uuid",
  "winit",
 ]
 
@@ -2539,6 +2546,7 @@ name = "mirume-gpu"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "half",
  "libc",
  "naga",
  "pollster 0.4.0",
@@ -2552,7 +2560,10 @@ dependencies = [
  "bytemuck",
  "fast_image_resize",
  "mirume-core",
+ "mirume-develop",
+ "mirume-fsio",
  "mirume-gpu",
+ "mirume-media",
  "naga",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2667,10 +2678,15 @@ dependencies = [
  "mirume-db",
  "mirume-develop",
  "mirume-fsio",
+ "mirume-immich",
  "mirume-ingest",
  "mirume-media",
+ "mirume-ml",
+ "mirume-raw",
+ "serde",
  "serde_json",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -2681,8 +2697,14 @@ dependencies = [
  "fluent-bundle",
  "mirume-core",
  "mirume-develop",
+ "mirume-gpu",
+ "mirume-immich",
+ "mirume-media",
+ "mirume-ml",
  "mirume-session",
  "muda",
+ "serde",
+ "serde_json",
  "sys-locale",
  "unic-langid",
 ]
@@ -3014,6 +3036,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-audio-toolbox"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6948501a91121d6399b79abaa33a8aa4ea7857fe019f341b8c23ad6e81b79b08"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-av-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3042,7 +3076,11 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13a380031deed8e99db00065c45937da434ca987c034e13b87e4441f9e4090be"
 dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
  "objc2 0.6.5",
+ "objc2-audio-toolbox",
+ "objc2-core-audio-types",
  "objc2-foundation 0.3.2",
 ]
 

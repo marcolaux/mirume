@@ -3361,6 +3361,7 @@ fn show_adv_adjust_tab(
 fn curve_channel_color(ch: CurveChannel) -> Color32 {
     match ch {
         CurveChannel::Rgb => Color32::from_rgb(0xf2, 0xf2, 0xf6),
+        CurveChannel::Luma => Color32::from_rgb(0xd8, 0xd8, 0xe0),
         CurveChannel::Red => Color32::from_rgb(0xff, 0x5c, 0x52),
         CurveChannel::Green => Color32::from_rgb(0x4c, 0xd9, 0x7b),
         CurveChannel::Blue => Color32::from_rgb(0x52, 0xa2, 0xff),

@@ -10,9 +10,15 @@ license.workspace = true
 [dependencies]
 mirume-core.workspace = true
 mirume-develop.workspace = true
+mirume-gpu.workspace = true
+mirume-immich.workspace = true
+mirume-media.workspace = true
+mirume-ml.workspace = true
 mirume-session.workspace = true
 egui.workspace = true
 fluent-bundle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 unic-langid.workspace = true
 sys-locale.workspace = true
 
