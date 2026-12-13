@@ -7,6 +7,7 @@
 // our own GPU (wgpu) + CPU reference pipeline.
 
 #include <libraw/libraw.h>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -120,7 +121,11 @@ LrUnpackResult lr_unpack_buffer(const uint8_t *buf, size_t len) {
     r.width = sz.width > 0 ? sz.width : sz.raw_width;
     r.height = sz.height > 0 ? sz.height : sz.raw_height;
     r.orientation = flip_to_exif(sz.flip);
-    r.baseline_exposure = col.dng_levels.baseline_exposure;
+    // LibRaw initializes `dng_levels.baseline_exposure` to -999.0f for every
+    // non-DNG RAW (RW2, ARW, CR2, CR3, NEF, RAF, ORF, PEF). Passing -999 EV
+    // into exp2() yields 0.0 (solid black!), so treat out-of-range sentinels as 0.
+    float raw_be = col.dng_levels.baseline_exposure;
+    r.baseline_exposure = (std::isfinite(raw_be) && raw_be > -20.0f && raw_be < 20.0f) ? raw_be : 0.0f;
 
     std::strncpy(r.make, id.make, sizeof r.make - 1);
     std::strncpy(r.model, id.model, sizeof r.model - 1);

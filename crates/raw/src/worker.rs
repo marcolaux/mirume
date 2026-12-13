@@ -544,7 +544,9 @@ mod libraw_ffi {
             white_level: r.white_level,
             as_shot_wb,
             cam_to_srgb,
-            baseline_exposure_ev: if r.baseline_exposure.is_finite() {
+            baseline_exposure_ev: if r.baseline_exposure.is_finite()
+                && (-20.0..=20.0).contains(&r.baseline_exposure)
+            {
                 r.baseline_exposure
             } else {
                 0.0
@@ -1122,6 +1124,11 @@ mod tests {
         assert_eq!(decoded.pixels, orig.pixels);
         assert!((decoded.meta.as_shot_wb[0] - 2.1).abs() < 1e-2);
         assert!((decoded.meta.as_shot_wb[2] - 1.6).abs() < 1e-2);
+        assert!(
+            (-20.0..=20.0).contains(&decoded.meta.baseline_exposure_ev),
+            "baseline_exposure_ev must never leak LibRaw's -999 sentinel: {}",
+            decoded.meta.baseline_exposure_ev
+        );
         eprintln!("LibRaw {ver} unpacked synthetic DNG directly (no dcraw_process)");
     }
 }

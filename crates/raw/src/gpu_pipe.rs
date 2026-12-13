@@ -47,7 +47,12 @@ fn build_uniforms(meta: &RawMeta, params: &RawRenderParams) -> GpuParams {
         HighlightMode::Clip => 0u32,
         HighlightMode::NeutralReconstruct => 1u32,
     };
-    let gain = (meta.baseline_exposure_ev + params.exposure_ev).exp2();
+    let base_ev = if meta.baseline_exposure_ev.is_finite() && (-20.0..=20.0).contains(&meta.baseline_exposure_ev) {
+        meta.baseline_exposure_ev
+    } else {
+        0.0
+    };
+    let gain = (base_ev + params.exposure_ev).exp2();
     let m = meta.cam_to_srgb;
     GpuParams {
         dims: [meta.width, meta.height, out_w, out_h],

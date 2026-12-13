@@ -76,7 +76,12 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
 
     let (out_w, out_h) = meta.output_size();
     let (ax, ay) = meta.active_origin();
-    let gain = (meta.baseline_exposure_ev + params.exposure_ev).exp2();
+    let base_ev = if meta.baseline_exposure_ev.is_finite() && (-20.0..=20.0).contains(&meta.baseline_exposure_ev) {
+        meta.baseline_exposure_ev
+    } else {
+        0.0
+    };
+    let gain = (base_ev + params.exposure_ev).exp2();
     let m = meta.cam_to_srgb;
     let ceil = params.wb[0].min(params.wb[1]).min(params.wb[2]);
 
