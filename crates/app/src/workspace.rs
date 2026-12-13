@@ -1,14 +1,19 @@
 //! Per-library snapshot, sidebar folder tree, workspace tabs, scope/filter/sort
 //! pipeline, selective recipe paste, XMP rating helper, and gated batch/resized export.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mirume_core::MediaKind;
-use mirume_db::{AlbumGroupRecord, AlbumRecord, EditStyleRecord, Library, Root, SmartAlbumRecord};
-use mirume_develop::{EditRecipe, ExportFormat, ExportOptions, TileImage, export_tiled_image};
+use mirume_db::{AlbumGroupRecord, AlbumRecord, EditStyleRecord, Library, RichGridRow, Root, SmartAlbumRecord};
+use mirume_develop::lut::LutResolver;
+use mirume_develop::masks::ExternalMaskProvider;
+use mirume_develop::{
+    EditRecipe, ExportDevelopContext, ExportFormat, ExportOptions, TileImage, export_tiled_image_with_context,
+};
 use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
 use mirume_gpu::GpuContext;
@@ -17,9 +22,10 @@ use mirume_media::{DecoderScratch, PreviewPurpose, ThumbnailStore};
 use mirume_session::{Item as SessionItem, ScanStats, smart_album_matching_keys};
 use mirume_ui::chrome::{
     AlbumEntry, AlbumGroupEntry, CompareChoice, CopyRailRole, ExportFormatChoice, ExportResizeChoice, FocusDirection,
-    FolderNode, GridFilter, ImmichAlbumUi, KindFilter, PaneContentKind, PasteEditsState, PasteToolGroup, RatingFilter,
-    RootEntry, SidebarData, SidebarScope, SmartAlbumEntry, SortMode, StyleEntry, SurroundBg, TabHeader, TabKind,
-    TeamStatusUi, WorkspaceLeafTab, WorkspaceNodeUi, WorkspaceSplitAxis, WorkspaceTreeUi,
+    FolderNode, GridFilter, ImmichAlbumUi, KindFilter, MultiExifSummaryUi, PaneContentKind, PasteEditsState,
+    PasteToolGroup, RatingFilter, RootEntry, SidebarData, SidebarScope, SmartAlbumEntry, SortMode, StyleEntry,
+    SurroundBg, TabHeader, TabKind, TeamStatusUi, WorkspaceLeafTab, WorkspaceNodeUi, WorkspaceSplitAxis,
+    WorkspaceTreeUi,
 };
 use mirume_ui::i18n::Tr;
 use mirume_viewer::{CompareMode, ViewerBackground};
@@ -30,15 +36,25 @@ pub struct LibrarySnapshot {
     pub roots: Vec<PathBuf>,
     pub items: Vec<SessionItem>,
     pub missing_items: Vec<SessionItem>,
+    /// Synthetic negative virtual-copy item key -> `(master_file_key, copy_id, copy_number)`.
+    pub virtual_copy_map: HashMap<i64, (i64, String, i64)>,
     pub album_memberships: HashMap<i64, HashSet<i64>>,
     pub smart_album_memberships: HashMap<i64, HashSet<i64>>,
+    pub smart_album_counts: HashMap<i64, usize>,
+    pub offline_roots: HashSet<i64>,
     pub raw_jpg_paired_keys: HashSet<i64>,
     pub raw_to_jpeg_companion: HashMap<i64, PathBuf>,
+    /// Full-library Virtual Copy rail roles (`[master, copy_1, …]` runs). The grid renders
+    /// per-tab roles from `compute_visible_copy_rail_roles`; this snapshot-wide map backs tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub copy_group_positions: HashMap<i64, CopyRailRole>,
     pub immich_connected: bool,
     pub immich_all_count: usize,
     pub immich_bin_count: usize,
     pub immich_albums: Vec<ImmichAlbumUi>,
+    pub immich_all_keys: HashSet<i64>,
+    pub immich_bin_keys: HashSet<i64>,
+    pub immich_album_keys: HashMap<String, HashSet<i64>>,
     pub file_tags: HashMap<i64, Vec<String>>,
     pub styles: Vec<EditStyleRecord>,
     pub style_entries: Vec<StyleEntry>,
@@ -49,39 +65,172 @@ pub struct LibrarySnapshot {
     pub last_scan: Option<ScanStats>,
 }
 
+impl LibrarySnapshot {
+    /// Resolves any item key (master `file.key > 0` or synthetic virtual copy `< 0`)
+    /// to its underlying master `file.key`.
+    pub fn master_file_key(&self, item_key: i64) -> i64 {
+        self.virtual_copy_map
+            .get(&item_key)
+            .map_or(item_key, |&(master_key, _, _)| master_key)
+    }
+
+    /// Returns `(master_file_key, Option<&str /* copy_id */>, copy_number)` for `item_key`.
+    pub fn resolve_item_target(&self, item_key: i64) -> (i64, Option<&str>, i64) {
+        match self.virtual_copy_map.get(&item_key) {
+            Some((mk, cid, num)) => (*mk, Some(cid.as_str()), *num),
+            None => (item_key, None, 0),
+        }
+    }
+
+    /// Map of `vc_synthetic_key -> master_file_key` for base thumbnail readers.
+    pub fn virtual_copy_masters(&self) -> HashMap<i64, i64> {
+        self.virtual_copy_map
+            .iter()
+            .map(|(&vc_key, &(master_key, _, _))| (vc_key, master_key))
+            .collect()
+    }
+}
+
+/// Deterministic negative synthetic key for a virtual copy (`< 0`, never collides with `file.key >= 1`).
+pub fn synthetic_virtual_copy_key(master_file_key: i64, copy_id: &str, copy_number: i64) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in master_file_key.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for b in copy_id.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for b in copy_number.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mag = ((h & 0x3FFF_FFFF_FFFF_FFFF).max(1)) as i64;
+    -mag
+}
+
+#[cfg(test)]
 pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Option<ScanStats>) -> LibrarySnapshot {
-    let db_roots = library.roots().unwrap_or_default();
+    read_snapshot_with_project(library, thumbs, last_scan, None)
+}
+
+pub fn read_snapshot_with_project(
+    library: &Library,
+    thumbs: &ThumbnailStore,
+    last_scan: Option<ScanStats>,
+    active_project_roots: Option<&[PathBuf]>,
+) -> LibrarySnapshot {
+    let all_db_roots = library.roots().unwrap_or_default();
+    let db_roots: Vec<Root> = match active_project_roots {
+        Some(proj_roots) => {
+            let proj_set: Vec<PathBuf> = proj_roots
+                .iter()
+                .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+                .collect();
+            all_db_roots
+                .into_iter()
+                .filter(|r| {
+                    let rp = PathBuf::from(&r.path);
+                    let rc = rp.canonicalize().unwrap_or_else(|_| rp.clone());
+                    proj_roots.contains(&rp) || proj_set.contains(&rc)
+                })
+                .collect()
+        }
+        None => all_db_roots,
+    };
+
+    let offline_roots: HashSet<i64> = db_roots
+        .iter()
+        .filter(|r| !Path::new(&r.path).exists())
+        .map(|r| r.key)
+        .collect();
     let root_paths: HashMap<i64, PathBuf> = db_roots.iter().map(|r| (r.key, PathBuf::from(&r.path))).collect();
     let roots: Vec<PathBuf> = db_roots.iter().map(|r| PathBuf::from(&r.path)).collect();
-    let items: Vec<SessionItem> = library
-        .grid_rows()
+
+    let rich_rows: Vec<RichGridRow> = library
+        .rich_grid_rows()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|r| {
-            let root = root_paths.get(&r.root_key)?;
-            Some(SessionItem {
-                key: r.key,
-                root_key: r.root_key,
-                path: root.join(&r.rel),
-                rel_path: r.rel,
-                kind: r.kind,
-                size: r.size,
-                modified: r.modified.and_then(to_system_time),
-                modified_secs: r.modified,
-                pixel_size: r.pixel_width.zip(r.pixel_height),
-                orientation: r.orientation,
-                rating: r.rating,
-                is_rejected: r.is_rejected,
-                label: r.label,
-                camera_make: r.camera_make,
-                camera_model: r.camera_model,
-                has_edit: r.has_edit,
-                has_note: r.has_note,
-                is_binned: r.is_binned,
-                duration_seconds: r.duration_seconds,
-            })
-        })
+        .filter(|r| root_paths.contains_key(&r.root_key))
         .collect();
+
+    // Collapse RAW+JPEG stem pairs in the same folder:
+    // keep the RAW row (tagged with `RAW+JPG` badge + companion path for `J` toggle)
+    // and omit the companion JPEG master row (and any copies of the collapsed JPEG if unedited)
+    // when both sit in the same bin state.
+    let (paired_raw_masters, raw_master_to_jpg_path, collapsed_jpeg_master_keys) =
+        compute_raw_jpg_collapse(&rich_rows, &root_paths);
+
+    let mut virtual_copy_map: HashMap<i64, (i64, String, i64)> = HashMap::new();
+    let mut items: Vec<SessionItem> = Vec::with_capacity(rich_rows.len());
+    let mut family_runs_unbinned: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut family_runs_binned: HashMap<i64, Vec<i64>> = HashMap::new();
+
+    for r in rich_rows {
+        if r.copy_id.is_none() && collapsed_jpeg_master_keys.contains(&r.key) {
+            continue;
+        }
+        let Some(root) = root_paths.get(&r.root_key) else {
+            continue;
+        };
+        let eff_date = r.capture_date.or(r.modified);
+        let item_key = if let Some(cid) = r.copy_id {
+            let mut sk = synthetic_virtual_copy_key(r.key, &cid, r.copy_number);
+            while virtual_copy_map
+                .get(&sk)
+                .is_some_and(|(_, existing_cid, _)| existing_cid != &cid)
+            {
+                sk = sk.saturating_sub(1);
+            }
+            virtual_copy_map.insert(sk, (r.key, cid, r.copy_number));
+            sk
+        } else {
+            r.key
+        };
+
+        if r.is_binned {
+            family_runs_binned.entry(r.key).or_default().push(item_key);
+        } else {
+            family_runs_unbinned.entry(r.key).or_default().push(item_key);
+        }
+
+        items.push(SessionItem {
+            key: item_key,
+            root_key: r.root_key,
+            path: root.join(&r.rel),
+            rel_path: r.rel,
+            kind: r.kind,
+            size: r.size,
+            modified: eff_date.and_then(to_system_time),
+            modified_secs: eff_date,
+            pixel_size: r.pixel_width.zip(r.pixel_height),
+            orientation: r.orientation,
+            rating: r.rating,
+            is_rejected: r.is_rejected,
+            label: r.label,
+            camera_make: r.camera_make,
+            camera_model: r.camera_model,
+            has_edit: r.has_edit,
+            has_note: r.has_note,
+            is_binned: r.is_binned,
+            duration_seconds: r.duration_seconds,
+        });
+    }
+
+    let mut raw_jpg_paired_keys = paired_raw_masters;
+    let mut raw_to_jpeg_companion = raw_master_to_jpg_path;
+    for (&vc_key, &(master_key, _, _)) in &virtual_copy_map {
+        if let Some(jpg_path) = raw_to_jpeg_companion.get(&master_key).cloned() {
+            raw_jpg_paired_keys.insert(vc_key);
+            raw_to_jpeg_companion.insert(vc_key, jpg_path);
+        }
+    }
+
+    let mut copy_group_positions: HashMap<i64, CopyRailRole> = HashMap::new();
+    for group in family_runs_unbinned.values().chain(family_runs_binned.values()) {
+        assign_copy_rail_roles_for_run(group, &mut copy_group_positions);
+    }
 
     let missing_items: Vec<SessionItem> = library
         .missing_rows()
@@ -89,6 +238,7 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
         .into_iter()
         .filter_map(|r| {
             let root = root_paths.get(&r.root_key)?;
+            let eff_date = r.capture_date.or(r.modified);
             Some(SessionItem {
                 key: r.key,
                 root_key: r.root_key,
@@ -96,8 +246,8 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
                 rel_path: r.rel,
                 kind: r.kind,
                 size: r.size,
-                modified: r.modified.and_then(to_system_time),
-                modified_secs: r.modified,
+                modified: eff_date.and_then(to_system_time),
+                modified_secs: eff_date,
                 pixel_size: r.pixel_width.zip(r.pixel_height),
                 orientation: r.orientation,
                 rating: r.rating,
@@ -113,18 +263,36 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
         })
         .collect();
 
+    let present_master_keys: HashSet<i64> = items
+        .iter()
+        .filter(|it| !it.is_binned)
+        .map(|it| virtual_copy_map.get(&it.key).map_or(it.key, |&(mk, _, _)| mk))
+        .collect();
+
     let album_groups = library.album_groups().unwrap_or_default();
     let albums = library.albums().unwrap_or_default();
     let smart_albums = library.smart_albums().unwrap_or_default();
     let mut smart_album_memberships: HashMap<i64, HashSet<i64>> = HashMap::with_capacity(smart_albums.len());
+    let mut smart_album_counts: HashMap<i64, usize> = HashMap::with_capacity(smart_albums.len());
     for sa in &smart_albums {
-        smart_album_memberships.insert(sa.key, smart_album_matching_keys(library, sa.key));
+        let mut keys = smart_album_matching_keys(library, sa.key);
+        if active_project_roots.is_some() {
+            keys.retain(|k| present_master_keys.contains(k));
+        }
+        smart_album_counts.insert(sa.key, keys.len());
+        smart_album_memberships.insert(sa.key, keys);
     }
     let missing_count = missing_items.len();
-    let (raw_jpg_paired_keys, raw_to_jpeg_companion) = compute_raw_jpg_pairs(&items);
-    let copy_group_positions = compute_copy_rail_roles(library, &items);
 
     let (immich_connected, immich_all_count, immich_bin_count, immich_albums) = read_immich_snapshot(library);
+    let immich_all_keys = if immich_connected { library.immich_all_file_keys() } else { HashSet::new() };
+    let immich_bin_keys = if immich_connected { library.immich_trashed_file_keys() } else { HashSet::new() };
+    let mut immich_album_keys = HashMap::new();
+    if immich_connected {
+        for alb in &immich_albums {
+            immich_album_keys.insert(alb.id.clone(), library.immich_album_file_keys(&alb.id));
+        }
+    }
 
     let album_memberships: HashMap<i64, HashSet<i64>> = library
         .all_album_memberships()
@@ -155,15 +323,23 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
         },
         None => TeamStatusUi::default(),
     };
-    let thumb_sizes = thumbs.dimensions().unwrap_or_default();
+    let mut thumb_sizes = thumbs.dimensions().unwrap_or_default();
+    for (&vc_key, &(master_key, _, _)) in &virtual_copy_map {
+        if let Some(&sz) = thumb_sizes.get(&master_key) {
+            thumb_sizes.insert(vc_key, sz);
+        }
+    }
     let cache_bytes = thumbs.total_bytes().unwrap_or(0);
 
     LibrarySnapshot {
         roots,
         items,
         missing_items,
+        virtual_copy_map,
         album_memberships,
         smart_album_memberships,
+        smart_album_counts,
+        offline_roots,
         raw_jpg_paired_keys,
         raw_to_jpeg_companion,
         copy_group_positions,
@@ -171,6 +347,9 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
         immich_all_count,
         immich_bin_count,
         immich_albums,
+        immich_all_keys,
+        immich_bin_keys,
+        immich_album_keys,
         file_tags,
         styles,
         style_entries,
@@ -182,6 +361,111 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
     }
 }
 
+pub fn assign_copy_rail_roles_for_run(run_keys: &[i64], out: &mut HashMap<i64, CopyRailRole>) {
+    if run_keys.len() < 2 {
+        return;
+    }
+    let last = run_keys.len() - 1;
+    for (idx, &k) in run_keys.iter().enumerate() {
+        let role = if idx == 0 {
+            CopyRailRole::Leading
+        } else if idx == last {
+            CopyRailRole::Trailing
+        } else {
+            CopyRailRole::Middle
+        };
+        out.insert(k, role);
+    }
+}
+
+/// Computes `CopyRailRole::{Leading, Middle, Trailing}` across consecutive items in a sorted/filtered
+/// grid slice that share the same master `file.key`.
+pub fn compute_visible_copy_rail_roles(
+    snap: &LibrarySnapshot,
+    items: &[SessionItem],
+) -> HashMap<i64, CopyRailRole> {
+    let mut out = HashMap::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        let mk = snap.master_file_key(items[i].key);
+        let start = i;
+        i += 1;
+        while i < items.len() && snap.master_file_key(items[i].key) == mk {
+            i += 1;
+        }
+        if i - start >= 2 {
+            let run: Vec<i64> = items[start..i].iter().map(|it| it.key).collect();
+            assign_copy_rail_roles_for_run(&run, &mut out);
+        }
+    }
+    out
+}
+
+type JpegStemKey = (i64, String, String, bool);
+type JpegStemEntry = (i64, PathBuf, bool);
+
+fn compute_raw_jpg_collapse(
+    rows: &[RichGridRow],
+    root_paths: &HashMap<i64, PathBuf>,
+) -> (HashSet<i64>, HashMap<i64, PathBuf>, HashSet<i64>) {
+    let mut jpegs_by_stem: HashMap<JpegStemKey, JpegStemEntry> = HashMap::new();
+    let mut jpeg_vc_masters: HashSet<i64> = HashSet::new();
+    for r in rows {
+        if r.copy_id.is_some() && r.kind == MediaKind::Image {
+            jpeg_vc_masters.insert(r.key);
+        }
+    }
+    for r in rows {
+        if r.copy_id.is_none()
+            && r.kind == MediaKind::Image
+            && let Some(root) = root_paths.get(&r.root_key)
+        {
+            let full_path = root.join(&r.rel);
+            if let Some(ext) = full_path.extension().and_then(|e| e.to_str())
+                && (ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+                && let Some(stem) = full_path.file_stem().and_then(|s| s.to_str())
+            {
+                let norm_rel = r.rel.replace('\\', "/");
+                let dir = norm_rel.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_lowercase());
+                let keep_separate = r.has_edit || jpeg_vc_masters.contains(&r.key);
+                jpegs_by_stem.insert(
+                    (r.root_key, dir, stem.to_lowercase(), r.is_binned),
+                    (r.key, full_path, keep_separate),
+                );
+            }
+        }
+    }
+
+    let mut paired_raws = HashSet::new();
+    let mut raw_to_jpg = HashMap::new();
+    let mut collapsed_jpegs = HashSet::new();
+
+    for r in rows {
+        if r.copy_id.is_none()
+            && r.kind == MediaKind::Raw
+            && let Some(root) = root_paths.get(&r.root_key)
+        {
+            let full_path = root.join(&r.rel);
+            if let Some(stem) = full_path.file_stem().and_then(|s| s.to_str()) {
+                let norm_rel = r.rel.replace('\\', "/");
+                let dir = norm_rel.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_lowercase());
+                if let Some((jpg_key, jpg_path, keep_separate)) =
+                    jpegs_by_stem.get(&(r.root_key, dir, stem.to_lowercase(), r.is_binned))
+                {
+                    paired_raws.insert(r.key);
+                    raw_to_jpg.insert(r.key, jpg_path.clone());
+                    if !keep_separate {
+                        collapsed_jpegs.insert(*jpg_key);
+                    }
+                }
+            }
+        }
+    }
+
+    (paired_raws, raw_to_jpg, collapsed_jpegs)
+}
+
+#[allow(dead_code)]
 fn compute_raw_jpg_pairs(items: &[SessionItem]) -> (HashSet<i64>, HashMap<i64, PathBuf>) {
     let mut jpegs_by_stem: HashMap<(i64, String, String), PathBuf> = HashMap::new();
     for it in items {
@@ -208,27 +492,6 @@ fn compute_raw_jpg_pairs(items: &[SessionItem]) -> (HashSet<i64>, HashMap<i64, P
         }
     }
     (paired, map)
-}
-
-fn compute_copy_rail_roles(library: &Library, items: &[SessionItem]) -> HashMap<i64, CopyRailRole> {
-    let mut out = HashMap::new();
-    let copy_counts: HashMap<i64, i64> = library
-        .read(|c| {
-            let mut st = c.prepare_cached("SELECT file_key, COUNT(*) FROM virtual_copy GROUP BY file_key")?;
-            let mut m = HashMap::new();
-            let mut rows = st.query([])?;
-            while let Some(r) = rows.next()? {
-                m.insert(r.get::<_, i64>(0)?, r.get::<_, i64>(1)?);
-            }
-            Ok(m)
-        })
-        .unwrap_or_default();
-    for it in items {
-        if copy_counts.get(&it.key).copied().unwrap_or(0) > 0 {
-            out.insert(it.key, CopyRailRole::Leading);
-        }
-    }
-    out
 }
 
 fn read_immich_snapshot(library: &Library) -> (bool, usize, usize, Vec<ImmichAlbumUi>) {
@@ -512,6 +775,7 @@ pub fn filter_and_sort_items(
 }
 
 fn item_matches_scope(snap: &LibrarySnapshot, it: &SessionItem, scope: &SidebarScope) -> bool {
+    let master_key = snap.master_file_key(it.key);
     match scope {
         SidebarScope::Bin => it.is_binned,
         SidebarScope::MissingFiles => false,
@@ -527,15 +791,19 @@ fn item_matches_scope(snap: &LibrarySnapshot, it: &SessionItem, scope: &SidebarS
             }
         }
         SidebarScope::Album(ak) => {
-            !it.is_binned && snap.album_memberships.get(ak).is_some_and(|s| s.contains(&it.key))
+            !it.is_binned && snap.album_memberships.get(ak).is_some_and(|s| s.contains(&master_key))
         }
         SidebarScope::SmartAlbum(sk) => {
-            !it.is_binned && snap.smart_album_memberships.get(sk).is_some_and(|s| s.contains(&it.key))
+            !it.is_binned && snap.smart_album_memberships.get(sk).is_some_and(|s| s.contains(&master_key))
         }
         SidebarScope::Camera(cam) => !it.is_binned && item_camera_label(it).as_deref() == Some(cam.as_str()),
         SidebarScope::UnknownCamera => !it.is_binned && item_camera_label(it).is_none(),
-        SidebarScope::CameraCard(_) | SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) => !it.is_binned,
-        SidebarScope::ImmichBin => it.is_binned,
+        SidebarScope::CameraCard(mount) => !it.is_binned && it.path.starts_with(mount),
+        SidebarScope::ImmichAll => !it.is_binned && snap.immich_all_keys.contains(&master_key),
+        SidebarScope::ImmichAlbum(id) => {
+            !it.is_binned && snap.immich_album_keys.get(id).is_some_and(|s| s.contains(&master_key))
+        }
+        SidebarScope::ImmichBin => snap.immich_bin_keys.contains(&master_key),
     }
 }
 
@@ -603,7 +871,8 @@ pub fn filter_and_sort_items_multi(
             }
 
             if !filter.tags.is_empty() {
-                let matched = snap.file_tags.get(&it.key).is_some_and(|item_tags| {
+                let master_key = snap.master_file_key(it.key);
+                let matched = snap.file_tags.get(&master_key).is_some_and(|item_tags| {
                     filter.tags.iter().all(|want| item_tags.iter().any(|t| t.eq_ignore_ascii_case(want)))
                 });
                 if !matched {
@@ -631,26 +900,55 @@ pub fn filter_and_sort_items_multi(
         .cloned()
         .collect();
 
+    let item_sort_meta = |it: &SessionItem| -> (i64, i64) {
+        let (mk, _, copy_num) = snap.resolve_item_target(it.key);
+        (mk, copy_num)
+    };
+
     let order = match filter.sort {
-        SortMode::DateOldest => SortOrder::OldestFirst,
+        SortMode::DateOldest => {
+            out.sort_by(|a, b| {
+                let da = a.modified_secs.unwrap_or(f64::NEG_INFINITY);
+                let db = b.modified_secs.unwrap_or(f64::NEG_INFINITY);
+                let (ma, ca) = item_sort_meta(a);
+                let (mb, cb) = item_sort_meta(b);
+                da.total_cmp(&db).then_with(|| ma.cmp(&mb)).then_with(|| ca.cmp(&cb))
+            });
+            SortOrder::OldestFirst
+        }
         SortMode::DateNewest => {
-            out.reverse();
+            // Keep `[master, copy_1, copy_2]` in `[Leading, Middle, Trailing]` order left-to-right!
+            out.sort_by(|a, b| {
+                let da = a.modified_secs.unwrap_or(f64::NEG_INFINITY);
+                let db = b.modified_secs.unwrap_or(f64::NEG_INFINITY);
+                let (ma, ca) = item_sort_meta(a);
+                let (mb, cb) = item_sort_meta(b);
+                db.total_cmp(&da).then_with(|| mb.cmp(&ma)).then_with(|| ca.cmp(&cb))
+            });
             SortOrder::NewestFirst
         }
         SortMode::Filename => {
             out.sort_by(|a, b| {
                 let na = a.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
                 let nb = b.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-                na.cmp(&nb).then_with(|| a.key.cmp(&b.key))
+                let (ma, ca) = item_sort_meta(a);
+                let (mb, cb) = item_sort_meta(b);
+                na.cmp(&nb).then_with(|| ma.cmp(&mb)).then_with(|| ca.cmp(&cb))
             });
             SortOrder::OldestFirst
         }
         SortMode::Size => {
-            out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.key.cmp(&b.key)));
+            out.sort_by(|a, b| {
+                let (ma, ca) = item_sort_meta(a);
+                let (mb, cb) = item_sort_meta(b);
+                b.size.cmp(&a.size).then_with(|| ma.cmp(&mb)).then_with(|| ca.cmp(&cb))
+            });
             SortOrder::OldestFirst
         }
         SortMode::Rating => {
             out.sort_by(|a, b| {
+                let (ma, ca) = item_sort_meta(a);
+                let (mb, cb) = item_sort_meta(b);
                 b.rating
                     .unwrap_or(0)
                     .cmp(&a.rating.unwrap_or(0))
@@ -659,13 +957,166 @@ pub fn filter_and_sort_items_multi(
                             .unwrap_or(f64::NEG_INFINITY)
                             .total_cmp(&a.modified_secs.unwrap_or(f64::NEG_INFINITY))
                     })
-                    .then_with(|| a.key.cmp(&b.key))
+                    .then_with(|| ma.cmp(&mb))
+                    .then_with(|| ca.cmp(&cb))
             });
             SortOrder::OldestFirst
         }
     };
 
     (out, order)
+}
+
+/// Counts user tags strictly across `selected_items` (never leaking global library tags).
+pub fn compute_multi_tag_counts(snap: &LibrarySnapshot, selected_items: &[SessionItem]) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+    for it in selected_items {
+        let master_key = snap.master_file_key(it.key);
+        if let Some(tags) = snap.file_tags.get(&master_key) {
+            let mut seen_on_item = HashSet::new();
+            for tag in tags {
+                let low = tag.to_lowercase();
+                if seen_on_item.insert(low.clone()) {
+                    let entry = counts.entry(low).or_insert_with(|| (tag.clone(), 0));
+                    entry.1 += 1;
+                }
+            }
+        }
+    }
+    let mut out: Vec<(String, usize)> = counts.into_values().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    out
+}
+
+fn format_shutter_speed(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return String::new();
+    }
+    if secs >= 1.0 {
+        if (secs - secs.round()).abs() < 0.05 {
+            format!("{:.0} s", secs.round())
+        } else {
+            format!("{secs:.1} s")
+        }
+    } else {
+        let denom = (1.0 / secs).round().max(1.0) as u64;
+        format!("1/{denom} s")
+    }
+}
+
+/// Aggregates focal length, aperture, shutter, ISO, cameras, lenses, and date span
+/// across `selected_items` using `library.metadata(master_key)`.
+pub fn compute_multi_exif_summary(
+    library: &Library,
+    snap: &LibrarySnapshot,
+    selected_items: &[SessionItem],
+) -> Option<MultiExifSummaryUi> {
+    if selected_items.len() < 2 {
+        return None;
+    }
+    let mut min_focal: Option<f64> = None;
+    let mut max_focal: Option<f64> = None;
+    let mut min_fnum: Option<f64> = None;
+    let mut max_fnum: Option<f64> = None;
+    let mut min_exp: Option<f64> = None;
+    let mut max_exp: Option<f64> = None;
+    let mut min_iso: Option<u32> = None;
+    let mut max_iso: Option<u32> = None;
+    let mut min_date: Option<f64> = None;
+    let mut max_date: Option<f64> = None;
+
+    let mut cameras = Vec::new();
+    let mut camera_seen = BTreeSet::new();
+    let mut lenses = Vec::new();
+    let mut lens_seen = BTreeSet::new();
+    let mut meta_cache: HashMap<i64, Option<mirume_core::FileMetadata>> = HashMap::new();
+
+    for it in selected_items {
+        if let Some(cam) = item_camera_label(it) {
+            let key = cam.to_ascii_lowercase();
+            if camera_seen.insert(key) {
+                cameras.push(cam);
+            }
+        }
+        if let Some(d) = it.modified_secs.filter(|v| v.is_finite()) {
+            min_date = Some(min_date.map_or(d, |m| m.min(d)));
+            max_date = Some(max_date.map_or(d, |m| m.max(d)));
+        }
+        let mk = snap.master_file_key(it.key);
+        let meta_opt = meta_cache
+            .entry(mk)
+            .or_insert_with(|| library.metadata(mk).ok().flatten());
+        if let Some(meta) = meta_opt.as_ref() {
+            if let Some(cd) = meta.capture_date.filter(|v| v.is_finite()) {
+                min_date = Some(min_date.map_or(cd, |m| m.min(cd)));
+                max_date = Some(max_date.map_or(cd, |m| m.max(cd)));
+            }
+            if let Some(fl) = meta.focal_length_mm.filter(|v| v.is_finite() && *v > 0.0) {
+                min_focal = Some(min_focal.map_or(fl, |m| m.min(fl)));
+                max_focal = Some(max_focal.map_or(fl, |m| m.max(fl)));
+            }
+            if let Some(fnm) = meta.f_number.filter(|v| v.is_finite() && *v > 0.0) {
+                min_fnum = Some(min_fnum.map_or(fnm, |m| m.min(fnm)));
+                max_fnum = Some(max_fnum.map_or(fnm, |m| m.max(fnm)));
+            }
+            if let Some(ex) = meta.exposure_time_seconds.filter(|v| v.is_finite() && *v > 0.0) {
+                min_exp = Some(min_exp.map_or(ex, |m| m.min(ex)));
+                max_exp = Some(max_exp.map_or(ex, |m| m.max(ex)));
+            }
+            if let Some(iso) = meta.iso.filter(|v| *v > 0) {
+                min_iso = Some(min_iso.map_or(iso, |m| m.min(iso)));
+                max_iso = Some(max_iso.map_or(iso, |m| m.max(iso)));
+            }
+            if let Some(lens) = meta.lens_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let key = lens.to_ascii_lowercase();
+                if lens_seen.insert(key) {
+                    lenses.push(lens.to_owned());
+                }
+            }
+        }
+    }
+
+    let focal_range = min_focal.zip(max_focal).map(|(lo, hi)| {
+        if (hi - lo).abs() < 0.2 {
+            format!("{lo:.0} mm")
+        } else {
+            format!("{lo:.0}–{hi:.0} mm")
+        }
+    });
+    let aperture_range = min_fnum.zip(max_fnum).map(|(lo, hi)| {
+        if (hi - lo).abs() < 0.05 {
+            format!("f/{lo:.1}")
+        } else {
+            format!("f/{lo:.1}–f/{hi:.1}")
+        }
+    });
+    let shutter_range = min_exp.zip(max_exp).map(|(lo, hi)| {
+        let a = format_shutter_speed(lo);
+        let b = format_shutter_speed(hi);
+        if a == b { a } else { format!("{a} – {b}") }
+    });
+    let iso_range = min_iso.zip(max_iso).map(|(lo, hi)| {
+        if lo == hi {
+            format!("ISO {lo}")
+        } else {
+            format!("ISO {lo}–{hi}")
+        }
+    });
+    let date_range = min_date.zip(max_date).map(|(lo, hi)| {
+        let d0 = mirume_ui::chrome::format_day((lo / 86_400.0).floor() as i32);
+        let d1 = mirume_ui::chrome::format_day((hi / 86_400.0).floor() as i32);
+        if d0 == d1 { d0 } else { format!("{d0} – {d1}") }
+    });
+
+    Some(MultiExifSummaryUi {
+        focal_range,
+        aperture_range,
+        shutter_range,
+        iso_range,
+        cameras,
+        lenses,
+        date_range,
+    })
 }
 
 /// Applies selected tool groups from `src` onto `dst` across all 28 tool groups,
@@ -688,6 +1139,7 @@ pub fn apply_selective_paste(dst: &EditRecipe, src: &EditRecipe, opts: &PasteEdi
         if opts.include_color_bw {
             out.levels = src.levels;
             out.curves = src.curves.clone();
+            out.curves_extra = src.curves_extra.clone();
             out.black_and_white = src.black_and_white;
         }
         if opts.include_effects {
@@ -739,7 +1191,10 @@ pub fn apply_selective_paste(dst: &EditRecipe, src: &EditRecipe, opts: &PasteEdi
             PasteToolGroup::Hdr => out.high_dynamic_range = src.high_dynamic_range,
             PasteToolGroup::AdaptiveTone => out.adaptive_tone = src.adaptive_tone,
             PasteToolGroup::Levels => out.levels = src.levels,
-            PasteToolGroup::ToneCurve => out.curves = src.curves.clone(),
+            PasteToolGroup::ToneCurve => {
+                out.curves = src.curves.clone();
+                out.curves_extra = src.curves_extra.clone();
+            }
             PasteToolGroup::Clarity => out.clarity = src.clarity,
             PasteToolGroup::Dehaze => out.dehaze = src.dehaze,
             PasteToolGroup::ColorBalance => out.color_balance = src.color_balance,
@@ -831,6 +1286,8 @@ pub struct ExportItemSpec {
     pub orientation: Option<u16>,
     pub recipe: EditRecipe,
     pub output_filename: String,
+    pub external_masks: Option<Arc<ExternalMaskProvider>>,
+    pub as_shot_wb: Option<(f64, f64)>,
 }
 
 /// Parameters for a single- or multi-item non-destructive tiled export job.
@@ -843,6 +1300,8 @@ pub struct ExportRequest {
     pub resize_px: u32,
     pub resize_percent: u8,
     pub destination: PathBuf,
+    pub lut_resolver: Option<Arc<dyn LutResolver>>,
+    pub library: Option<Arc<Library>>,
 }
 
 fn target_dimensions(w: u32, h: u32, resize: ExportResizeChoice, px: u32, pct: u8) -> (u32, u32) {
@@ -878,6 +1337,85 @@ fn target_dimensions(w: u32, h: u32, resize: ExportResizeChoice, px: u32, pct: u
     }
 }
 
+/// Registers `dest_dir` with `gate` (using `allow_export_folder` + `library.register_export_folder`
+/// when `dest_dir` is a dedicated subfolder inside a protected library root, or `gate.allow` otherwise).
+pub fn allow_and_register_export_dir(
+    gate: &WriteGate,
+    library: Option<&Library>,
+    protected_roots: &[PathBuf],
+    dest_dir: &Path,
+) -> Result<(), String> {
+    if !dest_dir.exists()
+        && let Some(parent) = dest_dir.parent()
+    {
+        // Check whether `dest_dir` lies strictly inside any protected root.
+        let parent_canon = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+        let target_inside_root = protected_roots.iter().find_map(|root| {
+            let rc = root.canonicalize().unwrap_or_else(|_| root.clone());
+            if parent_canon.starts_with(&rc) {
+                let rel_parent = parent_canon.strip_prefix(&rc).ok()?;
+                let leaf = dest_dir.file_name()?;
+                let rel = if rel_parent.as_os_str().is_empty() {
+                    PathBuf::from(leaf)
+                } else {
+                    rel_parent.join(leaf)
+                };
+                Some((root.clone(), rc, rel))
+            } else {
+                None
+            }
+        });
+        if let Some((orig_root, _, rel)) = target_inside_root {
+            gate.allow_export_folder(dest_dir)
+                .map_err(|e| format!("destination error: {e}"))?;
+            let _ = gate.create_allowed_root(dest_dir);
+            if let Some(lib) = library
+                && let Ok(db_roots) = lib.roots()
+            {
+                let orig_canon = orig_root.canonicalize().unwrap_or_else(|_| orig_root.clone());
+                for r in db_roots {
+                    let rp = PathBuf::from(&r.path);
+                    let rc = rp.canonicalize().unwrap_or(rp);
+                    if rc == orig_canon {
+                        let _ = lib.register_export_folder(r.key, &rel.to_string_lossy());
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    let dest_canon = dest_dir.canonicalize().unwrap_or_else(|_| dest_dir.to_path_buf());
+    for root in protected_roots {
+        let rc = root.canonicalize().unwrap_or_else(|_| root.clone());
+        if dest_canon.starts_with(&rc) && dest_canon != rc {
+            gate.allow_export_folder(dest_dir)
+                .map_err(|e| format!("destination error: {e}"))?;
+            if !dest_dir.exists() {
+                let _ = gate.create_allowed_root(dest_dir);
+            }
+            if let Some(lib) = library
+                && let Ok(rel) = dest_canon.strip_prefix(&rc)
+                && let Ok(db_roots) = lib.roots()
+            {
+                for r in db_roots {
+                    let rp = PathBuf::from(&r.path);
+                    if rp.canonicalize().unwrap_or(rp) == rc {
+                        let _ = lib.register_export_folder(r.key, &rel.to_string_lossy());
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    gate.allow(dest_dir).map_err(|e| format!("destination error: {e}"))?;
+    if !dest_dir.exists() {
+        let _ = gate.create_allowed_root(dest_dir);
+    }
+    Ok(())
+}
+
 /// Runs a non-destructive tiled export (single or batch) strictly through a
 /// fresh [`WriteGate`] protecting every library source root and allowing only `req.destination`.
 pub fn run_export_job(
@@ -892,7 +1430,7 @@ pub fn run_export_job(
     for root in &req.protected_roots {
         let _ = gate.protect(root);
     }
-    gate.allow(&req.destination).map_err(|e| format!("destination error: {e}"))?;
+    allow_and_register_export_dir(&gate, req.library.as_deref(), &req.protected_roots, &req.destination)?;
 
     let export_fmt = match req.format {
         ExportFormatChoice::Jpeg => ExportFormat::Jpeg { quality: req.quality },
@@ -925,9 +1463,23 @@ pub fn run_export_job(
             .map_err(|e| format!("resize failed: {e}"))?;
         let tiles = TileImage::from_rgba8_srgb(resized.width, resized.height, &resized.rgba);
 
-        let outcome =
-            export_tiled_image(&tiles, &spec.recipe, &dest_path, &ExportOptions { format: export_fmt }, &gate, gpu)
-                .map_err(|e| e.to_string())?;
+        let dev_ctx = ExportDevelopContext::default()
+            .with_lut_resolver(req.lut_resolver.clone())
+            .with_external_masks(spec.external_masks.clone())
+            .with_is_raw(spec.kind == MediaKind::Raw)
+            .with_as_shot_wb(spec.as_shot_wb);
+
+        let outcome = export_tiled_image_with_context(
+            &tiles,
+            1,
+            &spec.recipe,
+            &dest_path,
+            &ExportOptions { format: export_fmt },
+            &gate,
+            gpu,
+            &dev_ctx,
+        )
+        .map_err(|e| e.to_string())?;
         total_bytes += outcome.bytes_written;
         last_summary = format!(
             "Exported {} ({}x{}, {:.1} KB)",
@@ -1061,6 +1613,17 @@ impl PaneNode {
         axis: WorkspaceSplitAxis,
         new_leaf: PaneNode,
     ) -> bool {
+        self.split_leaf_ordered(target_pane_id, split_id, axis, new_leaf, false)
+    }
+
+    fn split_leaf_ordered(
+        &mut self,
+        target_pane_id: u64,
+        split_id: u64,
+        axis: WorkspaceSplitAxis,
+        new_leaf: PaneNode,
+        insert_first: bool,
+    ) -> bool {
         match self {
             Self::Leaf { pane_id, .. } if *pane_id == target_pane_id => {
                 let placeholder = Self::Leaf {
@@ -1070,19 +1633,108 @@ impl PaneNode {
                     linked_peer: None,
                 };
                 let current = std::mem::replace(self, placeholder);
+                let (first, second) = if insert_first {
+                    (Box::new(new_leaf), Box::new(current))
+                } else {
+                    (Box::new(current), Box::new(new_leaf))
+                };
                 *self = Self::Split {
                     split_id,
                     axis,
                     ratio: 0.5,
-                    first: Box::new(current),
-                    second: Box::new(new_leaf),
+                    first,
+                    second,
                 };
                 true
             }
             Self::Leaf { .. } => false,
             Self::Split { first, second, .. } => {
-                first.split_leaf(target_pane_id, split_id, axis, new_leaf.clone())
-                    || second.split_leaf(target_pane_id, split_id, axis, new_leaf)
+                first.split_leaf_ordered(target_pane_id, split_id, axis, new_leaf.clone(), insert_first)
+                    || second.split_leaf_ordered(target_pane_id, split_id, axis, new_leaf, insert_first)
+            }
+        }
+    }
+
+    fn from_ui_node(
+        node: &WorkspaceNodeUi,
+        max_pane: &mut u64,
+        max_split: &mut u64,
+        max_tab: &mut u64,
+    ) -> Option<Self> {
+        match node {
+            WorkspaceNodeUi::Leaf { pane_id, tabs, active_tab_id, linked_peer } => {
+                if tabs.is_empty() {
+                    return None;
+                }
+                let pid = if *pane_id == 0 {
+                    *max_pane += 1;
+                    *max_pane
+                } else {
+                    *max_pane = (*max_pane).max(*pane_id);
+                    *pane_id
+                };
+                let mut built_tabs = Vec::with_capacity(tabs.len());
+                for lt in tabs {
+                    let tid = if lt.id == 0 {
+                        *max_tab += 1;
+                        *max_tab
+                    } else {
+                        *max_tab = (*max_tab).max(lt.id);
+                        lt.id
+                    };
+                    let mut wt = WorkspaceTab::new(tid, lt.scope.clone());
+                    wt.viewing = lt.kind == PaneContentKind::Viewer;
+                    built_tabs.push(wt);
+                }
+                let active = if built_tabs.iter().any(|t| t.id == *active_tab_id) {
+                    *active_tab_id
+                } else {
+                    built_tabs[0].id
+                };
+                Some(Self::Leaf {
+                    pane_id: pid,
+                    tabs: built_tabs,
+                    active_tab_id: active,
+                    linked_peer: *linked_peer,
+                })
+            }
+            WorkspaceNodeUi::Split { split_id, axis, ratio, first, second } => {
+                let sid = if *split_id == 0 {
+                    *max_split += 1;
+                    *max_split
+                } else {
+                    *max_split = (*max_split).max(*split_id);
+                    *split_id
+                };
+                let f = Self::from_ui_node(first, max_pane, max_split, max_tab);
+                let s = Self::from_ui_node(second, max_pane, max_split, max_tab);
+                match (f, s) {
+                    (Some(fn_), Some(sn)) => Some(Self::Split {
+                        split_id: sid,
+                        axis: *axis,
+                        ratio: ratio.clamp(0.15, 0.85),
+                        first: Box::new(fn_),
+                        second: Box::new(sn),
+                    }),
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    fn sanitize_links(&mut self, valid_panes: &HashSet<u64>) {
+        match self {
+            Self::Leaf { pane_id, linked_peer, .. } => {
+                if let Some(peer) = *linked_peer
+                    && (peer == *pane_id || !valid_panes.contains(&peer))
+                {
+                    *linked_peer = None;
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.sanitize_links(valid_panes);
+                second.sanitize_links(valid_panes);
             }
         }
     }
@@ -1208,6 +1860,43 @@ impl WorkspaceManager {
             next_pane_id: 2,
             next_split_id: 1,
             next_tab_id: tid + 1,
+        }
+    }
+
+    /// Reconstructs a live [`WorkspaceManager`] from a persisted [`WorkspaceTreeUi`].
+    pub fn from_tree_ui(tree: &WorkspaceTreeUi) -> Self {
+        let mut max_pane = 0u64;
+        let mut max_split = 0u64;
+        let mut max_tab = 0u64;
+        let Some(mut root) = PaneNode::from_ui_node(&tree.root, &mut max_pane, &mut max_split, &mut max_tab) else {
+            return Self::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        };
+        let mut ids = Vec::new();
+        root.leaf_ids(&mut ids);
+        let valid_set: HashSet<u64> = ids.iter().copied().collect();
+        root.sanitize_links(&valid_set);
+        let focused_pane_id = if root.contains_leaf(tree.focused_pane_id) {
+            tree.focused_pane_id
+        } else {
+            root.first_leaf_id()
+        };
+        Self {
+            root,
+            focused_pane_id,
+            closed_tabs: Vec::new(),
+            next_pane_id: max_pane.saturating_add(1).max(2),
+            next_split_id: max_split.saturating_add(1).max(1),
+            next_tab_id: max_tab.saturating_add(1).max(2),
+        }
+    }
+
+    /// Returns `(active_tab, linked_peer)` for `pane_id`.
+    pub fn pane_active_tab(&self, pane_id: u64) -> Option<(&WorkspaceTab, Option<u64>)> {
+        if let Some(PaneNode::Leaf { tabs, active_tab_id, linked_peer, .. }) = self.root.find_leaf(pane_id) {
+            let tab = tabs.iter().find(|t| t.id == *active_tab_id).or_else(|| tabs.first())?;
+            Some((tab, *linked_peer))
+        } else {
+            None
         }
     }
 
@@ -1493,6 +2182,19 @@ impl WorkspaceManager {
         link_to_focused: bool,
     ) -> u64 {
         let src = self.active_tab().clone();
+        let mut new_tab = src;
+        new_tab.viewing = new_viewing;
+        new_tab.split = false;
+        self.split_focused_pane_with_tab(axis, new_tab, link_to_focused)
+    }
+
+    /// Splits the focused pane along `axis`, placing `new_tab` in the newly created sibling pane.
+    pub fn split_focused_pane_with_tab(
+        &mut self,
+        axis: WorkspaceSplitAxis,
+        mut new_tab: WorkspaceTab,
+        link_to_focused: bool,
+    ) -> u64 {
         let src_pane_id = self.focused_pane_id;
         let new_pane_id = self.next_pane_id;
         self.next_pane_id += 1;
@@ -1501,9 +2203,7 @@ impl WorkspaceManager {
         let new_tab_id = self.next_tab_id;
         self.next_tab_id += 1;
 
-        let mut new_tab = src;
         new_tab.id = new_tab_id;
-        new_tab.viewing = new_viewing;
         new_tab.split = false;
 
         let linked_peer = link_to_focused.then_some(src_pane_id);
@@ -1522,6 +2222,46 @@ impl WorkspaceManager {
             self.focused_pane_id = new_pane_id;
         }
         new_pane_id
+    }
+
+    /// Collapses any active split tree down to the focused leaf pane (`⌘D` toggle-off),
+    /// pushing tabs from closed sibling panes onto `closed_tabs`.
+    pub fn collapse_to_focused_pane(&mut self) -> bool {
+        if !self.has_split() {
+            return false;
+        }
+        let keep_pane = if self.root.contains_leaf(self.focused_pane_id) {
+            self.focused_pane_id
+        } else {
+            self.root.first_leaf_id()
+        };
+        let Some(mut kept_leaf) = self.root.find_leaf(keep_pane).cloned() else {
+            return false;
+        };
+        fn collect_other_tabs(node: &PaneNode, keep_pane: u64, out: &mut Vec<WorkspaceTab>) {
+            match node {
+                PaneNode::Leaf { pane_id, tabs, .. } => {
+                    if *pane_id != keep_pane {
+                        out.extend(tabs.iter().cloned());
+                    }
+                }
+                PaneNode::Split { first, second, .. } => {
+                    collect_other_tabs(first, keep_pane, out);
+                    collect_other_tabs(second, keep_pane, out);
+                }
+            }
+        }
+        let mut closed = Vec::new();
+        collect_other_tabs(&self.root, keep_pane, &mut closed);
+        for t in closed {
+            self.push_closed_tab(t);
+        }
+        if let PaneNode::Leaf { linked_peer, .. } = &mut kept_leaf {
+            *linked_peer = None;
+        }
+        self.root = kept_leaf;
+        self.focused_pane_id = keep_pane;
+        true
     }
 
     pub fn set_split_ratio(&mut self, split_id: u64, ratio: f32) -> bool {
@@ -1612,6 +2352,47 @@ impl WorkspaceManager {
         target_pane_id: u64,
         split: Option<WorkspaceSplitAxis>,
     ) -> bool {
+        self.move_tab_to_pane_at(tab_id, target_pane_id, split.map(|a| (a, false)), None)
+    }
+
+    /// Moves or reorders `tab_id` into `target_pane_id`:
+    /// - When `split == Some((axis, insert_first))`, splits `target_pane_id` along `axis`,
+    ///   placing the moved tab's new leaf as `first` when `insert_first` is `true` (`Left` / `Top`)
+    ///   or `second` when `false` (`Right` / `Bottom`).
+    /// - When `split == None`, inserts `tab_id` into `target_pane_id`'s tab bar at
+    ///   `index.map_or(tabs.len(), |i| i.min(tabs.len()))` (supporting same-pane reordering).
+    pub fn move_tab_to_pane_at(
+        &mut self,
+        tab_id: u64,
+        target_pane_id: u64,
+        split: Option<(WorkspaceSplitAxis, bool)>,
+        index: Option<usize>,
+    ) -> bool {
+        if split.is_none()
+            && let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(target_pane_id)
+            && let Some(pos) = tabs.iter().position(|t| t.id == tab_id)
+        {
+            if tabs.len() <= 1 {
+                *active_tab_id = tab_id;
+                self.focused_pane_id = target_pane_id;
+                return false;
+            }
+            let tab = tabs.remove(pos);
+            let ins = index.map_or(tabs.len(), |i| i.min(tabs.len()));
+            tabs.insert(ins, tab);
+            *active_tab_id = tab_id;
+            self.focused_pane_id = target_pane_id;
+            return true;
+        }
+
+        if split.is_some()
+            && let Some(PaneNode::Leaf { tabs, .. }) = self.root.find_leaf(target_pane_id)
+            && tabs.len() == 1
+            && tabs[0].id == tab_id
+        {
+            return false;
+        }
+
         if self.total_tab_count() <= 1 {
             return false;
         }
@@ -1627,7 +2408,7 @@ impl WorkspaceManager {
             self.root.first_leaf_id()
         };
         match split {
-            Some(axis) => {
+            Some((axis, insert_first)) => {
                 let new_pane_id = self.next_pane_id;
                 self.next_pane_id += 1;
                 let split_id = self.next_split_id;
@@ -1639,14 +2420,15 @@ impl WorkspaceManager {
                     active_tab_id: tid,
                     linked_peer: None,
                 };
-                self.root.split_leaf(target, split_id, axis, leaf);
+                self.root.split_leaf_ordered(target, split_id, axis, leaf, insert_first);
                 self.focused_pane_id = new_pane_id;
                 true
             }
             None => {
                 if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(target) {
                     let tid = tab.id;
-                    tabs.push(tab);
+                    let ins = index.map_or(tabs.len(), |i| i.min(tabs.len()));
+                    tabs.insert(ins, tab);
                     *active_tab_id = tid;
                     self.focused_pane_id = target;
                     true
@@ -1835,5 +2617,278 @@ mod tests {
             &GridFilter::default(),
         );
         assert_eq!(union.len(), 3);
+    }
+
+    #[test]
+    fn capture_date_sorting_raw_jpg_collapse_and_virtual_copy_rail_roles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_path = dir.path().join("Shoot");
+        std::fs::create_dir_all(&root_path).expect("create shoot dir");
+
+        let lib = Library::open_in_memory().expect("in-memory library");
+        let thumbs = ThumbnailStore::open_in_memory().expect("in-memory thumbs");
+        let vol = mirume_fsio::Volume {
+            id: "vol-test".into(),
+            mount_point: dir.path().to_path_buf(),
+            is_local: true,
+            fs_type: "apfs".into(),
+        };
+        let root = lib.add_root(&root_path.to_string_lossy(), &vol).expect("add root");
+
+        // DSC0001.ARW + DSC0001.JPG have late filesystem mtime (day 10) but early EXIF capture_date (day 1).
+        // IMG_0002.JPG has early filesystem mtime (day 2) and no EXIF capture_date.
+        let day_1 = 1_700_000_000.0;
+        let day_2 = day_1 + 86_400.0;
+        let day_10 = day_1 + 9.0 * 86_400.0;
+        let inserted = lib
+            .apply_listing(
+                root.key,
+                &vol.id,
+                &[
+                    mirume_core::ObservedFile {
+                        rel: "Day1/DSC0001.ARW".into(),
+                        kind: MediaKind::Raw,
+                        size: 24_000_000,
+                        modified: Some(day_10),
+                    },
+                    mirume_core::ObservedFile {
+                        rel: "Day1/DSC0001.JPG".into(),
+                        kind: MediaKind::Image,
+                        size: 6_000_000,
+                        modified: Some(day_10),
+                    },
+                    mirume_core::ObservedFile {
+                        rel: "Day2/IMG_0002.JPG".into(),
+                        kind: MediaKind::Image,
+                        size: 5_000_000,
+                        modified: Some(day_2),
+                    },
+                ],
+                &[],
+            )
+            .expect("apply listing");
+        let raw_key = inserted[0];
+        let jpg_key = inserted[1];
+        let img2_key = inserted[2];
+
+        let exif_day_1 = mirume_core::FileMetadata {
+            capture_date: Some(day_1),
+            ..Default::default()
+        };
+        lib.write_metadata(&[(raw_key, exif_day_1.clone()), (jpg_key, exif_day_1)])
+            .expect("write metadata");
+
+        // Create two virtual copies on the RAW master -> [master, copy_1, copy_2]
+        let vc1 = lib.create_virtual_copy(raw_key, None, None).expect("vc1");
+        let vc2 = lib.create_virtual_copy(raw_key, None, None).expect("vc2");
+
+        let snap = read_snapshot(&lib, &thumbs, None);
+
+        // Companion JPEG is collapsed out of `snap.items`, leaving RAW + 2 virtual copies + IMG_0002.JPG = 4 items
+        assert_eq!(snap.items.len(), 4);
+        assert!(!snap.items.iter().any(|it| it.key == jpg_key));
+        assert!(snap.raw_jpg_paired_keys.contains(&raw_key));
+        assert_eq!(snap.raw_to_jpeg_companion.get(&raw_key), Some(&root_path.join("Day1/DSC0001.JPG")));
+
+        let vc1_key = synthetic_virtual_copy_key(raw_key, &vc1.id, vc1.number);
+        let vc2_key = synthetic_virtual_copy_key(raw_key, &vc2.id, vc2.number);
+        assert!(vc1_key < 0 && vc2_key < 0);
+        assert_eq!(snap.master_file_key(vc1_key), raw_key);
+        assert_eq!(snap.master_file_key(vc2_key), raw_key);
+        assert!(snap.raw_jpg_paired_keys.contains(&vc1_key));
+
+        // Rail roles across [master, copy_1, copy_2] -> Leading, Middle, Trailing
+        assert_eq!(snap.copy_group_positions.get(&raw_key), Some(&CopyRailRole::Leading));
+        assert_eq!(snap.copy_group_positions.get(&vc1_key), Some(&CopyRailRole::Middle));
+        assert_eq!(snap.copy_group_positions.get(&vc2_key), Some(&CopyRailRole::Trailing));
+        assert_eq!(snap.copy_group_positions.get(&img2_key), None);
+
+        // DateOldest sorts by EXIF capture_date (day_1 before day_2, ignoring day_10 mtime!)
+        let oldest_filter = GridFilter { sort: SortMode::DateOldest, ..Default::default() };
+        let (oldest, _) = filter_and_sort_items(&snap, &SidebarScope::AllMedia, &oldest_filter);
+        let oldest_keys: Vec<i64> = oldest.iter().map(|it| it.key).collect();
+        assert_eq!(oldest_keys, vec![raw_key, vc1_key, vc2_key, img2_key]);
+
+        // DateNewest puts day_2 first, and keeps [master, copy_1, copy_2] in [Leading, Middle, Trailing] order!
+        let newest_filter = GridFilter { sort: SortMode::DateNewest, ..Default::default() };
+        let (newest, _) = filter_and_sort_items(&snap, &SidebarScope::AllMedia, &newest_filter);
+        let newest_keys: Vec<i64> = newest.iter().map(|it| it.key).collect();
+        assert_eq!(newest_keys, vec![img2_key, raw_key, vc1_key, vc2_key]);
+        let visible_roles = compute_visible_copy_rail_roles(&snap, &newest);
+        assert_eq!(visible_roles.get(&raw_key), Some(&CopyRailRole::Leading));
+        assert_eq!(visible_roles.get(&vc1_key), Some(&CopyRailRole::Middle));
+        assert_eq!(visible_roles.get(&vc2_key), Some(&CopyRailRole::Trailing));
+    }
+
+    #[test]
+    fn selective_paste_covers_all_28_tool_groups() {
+        use mirume_develop::{
+            AdaptiveTone, BaseCharacteristics, BaseToneCurve, BlackAndWhite, BurnEdge, BurnEdges, Clarity,
+            ColorAdjustment, ColorBalance, ColorBalanceZone, ColorBand, ColorEditor, CurvePoint, Dehaze, Exposure,
+            Geometry, Grain, GrainKind, GrainStyle, HighDynamicRange, Keystone, LensCorrection, Levels, LevelsChannel,
+            LutDomain, LutEntry, MaskComponent, MaskLayer, MaskShape, Moire, Monochrome, NoiseReduction,
+            NormalizedRect, PurpleFringe, Sharpening, Smoothing, SwiftMask, TonalityProtection, ToneCurve, Vignette,
+            VignetteGeometry, WhiteBalance,
+        };
+
+        let mut color_editor = ColorEditor::default();
+        color_editor.set_band(ColorBand::Red, ColorAdjustment::new(12.0, 15.0, -5.0));
+
+        let mut levels = Levels::default();
+        levels.set_rgb(LevelsChannel {
+            input_black: 0.05,
+            input_white: 0.95,
+            midtone: 1.1,
+            output_black: 0.02,
+            output_white: 0.98,
+        });
+
+        let src = EditRecipe {
+            base: Some(BaseCharacteristics {
+                tone_curve: BaseToneCurve::Linear,
+                highlight_recovery: false,
+                ..Default::default()
+            }),
+            geometry: Some(Geometry {
+                crop: Some(NormalizedRect::new(0.1, 0.1, 0.8, 0.8)),
+                angle: 2.5,
+                quarter_turns: 1,
+                flip_horizontal: true,
+                flip_vertical: false,
+            }),
+            keystone: Some(Keystone { vertical: 15.0, horizontal: -10.0, ..Default::default() }),
+            lens: Some(LensCorrection { distortion: 12.0, red_cyan: 5.0, ..Default::default() }),
+            white_balance: Some(WhiteBalance { temperature: Some(5400.0), tint: Some(6.0) }),
+            exposure: Some(Exposure { exposure: 0.75, contrast: 12.0, brightness: 4.0, saturation: 8.0 }),
+            high_dynamic_range: Some(HighDynamicRange {
+                highlights: 25.0,
+                shadows: 30.0,
+                whites: -10.0,
+                blacks: 5.0,
+            }),
+            adaptive_tone: Some(AdaptiveTone { dynamic_brightness: 40.0, ..Default::default() }),
+            levels: Some(levels),
+            curves: Some(ToneCurve {
+                points: vec![
+                    CurvePoint::new(0.0, 0.0),
+                    CurvePoint::new(0.5, 0.62),
+                    CurvePoint::new(1.0, 1.0),
+                ],
+            }),
+            clarity: Some(Clarity { amount: 22.0, structure: 14.0, ..Default::default() }),
+            dehaze: Some(Dehaze { amount: 18.0 }),
+            color_balance: Some(ColorBalance {
+                shadows: ColorBalanceZone::new(210.0, 18.0, 0.0, 0.0),
+                ..Default::default()
+            }),
+            color_editor: Some(color_editor),
+            black_and_white: Some(BlackAndWhite { enabled: true, red: 20.0, ..Default::default() }),
+            monochrome: Some(Monochrome { structure: 25.0, ..Default::default() }),
+            luts: Some(vec![LutEntry {
+                digest: "abc123".into(),
+                name: "Portra 400".into(),
+                input_domain: LutDomain::DisplaySrgb,
+                intensity: 80.0,
+                is_enabled: true,
+            }]),
+            vignette: Some(Vignette { amount: -25.0, ..Default::default() }),
+            vignette_geometry: Some(VignetteGeometry { roundness: 15.0, center_x: 0.4, center_y: 0.6 }),
+            burn_edges: Some(BurnEdges {
+                top: BurnEdge::new(20.0, 25.0, 50.0),
+                ..Default::default()
+            }),
+            grain: Some(Grain { amount: 30.0, size: 45.0, seed: 0 }),
+            grain_style: Some(GrainStyle { kind: GrainKind::Film, hardness: 55.0 }),
+            sharpening: Some(Sharpening { amount: 45.0, radius: 1.2, threshold: 2.0, halo_suppression: 0.0 }),
+            noise_reduction: Some(NoiseReduction { luminance: Some(35.0), color: Some(25.0), detail: None }),
+            smoothing: Some(Smoothing { amount: 30.0, texture: 50.0 }),
+            purple_fringe: Some(PurpleFringe { amount: 40.0 }),
+            moire: Some(Moire { amount: Some(25.0) }),
+            protection: Some(TonalityProtection::new(15.0, 35.0)),
+            mask_layers: Some(vec![MaskLayer::new(
+                "Subject",
+                SwiftMask {
+                    components: vec![MaskComponent::new(MaskShape::Subject)],
+                    feather: 0.0,
+                },
+                EditRecipe {
+                    exposure: Some(Exposure { exposure: 0.5, ..Default::default() }),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }
+        .normalized();
+
+        let state_all = PasteEditsState::from_copied_recipe(&src);
+        assert_eq!(PasteToolGroup::ALL.len(), 28);
+        for group in PasteToolGroup::ALL {
+            assert!(group.is_modified_in(&src), "expected {group:?} to be modified in src");
+            assert!(state_all.is_checked(group), "expected {group:?} to be checked");
+
+            // Paste ONLY this single tool group onto a blank destination recipe.
+            let single = PasteEditsState {
+                open: false,
+                use_tool_mask: true,
+                tool_mask: group.bit(),
+                modified_mask: state_all.modified_mask,
+                ..PasteEditsState::default()
+            };
+            let pasted = apply_selective_paste(&EditRecipe::default(), &src, &single);
+            assert!(group.is_modified_in(&pasted), "expected {group:?} to be present after single paste");
+            for other in PasteToolGroup::ALL {
+                if other != group {
+                    assert!(
+                        !other.is_modified_in(&pasted),
+                        "expected {other:?} to remain unmodified when pasting only {group:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_move_tab_to_pane_at_insert_first_index_and_from_tree_ui_roundtrip() {
+        let mut ws = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        let t2 = ws.new_tab(SidebarScope::Root(10));
+        let t3 = ws.new_tab(SidebarScope::Album(20));
+
+        // Reorder `t3` to index 0 within pane 1 (`split = None, index = Some(0)`)
+        assert!(ws.move_tab_to_pane_at(t3, 1, None, Some(0)));
+        let tab_ids: Vec<u64> = ws.focused_pane_tabs().iter().map(|t| t.id).collect();
+        assert_eq!(tab_ids, vec![t3, 1, t2]);
+
+        // Split pane 1 on the Left (`insert_first = true`) by moving `t2`
+        assert!(ws.move_tab_to_pane_at(t2, 1, Some((WorkspaceSplitAxis::Horizontal, true)), None));
+        assert_eq!(ws.pane_count(), 2);
+        let new_left_pane = ws.focused_pane_id;
+        assert_ne!(new_left_pane, 1);
+        // Verify `new_left_pane` is `first` (leftmost leaf)!
+        assert_eq!(ws.leaf_ids(), vec![new_left_pane, 1]);
+        assert_eq!(ws.active_tab().scope, SidebarScope::Root(10));
+
+        // Mark `new_left_pane`'s tab as Viewer, adjust split ratio, and round-trip through `WorkspaceTreeUi`
+        ws.active_tab_mut().viewing = true;
+        if let PaneNode::Split { split_id, .. } = &ws.root {
+            let sid = *split_id;
+            assert!(ws.set_split_ratio(sid, 0.35));
+        }
+        let sidebar = SidebarData::default();
+        let tr = Tr::new(mirume_ui::i18n::Language::English);
+        let tree_ui = ws.to_tree_ui(&sidebar, &tr);
+
+        let restored = WorkspaceManager::from_tree_ui(&tree_ui);
+        assert_eq!(restored.pane_count(), 2);
+        assert_eq!(restored.leaf_ids(), vec![new_left_pane, 1]);
+        assert_eq!(restored.focused_pane_id, new_left_pane);
+        assert!(restored.active_tab().viewing);
+        assert_eq!(restored.active_tab().scope, SidebarScope::Root(10));
+
+        // Collapse split (`⌘D` toggle-off) keeps focused pane and pushes sibling tabs to `closed_tabs`
+        let mut collapsed = restored;
+        assert!(collapsed.collapse_to_focused_pane());
+        assert_eq!(collapsed.pane_count(), 1);
+        assert_eq!(collapsed.focused_pane_id, new_left_pane);
+        assert_eq!(collapsed.closed_tabs.len(), 2);
     }
 }

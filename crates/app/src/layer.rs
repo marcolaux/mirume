@@ -2,20 +2,21 @@
 //! Empty, `GridLayer`, `ViewerLayer`, `TestPattern`, and side-by-side `Split`
 //! without rebuilding the window's render thread or swapchain.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use mirume_fsio::SourceFs;
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{FrameInfo, GpuContext, Layer, PxRect, wgpu};
 use mirume_grid::{
     Decoder, DualThumbnailSource, EditedThumbStore, GridLayer, GridRenderer, RenderOptions, SourceError,
-    SqliteThumbnails, ThumbnailReader, ThumbnailSource, ViewSlot as GridViewSlot,
+    SqliteThumbnails, ThumbnailReader, ThumbnailSource, View as GridView, ViewSlot as GridViewSlot,
 };
 use mirume_media::ThumbnailStore;
 use mirume_viewer::{
-    FsPreviewProvider, HistogramSlot, ImageSizeSlot, PointerSampleSlot, SandboxedRawProvider, ViewSlot as ViewerViewSlot,
-    ViewerLayer, ViewerOptions, ViewerRenderer,
+    AsShotWbSlot, FsPreviewProvider, HistogramSlot, ImageSizeSlot, PointerSampleSlot, SandboxedRawProvider,
+    ViewSlot as ViewerViewSlot, ViewerLayer, ViewerOptions, ViewerRenderer, ViewerView,
 };
 
 #[repr(u8)]
@@ -56,11 +57,15 @@ pub struct LayerHandle {
     refresh_thumbs: Arc<AtomicBool>,
     invalidated_thumb_ids: Arc<Mutex<Vec<i64>>>,
     edited_thumbs: EditedThumbStore,
+    vc_masters: Arc<RwLock<HashMap<i64, i64>>>,
     split_rects: Arc<Mutex<Option<(PxRect, PxRect)>>>,
     pane_viewports: Arc<Mutex<Vec<PaneLayerViewport>>>,
+    pane_grid_views: Arc<Mutex<HashMap<u64, Arc<GridView>>>>,
+    pane_viewer_views: Arc<Mutex<HashMap<u64, ViewerView>>>,
     histogram_slot: HistogramSlot,
     image_size_slot: ImageSizeSlot,
     pointer_sample_slot: PointerSampleSlot,
+    as_shot_wb_slot: AsShotWbSlot,
 }
 
 impl LayerHandle {
@@ -70,11 +75,15 @@ impl LayerHandle {
             refresh_thumbs: Arc::new(AtomicBool::new(false)),
             invalidated_thumb_ids: Arc::new(Mutex::new(Vec::new())),
             edited_thumbs: EditedThumbStore::new(),
+            vc_masters: Arc::new(RwLock::new(HashMap::new())),
             split_rects: Arc::new(Mutex::new(None)),
             pane_viewports: Arc::new(Mutex::new(Vec::new())),
+            pane_grid_views: Arc::new(Mutex::new(HashMap::new())),
+            pane_viewer_views: Arc::new(Mutex::new(HashMap::new())),
             histogram_slot: HistogramSlot::new(),
             image_size_slot: ImageSizeSlot::new(),
             pointer_sample_slot: PointerSampleSlot::new(),
+            as_shot_wb_slot: AsShotWbSlot::new(),
         }
     }
 
@@ -113,14 +122,36 @@ impl LayerHandle {
         *self.split_rects.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Updates synthetic virtual-copy id -> master `file_key` mapping for base thumbnail reads.
+    pub fn set_virtual_copy_masters(&self, masters: HashMap<i64, i64>) {
+        *self.vc_masters.write().unwrap_or_else(|e| e.into_inner()) = masters;
+    }
+
     /// Publishes multi-pane GPU viewports from `Output::panes` in physical pixels.
     pub fn set_pane_viewports(&self, panes: Vec<PaneLayerViewport>) {
         *self.pane_viewports.lock().unwrap_or_else(|e| e.into_inner()) = panes;
     }
 
-    #[allow(dead_code)]
     pub fn pane_viewports(&self) -> Vec<PaneLayerViewport> {
         self.pane_viewports.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Publishes per-pane independent [`mirume_grid::View`] snapshots for multi-pane splits.
+    pub fn set_pane_grid_views(&self, views: HashMap<u64, Arc<GridView>>) {
+        *self.pane_grid_views.lock().unwrap_or_else(|e| e.into_inner()) = views;
+    }
+
+    pub fn pane_grid_views(&self) -> HashMap<u64, Arc<GridView>> {
+        self.pane_grid_views.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Publishes per-pane independent [`mirume_viewer::ViewerView`] snapshots for multi-pane splits.
+    pub fn set_pane_viewer_views(&self, views: HashMap<u64, ViewerView>) {
+        *self.pane_viewer_views.lock().unwrap_or_else(|e| e.into_inner()) = views;
+    }
+
+    pub fn pane_viewer_views(&self) -> HashMap<u64, ViewerView> {
+        self.pane_viewer_views.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Shared slot populated with the latest settled GPU histogram by the
@@ -137,6 +168,59 @@ impl LayerHandle {
     /// Non-blocking 3×3 pointer RGB/zone readback slot populated by `ViewerRenderer`.
     pub fn pointer_sample_slot(&self) -> PointerSampleSlot {
         self.pointer_sample_slot.clone()
+    }
+
+    /// Camera As-Shot `(kelvin, tint)` slot populated by `ViewerRenderer` on RAW decode.
+    pub fn as_shot_wb_slot(&self) -> AsShotWbSlot {
+        self.as_shot_wb_slot.clone()
+    }
+}
+
+/// Resolves synthetic negative virtual-copy ids (`id < 0`) to their master `file_key`
+/// when reading untouched base thumbnails (`thumbs.sqlite` / `ThumbnailStore`).
+struct VcBaseThumbSource {
+    inner: Arc<dyn ThumbnailSource>,
+    vc_masters: Arc<RwLock<HashMap<i64, i64>>>,
+}
+
+impl ThumbnailSource for VcBaseThumbSource {
+    fn open_reader(&self) -> Result<Box<dyn ThumbnailReader>, SourceError> {
+        Ok(Box::new(VcBaseThumbReader {
+            inner: self.inner.open_reader()?,
+            vc_masters: Arc::clone(&self.vc_masters),
+        }))
+    }
+}
+
+struct VcBaseThumbReader {
+    inner: Box<dyn ThumbnailReader>,
+    vc_masters: Arc<RwLock<HashMap<i64, i64>>>,
+}
+
+impl VcBaseThumbReader {
+    fn resolve_id(&self, id: i64) -> i64 {
+        if id < 0 {
+            self.vc_masters
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .copied()
+                .unwrap_or(id)
+        } else {
+            id
+        }
+    }
+}
+
+impl ThumbnailReader for VcBaseThumbReader {
+    fn read(&mut self, id: i64, out: &mut Vec<u8>) -> Result<bool, SourceError> {
+        let base_id = self.resolve_id(id);
+        self.inner.read(base_id, out)
+    }
+
+    fn read_original(&mut self, id: i64, out: &mut Vec<u8>) -> Result<bool, SourceError> {
+        let base_id = self.resolve_id(id);
+        self.inner.read_original(base_id, out)
     }
 }
 
@@ -242,18 +326,15 @@ impl ContentLayer {
 
         let options = RenderOptions { decoder, ..RenderOptions::default() };
         let edited_store = self.handle.edited_thumbs();
-        let grid_renderer = match init.thumbs_path.as_deref().and_then(|p| SqliteThumbnails::open(p).ok()) {
-            Some(sqlite) => {
-                let dual = DualThumbnailSource::new(Arc::new(sqlite), edited_store);
-                GridRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, &dual, options)
-            }
-            None => {
-                let fallback = StoreThumbSource(init.thumbs);
-                let dual = DualThumbnailSource::new(Arc::new(fallback), edited_store);
-                GridRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, &dual, options)
-            }
-        }
-        .ok();
+        let vc_masters = Arc::clone(&self.handle.vc_masters);
+        let base_source: Arc<dyn ThumbnailSource> =
+            match init.thumbs_path.as_deref().and_then(|p| SqliteThumbnails::open(p).ok()) {
+                Some(sqlite) => Arc::new(sqlite),
+                None => Arc::new(StoreThumbSource(init.thumbs)),
+            };
+        let vc_aware = Arc::new(VcBaseThumbSource { inner: base_source, vc_masters });
+        let dual = DualThumbnailSource::new(vc_aware, edited_store);
+        let grid_renderer = GridRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, &dual, options).ok();
         self.grid = grid_renderer.map(|r| GridLayer::new(r, init.slot));
     }
 
@@ -268,6 +349,7 @@ impl ContentLayer {
             histogram_slot: Some(self.handle.histogram_slot()),
             image_size_slot: Some(self.handle.image_size_slot.clone()),
             pointer_sample_slot: Some(self.handle.pointer_sample_slot.clone()),
+            as_shot_wb_slot: Some(self.handle.as_shot_wb_slot()),
             ..ViewerOptions::default()
         };
         self.viewer = Some(ViewerLayer::new(
@@ -387,29 +469,46 @@ impl Layer for ContentLayer {
                             clamped_panes.push(p);
                         }
                     }
-                    if let Some(grid) = self.grid.as_mut()
-                        && let Some(view) = grid.slot().latest()
-                    {
-                        let grid_vps: Vec<(u64, &mirume_grid::View, PxRect)> = clamped_panes
+                    if let Some(grid) = self.grid.as_mut() {
+                        let pane_grid_map = self.handle.pane_grid_views();
+                        let fallback_view = grid.slot().latest();
+                        let resolved: Vec<(u64, Arc<GridView>, PxRect)> = clamped_panes
                             .iter()
                             .filter(|p| !p.is_viewer)
-                            .map(|p| (p.pane_id, &*view, p.rect))
+                            .filter_map(|p| {
+                                let v = pane_grid_map
+                                    .get(&p.pane_id)
+                                    .cloned()
+                                    .or_else(|| fallback_view.clone())?;
+                                Some((p.pane_id, v, p.rect))
+                            })
                             .collect();
-                        if !grid_vps.is_empty() {
+                        if !resolved.is_empty() {
+                            let grid_vps: Vec<(u64, &GridView, PxRect)> =
+                                resolved.iter().map(|(id, v, r)| (*id, v.as_ref(), *r)).collect();
                             grid.renderer_mut().prepare_viewports(&grid_vps);
                         }
                     }
-                    if let Some(viewer) = self.viewer.as_mut()
-                        && let Some(view) = viewer.slot().latest()
-                    {
+                    if let Some(viewer) = self.viewer.as_mut() {
+                        let pane_viewer_map = self.handle.pane_viewer_views();
+                        let fallback_view = viewer.slot().latest();
                         let mut first_viewer = true;
                         for p in clamped_panes.iter().filter(|p| p.is_viewer) {
                             let r = [p.rect.x, p.rect.y, p.rect.w, p.rect.h];
-                            if first_viewer {
-                                viewer.renderer_mut().prepare_rect(&view, r);
-                                first_viewer = false;
-                            } else {
-                                viewer.renderer_mut().prepare_secondary_viewport(p.pane_id.max(1), &view, r);
+                            if let Some(pane_view) = pane_viewer_map.get(&p.pane_id) {
+                                if first_viewer {
+                                    viewer.renderer_mut().prepare_rect(pane_view, r);
+                                    first_viewer = false;
+                                } else {
+                                    viewer.renderer_mut().prepare_secondary_viewport(p.pane_id.max(1), pane_view, r);
+                                }
+                            } else if let Some(ref fb) = fallback_view {
+                                if first_viewer {
+                                    viewer.renderer_mut().prepare_rect(fb, r);
+                                    first_viewer = false;
+                                } else {
+                                    viewer.renderer_mut().prepare_secondary_viewport(p.pane_id.max(1), fb, r);
+                                }
                             }
                         }
                     }
@@ -575,5 +674,37 @@ mod tests {
 
         let nan = PxRect { x: f32::NAN, y: 0.0, w: 100.0, h: 100.0 };
         assert!(clamp_to_bounds(nan, vp).is_empty());
+    }
+
+    #[test]
+    fn handle_shares_as_shot_wb_and_vc_base_thumbs() {
+        let handle = LayerHandle::new(ActiveMode::Viewer);
+        let wb_slot = handle.as_shot_wb_slot();
+        assert_eq!(wb_slot.get(), None);
+        wb_slot.set(Some((5400.0, -3.5)));
+        assert_eq!(handle.as_shot_wb_slot().get(), Some((5400.0, -3.5)));
+
+        let mut mem_map = HashMap::new();
+        mem_map.insert(7i64, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+        let base = Arc::new(mirume_grid::MemoryThumbnails(Arc::new(mem_map)));
+        let mut masters = HashMap::new();
+        masters.insert(-101i64, 7i64);
+        handle.set_virtual_copy_masters(masters);
+
+        let vc_src = Arc::new(VcBaseThumbSource {
+            inner: base,
+            vc_masters: Arc::clone(&handle.vc_masters),
+        });
+        let dual = DualThumbnailSource::new(vc_src, handle.edited_thumbs());
+        let mut reader = dual.open_reader().unwrap();
+        let mut out = Vec::new();
+        assert!(reader.read(-101, &mut out).unwrap());
+        assert_eq!(out, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+
+        handle.edited_thumbs().insert(-101, vec![1, 2, 3]);
+        assert!(reader.read(-101, &mut out).unwrap());
+        assert_eq!(out, vec![1, 2, 3]);
+        assert!(reader.read_original(-101, &mut out).unwrap());
+        assert_eq!(out, vec![0xFF, 0xD8, 0xFF, 0xD9]);
     }
 }

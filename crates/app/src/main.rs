@@ -21,21 +21,26 @@ mod updater;
 mod wave3_actions;
 mod workspace;
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use egui_winit::accesskit_winit;
+use mirume_core::team::TeamRootId;
 use mirume_core::{CommandId, FileMetadata, MediaKind, Registry, Scope, catalog};
 use mirume_db::capture_one::CaptureOneImportOptions;
 use mirume_db::{EditSnapshotRecord, Library, VirtualCopyRecord};
+use mirume_develop::cpu::{DevelopContext, render_cpu_with_context};
 use mirume_develop::look_match::LookMatchReferenceProfile;
-use mirume_develop::lut::{CubeLut, ExportLutOptions, LutResolver, MemoryLutResolver};
-use mirume_develop::masks::ExternalMaskProvider;
+use mirume_develop::lut::{ExportLutOptions, LutResolver, write_export_lut};
+use mirume_develop::masks::{ExternalMaskProvider, encode_display_scalar};
 use mirume_develop::portrait::PortraitSliders;
-use mirume_develop::{AiSelection, EditHistory, EditRecipe, FacePart, FaceRegion};
+use mirume_develop::tiles::srgb_to_linear;
+use mirume_develop::{
+    AiSelection, EditHistory, EditRecipe, FacePart, FaceRegion, Histogram, MomentsQuality, compute_histogram_cpu,
+};
 use mirume_fsio::copier::ImportNameScheme;
 use mirume_fsio::volume::VolumeWatcher;
 use mirume_fsio::write::WriteGate;
@@ -45,22 +50,23 @@ use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{CHROME_FORMAT, FrameUpdate, GpuContext, PxRect, SurfaceOptions, WindowRenderer, wgpu};
 use mirume_grid::{
     CopyGroupRole, EDITED_THUMB_MAX_EDGE, GridModel, Hit, Item as GridItem, Modifiers as GridModifiers, Nav, Params,
-    day_number, render_edited_thumbnail_jpeg,
+    Selection as GridSelection, day_number, render_edited_thumbnail_jpeg_with_context,
 };
 use mirume_immich::{PublishCandidate, PublishConfig, PublishFormat};
 use mirume_media::log_color::LogProfile;
 use mirume_media::log_detect::LogDetectionOutcome;
 use mirume_media::{DecoderScratch, ThumbnailStore};
-use mirume_ml::Rgba8ImageView;
+use mirume_ml::{AiMaskCache, Rgba8ImageView};
 use mirume_session::{
     CardImportRequest, ImmichConfigInput, Item as SessionItem, ScanStats, Session, SessionAiMaskKind,
     estimate_auto_wb, pick_white_balance_at, sample_color_range_at,
 };
 use mirume_ui::chrome::{
     self, Action, ActivityEntryUi, AiMaskRequestKind, CameraCardUi, CompareChoice, CopyEntry, CopyRailRole, DayBand,
-    DuplicateGroupUi, FilmLutUi, FocusDirection, ForeignXmpBannerUi, GridHeader, GridKey, InspectorFace,
-    OverlayTool, PaneContentKind, ReferenceLookUi, Settings, SidebarScope, SnapshotEntry, SurroundBg,
-    TeamClaimBannerUi, VisibleTile, WindowUi, WorkspaceSplitAxis,
+    DuplicateGroupUi, FilmLutNotesUi, FilmLutUi, FocusDirection, ForeignXmpBannerUi, GridFilter, GridHeader, GridKey,
+    InspectorFace, MultiExifSummaryUi, OverlayTool, PaneContentKind, PasteEditsState, ReferenceLookUi, Settings,
+    SidebarScope, SnapshotEntry, SurroundBg, TeamClaimBannerUi, TeamPersonUi, TeamReviewUi, TeamSharedRootUi,
+    VisibleTile, WindowUi, WorkspaceSplitAxis,
 };
 use mirume_ui::i18n::{Language, Tr};
 use mirume_ui::theme::{self, Palette, SystemFonts, SystemLook};
@@ -74,14 +80,17 @@ use winit::window::{Window, WindowId};
 use crate::layer::{ActiveMode, ContentConfig, ContentLayer, LayerHandle, PaneLayerViewport};
 use crate::prefs::UiPrefs;
 use crate::wave3_actions::{
-    OpenedFileKind, apply_brush_dab_to_recipe, apply_lut_to_recipe, build_camera_cards_ui,
-    build_duplicate_groups_ui, build_film_lut_ui_list, build_reference_look_ui_list, cancel_token,
-    classify_opened_path, decode_image_file_srgb, decode_item_pixels, load_cube_lut,
-    run_multi_recipe_export_job, set_ai_mask_component_on_recipe, set_color_range_on_recipe,
+    CombinedLutResolver, OpenedFileKind, SharedLutResolver, apply_brush_dab_to_recipe, apply_lut_to_recipe,
+    build_camera_cards_ui, build_duplicate_groups_ui, build_film_lut_notes, build_film_lut_ui_list,
+    build_reference_look_ui_list, cancel_token, classify_opened_path, decode_image_bytes_srgb,
+    decode_image_file_srgb, decode_item_pixels, load_persisted_user_luts, persist_imported_user_lut,
+    pick_skin_tone_at, recipe_needs_external_masks, rehydrate_cached_masks_for_recipe, run_multi_recipe_export_job,
+    set_ai_mask_component_on_recipe, set_color_range_on_recipe,
 };
 use crate::workspace::{
     ExportItemSpec, ExportRequest, LibrarySnapshot, WorkspaceManager, WorkspaceTab, apply_selective_paste,
-    filter_and_sort_items_multi, rate_file_with_xmp, read_snapshot, run_export_job, to_viewer_bg,
+    compute_multi_exif_summary, compute_multi_tag_counts, compute_visible_copy_rail_roles,
+    filter_and_sort_items_multi, rate_file_with_xmp, read_snapshot_with_project, run_export_job, to_viewer_bg,
     to_viewer_compare,
 };
 
@@ -196,8 +205,18 @@ enum UserEvent {
     ImmichStatus { window: Option<WindowId>, connected: Option<bool>, status: String, refresh: bool },
     /// Background 10s TeamSync tick finished.
     TeamSyncFinished,
-    /// Background 512 px edited grid thumbnail finished rendering (or cleared).
-    EditedThumbReady { file_key: i64, jpeg: Option<Vec<u8>> },
+    /// Background single-root rescan finished.
+    RootScanFinished {
+        root_key: i64,
+        stats: Option<ScanStats>,
+        select_path: Option<PathBuf>,
+    },
+    /// Background 512 px edited grid thumbnail + optional Grid-mode histogram finished rendering.
+    EditedThumbReady {
+        file_key: i64,
+        jpeg: Option<Vec<u8>>,
+        histogram: Option<Arc<Histogram>>,
+    },
     /// Open-File / Dock drop event from Finder (`kAEOpenDocuments`).
     OpenFiles(Vec<PathBuf>),
     /// A window's render thread presented its first frame.
@@ -282,6 +301,7 @@ impl FilmstripThumbCache {
         &mut self,
         ctx: &egui::Context,
         thumbs: &ThumbnailStore,
+        snap: &LibrarySnapshot,
         items: &[SessionItem],
         selected: Option<usize>,
     ) -> bool {
@@ -308,7 +328,8 @@ impl FilmstripThumbCache {
                 more_pending = true;
                 break;
             }
-            match thumbs.get(key) {
+            let master_key = snap.master_file_key(key);
+            match thumbs.get(master_key) {
                 Ok(Some(bytes)) => {
                     if let Ok(img) = self.scratch.decode_jpeg_bytes(&bytes, FILMSTRIP_THUMB_MAX_EDGE) {
                         let color_img = egui::ColorImage::from_rgba_unmultiplied(
@@ -345,20 +366,191 @@ impl FilmstripThumbCache {
     }
 }
 
-#[derive(Default)]
-struct SharedLutResolver(std::sync::RwLock<MemoryLutResolver>);
+// ---- Throttled ~65 ms latest-wins Live Preview Worker (Grid + Navigator + Histogram) ----
 
-impl SharedLutResolver {
-    fn insert(&self, lut: Arc<CubeLut>) {
-        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(lut);
+const LIVE_PREVIEW_THROTTLE: Duration = Duration::from_millis(65);
+const GRID_HISTOGRAM_MAX_EDGE: u32 = 256;
+
+struct LiveThumbJob {
+    item_key: i64,
+    master_key: i64,
+    recipe: EditRecipe,
+    lut_resolver: Arc<CombinedLutResolver>,
+    external_masks: Option<Arc<ExternalMaskProvider>>,
+    is_raw: bool,
+    as_shot_wb: Option<(f64, f64)>,
+    compute_histogram: bool,
+}
+
+struct LiveThumbPreviewWorker {
+    slot: Arc<(Mutex<Option<LiveThumbJob>>, Condvar)>,
+}
+
+impl LiveThumbPreviewWorker {
+    fn spawn(thumbs: Arc<ThumbnailStore>, proxy: EventLoopProxy<UserEvent>) -> Self {
+        let slot: Arc<(Mutex<Option<LiveThumbJob>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
+        let slot_bg = Arc::clone(&slot);
+        let _ = std::thread::Builder::new()
+            .name("mirume-live-thumb".into())
+            .spawn(move || {
+                let (lock, cvar) = &*slot_bg;
+                loop {
+                    let job = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_none() {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.take()
+                    };
+                    let Some(job) = job else { continue };
+                    let t_start = Instant::now();
+                    render_and_send_edited_thumb(&thumbs, &proxy, job);
+                    if let Some(rem) = LIVE_PREVIEW_THROTTLE.checked_sub(t_start.elapsed()) {
+                        std::thread::sleep(rem);
+                    }
+                }
+            });
+        Self { slot }
+    }
+
+    fn submit(&self, job: LiveThumbJob) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(job);
+            cvar.notify_one();
+        }
     }
 }
 
-impl LutResolver for SharedLutResolver {
-    fn resolve(&self, digest: &str) -> Option<Arc<CubeLut>> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).resolve(digest)
+fn render_and_send_edited_thumb(
+    thumbs: &ThumbnailStore,
+    proxy: &EventLoopProxy<UserEvent>,
+    job: LiveThumbJob,
+) {
+    let neutral = job.recipe.is_visually_neutral();
+    if neutral && !job.compute_histogram {
+        let _ = proxy.send_event(UserEvent::EditedThumbReady {
+            file_key: job.item_key,
+            jpeg: None,
+            histogram: None,
+        });
+        return;
     }
+
+    let Ok(Some(orig_bytes)) = thumbs.get(job.master_key) else {
+        if neutral {
+            let _ = proxy.send_event(UserEvent::EditedThumbReady {
+                file_key: job.item_key,
+                jpeg: None,
+                histogram: None,
+            });
+        }
+        return;
+    };
+    let mut scratch = DecoderScratch::new();
+    let Ok(decoded) = scratch.decode_jpeg_bytes(&orig_bytes, EDITED_THUMB_MAX_EDGE) else {
+        return;
+    };
+
+    let jpeg = if neutral {
+        None
+    } else {
+        let ctx = DevelopContext {
+            lut_resolver: Some(&*job.lut_resolver as &dyn LutResolver),
+            external_masks: job.external_masks.as_deref(),
+            is_raw: job.is_raw,
+            as_shot_wb: job.as_shot_wb,
+            orientation: 1,
+            ..DevelopContext::default()
+        };
+        render_edited_thumbnail_jpeg_with_context(&decoded, 1, &job.recipe, EDITED_THUMB_MAX_EDGE, ctx).ok()
+    };
+
+    let histogram = if job.compute_histogram {
+        let hist_img = if decoded.width.max(decoded.height) > GRID_HISTOGRAM_MAX_EDGE {
+            scratch
+                .decode_jpeg_bytes(&orig_bytes, GRID_HISTOGRAM_MAX_EDGE)
+                .unwrap_or(decoded)
+        } else {
+            decoded
+        };
+        let mut linear = Vec::with_capacity((hist_img.width * hist_img.height) as usize);
+        for px in hist_img.rgba.as_chunks::<4>().0 {
+            linear.push([
+                srgb_to_linear(f32::from(px[0]) / 255.0),
+                srgb_to_linear(f32::from(px[1]) / 255.0),
+                srgb_to_linear(f32::from(px[2]) / 255.0),
+                1.0,
+            ]);
+        }
+        let hist = if neutral {
+            compute_histogram_cpu(&linear)
+        } else {
+            let ctx = DevelopContext {
+                lut_resolver: Some(&*job.lut_resolver as &dyn LutResolver),
+                external_masks: job.external_masks.as_deref(),
+                is_raw: job.is_raw,
+                as_shot_wb: job.as_shot_wb,
+                orientation: 1,
+                ..DevelopContext::default()
+            };
+            let (developed, _ow, _oh) = render_cpu_with_context(
+                &linear,
+                hist_img.width,
+                hist_img.height,
+                &job.recipe,
+                MomentsQuality::Drag,
+                ctx,
+            );
+            compute_histogram_cpu(&developed)
+        };
+        Some(Arc::new(hist))
+    } else {
+        None
+    };
+
+    let _ = proxy.send_event(UserEvent::EditedThumbReady {
+        file_key: job.item_key,
+        jpeg,
+        histogram,
+    });
 }
+
+// ---- Secondary multi-pane Grid/Viewer models & Triage undo stack ----------------
+
+struct SecondaryGridPane {
+    scope: SidebarScope,
+    multi_scopes: Vec<SidebarScope>,
+    filter: GridFilter,
+    selected_key: Option<i64>,
+    snapshot_rev: u64,
+    items: Vec<SessionItem>,
+    grid: GridModel,
+}
+
+struct SecondaryViewerPane {
+    selected_key: Option<i64>,
+    snapshot_rev: u64,
+    recipe_hash: String,
+    viewer: ViewerModel,
+}
+
+#[derive(Clone, Debug)]
+struct TriageItemState {
+    item_key: i64,
+    rating: Option<u8>,
+    is_rejected: bool,
+    label: Option<String>,
+    is_binned: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TriageBatchOp {
+    before: Vec<TriageItemState>,
+    after: Vec<TriageItemState>,
+}
+
+const MAX_TRIAGE_UNDO: usize = 64;
 
 // ---- per-window state ------------------------------------------------------------
 
@@ -369,7 +561,7 @@ struct ChromeTarget {
 }
 
 struct SelectedMeta {
-    file_key: i64,
+    item_key: i64,
     db_revision: u64,
     exif: Option<FileMetadata>,
     note: Option<String>,
@@ -381,6 +573,9 @@ struct SelectedMeta {
 }
 
 struct ActiveEdit {
+    /// Grid/Viewer item key (`> 0` for master, `< 0` synthetic key for virtual copy tile).
+    item_key: i64,
+    /// Underlying SQLite `file.key` (`> 0`).
     file_key: i64,
     copy_id: Option<String>,
     recipe: EditRecipe,
@@ -393,6 +588,10 @@ struct Win {
     layer: LayerHandle,
     grid: GridModel,
     viewer: ViewerModel,
+    extra_grids: HashMap<u64, SecondaryGridPane>,
+    extra_viewers: HashMap<u64, SecondaryViewerPane>,
+    marquee_base_selection: Option<(egui::Pos2, GridSelection)>,
+    edited_preview_tex: Option<(i64, egui::TextureHandle, [u32; 2])>,
     workspace: WorkspaceManager,
     /// Filtered & sorted view of `App::snapshot.items` shown in the active tab.
     items: Vec<SessionItem>,
@@ -405,18 +604,25 @@ struct Win {
     surround_bg: SurroundBg,
     showing_jpeg_companion: bool,
     has_faces: bool,
+    detected_face_count: usize,
     foreign_xmp: Option<ForeignXmpBannerUi>,
     foreign_xmp_checked_key: Option<i64>,
     active_brush_stroke_open: bool,
     active_look_profile: Option<(String, LookMatchReferenceProfile)>,
     external_masks: ExternalMaskProvider,
     edited_thumb_dirty: bool,
+    grid_hist_needs_refresh: bool,
     last_traffic_lights_alpha: f32,
+    last_window_title: String,
+    last_cursor_x_frac: f32,
+    /// Last committed master/copy recipe awaiting the opt-in develop `.xmp` sidecar write.
+    pending_xmp_edit: Option<(i64, Option<String>, EditRecipe)>,
+    cached_multi_exif: Option<(Vec<i64>, u64, Option<MultiExifSummaryUi>)>,
     /// Cached metadata/notes/tags/snapshots/copies for the currently selected item.
     selected_meta: Option<SelectedMeta>,
     /// Active virtual copy ID for the selected item (`None` = Master).
     active_copy_id: Option<String>,
-    /// Loaded edit state for `(file_key, active_copy_id)`.
+    /// Loaded edit state for `(item_key, file_key, active_copy_id)`.
     active_edit: Option<ActiveEdit>,
     /// Bounded egui texture cache for real thumbnails in the viewer filmstrip.
     filmstrip_thumbs: FilmstripThumbCache,
@@ -483,6 +689,7 @@ impl Win {
 
         let at_top = self.grid.scroll() <= 0.5;
         let grid_items: Vec<GridItem> = self.items.iter().map(to_grid_item).collect();
+        self.grid.set_group_by_day(filter.sort.groups_by_day());
         self.grid.set_items(grid_items, grid_order);
         if at_top {
             // Streaming scan batches keep a browser that sits at the top at the top.
@@ -545,7 +752,14 @@ impl Win {
             self.foreign_xmp = None;
             self.foreign_xmp_checked_key = None;
             self.has_faces = false;
+            self.detected_face_count = 0;
             self.active_brush_stroke_open = false;
+            self.grid_hist_needs_refresh = true;
+            if let Some((tex_key, _, _)) = &self.edited_preview_tex
+                && Some(*tex_key) != next_key
+            {
+                self.edited_preview_tex = None;
+            }
         }
         self.selected = next;
         self.tab_mut().selected_key = next_key;
@@ -713,20 +927,25 @@ impl Win {
         }
     }
 
-    fn sync_selection_meta(&mut self, library: &Library) {
+    fn sync_selection_meta(&mut self, library: &Library, snap: &LibrarySnapshot) {
         let cur_key = self.selected.and_then(|i| self.items.get(i)).map(|it| it.key);
         let rev = library.revision();
+        if let Some(ik) = cur_key
+            && let (_, Some(vc_cid), _) = snap.resolve_item_target(ik)
+        {
+            self.active_copy_id = Some(vc_cid.to_owned());
+        }
         let up_to_date = match (&self.selected_meta, cur_key) {
             (None, None) => true,
-            (Some(m), Some(k)) => m.file_key == k && m.db_revision == rev,
+            (Some(m), Some(k)) => m.item_key == k && m.db_revision == rev,
             _ => false,
         };
         if up_to_date {
             return;
         }
-        self.selected_meta = cur_key.map(|file_key| {
+        self.selected_meta = cur_key.map(|item_key| {
+            let (file_key, item_vc_cid, _) = snap.resolve_item_target(item_key);
             let exif = library.metadata(file_key).ok().flatten();
-            let note = library.note(file_key).ok().flatten();
             let tags = library.user_tags(file_key).unwrap_or_default();
             let snapshots = library.edit_snapshots(file_key).unwrap_or_default();
             let snapshot_entries = snapshots
@@ -738,8 +957,17 @@ impl Win {
                 .iter()
                 .map(|c| CopyEntry { id: c.id.clone(), number: c.number, has_edit: c.edit_recipe.is_some() })
                 .collect();
+            let eff_cid = item_vc_cid.or(self.active_copy_id.as_deref());
+            let note = if let Some(cid) = eff_cid {
+                copies
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .and_then(|c| c.note.clone())
+            } else {
+                library.note(file_key).ok().flatten()
+            };
             SelectedMeta {
-                file_key,
+                item_key,
                 db_revision: rev,
                 exif,
                 note,
@@ -761,19 +989,29 @@ impl Win {
         }
     }
 
-    fn sync_edit_for_selection(&mut self, library: &Library) {
-        let cur_key = self.selected.and_then(|i| self.items.get(i)).map(|it| it.key);
+    fn sync_edit_for_selection(
+        &mut self,
+        library: &Library,
+        snap: &LibrarySnapshot,
+        ai_cache: Option<&AiMaskCache>,
+    ) -> bool {
+        let cur_item = self.selected.and_then(|i| self.items.get(i)).cloned();
+        let cur_key = cur_item.as_ref().map(|it| it.key);
+        let eff_copy_id = cur_key.and_then(|ik| {
+            let (_, vc_cid, _) = snap.resolve_item_target(ik);
+            vc_cid.map(str::to_owned).or_else(|| self.active_copy_id.clone())
+        });
         let same_target = match (&self.active_edit, cur_key) {
             (None, None) => true,
-            (Some(e), Some(k)) => e.file_key == k && e.copy_id == self.active_copy_id,
+            (Some(e), Some(k)) => e.item_key == k && e.copy_id == eff_copy_id,
             _ => false,
         };
         if same_target {
-            return;
+            return false;
         }
-        let copy_id = self.active_copy_id.clone();
-        self.active_edit = cur_key.map(|file_key| {
-            let recipe = if let Some(cid) = &copy_id {
+        self.active_edit = cur_item.as_ref().map(|item| {
+            let (file_key, _, _) = snap.resolve_item_target(item.key);
+            let recipe = if let Some(cid) = &eff_copy_id {
                 self.selected_meta
                     .as_ref()
                     .and_then(|m| m.copies.iter().find(|c| c.id == *cid))
@@ -789,15 +1027,51 @@ impl Win {
                     .unwrap_or_default()
             };
             let history = EditHistory::new(recipe.clone());
-            ActiveEdit { file_key, copy_id, recipe, history }
+            ActiveEdit {
+                item_key: item.key,
+                file_key,
+                copy_id: eff_copy_id.clone(),
+                recipe,
+                history,
+            }
         });
         let recipe = self.active_edit.as_ref().map(|e| e.recipe.clone()).unwrap_or_default();
         self.external_masks = ExternalMaskProvider::default();
-        self.viewer.set_external_masks(None);
+        self.detected_face_count = 0;
+        self.has_faces = false;
+        if let (Some(item), Some(cache)) = (cur_item.as_ref(), ai_cache) {
+            let master_key = snap.master_file_key(item.key);
+            let (prov, face_cnt) = rehydrate_cached_masks_for_recipe(
+                cache,
+                master_key,
+                item.size,
+                item.orientation,
+                item.pixel_size,
+                &recipe,
+            );
+            if let Some(cnt) = face_cnt {
+                self.detected_face_count = cnt;
+                self.has_faces = cnt > 0;
+            }
+            let has_any_mask = prov.subject.is_some()
+                || prov.people.is_some()
+                || !prov.selections.is_empty()
+                || !prov.faces.is_empty();
+            self.external_masks = prov;
+            if has_any_mask || recipe_needs_external_masks(&recipe) {
+                self.viewer.set_external_masks(Some(Arc::new(self.external_masks.clone())));
+            } else {
+                self.viewer.set_external_masks(None);
+            }
+        } else {
+            self.viewer.set_external_masks(None);
+        }
         self.viewer.set_recipe(recipe, false);
+        self.grid_hist_needs_refresh = true;
         if self.viewer.publish() {
             self.renderer.request_frame();
         }
+        true
     }
 
     fn persist_edit(library: &Library, file_key: i64, copy_id: Option<&str>, recipe: &EditRecipe) {
@@ -817,76 +1091,84 @@ impl Win {
         }
     }
 
-    fn commit_recipe(&mut self, library: &Library, recipe: EditRecipe) {
+    fn commit_recipe(&mut self, library: &Library, recipe: EditRecipe) -> Option<(i64, Option<String>, EditRecipe)> {
         if let Some(edit) = &mut self.active_edit {
             let norm = recipe.normalized();
             edit.history.push(norm.clone());
             edit.recipe = norm.clone();
-            Win::persist_edit(library, edit.file_key, edit.copy_id.as_deref(), &norm);
-            if edit.copy_id.is_none() {
-                self.edited_thumb_dirty = true;
-            }
-            self.viewer.set_recipe(norm, false);
+            let fk = edit.file_key;
+            let cid = edit.copy_id.clone();
+            Win::persist_edit(library, fk, cid.as_deref(), &norm);
+            self.edited_thumb_dirty = true;
+            self.pending_xmp_edit = Some((fk, cid.clone(), norm.clone()));
+            self.viewer.set_recipe(norm.clone(), false);
             if self.viewer.publish() {
                 self.renderer.request_frame();
             }
             self.dirty = true;
+            return Some((fk, cid, norm));
         }
+        None
     }
 
-    fn undo_edit(&mut self, library: &Library) -> bool {
+    fn undo_edit(&mut self, library: &Library) -> Option<(i64, Option<String>, EditRecipe)> {
         if let Some(edit) = &mut self.active_edit
             && let Some(prev) = edit.history.undo().cloned()
         {
             edit.recipe = prev.clone();
-            Win::persist_edit(library, edit.file_key, edit.copy_id.as_deref(), &prev);
-            if edit.copy_id.is_none() {
-                self.edited_thumb_dirty = true;
-            }
-            self.viewer.set_recipe(prev, false);
+            let fk = edit.file_key;
+            let cid = edit.copy_id.clone();
+            Win::persist_edit(library, fk, cid.as_deref(), &prev);
+            self.edited_thumb_dirty = true;
+            self.pending_xmp_edit = Some((fk, cid.clone(), prev.clone()));
+            self.viewer.set_recipe(prev.clone(), false);
             if self.viewer.publish() {
                 self.renderer.request_frame();
             }
             self.dirty = true;
-            return true;
+            return Some((fk, cid, prev));
         }
-        false
+        None
     }
 
-    fn redo_edit(&mut self, library: &Library) -> bool {
+    fn redo_edit(&mut self, library: &Library) -> Option<(i64, Option<String>, EditRecipe)> {
         if let Some(edit) = &mut self.active_edit
             && let Some(next) = edit.history.redo().cloned()
         {
             edit.recipe = next.clone();
-            Win::persist_edit(library, edit.file_key, edit.copy_id.as_deref(), &next);
-            if edit.copy_id.is_none() {
-                self.edited_thumb_dirty = true;
-            }
-            self.viewer.set_recipe(next, false);
+            let fk = edit.file_key;
+            let cid = edit.copy_id.clone();
+            Win::persist_edit(library, fk, cid.as_deref(), &next);
+            self.edited_thumb_dirty = true;
+            self.pending_xmp_edit = Some((fk, cid.clone(), next.clone()));
+            self.viewer.set_recipe(next.clone(), false);
             if self.viewer.publish() {
                 self.renderer.request_frame();
             }
             self.dirty = true;
-            return true;
+            return Some((fk, cid, next));
         }
-        false
+        None
     }
 
-    fn jump_edit_history(&mut self, library: &Library, index: usize) {
+    fn jump_edit_history(&mut self, library: &Library, index: usize) -> Option<(i64, Option<String>, EditRecipe)> {
         if let Some(edit) = &mut self.active_edit
             && let Some(target) = edit.history.jump(index).cloned()
         {
             edit.recipe = target.clone();
-            Win::persist_edit(library, edit.file_key, edit.copy_id.as_deref(), &target);
-            if edit.copy_id.is_none() {
-                self.edited_thumb_dirty = true;
-            }
-            self.viewer.set_recipe(target, false);
+            let fk = edit.file_key;
+            let cid = edit.copy_id.clone();
+            Win::persist_edit(library, fk, cid.as_deref(), &target);
+            self.edited_thumb_dirty = true;
+            self.pending_xmp_edit = Some((fk, cid.clone(), target.clone()));
+            self.viewer.set_recipe(target.clone(), false);
             if self.viewer.publish() {
                 self.renderer.request_frame();
             }
             self.dirty = true;
+            return Some((fk, cid, target));
         }
+        None
     }
 
     fn set_compare(&mut self, choice: CompareChoice) {
@@ -985,7 +1267,8 @@ struct App {
     queued: Vec<(CommandId, Vec<String>)>,
     /// `--exec` commands waiting until the initial `--open` scan finishes.
     after_scan_exec: Vec<(CommandId, Vec<String>)>,
-    pending_drops: Vec<PathBuf>,
+    /// `(window, path, copy_and_import_left_zone)`
+    pending_drops: Vec<(Option<WindowId>, PathBuf, bool)>,
     tr: Tr,
     settings: Settings,
     look: SystemLook,
@@ -998,21 +1281,40 @@ struct App {
     first_present: bool,
     // Wave-3 shared view-model caches & background services
     film_luts_ui: Vec<FilmLutUi>,
+    user_luts_ui: Vec<FilmLutUi>,
+    user_luts_base_dir: Option<PathBuf>,
+    film_lut_notes: HashMap<String, FilmLutNotesUi>,
     reference_looks_ui: Vec<ReferenceLookUi>,
     camera_cards_ui: Vec<CameraCardUi>,
     recent_projects: Vec<PathBuf>,
     project_name: Option<String>,
     project_path: Option<PathBuf>,
+    active_project_roots: Option<Vec<PathBuf>>,
     team_claim: Option<TeamClaimBannerUi>,
+    team_shared_roots: Vec<TeamSharedRootUi>,
+    team_people: Vec<TeamPersonUi>,
+    team_reviews: Vec<TeamReviewUi>,
+    team_scope_claims: HashMap<String, String>,
+    local_scope_claims: HashMap<String, String>,
+    scanning_roots: HashSet<i64>,
     can_put_back_trash: bool,
     next_activity_id: u64,
     activities: Vec<ActivityEntryUi>,
     activity_cancellers: HashMap<u64, Arc<AtomicBool>>,
     last_team_sync: Instant,
     team_sync_in_flight: Arc<AtomicBool>,
+    last_project_lock_refresh: Instant,
+    last_immich_due_check: Instant,
+    immich_sync_in_flight: Arc<AtomicBool>,
     volume_watcher: VolumeWatcher,
     last_volume_poll: Instant,
     custom_luts: Arc<SharedLutResolver>,
+    lut_resolver: Arc<CombinedLutResolver>,
+    ai_cache: Arc<AiMaskCache>,
+    live_thumb_worker: LiveThumbPreviewWorker,
+    seeded_edited_thumbs: HashSet<i64>,
+    triage_undo: VecDeque<TriageBatchOp>,
+    triage_redo: VecDeque<TriageBatchOp>,
 }
 
 struct Bench {
@@ -1073,38 +1375,167 @@ impl App {
     fn refresh_session_views(&mut self) {
         if let Ok(s) = self.session.try_lock() {
             self.film_luts_ui = build_film_lut_ui_list(&s);
+            if self.film_lut_notes.is_empty() {
+                self.film_lut_notes = build_film_lut_notes(&s);
+            }
             self.reference_looks_ui = build_reference_look_ui_list(&s);
             self.camera_cards_ui = build_camera_cards_ui(&s);
             self.can_put_back_trash = s.can_put_back_trash();
             if let Some(info) = s.project_info() {
                 self.project_name = Some(info.name);
                 self.project_path = Some(info.path);
+                self.active_project_roots = s.active_project_roots();
             } else {
                 self.project_name = None;
                 self.project_path = None;
+                self.active_project_roots = None;
             }
             if !s.recent_projects().is_empty() {
                 self.recent_projects = s.recent_projects().to_vec();
             }
+
+            // Populate Team shared roots, online peers, active review claims & scope claims.
+            if self.snapshot.team_status.connected {
+                let st = s.team().status();
+                let self_author = self.snapshot.team_status.author.clone();
+                let db_roots = self.library.roots().unwrap_or_default();
+
+                self.team_shared_roots = st
+                    .roots
+                    .iter()
+                    .map(|tr| TeamSharedRootUi {
+                        id: tr.id.as_str().to_owned(),
+                        label: tr.name.clone(),
+                        local_path: tr.local_path.as_deref().map(PathBuf::from),
+                    })
+                    .collect();
+
+                let mut team_id_to_local_rk: HashMap<String, (i64, String)> = HashMap::new();
+                for tr in &st.roots {
+                    if let Some(loc) = tr.local_path.as_deref() {
+                        let loc_p = PathBuf::from(loc);
+                        let loc_c = loc_p.canonicalize().unwrap_or(loc_p);
+                        if let Some(dr) = db_roots.iter().find(|r| {
+                            let rp = PathBuf::from(&r.path);
+                            rp.canonicalize().unwrap_or(rp) == loc_c
+                        }) {
+                            let name = Path::new(&dr.path)
+                                .file_name()
+                                .map_or_else(|| tr.name.clone(), |n| n.to_string_lossy().into_owned());
+                            team_id_to_local_rk.insert(tr.id.as_str().to_owned(), (dr.key, name));
+                        }
+                    }
+                }
+
+                let mut people = Vec::new();
+                let mut seen_authors = HashSet::new();
+                for p in &st.presences {
+                    if !p.author.is_empty() && seen_authors.insert(p.author.clone()) {
+                        let active_scope = st
+                            .claims
+                            .iter()
+                            .find(|c| c.author == p.author)
+                            .map(|c| {
+                                if c.folder.is_empty() {
+                                    team_id_to_local_rk
+                                        .get(c.root.as_str())
+                                        .map_or_else(|| c.root.as_str().to_owned(), |(_, n)| n.clone())
+                                } else {
+                                    c.folder.clone()
+                                }
+                            });
+                        people.push(TeamPersonUi {
+                            author: p.author.clone(),
+                            active_scope,
+                            online: true,
+                        });
+                    }
+                }
+                for m in &st.members {
+                    if !m.author.is_empty() && seen_authors.insert(m.author.clone()) {
+                        people.push(TeamPersonUi {
+                            author: m.author.clone(),
+                            active_scope: None,
+                            online: m.author == self_author,
+                        });
+                    }
+                }
+                self.team_people = people;
+
+                let mut reviews = Vec::new();
+                let mut scope_claims = self.local_scope_claims.clone();
+                for c in &st.claims {
+                    let clean_rel = c.folder.trim_matches('/');
+                    let (scope_key, scope_label) = match team_id_to_local_rk.get(c.root.as_str()) {
+                        Some((rk, root_name)) => {
+                            if clean_rel.is_empty() {
+                                (format!("root:{rk}"), root_name.clone())
+                            } else {
+                                (format!("folder:{rk}:{clean_rel}"), format!("{root_name}/{clean_rel}"))
+                            }
+                        }
+                        None => {
+                            let r_label = st
+                                .roots
+                                .iter()
+                                .find(|r| r.id == c.root)
+                                .map_or_else(|| c.root.as_str().to_owned(), |r| r.name.clone());
+                            if clean_rel.is_empty() {
+                                (format!("teamroot:{}", c.root.as_str()), r_label)
+                            } else {
+                                (format!("teamroot:{}:{clean_rel}", c.root.as_str()), format!("{r_label}/{clean_rel}"))
+                            }
+                        }
+                    };
+                    scope_claims.insert(scope_key.clone(), c.author.clone());
+                    reviews.push(TeamReviewUi {
+                        scope_key,
+                        scope_label,
+                        claimed_by: c.author.clone(),
+                        claimed_by_self: c.author == self_author,
+                    });
+                }
+                for (sk, who) in &self.local_scope_claims {
+                    if !reviews.iter().any(|r| &r.scope_key == sk) {
+                        reviews.push(TeamReviewUi {
+                            scope_key: sk.clone(),
+                            scope_label: sk.clone(),
+                            claimed_by: who.clone(),
+                            claimed_by_self: *who == self_author,
+                        });
+                    }
+                }
+                self.team_reviews = reviews;
+                self.team_scope_claims = scope_claims;
+            } else {
+                self.team_shared_roots.clear();
+                self.team_people.clear();
+                self.team_reviews.clear();
+                self.team_scope_claims.clear();
+                self.local_scope_claims.clear();
+            }
         }
         self.team_claim = if self.snapshot.team_status.connected {
             let active_peers = self
-                .session
-                .try_lock()
-                .map(|s| {
-                    s.team()
-                        .status()
-                        .presences
-                        .iter()
-                        .map(|p| p.author.clone())
-                        .filter(|a| !a.is_empty() && a != &self.snapshot.team_status.author)
-                        .collect()
-                })
-                .unwrap_or_default();
+                .team_people
+                .iter()
+                .filter(|p| p.online && !p.author.is_empty() && p.author != self.snapshot.team_status.author)
+                .map(|p| p.author.clone())
+                .collect();
+            let first_review = self.team_reviews.first();
+            let claimed_by = first_review
+                .map(|r| r.claimed_by.clone())
+                .or_else(|| self.team_claim.as_ref().and_then(|c| c.claimed_by.clone()));
+            let claimed_by_self = first_review
+                .map(|r| r.claimed_by_self)
+                .unwrap_or_else(|| self.team_claim.as_ref().is_some_and(|c| c.claimed_by_self));
+            let scope_label = first_review
+                .map(|r| r.scope_label.clone())
+                .unwrap_or_else(|| self.snapshot.team_status.team_name.clone());
             Some(TeamClaimBannerUi {
-                scope_label: self.snapshot.team_status.team_name.clone(),
-                claimed_by: self.team_claim.as_ref().and_then(|c| c.claimed_by.clone()),
-                claimed_by_self: self.team_claim.as_ref().is_some_and(|c| c.claimed_by_self),
+                scope_label,
+                claimed_by,
+                claimed_by_self,
                 active_peers,
             })
         } else {
@@ -1189,14 +1620,85 @@ impl App {
     }
 
     fn refresh_snapshot(&mut self, last_scan: Option<ScanStats>) {
+        self.refresh_session_views();
         let scan = last_scan.or_else(|| self.snapshot.last_scan.clone());
-        self.snapshot = read_snapshot(&self.library, &self.thumbs, scan);
+        self.snapshot = read_snapshot_with_project(
+            &self.library,
+            &self.thumbs,
+            scan,
+            self.active_project_roots.as_deref(),
+        );
         for root in &self.snapshot.roots {
             let _ = self.gate.protect(root);
         }
+        // Re-sync Team claims after snapshot reload in case `team_status.connected` changed.
         self.refresh_session_views();
+        let vc_masters = self.snapshot.virtual_copy_masters();
         for win in self.windows.values_mut() {
+            win.layer.set_virtual_copy_masters(vc_masters.clone());
             win.sync_items(&self.snapshot);
+        }
+        self.seed_pending_edited_thumbnails();
+    }
+
+    fn seed_pending_edited_thumbnails(&mut self) {
+        let mut to_render: Vec<(i64, i64, bool)> = Vec::new();
+        for it in &self.snapshot.items {
+            if it.has_edit && !self.seeded_edited_thumbs.contains(&it.key) {
+                let mk = self.snapshot.master_file_key(it.key);
+                if self.snapshot.thumb_sizes.contains_key(&mk) {
+                    self.seeded_edited_thumbs.insert(it.key);
+                    to_render.push((it.key, mk, it.kind == MediaKind::Raw));
+                    if to_render.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+        }
+        if to_render.is_empty() {
+            return;
+        }
+        for (item_key, master_key, is_raw) in to_render {
+            let recipe = self.item_recipe(item_key);
+            self.schedule_edited_thumb_with_context(item_key, master_key, recipe, None, is_raw, None, false);
+        }
+    }
+
+    /// Imports a user `.cube` LUT, persists it under `UserLuts/` so it survives restarts,
+    /// and points every viewer at the combined (bundled + user) resolver.
+    fn import_user_lut(&mut self, path: &Path) -> Result<(String, String), String> {
+        let res = persist_imported_user_lut(
+            self.user_luts_base_dir.as_deref(),
+            &self.gate,
+            path,
+            &self.custom_luts,
+            &mut self.user_luts_ui,
+        )?;
+        for win in self.windows.values_mut() {
+            win.viewer.set_lut_resolver(Some(Arc::clone(&self.lut_resolver) as Arc<dyn LutResolver>));
+            win.dirty = true;
+        }
+        Ok(res)
+    }
+
+    /// Loads the persisted recipe for any grid item key (master file or synthetic virtual copy).
+    fn item_recipe(&self, item_key: i64) -> EditRecipe {
+        match self.snapshot.resolve_item_target(item_key) {
+            (master_key, Some(cid), _) => self
+                .library
+                .virtual_copies(master_key)
+                .ok()
+                .and_then(|vcs| vcs.into_iter().find(|c| c.id == cid))
+                .and_then(|c| c.edit_recipe)
+                .and_then(|b| EditRecipe::from_json_bytes(&b).ok())
+                .unwrap_or_default(),
+            (master_key, None, _) => self
+                .library
+                .file_edit(master_key)
+                .ok()
+                .flatten()
+                .and_then(|r| EditRecipe::from_json_bytes(&r.recipe).ok())
+                .unwrap_or_default(),
         }
     }
 
@@ -1308,17 +1810,30 @@ impl App {
         trace(self.started, "window + gpu");
         let size = window.inner_size();
         let scale = window.scale_factor();
-        let initial_tab = match custom_tab {
+        let is_first_main_window = custom_tab.is_none() && self.order.is_empty();
+        let workspace = match custom_tab {
             Some(mut t) => {
                 t.id = 1;
-                t
+                WorkspaceManager::new(t)
             }
             None => {
-                let mut t = WorkspaceTab::new(1, self.prefs.sidebar_scope());
-                t.filter.sort = self.prefs.sort_mode();
-                t
+                if is_first_main_window
+                    && let Some(tree) = &self.prefs.workspace_tree
+                {
+                    let mut ws = WorkspaceManager::from_tree_ui(tree);
+                    let default_sort = self.prefs.sort_mode();
+                    ws.for_each_tab_mut(|tab| {
+                        tab.filter.sort = default_sort;
+                    });
+                    ws
+                } else {
+                    let mut t = WorkspaceTab::new(1, self.prefs.sidebar_scope());
+                    t.filter.sort = self.prefs.sort_mode();
+                    WorkspaceManager::new(t)
+                }
             }
         };
+        let initial_tab = workspace.active_tab().clone();
         let (initial_items, initial_order) = filter_and_sort_items_multi(
             &self.snapshot,
             &initial_tab.scope,
@@ -1339,6 +1854,7 @@ impl App {
             },
             scale,
         );
+        grid.set_group_by_day(initial_tab.filter.sort.groups_by_day());
         if let Some(idx) = initial_selected {
             grid.select_single(Some(idx as u32));
         }
@@ -1353,7 +1869,7 @@ impl App {
             ActiveMode::TestPattern
         } else if self.snapshot.roots.is_empty() || initial_items.is_empty() {
             ActiveMode::Empty
-        } else if initial_tab.split {
+        } else if workspace.has_split() || initial_tab.split {
             ActiveMode::Split
         } else if initial_tab.viewing && initial_selected.is_some() {
             ActiveMode::Viewer
@@ -1361,6 +1877,7 @@ impl App {
             ActiveMode::Grid
         };
         let layer_handle = LayerHandle::new(initial_mode);
+        layer_handle.set_virtual_copy_masters(self.snapshot.virtual_copy_masters());
         let layer_cfg = ContentConfig {
             handle: layer_handle.clone(),
             grid_slot: grid.view_slot(),
@@ -1457,14 +1974,18 @@ impl App {
         }
         let id = window.id();
         let mut viewer = viewer;
-        viewer.set_lut_resolver(Some(Arc::clone(&self.custom_luts) as Arc<dyn LutResolver>));
+        viewer.set_lut_resolver(Some(Arc::clone(&self.lut_resolver) as Arc<dyn LutResolver>));
         let mut win = Win {
             window,
             renderer,
             layer: layer_handle,
             grid,
             viewer,
-            workspace: WorkspaceManager::new(initial_tab),
+            extra_grids: HashMap::new(),
+            extra_viewers: HashMap::new(),
+            marquee_base_selection: None,
+            edited_preview_tex: None,
+            workspace,
             items: initial_items,
             selected: initial_selected,
             video_player: None,
@@ -1475,13 +1996,19 @@ impl App {
             surround_bg: self.settings.default_surround_bg,
             showing_jpeg_companion: false,
             has_faces: false,
+            detected_face_count: 0,
             foreign_xmp: None,
             foreign_xmp_checked_key: None,
             active_brush_stroke_open: false,
             active_look_profile: None,
             external_masks: ExternalMaskProvider::default(),
             edited_thumb_dirty: false,
+            grid_hist_needs_refresh: true,
             last_traffic_lights_alpha: 1.0,
+            last_window_title: String::from("Mirume"),
+            last_cursor_x_frac: 0.75,
+            pending_xmp_edit: None,
+            cached_multi_exif: None,
             selected_meta: None,
             active_copy_id: None,
             active_edit: None,
@@ -1507,6 +2034,7 @@ impl App {
             last_ticket: 0,
             want_present,
         };
+        win.sync_items(&self.snapshot);
         win.sync_video_player();
         self.sync_immich_settings_into_window(&mut win);
         self.windows.insert(id, win);
@@ -1629,18 +2157,44 @@ impl App {
             raw.events.push(egui::Event::PointerGone);
         }
 
-        win.sync_selection_meta(&library);
-        win.sync_edit_for_selection(&library);
+        let applies_log_correction = self.settings.applies_log_correction;
+        let ai_cache = Arc::clone(&self.ai_cache);
+        let lut_resolver = Arc::clone(&self.lut_resolver);
+
+        win.sync_selection_meta(&library, &self.snapshot);
+        win.sync_edit_for_selection(&library, &self.snapshot, Some(&ai_cache));
+
+        // Update window title ("Mirume — <project or scope>") when project or scope changes.
+        let context_title = self
+            .project_name
+            .clone()
+            .unwrap_or_else(|| win.tab().title(sidebar_data, &self.tr));
+        let desired_title = format!("Mirume — {context_title}");
+        if desired_title != win.last_window_title {
+            win.window.set_title(&desired_title);
+            win.last_window_title = desired_title;
+        }
 
         // Non-blocking foreign XMP detection (Lightroom crs:) & automatic video LOG detection.
         if let Some(item) = win.selected.and_then(|i| win.items.get(i)) {
-            if read_foreign_xmp && win.foreign_xmp_checked_key != Some(item.key) {
+            if win.foreign_xmp_checked_key != Some(item.key) {
                 win.foreign_xmp_checked_key = Some(item.key);
                 if let Ok(s) = session_arc.try_lock() {
-                    win.foreign_xmp = s.detect_foreign_xmp(&item.path).ok().flatten().map(|info| {
-                        ForeignXmpBannerUi { item_key: item.key, source_app: info.source_app }
-                    });
+                    if read_foreign_xmp {
+                        let master_key = self.snapshot.master_file_key(item.key);
+                        win.foreign_xmp = s
+                            .detect_foreign_xmp_for_item(master_key, &item.path)
+                            .ok()
+                            .flatten()
+                            .map(|info| ForeignXmpBannerUi {
+                                item_key: item.key,
+                                source_app: info.source_app,
+                            });
+                    } else {
+                        win.foreign_xmp = None;
+                    }
                     if item.kind == MediaKind::Video
+                        && applies_log_correction
                         && win.log_profile.is_none()
                         && let LogDetectionOutcome::Log(det) = s.detect_log_profile(&item.path, None)
                         && det.confidence.applies_automatically()
@@ -1666,9 +2220,42 @@ impl App {
         let need_filmstrip_thumbs = viewing && !win.ui.focus_mode && (win.ui.filmstrip_pinned || win.ui.filmstrip_peeked);
         let need_navigator_thumb = win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit && win.ui.navigator_open;
         if need_filmstrip_thumbs || need_navigator_thumb {
-            let more = win.filmstrip_thumbs.pump(&win.ctx, &thumbs, &win.items, win.selected);
+            let more = win.filmstrip_thumbs.pump(&win.ctx, &thumbs, &self.snapshot, &win.items, win.selected);
             if more {
                 win.dirty = true;
+            }
+        }
+
+        // In Grid mode (`!viewing && !split_active`), compute live CPU preview + Histogram whenever
+        // the Edit Inspector is visible and selection/recipe changed.
+        if !viewing
+            && !split_active
+            && win.grid_hist_needs_refresh
+            && win.ui.inspector
+            && win.ui.inspector_face == InspectorFace::Edit
+        {
+            win.grid_hist_needs_refresh = false;
+            if let Some(edit) = &win.active_edit {
+                let is_raw = win
+                    .selected
+                    .and_then(|i| win.items.get(i))
+                    .is_some_and(|it| it.kind == MediaKind::Raw);
+                let as_shot_wb = win.layer.as_shot_wb_slot().get();
+                let ext = (!win.external_masks.faces.is_empty()
+                    || win.external_masks.subject.is_some()
+                    || win.external_masks.people.is_some()
+                    || !win.external_masks.selections.is_empty())
+                .then(|| Arc::new(win.external_masks.clone()));
+                self.live_thumb_worker.submit(LiveThumbJob {
+                    item_key: edit.item_key,
+                    master_key: edit.file_key,
+                    recipe: edit.recipe.clone(),
+                    lut_resolver: Arc::clone(&lut_resolver),
+                    external_masks: ext,
+                    is_raw,
+                    as_shot_wb,
+                    compute_histogram: true,
+                });
             }
         }
 
@@ -1677,9 +2264,11 @@ impl App {
             && (viewing || split_active);
         win.viewer.set_want_histogram(want_hist);
 
+        win.grid.set_group_by_day(win.tab().filter.sort.groups_by_day());
         let mut grid_headers = Vec::new();
         let mut visible_tiles = Vec::new();
         let mut day_bands = Vec::new();
+        let mut day_spans = Vec::new();
         let mut grid_visible_fraction = 1.0f32;
         if grid_visible {
             win.grid.visible_headers_with_counts(|day, count, r| {
@@ -1690,7 +2279,12 @@ impl App {
                 let aspect = win
                     .items
                     .get(index as usize)
-                    .and_then(|it| self.snapshot.thumb_sizes.get(&it.key))
+                    .and_then(|it| {
+                        self.snapshot
+                            .thumb_sizes
+                            .get(&it.key)
+                            .or_else(|| self.snapshot.thumb_sizes.get(&self.snapshot.master_file_key(it.key)))
+                    })
                     .map(|&(tw, th)| tw as f32 / th.max(1) as f32);
                 visible_tiles.push(VisibleTile {
                     index: index as usize,
@@ -1705,6 +2299,7 @@ impl App {
                 .into_iter()
                 .map(|(day, count)| DayBand { day, count })
                 .collect();
+            day_spans = win.grid.day_spans();
             grid_visible_fraction = win.grid.visible_fraction() as f32;
         }
         let grid_scroll_fraction = win.grid.scroll_fraction() as f32;
@@ -1719,7 +2314,16 @@ impl App {
         let latest_histogram = win.layer.histogram_slot().latest();
         win.last_histogram_ptr = latest_histogram.as_ref().map_or(0, |h| Arc::as_ptr(h) as usize);
         win.last_viewer_image_size = win.layer.active_viewer_image_size();
-        win.ui.diagnostics.hovered_zone = win.layer.pointer_sample_slot().latest().map(|s| s.zone);
+        let latest_pointer_sample = win.layer.pointer_sample_slot().latest();
+        win.ui.diagnostics.hovered_zone = latest_pointer_sample.map(|s| s.zone);
+        let pointer_rgb_zone = latest_pointer_sample.map(|s| {
+            let srgb = [
+                encode_display_scalar(s.rgb_linear[0]).clamp(0.0, 1.0),
+                encode_display_scalar(s.rgb_linear[1]).clamp(0.0, 1.0),
+                encode_display_scalar(s.rgb_linear[2]).clamp(0.0, 1.0),
+            ];
+            (srgb, s.zone)
+        });
 
         let selected_item = win.selected.and_then(|i| win.items.get(i));
         let selected_exif = win.selected_meta.as_ref().and_then(|m| m.exif.as_ref());
@@ -1733,15 +2337,29 @@ impl App {
             win.active_edit.as_ref().map(|e| e.history.step_labels()).unwrap_or_default();
         let history_cursor = win.active_edit.as_ref().map_or(0, |e| e.history.cursor());
 
+        let scale_f32 = (win.window.scale_factor() as f32).max(1.0);
+        let viewer_img_px = win.viewer_image_px();
         let viewer_zoom_pct = win.viewer_zoom_pct();
         let viewer_visible_rect = win
             .viewer_rect_pts
             .or(win.content_rect_pts)
             .map(|rect| {
-                let s = win.window.scale_factor() as f32;
-                win.viewer.visible_normalized_rect([rect.width() * s, rect.height() * s], win.viewer_image_px())
+                win.viewer
+                    .visible_normalized_rect([rect.width() * scale_f32, rect.height() * scale_f32], viewer_img_px)
             })
             .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let viewer_image_rect = win.viewer_rect_pts.or(win.content_rect_pts).and_then(|vp_r| {
+            if vp_r.width() < 1.0 || vp_r.height() < 1.0 {
+                return None;
+            }
+            let [rx, ry, rw, rh] =
+                win.viewer.canvas_image_rect([vp_r.width() * scale_f32, vp_r.height() * scale_f32], viewer_img_px);
+            Some(egui::Rect::from_min_size(
+                egui::Pos2::new(vp_r.min.x + rx / scale_f32, vp_r.min.y + ry / scale_f32),
+                egui::Vec2::new((rw / scale_f32).max(1.0), (rh / scale_f32).max(1.0)),
+            ))
+        });
+
         let grid_tile = win.grid.params().tile as f32;
         let video_state = win.video_player.as_ref().map(|(_, p)| p.state());
         let video_playing = video_state.map(|s| s.playing);
@@ -1752,8 +2370,45 @@ impl App {
         let portrait_sliders = active_recipe
             .map(|r| PortraitSliders::read_from_recipe(r, None))
             .unwrap_or_default();
-        let can_undo_edit = win.active_edit.as_ref().is_some_and(|e| e.history.can_undo());
-        let can_redo_edit = win.active_edit.as_ref().is_some_and(|e| e.history.can_redo());
+        let can_undo_edit = win.active_edit.as_ref().is_some_and(|e| e.history.can_undo()) || !self.triage_undo.is_empty();
+        let can_redo_edit = win.active_edit.as_ref().is_some_and(|e| e.history.can_redo()) || !self.triage_redo.is_empty();
+        let selected_has_edit = active_recipe.is_some_and(|r| !r.is_visually_neutral());
+
+        let is_raw_selected = selected_item.is_some_and(|i| i.kind == MediaKind::Raw);
+        let is_monochrome_sensor = selected_item
+            .and_then(|i| i.camera_model.as_deref())
+            .is_some_and(|m| m.to_ascii_lowercase().contains("monochrom"));
+        let as_shot_wb = win.layer.as_shot_wb_slot().get();
+
+        // Multi-select tag counts & cached multi-select EXIF range summary.
+        let multi_tag_counts = if selected_items.len() >= 2 {
+            compute_multi_tag_counts(&self.snapshot, &selected_items)
+        } else {
+            Vec::new()
+        };
+        let multi_exif_summary = if selected_items.len() >= 2 {
+            let sel_keys: Vec<i64> = selected_items.iter().map(|it| it.key).collect();
+            let rev = library.revision();
+            let hit = win
+                .cached_multi_exif
+                .as_ref()
+                .filter(|(k, r, _)| *r == rev && *k == sel_keys)
+                .and_then(|(_, _, sum)| sum.clone());
+            if let Some(cached) = hit {
+                Some(cached)
+            } else {
+                let computed = compute_multi_exif_summary(&library, &self.snapshot, &selected_items);
+                win.cached_multi_exif = Some((sel_keys, rev, computed.clone()));
+                computed
+            }
+        } else {
+            win.cached_multi_exif = None;
+            None
+        };
+        let visible_rail_roles = compute_visible_copy_rail_roles(&self.snapshot, &win.items);
+
+        // If PasteEditsSheet was opened directly via UI state toggle, seed 28-tool mask from copied recipe.
+        let paste_was_open = win.ui.paste_sheet.open;
 
         // Populate Wave-3 `WindowSnapshotExtra` before running chrome::show.
         win.ui.activity_sheet.entries = self.activities.clone();
@@ -1767,9 +2422,14 @@ impl App {
         win.ui.extra.foreign_xmp = win.foreign_xmp.clone();
         win.ui.extra.team_claim = self.team_claim.clone();
         win.ui.extra.film_luts = self.film_luts_ui.clone();
+        win.ui.extra.user_luts = self.user_luts_ui.clone();
+        win.ui.extra.pinned_luts = self.prefs.pinned_luts.iter().cloned().collect();
+        win.ui.extra.film_lut_notes = self.film_lut_notes.clone();
         win.ui.extra.reference_looks = self.reference_looks_ui.clone();
+        win.ui.extra.active_look_reference_name = win.active_look_profile.as_ref().map(|(n, _)| n.clone());
         win.ui.extra.portrait_sliders = portrait_sliders;
         win.ui.extra.has_faces = win.has_faces;
+        win.ui.extra.detected_face_count = win.detected_face_count;
         win.ui.extra.reduce_transparency = reduce_transparency;
         win.ui.extra.reduce_motion = reduce_motion;
         win.ui.extra.project_name = self.project_name.clone();
@@ -1777,9 +2437,29 @@ impl App {
         win.ui.extra.recent_projects = self.recent_projects.clone();
         win.ui.extra.raw_jpg_paired_keys = self.snapshot.raw_jpg_paired_keys.clone();
         win.ui.extra.showing_jpeg_companion = win.showing_jpeg_companion;
-        win.ui.extra.copy_group_positions = self.snapshot.copy_group_positions.clone();
+        win.ui.extra.copy_group_positions = visible_rail_roles.clone();
         win.ui.extra.video_shuttle_rate = video_shuttle_rate;
         win.ui.extra.can_put_back_trash = self.can_put_back_trash;
+        win.ui.extra.day_spans = day_spans;
+        win.ui.extra.smart_album_counts = self.snapshot.smart_album_counts.clone();
+        win.ui.extra.offline_roots = self.snapshot.offline_roots.clone();
+        win.ui.extra.scanning_roots = self.scanning_roots.clone();
+        win.ui.extra.as_shot_wb = as_shot_wb;
+        win.ui.extra.is_raw_selected = is_raw_selected;
+        win.ui.extra.is_monochrome_sensor = is_monochrome_sensor;
+        win.ui.extra.viewer_image_rect = viewer_image_rect;
+        win.ui.extra.pointer_rgb_zone = pointer_rgb_zone;
+        win.ui.extra.edited_preview_tex = win
+            .edited_preview_tex
+            .as_ref()
+            .filter(|(k, _, _)| selected_item.is_some_and(|it| it.key == *k))
+            .map(|(k, h, sz)| (*k, h.id(), *sz));
+        win.ui.extra.multi_tag_counts = multi_tag_counts;
+        win.ui.extra.multi_exif_summary = multi_exif_summary;
+        win.ui.extra.team_shared_roots = self.team_shared_roots.clone();
+        win.ui.extra.team_people = self.team_people.clone();
+        win.ui.extra.team_reviews = self.team_reviews.clone();
+        win.ui.extra.team_scope_claims = self.team_scope_claims.clone();
 
         let active_tab = win.workspace.active_tab();
         let scope_ref = &active_tab.scope;
@@ -1862,13 +2542,31 @@ impl App {
         let ui_state = &mut win.ui;
         let first = !self.first_present;
         let full = win.ctx.run_ui(raw, |ui| {
-            keys = mirume_ui::shortcuts::collect(
+            keys = mirume_ui::shortcuts::collect_with_context(
                 ui.ctx(),
                 cfg!(target_os = "macos"),
-                viewing || split_active || ui_state.force_viewer,
+                mirume_ui::shortcuts::ShortcutContext {
+                    viewer: viewing || split_active || ui_state.force_viewer,
+                    is_video: video_playing.is_some(),
+                    focus_mode: ui_state.focus_mode,
+                    has_active_overlay: ui_state.overlay_tool != OverlayTool::None,
+                    selected_has_edit,
+                },
             );
             output = chrome::show(ui, ui_state, frame);
         });
+        if !paste_was_open
+            && win.ui.paste_sheet.open
+            && let Some(copied) = &self.copied_recipe
+        {
+            win.ui.paste_sheet = PasteEditsState::from_copied_recipe(copied);
+        }
+        if let Some(origin) = win.ui.grid_marquee_origin
+            && win.marquee_base_selection.as_ref().is_none_or(|(o, _)| *o != origin)
+        {
+            win.marquee_base_selection = Some((origin, win.grid.selection().clone()));
+        }
+
         if std::env::var_os("MIRUME_DEBUG_REPAINT").is_some() {
             let causes = win.ctx.repaint_causes();
             if !causes.is_empty() {
@@ -1891,7 +2589,8 @@ impl App {
             }
         }
 
-        // Smooth Focus Mode (⇧F) macOS traffic lights fade-on-idle / wake-on-pointer.
+        // Smooth Focus Mode (⇧F) macOS traffic lights fade-on-idle / wake-on-pointer
+        // and Sidebar-only NSVisualEffectView behind-window vibrancy frame sync.
         #[cfg(target_os = "macos")]
         {
             let target_alpha = if win.ui.focus_mode {
@@ -1911,9 +2610,20 @@ impl App {
                 mac::set_traffic_lights_alpha(&win.window, target_alpha);
                 win.last_traffic_lights_alpha = target_alpha;
             }
+            if std::env::var_os("MIRUME_NO_VIBRANCY").is_none() {
+                let want_sb = !win.ui.focus_mode && win.ui.sidebar;
+                let sb_t = win
+                    .ctx
+                    .animate_bool_with_time(egui::Id::unique("sidebar-panel-slide"), want_sb, 0.20);
+                mac::sync_sidebar_vibrancy_frame(
+                    &win.window,
+                    self.settings.liquid_glass_transparency,
+                    win.ui.sidebar_width * sb_t,
+                );
+            }
         }
 
-        // Sync GPU grid viewport, multi-pane viewports, split rects, and active layer mode.
+        // Sync GPU grid viewport, independent per-pane GridModel/ViewerModel views, split rects, and active layer mode.
         let ppp = full.pixels_per_point;
         let pane_vps: Vec<PaneLayerViewport> = output
             .panes
@@ -1929,6 +2639,23 @@ impl App {
         let grid_before = (win.grid.params(), win.grid.scroll());
         win.content_rect_pts = output.content;
         let desired = win.desired_mode(roots.is_empty());
+
+        let rail_roles: HashMap<i64, CopyGroupRole> = visible_rail_roles
+            .iter()
+            .map(|(&k, role)| {
+                let r = match role {
+                    CopyRailRole::Solo => CopyGroupRole::Solo,
+                    CopyRailRole::Leading => CopyGroupRole::Leading,
+                    CopyRailRole::Middle => CopyGroupRole::Middle,
+                    CopyRailRole::Trailing => CopyGroupRole::Trailing,
+                };
+                (k, r)
+            })
+            .collect();
+        win.grid.set_show_original(win.ui.diagnostics.grid_show_original);
+        win.grid.set_paired_items(self.snapshot.raw_jpg_paired_keys.clone());
+        win.grid.set_copy_rail_roles(rail_roles);
+
         let split_rects_pts = match (output.content, output.split_secondary) {
             (Some(l), Some(r)) => Some((l, r)),
             _ if output.panes.len() >= 2 => {
@@ -1948,7 +2675,32 @@ impl App {
             }
             _ => None,
         };
-        let content = if desired == ActiveMode::Split
+        let content = if desired == ActiveMode::Split && output.panes.len() >= 2 {
+            // Find focused viewer rect (or any viewer pane rect) for viewer controls / zoom / loupe.
+            win.viewer_rect_pts = output
+                .panes
+                .iter()
+                .find(|p| p.focused && p.kind == PaneContentKind::Viewer)
+                .or_else(|| output.panes.iter().find(|p| p.kind == PaneContentKind::Viewer))
+                .map(|p| p.rect);
+            if let Some(fg) = output
+                .panes
+                .iter()
+                .find(|p| p.focused && p.kind == PaneContentKind::Grid)
+            {
+                win.grid.set_viewport(fg.rect.width() as f64, fg.rect.height() as f64, ppp as f64);
+            }
+            if let Some((l, r)) = split_rects_pts {
+                win.layer.set_split_rects(Some((rect_to_px(l, ppp), rect_to_px(r, ppp))));
+            } else {
+                win.layer.set_split_rects(None);
+            }
+            let mut union_all = rect_to_px(output.panes[0].rect, ppp);
+            for p in &output.panes[1..] {
+                union_all = union_px(union_all, rect_to_px(p.rect, ppp));
+            }
+            union_all
+        } else if desired == ActiveMode::Split
             && let Some((left_r, right_r)) = split_rects_pts
         {
             win.viewer_rect_pts = Some(right_r);
@@ -1972,42 +2724,40 @@ impl App {
         if grid_before.1 <= 0.5 && win.grid.scroll() > 0.0 {
             win.grid.set_scroll(0.0);
         }
-        win.grid.set_show_original(win.ui.diagnostics.grid_show_original);
-        win.grid.set_paired_items(self.snapshot.raw_jpg_paired_keys.clone());
-        let rail_roles = self
-            .snapshot
-            .copy_group_positions
-            .iter()
-            .map(|(&k, role)| {
-                let r = match role {
-                    CopyRailRole::Solo => CopyGroupRole::Solo,
-                    CopyRailRole::Leading => CopyGroupRole::Leading,
-                    CopyRailRole::Middle => CopyGroupRole::Middle,
-                    CopyRailRole::Trailing => CopyGroupRole::Trailing,
-                };
-                (k, r)
-            })
-            .collect();
-        win.grid.set_copy_rail_roles(rail_roles);
         win.grid.publish();
 
+        // Recompute exact `viewer_image_rect` with the updated `win.viewer_rect_pts` and `ppp`
+        // so `pointer_uv` (100% GPU Loupe & 3×3 RGB/Zone readout) samples the exact image pixel!
+        let exact_img_rect = win.viewer_rect_pts.or(win.content_rect_pts).and_then(|vp_r| {
+            if vp_r.width() < 1.0 || vp_r.height() < 1.0 {
+                return None;
+            }
+            let [rx, ry, rw, rh] = win.viewer.canvas_image_rect([vp_r.width() * ppp, vp_r.height() * ppp], viewer_img_px);
+            Some(egui::Rect::from_min_size(
+                egui::Pos2::new(vp_r.min.x + rx / ppp, vp_r.min.y + ry / ppp),
+                egui::Vec2::new((rw / ppp).max(1.0), (rh / ppp).max(1.0)),
+            ))
+        });
+        win.ui.extra.viewer_image_rect = exact_img_rect;
+
+        win.viewer.set_crop_editing(win.ui.overlay_tool == OverlayTool::Crop);
         win.viewer.set_diagnostics(ViewerDiagnostics {
             focus_peaking: win.ui.diagnostics.focus_peaking,
-            focus_peaking_strength: 0.5,
+            focus_peaking_strength: win.ui.diagnostics.peaking_strength_f32(),
             clipping_warning: win.ui.diagnostics.clipping_warnings,
-            active_zones_mask: win.ui.diagnostics.active_zone.map_or(0, |z| 1u16 << z.min(10)),
+            active_zones_mask: win.ui.diagnostics.effective_zones_mask(),
             pixel_grid: true,
             loupe_enabled: win.ui.diagnostics.loupe_100,
             loupe_size_px: 220.0 * ppp,
         });
         let pointer_uv = win.ui.viewer_last_pointer.and_then(|pos| {
-            let r = win.viewer_rect_pts.or(win.content_rect_pts)?;
-            if !r.contains(pos) || r.width() < 1.0 || r.height() < 1.0 {
+            let img_r = exact_img_rect?;
+            if !img_r.contains(pos) || img_r.width() < 1.0 || img_r.height() < 1.0 {
                 return None;
             }
             Some([
-                ((pos.x - r.min.x) / r.width()).clamp(0.0, 1.0),
-                ((pos.y - r.min.y) / r.height()).clamp(0.0, 1.0),
+                ((pos.x - img_r.min.x) / img_r.width()).clamp(0.0, 1.0),
+                ((pos.y - img_r.min.y) / img_r.height()).clamp(0.0, 1.0),
             ])
         });
         win.viewer.set_active_layer_index(win.ui.active_layer_idx);
@@ -2019,6 +2769,228 @@ impl App {
         win.viewer.set_mask_overlay_layer(overlay_layer);
         win.viewer.set_pointer_uv(pointer_uv);
         win.viewer.publish();
+
+        // Build per-pane independent `GridModel` & `ViewerModel` views for multi-pane Split View.
+        if desired == ActiveMode::Split && output.panes.len() >= 2 {
+            let active_pane_ids: HashSet<u64> = output.panes.iter().map(|p| p.pane_id).collect();
+            let focused_pid = win.workspace.focused_pane_id;
+            win.extra_grids
+                .retain(|pid, _| active_pane_ids.contains(pid) && *pid != focused_pid);
+            win.extra_viewers
+                .retain(|pid, _| active_pane_ids.contains(pid) && *pid != focused_pid);
+
+            let snap_rev = library.revision();
+            let tile_sz = win.grid.params().tile;
+            let show_orig = win.ui.diagnostics.grid_show_original;
+            let paired = self.snapshot.raw_jpg_paired_keys.clone();
+            let focused_item_key = win.selected.and_then(|i| win.items.get(i)).map(|it| it.key);
+            let focused_live_recipe = win.active_edit.as_ref().map(|e| (e.item_key, e.recipe.clone()));
+            let focused_live_masks = win.active_edit.as_ref().map(|e| (e.item_key, win.external_masks.clone()));
+
+            let mut pane_grids: HashMap<u64, Arc<mirume_grid::View>> = HashMap::new();
+            let mut pane_viewers: HashMap<u64, mirume_viewer::ViewerView> = HashMap::new();
+
+            for p in &output.panes {
+                if p.pane_id == focused_pid {
+                    match p.kind {
+                        PaneContentKind::Grid => {
+                            if let Some(v) = win.grid.view_slot().latest() {
+                                pane_grids.insert(p.pane_id, v);
+                            }
+                        }
+                        PaneContentKind::Viewer => {
+                            if let Some(v) = win.viewer.view_slot().latest() {
+                                pane_viewers.insert(p.pane_id, (*v).clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let Some((pane_tab_ref, _)) = win.workspace.pane_active_tab(p.pane_id) else {
+                    continue;
+                };
+                let pane_tab = pane_tab_ref.clone();
+                match p.kind {
+                    PaneContentKind::Grid => {
+                        let entry = win.extra_grids.entry(p.pane_id).or_insert_with(|| {
+                            let (p_items, p_order) = filter_and_sort_items_multi(
+                                &self.snapshot,
+                                &pane_tab.scope,
+                                &pane_tab.multi_scopes,
+                                &pane_tab.filter,
+                            );
+                            let mut gm = GridModel::new(
+                                p_items.iter().map(to_grid_item).collect(),
+                                p_order,
+                                Params {
+                                    viewport_w: p.rect.width() as f64,
+                                    viewport_h: p.rect.height() as f64,
+                                    tile: tile_sz,
+                                    ..Params::default()
+                                },
+                                ppp as f64,
+                            );
+                            gm.set_group_by_day(pane_tab.filter.sort.groups_by_day());
+                            if let Some(sk) = pane_tab.selected_key
+                                && let Some(idx) = p_items.iter().position(|it| it.key == sk)
+                            {
+                                gm.select_single(Some(idx as u32));
+                            }
+                            SecondaryGridPane {
+                                scope: pane_tab.scope.clone(),
+                                multi_scopes: pane_tab.multi_scopes.clone(),
+                                filter: pane_tab.filter.clone(),
+                                selected_key: pane_tab.selected_key,
+                                snapshot_rev: snap_rev,
+                                items: p_items,
+                                grid: gm,
+                            }
+                        });
+                        if entry.scope != pane_tab.scope
+                            || entry.multi_scopes != pane_tab.multi_scopes
+                            || entry.filter != pane_tab.filter
+                            || entry.snapshot_rev != snap_rev
+                        {
+                            let (p_items, p_order) = filter_and_sort_items_multi(
+                                &self.snapshot,
+                                &pane_tab.scope,
+                                &pane_tab.multi_scopes,
+                                &pane_tab.filter,
+                            );
+                            entry.grid.set_group_by_day(pane_tab.filter.sort.groups_by_day());
+                            entry.grid.set_items(p_items.iter().map(to_grid_item).collect(), p_order);
+                            entry.items = p_items;
+                            entry.scope = pane_tab.scope.clone();
+                            entry.multi_scopes = pane_tab.multi_scopes.clone();
+                            entry.filter = pane_tab.filter.clone();
+                            entry.snapshot_rev = snap_rev;
+                            entry.selected_key = None;
+                        }
+                        if entry.selected_key != pane_tab.selected_key {
+                            entry.selected_key = pane_tab.selected_key;
+                            let idx = pane_tab
+                                .selected_key
+                                .and_then(|sk| entry.items.iter().position(|it| it.key == sk))
+                                .map(|i| i as u32);
+                            entry.grid.select_single(idx);
+                        }
+                        entry.grid.set_tile(tile_sz);
+                        entry.grid.set_viewport(p.rect.width() as f64, p.rect.height() as f64, ppp as f64);
+                        entry.grid.set_show_original(show_orig);
+                        entry.grid.set_paired_items(paired.clone());
+                        let sec_rails = compute_visible_copy_rail_roles(&self.snapshot, &entry.items)
+                            .into_iter()
+                            .map(|(k, role)| {
+                                let r = match role {
+                                    CopyRailRole::Solo => CopyGroupRole::Solo,
+                                    CopyRailRole::Leading => CopyGroupRole::Leading,
+                                    CopyRailRole::Middle => CopyGroupRole::Middle,
+                                    CopyRailRole::Trailing => CopyGroupRole::Trailing,
+                                };
+                                (k, r)
+                            })
+                            .collect();
+                        entry.grid.set_copy_rail_roles(sec_rails);
+                        entry.grid.publish();
+                        if let Some(v) = entry.grid.view_slot().latest() {
+                            pane_grids.insert(p.pane_id, v);
+                        }
+                    }
+                    PaneContentKind::Viewer => {
+                        let target_key = pane_tab.selected_key.or(focused_item_key);
+                        let entry = win.extra_viewers.entry(p.pane_id).or_insert_with(|| {
+                            let mut vm = ViewerModel::new();
+                            vm.set_lut_resolver(Some(Arc::clone(&lut_resolver) as Arc<dyn LutResolver>));
+                            vm.set_background(to_viewer_bg(win.surround_bg));
+                            SecondaryViewerPane {
+                                selected_key: None,
+                                snapshot_rev: 0,
+                                recipe_hash: String::new(),
+                                viewer: vm,
+                            }
+                        });
+                        entry.viewer.set_background(to_viewer_bg(win.surround_bg));
+
+                        let live_match = target_key
+                            .and_then(|tk| focused_live_recipe.as_ref().filter(|(fk, _)| *fk == tk))
+                            .map(|(_, r)| r.clone());
+                        let desired_hash = live_match
+                            .as_ref()
+                            .map(EditRecipe::content_hash)
+                            .unwrap_or_default();
+
+                        if entry.selected_key != target_key
+                            || entry.snapshot_rev != snap_rev
+                            || (live_match.is_some() && entry.recipe_hash != desired_hash)
+                        {
+                            entry.selected_key = target_key;
+                            entry.snapshot_rev = snap_rev;
+                            if let Some(tk) = target_key
+                                && let Some(item) = self.snapshot.items.iter().find(|it| it.key == tk)
+                            {
+                                entry.viewer.set_items(Arc::new(vec![to_viewer_item(item)]));
+                                entry.viewer.set_current(Some(0));
+                                let recipe = if let Some(r) = live_match {
+                                    r
+                                } else {
+                                    let (mk, vc_cid, _) = self.snapshot.resolve_item_target(tk);
+                                    if let Some(cid) = vc_cid {
+                                        library
+                                            .virtual_copies(mk)
+                                            .ok()
+                                            .and_then(|vcs| vcs.into_iter().find(|c| c.id == cid))
+                                            .and_then(|c| c.edit_recipe)
+                                            .and_then(|b| EditRecipe::from_json_bytes(&b).ok())
+                                            .unwrap_or_default()
+                                    } else {
+                                        library
+                                            .file_edit(mk)
+                                            .ok()
+                                            .flatten()
+                                            .and_then(|rec| EditRecipe::from_json_bytes(&rec.recipe).ok())
+                                            .unwrap_or_default()
+                                    }
+                                };
+                                entry.recipe_hash = recipe.content_hash();
+                                if let Some((_, masks)) = focused_live_masks.as_ref().filter(|(fk, _)| *fk == tk) {
+                                    entry.viewer.set_external_masks(Some(Arc::new(masks.clone())));
+                                } else if recipe_needs_external_masks(&recipe) {
+                                    let mk = self.snapshot.master_file_key(tk);
+                                    let (prov, _) = rehydrate_cached_masks_for_recipe(
+                                        &ai_cache,
+                                        mk,
+                                        item.size,
+                                        item.orientation,
+                                        item.pixel_size,
+                                        &recipe,
+                                    );
+                                    entry.viewer.set_external_masks(Some(Arc::new(prov)));
+                                } else {
+                                    entry.viewer.set_external_masks(None);
+                                }
+                                entry.viewer.set_recipe(recipe, false);
+                            } else {
+                                entry.viewer.set_items(Arc::new(Vec::new()));
+                                entry.viewer.set_current(None);
+                            }
+                        }
+                        entry.viewer.publish();
+                        if let Some(v) = entry.viewer.view_slot().latest() {
+                            pane_viewers.insert(p.pane_id, (*v).clone());
+                        }
+                    }
+                }
+            }
+            win.layer.set_pane_grid_views(pane_grids);
+            win.layer.set_pane_viewer_views(pane_viewers);
+        } else {
+            win.extra_grids.clear();
+            win.extra_viewers.clear();
+            win.layer.set_pane_grid_views(HashMap::new());
+            win.layer.set_pane_viewer_views(HashMap::new());
+        }
+
         win.layer.set_mode(desired);
         if (win.grid.params(), win.grid.scroll()) != grid_before {
             win.dirty = true;
@@ -2217,11 +3189,8 @@ impl App {
                 Action::OpenInSplit(scope) => {
                     let roots_empty = self.snapshot.roots.is_empty();
                     if let Some(win) = self.windows.get_mut(&id) {
-                        let tab = win.tab_mut();
-                        tab.scope = scope;
-                        tab.multi_scopes.clear();
-                        tab.split = true;
-                        tab.viewing = false;
+                        let new_tab = WorkspaceTab::new(0, scope);
+                        win.workspace.split_focused_pane_with_tab(WorkspaceSplitAxis::Horizontal, new_tab, false);
                         win.ui.focus_mode = false;
                         win.sync_items(&self.snapshot);
                         let mode = win.desired_mode(roots_empty);
@@ -3196,15 +4165,12 @@ impl App {
                         .add_filter("3D LUT", &["cube"])
                         .pick_file()
                     {
-                        match load_cube_lut(&file) {
-                            Ok((name, digest, cube)) => {
-                                self.custom_luts.insert(cube);
+                        match self.import_user_lut(&file) {
+                            Ok((name, digest)) => {
                                 let lib = Arc::clone(&self.library);
                                 if let Some(win) = self.windows.get_mut(&id)
                                     && let Some(edit) = &win.active_edit
                                 {
-                                    win.viewer
-                                        .set_lut_resolver(Some(Arc::clone(&self.custom_luts) as Arc<dyn LutResolver>));
                                     let mut recipe = edit.recipe.clone();
                                     apply_lut_to_recipe(&mut recipe, slot_idx, name, digest);
                                     win.commit_recipe(&lib, recipe);
@@ -3270,24 +4236,7 @@ impl App {
                         .add_filter("Images", &["jpg", "jpeg", "png", "tif", "tiff", "heic", "webp"])
                         .pick_file()
                     {
-                        let ref_name = file
-                            .file_stem()
-                            .map_or_else(|| "Reference".to_owned(), |s| s.to_string_lossy().into_owned());
-                        if let Ok((w, h, rgba)) = decode_image_file_srgb(&*self.fs, &file, 512) {
-                            let view = Rgba8ImageView { width: w, height: h, data: &rgba };
-                            let hash = format!("ref:{}:{w}x{h}", file.display());
-                            let profile = self
-                                .session
-                                .lock()
-                                .ok()
-                                .map(|mut s| s.extract_reference_look(&hash, 1, &view));
-                            if let Some(profile) = profile
-                                && let Some(win) = self.windows.get_mut(&id)
-                            {
-                                win.active_look_profile = Some((ref_name, profile));
-                                win.dirty = true;
-                            }
-                        }
+                        self.load_look_reference_from_file(id, &file);
                     }
                 }
                 Action::ApplyLookMatchTake(take) => self.run_apply_look_match_take(id, take),
@@ -3476,71 +4425,84 @@ impl App {
                     }
                 }
                 Action::RunExport { format, quality, resize, resize_px, resize_percent, destination, filename } => {
-                    let req = self.windows.get_mut(&id).and_then(|win| {
-                        let selected = win.selected_items_cloned();
-                        if selected.is_empty() {
-                            return None;
-                        }
-                        let ext = format.extension();
-                        let specs: Vec<ExportItemSpec> = if selected.len() == 1 {
-                            let item = &selected[0];
-                            let recipe = win.active_edit.as_ref().map(|e| e.recipe.clone()).unwrap_or_default();
-                            vec![ExportItemSpec {
+                    let selected = self.windows.get(&id).map(Win::selected_items_cloned).unwrap_or_default();
+                    let active = self
+                        .windows
+                        .get(&id)
+                        .and_then(|w| w.active_edit.as_ref().map(|e| (e.item_key, e.recipe.clone())));
+                    let as_shot_live = self.windows.get(&id).and_then(|w| w.layer.as_shot_wb_slot().get());
+                    let ext = format.extension();
+                    let single = selected.len() == 1;
+                    let specs: Vec<ExportItemSpec> = selected
+                        .iter()
+                        .map(|item| {
+                            let recipe = match &active {
+                                Some((k, r)) if *k == item.key => r.clone(),
+                                _ => self.item_recipe(item.key),
+                            };
+                            let master_key = self.snapshot.master_file_key(item.key);
+                            let external_masks = recipe_needs_external_masks(&recipe).then(|| {
+                                let (prov, _) = rehydrate_cached_masks_for_recipe(
+                                    &self.ai_cache,
+                                    master_key,
+                                    item.size,
+                                    item.orientation,
+                                    item.pixel_size,
+                                    &recipe,
+                                );
+                                Arc::new(prov)
+                            });
+                            let output_filename = if single {
+                                filename.clone()
+                            } else {
+                                let stem = item
+                                    .path
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| format!("photo-{master_key}"));
+                                match self.snapshot.resolve_item_target(item.key) {
+                                    (_, Some(_), num) if num > 0 => format!("{stem}_copy{num}.{ext}"),
+                                    _ => format!("{stem}.{ext}"),
+                                }
+                            };
+                            ExportItemSpec {
                                 source_path: item.path.clone(),
                                 kind: item.kind,
                                 orientation: item.orientation,
                                 recipe,
-                                output_filename: filename,
-                            }]
-                        } else {
-                            selected
-                                .iter()
-                                .map(|item| {
-                                    let recipe = self
-                                        .library
-                                        .file_edit(item.key)
-                                        .ok()
-                                        .flatten()
-                                        .and_then(|r| EditRecipe::from_json_bytes(&r.recipe).ok())
-                                        .unwrap_or_default();
-                                    let stem = item
-                                        .path
-                                        .file_stem()
-                                        .map(|s| s.to_string_lossy().into_owned())
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| format!("photo-{}", item.key));
-                                    ExportItemSpec {
-                                        source_path: item.path.clone(),
-                                        kind: item.kind,
-                                        orientation: item.orientation,
-                                        recipe,
-                                        output_filename: format!("{stem}.{ext}"),
-                                    }
-                                })
-                                .collect()
-                        };
+                                output_filename,
+                                external_masks,
+                                as_shot_wb: if single && item.kind == MediaKind::Raw { as_shot_live } else { None },
+                            }
+                        })
+                        .collect();
+                    if specs.is_empty() {
+                        continue;
+                    }
+                    if let Some(win) = self.windows.get_mut(&id) {
                         win.ui.export_sheet.status = Some("Exporting…".to_owned());
                         win.dirty = true;
-                        Some(ExportRequest {
-                            protected_roots: self.snapshot.roots.clone(),
-                            items: specs,
-                            format,
-                            quality,
-                            resize,
-                            resize_px,
-                            resize_percent,
-                            destination,
-                        })
-                    });
-                    if let Some(req) = req {
-                        let fs = Arc::clone(&self.fs);
-                        let gpu = self.gpu.clone();
-                        let proxy = self.proxy.clone();
-                        let _ = std::thread::Builder::new().name("mirume-export".into()).spawn(move || {
-                            let result = run_export_job(&*fs, &req, gpu.as_deref());
-                            let _ = proxy.send_event(UserEvent::ExportFinished { window: id, result });
-                        });
                     }
+                    let req = ExportRequest {
+                        protected_roots: self.snapshot.roots.clone(),
+                        items: specs,
+                        format,
+                        quality,
+                        resize,
+                        resize_px,
+                        resize_percent,
+                        destination,
+                        lut_resolver: Some(Arc::clone(&self.lut_resolver) as Arc<dyn LutResolver>),
+                        library: Some(Arc::clone(&self.library)),
+                    };
+                    let fs = Arc::clone(&self.fs);
+                    let gpu = self.gpu.clone();
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-export".into()).spawn(move || {
+                        let result = run_export_job(&*fs, &req, gpu.as_deref());
+                        let _ = proxy.send_event(UserEvent::ExportFinished { window: id, result });
+                    });
                 }
                 Action::SaveExportPresetLibrary(preset_lib) => {
                     if let Some(win) = self.windows.get_mut(&id) {
@@ -3574,17 +4536,25 @@ impl App {
                     let fs = Arc::clone(&self.fs);
                     let library = Arc::clone(&self.library);
                     let roots = self.snapshot.roots.clone();
+                    let vc_map = self.snapshot.virtual_copy_map.clone();
+                    let lut_resolver = Arc::clone(&self.lut_resolver) as Arc<dyn LutResolver>;
+                    let ai_cache = Arc::clone(&self.ai_cache);
+                    let applies_log_correction = self.settings.applies_log_correction;
                     let gpu = self.gpu.clone();
                     let proxy = self.proxy.clone();
                     let _ = std::thread::Builder::new().name("mirume-multi-export".into()).spawn(move || {
                         let p2 = proxy.clone();
                         let result = run_multi_recipe_export_job(
-                            &*fs,
+                            fs,
                             &library,
                             &roots,
                             &selected,
+                            &vc_map,
                             &preset_lib,
                             chosen_folder.as_deref(),
+                            Some(lut_resolver),
+                            Some(&ai_cache),
+                            applies_log_correction,
                             gpu.as_deref(),
                             &cancel,
                             move |done, tot| {
@@ -3660,14 +4630,19 @@ impl App {
                 Action::ToggleSplit => {
                     let roots_empty = self.snapshot.roots.is_empty();
                     if let Some(win) = self.windows.get_mut(&id) {
-                        let next = !win.tab().split;
-                        win.tab_mut().split = next;
-                        if next {
+                        // `⌘D`: one unified recursive workspace tree (Grid | linked Viewer).
+                        win.tab_mut().split = false;
+                        if win.workspace.has_split() {
+                            win.workspace.collapse_to_focused_pane();
+                        } else {
                             win.ui.focus_mode = false;
                             if win.selected.is_none() && !win.items.is_empty() {
                                 win.set_selected(Some(0), true);
                             }
+                            let cur_viewing = win.is_viewing();
+                            win.workspace.split_focused_pane(WorkspaceSplitAxis::Horizontal, !cur_viewing, true);
                         }
+                        win.sync_items(&self.snapshot);
                         let mode = win.desired_mode(roots_empty);
                         win.layer.set_mode(mode);
                         win.sync_video_player();
@@ -3979,9 +4954,569 @@ impl App {
                 Action::TeamLeave => {
                     self.spawn_session_job(vec![(catalog::TEAM_LEAVE, vec![])]);
                 }
-                _ => {}
+
+                // ---- Extended Swift-parity actions ----
+                Action::AddFolderToImport(src) => self.open_import_sheet_for(id, src),
+                Action::AddSingleFilesInPlace(paths) => self.route_single_media_files(Some(id), paths),
+                Action::RescanRoot(root_key) => self.spawn_root_rescan(root_key, None),
+                Action::RelinkRoot(root_key) => self.relink_root_from_picker(id, root_key),
+                Action::RemoveRoot(root_key) => self.remove_root(root_key),
+                Action::CancelScan => {
+                    // Session scans have no cooperative cancel point; stop every cancellable
+                    // background activity and drop queued follow-up jobs.
+                    for token in self.activity_cancellers.values() {
+                        token.store(true, Ordering::Release);
+                    }
+                    self.queued.clear();
+                    self.after_scan_exec.clear();
+                    self.mark_all_dirty();
+                }
+                Action::RenameAlbumGroup { key, name } => {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() && self.library.rename_album_group(key, trimmed).is_ok() {
+                        self.refresh_snapshot(None);
+                    }
+                }
+                Action::CloseProject => {
+                    if let Ok(mut s) = self.session.lock()
+                        && let Err(e) = s.close_project()
+                    {
+                        eprintln!("mirume: close_project: {e}");
+                    }
+                    self.refresh_session_views();
+                    self.refresh_snapshot(None);
+                }
+                Action::EmptyBin => self.empty_bin(),
+                Action::AddItemsToAlbum { album_key, item_keys } => {
+                    let masters: HashSet<i64> = item_keys.iter().map(|k| self.snapshot.master_file_key(*k)).collect();
+                    for k in masters {
+                        let _ = self.library.add_to_album(album_key, k);
+                    }
+                    self.refresh_snapshot(None);
+                }
+                Action::OpenItemInNewTab(item_key) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let scope = win.tab().scope.clone();
+                        win.workspace.new_tab(scope);
+                        let tab = win.tab_mut();
+                        tab.selected_key = Some(item_key);
+                        tab.viewing = true;
+                        win.sync_items(&self.snapshot);
+                    }
+                }
+                Action::OpenItemInSplit(item_key) => {
+                    let roots_empty = self.snapshot.roots.is_empty();
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let mut tab = win.tab().clone();
+                        tab.selected_key = Some(item_key);
+                        tab.viewing = true;
+                        win.workspace.split_focused_pane_with_tab(WorkspaceSplitAxis::Horizontal, tab, false);
+                        win.ui.focus_mode = false;
+                        win.sync_items(&self.snapshot);
+                        let mode = win.desired_mode(roots_empty);
+                        win.layer.set_mode(mode);
+                    }
+                }
+                Action::OpenItemInNewWindow(item_key) => {
+                    if let Some(mut tab) = self.windows.get(&id).map(|w| w.tab().clone()) {
+                        tab.selected_key = Some(item_key);
+                        tab.viewing = true;
+                        tab.split = false;
+                        self.open_window_with_tab(event_loop, Some(tab));
+                    }
+                }
+                Action::MoveTabToPaneAt { tab_id, target_pane_id, split, index } => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && win.workspace.move_tab_to_pane_at(tab_id, target_pane_id, split, index)
+                    {
+                        win.sync_items(&self.snapshot);
+                    }
+                }
+                Action::GridTopInset(inset) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.grid.set_top_inset(f64::from(inset.max(0.0)));
+                        if win.grid.publish() {
+                            win.renderer.request_frame();
+                        }
+                        win.dirty = true;
+                    }
+                }
+                Action::SetCropEditing(on) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.viewer.set_crop_editing(on);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                        }
+                        win.dirty = true;
+                    }
+                }
+                Action::PickSkinToneAt(pt) => self.run_pick_skin_tone(id, pt),
+                Action::DetectFacesNow => {
+                    self.ensure_portrait_face_masks_for_window(id);
+                    self.mark_all_dirty();
+                }
+                Action::TogglePinLut(lut_id) => {
+                    if let Some(pos) = self.prefs.pinned_luts.iter().position(|p| *p == lut_id) {
+                        self.prefs.pinned_luts.remove(pos);
+                    } else {
+                        self.prefs.pinned_luts.push(lut_id);
+                    }
+                    let pinned: HashSet<String> = self.prefs.pinned_luts.iter().cloned().collect();
+                    for win in self.windows.values_mut() {
+                        win.ui.extra.pinned_luts = pinned.clone();
+                        win.dirty = true;
+                    }
+                    self.save_prefs_from_focused(true);
+                }
+                Action::PickExportLutDestination => {
+                    let default_name = self
+                        .windows
+                        .get(&id)
+                        .map(|w| format!("{}.cube", w.ui.export_lut_sheet.title.trim()))
+                        .unwrap_or_else(|| "Mirume Look.cube".to_owned());
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_title("Export LUT")
+                        .set_file_name(&default_name)
+                        .add_filter("3D LUT", &["cube"])
+                        .save_file()
+                        && let Some(win) = self.windows.get_mut(&id)
+                    {
+                        win.ui.export_lut_sheet.destination = Some(dest);
+                        win.ui.export_lut_sheet.status = None;
+                        win.dirty = true;
+                    }
+                }
+                Action::RunExportLutWithDomain { cube_size, lumix_photo_style, log_domain, title, destination } => {
+                    self.run_export_lut_with_domain(id, cube_size, lumix_photo_style, log_domain, title, destination);
+                }
+                Action::DropLookMatchReferenceImage(path) => self.load_look_reference_from_file(id, &path),
+                Action::PasteLookMatchReferenceImage => self.paste_look_reference(id),
+                Action::UseSelectedAsLookMatchReference => self.use_selected_as_look_reference(id),
+                Action::ReorderMaskLayer { from, to } => {
+                    let lib = Arc::clone(&self.library);
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(edit) = &win.active_edit
+                    {
+                        let mut recipe = edit.recipe.clone();
+                        if let Some(layers) = recipe.mask_layers.as_mut()
+                            && from < layers.len()
+                            && to < layers.len()
+                            && from != to
+                        {
+                            let layer = layers.remove(from);
+                            layers.insert(to, layer);
+                            win.ui.active_layer_idx = Some(to);
+                            win.commit_recipe(&lib, recipe);
+                        }
+                    }
+                }
+                Action::UpdateSnapshot(snap_id) => {
+                    let bytes = self.windows.get(&id).and_then(|w| {
+                        w.active_edit.as_ref()?.recipe.normalized().canonical_json_bytes().ok()
+                    });
+                    if let Some(bytes) = bytes {
+                        let _ = self.library.write(|tx| {
+                            tx.execute("UPDATE edit_snapshot SET recipe = ?1 WHERE id = ?2", (&bytes, &snap_id))?;
+                            Ok(())
+                        });
+                        self.mark_all_dirty();
+                    }
+                }
+                Action::RenameSnapshot { id: snap_id, name } => {
+                    let trimmed = name.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        let _ = self.library.write(|tx| {
+                            tx.execute("UPDATE edit_snapshot SET name = ?1 WHERE id = ?2", (&trimmed, &snap_id))?;
+                            Ok(())
+                        });
+                        self.mark_all_dirty();
+                    }
+                }
+                Action::CreateSnapshotFromHistory { index, name } => {
+                    let trimmed = name.trim().to_owned();
+                    let payload = self.windows.get(&id).and_then(|w| {
+                        let e = w.active_edit.as_ref()?;
+                        let mut history = e.history.clone();
+                        let recipe = history.jump(index)?.normalized();
+                        Some((e.file_key, e.copy_id.clone(), recipe.canonical_json_bytes().ok()))
+                    });
+                    if !trimmed.is_empty()
+                        && let Some((file_key, copy_id, bytes)) = payload
+                    {
+                        let _ = self.library.create_edit_snapshot(file_key, copy_id.as_deref(), &trimmed, bytes.as_deref());
+                        self.mark_all_dirty();
+                    }
+                }
+                Action::SaveNoteForItem { item_key, text } => {
+                    let master = self.snapshot.master_file_key(item_key);
+                    let trimmed = text.trim();
+                    let body = (!trimmed.is_empty()).then_some(text.as_str());
+                    let _ = self.library.set_note(master, body);
+                    self.refresh_snapshot(None);
+                }
+                Action::PickImmichEditsRoot => {
+                    if let Some(folder) = rfd::FileDialog::new().set_title("Choose Immich Edits Folder").pick_folder()
+                        && let Some(win) = self.windows.get_mut(&id)
+                    {
+                        win.ui.immich_settings.edits_root = Some(folder);
+                        win.dirty = true;
+                    }
+                }
+                Action::PickCaptureOneFolderMapping { index } => {
+                    if let Some(folder) = rfd::FileDialog::new().set_title("Locate Capture One Folder").pick_folder()
+                        && let Some(win) = self.windows.get_mut(&id)
+                        && let Some(entry) = win.ui.capture_one_sheet.folder_mappings.get_mut(index)
+                    {
+                        entry.1 = Some(folder);
+                        win.dirty = true;
+                    }
+                }
+                Action::RunCaptureOneImportWithOptions {
+                    catalog_path,
+                    import_ratings,
+                    import_labels,
+                    import_albums,
+                    import_keywords,
+                    folder_mappings,
+                } => {
+                    let opts = CaptureOneImportOptions {
+                        import_albums,
+                        import_smart_albums: import_albums,
+                        import_ratings,
+                        import_color_labels: import_labels,
+                        import_keywords,
+                        ..CaptureOneImportOptions::default()
+                    };
+                    let map: HashMap<String, String> = folder_mappings
+                        .into_iter()
+                        .map(|(prefix, local)| (prefix, local.to_string_lossy().into_owned()))
+                        .collect();
+                    let res = self.session.lock().ok().map(|mut s| {
+                        s.import_capture_one(&catalog_path, (!map.is_empty()).then_some(&map), &opts)
+                    });
+                    if let Some(res) = res {
+                        self.refresh_snapshot(None);
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.ui.capture_one_sheet.status = Some(match res {
+                                Ok(rep) => {
+                                    win.ui.capture_one_sheet.imported_items = rep.matched_images;
+                                    win.ui.capture_one_sheet.imported_recipes = rep.ratings_applied;
+                                    format!(
+                                        "Matched {} images · {} ratings, {} albums, {} keywords",
+                                        rep.matched_images,
+                                        rep.ratings_applied,
+                                        rep.albums_created + rep.albums_updated,
+                                        rep.keyword_links_added
+                                    )
+                                }
+                                Err(e) => format!("Capture One import error: {e}"),
+                            });
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::SetDuplicateKeeper { group_idx, key } => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(group) = win.ui.duplicates_sheet.groups.get_mut(group_idx)
+                    {
+                        for m in &mut group.members {
+                            m.keeper = m.key == key;
+                            if m.keeper {
+                                win.ui.duplicates_sheet.selected_trash_keys.remove(&m.key);
+                            } else {
+                                win.ui.duplicates_sheet.selected_trash_keys.insert(m.key);
+                            }
+                        }
+                        win.dirty = true;
+                    }
+                }
+                Action::RemoveDuplicatesFromLibrary(keys) => self.remove_files_from_library(id, &keys),
+                Action::TeamLocateSharedRoot(root_id) => {
+                    if let Some(folder) = rfd::FileDialog::new().set_title(self.tr.t("team-add-root")).pick_folder() {
+                        if let Ok(mut s) = self.session.lock()
+                            && let Err(e) = s.team_mut().map_root(&TeamRootId::new(root_id), Some(&folder))
+                        {
+                            eprintln!("mirume: team map_root: {e}");
+                        }
+                        self.refresh_session_views();
+                        self.refresh_snapshot(None);
+                    }
+                }
+                Action::TeamSetAuthor(author) => {
+                    let trimmed = author.trim();
+                    if !trimmed.is_empty() && self.library.set_team_author(trimmed).is_ok() {
+                        self.refresh_snapshot(None);
+                    }
+                }
+                Action::TeamStartReview(key) => self.team_review(&key, true),
+                Action::TeamEndReview(key) => self.team_review(&key, false),
             }
         }
+    }
+
+    // ---- Extended Swift-parity action helpers --------------------------------------
+
+    fn relink_root_from_picker(&mut self, id: WindowId, root_key: i64) {
+        let root_name = self
+            .snapshot
+            .sidebar_data
+            .roots
+            .iter()
+            .find(|r| r.key == root_key)
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
+        let Some(folder) = rfd::FileDialog::new().set_title(format!("Relink “{root_name}”…")).pick_folder() else {
+            return;
+        };
+        let outcome = self.session.lock().ok().map(|mut s| s.relink_all_missing_from_folder(&folder));
+        self.refresh_snapshot(None);
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.ui.relink_sheet.open = true;
+            win.ui.relink_sheet.search_folder = Some(folder);
+            win.ui.relink_sheet.missing_count = self.snapshot.missing_items.len();
+            win.ui.relink_sheet.status = Some(match outcome {
+                Some(Ok(reports)) => {
+                    let relinked: usize = reports.iter().map(|r| r.relinked.len()).sum();
+                    win.ui.relink_sheet.matched_count = relinked;
+                    format!("Relinked {relinked} files")
+                }
+                Some(Err(e)) => format!("Relink error: {e}"),
+                None => "Library busy — try again".to_owned(),
+            });
+            win.dirty = true;
+        }
+    }
+
+    /// Removes a source folder from the library (database only — files on disk are never touched).
+    fn remove_root(&mut self, root_key: i64) {
+        let Some(path) = self.snapshot.sidebar_data.roots.iter().find(|r| r.key == root_key).map(|r| r.path.clone())
+        else {
+            return;
+        };
+        for win in self.windows.values_mut() {
+            win.workspace.for_each_tab_mut(|tab| {
+                let stale = |s: &SidebarScope| match s {
+                    SidebarScope::Root(rk) => *rk == root_key,
+                    SidebarScope::Folder { root_key: rk, .. } => *rk == root_key,
+                    _ => false,
+                };
+                if stale(&tab.scope) {
+                    tab.scope = SidebarScope::AllMedia;
+                }
+                tab.multi_scopes.retain(|s| !stale(s));
+            });
+        }
+        self.spawn_session_job(vec![(catalog::LIBRARY_REMOVE_FOLDER, vec![path.to_string_lossy().into_owned()])]);
+    }
+
+    /// `Empty Bin…`: moves binned masters to the macOS Trash (recoverable via Finder / Put Back)
+    /// and deletes binned virtual copies (database rows only).
+    fn empty_bin(&mut self) {
+        let mut master_keys = Vec::new();
+        let mut copy_ids = Vec::new();
+        for it in self.snapshot.items.iter().filter(|it| it.is_binned) {
+            match self.snapshot.resolve_item_target(it.key) {
+                (_, Some(cid), _) => copy_ids.push(cid.to_owned()),
+                (mk, None, _) => master_keys.push(mk),
+            }
+        }
+        for cid in copy_ids {
+            let _ = self.library.delete_virtual_copy(&cid);
+        }
+        if !master_keys.is_empty()
+            && let Ok(mut s) = self.session.lock()
+            && let Err(e) = s.move_items_to_trash(&master_keys, None)
+        {
+            eprintln!("mirume: empty bin: {e}");
+        }
+        self.refresh_session_views();
+        self.refresh_snapshot(None);
+    }
+
+    fn run_pick_skin_tone(&mut self, id: WindowId, pt: mirume_develop::NormalizedPoint) {
+        let Some((item, base)) = self.windows.get(&id).and_then(|w| {
+            let item = w.selected.and_then(|i| w.items.get(i))?.clone();
+            let base = w.active_edit.as_ref()?.recipe.clone();
+            Some((item, base))
+        }) else {
+            return;
+        };
+        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
+            let mut next = base;
+            pick_skin_tone_at(&linear, w, h, pt, &mut next);
+            let lib = Arc::clone(&self.library);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.commit_recipe(&lib, next);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_export_lut_with_domain(
+        &mut self,
+        id: WindowId,
+        cube_size: u32,
+        lumix_photo_style: bool,
+        log_domain: mirume_develop::LutDomain,
+        title: String,
+        destination: PathBuf,
+    ) {
+        let Some(recipe) = self.windows.get(&id).and_then(|w| w.active_edit.as_ref().map(|e| e.recipe.clone())) else {
+            return;
+        };
+        let opts = ExportLutOptions {
+            size: cube_size.clamp(2, 65) as usize,
+            lumix_realtime_lut: lumix_photo_style,
+            title: Some(title),
+            domain: log_domain,
+            ..ExportLutOptions::default()
+        };
+        let gate = WriteGate::new();
+        for root in &self.snapshot.roots {
+            let _ = gate.protect(root);
+        }
+        let parent = destination.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let status = match crate::workspace::allow_and_register_export_dir(
+            &gate,
+            Some(&self.library),
+            &self.snapshot.roots,
+            &parent,
+        ) {
+            Err(e) => format!("LUT export error: {e}"),
+            Ok(()) => match write_export_lut(&destination, &recipe, &opts, Some(&*self.lut_resolver as &dyn LutResolver), &gate) {
+                Ok((bytes, warnings)) if warnings.is_empty() => {
+                    format!("Exported {} ({:.1} KB)", destination.display(), bytes as f64 / 1024.0)
+                }
+                Ok((bytes, warnings)) => format!("Exported ({:.1} KB) · {}", bytes as f64 / 1024.0, warnings.join("; ")),
+                Err(e) => format!("LUT export error: {e}"),
+            },
+        };
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.ui.export_lut_sheet.status = Some(status);
+            win.dirty = true;
+        }
+    }
+
+    fn set_look_reference(&mut self, id: WindowId, name: String, hash: &str, w: u32, h: u32, rgba: &[u8]) {
+        let view = Rgba8ImageView { width: w, height: h, data: rgba };
+        let profile = self.session.lock().ok().map(|mut s| s.extract_reference_look(hash, 1, &view));
+        if let Some(profile) = profile
+            && let Some(win) = self.windows.get_mut(&id)
+        {
+            win.active_look_profile = Some((name, profile));
+            win.dirty = true;
+        }
+    }
+
+    fn load_look_reference_from_file(&mut self, id: WindowId, file: &Path) {
+        let ref_name = file.file_stem().map_or_else(|| "Reference".to_owned(), |s| s.to_string_lossy().into_owned());
+        if let Ok((w, h, rgba)) = decode_image_file_srgb(&*self.fs, file, 512) {
+            let hash = format!("ref:{}:{w}x{h}", file.display());
+            self.set_look_reference(id, ref_name, &hash, w, h, &rgba);
+        }
+    }
+
+    fn paste_look_reference(&mut self, id: WindowId) {
+        #[cfg(target_os = "macos")]
+        if let Some((path, bytes)) = mac::read_image_or_path_from_pasteboard() {
+            if let Some(p) = path {
+                self.load_look_reference_from_file(id, &p);
+            } else if let Some(b) = bytes
+                && let Ok((w, h, rgba)) = decode_image_bytes_srgb(&b, 512)
+            {
+                let digest = rgba.iter().step_by(97).fold(0u64, |acc, v| acc.wrapping_mul(31).wrapping_add(u64::from(*v)));
+                let hash = format!("ref:pasteboard:{w}x{h}:{digest:016x}");
+                self.set_look_reference(id, "Pasted Image".to_owned(), &hash, w, h, &rgba);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (id, decode_image_bytes_srgb);
+    }
+
+    fn use_selected_as_look_reference(&mut self, id: WindowId) {
+        let Some(item) = self.windows.get(&id).and_then(|w| w.selected.and_then(|i| w.items.get(i)).cloned()) else {
+            return;
+        };
+        if let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, &item, 512) {
+            let name = item.path.file_stem().map_or_else(|| "Selected".to_owned(), |s| s.to_string_lossy().into_owned());
+            let hash = format!("item:{}:{}", self.snapshot.master_file_key(item.key), item.size);
+            self.set_look_reference(id, name, &hash, w, h, &rgba);
+        }
+    }
+
+    /// Duplicates sheet `Remove from Library`: deletes catalog rows only (files stay on disk).
+    fn remove_files_from_library(&mut self, id: WindowId, keys: &[i64]) {
+        if keys.is_empty() {
+            return;
+        }
+        let res = self.library.write(|tx| {
+            for k in keys {
+                tx.execute("DELETE FROM file WHERE key = ?1", [k])?;
+            }
+            Ok(())
+        });
+        self.refresh_snapshot(None);
+        if let Some(win) = self.windows.get_mut(&id) {
+            let removed: HashSet<i64> = keys.iter().copied().collect();
+            for g in &mut win.ui.duplicates_sheet.groups {
+                g.members.retain(|m| !removed.contains(&m.key));
+            }
+            win.ui.duplicates_sheet.groups.retain(|g| g.members.len() > 1);
+            win.ui.duplicates_sheet.selected_trash_keys.retain(|k| !removed.contains(k));
+            win.ui.duplicates_sheet.status = Some(match res {
+                Ok(()) => format!("Removed {} files from the library (files on disk untouched)", keys.len()),
+                Err(e) => format!("Remove error: {e}"),
+            });
+            win.dirty = true;
+        }
+    }
+
+    /// Resolves a sidebar review scope key (`root:<rk>`, `folder:<rk>:<rel>`, `teamroot:<id>[:<rel>]`)
+    /// to a shared Team root + folder; album scopes stay local-only claims.
+    fn team_review(&mut self, key: &str, start: bool) {
+        let author = self.snapshot.team_status.author.clone();
+        let resolved: Option<(TeamRootId, String)> = (|| {
+            let mut parts = key.splitn(3, ':');
+            let kind = parts.next()?;
+            let a = parts.next()?;
+            let rel = parts.next().unwrap_or("").trim_matches('/').to_owned();
+            match kind {
+                "teamroot" => Some((TeamRootId::new(a), rel)),
+                "root" | "folder" => {
+                    let rk: i64 = a.parse().ok()?;
+                    let root_path = self.snapshot.sidebar_data.roots.iter().find(|r| r.key == rk)?.path.clone();
+                    let root_c = root_path.canonicalize().unwrap_or(root_path);
+                    let tr = self.team_shared_roots.iter().find(|tr| {
+                        tr.local_path.as_ref().is_some_and(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == root_c)
+                    })?;
+                    Some((TeamRootId::new(tr.id.clone()), rel))
+                }
+                _ => None,
+            }
+        })();
+        match resolved {
+            Some((root, rel)) => {
+                if let Ok(mut s) = self.session.lock() {
+                    let res = if start {
+                        s.team_mut().start_review(&root, &rel, false).map(|_| ())
+                    } else {
+                        s.team_mut().end_review(&root, &rel)
+                    };
+                    if let Err(e) = res {
+                        eprintln!("mirume: team review: {e}");
+                    }
+                }
+            }
+            None => {
+                if start {
+                    self.local_scope_claims.insert(key.to_owned(), author);
+                } else {
+                    self.local_scope_claims.remove(key);
+                }
+            }
+        }
+        self.refresh_session_views();
+        self.mark_all_dirty();
     }
 
     fn copy_text_for_window(&mut self, id: WindowId, text: &str) {
@@ -4255,34 +5790,57 @@ impl App {
     }
 
     fn schedule_edited_thumb_for_window(&self, id: WindowId) {
-        let Some((file_key, copy_id, recipe)) = self.windows.get(&id).and_then(|w| {
+        let Some(job) = self.windows.get(&id).and_then(|w| {
             let e = w.active_edit.as_ref()?;
-            Some((e.file_key, e.copy_id.clone(), e.recipe.clone()))
+            let is_raw = w.selected.and_then(|i| w.items.get(i)).is_some_and(|it| it.kind == MediaKind::Raw);
+            let ext = (!w.external_masks.faces.is_empty()
+                || w.external_masks.subject.is_some()
+                || w.external_masks.people.is_some()
+                || !w.external_masks.selections.is_empty())
+            .then(|| Arc::new(w.external_masks.clone()));
+            Some((e.item_key, e.file_key, e.recipe.clone(), ext, is_raw, w.layer.as_shot_wb_slot().get()))
         }) else {
             return;
         };
-        if copy_id.is_some() {
-            return;
-        }
-        self.schedule_edited_thumb_for_item(file_key, recipe);
+        let (item_key, master_key, recipe, ext, is_raw, as_shot_wb) = job;
+        self.schedule_edited_thumb_with_context(item_key, master_key, recipe, ext, is_raw, as_shot_wb, false);
     }
 
     fn schedule_edited_thumb_for_item(&self, file_key: i64, recipe: EditRecipe) {
-        if recipe.is_visually_neutral() {
-            let _ = self.proxy.send_event(UserEvent::EditedThumbReady { file_key, jpeg: None });
-            return;
-        }
+        let master_key = self.snapshot.master_file_key(file_key);
+        let is_raw = self.snapshot.items.iter().any(|it| it.key == file_key && it.kind == MediaKind::Raw);
+        self.schedule_edited_thumb_with_context(file_key, master_key, recipe, None, is_raw, None, false);
+    }
+
+    /// Renders one edited grid thumbnail (plus optional CPU histogram) on a
+    /// one-shot background thread with the full develop context, so bulk
+    /// seeding never drops jobs the way the latest-wins live worker does.
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_edited_thumb_with_context(
+        &self,
+        item_key: i64,
+        master_key: i64,
+        recipe: EditRecipe,
+        external_masks: Option<Arc<ExternalMaskProvider>>,
+        is_raw: bool,
+        as_shot_wb: Option<(f64, f64)>,
+        compute_histogram: bool,
+    ) {
+        let job = LiveThumbJob {
+            item_key,
+            master_key,
+            recipe,
+            lut_resolver: Arc::clone(&self.lut_resolver),
+            external_masks,
+            is_raw,
+            as_shot_wb,
+            compute_histogram,
+        };
         let thumbs = Arc::clone(&self.thumbs);
         let proxy = self.proxy.clone();
-        let _ = std::thread::Builder::new().name("mirume-edited-thumb".into()).spawn(move || {
-            let Ok(Some(orig_bytes)) = thumbs.get(file_key) else { return };
-            let mut scratch = DecoderScratch::new();
-            let Ok(decoded) = scratch.decode_jpeg_bytes(&orig_bytes, EDITED_THUMB_MAX_EDGE) else { return };
-            // `thumbs.sqlite` thumbnails are already upright (`orientation = 1`).
-            if let Ok(jpeg) = render_edited_thumbnail_jpeg(&decoded, 1, &recipe, EDITED_THUMB_MAX_EDGE) {
-                let _ = proxy.send_event(UserEvent::EditedThumbReady { file_key, jpeg: Some(jpeg) });
-            }
-        });
+        let _ = std::thread::Builder::new()
+            .name("mirume-edited-thumb".into())
+            .spawn(move || render_and_send_edited_thumb(&thumbs, &proxy, job));
     }
 
     fn run_apply_look_match_take(&mut self, id: WindowId, take: mirume_develop::look_match::LookMatchTake) {
@@ -4314,6 +5872,7 @@ impl App {
 
     fn handle_opened_paths(&mut self, window: Option<WindowId>, paths: Vec<PathBuf>) {
         let mut folders_to_add = Vec::new();
+        let mut single_files = Vec::new();
         for path in paths {
             match classify_opened_path(&path) {
                 OpenedFileKind::Project => {
@@ -4336,15 +5895,12 @@ impl App {
                 OpenedFileKind::CubeLut => {
                     let target = window.or(self.focused).or_else(|| self.order.first().copied());
                     if let Some(wid) = target
-                        && let Ok((name, digest, cube)) = load_cube_lut(&path)
+                        && let Ok((name, digest)) = self.import_user_lut(&path)
                     {
-                        self.custom_luts.insert(cube);
                         let lib = Arc::clone(&self.library);
                         if let Some(win) = self.windows.get_mut(&wid)
                             && let Some(edit) = &win.active_edit
                         {
-                            win.viewer
-                                .set_lut_resolver(Some(Arc::clone(&self.custom_luts) as Arc<dyn LutResolver>));
                             let mut recipe = edit.recipe.clone();
                             apply_lut_to_recipe(&mut recipe, 0, name, digest);
                             win.commit_recipe(&lib, recipe);
@@ -4352,11 +5908,16 @@ impl App {
                     }
                 }
                 OpenedFileKind::FolderOrMedia => {
-                    if let Some(dir) = if path.is_dir() { Some(path) } else { path.parent().map(PathBuf::from) } {
-                        folders_to_add.push(dir);
+                    if path.is_dir() {
+                        folders_to_add.push(path);
+                    } else {
+                        single_files.push(path);
                     }
                 }
             }
+        }
+        if !single_files.is_empty() {
+            self.route_single_media_files(window, single_files);
         }
         if !folders_to_add.is_empty() {
             folders_to_add.sort();
@@ -4373,116 +5934,278 @@ impl App {
         }
     }
 
-    fn apply_rating_to_selected(&mut self, id: WindowId, rating: u8) {
-        let targets: Vec<(i64, PathBuf)> = self
-            .windows
+    /// Finder drops: left half opens the Copy & Import sheet; right half adds in place.
+    fn handle_dropped_paths(&mut self, drops: Vec<(Option<WindowId>, PathBuf, bool)>) {
+        let mut add_in_place: Vec<(Option<WindowId>, PathBuf)> = Vec::new();
+        for (wid, path, copy_and_import) in drops {
+            let is_media_or_folder = classify_opened_path(&path) == OpenedFileKind::FolderOrMedia;
+            if copy_and_import && is_media_or_folder {
+                let source = if path.is_dir() { Some(path) } else { path.parent().map(PathBuf::from) };
+                let target = wid.or(self.focused).or_else(|| self.order.first().copied());
+                if let Some(t) = target {
+                    self.open_import_sheet_for(t, source);
+                }
+            } else {
+                add_in_place.push((wid, path));
+            }
+        }
+        if let Some(wid) = add_in_place.first().and_then(|(w, _)| *w).or(self.focused) {
+            let paths = add_in_place.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
+            if !paths.is_empty() {
+                self.handle_opened_paths(Some(wid), paths);
+            }
+        } else if !add_in_place.is_empty() {
+            let paths = add_in_place.into_iter().map(|(_, p)| p).collect();
+            self.handle_opened_paths(None, paths);
+        }
+    }
+
+    fn open_import_sheet_for(&mut self, id: WindowId, source: Option<PathBuf>) {
+        let discovered = source
+            .as_ref()
+            .and_then(|p| self.session.try_lock().ok().and_then(|s| s.discover_import_groups(p).ok()).map(|g| g.len()));
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.ui.import_sheet.open = true;
+            if let Some(src) = source {
+                win.ui.import_sheet.source = Some(src);
+            }
+            if let Some(cnt) = discovered {
+                win.ui.import_sheet.discovered_count = cnt;
+            }
+            win.ui.import_sheet.status = None;
+            win.dirty = true;
+        }
+    }
+
+    /// Individual media files never add their parent (e.g. `~/Downloads`) as a library root:
+    /// files inside an existing root rescan only that root; files outside every root open
+    /// the import sheet with the parent folder prefilled.
+    fn route_single_media_files(&mut self, window: Option<WindowId>, files: Vec<PathBuf>) {
+        let roots: Vec<(i64, PathBuf)> = self
+            .snapshot
+            .sidebar_data
+            .roots
+            .iter()
+            .map(|r| (r.key, r.path.clone()))
+            .collect();
+        let mut rescan: HashSet<i64> = HashSet::new();
+        let mut outside_parent: Option<PathBuf> = None;
+        for f in &files {
+            match roots.iter().find(|(_, rp)| f.starts_with(rp)) {
+                Some((rk, _)) => {
+                    rescan.insert(*rk);
+                }
+                None => {
+                    if outside_parent.is_none() {
+                        outside_parent = f.parent().map(PathBuf::from);
+                    }
+                }
+            }
+        }
+        for rk in rescan {
+            let select = files.iter().find(|f| roots.iter().any(|(k, rp)| *k == rk && f.starts_with(rp))).cloned();
+            self.spawn_root_rescan(rk, select);
+        }
+        if let Some(parent) = outside_parent
+            && let Some(t) = window.or(self.focused).or_else(|| self.order.first().copied())
+        {
+            self.open_import_sheet_for(t, Some(parent));
+        }
+    }
+
+    /// Rescans a single library root off the main thread (Swift `ScanCoordinator.rescan(root:)`).
+    fn spawn_root_rescan(&mut self, root_key: i64, select_path: Option<PathBuf>) {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            self.queued.push((catalog::LIBRARY_SCAN, vec![]));
+            return;
+        }
+        self.scanning_roots.insert(root_key);
+        let (session, busy, proxy) = (self.session.clone(), self.busy.clone(), self.proxy.clone());
+        let spawned = std::thread::Builder::new().name("mirume-rescan-root".into()).spawn(move || {
+            let _ = proxy.send_event(UserEvent::Progress(Some(ProgressState::Scanning)));
+            let stats = {
+                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                let stats = s.scan_root(root_key).map_err(|e| eprintln!("mirume: rescan root {root_key}: {e}")).ok();
+                let p = proxy.clone();
+                let _ = s.generate_thumbnails_with_progress(move |done, total| {
+                    if total > 0 {
+                        let _ = p.send_event(UserEvent::Progress(Some(ProgressState::Thumbnails { done, total })));
+                    }
+                    let _ = p.send_event(UserEvent::ThumbnailsUpdated);
+                });
+                stats
+            };
+            let _ = proxy.send_event(UserEvent::Progress(None));
+            busy.store(false, Ordering::Release);
+            let _ = proxy.send_event(UserEvent::RootScanFinished { root_key, stats, select_path });
+        });
+        if spawned.is_err() {
+            self.busy.store(false, Ordering::Release);
+            self.scanning_roots.remove(&root_key);
+        }
+        self.mark_all_dirty();
+    }
+
+    /// Writes opt-in develop `.xmp` sidecars (masters only, through `WriteGate`) for edits
+    /// committed since the last loop turn. Never runs unless `write_xmp_edits` is on.
+    fn flush_pending_xmp_edits(&mut self) {
+        let pending: Vec<(i64, Option<String>, EditRecipe)> =
+            self.windows.values_mut().filter_map(|w| w.pending_xmp_edit.take()).collect();
+        if !self.settings.write_xmp_edits || pending.is_empty() {
+            return;
+        }
+        let Ok(s) = self.session.try_lock() else { return };
+        for (file_key, copy_id, recipe) in pending {
+            if copy_id.is_some() {
+                continue;
+            }
+            if let Some(item) = self.snapshot.items.iter().find(|it| it.key == file_key)
+                && let Err(e) = s.write_develop_xmp_sidecar(&self.gate, &item.path, &recipe)
+            {
+                eprintln!("mirume: develop xmp sidecar: {e}");
+            }
+        }
+    }
+
+    /// Current triage state of every selected item in `id` (virtual copies included).
+    fn selected_triage_states(&self, id: WindowId) -> Vec<(TriageItemState, PathBuf)> {
+        self.windows
             .get(&id)
             .map(|win| {
-                let keys = win.selected_file_keys();
+                let keys: HashSet<i64> = win.selected_file_keys().into_iter().collect();
                 win.items
                     .iter()
                     .filter(|it| keys.contains(&it.key))
-                    .map(|it| (it.key, it.path.clone()))
+                    .map(|it| {
+                        (
+                            TriageItemState {
+                                item_key: it.key,
+                                rating: it.rating,
+                                is_rejected: it.is_rejected,
+                                label: it.label.clone(),
+                                is_binned: it.is_binned,
+                            },
+                            it.path.clone(),
+                        )
+                    })
                     .collect()
             })
-            .unwrap_or_default();
-        if targets.is_empty() {
+            .unwrap_or_default()
+    }
+
+    /// Writes triage `states` to SQLite (routing synthetic virtual-copy keys to the
+    /// `virtual_copy` table) and, only when opted in, to `.xmp` sidecars of masters.
+    fn write_triage_states(&mut self, states: &[TriageItemState]) {
+        let paths: HashMap<i64, PathBuf> =
+            self.snapshot.items.iter().map(|it| (it.key, it.path.clone())).collect();
+        for st in states {
+            let (master_key, copy_id, _) = self.snapshot.resolve_item_target(st.item_key);
+            if let Some(cid) = copy_id.map(str::to_owned) {
+                let _ = self.library.set_virtual_copy_rating(&cid, st.rating);
+                let _ = self.library.set_virtual_copy_rejected(&cid, st.is_rejected);
+                let _ = self.library.set_virtual_copy_label(&cid, st.label.as_deref());
+                let _ = self.library.set_virtual_copy_binned(&cid, st.is_binned);
+                continue;
+            }
+            let path = paths.get(&master_key).cloned();
+            let rating = st.rating.unwrap_or(0);
+            match &path {
+                Some(p) => {
+                    if let Err(e) = rate_file_with_xmp(
+                        &*self.fs,
+                        &self.gate,
+                        &self.library,
+                        p,
+                        master_key,
+                        rating,
+                        self.settings.write_xmp_ratings,
+                    ) {
+                        eprintln!("mirume: item.rate: {e}");
+                    }
+                }
+                None => {
+                    let _ = self.library.set_rating(master_key, st.rating);
+                }
+            }
+            let _ = self.library.set_rejected(master_key, st.is_rejected);
+            let _ = self.library.set_label(master_key, st.label.as_deref());
+            let _ = self.library.set_binned(master_key, st.is_binned);
+            if self.settings.write_xmp_ratings
+                && let Some(p) = &path
+                && let Ok(s) = self.session.try_lock()
+            {
+                let _ = s.sync_item_xmp(master_key, p, true);
+            }
+        }
+        self.refresh_snapshot(None);
+    }
+
+    /// Applies a triage change and pushes it onto the bounded `⌘Z` triage undo stack.
+    fn commit_triage(&mut self, before: Vec<TriageItemState>, after: Vec<TriageItemState>) {
+        if before.is_empty() {
+            return;
+        }
+        self.write_triage_states(&after);
+        self.triage_undo.push_back(TriageBatchOp { before, after });
+        while self.triage_undo.len() > MAX_TRIAGE_UNDO {
+            self.triage_undo.pop_front();
+        }
+        self.triage_redo.clear();
+    }
+
+    fn undo_triage(&mut self) -> bool {
+        let Some(op) = self.triage_undo.pop_back() else { return false };
+        self.write_triage_states(&op.before);
+        self.triage_redo.push_back(op);
+        true
+    }
+
+    fn redo_triage(&mut self) -> bool {
+        let Some(op) = self.triage_redo.pop_back() else { return false };
+        self.write_triage_states(&op.after);
+        self.triage_undo.push_back(op);
+        true
+    }
+
+    fn apply_rating_to_selected(&mut self, id: WindowId, rating: u8) {
+        let current = self.selected_triage_states(id);
+        if current.is_empty() {
             return;
         }
         let clamped = rating.min(5);
-        let db_r = (clamped > 0).then_some(clamped);
-        let write_xmp = self.settings.write_xmp_ratings;
-        let mut any_updated = false;
-        for (key, path) in &targets {
-            if let Err(e) =
-                rate_file_with_xmp(&*self.fs, &self.gate, &self.library, path, *key, clamped, write_xmp)
-            {
-                eprintln!("mirume: item.rate: {e}");
-                continue;
-            }
-            any_updated = true;
-            for it in &mut self.snapshot.items {
-                if it.key == *key {
-                    it.rating = db_r;
-                }
-            }
-            for win in self.windows.values_mut() {
-                for it in &mut win.items {
-                    if it.key == *key {
-                        it.rating = db_r;
-                    }
-                }
-                win.dirty = true;
-            }
-        }
+        let before: Vec<TriageItemState> = current.into_iter().map(|(s, _)| s).collect();
+        let after: Vec<TriageItemState> = before
+            .iter()
+            .map(|s| TriageItemState { rating: (clamped > 0).then_some(clamped), ..s.clone() })
+            .collect();
+        self.commit_triage(before, after);
         #[cfg(target_os = "macos")]
-        if any_updated && clamped > 0 && self.settings.rating_chime {
+        if clamped > 0 && self.settings.rating_chime {
             mac::play_rating_chime(clamped);
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = any_updated;
     }
 
     fn toggle_reject_selected(&mut self, id: WindowId) {
-        let targets: Vec<(i64, bool)> = self
-            .windows
-            .get(&id)
-            .map(|win| {
-                let keys = win.selected_file_keys();
-                win.items
-                    .iter()
-                    .filter(|it| keys.contains(&it.key))
-                    .map(|it| (it.key, it.is_rejected))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if targets.is_empty() {
-            return;
-        }
-        let any_unrejected = targets.iter().any(|(_, rej)| !*rej);
-        for (key, _) in targets {
-            let _ = self.library.set_rejected(key, any_unrejected);
-        }
-        self.refresh_snapshot(None);
+        let before: Vec<TriageItemState> = self.selected_triage_states(id).into_iter().map(|(s, _)| s).collect();
+        let any_unrejected = before.iter().any(|s| !s.is_rejected);
+        let after = before.iter().map(|s| TriageItemState { is_rejected: any_unrejected, ..s.clone() }).collect();
+        self.commit_triage(before, after);
     }
 
     fn set_label_selected(&mut self, id: WindowId, label: Option<&str>) {
-        let targets = self.windows.get(&id).map(Win::selected_items_cloned).unwrap_or_default();
-        if targets.is_empty() {
-            return;
-        }
-        for it in &targets {
-            let _ = self.library.set_label(it.key, label);
-            if self.settings.write_xmp_ratings
-                && let Ok(s) = self.session.try_lock()
-            {
-                let _ = s.sync_item_xmp(it.key, &it.path, true);
-            }
-        }
-        self.refresh_snapshot(None);
+        let before: Vec<TriageItemState> = self.selected_triage_states(id).into_iter().map(|(s, _)| s).collect();
+        let after = before
+            .iter()
+            .map(|s| TriageItemState { label: label.map(str::to_owned), ..s.clone() })
+            .collect();
+        self.commit_triage(before, after);
     }
 
     fn toggle_bin_selected(&mut self, id: WindowId) {
-        let targets: Vec<(i64, bool)> = self
-            .windows
-            .get(&id)
-            .map(|win| {
-                let keys = win.selected_file_keys();
-                win.items
-                    .iter()
-                    .filter(|it| keys.contains(&it.key))
-                    .map(|it| (it.key, it.is_binned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if targets.is_empty() {
-            return;
-        }
-        let any_unbinned = targets.iter().any(|(_, b)| !*b);
-        for (key, _) in targets {
-            let _ = self.library.set_binned(key, any_unbinned);
-        }
-        self.refresh_snapshot(None);
+        let before: Vec<TriageItemState> = self.selected_triage_states(id).into_iter().map(|(s, _)| s).collect();
+        let any_unbinned = before.iter().any(|s| !s.is_binned);
+        let after = before.iter().map(|s| TriageItemState { is_binned: any_unbinned, ..s.clone() }).collect();
+        self.commit_triage(before, after);
     }
 
     fn create_virtual_copy(&mut self, id: WindowId) {
@@ -4770,8 +6493,34 @@ impl App {
                 let s = Settings { animate: !self.settings.animate, ..self.settings };
                 self.apply_settings(s);
             }
-            _ => {
+            catalog::EDIT_UNDO | catalog::EDIT_REDO => {
+                let undo = id == catalog::EDIT_UNDO;
                 let library = Arc::clone(&self.library);
+                let Some(t) = target else { return };
+                let text_focus = self.windows.get(&t).is_some_and(|w| w.ctx.egui_wants_keyboard_input());
+                let handled = !text_focus
+                    && (self
+                        .windows
+                        .get_mut(&t)
+                        .is_some_and(|w| if undo { w.undo_edit(&library).is_some() } else { w.redo_edit(&library).is_some() })
+                        || if undo { self.undo_triage() } else { self.redo_triage() });
+                if !handled && let Some(win) = self.windows.get_mut(&t) {
+                    let mods = if undo {
+                        egui::Modifiers::COMMAND
+                    } else {
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+                    };
+                    win.injected.push(egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: mods,
+                    });
+                }
+                self.mark_all_dirty();
+            }
+            _ => {
                 let Some(win) = target.and_then(|t| self.windows.get_mut(&t)) else { return };
                 win.dirty = true;
                 let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
@@ -4951,16 +6700,6 @@ impl App {
                             if win.grid.publish() {
                                 win.renderer.request_frame();
                             }
-                        }
-                    }
-                    catalog::EDIT_UNDO => {
-                        if win.ctx.egui_wants_keyboard_input() || !win.undo_edit(&library) {
-                            win.injected.push(key(egui::Key::Z, egui::Modifiers::COMMAND));
-                        }
-                    }
-                    catalog::EDIT_REDO => {
-                        if win.ctx.egui_wants_keyboard_input() || !win.redo_edit(&library) {
-                            win.injected.push(key(egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT));
                         }
                     }
                     _ => eprintln!("mirume: {id} has no handler yet"),
@@ -5230,7 +6969,9 @@ impl ApplicationHandler<UserEvent> for App {
         if has_initial_scan {
             self.handle_opened_paths(None, initial_open);
         } else if !self.snapshot.roots.is_empty() && self.args.bench.is_none() {
-            self.spawn_session_job(vec![(catalog::LIBRARY_SCAN, vec![]), (catalog::LIBRARY_THUMBNAILS, vec![])]);
+            // Never blind-rescan every root on launch (an unmounted NAS would mass-mark files
+            // missing); just finish any outstanding thumbnails. Rescans are explicit.
+            self.spawn_session_job(vec![(catalog::LIBRARY_THUMBNAILS, vec![])]);
         }
         let mut parsed_exec = Vec::new();
         for line in self.args.exec.clone() {
@@ -5310,7 +7051,13 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::DroppedFile(path) => {
                 win.ui.hovered_files = 0;
                 win.dirty = true;
-                self.pending_drops.push(path);
+                // Swift `FinderDropOverlay`: left half = Copy & Import, right half = Add in Place.
+                let copy_and_import = win.last_cursor_x_frac < 0.5;
+                self.pending_drops.push((Some(id), path, copy_and_import));
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let w = f64::from(win.window.inner_size().width.max(1));
+                win.last_cursor_x_frac = (position.x / w).clamp(0.0, 1.0) as f32;
             }
             WindowEvent::RedrawRequested => {
                 if let Some((_, actions, keys)) = self.render_chrome(id) {
@@ -5375,6 +7122,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.mark_all_dirty();
             }
             UserEvent::SessionChanged(last_scan) => {
+                self.scanning_roots.clear();
                 self.refresh_snapshot(last_scan);
                 if !self.after_scan_exec.is_empty() {
                     let cmds = std::mem::take(&mut self.after_scan_exec);
@@ -5463,7 +7211,25 @@ impl ApplicationHandler<UserEvent> for App {
                 self.team_sync_in_flight.store(false, Ordering::Release);
                 self.refresh_snapshot(None);
             }
-            UserEvent::EditedThumbReady { file_key, jpeg } => {
+            UserEvent::RootScanFinished { root_key, stats, select_path } => {
+                self.scanning_roots.remove(&root_key);
+                self.refresh_snapshot(stats);
+                if let Some(path) = select_path
+                    && let Some(win) = self.focused.and_then(|f| self.windows.get_mut(&f))
+                    && let Some(idx) = win.items.iter().position(|it| it.path == path)
+                {
+                    win.set_selected(Some(idx), true);
+                }
+                if !self.queued.is_empty() {
+                    let jobs = std::mem::take(&mut self.queued);
+                    self.spawn_session_job(jobs);
+                }
+                self.mark_all_dirty();
+            }
+            UserEvent::EditedThumbReady { file_key, jpeg, histogram } => {
+                let decoded_preview = jpeg.as_ref().and_then(|bytes| {
+                    DecoderScratch::new().decode_jpeg_bytes(bytes, EDITED_THUMB_MAX_EDGE).ok()
+                });
                 for win in self.windows.values_mut() {
                     let store = win.layer.edited_thumbs();
                     match &jpeg {
@@ -5473,6 +7239,37 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                     win.layer.invalidate_thumb_ids(&[file_key]);
+
+                    // Live Navigator / Filmstrip texture for the selected item.
+                    let is_selected = win.selected.and_then(|i| win.items.get(i)).is_some_and(|it| it.key == file_key);
+                    if is_selected {
+                        match &decoded_preview {
+                            Some(img) => {
+                                let color = egui::ColorImage::from_rgba_unmultiplied(
+                                    [img.width as usize, img.height as usize],
+                                    &img.rgba,
+                                );
+                                let handle = win.ctx.load_texture(
+                                    format!("edited-preview-{file_key}"),
+                                    color,
+                                    egui::TextureOptions::LINEAR,
+                                );
+                                win.edited_preview_tex = Some((file_key, handle, [img.width, img.height]));
+                            }
+                            None => {
+                                if win.edited_preview_tex.as_ref().is_some_and(|(k, _, _)| *k == file_key) {
+                                    win.edited_preview_tex = None;
+                                }
+                            }
+                        }
+                        // In Grid mode the GPU viewer isn't running, so publish the CPU histogram.
+                        if let Some(h) = &histogram
+                            && !win.is_viewing()
+                            && !win.is_split()
+                        {
+                            win.layer.histogram_slot().set(Some(Arc::clone(h)));
+                        }
+                    }
                     win.renderer.request_frame();
                     win.dirty = true;
                 }
@@ -5486,10 +7283,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if !self.pending_drops.is_empty() {
-            let paths = std::mem::take(&mut self.pending_drops);
-            let focused = self.focused;
-            self.handle_opened_paths(focused, paths);
+            let drops = std::mem::take(&mut self.pending_drops);
+            self.handle_dropped_paths(drops);
         }
+        self.flush_pending_xmp_edits();
         let dirty_thumb_wins: Vec<WindowId> = self
             .windows
             .iter_mut()
@@ -5534,6 +7331,41 @@ impl ApplicationHandler<UserEvent> for App {
             });
             if spawned.is_err() {
                 flag.store(false, Ordering::Release);
+            }
+        }
+
+        // `.mirume` project lock heartbeat (Swift `ProjectLock` refreshes every 60 s).
+        if now.duration_since(self.last_project_lock_refresh) >= Duration::from_secs(60) {
+            self.last_project_lock_refresh = now;
+            if let Ok(mut s) = self.session.try_lock() {
+                let _ = s.refresh_project_lock();
+            }
+        }
+
+        // Non-blocking 15-minute Immich mirror sync, checked once a minute.
+        if now.duration_since(self.last_immich_due_check) >= Duration::from_secs(60)
+            && !self.busy.load(Ordering::Acquire)
+        {
+            self.last_immich_due_check = now;
+            let due = self.session.try_lock().is_ok_and(|s| s.is_immich_sync_due());
+            if due && !self.immich_sync_in_flight.swap(true, Ordering::AcqRel) {
+                let session = Arc::clone(&self.session);
+                let proxy = self.proxy.clone();
+                let flag = Arc::clone(&self.immich_sync_in_flight);
+                let spawned = std::thread::Builder::new().name("mirume-immich-auto-sync".into()).spawn(move || {
+                    let status = match session.lock() {
+                        Ok(mut s) => match s.immich_sync_now("default") {
+                            Ok(rep) => format!("Synced {} assets, {} albums", rep.assets_seen, rep.albums),
+                            Err(e) => format!("Immich sync failed: {e}"),
+                        },
+                        Err(_) => "Immich sync skipped".to_owned(),
+                    };
+                    flag.store(false, Ordering::Release);
+                    let _ = proxy.send_event(UserEvent::ImmichStatus { window: None, connected: None, status, refresh: true });
+                });
+                if spawned.is_err() {
+                    self.immich_sync_in_flight.store(false, Ordering::Release);
+                }
             }
         }
 
@@ -5643,11 +7475,26 @@ fn main() {
     );
     session_inner.set_recent_projects(recent_projects.clone());
     let film_luts_ui = build_film_lut_ui_list(&session_inner);
+    let film_lut_notes = build_film_lut_notes(&session_inner);
     let reference_looks_ui = build_reference_look_ui_list(&session_inner);
     let camera_cards_ui = build_camera_cards_ui(&session_inner);
+    let bundled_luts = session_inner.film_lut_registry().cloned();
     let session = Arc::new(Mutex::new(session_inner));
 
-    let snapshot = read_snapshot(&library, &thumbs, None);
+    // Persistent user `.cube` LUTs live next to `library.sqlite` (skipped in `--memory` mode).
+    let user_luts_base_dir = if args.memory { None } else { library.path().and_then(Path::parent).map(PathBuf::from) };
+    let custom_luts = Arc::new(SharedLutResolver::default());
+    let user_luts_ui = load_persisted_user_luts(user_luts_base_dir.as_deref(), &gate, &custom_luts);
+    let lut_resolver = Arc::new(CombinedLutResolver::new(bundled_luts, Arc::clone(&custom_luts)));
+    let ai_cache = Arc::new(
+        thumbs_path
+            .as_deref()
+            .and_then(|p| AiMaskCache::open(p, &gate).ok())
+            .unwrap_or_else(|| AiMaskCache::open_in_memory().expect("in-memory AiMaskCache")),
+    );
+    let live_thumb_worker = LiveThumbPreviewWorker::spawn(Arc::clone(&thumbs), proxy.clone());
+
+    let snapshot = read_snapshot_with_project(&library, &thumbs, None, None);
     for root in &snapshot.roots {
         let _ = gate.protect(root);
     }
@@ -5701,21 +7548,40 @@ fn main() {
         bench: None,
         first_present: false,
         film_luts_ui,
+        user_luts_ui,
+        user_luts_base_dir,
+        film_lut_notes,
         reference_looks_ui,
         camera_cards_ui,
         recent_projects,
         project_name: None,
         project_path: None,
+        active_project_roots: None,
         team_claim: None,
+        team_shared_roots: Vec::new(),
+        team_people: Vec::new(),
+        team_reviews: Vec::new(),
+        team_scope_claims: HashMap::new(),
+        local_scope_claims: HashMap::new(),
+        scanning_roots: HashSet::new(),
         can_put_back_trash: false,
         next_activity_id: 1,
         activities: Vec::new(),
         activity_cancellers: HashMap::new(),
         last_team_sync: now,
         team_sync_in_flight: Arc::new(AtomicBool::new(false)),
+        last_project_lock_refresh: now,
+        last_immich_due_check: now,
+        immich_sync_in_flight: Arc::new(AtomicBool::new(false)),
         volume_watcher: VolumeWatcher::start(),
         last_volume_poll: now,
-        custom_luts: Arc::new(SharedLutResolver::default()),
+        custom_luts,
+        lut_resolver,
+        ai_cache,
+        live_thumb_worker,
+        seeded_edited_thumbs: HashSet::new(),
+        triage_undo: VecDeque::new(),
+        triage_redo: VecDeque::new(),
         args,
     };
     if let Err(e) = event_loop.run_app(&mut app) {

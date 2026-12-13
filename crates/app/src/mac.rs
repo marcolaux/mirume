@@ -18,8 +18,9 @@ use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, 
 use objc2_app_kit::{
     NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSColor, NSColorSpace,
     NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSPasteboard,
-    NSPasteboardTypeString, NSPasteboardWriting, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowOrderingMode, NSWorkspace,
+    NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
+    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSWindowButton, NSWindowOrderingMode, NSWorkspace,
 };
 use objc2_avf_audio::AVAudioPlayer;
 use objc2_foundation::{
@@ -292,14 +293,12 @@ pub fn install_window_vibrancy(window: &Window, enabled: bool) {
         let Some(superview) = (unsafe { view.superview() }) else {
             return;
         };
-        let frame = view.frame();
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(220.0, view.frame().size.height));
         let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
         effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         effect.setMaterial(NSVisualEffectMaterial::Sidebar);
         effect.setState(NSVisualEffectState::Active);
-        effect.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
+        effect.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
         let effect_as_view: Retained<NSView> = Retained::into_super(effect);
         superview.addSubview_positioned_relativeTo(
             &effect_as_view,
@@ -307,6 +306,39 @@ pub fn install_window_vibrancy(window: &Window, enabled: bool) {
             Some(&view),
         );
         map.insert(win_num, effect_as_view);
+    });
+}
+
+/// Resizes the behind-window `NSVisualEffectView` strictly to `[0, 0, sidebar_width_pt, content_height]`
+/// so behind-window vibrancy never bleeds underneath the photo/video canvas or Develop Inspector.
+pub fn sync_sidebar_vibrancy_frame(window: &Window, enabled: bool, sidebar_width_pt: f32) {
+    let (Some(view), Some(w)) = (ns_view(window), ns_window(window)) else {
+        return;
+    };
+    let active = enabled && !reduce_transparency();
+    let clamped_w = if sidebar_width_pt.is_finite() { f64::from(sidebar_width_pt.max(0.0)) } else { 0.0 };
+    let show = active && clamped_w > 1.0;
+    let win_num = w.windowNumber();
+    if show && VIBRANCY_VIEWS.with(|cell| !cell.borrow().contains_key(&win_num)) {
+        install_window_vibrancy(window, enabled);
+    }
+    let content_h = view.frame().size.height.max(0.0);
+    VIBRANCY_VIEWS.with(|cell| {
+        let map = cell.borrow();
+        let Some(existing) = map.get(&win_num) else { return };
+        existing.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+        let cur = existing.frame();
+        if (cur.origin.x).abs() > 0.25
+            || (cur.origin.y).abs() > 0.25
+            || (cur.size.width - clamped_w).abs() > 0.25
+            || (cur.size.height - content_h).abs() > 0.25
+        {
+            existing.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(clamped_w, content_h)));
+        }
+        let want_hidden = !show;
+        if existing.isHidden() != want_hidden {
+            existing.setHidden(want_hidden);
+        }
     });
 }
 
@@ -374,6 +406,37 @@ pub fn copy_text_to_pasteboard(text: &str) -> bool {
     pb.clearContents();
     // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
     unsafe { pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) }
+}
+
+/// Reads PNG/TIFF image data (or a copied image file path) from `NSPasteboard::generalPasteboard`
+/// for LookMatch reference image paste (`⌘V`).
+pub fn read_image_or_path_from_pasteboard() -> Option<(Option<PathBuf>, Option<Vec<u8>>)> {
+    let pb = NSPasteboard::generalPasteboard();
+    // SAFETY: NSPasteboardType constants are immutable AppKit strings.
+    unsafe {
+        if let Some(url_str) = pb.stringForType(NSPasteboardTypeFileURL)
+            && let Some(ns_url) = NSURL::URLWithString(&url_str)
+            && let Some(p) = ns_url.path()
+        {
+            let pb_path = PathBuf::from(p.to_string());
+            if pb_path.is_file() {
+                return Some((Some(pb_path), None));
+            }
+        }
+        if let Some(png) = pb.dataForType(NSPasteboardTypePNG) {
+            let bytes = png.to_vec();
+            if !bytes.is_empty() {
+                return Some((None, Some(bytes)));
+            }
+        }
+        if let Some(tiff) = pb.dataForType(NSPasteboardTypeTIFF) {
+            let bytes = tiff.to_vec();
+            if !bytes.is_empty() {
+                return Some((None, Some(bytes)));
+            }
+        }
+    }
+    None
 }
 
 // ---- RatingChime (Synthesized Warm Marimba/Bell WAV via AVAudioPlayer) -----------

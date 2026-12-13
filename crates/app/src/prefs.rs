@@ -156,6 +156,11 @@ impl UiPrefs {
         if let Some(lib) = &self.export_presets {
             ui.multi_export_sheet.library = lib.clone();
         }
+        if let Some(tree) = &self.workspace_tree {
+            ui.extra.workspace_tree = tree.clone();
+        }
+        ui.extra.recent_projects = self.recent_projects.clone();
+        ui.extra.pinned_luts = self.pinned_luts.iter().cloned().collect();
         ui.histogram_open = self.histogram_open;
         ui.navigator_open = self.navigator_open;
         ui.layers_open = self.layers_open;
@@ -309,6 +314,14 @@ impl UiPrefs {
                 .split_once(':')
                 .and_then(|(rk, p)| Some(SidebarScope::Folder { root_key: rk.parse().ok()?, rel_prefix: p.to_owned() }))
                 .unwrap_or(SidebarScope::AllMedia),
+            "camera_card" if !self.grid_scope_value.is_empty() => {
+                SidebarScope::CameraCard(PathBuf::from(&self.grid_scope_value))
+            }
+            "immich_all" => SidebarScope::ImmichAll,
+            "immich_album" if !self.grid_scope_value.is_empty() => {
+                SidebarScope::ImmichAlbum(self.grid_scope_value.clone())
+            }
+            "immich_bin" => SidebarScope::ImmichBin,
             _ => SidebarScope::AllMedia,
         }
     }

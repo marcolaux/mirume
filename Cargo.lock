@@ -2400,6 +2400,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "image",
  "libc",
  "mirume-core",
  "mirume-db",

@@ -38,6 +38,7 @@ winit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "jpeg"] }
 rfd = "0.18"
 
 [target.'cfg(unix)'.dependencies]

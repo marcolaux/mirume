@@ -1,14 +1,19 @@
 //! Wave-3 helpers for `mirume-app`:
 //! - Preview decoding to linear RGBA f32 + sRGB RGBA8 for solvers / AI / LookMatch
-//! - Pressure-sensitive `BrushDab` mutation onto `EditRecipe::mask_layers`
+//! - Unified `CombinedLutResolver` (`FilmLutRegistry` + persistent user `.cube` LUTs) & stock notes
+//! - Cached AI / Face mask rehydration from `thumbs.sqlite` `ai_mask_cache`
+//! - Pressure-sensitive `BrushDab` & `PickSkinToneAt` mutation onto `EditRecipe`
 //! - 4-slot `.cube` LUT assignment (`EditRecipe::luts`)
-//! - Capture One–style Multi-Recipe `ExportPlan` background runner (gated via `WriteGate`)
-//! - View-model builders for `FilmLutUi`, `ReferenceLookUi`, `CameraCardUi`, `DuplicateGroupUi`
+//! - Lazy context-complete Capture One–style Multi-Recipe `ExportPlan` background runner (gated via `WriteGate`)
+//! - View-model builders for `FilmLutUi`, `FilmLutNotesUi`, `ReferenceLookUi`, `CameraCardUi`, `DuplicateGroupUi`
 //! - File-type classifier for CLI args, window drops, and macOS Dock `kAEOpenDocuments`
 
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use mirume_core::MediaKind;
 use mirume_db::Library;
@@ -16,21 +21,27 @@ use mirume_db::duplicates::DuplicateGroup;
 use mirume_develop::export_plan::{
     ExportPlan, ExportPlanItem, ExportPresetLibrary, ExportSource, TemplateValues,
 };
-use mirume_develop::lut::CubeLut;
+use mirume_develop::lut::{CubeLut, FilmLutRegistry, LutResolver, MemoryLutResolver, bundled_film_luts};
+use mirume_develop::masks::{ExternalMask, ExternalMaskProvider, linear_rgb_to_oklab};
+use mirume_develop::portrait::rasterize_face_external_mask;
 use mirume_develop::tiles::srgb_to_linear;
 use mirume_develop::{
-    AiSelection, BrushStroke, BrushStrokes, ColorRange, EditRecipe, FacePart, FaceRegion, LutDomain, LutEntry,
-    MaskComponent, MaskLayer, MaskShape, NormalizedPoint, SwiftMask, TileImage,
+    AiSelection, BrushStroke, BrushStrokes, ColorRange, EditRecipe, ExportDevelopContext, FacePart, FaceRegion,
+    LogInterpretation, LutDomain, LutEntry, MaskComponent, MaskLayer, MaskShape, NormalizedPoint,
+    SwiftMask, TileImage,
 };
 use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
 use mirume_gpu::GpuContext;
+use mirume_media::log_color::LogProfile;
 use mirume_media::{DecoderScratch, PreviewPurpose};
-use mirume_session::{Item as SessionItem, Session};
+use mirume_ml::{AiMaskCache, MaskKind, build_cache_key, hash_selection_prompt};
+use mirume_session::{Item as SessionItem, Session, convert_detected_faces, sample_linear_patch};
 use mirume_ui::chrome::{
-    AiMaskRequestKind, CameraCardUi, DuplicateGroupUi, DuplicateMemberUi, FilmLutUi, ReferenceLookUi,
+    AiMaskRequestKind, CameraCardUi, DuplicateGroupUi, DuplicateMemberUi, FilmLutNotesUi, FilmLutUi, ReferenceLookUi,
 };
-use mirume_video::VideoExportConfig;
+use mirume_video::{ColorHookParams, VideoExportConfig};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenedFileKind {
@@ -84,6 +95,58 @@ pub fn decode_image_file_srgb(fs: &dyn SourceFs, path: &Path, max_edge: u32) -> 
         .load_preview(fs, path, MediaKind::Image, PreviewPurpose::Viewer, max_edge, None)
         .map_err(|e| format!("decode {}: {e}", path.display()))?;
     Ok((decoded.width, decoded.height, decoded.rgba))
+}
+
+/// Decodes raw image bytes (PNG/TIFF/JPEG from pasteboard) into sRGB RGBA8, downscaling to `max_edge`.
+pub fn decode_image_bytes_srgb(bytes: &[u8], max_edge: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("clipboard image decode: {e}"))?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return Err("clipboard image is empty".into());
+    }
+    let long = w.max(h);
+    let resized = if max_edge > 0 && long > max_edge {
+        img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+/// Samples a 5×5 linear RGB patch at `point` and updates `recipe.color_editor.skin_tone`
+/// (`range.hue`, `target_chroma`, `target_lightness` in OKLCh).
+pub fn pick_skin_tone_at(
+    linear_rgba: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    point: NormalizedPoint,
+    recipe: &mut EditRecipe,
+) {
+    let patch = sample_linear_patch(linear_rgba, width, height, point);
+    if patch.is_empty() {
+        return;
+    }
+    let n = patch.len() as f32;
+    let avg_lin = patch
+        .into_iter()
+        .fold([0.0f32; 3], |acc, c| [acc[0] + c[0] / n, acc[1] + c[1] / n, acc[2] + c[2] / n]);
+    let [l, a, b] = linear_rgb_to_oklab(avg_lin);
+    let chroma = f64::from((a * a + b * b).sqrt()).clamp(0.005, 0.35);
+    let hue = f64::from(b.atan2(a).to_degrees()).rem_euclid(360.0);
+    let lightness = f64::from(l).clamp(0.05, 0.98);
+
+    let ce = recipe.color_editor.get_or_insert_with(Default::default);
+    let mut skin = ce.skin_tone.take().unwrap_or_default();
+    skin.range.is_enabled = true;
+    skin.range.hue = hue;
+    skin.target_chroma = chroma;
+    skin.target_lightness = lightness;
+    // Ensure a freshly eyedropped skin tone isn't stripped as a no-op by `EditRecipe::normalized()`.
+    if skin.is_identity() {
+        skin.uniformity_hue = 25.0;
+    }
+    ce.skin_tone = Some(skin);
 }
 
 /// Appends one pressure-sensitive brush dab onto `(layer_idx, component_idx)` in `recipe.mask_layers`.
@@ -221,6 +284,188 @@ pub fn apply_lut_to_recipe(recipe: &mut EditRecipe, slot_idx: usize, name: Strin
     }
 }
 
+/// Thread-safe in-memory user `.cube` LUT resolver shared across viewer, preview, and export threads.
+#[derive(Default)]
+pub struct SharedLutResolver(RwLock<MemoryLutResolver>);
+
+impl SharedLutResolver {
+    pub fn insert(&self, lut: Arc<CubeLut>) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(lut);
+    }
+}
+
+impl LutResolver for SharedLutResolver {
+    fn resolve(&self, digest: &str) -> Option<Arc<CubeLut>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).resolve(digest)
+    }
+}
+
+/// Unified [`LutResolver`] combining user-imported `.cube` LUTs (`SharedLutResolver`)
+/// and the 20 bundled `spektrafilm` film emulations (`FilmLutRegistry`).
+pub struct CombinedLutResolver {
+    pub bundled: Option<Arc<FilmLutRegistry>>,
+    pub custom: Arc<SharedLutResolver>,
+}
+
+impl CombinedLutResolver {
+    pub fn new(bundled: Option<Arc<FilmLutRegistry>>, custom: Arc<SharedLutResolver>) -> Self {
+        Self { bundled, custom }
+    }
+}
+
+impl LutResolver for CombinedLutResolver {
+    fn resolve(&self, digest: &str) -> Option<Arc<CubeLut>> {
+        self.custom
+            .resolve(digest)
+            .or_else(|| self.bundled.as_ref().and_then(|b| b.resolve(digest)))
+            .or_else(|| bundled_film_luts().and_then(|b| b.resolve(digest)))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedUserLutEntry {
+    id: String,
+    name: String,
+    filename: String,
+}
+
+/// Loads persisted user `.cube` LUTs from `<base_dir>/UserLuts/` on startup, registering
+/// every parsed [`CubeLut`] into `custom` and returning the ordered [`FilmLutUi`] list.
+pub fn load_persisted_user_luts(
+    base_dir: Option<&Path>,
+    gate: &WriteGate,
+    custom: &SharedLutResolver,
+) -> Vec<FilmLutUi> {
+    let Some(base) = base_dir else {
+        return Vec::new();
+    };
+    let dir = base.join("UserLuts");
+    let _ = gate.allow(&dir);
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+
+    let manifest_path = dir.join("manifest.json");
+    let manifest_entries: Vec<PersistedUserLutEntry> = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+
+    let mut out: Vec<FilmLutUi> = Vec::new();
+    let mut seen_digests = std::collections::HashSet::new();
+
+    for entry in manifest_entries {
+        let path = dir.join(&entry.filename);
+        if let Ok((_, digest, lut)) = load_cube_lut(&path) {
+            custom.insert(lut);
+            if seen_digests.insert(digest.clone()) {
+                out.push(FilmLutUi {
+                    id: digest,
+                    name: entry.name,
+                    category: "Custom".to_owned(),
+                    path,
+                });
+            }
+        }
+    }
+
+    // Also pick up any `.cube` files present in `UserLuts/` not yet listed in `manifest.json`.
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut extra_paths: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.eq_ignore_ascii_case("cube"))
+            })
+            .collect();
+        extra_paths.sort();
+        for path in extra_paths {
+            if let Ok((name, digest, lut)) = load_cube_lut(&path) {
+                custom.insert(lut);
+                if seen_digests.insert(digest.clone()) {
+                    out.push(FilmLutUi {
+                        id: digest,
+                        name,
+                        category: "Custom".to_owned(),
+                        path,
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Imports a user `.cube` file, registers it into `custom`, persists `<base_dir>/UserLuts/<digest>.cube`
+/// + `manifest.json` through [`WriteGate`] (when `base_dir` is `Some`), and updates `user_luts_ui`.
+pub fn persist_imported_user_lut(
+    base_dir: Option<&Path>,
+    gate: &WriteGate,
+    source_path: &Path,
+    custom: &SharedLutResolver,
+    user_luts_ui: &mut Vec<FilmLutUi>,
+) -> Result<(String, String), String> {
+    let raw_bytes = std::fs::read(source_path).map_err(|e| format!("read {}: {e}", source_path.display()))?;
+    let fallback_name = source_path
+        .file_stem()
+        .map_or_else(|| "Custom LUT".to_owned(), |s| s.to_string_lossy().into_owned());
+    let cube = CubeLut::parse_bytes(&raw_bytes, &fallback_name).map_err(|e| e.to_string())?;
+    let name = if cube.title.trim().is_empty() {
+        fallback_name
+    } else {
+        cube.title.clone()
+    };
+    let digest = cube.digest.clone();
+    custom.insert(Arc::new(cube));
+
+    let stored_path = if let Some(base) = base_dir {
+        let dir = base.join("UserLuts");
+        let _ = gate.allow(&dir);
+        if !dir.exists() {
+            let _ = gate.create_allowed_root(&dir);
+        }
+        let filename = format!("{digest}.cube");
+        let dest = dir.join(&filename);
+        gate.replace_own(&dest, &raw_bytes)
+            .map_err(|e| format!("persist LUT {}: {e}", dest.display()))?;
+        dest
+    } else {
+        source_path.to_path_buf()
+    };
+
+    if let Some(existing) = user_luts_ui.iter_mut().find(|u| u.id == digest) {
+        existing.name = name.clone();
+        existing.path = stored_path;
+    } else {
+        user_luts_ui.push(FilmLutUi {
+            id: digest.clone(),
+            name: name.clone(),
+            category: "Custom".to_owned(),
+            path: stored_path,
+        });
+    }
+
+    if let Some(base) = base_dir {
+        let dir = base.join("UserLuts");
+        let manifest_entries: Vec<PersistedUserLutEntry> = user_luts_ui
+            .iter()
+            .map(|u| PersistedUserLutEntry {
+                id: u.id.clone(),
+                name: u.name.clone(),
+                filename: format!("{}.cube", u.id),
+            })
+            .collect();
+        if let Ok(json) = serde_json::to_vec_pretty(&manifest_entries) {
+            let _ = gate.replace_own(&dir.join("manifest.json"), &json);
+        }
+    }
+
+    Ok((name, digest))
+}
+
 /// Loads a user `.cube` file from disk, returning `(display_name, digest, Arc<CubeLut>)`.
 pub fn load_cube_lut(path: &Path) -> Result<(String, String, Arc<CubeLut>), String> {
     let cube = CubeLut::load_file(path).map_err(|e| e.to_string())?;
@@ -240,9 +485,27 @@ pub fn build_film_lut_ui_list(session: &Session) -> Vec<FilmLutUi> {
         .film_luts()
         .iter()
         .map(|m| {
-            let category = if m.film.to_lowercase().contains("bw") || m.name.to_lowercase().contains("tri-x") || m.name.to_lowercase().contains("hp5") {
+            let low_film = m.film.to_lowercase();
+            let low_name = m.name.to_lowercase();
+            let category = if low_film.contains("bw")
+                || low_name.contains("tri-x")
+                || low_name.contains("hp5")
+                || low_name.contains("t-max")
+                || low_name.contains("tmax")
+                || low_name.contains("acros")
+                || low_name.contains("delta")
+                || low_name.contains("fp4")
+                || low_name.contains("pan")
+            {
                 "B&W".to_owned()
-            } else if m.name.to_lowercase().contains("slide") || m.name.to_lowercase().contains("velvia") || m.name.to_lowercase().contains("provia") || m.name.to_lowercase().contains("ektachrome") {
+            } else if low_name.contains("slide")
+                || low_name.contains("velvia")
+                || low_name.contains("provia")
+                || low_name.contains("astia")
+                || low_name.contains("ektachrome")
+                || low_name.contains("e100")
+                || low_name.contains("kodachrome")
+            {
                 "Slide".to_owned()
             } else {
                 "Color Negative".to_owned()
@@ -254,6 +517,239 @@ pub fn build_film_lut_ui_list(session: &Session) -> Vec<FilmLutUi> {
             FilmLutUi { id: m.digest.clone(), name: m.name.clone(), category, path }
         })
         .collect()
+}
+
+fn describe_film_stock(name: &str, film_code: &str) -> FilmLutNotesUi {
+    let key = format!("{} {}", name.to_ascii_lowercase(), film_code.to_ascii_lowercase());
+    let (summary, push_pull, best_for) = if key.contains("portra 160") {
+        (
+            "Fine-grain daylight color negative with smooth highlight roll-off and neutral-warm skin rendition.",
+            "-0.5 to +1.0 EV (retains highlight delicacy when overexposed +0.7 EV)",
+            "Studio portraits, fashion, soft daylight skin tones",
+        )
+    } else if key.contains("portra 400") {
+        (
+            "Classic medium-speed color negative balancing golden skin warmth, open shadows, and wide latitude.",
+            "-1.0 to +2.0 EV (excels at +0.5 to +1.0 EV pastel highlights)",
+            "Editorial portraits, weddings, travel, mixed natural light",
+        )
+    } else if key.contains("portra 800") {
+        (
+            "High-speed color negative with richer saturation,琥amber warmth, and organic shadow depth.",
+            "0.0 to +1.5 EV (push +1 EV adds crisp midtone bite)",
+            "Blue-hour portraits, indoor tungsten/ambient light, concerts",
+        )
+    } else if key.contains("ektar") {
+        (
+            "Ultra-vivid fine-grain color negative with deep cyan skies, punchy reds, and slide-like micro-contrast.",
+            "-0.3 to +0.7 EV (expose carefully to protect saturated reds)",
+            "Landscapes, architecture, golden hour, automotive & travel",
+        )
+    } else if key.contains("gold") {
+        (
+            "Nostalgic consumer daylight negative with honeyed highlights and warm amber midtones.",
+            "0.0 to +1.0 EV",
+            "Summer travel, golden-hour street, everyday lifestyle",
+        )
+    } else if key.contains("ultramax") || key.contains("colorplus") {
+        (
+            "Versatile warm-leaning 400-speed negative with lively primaries and forgiving shadow contrast.",
+            "-0.5 to +1.5 EV",
+            "Street photography, overcast daylight, casual snapshots",
+        )
+    } else if key.contains("pro 400h") || key.contains("400h") {
+        (
+            "Fourth-color-layer daylight negative famed for airy cyan-mint greens and luminous pastel skin tones.",
+            "+0.5 to +1.5 EV (overexpose slightly for signature pastel highlights)",
+            "Bright outdoor weddings, botanicals, airy portraits",
+        )
+    } else if key.contains("superia") {
+        (
+            "Cool-shadow, magenta-green balanced everyday negative with crisp urban contrast.",
+            "-0.5 to +1.0 EV",
+            "Night street, neon/fluorescent cityscapes, documentary",
+        )
+    } else if key.contains("velvia") {
+        (
+            "High-saturation reversal slide stock with deep blacks, rich foliage greens, and dramatic twilight hues.",
+            "-0.3 to +0.3 EV (narrow slide latitude; protect highlights)",
+            "Alpine landscapes, autumn foliage, seascapes",
+        )
+    } else if key.contains("provia") || key.contains("astia") {
+        (
+            "Neutral, true-to-life daylight slide stock with clean whites and refined gradations.",
+            "-0.5 to +0.5 EV",
+            "Product, architecture, natural landscapes, accurate color",
+        )
+    } else if key.contains("ektachrome") || key.contains("e100") || key.contains("kodachrome") {
+        (
+            "Crisp reversal slide emulation with neutral greys, cobalt skies, and natural skin separation.",
+            "-0.3 to +0.5 EV",
+            "Editorial travel, sunny street, chrome & daylight scenes",
+        )
+    } else if key.contains("cinestill") || key.contains("800t") || key.contains("vision") {
+        (
+            "Tungsten-balanced cinema negative emulation with cool teal shadows and warm halation-friendly highlights.",
+            "0.0 to +1.5 EV",
+            "Night street, neon signs, tungsten interiors, cinematic frames",
+        )
+    } else if key.contains("tri-x") || key.contains("trix") {
+        (
+            "Iconic cubic-grain panchromatic B&W stock with gritty midtone punch and deep silver blacks.",
+            "-0.5 to +2.0 EV (classic +1 to +2 EV push contrast)",
+            "Reportage, street photography, dramatic environmental portraits",
+        )
+    } else if key.contains("hp5") || key.contains("fp4") {
+        (
+            "Smooth British panchromatic B&W negative with long midtone separation and open shadow detail.",
+            "-0.5 to +2.0 EV",
+            "Documentary, overcast street, natural-light portraiture",
+        )
+    } else if key.contains("acros") || key.contains("t-max") || key.contains("tmax") || key.contains("delta") {
+        (
+            "Modern tabular-grain B&W stock with ultra-clean gradations, deep blacks, and high acutance.",
+            "-0.5 to +1.0 EV",
+            "Fine-art architecture, long exposures, studio monochrome",
+        )
+    } else {
+        (
+            "Spectral film stock emulation calibrated via spektrafilm.",
+            "-0.5 to +1.0 EV",
+            "General daylight, travel, and editorial color grading",
+        )
+    };
+    let clean_summary = summary.replace('琥', "");
+    FilmLutNotesUi {
+        stock_summary: clean_summary,
+        push_pull_ev: push_pull.to_owned(),
+        best_for: best_for.to_owned(),
+    }
+}
+
+/// Populates photographer stock notes (`stock_summary`, `push_pull_ev`, `best_for`) for
+/// every bundled `spektrafilm` LUT, keyed by both `digest` (`FilmLutUi::id`) and display `name`.
+pub fn build_film_lut_notes(session: &Session) -> HashMap<String, FilmLutNotesUi> {
+    let mut notes = HashMap::new();
+    for meta in session.film_luts() {
+        let entry = describe_film_stock(&meta.name, &meta.film);
+        notes.insert(meta.digest.clone(), entry.clone());
+        notes.insert(meta.name.clone(), entry);
+    }
+    notes
+}
+
+/// Returns `true` if `recipe` has any `MaskLayer` component requiring external AI or Face masks.
+pub fn recipe_needs_external_masks(recipe: &EditRecipe) -> bool {
+    let Some(layers) = recipe.mask_layers.as_ref() else {
+        return false;
+    };
+    layers.iter().any(|l| {
+        l.mask.components.iter().any(|c| {
+            matches!(
+                c.shape,
+                MaskShape::Subject | MaskShape::People | MaskShape::Select(_) | MaskShape::Face(_)
+            )
+        })
+    })
+}
+
+/// Non-destructively restores cached `Subject`, `People`, `Select`, and `Face` masks from `AiMaskCache`
+/// (`thumbs.sqlite`) for `(master_key, size, orientation)`. Never blocks on neural inference.
+/// Returns `(ExternalMaskProvider, Option<detected_face_count>)`.
+pub fn rehydrate_cached_masks_for_recipe(
+    cache: &AiMaskCache,
+    master_key: i64,
+    size: u64,
+    orientation: Option<u16>,
+    pixel_size: Option<(u32, u32)>,
+    recipe: &EditRecipe,
+) -> (ExternalMaskProvider, Option<usize>) {
+    let mut provider = ExternalMaskProvider::default();
+    let orient = orientation.unwrap_or(1) as u8;
+    let source_hash = format!("item:{master_key}:{size}");
+
+    // Always check cached faces quickly so `detected_face_count` / `has_faces` stays accurate on re-select!
+    let faces_key = build_cache_key(&source_hash, orient, MaskKind::Faces, None);
+    let cached_faces = cache.get_faces(&faces_key).ok().flatten();
+    let converted_faces = cached_faces.as_deref().map(convert_detected_faces);
+    let face_count = converted_faces.as_ref().map(Vec::len);
+
+    let Some(layers) = recipe.mask_layers.as_ref() else {
+        return (provider, face_count);
+    };
+
+    // Compute upright rasterization size for face masks (capped to 1024 long edge).
+    let (rw, rh) = match pixel_size {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let (uw, uh) = if (5..=8).contains(&orient) { (h, w) } else { (w, h) };
+            let long = uw.max(uh);
+            if long > 1024 {
+                let s = 1024.0 / f64::from(long);
+                (
+                    ((f64::from(uw) * s).round() as u32).max(1),
+                    ((f64::from(uh) * s).round() as u32).max(1),
+                )
+            } else {
+                (uw, uh)
+            }
+        }
+        _ => (768, 512),
+    };
+
+    for layer in layers {
+        for comp in &layer.mask.components {
+            match &comp.shape {
+                MaskShape::Subject => {
+                    if provider.subject.is_none() {
+                        let key = build_cache_key(&source_hash, orient, MaskKind::Subject, None);
+                        if let Ok(Some(m)) = cache.get_mask(&key, MaskKind::Subject) {
+                            provider.subject = Some(ExternalMask::new(m.width, m.height, m.pixels));
+                        }
+                    }
+                }
+                MaskShape::People => {
+                    if provider.people.is_none() {
+                        let key = build_cache_key(&source_hash, orient, MaskKind::People, None);
+                        if let Ok(Some(m)) = cache.get_mask(&key, MaskKind::People) {
+                            provider.people = Some(ExternalMask::new(m.width, m.height, m.pixels));
+                        }
+                    }
+                }
+                MaskShape::Select(sel) => {
+                    if !provider.selections.iter().any(|(s, _)| s == sel) {
+                        let pos_f32: Vec<[f32; 2]> = sel
+                            .include
+                            .iter()
+                            .map(|p| [p.x as f32, p.y as f32])
+                            .collect();
+                        let neg_f32: Vec<[f32; 2]> = sel
+                            .exclude
+                            .iter()
+                            .map(|p| [p.x as f32, p.y as f32])
+                            .collect();
+                        let sel_hash = hash_selection_prompt(&pos_f32, &neg_f32, None);
+                        let key = build_cache_key(&source_hash, orient, MaskKind::Select, Some(&sel_hash));
+                        if let Ok(Some(m)) = cache.get_mask(&key, MaskKind::Select) {
+                            provider
+                                .selections
+                                .push((sel.clone(), ExternalMask::new(m.width, m.height, m.pixels)));
+                        }
+                    }
+                }
+                MaskShape::Face(region) => {
+                    if !provider.faces.contains_key(region)
+                        && let Some(faces) = converted_faces.as_deref()
+                    {
+                        let mask = rasterize_face_external_mask(faces, *region, rw, rh);
+                        provider.faces.insert(*region, mask);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (provider, face_count)
 }
 
 pub fn build_reference_look_ui_list(session: &Session) -> Vec<ReferenceLookUi> {
@@ -300,16 +796,115 @@ pub fn build_duplicate_groups_ui(groups: Vec<DuplicateGroup>) -> Vec<DuplicateGr
         .collect()
 }
 
-/// Runs a Capture One–style Multi-Recipe [`ExportPlan`] on a background thread through a fresh
-/// [`WriteGate`] protecting every source root.
+/// Parses a stored SQLite `log_detection.profile` tag into [`LogProfile`].
+pub fn parse_stored_log_profile(tag: &str) -> Option<LogProfile> {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "applelog" | "apple_log" | "apple log" => Some(LogProfile::AppleLog),
+        "applelog2" | "apple_log_2" | "apple log 2" => Some(LogProfile::AppleLog2),
+        "sonyslog3" | "s-log3" | "slog3" => Some(LogProfile::SonySLog3),
+        "sonyslog3cine" | "s-log3.cine" | "slog3cine" => Some(LogProfile::SonySLog3Cine),
+        "sonyslog2" | "s-log2" | "slog2" => Some(LogProfile::SonySLog2),
+        "panasonicvlog" | "v-log" | "vlog" => Some(LogProfile::PanasonicVLog),
+        "canonclog3" | "c-log3" | "clog3" => Some(LogProfile::CanonCLog3),
+        "djidlog" | "d-log" | "dlog" => Some(LogProfile::DjiDLog),
+        "djidlogm" | "d-log m" | "dlogm" => Some(LogProfile::DjiDLogM),
+        "nikonnlog" | "n-log" | "nlog" => Some(LogProfile::NikonNLog),
+        "fujiflog2" | "f-log2" | "flog2" => Some(LogProfile::FujiFLog2),
+        "userlut" | "custom lut" => Some(LogProfile::UserLut),
+        _ => None,
+    }
+}
+
+/// Converts a Unix timestamp (seconds) + optional UTC offset (seconds) into Gregorian `(year, month, day)`.
+fn unix_secs_to_ymd(secs: f64, utc_offset_secs: Option<i64>) -> Option<(i32, u32, u32)> {
+    if !secs.is_finite() {
+        return None;
+    }
+    let adjusted = (secs.floor() as i64).saturating_add(utc_offset_secs.unwrap_or(0));
+    let z = adjusted.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { (mp + 3) as u32 } else { (mp - 9) as u32 };
+    let year = (if m <= 2 { y + 1 } else { y }) as i32;
+    Some((year, m, d))
+}
+
+fn build_video_export_config_for_item(
+    library: &Library,
+    master_key: i64,
+    recipe: &EditRecipe,
+    applies_log_correction: bool,
+) -> VideoExportConfig {
+    let interp = recipe
+        .base
+        .map(|b| b.log_interpretation)
+        .unwrap_or(LogInterpretation::Automatic);
+    let stored_det = library.log_detection(master_key).ok().flatten();
+    let detected_profile = stored_det
+        .as_ref()
+        .and_then(|d| d.profile.as_deref())
+        .and_then(parse_stored_log_profile);
+
+    let log_profile = match interp {
+        LogInterpretation::AsRecorded => None,
+        LogInterpretation::Corrected => detected_profile,
+        LogInterpretation::Automatic => {
+            let user_explicit = stored_det
+                .as_ref()
+                .is_some_and(|d| d.origin.starts_with("user"));
+            if applies_log_correction || user_explicit {
+                detected_profile
+            } else {
+                None
+            }
+        }
+    };
+
+    let exp = recipe.exposure.unwrap_or_default();
+    let color_hook = ColorHookParams {
+        exposure_ev: exp.exposure as f32,
+        contrast: (1.0 + exp.contrast / 100.0).clamp(0.1, 3.0) as f32,
+        saturation: (1.0 + exp.saturation / 100.0).clamp(0.0, 3.0) as f32,
+        log_profile,
+        tone_map_sdr: false,
+    };
+
+    VideoExportConfig {
+        log_profile,
+        color_hook,
+        ..VideoExportConfig::default()
+    }
+}
+
+fn is_synthetic_raster_in_raw(fs: &dyn SourceFs, path: &Path) -> bool {
+    let Ok(mut f) = fs.open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    let n = f.read(&mut magic).unwrap_or(0);
+    (n >= 3 && &magic[..3] == b"\xFF\xD8\xFF") || (n >= 8 && &magic[..8] == b"\x89PNG\r\n\x1a\n")
+}
+
+/// Runs a lazy, O(1)-RAM Capture One–style Multi-Recipe [`ExportPlan`] on a background thread
+/// through a fresh [`WriteGate`] protecting every source root, passing unified 3D `.cube` LUTs,
+/// cached AI/Face external masks, full naming `TemplateValues`, and `VideoExportConfig`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_multi_recipe_export_job(
-    fs: &dyn SourceFs,
+    fs: Arc<dyn SourceFs>,
     library: &Library,
     protected_roots: &[PathBuf],
     items: &[SessionItem],
+    virtual_copy_map: &HashMap<i64, (i64, String, i64)>,
     preset_lib: &ExportPresetLibrary,
     chosen_folder: Option<&Path>,
+    lut_resolver: Option<Arc<dyn LutResolver>>,
+    ai_cache: Option<&AiMaskCache>,
+    applies_log_correction: bool,
     gpu: Option<&GpuContext>,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(usize, usize),
@@ -322,71 +917,164 @@ pub fn run_multi_recipe_export_job(
         return Err("no photos selected".into());
     }
 
+    let today = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| unix_secs_to_ymd(d.as_secs_f64(), None));
+
+    let all_vcs: HashMap<String, Vec<u8>> = if items.iter().any(|it| virtual_copy_map.contains_key(&it.key)) {
+        library
+            .all_virtual_copies()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|vc| Some((vc.id, vc.edit_recipe?)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     let mut plan_items = Vec::with_capacity(items.len());
-    let mut scratch = DecoderScratch::new();
-    let mut raw_worker = mirume_raw::RawWorker::default_sibling().ok();
-    for (idx, item) in items.iter().enumerate() {
+    let mut item_contexts: HashMap<usize, ExportDevelopContext> = HashMap::new();
+    let total_selected = items.len();
+
+    for item in items {
         if cancel.load(Ordering::Acquire) {
             return Err("Export cancelled".into());
         }
-        let recipe = library
-            .file_edit(item.key)
-            .ok()
-            .flatten()
-            .and_then(|r| EditRecipe::from_json_bytes(&r.recipe).ok())
-            .unwrap_or_default();
+        let (master_key, vc_info) = match virtual_copy_map.get(&item.key) {
+            Some((mk, cid, cnum)) => (*mk, Some((cid.as_str(), *cnum))),
+            None => (item.key, None),
+        };
+        let recipe = match vc_info {
+            Some((cid, _)) => all_vcs
+                .get(cid)
+                .and_then(|bytes| EditRecipe::from_json_bytes(bytes).ok())
+                .unwrap_or_default(),
+            None => library
+                .file_edit(master_key)
+                .ok()
+                .flatten()
+                .and_then(|r| EditRecipe::from_json_bytes(&r.recipe).ok())
+                .unwrap_or_default(),
+        };
+
         let source = match item.kind {
             MediaKind::Sidecar => continue,
             MediaKind::Video => ExportSource::VideoFile {
                 path: item.path.clone(),
-                video_config: VideoExportConfig::default(),
+                video_config: build_video_export_config_for_item(
+                    library,
+                    master_key,
+                    &recipe,
+                    applies_log_correction,
+                ),
             },
             MediaKind::Raw => {
-                // Full-resolution 16-bit linear float RAW decode via sandboxed `mirume-raw-worker`
-                // (falling back to in-process `unpack_bytes` or embedded preview for synthetic fixtures).
-                let unpacked = raw_worker
-                    .as_mut()
-                    .and_then(|w| w.unpack_file(fs, &item.path).ok())
-                    .or_else(|| {
-                        use std::io::Read;
-                        let mut f = fs.open(&item.path).ok()?;
-                        let mut bytes = Vec::new();
-                        f.read_to_end(&mut bytes).ok()?;
-                        mirume_raw::unpack_bytes(&bytes).ok()
-                    });
-                match unpacked {
-                    Some(raw_frame) => ExportSource::RawFile {
-                        path: item.path.clone(),
-                        frame: Some(raw_frame),
-                        params: None,
-                    },
-                    None => {
+                if is_synthetic_raster_in_raw(fs.as_ref(), &item.path) {
+                    let fs_cl = Arc::clone(&fs);
+                    let path_cl = item.path.clone();
+                    let orient = item.orientation;
+                    ExportSource::LazyImage(Arc::new(move || {
+                        let mut scratch = DecoderScratch::new();
                         let (decoded, _) = scratch
-                            .load_preview(fs, &item.path, item.kind, PreviewPurpose::Viewer, u32::MAX, item.orientation)
-                            .map_err(|e| format!("decode {}: {e}", item.path.display()))?;
-                        ExportSource::LinearTiles {
-                            tiles: TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba),
-                            orientation: 1,
+                            .load_preview(
+                                fs_cl.as_ref(),
+                                &path_cl,
+                                MediaKind::Image,
+                                PreviewPurpose::Viewer,
+                                u32::MAX,
+                                orient,
+                            )
+                            .map_err(|e| format!("decode {}: {e}", path_cl.display()))?;
+                        Ok((TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba), 1))
+                    }))
+                } else {
+                    let fs_cl = Arc::clone(&fs);
+                    let path_cl = item.path.clone();
+                    ExportSource::LazyRaw(Arc::new(move || {
+                        if let Ok(mut worker) = mirume_raw::RawWorker::default_sibling()
+                            && let Ok(frame) = worker.unpack_file(fs_cl.as_ref(), &path_cl)
+                        {
+                            return Ok(frame);
                         }
-                    }
+                        let mut f = fs_cl
+                            .open(&path_cl)
+                            .map_err(|e| format!("open {}: {e}", path_cl.display()))?;
+                        let mut bytes = Vec::new();
+                        f.read_to_end(&mut bytes)
+                            .map_err(|e| format!("read {}: {e}", path_cl.display()))?;
+                        mirume_raw::unpack_bytes(&bytes)
+                            .map_err(|e| format!("RAW unpack {}: {e}", path_cl.display()))
+                    }))
                 }
             }
             MediaKind::Image => {
-                let (decoded, _) = scratch
-                    .load_preview(fs, &item.path, item.kind, PreviewPurpose::Viewer, u32::MAX, item.orientation)
-                    .map_err(|e| format!("decode {}: {e}", item.path.display()))?;
-                ExportSource::LinearTiles {
-                    tiles: TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba),
-                    orientation: 1,
-                }
+                let fs_cl = Arc::clone(&fs);
+                let path_cl = item.path.clone();
+                let orient = item.orientation;
+                ExportSource::LazyImage(Arc::new(move || {
+                    let mut scratch = DecoderScratch::new();
+                    let (decoded, _) = scratch
+                        .load_preview(
+                            fs_cl.as_ref(),
+                            &path_cl,
+                            MediaKind::Image,
+                            PreviewPurpose::Viewer,
+                            u32::MAX,
+                            orient,
+                        )
+                        .map_err(|e| format!("decode {}: {e}", path_cl.display()))?;
+                    Ok((TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba), 1))
+                }))
             }
         };
+
+        let meta = library.metadata(master_key).ok().flatten();
+        let capture_ymd = meta
+            .as_ref()
+            .and_then(|m| m.capture_date.and_then(|cd| unix_secs_to_ymd(cd, m.utc_offset_seconds.map(i64::from))))
+            .or_else(|| item.modified_secs.and_then(|ms| unix_secs_to_ymd(ms, None)));
+        let camera = meta
+            .as_ref()
+            .and_then(|m| m.camera_model.clone())
+            .or_else(|| item.camera_model.clone())
+            .or_else(|| item.camera_make.clone());
+        let copy_suffix = match vc_info {
+            Some((_, num)) if num > 0 => format!("_copy{num}"),
+            _ => String::new(),
+        };
+
+        let ext_masks = if recipe_needs_external_masks(&recipe)
+            && let Some(cache) = ai_cache
+        {
+            let (prov, _) = rehydrate_cached_masks_for_recipe(
+                cache,
+                master_key,
+                item.size,
+                item.orientation,
+                item.pixel_size,
+                &recipe,
+            );
+            Some(Arc::new(prov))
+        } else {
+            None
+        };
+
+        let plan_idx = plan_items.len();
+        item_contexts.insert(
+            plan_idx,
+            ExportDevelopContext::default()
+                .with_lut_resolver(lut_resolver.clone())
+                .with_external_masks(ext_masks)
+                .with_is_raw(item.kind == MediaKind::Raw),
+        );
+
         let stem = item
             .path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("photo-{}", item.key));
+            .unwrap_or_else(|| format!("photo-{master_key}"));
         plan_items.push(ExportPlanItem {
             source,
             recipe,
@@ -394,12 +1082,15 @@ pub fn run_multi_recipe_export_job(
             source_exif_bytes: None,
             template_values: TemplateValues {
                 filename: stem,
-                camera: item.camera_model.clone(),
-                counter: idx + 1,
-                ..Default::default()
+                capture_date: capture_ymd,
+                today,
+                camera,
+                rating: item.rating,
+                counter: plan_idx + 1,
+                preset: String::new(),
+                copy_suffix,
             },
         });
-        on_progress(idx + 1, items.len());
     }
 
     if cancel.load(Ordering::Acquire) {
@@ -415,15 +1106,32 @@ pub fn run_multi_recipe_export_job(
     for root in protected_roots {
         let _ = gate.protect(root);
     }
+    let mut allowed_parents = std::collections::HashSet::new();
     for entry in &plan.entries {
-        if let Some(parent) = entry.destination_path.parent() {
-            gate.allow(parent).map_err(|e| format!("destination refused: {e}"))?;
-            if !parent.exists() {
-                let _ = gate.create_allowed_root(parent);
-            }
+        if let Some(parent) = entry.destination_path.parent()
+            && allowed_parents.insert(parent.to_path_buf())
+        {
+            crate::workspace::allow_and_register_export_dir(
+                &gate,
+                Some(library),
+                protected_roots,
+                parent,
+            )?;
         }
     }
-    let report = plan.execute(&gate, gpu).map_err(|e| e.to_string())?;
+
+    let completed = std::sync::atomic::AtomicUsize::new(0);
+    let progress_mutex = std::sync::Mutex::new(&mut on_progress);
+    let report = plan
+        .execute_with_resolvers(&gate, gpu, lut_resolver, Some(cancel), |idx, _| {
+            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Ok(mut cb) = progress_mutex.lock() {
+                (**cb)(done.min(total_selected), total_selected);
+            }
+            item_contexts.get(&idx).cloned()
+        })
+        .map_err(|e| e.to_string())?;
+    on_progress(total_selected, total_selected);
     let total_bytes: usize = report.outcomes.iter().map(|o| o.bytes_written).sum();
     Ok(format!(
         "Exported {} files ({:.1} MB)",
