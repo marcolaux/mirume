@@ -17,6 +17,12 @@ pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+uuid.workspace = true
+half.workspace = true
+rayon.workspace = true
+moxcms.workspace = true
+img-parts.workspace = true
+quick-xml.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "jpeg"] }
 
 [dev-dependencies]
