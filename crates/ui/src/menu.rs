@@ -53,31 +53,101 @@ fn accelerator(spec: &CommandSpec) -> Option<KeyAccelerator> {
     Some(KeyAccelerator::new(mods, key))
 }
 
+/// Declarative command order for the menus built from the command catalogue
+/// (`None` marks a separator). Kept as data so menu composition and `MenuId`
+/// mapping can be verified off the AppKit main thread in unit tests.
+const FILE_ITEMS: &[Option<CommandId>] = &[
+    Some(catalog::LIBRARY_ADD_FOLDER),
+    Some(catalog::LIBRARY_SCAN),
+    None,
+    Some(catalog::DEVELOP_EXPORT_SHEET),
+    None,
+    Some(catalog::WINDOW_NEW),
+    Some(catalog::TAB_NEW),
+    Some(catalog::WINDOW_CLOSE),
+    Some(catalog::TAB_CLOSE),
+];
+
+const EDIT_ITEMS: &[Option<CommandId>] = &[
+    Some(catalog::EDIT_UNDO),
+    Some(catalog::EDIT_REDO),
+    None,
+    Some(catalog::EDIT_CUT),
+    Some(catalog::EDIT_COPY),
+    Some(catalog::EDIT_PASTE),
+    Some(catalog::EDIT_SELECT_ALL),
+    None,
+    Some(catalog::COPY_CREATE),
+    Some(catalog::ITEM_BIN),
+];
+
+const VIEW_ITEMS: &[Option<CommandId>] = &[
+    Some(catalog::VIEW_TOGGLE_SIDEBAR),
+    Some(catalog::VIEW_TOGGLE_INSPECTOR),
+    None,
+    Some(catalog::TAB_SPLIT),
+    Some(catalog::VIEW_TOGGLE_FOCUS),
+    Some(catalog::VIEW_TOGGLE_COMPARE),
+    Some(catalog::VIEW_TOGGLE_FILMSTRIP),
+    None,
+    Some(catalog::VIEW_CYCLE_LOG),
+    Some(catalog::WINDOW_FULL_SCREEN),
+];
+
+const GO_ITEMS: &[Option<CommandId>] = &[
+    Some(catalog::SELECT_NEXT),
+    Some(catalog::SELECT_PREVIOUS),
+    Some(catalog::SELECT_FIRST),
+    Some(catalog::SELECT_LAST),
+];
+
+fn build_command_submenu(
+    title: String,
+    entries: &[Option<CommandId>],
+    tr: &Tr,
+    ids: &mut HashMap<MenuId, CommandId>,
+) -> Result<Submenu, muda::Error> {
+    let submenu = Submenu::new(title, true);
+    for entry in entries {
+        match entry {
+            Some(id) => {
+                let built = build_item(*id, tr, ids);
+                submenu.append(&built)?;
+            }
+            None => {
+                submenu.append(&PredefinedMenuItem::separator())?;
+            }
+        }
+    }
+    Ok(submenu)
+}
+
+fn build_item(id: CommandId, tr: &Tr, ids: &mut HashMap<MenuId, CommandId>) -> muda::MenuItem {
+    let spec = catalog::ALL.iter().find(|s| s.id == id).copied();
+    let mut b = MenuItemBuilder::new().id(MenuId::new(id.0)).enabled(true);
+    if let Some(spec) = spec {
+        b = b.text(tr.t(spec.title));
+    }
+    ids.insert(MenuId::new(id.0), id);
+    let built = b.build();
+    if let Some(acc) = spec.and_then(|s| accelerator(&s)) {
+        let _ = built.set_key_accelerator(Some(acc));
+    }
+    built
+}
+
 pub fn build(tr: &Tr) -> Result<MenuBar, muda::Error> {
     let mut ids = HashMap::new();
-    let mut item = |id: CommandId| {
-        let spec = catalog::ALL.iter().find(|s| s.id == id).copied();
-        let mut b = MenuItemBuilder::new().id(MenuId::new(id.0)).enabled(true);
-        if let Some(spec) = spec {
-            b = b.text(tr.t(spec.title));
-        }
-        ids.insert(MenuId::new(id.0), id);
-        let built = b.build();
-        if let Some(acc) = spec.and_then(|s| accelerator(&s)) {
-            let _ = built.set_key_accelerator(Some(acc));
-        }
-        built
-    };
     let sep = PredefinedMenuItem::separator;
 
     let app = Submenu::with_items(
         tr.t("app-name"),
         true,
         &[
-            &item(catalog::APP_ABOUT),
-            &item(catalog::APP_CHECK_UPDATES),
+            &build_item(catalog::APP_ABOUT, tr, &mut ids),
+            &build_item(catalog::APP_CHECK_UPDATES, tr, &mut ids),
             &sep(),
-            &item(catalog::APP_SETTINGS),
+            &build_item(catalog::APP_SETTINGS, tr, &mut ids),
             &sep(),
             &PredefinedMenuItem::services(Some(&tr.t("menu-services"))),
             &sep(),
@@ -85,52 +155,13 @@ pub fn build(tr: &Tr) -> Result<MenuBar, muda::Error> {
             &PredefinedMenuItem::hide_others(Some(&tr.t("menu-hide-others"))),
             &PredefinedMenuItem::show_all(Some(&tr.t("menu-show-all"))),
             &sep(),
-            &item(catalog::APP_QUIT),
+            &build_item(catalog::APP_QUIT, tr, &mut ids),
         ],
     )?;
-    let file = Submenu::with_items(
-        tr.t("menu-file"),
-        true,
-        &[
-            &item(catalog::WINDOW_NEW),
-            &item(catalog::LIBRARY_ADD_FOLDER),
-            &sep(),
-            &item(catalog::LIBRARY_SCAN),
-            &sep(),
-            &item(catalog::WINDOW_CLOSE),
-        ],
-    )?;
-    let edit = Submenu::with_items(
-        tr.t("menu-edit"),
-        true,
-        &[
-            &item(catalog::EDIT_UNDO),
-            &item(catalog::EDIT_REDO),
-            &sep(),
-            &item(catalog::EDIT_CUT),
-            &item(catalog::EDIT_COPY),
-            &item(catalog::EDIT_PASTE),
-            &item(catalog::EDIT_SELECT_ALL),
-        ],
-    )?;
-    let view = Submenu::with_items(
-        tr.t("menu-view"),
-        true,
-        &[
-            &item(catalog::VIEW_TOGGLE_SIDEBAR),
-            &item(catalog::VIEW_TOGGLE_INSPECTOR),
-            &sep(),
-            &item(catalog::VIEW_OPEN_SELECTED),
-            &item(catalog::VIEW_TOGGLE_TEST_ANIMATION),
-            &sep(),
-            &item(catalog::WINDOW_FULL_SCREEN),
-        ],
-    )?;
-    let go = Submenu::with_items(
-        tr.t("menu-go"),
-        true,
-        &[&item(catalog::SELECT_NEXT), &item(catalog::SELECT_PREVIOUS), &item(catalog::SELECT_FIRST), &item(catalog::SELECT_LAST)],
-    )?;
+    let file = build_command_submenu(tr.t("menu-file"), FILE_ITEMS, tr, &mut ids)?;
+    let edit = build_command_submenu(tr.t("menu-edit"), EDIT_ITEMS, tr, &mut ids)?;
+    let view = build_command_submenu(tr.t("menu-view"), VIEW_ITEMS, tr, &mut ids)?;
+    let go = build_command_submenu(tr.t("menu-go"), GO_ITEMS, tr, &mut ids)?;
     let window = Submenu::with_items(
         tr.t("menu-window"),
         true,
@@ -141,7 +172,11 @@ pub fn build(tr: &Tr) -> Result<MenuBar, muda::Error> {
             &PredefinedMenuItem::bring_all_to_front(Some(&tr.t("menu-bring-all-to-front"))),
         ],
     )?;
-    let help = Submenu::with_items(tr.t("menu-help"), true, &[&MenuItemBuilder::new().text(tr.t("menu-help-item")).enabled(false).build()])?;
+    let help = Submenu::with_items(
+        tr.t("menu-help"),
+        true,
+        &[&MenuItemBuilder::new().text(tr.t("menu-help-item")).enabled(false).build()],
+    )?;
     let menu = Menu::with_items(&[&app, &file, &edit, &view, &go, &window, &help])?;
     Ok(MenuBar { menu, ids, _submenus: vec![window, help] })
 }
@@ -156,6 +191,86 @@ impl MenuBar {
         }
         if let Some(help) = self._submenus.get(1) {
             help.set_as_help_menu_for_nsapp();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(id: CommandId) -> CommandSpec {
+        *catalog::ALL.iter().find(|s| s.id == id).unwrap()
+    }
+
+    #[test]
+    fn accelerator_matches_cmd_and_excludes_shift_only() {
+        let export = accelerator(&spec(catalog::DEVELOP_EXPORT_SHEET)).unwrap();
+        assert_eq!(export, KeyAccelerator::new(Modifiers::META | Modifiers::SHIFT, MKey::Character("e".into())));
+
+        let new_tab = accelerator(&spec(catalog::TAB_NEW)).unwrap();
+        assert_eq!(new_tab, KeyAccelerator::new(Modifiers::META, MKey::Character("t".into())));
+
+        let split = accelerator(&spec(catalog::TAB_SPLIT)).unwrap();
+        assert_eq!(split, KeyAccelerator::new(Modifiers::META, MKey::Character("d".into())));
+
+        // Shift-only and bare shortcuts must not register AppKit key equivalents.
+        assert!(accelerator(&spec(catalog::VIEW_TOGGLE_FOCUS)).is_none());
+        assert!(accelerator(&spec(catalog::VIEW_CYCLE_LOG)).is_none());
+        assert!(accelerator(&spec(catalog::COPY_CREATE)).is_none());
+    }
+
+    #[test]
+    fn menu_ids_map_all_expected_commands_and_localize() {
+        let tr = Tr::new(crate::i18n::Language::English);
+        let mut ids = HashMap::new();
+        for id in [catalog::APP_ABOUT, catalog::APP_CHECK_UPDATES, catalog::APP_SETTINGS, catalog::APP_QUIT] {
+            ids.insert(MenuId::new(id.0), id);
+        }
+        for list in [FILE_ITEMS, EDIT_ITEMS, VIEW_ITEMS, GO_ITEMS] {
+            for id in list.iter().copied().flatten() {
+                ids.insert(MenuId::new(id.0), id);
+            }
+        }
+        let expected = [
+            catalog::APP_ABOUT,
+            catalog::APP_CHECK_UPDATES,
+            catalog::APP_SETTINGS,
+            catalog::APP_QUIT,
+            catalog::LIBRARY_ADD_FOLDER,
+            catalog::LIBRARY_SCAN,
+            catalog::DEVELOP_EXPORT_SHEET,
+            catalog::WINDOW_NEW,
+            catalog::TAB_NEW,
+            catalog::WINDOW_CLOSE,
+            catalog::TAB_CLOSE,
+            catalog::EDIT_UNDO,
+            catalog::EDIT_REDO,
+            catalog::EDIT_CUT,
+            catalog::EDIT_COPY,
+            catalog::EDIT_PASTE,
+            catalog::EDIT_SELECT_ALL,
+            catalog::COPY_CREATE,
+            catalog::ITEM_BIN,
+            catalog::VIEW_TOGGLE_SIDEBAR,
+            catalog::VIEW_TOGGLE_INSPECTOR,
+            catalog::TAB_SPLIT,
+            catalog::VIEW_TOGGLE_FOCUS,
+            catalog::VIEW_TOGGLE_COMPARE,
+            catalog::VIEW_TOGGLE_FILMSTRIP,
+            catalog::VIEW_CYCLE_LOG,
+            catalog::WINDOW_FULL_SCREEN,
+            catalog::SELECT_NEXT,
+            catalog::SELECT_PREVIOUS,
+            catalog::SELECT_FIRST,
+            catalog::SELECT_LAST,
+        ];
+        assert_eq!(ids.len(), expected.len());
+        for id in expected {
+            assert_eq!(ids.get(&MenuId::new(id.0)), Some(&id), "missing menu_id for {id}");
+            let s = spec(id);
+            let title = tr.t(s.title);
+            assert!(!title.is_empty() && title != s.title, "missing localization for {id} ({})", s.title);
         }
     }
 }

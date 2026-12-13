@@ -281,6 +281,17 @@ Drag folders in and see everything sorted by modification date, fast.
   **14.79 ms**, ~1.21 GB total memory (56.5 MB RSS + ~1.15 GB GPU textures),
   GPU/CPU parity `<= 1/255` across all 11 tool suites, and `read_only.rs` green.
 
+### M4.5: macOS UI/UX parity (inserted by the owner before M5)
+
+- **Scope:** bring the macOS app to Swift layout and UX parity on the egui
+  direct shell: full sidebar, grid header/filters/badges/timeline/culling,
+  `Info | Edit` inspector (EXIF, notes, tags, copies, histogram, Easy/Advanced
+  develop, snapshots, styles), viewer filmstrip/compare/focus/surround/video
+  HUD/export and paste sheets, workspace tabs and Grid|Viewer Split.
+- **Status (2026-12-13): built and verified (171 workspace tests, Clippy &
+  Win/Linux cross-check clean, preview app rebuilt).** Awaits the owner's
+  side-by-side feel check against the Swift app; see the handover.
+
 ### M5: Windows and Linux beta
 
 - **Builds:** per-platform `fsio`, trash gates, decoders and packaging (signed

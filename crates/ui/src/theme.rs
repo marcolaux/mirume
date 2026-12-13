@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use egui::epaint::Shadow;
 use egui::epaint::text::VariationCoords;
 use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, Stroke, TextStyle};
 
@@ -50,6 +51,26 @@ pub struct Palette {
     pub row_alt: Color32,
     pub hover: Color32,
     pub hud: Color32,
+    /// Elevated translucent pill surface for floating `ModePill` and chrome buttons.
+    pub pill_bg: Color32,
+    /// Active segment fill inside floating pills.
+    pub pill_active: Color32,
+    /// Subtle 1 px rim stroke on floating pills and elevated panels.
+    pub pill_stroke: Color32,
+    /// Card, section, and popover surface fill.
+    pub surface_elevated: Color32,
+    /// Delicate macOS hairline divider.
+    pub hairline: Color32,
+    /// Semi-transparent dark pill behind tile badges.
+    pub badge_bg: Color32,
+    /// Warm amber-gold for star ratings.
+    pub star_gold: Color32,
+    /// Crimson accent for Reject, Delete, and Bin.
+    pub danger: Color32,
+    /// Amber accent for Missing files and Conflict warnings.
+    pub warning: Color32,
+    /// Thin 3 px macOS slider groove colour.
+    pub slider_track: Color32,
 }
 
 impl Palette {
@@ -61,37 +82,70 @@ impl Palette {
             Self {
                 dark: true,
                 window: Color32::from_rgb(0x1e, 0x1e, 0x1e),
-                toolbar: Color32::from_rgb(0x2c, 0x2c, 0x2e),
-                sidebar: Color32::from_rgb(0x26, 0x26, 0x28),
-                content: Color32::from_rgb(0x16, 0x16, 0x17),
-                separator: Color32::from_rgb(0x0f, 0x0f, 0x10),
-                text: Color32::from_rgb(0xe5, 0xe5, 0xe7),
-                secondary: Color32::from_rgb(0x98, 0x98, 0x9d),
-                tertiary: Color32::from_rgb(0x63, 0x63, 0x66),
+                toolbar: Color32::from_rgb(0x28, 0x28, 0x2a),
+                sidebar: Color32::from_rgb(0x24, 0x24, 0x26),
+                content: Color32::from_rgb(0x14, 0x14, 0x16),
+                separator: Color32::from_rgb(0x0e, 0x0e, 0x10),
+                text: Color32::from_rgb(0xe8, 0xe8, 0xea),
+                secondary: Color32::from_rgb(0x98, 0x98, 0x9f),
+                tertiary: Color32::from_rgb(0x63, 0x63, 0x68),
                 accent,
                 on_accent: Color32::WHITE,
                 row_alt: Color32::from_white_alpha(6),
-                hover: Color32::from_white_alpha(14),
-                hud: Color32::from_black_alpha(170),
+                hover: Color32::from_white_alpha(15),
+                hud: Color32::from_black_alpha(180),
+                pill_bg: Color32::from_rgba_unmultiplied(0x36, 0x36, 0x3a, 224),
+                pill_active: Color32::from_rgb(0x4c, 0x4c, 0x52),
+                pill_stroke: Color32::from_white_alpha(26),
+                surface_elevated: Color32::from_rgb(0x2c, 0x2c, 0x30),
+                hairline: Color32::from_white_alpha(18),
+                badge_bg: Color32::from_black_alpha(185),
+                star_gold: Color32::from_rgb(0xf5, 0xb8, 0x2e),
+                danger: Color32::from_rgb(0xff, 0x45, 0x3a),
+                warning: Color32::from_rgb(0xff, 0x9f, 0x0a),
+                slider_track: Color32::from_white_alpha(38),
             }
         } else {
             Self {
                 dark: false,
                 window: Color32::from_rgb(0xff, 0xff, 0xff),
-                toolbar: Color32::from_rgb(0xf6, 0xf6, 0xf6),
-                sidebar: Color32::from_rgb(0xee, 0xee, 0xef),
-                content: Color32::from_rgb(0xfb, 0xfb, 0xfb),
-                separator: Color32::from_rgb(0xd8, 0xd8, 0xda),
+                toolbar: Color32::from_rgb(0xf5, 0xf5, 0xf7),
+                sidebar: Color32::from_rgb(0xee, 0xee, 0xf0),
+                content: Color32::from_rgb(0xfa, 0xfa, 0xfb),
+                separator: Color32::from_rgb(0xd8, 0xd8, 0xdc),
                 text: Color32::from_rgb(0x1d, 0x1d, 0x1f),
                 secondary: Color32::from_rgb(0x6e, 0x6e, 0x73),
-                tertiary: Color32::from_rgb(0xae, 0xae, 0xb2),
+                tertiary: Color32::from_rgb(0xae, 0xae, 0xb4),
                 accent,
                 on_accent: Color32::WHITE,
-                row_alt: Color32::from_black_alpha(8),
+                row_alt: Color32::from_black_alpha(7),
                 hover: Color32::from_black_alpha(12),
-                hud: Color32::from_black_alpha(150),
+                hud: Color32::from_black_alpha(155),
+                pill_bg: Color32::from_rgba_unmultiplied(0xeb, 0xeb, 0xee, 236),
+                pill_active: Color32::from_rgb(0xff, 0xff, 0xff),
+                pill_stroke: Color32::from_black_alpha(24),
+                surface_elevated: Color32::from_rgb(0xf4, 0xf4, 0xf6),
+                hairline: Color32::from_black_alpha(20),
+                badge_bg: Color32::from_black_alpha(168),
+                star_gold: Color32::from_rgb(0xe0, 0x9b, 0x0f),
+                danger: Color32::from_rgb(0xd7, 0x00, 0x15),
+                warning: Color32::from_rgb(0xc9, 0x69, 0x00),
+                slider_track: Color32::from_black_alpha(32),
             }
         }
+    }
+}
+
+/// Apple macOS Finder / Mirume colour-label palette.
+pub fn color_label_rgb(name: &str) -> Option<Color32> {
+    match name.to_ascii_lowercase().as_str() {
+        "red" => Some(Color32::from_rgb(0xeb, 0x42, 0x3d)),
+        "orange" => Some(Color32::from_rgb(0xf5, 0x8f, 0x29)),
+        "yellow" => Some(Color32::from_rgb(0xf0, 0xc7, 0x2e)),
+        "green" => Some(Color32::from_rgb(0x3d, 0xc2, 0x61)),
+        "blue" => Some(Color32::from_rgb(0x3d, 0x8f, 0xf5)),
+        "purple" => Some(Color32::from_rgb(0xad, 0x5c, 0xe0)),
+        _ => None,
     }
 }
 
@@ -139,7 +193,9 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
         ]
         .into();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 3.0);
+        style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        style.spacing.menu_margin = egui::Margin::same(6);
+        style.spacing.window_margin = egui::Margin::same(12);
         style.spacing.interact_size.y = 22.0;
         style.spacing.slider_width = 110.0;
         style.spacing.combo_width = 120.0;
@@ -151,39 +207,82 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
         *v = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         v.override_text_color = None;
         v.panel_fill = p.window;
-        v.window_fill = if p.dark { Color32::from_rgb(0x2a, 0x2a, 0x2c) } else { Color32::from_rgb(0xf7, 0xf7, 0xf7) };
-        v.window_stroke = Stroke::new(1.0, if p.dark { Color32::from_white_alpha(28) } else { Color32::from_black_alpha(30) });
+        v.faint_bg_color = p.row_alt;
+        v.window_fill = p.surface_elevated;
+        v.window_stroke = Stroke::new(1.0, p.pill_stroke);
         v.window_corner_radius = CornerRadius::same(12);
-        v.menu_corner_radius = CornerRadius::same(8);
-        v.extreme_bg_color = if p.dark { Color32::from_rgb(0x1c, 0x1c, 0x1e) } else { Color32::WHITE };
-        v.selection.bg_fill = p.accent.gamma_multiply(if p.dark { 0.55 } else { 0.35 });
-        v.selection.stroke = Stroke::new(1.0, p.text);
+        v.menu_corner_radius = CornerRadius::same(9);
+        v.window_shadow = Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.dark { 135 } else { 48 }),
+        };
+        v.popup_shadow = Shadow {
+            offset: [0, 5],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.dark { 120 } else { 38 }),
+        };
+        v.extreme_bg_color = if p.dark { Color32::from_rgb(0x18, 0x18, 0x1a) } else { Color32::WHITE };
+        v.selection.bg_fill = p.accent.gamma_multiply(if p.dark { 0.55 } else { 0.32 });
+        v.selection.stroke = Stroke::new(1.0, p.accent);
         v.hyperlink_color = p.accent;
         v.slider_trailing_fill = true;
         v.handle_shape = egui::style::HandleShape::Circle;
         v.text_cursor.stroke = Stroke::new(1.5, p.accent);
-        let radius = CornerRadius::same(5);
-        let control = if p.dark { Color32::from_rgb(0x48, 0x48, 0x4a) } else { Color32::WHITE };
-        let control_hover = if p.dark { Color32::from_rgb(0x55, 0x55, 0x58) } else { Color32::from_rgb(0xf2, 0xf2, 0xf2) };
-        let border = if p.dark { Color32::from_white_alpha(20) } else { Color32::from_black_alpha(36) };
+        let radius = CornerRadius::same(6);
+        let control = if p.dark { Color32::from_rgb(0x3c, 0x3c, 0x40) } else { Color32::WHITE };
+        let control_hover = if p.dark { Color32::from_rgb(0x4a, 0x4a, 0x50) } else { Color32::from_rgb(0xf2, 0xf2, 0xf5) };
+        let border = if p.dark { Color32::from_white_alpha(22) } else { Color32::from_black_alpha(30) };
+        let border_hover = if p.dark { Color32::from_white_alpha(34) } else { Color32::from_black_alpha(44) };
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.corner_radius = radius;
             w.expansion = 0.0;
         }
+        v.widgets.noninteractive.corner_radius = radius;
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.separator);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.hairline);
         v.widgets.inactive.weak_bg_fill = control;
         v.widgets.inactive.bg_fill = control;
         v.widgets.inactive.bg_stroke = Stroke::new(1.0, border);
         v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
         v.widgets.hovered.weak_bg_fill = control_hover;
         v.widgets.hovered.bg_fill = control_hover;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, border);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, border_hover);
         v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
         v.widgets.active.weak_bg_fill = p.accent;
         v.widgets.active.bg_fill = p.accent;
         v.widgets.active.bg_stroke = Stroke::NONE;
         v.widgets.active.fg_stroke = Stroke::new(1.0, p.on_accent);
         v.widgets.open.weak_bg_fill = control_hover;
+        v.widgets.open.bg_fill = control_hover;
+        v.widgets.open.bg_stroke = Stroke::new(1.0, border_hover);
+        v.widgets.open.fg_stroke = Stroke::new(1.0, p.text);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_labels_cover_six_macos_tags() {
+        for name in ["red", "orange", "yellow", "green", "blue", "purple"] {
+            assert!(color_label_rgb(name).is_some(), "missing colour label {name}");
+            assert_eq!(color_label_rgb(name), color_label_rgb(&name.to_uppercase()));
+        }
+        assert!(color_label_rgb("unknown").is_none());
+    }
+
+    #[test]
+    fn palettes_build_for_dark_and_light() {
+        let dark = Palette::new(SystemLook { dark: true, accent: None });
+        let light = Palette::new(SystemLook { dark: false, accent: Some([0x10, 0x20, 0x30]) });
+        assert!(dark.dark);
+        assert!(!light.dark);
+        assert_eq!(light.accent, Color32::from_rgb(0x10, 0x20, 0x30));
+        assert_ne!(dark.pill_bg, light.pill_bg);
+        assert_ne!(dark.surface_elevated, light.surface_elevated);
+    }
 }

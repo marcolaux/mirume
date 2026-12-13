@@ -290,6 +290,16 @@ pub mod catalog {
         SELECT_LAST = "select.last", "cmd-select-last", Session, "", Some(Shortcut::bare(Key::End));
         SELECT_INDEX = "select.index", "cmd-select-index", Session, "<index>", None;
         ITEM_RATE = "item.rate", "cmd-item-rate", Session, "<0..5>", None;
+        ITEM_REJECT = "item.reject", "cmd-item-reject", Session, "<true|false|toggle>", None;
+        ITEM_LABEL = "item.label", "cmd-item-label", Session, "<none|red|orange|yellow|green|blue|purple>", None;
+        ITEM_BIN = "item.bin", "cmd-item-bin", Session, "<true|false|toggle>", None;
+        ITEM_NOTE = "item.note", "cmd-item-note", Session, "<text>", None;
+        ITEM_TAG_ADD = "item.tag-add", "cmd-item-tag-add", Session, "<tag>", None;
+        ITEM_TAG_REMOVE = "item.tag-remove", "cmd-item-tag-remove", Session, "<tag>", None;
+        ALBUM_CREATE = "album.create", "cmd-album-create", Session, "<name>", None;
+        ALBUM_ADD_SELECTED = "album.add-selected", "cmd-album-add-selected", Session, "<album_key>", None;
+        ALBUM_REMOVE_SELECTED = "album.remove-selected", "cmd-album-remove-selected", Session, "<album_key>", None;
+        ALBUM_DELETE = "album.delete", "cmd-album-delete", Session, "<album_key>", None;
         DEVELOP_STATUS = "develop.status", "cmd-develop-status", Session, "", None;
         DEVELOP_SET = "develop.set", "cmd-develop-set", Session, "<param> <value>", None;
         DEVELOP_RESET = "develop.reset", "cmd-develop-reset", Session, "", None;
@@ -298,7 +308,19 @@ pub mod catalog {
         DEVELOP_MASK_ADD = "develop.mask-add", "cmd-develop-mask-add", Session, "<linear|radial|luma> [exposure]", None;
         DEVELOP_MASK_CLEAR = "develop.mask-clear", "cmd-develop-mask-clear", Session, "", None;
         DEVELOP_EXPORT = "develop.export", "cmd-develop-export", Session, "<output-file> [jpeg|png8|png16|tiff16]", None;
+        DEVELOP_SNAPSHOT_CREATE = "develop.snapshot-create", "cmd-develop-snapshot-create", Session, "<name>", None;
+        DEVELOP_STYLE_SAVE = "develop.style-save", "cmd-develop-style-save", Session, "<name>", None;
+        COPY_CREATE = "copy.create", "cmd-copy-create", Session, "", None;
         VIEW_OPEN_SELECTED = "view.open-selected", "cmd-view-open-selected", Session, "", Some(Shortcut::bare(Key::Space));
+        VIEW_TOGGLE_FOCUS = "view.toggle-focus", "cmd-view-toggle-focus", Window, "",
+            Some(Shortcut::bare(Key::Char('f')).with_shift());
+        VIEW_TOGGLE_COMPARE = "view.toggle-compare", "cmd-view-toggle-compare", Window, "", None;
+        VIEW_TOGGLE_FILMSTRIP = "view.toggle-filmstrip", "cmd-view-toggle-filmstrip", Window, "", None;
+        TAB_NEW = "tab.new", "cmd-tab-new", Window, "", Some(Shortcut::primary(Key::Char('t')));
+        TAB_CLOSE = "tab.close", "cmd-tab-close", Window, "", None;
+        TAB_SPLIT = "tab.split", "cmd-tab-split", Window, "", Some(Shortcut::primary(Key::Char('d')));
+        DEVELOP_EXPORT_SHEET = "develop.export-sheet", "cmd-develop-export-sheet", Window, "",
+            Some(Shortcut::primary(Key::Char('e')).with_shift());
         VIEW_CYCLE_LOG = "view.cycle-log", "cmd-view-cycle-log", Window, "", Some(Shortcut::bare(Key::Char('l')));
         VIDEO_TOGGLE_PLAY = "video.toggle-play", "cmd-video-toggle-play", Window, "", None;
         VIEW_TOGGLE_TEST_ANIMATION = "view.toggle-test-animation", "cmd-view-toggle-test-animation", Window, "",

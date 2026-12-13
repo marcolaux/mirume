@@ -41,7 +41,9 @@ const BATCH: usize = 2048;
 pub struct Item {
     /// The library's `file.key`.
     pub key: i64,
+    pub root_key: i64,
     pub path: PathBuf,
+    pub rel_path: String,
     pub kind: MediaKind,
     pub size: u64,
     pub modified: Option<SystemTime>,
@@ -50,6 +52,14 @@ pub struct Item {
     pub pixel_size: Option<(u32, u32)>,
     pub orientation: Option<u16>,
     pub rating: Option<u8>,
+    pub is_rejected: bool,
+    pub label: Option<String>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub has_edit: bool,
+    pub has_note: bool,
+    pub is_binned: bool,
+    pub duration_seconds: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -259,7 +269,9 @@ impl Session {
                 let root = roots.get(&r.root_key)?;
                 Some(Item {
                     key: r.key,
+                    root_key: r.root_key,
                     path: root.join(&r.rel),
+                    rel_path: r.rel,
                     kind: r.kind,
                     size: r.size,
                     modified: r.modified.and_then(to_system_time),
@@ -267,6 +279,14 @@ impl Session {
                     pixel_size: r.pixel_width.zip(r.pixel_height),
                     orientation: r.orientation,
                     rating: r.rating,
+                    is_rejected: r.is_rejected,
+                    label: r.label,
+                    camera_make: r.camera_make,
+                    camera_model: r.camera_model,
+                    has_edit: r.has_edit,
+                    has_note: r.has_note,
+                    is_binned: r.is_binned,
+                    duration_seconds: r.duration_seconds,
                 })
             })
             .collect();
@@ -502,11 +522,15 @@ impl Session {
     fn persist_recipe(&mut self, file_key: i64, recipe: &EditRecipe) -> Result<String, CommandError> {
         let norm = recipe.normalized();
         let hash = norm.content_hash();
-        if norm.is_identity() {
+        let has_edit = !norm.is_identity();
+        if !has_edit {
             self.library.delete_file_edit(file_key).map_err(db_error)?;
         } else {
             let bytes = norm.canonical_json_bytes().map_err(|e| CommandError::Failed(e.to_string()))?;
             self.library.set_file_edit(file_key, &bytes, &hash).map_err(db_error)?;
+        }
+        if let Some(slot) = self.items.iter_mut().find(|it| it.key == file_key) {
+            slot.has_edit = has_edit;
         }
         self.revision += 1;
         Ok(hash)
@@ -701,6 +725,55 @@ fn no_args(args: &[String]) -> Result<(), CommandError> {
     if args.is_empty() { Ok(()) } else { Err(CommandError::BadArguments("takes no arguments".into())) }
 }
 
+fn parse_bool_toggle(args: &[String], current: bool) -> Result<bool, CommandError> {
+    let [v] = args else {
+        return Err(CommandError::BadArguments("expected <true|false|toggle>".into()));
+    };
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        "toggle" => Ok(!current),
+        _ => Err(CommandError::BadArguments(format!("{v} must be true, false, or toggle"))),
+    }
+}
+
+fn parse_label(args: &[String]) -> Result<Option<&'static str>, CommandError> {
+    let [v] = args else {
+        return Err(CommandError::BadArguments("expected <none|red|orange|yellow|green|blue|purple>".into()));
+    };
+    match v.trim().to_ascii_lowercase().as_str() {
+        "" | "none" => Ok(None),
+        "red" => Ok(Some("Red")),
+        "orange" => Ok(Some("Orange")),
+        "yellow" => Ok(Some("Yellow")),
+        "green" => Ok(Some("Green")),
+        "blue" => Ok(Some("Blue")),
+        "purple" => Ok(Some("Purple")),
+        _ => Err(CommandError::BadArguments(format!("unknown label {v}"))),
+    }
+}
+
+fn parse_album_key(args: &[String]) -> Result<i64, CommandError> {
+    match args {
+        [k] => k.parse::<i64>().map_err(|_| CommandError::BadArguments(format!("{k} is not an album key"))),
+        _ => Err(CommandError::BadArguments("expected <album_key>".into())),
+    }
+}
+
+fn one_non_empty<'a>(args: &'a [String], expected: &str) -> Result<&'a str, CommandError> {
+    match args {
+        [v] => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                Err(CommandError::BadArguments(format!("expected {expected}")))
+            } else {
+                Ok(trimmed)
+            }
+        }
+        _ => Err(CommandError::BadArguments(format!("expected {expected}"))),
+    }
+}
+
 fn stats_json(s: &ScanStats) -> serde_json::Value {
     json!({
         "files_seen": s.files_seen,
@@ -879,6 +952,150 @@ pub fn registry() -> Registry<Session> {
             "sidecar": sidecar,
         })))
     });
+    r.on(catalog::ITEM_REJECT, |s, a| {
+        let Some(idx) = s.selected else {
+            return Err(CommandError::Failed("no item selected".into()));
+        };
+        let item = s.selected_item_cloned()?;
+        let rejected = parse_bool_toggle(a, item.is_rejected)?;
+        s.library.set_rejected(item.key, rejected).map_err(db_error)?;
+        if let Some(slot) = s.items.get_mut(idx) {
+            slot.is_rejected = rejected;
+        }
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "index": idx,
+            "file_key": item.key,
+            "is_rejected": rejected,
+        })))
+    });
+    r.on(catalog::ITEM_LABEL, |s, a| {
+        let label = parse_label(a)?;
+        let Some(idx) = s.selected else {
+            return Err(CommandError::Failed("no item selected".into()));
+        };
+        let item = s.selected_item_cloned()?;
+        s.library.set_label(item.key, label).map_err(db_error)?;
+        if let Some(slot) = s.items.get_mut(idx) {
+            slot.label = label.map(str::to_owned);
+        }
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "index": idx,
+            "file_key": item.key,
+            "label": label,
+        })))
+    });
+    r.on(catalog::ITEM_BIN, |s, a| {
+        let Some(idx) = s.selected else {
+            return Err(CommandError::Failed("no item selected".into()));
+        };
+        let item = s.selected_item_cloned()?;
+        let binned = parse_bool_toggle(a, item.is_binned)?;
+        s.library.set_binned(item.key, binned).map_err(db_error)?;
+        if let Some(slot) = s.items.get_mut(idx) {
+            slot.is_binned = binned;
+        }
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "index": idx,
+            "file_key": item.key,
+            "is_binned": binned,
+        })))
+    });
+    r.on(catalog::ITEM_NOTE, |s, a| {
+        if a.is_empty() {
+            return Err(CommandError::BadArguments("expected <text>".into()));
+        }
+        let Some(idx) = s.selected else {
+            return Err(CommandError::Failed("no item selected".into()));
+        };
+        let item = s.selected_item_cloned()?;
+        let joined = a.join(" ");
+        let trimmed = joined.trim();
+        let body = (!trimmed.is_empty()).then_some(trimmed);
+        s.library.set_note(item.key, body).map_err(db_error)?;
+        if let Some(slot) = s.items.get_mut(idx) {
+            slot.has_note = body.is_some();
+        }
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "index": idx,
+            "file_key": item.key,
+            "note": body,
+            "has_note": body.is_some(),
+        })))
+    });
+    r.on(catalog::ITEM_TAG_ADD, |s, a| {
+        let tag = one_non_empty(a, "<tag>")?;
+        let Some(idx) = s.selected else {
+            return Err(CommandError::Failed("no item selected".into()));
+        };
+        let item = s.selected_item_cloned()?;
+        s.library.set_user_tag(item.key, tag, true).map_err(db_error)?;
+        s.revision += 1;
+        let tags = s.library.user_tags(item.key).map_err(db_error)?;
+        Ok(Outcome::data(json!({
+            "index": idx,
+            "file_key": item.key,
+            "tag": tag,
+            "tags": tags,
+        })))
+    });
+    r.on(catalog::ITEM_TAG_REMOVE, |s, a| {
+        let tag = one_non_empty(a, "<tag>")?;
+        let Some(idx) = s.selected else {
+            return Err(CommandError::Failed("no item selected".into()));
+        };
+        let item = s.selected_item_cloned()?;
+        s.library.set_user_tag(item.key, tag, false).map_err(db_error)?;
+        s.revision += 1;
+        let tags = s.library.user_tags(item.key).map_err(db_error)?;
+        Ok(Outcome::data(json!({
+            "index": idx,
+            "file_key": item.key,
+            "tag": tag,
+            "tags": tags,
+        })))
+    });
+    r.on(catalog::ALBUM_CREATE, |s, a| {
+        let name = one_non_empty(a, "<name>")?;
+        let album = s.library.create_album(name, None).map_err(db_error)?;
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "key": album.key,
+            "id": album.id,
+            "name": album.name,
+        })))
+    });
+    r.on(catalog::ALBUM_ADD_SELECTED, |s, a| {
+        let album_key = parse_album_key(a)?;
+        let item = s.selected_item_cloned()?;
+        s.library.add_to_album(album_key, item.key).map_err(db_error)?;
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "album_key": album_key,
+            "file_key": item.key,
+        })))
+    });
+    r.on(catalog::ALBUM_REMOVE_SELECTED, |s, a| {
+        let album_key = parse_album_key(a)?;
+        let item = s.selected_item_cloned()?;
+        s.library.remove_from_album(album_key, item.key).map_err(db_error)?;
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "album_key": album_key,
+            "file_key": item.key,
+        })))
+    });
+    r.on(catalog::ALBUM_DELETE, |s, a| {
+        let album_key = parse_album_key(a)?;
+        s.library.delete_album(album_key).map_err(db_error)?;
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "album_key": album_key,
+        })))
+    });
     r.on(catalog::DEVELOP_STATUS, |s, a| {
         no_args(a)?;
         let item = s.selected_item_cloned()?;
@@ -996,6 +1213,55 @@ pub fn registry() -> Registry<Session> {
             _ => return Err(CommandError::BadArguments("expected <output-file> [jpeg|png8|png16|tiff16]".into())),
         };
         Ok(Outcome::data(s.develop_export_selected(&path, fmt)?))
+    });
+    r.on(catalog::DEVELOP_SNAPSHOT_CREATE, |s, a| {
+        let name = one_non_empty(a, "<name>")?;
+        let item = s.selected_item_cloned()?;
+        let recipe = s.current_recipe(item.key).normalized();
+        let bytes = if recipe.is_identity() {
+            None
+        } else {
+            Some(recipe.canonical_json_bytes().map_err(|e| CommandError::Failed(e.to_string()))?)
+        };
+        let snap = s.library.create_edit_snapshot(item.key, None, name, bytes.as_deref()).map_err(db_error)?;
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "id": snap.id,
+            "file_key": snap.file_key,
+            "name": snap.name,
+        })))
+    });
+    r.on(catalog::DEVELOP_STYLE_SAVE, |s, a| {
+        let name = one_non_empty(a, "<name>")?;
+        let item = s.selected_item_cloned()?;
+        let recipe = s.current_recipe(item.key).normalized();
+        let bytes = recipe.canonical_json_bytes().map_err(|e| CommandError::Failed(e.to_string()))?;
+        let style = s.library.create_edit_style(name, "style", &bytes).map_err(db_error)?;
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "id": style.id,
+            "name": style.name,
+            "kind": style.kind,
+        })))
+    });
+    r.on(catalog::COPY_CREATE, |s, a| {
+        no_args(a)?;
+        let item = s.selected_item_cloned()?;
+        let recipe = s.current_recipe(item.key).normalized();
+        let (bytes, hash) = if recipe.is_identity() {
+            (None, None)
+        } else {
+            let bytes = recipe.canonical_json_bytes().map_err(|e| CommandError::Failed(e.to_string()))?;
+            let hash = recipe.content_hash();
+            (Some(bytes), Some(hash))
+        };
+        let copy = s.library.create_virtual_copy(item.key, bytes.as_deref(), hash.as_deref()).map_err(db_error)?;
+        s.revision += 1;
+        Ok(Outcome::data(json!({
+            "id": copy.id,
+            "file_key": copy.file_key,
+            "number": copy.number,
+        })))
     });
     r.on(catalog::VIEW_OPEN_SELECTED, |s, a| {
         no_args(a)?;
@@ -1325,5 +1591,72 @@ mod tests {
         let report2 = sess.library().apply_team_operations(&[op_renamed]).unwrap();
         assert_eq!(report2.applied, 1);
         assert_eq!(sess.library().note(late_key).unwrap().as_deref(), Some("Matched across rename via v2 hash"));
+    }
+
+    #[test]
+    fn session_commands_cover_triage_albums_snapshots_styles_and_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("photo.jpg");
+        std::fs::write(&p, mirume_ingest::fixtures::jpeg_with_exif("2026:07:01 10:00:00", None, "Sony", "A7", 400, 300, 1)).unwrap();
+
+        let mut s = Session::new(Arc::new(LocalFs), Arc::new(WriteGate::new()));
+        let r = registry();
+        r.run(&mut s, "library.add-folder", &[dir.path().to_string_lossy().into_owned()]).unwrap();
+        r.run(&mut s, "library.scan", &[]).unwrap();
+        r.run(&mut s, "select.first", &[]).unwrap();
+
+        assert_eq!(s.items()[0].rel_path, "photo.jpg");
+        assert_eq!(s.items()[0].camera_make.as_deref(), Some("Sony"));
+        assert_eq!(s.items()[0].camera_model.as_deref(), Some("A7"));
+
+        // Reject, label, bin, note, tags.
+        r.run(&mut s, "item.reject", &["toggle".into()]).unwrap();
+        assert!(s.items()[0].is_rejected);
+        r.run(&mut s, "item.reject", &["false".into()]).unwrap();
+        assert!(!s.items()[0].is_rejected);
+
+        r.run(&mut s, "item.label", &["green".into()]).unwrap();
+        assert_eq!(s.items()[0].label.as_deref(), Some("Green"));
+        r.run(&mut s, "item.label", &["none".into()]).unwrap();
+        assert_eq!(s.items()[0].label, None);
+
+        r.run(&mut s, "item.bin", &["true".into()]).unwrap();
+        assert!(s.items()[0].is_binned);
+        r.run(&mut s, "item.bin", &["toggle".into()]).unwrap();
+        assert!(!s.items()[0].is_binned);
+
+        r.run(&mut s, "item.note", &["Keeper shot".into()]).unwrap();
+        assert!(s.items()[0].has_note);
+        assert_eq!(s.library().note(s.items()[0].key).unwrap().as_deref(), Some("Keeper shot"));
+        r.run(&mut s, "item.note", &["".into()]).unwrap();
+        assert!(!s.items()[0].has_note);
+
+        r.run(&mut s, "item.tag-add", &["Portfolio".into()]).unwrap();
+        assert_eq!(s.library().user_tags(s.items()[0].key).unwrap(), vec!["Portfolio"]);
+        r.run(&mut s, "item.tag-remove", &["portfolio".into()]).unwrap();
+        assert!(s.library().user_tags(s.items()[0].key).unwrap().is_empty());
+
+        // Albums.
+        let created = r.run(&mut s, "album.create", &["Selects".into()]).unwrap();
+        let album_key = created.data["key"].as_i64().unwrap();
+        r.run(&mut s, "album.add-selected", &[album_key.to_string()]).unwrap();
+        assert_eq!(s.library().album_members(album_key).unwrap(), vec![s.items()[0].key]);
+        r.run(&mut s, "album.remove-selected", &[album_key.to_string()]).unwrap();
+        assert!(s.library().album_members(album_key).unwrap().is_empty());
+        r.run(&mut s, "album.delete", &[album_key.to_string()]).unwrap();
+        assert!(s.library().albums().unwrap().is_empty());
+
+        // Develop snapshot, style, and virtual copy.
+        r.run(&mut s, "develop.set", &["exposure".into(), "0.75".into()]).unwrap();
+        assert!(s.items()[0].has_edit);
+        r.run(&mut s, "develop.snapshot-create", &["Warm draft".into()]).unwrap();
+        assert_eq!(s.library().edit_snapshots(s.items()[0].key).unwrap().len(), 1);
+        r.run(&mut s, "develop.style-save", &["My Style".into()]).unwrap();
+        assert_eq!(s.library().edit_styles().unwrap().len(), 1);
+        let c1 = r.run(&mut s, "copy.create", &[]).unwrap();
+        assert_eq!(c1.data["number"], 1);
+        let c2 = r.run(&mut s, "copy.create", &[]).unwrap();
+        assert_eq!(c2.data["number"], 2);
+        assert_eq!(s.library().virtual_copies(s.items()[0].key).unwrap().len(), 2);
     }
 }

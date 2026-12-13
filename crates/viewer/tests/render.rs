@@ -378,3 +378,268 @@ fn progressive_raw_upgrade_renders_full_res_rgba16float() {
     let b = f16_to_f32(u16::from_le_bytes([buf[base + 4], buf[base + 5]]));
     assert!((r - 0.5).abs() < 0.02 && (g - 0.5).abs() < 0.02 && (b - 0.5).abs() < 0.02, "RAW center ({r}, {g}, {b})");
 }
+
+fn make_offscreen(gpu: &GpuContext, w: u32, h: u32) -> Offscreen {
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("viewer test target"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let row_bytes = (w * 8).div_ceil(align) * align;
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("viewer test readback"),
+        size: u64::from(row_bytes * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    Offscreen { target, view, readback, row_bytes, w, h, format }
+}
+
+fn read_px_f32(off: &Offscreen, buf: &[u8], x: u32, y: u32) -> [f32; 4] {
+    let base = (y * off.row_bytes + x * 8) as usize;
+    [
+        f16_to_f32(u16::from_le_bytes([buf[base], buf[base + 1]])),
+        f16_to_f32(u16::from_le_bytes([buf[base + 2], buf[base + 3]])),
+        f16_to_f32(u16::from_le_bytes([buf[base + 4], buf[base + 5]])),
+        f16_to_f32(u16::from_le_bytes([buf[base + 6], buf[base + 7]])),
+    ]
+}
+
+fn render_one_frame(
+    gpu: &GpuContext,
+    layer: &mut ViewerLayer,
+    model: &mut ViewerModel,
+    off: &Offscreen,
+) -> Vec<u8> {
+    model.publish();
+    let info = FrameInfo {
+        gpu,
+        format: off.format,
+        extended: true,
+        viewport: PxRect { x: 0.0, y: 0.0, w: off.w as f32, h: off.h as f32 },
+        time: Duration::ZERO,
+    };
+    layer.prepare(&info);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &off.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        layer.draw(&mut pass);
+    }
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: &off.target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &off.readback,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(off.row_bytes), rows_per_image: Some(off.h) },
+        },
+        wgpu::Extent3d { width: off.w, height: off.h, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit([encoder.finish()]);
+    off.readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("poll");
+    let bytes = off.readback.slice(..).get_mapped_range().expect("mapped").to_vec();
+    off.readback.unmap();
+    bytes
+}
+
+#[test]
+fn compare_split_and_background_render_distinct_halves_and_surround() {
+    use mirume_develop::{EditRecipe, Exposure};
+    use mirume_viewer::{CompareMode, MemoryPreviews, ViewerBackground};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU, skipped: {e}");
+            return;
+        }
+    };
+
+    let off = make_offscreen(&gpu, 400, 400);
+    // 2:1 landscape solid mid-grey (sRGB 120 -> linear ~0.188), occupies y in [100, 300].
+    let (iw, ih) = (400u32, 200u32);
+    let mut rgba = Vec::with_capacity((iw * ih * 4) as usize);
+    for _ in 0..(iw * ih) {
+        rgba.extend_from_slice(&[120, 120, 120, 255]);
+    }
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::from([(
+        1,
+        DecodedImage { width: iw, height: ih, rgba },
+    )]))));
+
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 1,
+        path: std::path::PathBuf::from("grey.jpg"),
+        kind: MediaKind::Image,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+
+    let boosted = EditRecipe {
+        exposure: Some(Exposure { exposure: 1.5, ..Exposure::default() }),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(boosted, false);
+    model.set_background(ViewerBackground::MidGrey);
+
+    let renderer = ViewerRenderer::new(&gpu.device, &gpu.queue, off.format, previews, ViewerOptions::default());
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+
+    let expected_before = srgb_to_linear(120);
+
+    // 1) CompareMode::Off with +1.5 EV and MidGrey surround.
+    let (_, buf_off) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let off_center = read_px_f32(&off, &buf_off, 200, 200);
+    assert!(
+        off_center[0] > expected_before * 2.2,
+        "expected boosted After pixel > {}, got {}",
+        expected_before * 2.2,
+        off_center[0]
+    );
+    let off_bar = read_px_f32(&off, &buf_off, 200, 20);
+    assert!(
+        (off_bar[0] - 0.18).abs() < 0.01 && (off_bar[1] - 0.18).abs() < 0.01,
+        "MidGrey surround bar {off_bar:?}"
+    );
+
+    // 2) CompareMode::Before shows untouched original with MidGrey surround.
+    model.set_compare(CompareMode::Before);
+    let (_, buf_before) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let before_center = read_px_f32(&off, &buf_before, 200, 200);
+    assert!(
+        (before_center[0] - expected_before).abs() < 0.02,
+        "Before pixel {}, expected {}",
+        before_center[0],
+        expected_before
+    );
+    let before_bar = read_px_f32(&off, &buf_before, 200, 20);
+    assert!((before_bar[0] - 0.18).abs() < 0.01, "Before MidGrey bar {before_bar:?}");
+
+    // 3) CompareMode::Split { position: 0.5 } renders Before on left and After on right,
+    //    and White surround across both halves of the letterbox bars.
+    model.set_compare(CompareMode::Split { position: 0.5 });
+    model.set_background(ViewerBackground::White);
+    let (_, buf_split) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let left_px = read_px_f32(&off, &buf_split, 100, 200);
+    let right_px = read_px_f32(&off, &buf_split, 300, 200);
+    assert!(
+        (left_px[0] - expected_before).abs() < 0.02,
+        "Split left (Before) {}, expected {}",
+        left_px[0],
+        expected_before
+    );
+    assert!(
+        right_px[0] > left_px[0] * 2.2,
+        "Split right (After) {} should be markedly brighter than left (Before) {}",
+        right_px[0],
+        left_px[0]
+    );
+    let left_bar = read_px_f32(&off, &buf_split, 100, 20);
+    let right_bar = read_px_f32(&off, &buf_split, 300, 20);
+    assert!((left_bar[0] - 0.85).abs() < 0.01, "Split left White bar {left_bar:?}");
+    assert!((right_bar[0] - 0.85).abs() < 0.01, "Split right White bar {right_bar:?}");
+}
+
+#[test]
+fn histogram_slot_populates_updates_and_caches_at_idle() {
+    use mirume_develop::{EditRecipe, Exposure, Histogram};
+    use mirume_viewer::{HistogramSlot, MemoryPreviews};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU, skipped: {e}");
+            return;
+        }
+    };
+
+    fn mean_luma_bin(h: &Histogram) -> f64 {
+        let mut weighted = 0u64;
+        let mut total = 0u64;
+        for (bin, &count) in h.luma.iter().enumerate() {
+            weighted += (bin as u64) * u64::from(count);
+            total += u64::from(count);
+        }
+        assert!(total > 0, "histogram must have non-zero pixel count");
+        weighted as f64 / total as f64
+    }
+
+    let off = make_offscreen(&gpu, 256, 256);
+    let (iw, ih) = (128u32, 128u32);
+    let mut rgba = Vec::with_capacity((iw * ih * 4) as usize);
+    for _ in 0..(iw * ih) {
+        rgba.extend_from_slice(&[96, 96, 96, 255]);
+    }
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::from([(
+        7,
+        DecodedImage { width: iw, height: ih, rgba },
+    )]))));
+
+    let shared_slot = HistogramSlot::new();
+    let opts = ViewerOptions { histogram_slot: Some(shared_slot.clone()), ..ViewerOptions::default() };
+    let renderer = ViewerRenderer::new(&gpu.device, &gpu.queue, off.format, previews, opts);
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 7,
+        path: std::path::PathBuf::from("hist.jpg"),
+        kind: MediaKind::Image,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+    let layer_slot = layer.histogram_slot();
+
+    // 1) want_histogram = false -> no histogram computed.
+    render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert!(shared_slot.latest().is_none());
+    assert!(layer_slot.latest().is_none());
+    assert_eq!(layer.renderer().last_stats().histogram_computes, 0);
+
+    // 2) Enable want_histogram -> computes once and publishes to HistogramSlot.
+    model.set_want_histogram(true);
+    render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let h1 = shared_slot.latest().expect("histogram populated");
+    assert_eq!(layer.renderer().last_stats().histogram_computes, 1);
+    let mean1 = mean_luma_bin(&h1);
+
+    // 3) Subsequent idle frames must NOT recompute (cached by active_id, is_full, recipe_hash).
+    let _ = render_one_frame(&gpu, &mut layer, &mut model, &off);
+    let _ = render_one_frame(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(layer.renderer().last_stats().histogram_computes, 1);
+    assert!(Arc::ptr_eq(&layer_slot.latest().expect("cached"), &h1));
+
+    // 4) While wb_dragging = true, histogram must NOT recompute.
+    let boosted = EditRecipe {
+        exposure: Some(Exposure { exposure: 1.5, ..Exposure::default() }),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(boosted.clone(), true);
+    render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(layer.renderer().last_stats().histogram_computes, 1);
+    assert!(Arc::ptr_eq(&shared_slot.latest().expect("still cached during drag"), &h1));
+
+    // 5) On drag release (wb_dragging = false), histogram recomputes and shifts brighter.
+    model.set_recipe(boosted, false);
+    render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(layer.renderer().last_stats().histogram_computes, 2);
+    let h2 = shared_slot.latest().expect("updated histogram");
+    let mean2 = mean_luma_bin(&h2);
+    assert!(mean2 > mean1 + 30.0, "expected brighter histogram mean: {mean1} -> {mean2}");
+}

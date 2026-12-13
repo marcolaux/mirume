@@ -1,20 +1,20 @@
 //! Composite content layer on a window's render thread: switches between
-//! Empty, `GridLayer`, `ViewerLayer`, and `TestPattern` without rebuilding
-//! the window's render thread or swapchain.
+//! Empty, `GridLayer`, `ViewerLayer`, `TestPattern`, and side-by-side `Split`
+//! without rebuilding the window's render thread or swapchain.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use mirume_fsio::SourceFs;
 use mirume_gpu::test_pattern::TestPattern;
-use mirume_gpu::{FrameInfo, GpuContext, Layer, wgpu};
+use mirume_gpu::{FrameInfo, GpuContext, Layer, PxRect, wgpu};
 use mirume_grid::{
     Decoder, GridLayer, GridRenderer, RenderOptions, SourceError, SqliteThumbnails, ThumbnailReader, ThumbnailSource,
     ViewSlot as GridViewSlot,
 };
 use mirume_media::ThumbnailStore;
 use mirume_viewer::{
-    FsPreviewProvider, SandboxedRawProvider, ViewSlot as ViewerViewSlot, ViewerLayer, ViewerOptions,
+    FsPreviewProvider, HistogramSlot, SandboxedRawProvider, ViewSlot as ViewerViewSlot, ViewerLayer, ViewerOptions,
     ViewerRenderer,
 };
 
@@ -25,6 +25,7 @@ pub enum ActiveMode {
     Grid = 1,
     Viewer = 2,
     TestPattern = 3,
+    Split = 4,
 }
 
 impl ActiveMode {
@@ -33,22 +34,30 @@ impl ActiveMode {
             1 => Self::Grid,
             2 => Self::Viewer,
             3 => Self::TestPattern,
+            4 => Self::Split,
             _ => Self::Empty,
         }
     }
 }
 
-/// Lock-free control handle kept by the main thread to steer [`ContentLayer`]
-/// on the render thread.
+/// Control handle kept by the main thread to steer [`ContentLayer`] on the
+/// render thread and share the live GPU histogram slot.
 #[derive(Clone)]
 pub struct LayerHandle {
     mode: Arc<AtomicU8>,
     refresh_thumbs: Arc<AtomicBool>,
+    split_rects: Arc<Mutex<Option<(PxRect, PxRect)>>>,
+    histogram_slot: HistogramSlot,
 }
 
 impl LayerHandle {
     pub fn new(initial: ActiveMode) -> Self {
-        Self { mode: Arc::new(AtomicU8::new(initial as u8)), refresh_thumbs: Arc::new(AtomicBool::new(false)) }
+        Self {
+            mode: Arc::new(AtomicU8::new(initial as u8)),
+            refresh_thumbs: Arc::new(AtomicBool::new(false)),
+            split_rects: Arc::new(Mutex::new(None)),
+            histogram_slot: HistogramSlot::new(),
+        }
     }
 
     pub fn mode(&self) -> ActiveMode {
@@ -61,6 +70,23 @@ impl LayerHandle {
 
     pub fn refresh_thumbnails(&self) {
         self.refresh_thumbs.store(true, Ordering::Release);
+    }
+
+    /// Publishes the exact physical-pixel `(grid_rect, viewer_rect)` when
+    /// [`ActiveMode::Split`] is active (`None` falls back to a 50/50 split).
+    pub fn set_split_rects(&self, rects: Option<(PxRect, PxRect)>) {
+        *self.split_rects.lock().unwrap_or_else(|e| e.into_inner()) = rects;
+    }
+
+    /// Returns the last published `(grid_rect, viewer_rect)` for split mode.
+    pub fn split_rects(&self) -> Option<(PxRect, PxRect)> {
+        *self.split_rects.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Shared slot populated with the latest settled GPU histogram by the
+    /// render thread's [`ViewerRenderer`].
+    pub fn histogram_slot(&self) -> HistogramSlot {
+        self.histogram_slot.clone()
     }
 }
 
@@ -96,6 +122,7 @@ pub struct ContentLayer {
     grid: Option<GridLayer>,
     viewer: Option<ViewerLayer>,
     test_pattern: Option<TestPattern>,
+    split_rects: Option<(PxRect, PxRect)>,
 }
 
 struct GridInit {
@@ -129,12 +156,13 @@ impl ContentLayer {
                 grid: None,
                 viewer: None,
                 test_pattern: Some(TestPattern::new(gpu, format, size, animate)),
+                split_rects: None,
             };
         }
 
         // Defer allocating the 256 MB GPU thumbnail cache and spawning worker
-        // threads until the first frame that actually enters Grid or Viewer
-        // mode (keeps window startup fast and an empty window lightweight).
+        // threads until the first frame that actually enters Grid, Viewer, or
+        // Split mode (keeps window startup fast and an empty window lightweight).
         Self {
             handle: cfg.handle,
             grid_cfg: Some(GridInit { slot: cfg.grid_slot, thumbs: cfg.thumbs, thumbs_path: cfg.thumbs_path }),
@@ -142,6 +170,7 @@ impl ContentLayer {
             grid: None,
             viewer: None,
             test_pattern: None,
+            split_rects: None,
         }
     }
 
@@ -174,6 +203,10 @@ impl ContentLayer {
         let Some(init) = self.viewer_cfg.take() else { return };
         let provider = Arc::new(FsPreviewProvider::new(Arc::clone(&init.fs)));
         let raw_provider = Arc::new(SandboxedRawProvider::new(init.fs));
+        let options = ViewerOptions {
+            histogram_slot: Some(self.handle.histogram_slot()),
+            ..ViewerOptions::default()
+        };
         self.viewer = Some(ViewerLayer::new(
             ViewerRenderer::new_with_raw(
                 &frame.gpu.device,
@@ -181,11 +214,50 @@ impl ContentLayer {
                 frame.format,
                 provider,
                 Some(raw_provider),
-                ViewerOptions::default(),
+                options,
             ),
             init.slot,
         ));
     }
+}
+
+fn default_split_rects(viewport: PxRect) -> (PxRect, PxRect) {
+    let left_w = (viewport.w * 0.5).floor().max(0.0);
+    let right_w = (viewport.w - left_w).max(0.0);
+    let left = PxRect { x: viewport.x, y: viewport.y, w: left_w, h: viewport.h };
+    let right = PxRect { x: viewport.x + left_w, y: viewport.y, w: right_w, h: viewport.h };
+    (left, right)
+}
+
+fn clamp_to_bounds(rect: PxRect, bounds: PxRect) -> PxRect {
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite() {
+        return PxRect::default();
+    }
+    let bx0 = bounds.x.max(0.0);
+    let by0 = bounds.y.max(0.0);
+    let bx1 = (bounds.x + bounds.w).max(bx0);
+    let by1 = (bounds.y + bounds.h).max(by0);
+    let x0 = rect.x.clamp(bx0, bx1).floor();
+    let y0 = rect.y.clamp(by0, by1).floor();
+    let x1 = (rect.x + rect.w).clamp(x0, bx1).floor();
+    let y1 = (rect.y + rect.h).clamp(y0, by1).floor();
+    PxRect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
+}
+
+fn set_sub_viewport(pass: &mut wgpu::RenderPass<'_>, rect: PxRect) -> bool {
+    if rect.is_empty() {
+        return false;
+    }
+    let x = rect.x.max(0.0) as u32;
+    let y = rect.y.max(0.0) as u32;
+    let w = rect.w as u32;
+    let h = rect.h as u32;
+    if w == 0 || h == 0 {
+        return false;
+    }
+    pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+    pass.set_scissor_rect(x, y, w, h);
+    true
 }
 
 impl Layer for ContentLayer {
@@ -196,22 +268,60 @@ impl Layer for ContentLayer {
             grid.renderer_mut().refresh_thumbnails();
         }
         match self.handle.mode() {
-            ActiveMode::Empty => {}
+            ActiveMode::Empty => {
+                self.split_rects = None;
+            }
             ActiveMode::Grid => {
+                self.split_rects = None;
                 self.ensure_grid(frame);
                 if let Some(grid) = self.grid.as_mut() {
                     grid.prepare(frame);
                 }
             }
             ActiveMode::Viewer => {
+                self.split_rects = None;
                 self.ensure_viewer(frame);
                 if let Some(viewer) = self.viewer.as_mut() {
                     viewer.prepare(frame);
                 }
             }
             ActiveMode::TestPattern => {
+                self.split_rects = None;
                 if let Some(tp) = self.test_pattern.as_mut() {
                     tp.prepare(frame);
+                }
+            }
+            ActiveMode::Split => {
+                self.ensure_grid(frame);
+                self.ensure_viewer(frame);
+                let (raw_left, raw_right) =
+                    self.handle.split_rects().unwrap_or_else(|| default_split_rects(frame.viewport));
+                let left = clamp_to_bounds(raw_left, frame.viewport);
+                let right = clamp_to_bounds(raw_right, frame.viewport);
+                self.split_rects = Some((left, right));
+                if !left.is_empty()
+                    && let Some(grid) = self.grid.as_mut()
+                {
+                    let left_frame = FrameInfo {
+                        gpu: frame.gpu,
+                        format: frame.format,
+                        extended: frame.extended,
+                        viewport: left,
+                        time: frame.time,
+                    };
+                    grid.prepare(&left_frame);
+                }
+                if !right.is_empty()
+                    && let Some(viewer) = self.viewer.as_mut()
+                {
+                    let right_frame = FrameInfo {
+                        gpu: frame.gpu,
+                        format: frame.format,
+                        extended: frame.extended,
+                        viewport: right,
+                        time: frame.time,
+                    };
+                    viewer.prepare(&right_frame);
                 }
             }
         }
@@ -235,6 +345,20 @@ impl Layer for ContentLayer {
                     tp.draw(pass);
                 }
             }
+            ActiveMode::Split => {
+                if let Some((left, right)) = self.split_rects {
+                    if let Some(grid) = self.grid.as_ref()
+                        && set_sub_viewport(pass, left)
+                    {
+                        grid.draw(pass);
+                    }
+                    if let Some(viewer) = self.viewer.as_ref()
+                        && set_sub_viewport(pass, right)
+                    {
+                        viewer.draw(pass);
+                    }
+                }
+            }
         }
     }
 
@@ -247,6 +371,10 @@ impl Layer for ContentLayer {
             ActiveMode::Grid => self.grid.as_ref().is_some_and(Layer::animating),
             ActiveMode::Viewer => self.viewer.as_ref().is_some_and(Layer::animating),
             ActiveMode::TestPattern => self.test_pattern.as_ref().is_some_and(Layer::animating),
+            ActiveMode::Split => {
+                self.grid.as_ref().is_some_and(Layer::animating)
+                    || self.viewer.as_ref().is_some_and(Layer::animating)
+            }
         }
     }
 
@@ -254,5 +382,54 @@ impl Layer for ContentLayer {
         if let Some(tp) = self.test_pattern.as_mut() {
             tp.set_animating(on);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_mode_roundtrips_split() {
+        let handle = LayerHandle::new(ActiveMode::Empty);
+        assert_eq!(handle.mode(), ActiveMode::Empty);
+        handle.set_mode(ActiveMode::Split);
+        assert_eq!(handle.mode(), ActiveMode::Split);
+    }
+
+    #[test]
+    fn handle_shares_split_rects_and_histogram_slot() {
+        let handle = LayerHandle::new(ActiveMode::Split);
+        let cloned = handle.clone();
+        assert_eq!(handle.split_rects(), None);
+
+        let left = PxRect { x: 100.0, y: 50.0, w: 400.0, h: 600.0 };
+        let right = PxRect { x: 500.0, y: 50.0, w: 500.0, h: 600.0 };
+        handle.set_split_rects(Some((left, right)));
+        assert_eq!(cloned.split_rects(), Some((left, right)));
+
+        let slot_a = handle.histogram_slot();
+        let slot_b = cloned.histogram_slot();
+        assert!(slot_a.latest().is_none());
+        let hist = Arc::new(mirume_develop::Histogram::default());
+        slot_a.set(Some(Arc::clone(&hist)));
+        assert!(slot_b.latest().is_some());
+    }
+
+    #[test]
+    fn split_rect_fallback_and_clamping() {
+        let vp = PxRect { x: 200.0, y: 40.0, w: 1001.0, h: 800.0 };
+        let (l, r) = default_split_rects(vp);
+        assert_eq!(l, PxRect { x: 200.0, y: 40.0, w: 500.0, h: 800.0 });
+        assert_eq!(r, PxRect { x: 700.0, y: 40.0, w: 501.0, h: 800.0 });
+
+        let out_of_bounds = PxRect { x: -20.0, y: 0.0, w: 300.0, h: 900.0 };
+        assert_eq!(clamp_to_bounds(out_of_bounds, vp), PxRect { x: 200.0, y: 40.0, w: 80.0, h: 800.0 });
+
+        let zero = PxRect { x: 200.0, y: 40.0, w: 0.0, h: 800.0 };
+        assert!(clamp_to_bounds(zero, vp).is_empty());
+
+        let nan = PxRect { x: f32::NAN, y: 0.0, w: 100.0, h: 100.0 };
+        assert!(clamp_to_bounds(nan, vp).is_empty());
     }
 }

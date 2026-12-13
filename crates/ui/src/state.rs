@@ -1,0 +1,536 @@
+//! Shared UI state, view-model snapshots, and actions for the macOS-parity
+//! egui chrome (`sidebar`, `grid_ui`, `inspector`, `viewer_ui`, `chrome`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use mirume_core::{CommandId, FileMetadata};
+use mirume_develop::{EditRecipe, Histogram};
+use mirume_session::{Item as SessionItem, ScanStats};
+
+use crate::i18n::{Language, Tr};
+use crate::theme::Palette;
+
+// ---- Sidebar scope & grid filtering ----------------------------------------------
+
+/// Which library slice a tab is browsing (sidebar sets scope; header bar sets filter).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SidebarScope {
+    #[default]
+    AllMedia,
+    Root(i64),
+    Folder { root_key: i64, rel_prefix: String },
+    Album(i64),
+    Camera(String),
+    UnknownCamera,
+    Bin,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RatingFilter {
+    #[default]
+    Any,
+    AtLeast(u8),
+    Unrated,
+    RejectedOnly,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KindFilter {
+    #[default]
+    All,
+    PhotosOnly,
+    RawOnly,
+    VideosOnly,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortMode {
+    #[default]
+    DateOldest,
+    DateNewest,
+    Filename,
+    Rating,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GridFilter {
+    pub rating: RatingFilter,
+    pub kind: KindFilter,
+    pub label: Option<String>,
+    pub tag: Option<String>,
+    pub edited_only: bool,
+    pub hide_rejected: bool,
+    pub sort: SortMode,
+    pub search: String,
+}
+
+impl GridFilter {
+    pub fn has_active_filters(&self) -> bool {
+        self.rating != RatingFilter::Any
+            || self.kind != KindFilter::All
+            || self.label.is_some()
+            || self.tag.is_some()
+            || self.edited_only
+            || self.hide_rejected
+            || !self.search.trim().is_empty()
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.rating = RatingFilter::Any;
+        self.kind = KindFilter::All;
+        self.label = None;
+        self.tag = None;
+        self.edited_only = false;
+        self.hide_rejected = false;
+        self.search.clear();
+    }
+}
+
+// ---- Inspector & Develop modes ---------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorFace {
+    #[default]
+    Info,
+    Edit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditMode {
+    #[default]
+    Easy,
+    Advanced,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditTab {
+    #[default]
+    Adjust,
+    Color,
+    Detail,
+    Effects,
+    Monochrome,
+}
+
+// ---- Viewer, Filmstrip, Tabs, Export ---------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilmstripEdge {
+    #[default]
+    Left,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CompareChoice {
+    #[default]
+    Off,
+    Before,
+    Split(f32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SurroundBg {
+    Black,
+    #[default]
+    Dark,
+    MidGrey,
+    White,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabKind {
+    #[default]
+    Grid,
+    Viewer,
+    Split,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabHeader {
+    pub id: u64,
+    pub title: String,
+    pub kind: TabKind,
+    pub active: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportFormatChoice {
+    #[default]
+    Jpeg,
+    Png8,
+    Png16,
+    Tiff16,
+}
+
+impl ExportFormatChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jpeg => "JPEG (8-bit)",
+            Self::Png8 => "PNG (8-bit)",
+            Self::Png16 => "PNG (16-bit)",
+            Self::Tiff16 => "TIFF (16-bit)",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png8 | Self::Png16 => "png",
+            Self::Tiff16 => "tiff",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportSheetState {
+    pub open: bool,
+    pub format: ExportFormatChoice,
+    pub quality: u8,
+    pub destination: Option<PathBuf>,
+    pub filename: String,
+    pub status: Option<String>,
+}
+
+impl Default for ExportSheetState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            format: ExportFormatChoice::Jpeg,
+            quality: 92,
+            destination: None,
+            filename: String::new(),
+            status: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasteEditsState {
+    pub open: bool,
+    pub include_wb: bool,
+    pub include_tone: bool,
+    pub include_hdr: bool,
+    pub include_clarity: bool,
+    pub include_color_bw: bool,
+    pub include_effects: bool,
+    pub include_masks: bool,
+}
+
+impl Default for PasteEditsState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            include_wb: true,
+            include_tone: true,
+            include_hdr: true,
+            include_clarity: true,
+            include_color_bw: true,
+            include_effects: true,
+            include_masks: true,
+        }
+    }
+}
+
+// ---- Sidebar & Grid read-only snapshots ------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderNode {
+    pub root_key: i64,
+    pub name: String,
+    pub rel_prefix: String,
+    pub count: usize,
+    pub children: Vec<FolderNode>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RootEntry {
+    pub key: i64,
+    pub name: String,
+    pub path: PathBuf,
+    pub count: usize,
+    pub folders: Vec<FolderNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlbumEntry {
+    pub key: i64,
+    pub name: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SidebarData {
+    pub all_count: usize,
+    pub binned_count: usize,
+    pub roots: Vec<RootEntry>,
+    pub albums: Vec<AlbumEntry>,
+    pub cameras: Vec<(String, usize)>,
+    pub unknown_camera_count: usize,
+    pub tags: Vec<(String, usize)>,
+}
+
+/// One visible day header rectangle from `GridModel::visible_headers`, in content-relative points.
+#[derive(Clone, Copy, Debug)]
+pub struct GridHeader {
+    pub day: i32,
+    pub rect: [f32; 4],
+}
+
+/// One visible tile rectangle from `GridModel::visible_tiles`, in content-relative points.
+#[derive(Clone, Copy, Debug)]
+pub struct VisibleTile {
+    pub index: usize,
+    pub rect: [f32; 4],
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotEntry {
+    pub id: String,
+    pub name: String,
+    pub created_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyleEntry {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyEntry {
+    pub id: String,
+    pub number: i64,
+    pub has_edit: bool,
+}
+
+/// 2D grid navigation key pressed while browsing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridKey {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+/// Per-window settings edited in Settings modal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub language: Option<Language>,
+    pub cap_60: bool,
+    pub animate: bool,
+    pub auto_check_updates: bool,
+}
+
+/// Per-window persistent chrome state (non-blocking UI state).
+pub struct WindowUi {
+    pub sidebar: bool,
+    pub inspector: bool,
+    pub inspector_face: InspectorFace,
+    pub edit_mode: EditMode,
+    pub edit_tab: EditTab,
+    pub active_layer_idx: Option<usize>,
+    pub sidebar_search: String,
+    pub expanded_folders: std::collections::HashSet<(i64, String)>,
+    pub new_album_open: bool,
+    pub new_album_name: String,
+    pub new_snapshot_name: String,
+    pub new_style_name: String,
+    pub new_tag_text: String,
+    pub notes_draft: String,
+    pub notes_item_key: Option<i64>,
+    pub settings_open: bool,
+    pub about_open: bool,
+    pub export_sheet: ExportSheetState,
+    pub paste_sheet: PasteEditsState,
+    pub filmstrip_open: bool,
+    pub filmstrip_edge: FilmstripEdge,
+    pub filmstrip_size: f32,
+    pub focus_mode: bool,
+    pub hovered_files: usize,
+    pub force_viewer: bool,
+    pub animate_overlay: bool,
+    pub search: String,
+    pub notes: String,
+    pub epoch: Option<std::time::Instant>,
+}
+
+impl Default for WindowUi {
+    fn default() -> Self {
+        Self {
+            sidebar: true,
+            inspector: false,
+            inspector_face: InspectorFace::Info,
+            edit_mode: EditMode::Easy,
+            edit_tab: EditTab::Adjust,
+            active_layer_idx: None,
+            sidebar_search: String::new(),
+            expanded_folders: std::collections::HashSet::new(),
+            new_album_open: false,
+            new_album_name: String::new(),
+            new_snapshot_name: String::new(),
+            new_style_name: String::new(),
+            new_tag_text: String::new(),
+            notes_draft: String::new(),
+            notes_item_key: None,
+            settings_open: false,
+            about_open: false,
+            export_sheet: ExportSheetState::default(),
+            paste_sheet: PasteEditsState::default(),
+            filmstrip_open: true,
+            filmstrip_edge: FilmstripEdge::Left,
+            filmstrip_size: 118.0,
+            focus_mode: false,
+            hovered_files: 0,
+            force_viewer: false,
+            animate_overlay: false,
+            search: String::new(),
+            notes: String::new(),
+            epoch: None,
+        }
+    }
+}
+
+/// Non-blocking snapshot passed into `chrome::show` every chrome frame.
+#[derive(Clone, Copy)]
+pub struct Frame<'a> {
+    pub tr: &'a Tr,
+    pub palette: &'a Palette,
+    pub roots: &'a [PathBuf],
+    pub sidebar_data: &'a SidebarData,
+    pub scope: &'a SidebarScope,
+    pub filter: &'a GridFilter,
+    pub tabs: &'a [TabHeader],
+    pub items: &'a [SessionItem],
+    pub total_items: usize,
+    pub selected_index: Option<usize>,
+    pub selected_count: usize,
+    pub selected_total_bytes: u64,
+    pub selected_item: Option<&'a SessionItem>,
+    pub selected_exif: Option<&'a FileMetadata>,
+    pub selected_note: Option<&'a str>,
+    pub selected_tags: &'a [String],
+    pub selected_snapshots: &'a [SnapshotEntry],
+    pub selected_copies: &'a [CopyEntry],
+    pub active_copy_id: Option<&'a str>,
+    pub styles: &'a [StyleEntry],
+    pub has_copied_recipe: bool,
+    pub viewing: bool,
+    pub split_active: bool,
+    pub last_scan: Option<&'a ScanStats>,
+    pub progress: Option<&'a str>,
+    pub grid_headers: &'a [GridHeader],
+    pub visible_tiles: &'a [VisibleTile],
+    pub grid_tile: f32,
+    pub grid_scroll_fraction: f32,
+    pub grid_date_range: Option<(i32, i32)>,
+    pub viewer_zoom_pct: Option<u32>,
+    pub compare: CompareChoice,
+    pub surround_bg: SurroundBg,
+    pub histogram: Option<&'a Arc<Histogram>>,
+    pub video_playing: Option<bool>,
+    pub video_time: Option<(f64, f64)>,
+    pub video_muted: bool,
+    pub log_label: Option<&'a str>,
+    pub recipe: Option<&'a EditRecipe>,
+    pub can_undo_edit: bool,
+    pub can_redo_edit: bool,
+    pub full_screen: bool,
+    pub mac: bool,
+    pub leading_inset: f32,
+    pub surface: &'a str,
+    pub headroom: Option<f32>,
+    pub fps: Option<f32>,
+    pub updates_available: bool,
+    pub app_version: &'a str,
+    pub settings: Settings,
+}
+
+/// Every user interaction returned by the UI (handled cleanly by `App`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Command(CommandId, Vec<String>),
+    DragOut(Vec<PathBuf>),
+    StartWindowDrag,
+    ZoomWindow,
+    Reveal(PathBuf),
+    Settings(Settings),
+    // Sidebar & Filter
+    SetScope(SidebarScope),
+    SetFilter(GridFilter),
+    SearchChanged(String),
+    CreateAlbum(String),
+    DeleteAlbum(i64),
+    AddSelectedToAlbum(i64),
+    RemoveSelectedFromAlbum(i64),
+    // Grid interactions
+    GridClick { pos: [f32; 2], shift: bool, toggle: bool, double: bool },
+    GridDragStart { pos: [f32; 2] },
+    GridContextReveal { pos: [f32; 2] },
+    GridScroll { delta_y: f32, zoom: bool },
+    GridScrollFraction(f32),
+    GridTileSize(f32),
+    GridNav { key: GridKey, shift: bool, toggle: bool },
+    // Item triage & metadata
+    SetRating(u8),
+    ToggleReject,
+    SetColorLabel(Option<String>),
+    ToggleBin,
+    SaveNote(String),
+    AddTag(String),
+    RemoveTag(String),
+    // Viewer & Filmstrip
+    SelectFilmstripIndex(usize),
+    ViewerToggleZoom { pos: [f32; 2] },
+    ViewerZoom { factor: f32, pos: [f32; 2] },
+    ViewerPan { delta: [f32; 2] },
+    SetCompare(CompareChoice),
+    SetSurroundBg(SurroundBg),
+    ToggleFocusMode,
+    VideoTogglePlay,
+    VideoSeek(f64),
+    VideoToggleMute,
+    CycleLogProfile,
+    // Develop & History/Snapshots/Styles/Copies
+    DevelopPreview { recipe: EditRecipe, wb_dragging: bool },
+    DevelopCommit(EditRecipe),
+    DevelopUndo,
+    DevelopRedo,
+    DevelopReset,
+    CopyEdits,
+    PasteEditsSelective(PasteEditsState),
+    CreateSnapshot(String),
+    ApplySnapshot(String),
+    DeleteSnapshot(String),
+    SaveStyle(String),
+    ApplyStyle(String),
+    DeleteStyle(String),
+    CreateVirtualCopy,
+    SelectVirtualCopy(Option<String>),
+    DeleteVirtualCopy(String),
+    // Export Sheet
+    OpenExportSheet,
+    PickExportDestination,
+    RunExport { format: ExportFormatChoice, quality: u8, destination: PathBuf, filename: String },
+    // Tabs & Splits
+    NewTab,
+    SelectTab(u64),
+    CloseTab(u64),
+    ToggleSplit,
+}
+
+#[derive(Default)]
+pub struct Output {
+    /// Where the GPU content layer draws (grid, viewer, or test pattern), in points.
+    pub content: Option<egui::Rect>,
+    /// Optional secondary GPU rect when a split tab is active (grid left + viewer right).
+    pub split_secondary: Option<egui::Rect>,
+    pub actions: Vec<Action>,
+}

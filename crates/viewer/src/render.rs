@@ -9,16 +9,21 @@
 //!   [`mirume_video::VideoRenderer`] with display-only 3D LOG LUT support.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use mirume_core::MediaKind;
-use mirume_develop::{DevelopEngine, DevelopView, MomentsQuality};
+use mirume_develop::{DevelopEngine, DevelopPlan, DevelopView, EditRecipe, MomentsQuality};
 use mirume_raw::{RawGpuPipeline, RawRenderParams};
 use mirume_video::{ColorHookParams, GpuVideoFrame, VideoRenderer};
 
 use crate::loader::{LoaderOptions, LoaderStats, PreviewLoader, PreviewProvider, wanted_window};
-use crate::model::{ViewSlot, ViewerItem, ViewerView, image_rect};
+use crate::model::{
+    CompareMode, HistogramSlot, MAX_COMPARE_SPLIT, MIN_COMPARE_SPLIT, ViewSlot, ViewerItem, ViewerView,
+    image_rect,
+};
 use crate::raw_loader::{RawLoader, RawProvider};
 
 pub(crate) const WGSL: &str = include_str!("viewer.wgsl");
@@ -45,11 +50,18 @@ pub struct ViewerOptions {
     /// Maximum preview/RAW textures kept resident on the GPU.
     pub gpu_cache_slots: usize,
     pub colors: ViewerColors,
+    /// Optional pre-created histogram slot shared with the UI thread.
+    pub histogram_slot: Option<HistogramSlot>,
 }
 
 impl Default for ViewerOptions {
     fn default() -> Self {
-        Self { loader: LoaderOptions::default(), gpu_cache_slots: 4, colors: ViewerColors::default() }
+        Self {
+            loader: LoaderOptions::default(),
+            gpu_cache_slots: 4,
+            colors: ViewerColors::default(),
+            histogram_slot: None,
+        }
     }
 }
 
@@ -69,6 +81,8 @@ pub struct ViewerFrameStats {
     pub gpu_cached: usize,
     /// Total textures uploaded/rendered so far.
     pub uploads: u64,
+    /// Total settled GPU histograms computed so far.
+    pub histogram_computes: u64,
 }
 
 #[repr(C)]
@@ -96,8 +110,10 @@ pub struct ViewerRenderer {
     surface_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
+    bg_uniforms: wgpu::Buffer,
     sampler: wgpu::Sampler,
     fallback_bind: wgpu::BindGroup,
+    bg_bind: wgpu::BindGroup,
     _fallback_tex: wgpu::Texture,
 
     loader: PreviewLoader,
@@ -106,6 +122,12 @@ pub struct ViewerRenderer {
     develop: Option<DevelopEngine>,
     develop_loaded: Option<(i64, bool)>,
     develop_active: bool,
+    compare: CompareMode,
+    viewport_rect: [f32; 4],
+    active_image_rect: Option<[f32; 4]>,
+    histogram: HistogramSlot,
+    histogram_key: Option<(i64, bool, u64)>,
+    histogram_computes: u64,
     video: VideoRenderer,
     active_video_id: Option<i64>,
     active_video_frame: Option<GpuVideoFrame>,
@@ -174,6 +196,12 @@ impl ViewerRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let bg_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewer bg uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("viewer preview"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -184,6 +212,7 @@ impl ViewerRenderer {
         });
         let fallback_tex = upload_texture(device, queue, 1, 1, &[0, 0, 0, 255]);
         let fallback_bind = make_bind_group(device, &pipeline, &uniforms, &sampler, &fallback_tex);
+        let bg_bind = make_bind_group(device, &pipeline, &bg_uniforms, &sampler, &fallback_tex);
         let loader = PreviewLoader::new(provider, options.loader.clone());
         let (raw_loader, raw_pipe) = match raw_provider {
             Some(rp) => (Some(RawLoader::new(rp)), Some(RawGpuPipeline::new(device))),
@@ -191,6 +220,7 @@ impl ViewerRenderer {
         };
         let mut video = VideoRenderer::new(device, queue, format);
         video.set_background(options.colors.background);
+        let histogram = options.histogram_slot.clone().unwrap_or_default();
 
         Self {
             device: device.clone(),
@@ -198,8 +228,10 @@ impl ViewerRenderer {
             surface_format: format,
             pipeline,
             uniforms,
+            bg_uniforms,
             sampler,
             fallback_bind,
+            bg_bind,
             _fallback_tex: fallback_tex,
             loader,
             raw_loader,
@@ -207,6 +239,12 @@ impl ViewerRenderer {
             develop: None,
             develop_loaded: None,
             develop_active: false,
+            compare: CompareMode::Off,
+            viewport_rect: [0.0, 0.0, 1.0, 1.0],
+            active_image_rect: None,
+            histogram,
+            histogram_key: None,
+            histogram_computes: 0,
             video,
             active_video_id: None,
             active_video_frame: None,
@@ -233,6 +271,14 @@ impl ViewerRenderer {
         self.loader.stats()
     }
 
+    pub fn histogram_slot(&self) -> HistogramSlot {
+        self.histogram.clone()
+    }
+
+    pub fn histogram_computes(&self) -> u64 {
+        self.histogram_computes
+    }
+
     /// True while the active image/RAW is still loading, a decode just settled,
     /// or a live video is actively playing. Returns `false` when settled/paused
     /// so the window presents 0 frames at idle.
@@ -248,13 +294,25 @@ impl ViewerRenderer {
     }
 
     /// Prepares uniforms, kicks off prefetching and optional RAW full-render
-    /// upgrade, polls live video frames, and uploads ready textures to the GPU.
+    /// upgrade, polls live video frames, computes settled histograms when requested,
+    /// and uploads ready textures to the GPU.
     pub fn prepare(&mut self, view: &ViewerView, viewport_px: (f32, f32)) -> ViewerFrameStats {
+        self.prepare_rect(view, [0.0, 0.0, viewport_px.0, viewport_px.1])
+    }
+
+    /// Like [`Self::prepare`], accepting the full render-target viewport rectangle
+    /// `[x, y, w, h]` so split-compare scissor rectangles align in sub-viewports.
+    pub fn prepare_rect(&mut self, view: &ViewerView, viewport_rect: [f32; 4]) -> ViewerFrameStats {
         self.settled_seen = self.loader.settled_count();
         self.raw_settled_seen = self.raw_loader.as_ref().map_or(0, RawLoader::settled_count);
         self.clock += 1;
-        let vp_w = viewport_px.0.max(1.0);
-        let vp_h = viewport_px.1.max(1.0);
+        self.viewport_rect = viewport_rect;
+        let vp_w = viewport_rect[2].max(1.0);
+        let vp_h = viewport_rect[3].max(1.0);
+        let bg = view.background.linear_rgba();
+        self.compare = view.compare.clamped();
+        self.video.set_background(bg);
+        self.write_bg_uniforms(vp_w, vp_h, bg);
 
         if !self.items_seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, &view.items)) {
             self.loader.clear_failed();
@@ -266,17 +324,21 @@ impl ViewerRenderer {
 
         let Some(cur_idx) = view.current.filter(|&i| i < view.items.len()) else {
             self.active_id = None;
+            self.active_image_rect = None;
             self.active_video_id = None;
             self.active_video_frame = None;
             self.active_video_bind = None;
             self.video_playing = false;
             self.develop_active = false;
             self.pending = false;
+            if self.histogram_key.take().is_some() {
+                self.histogram.set(None);
+            }
             self.loader.set_wanted(&[]);
             if let Some(rl) = &self.raw_loader {
                 rl.set_active(None);
             }
-            self.write_uniforms([0.0; 4], vp_w, vp_h, 0.0, 1);
+            self.write_uniforms([0.0; 4], vp_w, vp_h, 0.0, 1, bg);
             self.stats = ViewerFrameStats {
                 active_id: None,
                 ready: false,
@@ -285,6 +347,7 @@ impl ViewerRenderer {
                 image_size: None,
                 gpu_cached: self.gpu_cache.len(),
                 uploads: self.uploads,
+                histogram_computes: self.histogram_computes,
             };
             return self.stats;
         };
@@ -327,8 +390,12 @@ impl ViewerRenderer {
                     Some(rect),
                 );
                 self.active_video_bind = Some(bind);
+                self.active_image_rect = None;
                 self.develop_active = false;
                 self.pending = false;
+                if self.histogram_key.take().is_some() {
+                    self.histogram.set(None);
+                }
                 if let Some(rl) = &self.raw_loader {
                     rl.set_active(None);
                 }
@@ -340,6 +407,7 @@ impl ViewerRenderer {
                     image_size: Some((vw, vh)),
                     gpu_cached: self.gpu_cache.len(),
                     uploads: self.uploads,
+                    histogram_computes: self.histogram_computes,
                 };
                 return self.stats;
             }
@@ -415,7 +483,18 @@ impl ViewerRenderer {
             let is_full = entry.full_raw;
             let (ew, eh) = (entry.width, entry.height);
             let rect = image_rect(dw as f32, dh as f32, vp_w, vp_h, view.zoom);
-            if !view.recipe.is_visually_neutral() {
+            self.active_image_rect = Some(rect);
+
+            let need_develop =
+                !view.recipe.is_visually_neutral() && self.compare != CompareMode::Before;
+            let hist_key = if view.want_histogram && !view.wb_dragging {
+                Some((active_id, is_full, recipe_hash(&view.recipe)))
+            } else {
+                None
+            };
+            let need_histogram = hist_key.is_some() && hist_key != self.histogram_key;
+
+            if need_develop || need_histogram {
                 let eng = self
                     .develop
                     .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
@@ -424,32 +503,57 @@ impl ViewerRenderer {
                         eng.load_from_rgba16f_texture(&entry.texture, ew, eh, orient);
                         self.develop_loaded = Some((active_id, true));
                     } else if let Some(loaded) = self.loader.get(active_id) {
-                        eng.load_rgba8_srgb(loaded.image.width, loaded.image.height, &loaded.image.rgba, orient);
+                        eng.load_rgba8_srgb(
+                            loaded.image.width,
+                            loaded.image.height,
+                            &loaded.image.rgba,
+                            orient,
+                        );
                         self.develop_loaded = Some((active_id, false));
                     }
                 }
                 if eng.has_image() && self.develop_loaded.is_some_and(|(id, _)| id == active_id) {
-                    let quality = if view.wb_dragging { MomentsQuality::Drag } else { MomentsQuality::Full };
-                    let actual_pixels = matches!(view.zoom, crate::model::ZoomMode::Custom { scale, .. } if scale >= 0.95);
-                    eng.prepare_view(
-                        self.surface_format,
-                        (vp_w.round() as u32, vp_h.round() as u32),
-                        DevelopView::Rect { rect, actual_pixels },
-                        &view.recipe,
-                        quality,
-                    );
-                    self.develop_active = true;
+                    // Run settled histogram BEFORE `prepare_view` because `compute_histogram`
+                    // shares `DevelopEngine`'s uniform buffer (and warms stage caches).
+                    if need_histogram
+                        && let Some(key) = hist_key
+                        && let Some(hist) = eng.compute_histogram(&view.recipe)
+                    {
+                        self.histogram.set(Some(Arc::new(hist)));
+                        self.histogram_key = Some(key);
+                        self.histogram_computes += 1;
+                    }
+                    if need_develop {
+                        let quality = if view.wb_dragging {
+                            MomentsQuality::Drag
+                        } else {
+                            MomentsQuality::Full
+                        };
+                        let actual_pixels = matches!(
+                            view.zoom,
+                            crate::model::ZoomMode::Custom { scale, .. } if scale >= 0.95
+                        );
+                        eng.prepare_view(
+                            self.surface_format,
+                            (vp_w.round() as u32, vp_h.round() as u32),
+                            DevelopView::Rect { rect, actual_pixels },
+                            &view.recipe,
+                            quality,
+                        );
+                        self.develop_active = true;
+                    }
                 }
             }
-            if !self.develop_active {
-                self.write_uniforms(rect, vp_w, vp_h, 2.0, orient);
+            if !self.develop_active || matches!(self.compare, CompareMode::Split { .. }) {
+                self.write_uniforms(rect, vp_w, vp_h, 2.0, orient, bg);
             }
             (true, is_full, Some((dw, dh)))
         } else {
+            self.active_image_rect = None;
             let pw = (vp_w * 0.5).min(vp_h * 0.75);
             let ph = pw * (2.0 / 3.0);
             let rect = [(vp_w - pw) * 0.5, (vp_h - ph) * 0.5, pw, ph];
-            self.write_uniforms(rect, vp_w, vp_h, 1.0, 1);
+            self.write_uniforms(rect, vp_w, vp_h, 1.0, 1, bg);
             (false, false, None)
         };
 
@@ -465,6 +569,7 @@ impl ViewerRenderer {
             image_size,
             gpu_cached: self.gpu_cache.len(),
             uploads: self.uploads,
+            histogram_computes: self.histogram_computes,
         };
         self.stats
     }
@@ -477,8 +582,66 @@ impl ViewerRenderer {
         if self.develop_active
             && let Some(eng) = &self.develop
         {
-            eng.draw_view(pass, self.surface_format);
-            return;
+            let vp = viewport_scissor(self.viewport_rect);
+            if vp.2 == 0 || vp.3 == 0 {
+                return;
+            }
+            let img_sc = self.active_image_rect.map(|r| image_scissor(vp, r)).unwrap_or(vp);
+
+            match self.compare {
+                CompareMode::Split { position } => {
+                    let pos = position.clamp(MIN_COMPARE_SPLIT, MAX_COMPARE_SPLIT);
+                    let split_w = ((vp.2 as f32) * pos).round().clamp(0.0, vp.2 as f32) as u32;
+                    let right_w = vp.2.saturating_sub(split_w);
+
+                    // Fill full viewport with the active surround background.
+                    pass.set_scissor_rect(vp.0, vp.1, vp.2, vp.3);
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &self.bg_bind, &[]);
+                    pass.draw(0..3, 0..1);
+
+                    // Left half: untouched Before original clipped to `[vp.x, vp.y, split_w, vp.h]`.
+                    if split_w > 0 {
+                        let bind = self
+                            .active_id
+                            .and_then(|id| self.gpu_cache.get(&id))
+                            .map(|e| &e.bind_group)
+                            .unwrap_or(&self.fallback_bind);
+                        pass.set_scissor_rect(vp.0, vp.1, split_w, vp.3);
+                        pass.set_pipeline(&self.pipeline);
+                        pass.set_bind_group(0, bind, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
+
+                    // Right half: live After develop clipped to the right half & image rect.
+                    if right_w > 0 {
+                        let right_half = (vp.0 + split_w, vp.1, right_w, vp.3);
+                        let right_img = intersect_scissor(right_half, img_sc);
+                        if right_img.2 > 0 && right_img.3 > 0 {
+                            pass.set_scissor_rect(right_img.0, right_img.1, right_img.2, right_img.3);
+                            eng.draw_view(pass, self.surface_format);
+                        }
+                    }
+
+                    // Restore scissor to full viewport.
+                    pass.set_scissor_rect(vp.0, vp.1, vp.2, vp.3);
+                    return;
+                }
+                CompareMode::Off => {
+                    // Fill surround background, then draw developed image clipped to its exact rect.
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &self.bg_bind, &[]);
+                    pass.draw(0..3, 0..1);
+
+                    if img_sc.2 > 0 && img_sc.3 > 0 {
+                        pass.set_scissor_rect(img_sc.0, img_sc.1, img_sc.2, img_sc.3);
+                        eng.draw_view(pass, self.surface_format);
+                        pass.set_scissor_rect(vp.0, vp.1, vp.2, vp.3);
+                    }
+                    return;
+                }
+                CompareMode::Before => {}
+            }
         }
         let bind = self
             .active_id
@@ -528,15 +691,69 @@ impl ViewerRenderer {
         }
     }
 
-    fn write_uniforms(&self, rect: [f32; 4], vp_w: f32, vp_h: f32, mode: f32, orient: u16) {
+    fn write_uniforms(
+        &self,
+        rect: [f32; 4],
+        vp_w: f32,
+        vp_h: f32,
+        mode: f32,
+        orient: u16,
+        background: [f32; 4],
+    ) {
         let u = Uniforms {
             rect,
             viewport_mode: [vp_w, vp_h, mode, f32::from(orient)],
-            background: self.options.colors.background,
+            background,
             placeholder: self.options.colors.placeholder,
         };
         self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
     }
+
+    fn write_bg_uniforms(&self, vp_w: f32, vp_h: f32, background: [f32; 4]) {
+        let u = Uniforms {
+            rect: [0.0; 4],
+            viewport_mode: [vp_w, vp_h, 0.0, 1.0],
+            background,
+            placeholder: self.options.colors.placeholder,
+        };
+        self.queue.write_buffer(&self.bg_uniforms, 0, bytemuck::bytes_of(&u));
+    }
+}
+
+fn recipe_hash(recipe: &EditRecipe) -> u64 {
+    let plan = DevelopPlan::from_recipe(recipe);
+    let mut h = DefaultHasher::new();
+    plan.moments_key().hash(&mut h);
+    plan.guided_key().hash(&mut h);
+    plan.llap_key().hash(&mut h);
+    plan.llap_active.hash(&mut h);
+    bytemuck::bytes_of(&plan.uniforms).hash(&mut h);
+    h.finish()
+}
+
+fn viewport_scissor(vp: [f32; 4]) -> (u32, u32, u32, u32) {
+    let x = if vp[0].is_finite() { vp[0].max(0.0) as u32 } else { 0 };
+    let y = if vp[1].is_finite() { vp[1].max(0.0) as u32 } else { 0 };
+    let w = if vp[2].is_finite() { vp[2].max(0.0) as u32 } else { 0 };
+    let h = if vp[3].is_finite() { vp[3].max(0.0) as u32 } else { 0 };
+    (x, y, w, h)
+}
+
+fn image_scissor(vp: (u32, u32, u32, u32), rect: [f32; 4]) -> (u32, u32, u32, u32) {
+    let (vx, vy, vw, vh) = vp;
+    let x0 = ((rect[0] - 0.5).ceil().max(0.0) as u32).min(vw);
+    let y0 = ((rect[1] - 0.5).ceil().max(0.0) as u32).min(vh);
+    let x1 = ((rect[0] + rect[2] - 0.5).ceil().max(0.0) as u32).min(vw).max(x0);
+    let y1 = ((rect[1] + rect[3] - 0.5).ceil().max(0.0) as u32).min(vh).max(y0);
+    (vx + x0, vy + y0, x1 - x0, y1 - y0)
+}
+
+fn intersect_scissor(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = (a.0 + a.2).min(b.0 + b.2);
+    let y1 = (a.1 + a.3).min(b.1 + b.3);
+    if x1 > x0 && y1 > y0 { (x0, y0, x1 - x0, y1 - y0) } else { (x0, y0, 0, 0) }
 }
 
 fn upload_texture(
@@ -609,13 +826,20 @@ impl ViewerLayer {
     pub fn renderer(&self) -> &ViewerRenderer {
         &self.renderer
     }
+
+    pub fn histogram_slot(&self) -> HistogramSlot {
+        self.renderer.histogram_slot()
+    }
 }
 
 impl mirume_gpu::Layer for ViewerLayer {
     fn prepare(&mut self, frame: &mirume_gpu::FrameInfo<'_>) {
         let serial = self.slot.serial();
         if let Some(view) = self.slot.latest() {
-            self.renderer.prepare(&view, (frame.viewport.w, frame.viewport.h));
+            self.renderer.prepare_rect(
+                &view,
+                [frame.viewport.x, frame.viewport.y, frame.viewport.w, frame.viewport.h],
+            );
             self.drawn_serial = serial.max(view.serial);
         }
     }

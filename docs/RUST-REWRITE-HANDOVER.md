@@ -40,7 +40,8 @@ The detail lives in:
   - `1a13565`: milestone 2 part 1+2 (`crates/media` display-only LOG colour math/3D LUTs & surgical `.xmp` sidecars; `crates/raw` sandboxed LibRaw unpack-only worker + 2D-texture GPU RCD/X-Trans/Monochrome demosaic + CPU parity reference)
   - `b8ca638`: milestone 2 part 3+4 (`crates/video` macOS VideoToolbox/`AVPlayer` zero-copy `CVPixelBuffer`/`IOSurface` -> `wgpu` Metal import, 10-bit PQ/HLG HDR EDR + display-only 3D LOG LUT shader; progressive RAW + video/LOG in `crates/viewer`; `.xmp` sidecar ratings via `WriteGate::write_xmp_sidecar`; `Mirume Rust Preview.app` rebuilt with `turbojpeg` + `libraw` + `mirume-raw-worker`)
   - `7d987d0`: milestone 3 (Swift-era GRDB `v13`..`v22` in-place upgrade with backup/verification/`zz.rust-owned` sentinel, `.mirume-team` shared team journal + sync engine + per-tool edit merge, Sparkle 2 `objc2` runtime updater bridge)
-  - M4 (this commit): `crates/develop` non-destructive GPU/CPU edit engine — guided base + Fast Local Laplacian clarity (Aubry 2014, unit-strength delta cached so clarity drag runs 0 compute passes), two-stage moments cache with mip-level-1 white-balance drag preview & full-resolution release refinement, versioned `EditRecipe` (`ProcessVersion::V1`, Swift-compatible canonical JSON preserving unknown Swift groups), 256² copy-on-write `TileImage`/`TileMask`, local masks (linear, radial, luminance range), workgroup-privatised GPU histogram, `WriteGate`-gated tiled export (JPEG/PNG8/PNG16/TIFF16), GPU/CPU parity `<= 1/255` across all 11 tool suites, full `viewer`/`session`/`ui`/`app`/`cli` integration, `mirume-cli develop-bench`, and rebuilt `Mirume Rust Preview.app`
+  - M4 (`52171a1`): `crates/develop` non-destructive GPU/CPU edit engine — guided base + Fast Local Laplacian clarity (Aubry 2014, unit-strength delta cached so clarity drag runs 0 compute passes), two-stage moments cache with mip-level-1 white-balance drag preview & full-resolution release refinement, versioned `EditRecipe` (`ProcessVersion::V1`, Swift-compatible canonical JSON preserving unknown Swift groups), 256² copy-on-write `TileImage`/`TileMask`, local masks (linear, radial, luminance range), workgroup-privatised GPU histogram, `WriteGate`-gated tiled export (JPEG/PNG8/PNG16/TIFF16), GPU/CPU parity `<= 1/255` across all 11 tool suites, full `viewer`/`session`/`ui`/`app`/`cli` integration, `mirume-cli develop-bench`, and rebuilt `Mirume Rust Preview.app`
+  - M4.5 (this commit): macOS UI/UX parity pass with the Swift app — full sidebar, grid header/filters/badges/timeline, Info|Edit inspector, viewer filmstrip/compare/focus/export/paste sheets, workspace tabs + Grid|Viewer Split (see "macOS UI/UX parity" below)
 
   Commit with the CLAUDE.md form `git add <paths> && git commit -m "…" -- <paths>`.
   Nothing is pushed: the first CI run on GitHub needs a push, which the user
@@ -577,6 +578,62 @@ Run commands are in each spike's README.
   - **Full 101.8 MP tiled apply (30 × 2048² tiles):** **14.79 ms** wall
   - **Memory:** **56.5 MB** process RSS + **~1.15 GB** GPU textures (~1.21 GB total; pass bar `<= 3 GB`)
   - **Parity:** **140 workspace tests** (`--locked`), including `gpu_and_cpu_agree_within_one_255th_across_all_tools` (`<= 1/255` across all 11 tool suites at 320×270 and 1280×960), `tiled_cpu_matches_untiled_cpu_bit_for_bit`, `guided_and_local_laplacian_prevent_halos_unlike_blur`, `gpu_two_stage_moments_and_wb_drag_refinement_cache_behave_correctly`, `gpu_histogram_matches_cpu_histogram`, `tiled_export_enforces_write_gate_and_formats`, and `develop_edits_and_export_leave_all_sources_untouched`; Clippy clean (`-D warnings`) on default and `turbojpeg,libraw`; Windows + Linux full-workspace `cargo check --all-targets --locked` clean; `build/Mirume Rust Preview.app` rebuilt.
+
+## macOS UI/UX parity with the Swift app (2026-12-13, before M5)
+
+The owner asked to finish the macOS app before Windows/Linux: the M0–M4 shell
+was functional but nothing like the Swift app. Decisions (owner, via questions):
+stay on the egui direct shell with custom macOS-grade widgets and vector icons;
+all four pillars in scope.
+
+- **Data (`core`, `db`, `grid`, `session`):** `GridRow`/`Item` carry rejected,
+  colour label, camera make/model, has-edit, has-note, binned and duration via
+  PK-indexed `LEFT JOIN`s (no sort step: `grid_query_walks_the_index`); 14 new
+  `Library` CRUD helpers (albums, tags, snapshots, styles, virtual copies);
+  13 session + 7 window commands (`item.reject/label/bin/note/tag-*`,
+  `album.*`, `develop.snapshot-create`, `develop.style-save`, `copy.create`,
+  `view.toggle-focus/compare/filmstrip`, `tab.new/close/split`,
+  `develop.export-sheet`); `GridModel::visible_tiles` / scroll fraction.
+- **`crates/ui` (new `state`, `icons`, `widgets`, `sidebar`, `grid_ui`,
+  `inspector`, `viewer_ui`; `chrome` is now a thin orchestrator):** 50 vector
+  icons; precision sliders (centre tick, ⌥ fine drag, double-click reset);
+  Swift sidebar (filter, All Media, expandable Sources folder tree, Albums with
+  inline create/delete, Cameras + Unknown, Bin); 34 pt grid header bar
+  (rating/type/label+tag/sort popovers, size slider, count, search) with scope
+  chip row, day headers, `AssetCell` badges/stars/captions hugging the
+  aspect-fit image, culling keys (`0–5`, `6–9`, `X`, `⌫`), context menu and
+  date-timeline scrubber; inspector with floating `Info | Edit` and
+  `Easy | Advanced` pills, multi-selection summary, EXIF, persisted notes and
+  tags, virtual copies, live GPU histogram, 5 Advanced tabs, layers/masks,
+  levels, B&W mixer, snapshots and styles; viewer with resizable left/bottom
+  filmstrip, Before/After split divider, focus mode `⇧F`, surround backgrounds,
+  video transport/mute/LOG HUD, export sheet `⌘⇧E`, selective paste sheet;
+  workspace tab strip. All layouts have responsive tiers (icon-only pills,
+  compact HUD) so narrow Split panes never overlap. 264 EN/DE Fluent IDs.
+- **`crates/viewer`:** single-pass scissor Before/After split compare,
+  surround backgrounds, settled-only GPU histogram into a shared
+  `HistogramSlot` (cached by item/full-res/recipe hash).
+- **`crates/app`:** `layer.rs` adds `ActiveMode::Split` (grid left + viewer
+  right in one `Rgba16Float` pass); new `workspace.rs` (library snapshot with
+  albums/tags/styles, sidebar folder tree, `WorkspaceTab`, scope → filter →
+  sort pipeline, selective recipe paste, XMP rating helper, gated export job);
+  `main.rs` handles every new `Action`: per-window tabs (`⌘T`/`⌘W`/`⌘D`),
+  batch triage on the whole selection (ratings via `.xmp` sidecars through
+  `WriteGate`, invariant 3), notes/tags/albums, virtual-copy edit targets,
+  snapshots/styles, copy + selective paste (`⌘C`/`⌘V` outside text fields),
+  develop undo/redo on `⌘Z`, and background export through a fresh
+  `WriteGate` that protects every library root and allows only the picked
+  folder. Chrome redraws when a viewport relayout or a new GPU histogram lands;
+  a browser at the top stays at the top while scans stream in.
+- **Verified:** **171 workspace tests** (`--locked`), Clippy clean
+  (`-D warnings`) on default and `turbojpeg,libraw`, Windows + Linux
+  full-workspace `cargo check --all-targets --locked` clean,
+  `build/Mirume Rust Preview.app` rebuilt; window-only screenshots of the grid
+  and Split + inspector on synthetic `build/m0-library` checked by eye
+  (synthetic files are random bytes, so tiles show placeholders).
+- **Still open (owner's eye needed):** a side-by-side feel check against the
+  Swift app on real photos; the Edit inspector face and export sheet were
+  unit-rendered but not yet screenshotted in the running app.
 
 ## Next steps, in order
 

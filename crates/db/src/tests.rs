@@ -156,6 +156,10 @@ fn grid_query_walks_the_index() {
             let mut st = c.prepare(
                 "EXPLAIN QUERY PLAN SELECT f.key FROM file f INDEXED BY rust_file_on_grid_order
                  LEFT JOIN file_metadata m ON m.file_key = f.key
+                 LEFT JOIN rating r ON r.file_key = f.key
+                 LEFT JOIN file_edit e ON e.file_key = f.key
+                 LEFT JOIN file_note n ON n.file_key = f.key
+                 LEFT JOIN file_bin b ON b.file_key = f.key
                  WHERE f.missing_since IS NULL ORDER BY f.modification_date, f.filename_lower, f.key",
             )?;
             Ok(st.query_map([], |r| r.get::<_, String>(3))?.collect::<std::result::Result<_, _>>()?)
@@ -510,4 +514,178 @@ fn upgrades_swift_v13_floor_library_additively() {
     // Newly added post-v13 tables work immediately.
     lib.set_note(1, Some("Added after v13 upgrade")).unwrap();
     assert_eq!(lib.note(1).unwrap().as_deref(), Some("Added after v13 upgrade"));
+}
+
+#[test]
+fn enriched_grid_rows_surface_ratings_camera_edits_notes_bin_and_duration() {
+    let lib = Library::open_in_memory().unwrap();
+    let root = lib.add_root("/photos", &volume()).unwrap();
+    let keys = lib
+        .apply_listing(
+            root.key,
+            &root.volume_id,
+            &[file("a.arw", 100, 100.0), file("b.mov", 200, 200.0)],
+            &[],
+        )
+        .unwrap();
+    let (k1, k2) = (keys[0], keys[1]);
+
+    lib.write_metadata(&[
+        (
+            k1,
+            FileMetadata {
+                camera_make: Some("Sony".into()),
+                camera_model: Some("ILCE-7M4".into()),
+                pixel_width: Some(6000),
+                pixel_height: Some(4000),
+                ..Default::default()
+            },
+        ),
+        (
+            k2,
+            FileMetadata {
+                camera_make: Some("Sony".into()),
+                camera_model: Some("FX3".into()),
+                duration_seconds: Some(12.5),
+                ..Default::default()
+            },
+        ),
+    ])
+    .unwrap();
+
+    lib.set_rating(k1, Some(4)).unwrap();
+    lib.set_label(k1, Some("Green")).unwrap();
+    lib.set_file_edit(k1, br#"{"exposure":{"exposure":0.5}}"#, "hash-1").unwrap();
+    lib.set_note(k1, Some("Great light")).unwrap();
+
+    lib.set_rejected(k2, true).unwrap();
+    lib.set_binned(k2, true).unwrap();
+
+    let rows = lib.grid_rows().unwrap();
+    assert_eq!(rows.len(), 2);
+
+    assert_eq!(rows[0].key, k1);
+    assert_eq!(rows[0].rating, Some(4));
+    assert!(!rows[0].is_rejected);
+    assert_eq!(rows[0].label.as_deref(), Some("Green"));
+    assert_eq!(rows[0].camera_make.as_deref(), Some("Sony"));
+    assert_eq!(rows[0].camera_model.as_deref(), Some("ILCE-7M4"));
+    assert!(rows[0].has_edit);
+    assert!(rows[0].has_note);
+    assert!(!rows[0].is_binned);
+    assert_eq!(rows[0].duration_seconds, None);
+
+    assert_eq!(rows[1].key, k2);
+    assert_eq!(rows[1].rating, None);
+    assert!(rows[1].is_rejected);
+    assert_eq!(rows[1].label, None);
+    assert_eq!(rows[1].camera_make.as_deref(), Some("Sony"));
+    assert_eq!(rows[1].camera_model.as_deref(), Some("FX3"));
+    assert!(!rows[1].has_edit);
+    assert!(!rows[1].has_note);
+    assert!(rows[1].is_binned);
+    assert_eq!(rows[1].duration_seconds, Some(12.5));
+}
+
+#[test]
+fn album_crud_and_memberships() {
+    let lib = Library::open_in_memory().unwrap();
+    let root = lib.add_root("/photos", &volume()).unwrap();
+    let keys = lib
+        .apply_listing(root.key, &root.volume_id, &[file("1.jpg", 10, 1.0), file("2.jpg", 20, 2.0)], &[])
+        .unwrap();
+
+    let a1 = lib.create_album("Selects", None).unwrap();
+    let a2 = lib.create_album("Prints", None).unwrap();
+    lib.add_to_album(a1.key, keys[0]).unwrap();
+    lib.add_to_album(a1.key, keys[1]).unwrap();
+    lib.add_to_album(a2.key, keys[1]).unwrap();
+
+    let memberships = lib.all_album_memberships().unwrap();
+    assert_eq!(memberships.get(&a1.key), Some(&vec![keys[0], keys[1]]));
+    assert_eq!(memberships.get(&a2.key), Some(&vec![keys[1]]));
+
+    lib.rename_album(a1.key, "Final Selects").unwrap();
+    let albums = lib.albums().unwrap();
+    assert_eq!(albums.iter().find(|a| a.key == a1.key).unwrap().name, "Final Selects");
+
+    lib.delete_album(a1.key).unwrap();
+    assert_eq!(lib.albums().unwrap().len(), 1);
+    let memberships = lib.all_album_memberships().unwrap();
+    assert!(!memberships.contains_key(&a1.key));
+    assert_eq!(memberships.get(&a2.key), Some(&vec![keys[1]]));
+}
+
+#[test]
+fn tags_queries_aggregate_and_lookup() {
+    let lib = Library::open_in_memory().unwrap();
+    let root = lib.add_root("/photos", &volume()).unwrap();
+    let keys = lib
+        .apply_listing(root.key, &root.volume_id, &[file("1.jpg", 10, 1.0), file("2.jpg", 20, 2.0)], &[])
+        .unwrap();
+
+    lib.set_user_tag(keys[0], "Portrait", true).unwrap();
+    lib.set_user_tag(keys[0], "Night", true).unwrap();
+    lib.set_user_tag(keys[1], "portrait", true).unwrap();
+
+    assert_eq!(lib.all_user_tags().unwrap(), vec![("Night".into(), 1), ("Portrait".into(), 2)]);
+    assert_eq!(lib.file_keys_with_tag("PORTRAIT").unwrap(), vec![keys[0], keys[1]]);
+    assert_eq!(lib.file_keys_with_tag("night").unwrap(), vec![keys[0]]);
+    assert!(lib.file_keys_with_tag("   ").unwrap().is_empty());
+
+    let by_file = lib.all_file_tags().unwrap();
+    assert_eq!(by_file.get(&keys[0]), Some(&vec!["Night".into(), "Portrait".into()]));
+    assert_eq!(by_file.get(&keys[1]), Some(&vec!["Portrait".into()]));
+
+    lib.set_user_tag(keys[0], "Night", false).unwrap();
+    assert_eq!(lib.all_user_tags().unwrap(), vec![("Portrait".into(), 2)]);
+}
+
+#[test]
+fn snapshots_styles_and_virtual_copies_crud() {
+    let lib = Library::open_in_memory().unwrap();
+    let root = lib.add_root("/photos", &volume()).unwrap();
+    let keys = lib
+        .apply_listing(root.key, &root.volume_id, &[file("1.arw", 10, 1.0), file("2.arw", 20, 2.0)], &[])
+        .unwrap();
+    let (k1, k2) = (keys[0], keys[1]);
+
+    // Virtual copies auto-number from 1 per file.
+    let vc1 = lib.create_virtual_copy(k1, Some(br#"{"exposure":{"exposure":0.3}}"#), Some("h1")).unwrap();
+    let vc2 = lib.create_virtual_copy(k1, None, None).unwrap();
+    let vc_other = lib.create_virtual_copy(k2, None, None).unwrap();
+    assert_eq!(vc1.number, 1);
+    assert_eq!(vc2.number, 2);
+    assert_eq!(vc_other.number, 1);
+    assert_eq!(lib.all_virtual_copies().unwrap().len(), 3);
+
+    lib.set_virtual_copy_edit(&vc2.id, Some(br#"{"bw":true}"#), Some("h2")).unwrap();
+    let copies_k1 = lib.virtual_copies(k1).unwrap();
+    assert_eq!(copies_k1[1].edit_recipe_hash.as_deref(), Some("h2"));
+    assert_eq!(copies_k1[1].edit_recipe.as_deref(), Some(&br#"{"bw":true}"#[..]));
+
+    // Edit snapshots (both on master and on a virtual copy).
+    let s1 = lib.create_edit_snapshot(k1, None, "Base", Some(br#"{"schema":1}"#)).unwrap();
+    let s2 = lib.create_edit_snapshot(k1, Some(&vc1.id), "Copy 1 Look", None).unwrap();
+    let snaps = lib.edit_snapshots(k1).unwrap();
+    assert_eq!(snaps.len(), 2);
+    assert_eq!(snaps[0].id, s1.id);
+    assert_eq!(snaps[1].copy_id.as_deref(), Some(vc1.id.as_str()));
+    lib.delete_edit_snapshot(&s2.id).unwrap();
+    assert_eq!(lib.edit_snapshots(k1).unwrap().len(), 1);
+
+    // Edit styles.
+    let st1 = lib.create_edit_style("Warm Film", "style", br#"{"schema":1}"#).unwrap();
+    let st2 = lib.create_edit_style("Crisp BW", "preset", br#"{"schema":1,"bw":true}"#).unwrap();
+    assert!(st2.sort_index > st1.sort_index);
+    assert_eq!(lib.edit_styles().unwrap().len(), 2);
+    lib.delete_edit_style(&st1.id).unwrap();
+    let styles = lib.edit_styles().unwrap();
+    assert_eq!(styles.len(), 1);
+    assert_eq!(styles[0].id, st2.id);
+
+    // Delete virtual copy.
+    lib.delete_virtual_copy(&vc1.id).unwrap();
+    assert_eq!(lib.virtual_copies(k1).unwrap().len(), 1);
+    assert_eq!(lib.all_virtual_copies().unwrap().len(), 2);
 }

@@ -201,6 +201,23 @@ impl GridModel {
         });
     }
 
+    /// The tiles on screen, with their item index and rectangle in viewport
+    /// points (adjusted by the scroll offset along the active scroll axis).
+    pub fn visible_tiles(&self, mut f: impl FnMut(u32, Rect)) {
+        let view = self.layout.viewport_len();
+        let mode = self.mode();
+        let scroll = self.scroll;
+        self.layout.visit(scroll, scroll + view, |p| {
+            if let Placed::Tile { index, rect } = p {
+                let adjusted = match mode {
+                    Mode::Grid => Rect { y: rect.y - scroll, ..rect },
+                    Mode::Strip => Rect { x: rect.x - scroll, ..rect },
+                };
+                f(index, adjusted);
+            }
+        });
+    }
+
     // ---- scrolling (by the user: drops the sticky anchor) ---------------------
 
     pub fn set_scroll(&mut self, scroll: f64) {
@@ -210,6 +227,16 @@ impl GridModel {
             self.dirty = true;
         }
         self.sticky = None;
+    }
+
+    pub fn scroll_fraction(&self) -> f64 {
+        let max = self.layout.max_scroll();
+        if max <= 0.0 { 0.0 } else { (self.scroll / max).clamp(0.0, 1.0) }
+    }
+
+    pub fn set_scroll_fraction(&mut self, frac: f64) {
+        let f = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
+        self.set_scroll(f * self.layout.max_scroll());
     }
 
     pub fn scroll_by(&mut self, delta: f64) {
@@ -587,6 +614,42 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].0, 20_000 - 1);
         assert_eq!(seen[0].1, m.layout().sections()[1].top - 150.0);
+    }
+
+    #[test]
+    fn visible_tiles_and_scroll_fraction() {
+        let mut m = model(&[40]);
+        assert_eq!(m.scroll_fraction(), 0.0);
+        m.set_scroll_fraction(0.5);
+        assert!((m.scroll_fraction() - 0.5).abs() < 1e-9);
+        assert!((m.scroll() - 0.5 * m.max_scroll()).abs() < 1e-9);
+
+        let mut grid_tiles = Vec::new();
+        m.visible_tiles(|index, rect| grid_tiles.push((index, rect)));
+        assert!(!grid_tiles.is_empty());
+        for &(index, rect) in &grid_tiles {
+            let doc = m.layout().item_rect(index);
+            assert!((rect.x - doc.x).abs() < 1e-9);
+            assert!((rect.y - (doc.y - m.scroll())).abs() < 1e-9);
+        }
+
+        // Clamping beyond 0..1 and Strip mode horizontal offset.
+        m.set_scroll_fraction(2.0);
+        assert_eq!(m.scroll(), m.max_scroll());
+        assert_eq!(m.scroll_fraction(), 1.0);
+        m.set_scroll_fraction(-0.5);
+        assert_eq!(m.scroll(), 0.0);
+
+        m.set_mode(Mode::Strip);
+        m.set_scroll_fraction(0.25);
+        let mut strip_tiles = Vec::new();
+        m.visible_tiles(|index, rect| strip_tiles.push((index, rect)));
+        assert!(!strip_tiles.is_empty());
+        for &(index, rect) in &strip_tiles {
+            let doc = m.layout().item_rect(index);
+            assert!((rect.x - (doc.x - m.scroll())).abs() < 1e-9);
+            assert!((rect.y - doc.y).abs() < 1e-9);
+        }
     }
 
     impl GridModel {

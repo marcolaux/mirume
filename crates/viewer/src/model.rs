@@ -14,6 +14,87 @@ use mirume_video::VideoFrameSource;
 pub const MIN_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 16.0;
 
+/// Minimum and maximum split divider position (fraction of viewport width).
+pub const MIN_COMPARE_SPLIT: f32 = 0.05;
+pub const MAX_COMPARE_SPLIT: f32 = 0.95;
+
+/// Before/After comparison mode for the viewer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CompareMode {
+    /// Normal live developed output (or fast direct preview when recipe is neutral).
+    #[default]
+    Off,
+    /// Untouched original preview/RAW without non-destructive edits.
+    Before,
+    /// Vertical split screen: left = untouched Before, right = live After.
+    /// `position` is a fraction of viewport width clamped to `0.05..=0.95`.
+    Split { position: f32 },
+}
+
+impl CompareMode {
+    /// Returns this mode with any split position clamped into `0.05..=0.95`.
+    pub fn clamped(self) -> Self {
+        match self {
+            Self::Split { position } => Self::Split {
+                position: if position.is_finite() {
+                    position.clamp(MIN_COMPARE_SPLIT, MAX_COMPARE_SPLIT)
+                } else {
+                    0.5
+                },
+            },
+            other => other,
+        }
+    }
+}
+
+/// Surround canvas background behind the photograph in linear light.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewerBackground {
+    Black,
+    #[default]
+    Dark,
+    MidGrey,
+    White,
+}
+
+impl ViewerBackground {
+    /// Scene-linear RGBA colour matching this surround preset.
+    pub const fn linear_rgba(self) -> [f32; 4] {
+        match self {
+            Self::Black => [0.0, 0.0, 0.0, 1.0],
+            Self::Dark => [0.008, 0.008, 0.009, 1.0],
+            Self::MidGrey => [0.18, 0.18, 0.18, 1.0],
+            Self::White => [0.85, 0.85, 0.85, 1.0],
+        }
+    }
+}
+
+/// Shared single-slot handoff of the latest settled GPU histogram from the
+/// render thread to the UI thread.
+#[derive(Clone, Default)]
+pub struct HistogramSlot(Arc<Mutex<Option<Arc<mirume_develop::Histogram>>>>);
+
+impl std::fmt::Debug for HistogramSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let populated = self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        f.debug_struct("HistogramSlot").field("populated", &populated).finish()
+    }
+}
+
+impl HistogramSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, hist: impl Into<Option<Arc<mirume_develop::Histogram>>>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = hist.into();
+    }
+
+    pub fn latest(&self) -> Option<Arc<mirume_develop::Histogram>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 /// One item the viewer can display.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewerItem {
@@ -85,6 +166,12 @@ pub struct ViewerView {
     pub recipe: EditRecipe,
     /// True while dragging white balance (uses mip-level-1 moments preview).
     pub wb_dragging: bool,
+    /// Before/After comparison display mode.
+    pub compare: CompareMode,
+    /// Surround canvas background behind the image.
+    pub background: ViewerBackground,
+    /// True when the UI wants the settled GPU histogram computed (e.g. Edit inspector visible).
+    pub want_histogram: bool,
     pub serial: u64,
 }
 
@@ -136,6 +223,9 @@ pub struct ViewerModel {
     log_profile: Option<LogProfile>,
     recipe: EditRecipe,
     wb_dragging: bool,
+    compare: CompareMode,
+    background: ViewerBackground,
+    want_histogram: bool,
     serial: u64,
     dirty: bool,
     slot: ViewSlot,
@@ -158,6 +248,9 @@ impl ViewerModel {
             log_profile: None,
             recipe: EditRecipe::default(),
             wb_dragging: false,
+            compare: CompareMode::Off,
+            background: ViewerBackground::Dark,
+            want_histogram: false,
             serial: 0,
             dirty: true,
             slot: ViewSlot::new(),
@@ -198,6 +291,52 @@ impl ViewerModel {
 
     pub fn recipe(&self) -> &EditRecipe {
         &self.recipe
+    }
+
+    pub fn compare(&self) -> CompareMode {
+        self.compare
+    }
+
+    /// Sets the Before/After comparison mode (clamps split positions to `0.05..=0.95`).
+    pub fn set_compare(&mut self, mode: CompareMode) {
+        let clamped = mode.clamped();
+        if self.compare != clamped {
+            self.compare = clamped;
+            self.dirty = true;
+        }
+    }
+
+    /// Toggles Before/After compare (`Off` -> `Before`, any active compare -> `Off`).
+    pub fn toggle_compare(&mut self) {
+        self.compare = match self.compare {
+            CompareMode::Off => CompareMode::Before,
+            CompareMode::Before | CompareMode::Split { .. } => CompareMode::Off,
+        };
+        self.dirty = true;
+    }
+
+    pub fn background(&self) -> ViewerBackground {
+        self.background
+    }
+
+    /// Sets the surround canvas background behind the image.
+    pub fn set_background(&mut self, background: ViewerBackground) {
+        if self.background != background {
+            self.background = background;
+            self.dirty = true;
+        }
+    }
+
+    pub fn want_histogram(&self) -> bool {
+        self.want_histogram
+    }
+
+    /// Enables or disables live settled GPU histogram computation (e.g. Inspector Edit face visible).
+    pub fn set_want_histogram(&mut self, want: bool) {
+        if self.want_histogram != want {
+            self.want_histogram = want;
+            self.dirty = true;
+        }
     }
 
     /// Sets the active non-destructive develop recipe and drag state.
@@ -344,6 +483,9 @@ impl ViewerModel {
             log_profile: self.log_profile,
             recipe: self.recipe.clone(),
             wb_dragging: self.wb_dragging,
+            compare: self.compare,
+            background: self.background,
+            want_histogram: self.want_histogram,
             serial: self.serial,
         }));
         true
@@ -420,5 +562,52 @@ mod tests {
         let v = m.view_slot().latest().unwrap();
         assert_eq!(v.direction, -1);
         assert_eq!(v.current_item().unwrap().id, 1);
+    }
+
+    #[test]
+    fn compare_background_and_histogram_slot() {
+        let mut m = ViewerModel::new();
+        assert_eq!(m.compare(), CompareMode::Off);
+        assert_eq!(m.background(), ViewerBackground::Dark);
+        assert!(!m.want_histogram());
+
+        m.toggle_compare();
+        assert_eq!(m.compare(), CompareMode::Before);
+        m.toggle_compare();
+        assert_eq!(m.compare(), CompareMode::Off);
+
+        m.set_compare(CompareMode::Split { position: 0.01 });
+        assert_eq!(m.compare(), CompareMode::Split { position: MIN_COMPARE_SPLIT });
+        m.set_compare(CompareMode::Split { position: 0.99 });
+        assert_eq!(m.compare(), CompareMode::Split { position: MAX_COMPARE_SPLIT });
+        m.set_compare(CompareMode::Split { position: f32::NAN });
+        assert_eq!(m.compare(), CompareMode::Split { position: 0.5 });
+
+        m.toggle_compare();
+        assert_eq!(m.compare(), CompareMode::Off);
+
+        m.set_background(ViewerBackground::MidGrey);
+        assert_eq!(m.background().linear_rgba(), [0.18, 0.18, 0.18, 1.0]);
+        assert_eq!(ViewerBackground::Black.linear_rgba(), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(ViewerBackground::Dark.linear_rgba(), [0.008, 0.008, 0.009, 1.0]);
+        assert_eq!(ViewerBackground::White.linear_rgba(), [0.85, 0.85, 0.85, 1.0]);
+
+        m.set_want_histogram(true);
+        assert!(m.want_histogram());
+        assert!(m.publish());
+        let v = m.view_slot().latest().unwrap();
+        assert_eq!(v.background, ViewerBackground::MidGrey);
+        assert_eq!(v.compare, CompareMode::Off);
+        assert!(v.want_histogram);
+
+        let slot = HistogramSlot::new();
+        assert!(slot.latest().is_none());
+        let h = Arc::new(mirume_develop::Histogram::default());
+        slot.set(Arc::clone(&h));
+        assert!(Arc::ptr_eq(&slot.latest().unwrap(), &h));
+        slot.set(None);
+        assert!(slot.latest().is_none());
+        slot.set(Some(Arc::clone(&h)));
+        assert!(Arc::ptr_eq(&slot.latest().unwrap(), &h));
     }
 }

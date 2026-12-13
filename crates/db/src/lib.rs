@@ -640,6 +640,35 @@ impl Library {
         })
     }
 
+    pub fn delete_album(&self, album_key: i64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM album_member WHERE album_key = ?1", [album_key])?;
+            tx.execute("DELETE FROM album WHERE key = ?1", [album_key])?;
+            Ok(())
+        })
+    }
+
+    pub fn rename_album(&self, album_key: i64, name: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE album SET name = ?2 WHERE key = ?1", params![album_key, name])?;
+            Ok(())
+        })
+    }
+
+    pub fn all_album_memberships(&self) -> Result<HashMap<i64, Vec<i64>>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT album_key, file_key FROM album_member ORDER BY album_key, file_key")?;
+            let mut out: HashMap<i64, Vec<i64>> = HashMap::new();
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let album_key: i64 = r.get(0)?;
+                let file_key: i64 = r.get(1)?;
+                out.entry(album_key).or_default().push(file_key);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn smart_albums(&self) -> Result<Vec<SmartAlbumRecord>> {
         self.read(|c| {
             let mut st = c.prepare_cached(
@@ -708,28 +737,79 @@ impl Library {
                         log_override, log_profile, edit_recipe, edit_recipe_hash, edit_updated_at, binned_at
                  FROM virtual_copy WHERE file_key = ?1 ORDER BY number",
             )?;
-            let rows = st
-                .query_map([file_key], |r| {
-                    let stars: Option<i64> = r.get(4)?;
-                    Ok(VirtualCopyRecord {
-                        id: r.get(0)?,
-                        file_key: r.get(1)?,
-                        number: r.get(2)?,
-                        created_at: r.get(3)?,
-                        stars: stars.and_then(|v| (0..=5).contains(&v).then_some(v as u8)),
-                        is_rejected: r.get(5)?,
-                        label: r.get(6)?,
-                        note: r.get(7)?,
-                        log_override: r.get(8)?,
-                        log_profile: r.get(9)?,
-                        edit_recipe: r.get(10)?,
-                        edit_recipe_hash: r.get(11)?,
-                        edit_updated_at: r.get(12)?,
-                        binned_at: r.get(13)?,
-                    })
-                })?
-                .collect::<std::result::Result<_, _>>()?;
+            let rows = st.query_map([file_key], virtual_copy_from_row)?.collect::<std::result::Result<_, _>>()?;
             Ok(rows)
+        })
+    }
+
+    pub fn all_virtual_copies(&self) -> Result<Vec<VirtualCopyRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, file_key, number, created_at, stars, is_rejected, label, note,
+                        log_override, log_profile, edit_recipe, edit_recipe_hash, edit_updated_at, binned_at
+                 FROM virtual_copy ORDER BY file_key, number",
+            )?;
+            let rows = st.query_map([], virtual_copy_from_row)?.collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn create_virtual_copy(
+        &self,
+        file_key: i64,
+        recipe: Option<&[u8]>,
+        recipe_hash: Option<&str>,
+    ) -> Result<VirtualCopyRecord> {
+        let id = new_id();
+        let created_at = now();
+        let edit_updated_at = recipe.map(|_| created_at);
+        self.write(|tx| {
+            let number: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM virtual_copy WHERE file_key = ?1",
+                [file_key],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO virtual_copy (id, file_key, number, created_at, edit_recipe, edit_recipe_hash, edit_updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, file_key, number, created_at, recipe, recipe_hash, edit_updated_at],
+            )?;
+            Ok(VirtualCopyRecord {
+                id,
+                file_key,
+                number,
+                created_at,
+                stars: None,
+                is_rejected: false,
+                label: None,
+                note: None,
+                log_override: false,
+                log_profile: None,
+                edit_recipe: recipe.map(<[u8]>::to_vec),
+                edit_recipe_hash: recipe_hash.map(str::to_owned),
+                edit_updated_at,
+                binned_at: None,
+            })
+        })
+    }
+
+    pub fn delete_virtual_copy(&self, id: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM virtual_copy WHERE id = ?1", [id])?;
+            Ok(())
+        })
+    }
+
+    pub fn set_virtual_copy_edit(&self, id: &str, recipe: Option<&[u8]>, recipe_hash: Option<&str>) -> Result<()> {
+        self.write(|tx| {
+            let edit_updated_at = recipe.map(|_| now());
+            tx.execute(
+                "UPDATE virtual_copy
+                 SET edit_recipe = ?2, edit_recipe_hash = ?3, edit_updated_at = ?4
+                 WHERE id = ?1",
+                params![id, recipe, recipe_hash, edit_updated_at],
+            )?;
+            Ok(())
         })
     }
 
@@ -755,6 +835,39 @@ impl Library {
         })
     }
 
+    pub fn create_edit_snapshot(
+        &self,
+        file_key: i64,
+        copy_id: Option<&str>,
+        name: &str,
+        recipe: Option<&[u8]>,
+    ) -> Result<EditSnapshotRecord> {
+        let id = new_id();
+        let created_at = now();
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO edit_snapshot (id, file_key, copy_id, name, recipe, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, file_key, copy_id, name, recipe, created_at],
+            )?;
+            Ok(EditSnapshotRecord {
+                id,
+                file_key,
+                copy_id: copy_id.map(str::to_owned),
+                name: name.to_owned(),
+                recipe: recipe.map(<[u8]>::to_vec),
+                created_at,
+            })
+        })
+    }
+
+    pub fn delete_edit_snapshot(&self, id: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM edit_snapshot WHERE id = ?1", [id])?;
+            Ok(())
+        })
+    }
+
     pub fn edit_styles(&self) -> Result<Vec<EditStyleRecord>> {
         self.read(|c| {
             let mut st = c.prepare_cached(
@@ -773,6 +886,35 @@ impl Library {
                 })?
                 .collect::<std::result::Result<_, _>>()?;
             Ok(rows)
+        })
+    }
+
+    pub fn create_edit_style(&self, name: &str, kind: &str, recipe: &[u8]) -> Result<EditStyleRecord> {
+        let id = new_id();
+        let created_at = now();
+        self.write(|tx| {
+            let sort_index: i64 =
+                tx.query_row("SELECT COALESCE(MAX(sort_index) + 1, 0) FROM edit_style", [], |r| r.get(0))?;
+            tx.execute(
+                "INSERT INTO edit_style (id, name, kind, recipe, sort_index, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, name, kind, recipe, sort_index, created_at],
+            )?;
+            Ok(EditStyleRecord {
+                id,
+                name: name.to_owned(),
+                kind: kind.to_owned(),
+                recipe: recipe.to_vec(),
+                sort_index,
+                created_at,
+            })
+        })
+    }
+
+    pub fn delete_edit_style(&self, id: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM edit_style WHERE id = ?1", [id])?;
+            Ok(())
         })
     }
 
@@ -810,6 +952,60 @@ impl Library {
             )?;
             let rows = st.query_map([file_key], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
             Ok(rows)
+        })
+    }
+
+    pub fn all_user_tags(&self) -> Result<Vec<(String, i64)>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT t.name, COUNT(ft.file_key)
+                 FROM tag t
+                 JOIN file_tag ft ON ft.tag_key = t.key AND ft.source = 1
+                 GROUP BY t.key, t.name
+                 ORDER BY t.name COLLATE NOCASE",
+            )?;
+            let rows = st
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn file_keys_with_tag(&self, tag_name: &str) -> Result<Vec<i64>> {
+        let key = tag_name.trim().to_lowercase();
+        if key.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT ft.file_key
+                 FROM file_tag ft
+                 JOIN tag t ON t.key = ft.tag_key
+                 WHERE t.name_key = ?1 AND ft.source = 1
+                 ORDER BY ft.file_key",
+            )?;
+            let rows = st.query_map([&key], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn all_file_tags(&self) -> Result<HashMap<i64, Vec<String>>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT ft.file_key, t.name
+                 FROM file_tag ft
+                 JOIN tag t ON t.key = ft.tag_key
+                 WHERE ft.source = 1
+                 ORDER BY ft.file_key, t.name COLLATE NOCASE",
+            )?;
+            let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let file_key: i64 = r.get(0)?;
+                let name: String = r.get(1)?;
+                out.entry(file_key).or_default().push(name);
+            }
+            Ok(out)
         })
     }
 
@@ -906,10 +1102,20 @@ impl Library {
             let mut st = c.prepare_cached(
                 "SELECT f.key, f.root_key, f.relative_path, f.kind, f.size, f.modification_date,
                         m.capture_date, m.pixel_width, m.pixel_height, m.orientation,
-                        COALESCE(r.stars, m.external_rating)
+                        COALESCE(r.stars, m.external_rating),
+                        COALESCE(r.is_rejected, 0),
+                        COALESCE(r.label, m.external_label),
+                        m.camera_make, m.camera_model,
+                        (e.file_key IS NOT NULL),
+                        (n.file_key IS NOT NULL),
+                        (b.file_key IS NOT NULL),
+                        m.duration_seconds
                  FROM file f INDEXED BY rust_file_on_grid_order
                  LEFT JOIN file_metadata m ON m.file_key = f.key
                  LEFT JOIN rating r ON r.file_key = f.key
+                 LEFT JOIN file_edit e ON e.file_key = f.key
+                 LEFT JOIN file_note n ON n.file_key = f.key
+                 LEFT JOIN file_bin b ON b.file_key = f.key
                  WHERE f.missing_since IS NULL
                  ORDER BY f.modification_date, f.filename_lower, f.key",
             )?;
@@ -929,6 +1135,14 @@ impl Library {
                         pixel_height: r.get(8)?,
                         orientation: r.get(9)?,
                         rating: rating.and_then(|v| (1..=5).contains(&v).then_some(v as u8)),
+                        is_rejected: r.get(11)?,
+                        label: r.get(12)?,
+                        camera_make: r.get(13)?,
+                        camera_model: r.get(14)?,
+                        has_edit: r.get(15)?,
+                        has_note: r.get(16)?,
+                        is_binned: r.get(17)?,
+                        duration_seconds: r.get(18)?,
                     })
                 })?
                 .collect::<std::result::Result<_, _>>()?;
@@ -1033,6 +1247,26 @@ fn root_by_path(c: &Connection, path: &str) -> rusqlite::Result<Option<Root>> {
         .optional()
 }
 
+fn virtual_copy_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VirtualCopyRecord> {
+    let stars: Option<i64> = r.get(4)?;
+    Ok(VirtualCopyRecord {
+        id: r.get(0)?,
+        file_key: r.get(1)?,
+        number: r.get(2)?,
+        created_at: r.get(3)?,
+        stars: stars.and_then(|v| (0..=5).contains(&v).then_some(v as u8)),
+        is_rejected: r.get(5)?,
+        label: r.get(6)?,
+        note: r.get(7)?,
+        log_override: r.get(8)?,
+        log_profile: r.get(9)?,
+        edit_recipe: r.get(10)?,
+        edit_recipe_hash: r.get(11)?,
+        edit_updated_at: r.get(12)?,
+        binned_at: r.get(13)?,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Known {
     pub key: i64,
@@ -1056,6 +1290,14 @@ pub struct GridRow {
     pub pixel_height: Option<u32>,
     pub orientation: Option<u16>,
     pub rating: Option<u8>,
+    pub is_rejected: bool,
+    pub label: Option<String>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub has_edit: bool,
+    pub has_note: bool,
+    pub is_binned: bool,
+    pub duration_seconds: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

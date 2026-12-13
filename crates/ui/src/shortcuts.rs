@@ -1,7 +1,8 @@
 //! Keyboard shortcuts egui sees. On macOS the menu bar owns every shortcut
-//! with a modifier (AppKit key equivalents), so only bare keys arrive here;
-//! elsewhere this handles the catalogue's modified shortcuts too. Bare keys
-//! never fire while a text field has focus.
+//! with a command/control/alt modifier (AppKit key equivalents), so bare keys
+//! and Shift-only keys (like `⇧F`) arrive here; elsewhere this handles the
+//! catalogue's modified shortcuts too. Bare keys, Shift-only keys, and the
+//! session/window tab/export shortcuts never fire while a text field has focus.
 
 use mirume_core::{CommandId, Key, catalog};
 
@@ -31,8 +32,19 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
     ctx.input_mut(|input| {
         for spec in catalog::ALL {
             let Some(s) = spec.shortcut else { continue };
-            let bare = !(s.primary || s.ctrl || s.alt || s.shift);
-            if (bare && typing) || (!bare && menus_own_modified) {
+            // Mirrors `menu::accelerator`: AppKit only registers shortcuts that
+            // include Cmd, Ctrl, or Alt so bare and Shift-only shortcuts (such
+            // as `⇧F`) never steal text input.
+            let menu_owned = s.primary || s.ctrl || s.alt;
+            let suppress_while_typing = !menu_owned
+                || matches!(
+                    spec.id,
+                    catalog::VIEW_TOGGLE_FOCUS
+                        | catalog::TAB_NEW
+                        | catalog::TAB_SPLIT
+                        | catalog::DEVELOP_EXPORT_SHEET
+                );
+            if (suppress_while_typing && typing) || (menu_owned && menus_own_modified) {
                 continue;
             }
             // In Browse mode, `grid_overlay` handles 2D arrow/Home/End navigation
@@ -56,4 +68,89 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(ctx: &egui::Context, key: egui::Key, modifiers: egui::Modifiers, menus_own_modified: bool, viewing: bool) -> Vec<CommandId> {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        let mut got = Vec::new();
+        let mut full = ctx.run_ui(raw, |ui| {
+            got = collect(ui.ctx(), menus_own_modified, viewing);
+        });
+        full.textures_delta.clear();
+        got
+    }
+
+    #[test]
+    fn collects_focus_tab_split_and_export_shortcuts() {
+        let ctx = egui::Context::default();
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let cmd = egui::Modifiers { command: true, ..Default::default() };
+        let cmd_shift = egui::Modifiers { command: true, shift: true, ..Default::default() };
+
+        // Shift-only Focus shortcut fires on macOS (menu bar does not own Shift-only keys).
+        assert_eq!(press(&ctx, egui::Key::F, shift, true, false), vec![catalog::VIEW_TOGGLE_FOCUS]);
+        assert_eq!(press(&ctx, egui::Key::F, shift, false, false), vec![catalog::VIEW_TOGGLE_FOCUS]);
+
+        // Cmd shortcuts fire when menus do not own modified shortcuts.
+        assert_eq!(press(&ctx, egui::Key::T, cmd, false, false), vec![catalog::TAB_NEW]);
+        assert_eq!(press(&ctx, egui::Key::D, cmd, false, false), vec![catalog::TAB_SPLIT]);
+        assert_eq!(press(&ctx, egui::Key::E, cmd_shift, false, false), vec![catalog::DEVELOP_EXPORT_SHEET]);
+
+        // When macOS menu bar owns modified shortcuts, egui does not double-fire them.
+        assert!(press(&ctx, egui::Key::T, cmd, true, false).is_empty());
+        assert!(press(&ctx, egui::Key::D, cmd, true, false).is_empty());
+        assert!(press(&ctx, egui::Key::E, cmd_shift, true, false).is_empty());
+    }
+
+    #[test]
+    fn suppresses_shortcuts_while_text_field_has_focus() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        // Focus a TextEdit on frame 1 so `egui_wants_keyboard_input()` is true.
+        let mut init = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let resp = ui.text_edit_singleline(&mut text);
+                resp.request_focus();
+            });
+        });
+        init.textures_delta.clear();
+
+        let cases = [
+            (egui::Key::F, egui::Modifiers { shift: true, ..Default::default() }),
+            (egui::Key::T, egui::Modifiers { command: true, ..Default::default() }),
+            (egui::Key::D, egui::Modifiers { command: true, ..Default::default() }),
+            (egui::Key::E, egui::Modifiers { command: true, shift: true, ..Default::default() }),
+        ];
+        for (key, modifiers) in cases {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let mut got = Vec::new();
+            let mut full = ctx.run_ui(raw, |ui| {
+                got = collect(ui.ctx(), false, false);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = ui.text_edit_singleline(&mut text);
+                    resp.request_focus();
+                });
+            });
+            full.textures_delta.clear();
+            assert!(got.is_empty(), "expected {key:?} with {modifiers:?} to be suppressed while typing, got {got:?}");
+        }
+    }
 }
