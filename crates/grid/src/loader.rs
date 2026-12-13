@@ -31,6 +31,8 @@ pub struct Request {
     pub class: Class,
     /// Higher is more urgent: 3 on screen, 2 ahead, 1 behind.
     pub priority: u8,
+    /// True when loading the untouched original embedded thumbnail (`\` toggle).
+    pub original: bool,
 }
 
 #[derive(Default)]
@@ -84,10 +86,12 @@ impl LoaderStats {
 
 struct Want {
     queue: VecDeque<Request>,
-    in_flight: HashSet<i64>,
+    in_flight: HashSet<(i64, bool)>,
     /// Ids that have no thumbnail or failed to decode: not asked for again
     /// until the item list changes, so a hole never keeps the grid busy.
-    failed: HashSet<i64>,
+    failed: HashSet<(i64, bool)>,
+    /// In-flight keys invalidated mid-decode; their stale pixels are dropped.
+    stale_in_flight: HashSet<(i64, bool)>,
 }
 
 struct Shared {
@@ -127,7 +131,12 @@ impl Loader {
         target: UploadTarget,
     ) -> Result<Loader, SourceError> {
         let shared = Arc::new(Shared {
-            want: Mutex::new(Want { queue: VecDeque::new(), in_flight: HashSet::new(), failed: HashSet::new() }),
+            want: Mutex::new(Want {
+                queue: VecDeque::new(),
+                in_flight: HashSet::new(),
+                failed: HashSet::new(),
+                stale_in_flight: HashSet::new(),
+            }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
             counters: Counters::default(),
@@ -154,7 +163,8 @@ impl Loader {
         let mut want = lock(&self.shared.want);
         want.queue.clear();
         for r in wanted {
-            if !want.in_flight.contains(&r.id) && !want.failed.contains(&r.id) {
+            let key = (r.id, r.original);
+            if !want.in_flight.contains(&key) && !want.failed.contains(&key) {
                 want.queue.push_back(*r);
             }
         }
@@ -165,14 +175,35 @@ impl Loader {
         }
     }
 
-    /// Whether `id` has no thumbnail (so a placeholder there is final).
-    pub fn is_failed(&self, id: i64) -> bool {
-        lock(&self.shared.want).failed.contains(&id)
+    /// Whether `(id, original)` has no thumbnail (so a placeholder there is final).
+    pub fn is_failed(&self, id: i64, original: bool) -> bool {
+        lock(&self.shared.want).failed.contains(&(id, original))
     }
 
     /// Forgets failures (after a new item list: thumbnails may exist now).
     pub fn clear_failed(&self) {
         lock(&self.shared.want).failed.clear();
+    }
+
+    /// Invalidates queued, failed, and in-flight requests for `ids` and bumps
+    /// `settled` so the renderer knows to draw another frame and reload them.
+    pub fn invalidate_ids(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut want = lock(&self.shared.want);
+        for &id in ids {
+            for orig in [false, true] {
+                let key = (id, orig);
+                want.failed.remove(&key);
+                if want.in_flight.contains(&key) {
+                    want.stale_in_flight.insert(key);
+                }
+            }
+        }
+        want.queue.retain(|r| !ids.contains(&r.id));
+        drop(want);
+        self.shared.settled.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Whether anything is queued or being worked on.
@@ -233,7 +264,7 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
                     return;
                 }
                 if let Some(r) = want.queue.pop_front() {
-                    want.in_flight.insert(r.id);
+                    want.in_flight.insert((r.id, r.original));
                     break r;
                 }
                 want = shared.ready.wait(want).unwrap_or_else(|e| e.into_inner());
@@ -241,8 +272,13 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
         };
 
         let edge = CLASS_PX[request.class as usize];
+        let key = (request.id, request.original);
         let t0 = Instant::now();
-        let found = reader.read(request.id, &mut jpeg);
+        let found = if request.original {
+            reader.read_original(request.id, &mut jpeg)
+        } else {
+            reader.read(request.id, &mut jpeg)
+        };
         let t1 = Instant::now();
         c.read_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
         let pixels = match found {
@@ -256,13 +292,22 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
             }
             Err(_) => None,
         };
+        let stale = {
+            let mut want = lock(&shared.want);
+            want.stale_in_flight.remove(&key)
+        };
+        if stale {
+            lock(&shared.want).in_flight.remove(&key);
+            shared.settled.fetch_add(1, Ordering::AcqRel);
+            continue;
+        }
         let Some((width, height, rgba)) = pixels else {
             if !matches!(found, Ok(false)) {
                 c.errors.fetch_add(1, Ordering::Relaxed);
             }
             let mut want = lock(&shared.want);
-            want.in_flight.remove(&request.id);
-            want.failed.insert(request.id);
+            want.in_flight.remove(&key);
+            want.failed.insert(key);
             drop(want);
             shared.settled.fetch_add(1, Ordering::AcqRel);
             continue;
@@ -277,7 +322,10 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
                 None
             } else {
                 let generation = cache.pool.generation;
-                cache.pool.claim(request.id, request.class, stamp).map(|cell| (cell, cache.texture.clone(), generation))
+                cache
+                    .pool
+                    .claim_variant(request.id, request.class, request.original, stamp)
+                    .map(|cell| (cell, cache.texture.clone(), generation))
             }
         };
         match claimed {
@@ -285,7 +333,16 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
                 let r = cache::Resident { cell, w: 0, h: 0, ready: false };
                 cache::write(&target.queue, &texture, r.page(), r.origin(request.class), width, height, &rgba);
                 let stamp = target.clock.load(Ordering::Acquire) * 4 + request.priority as u64;
-                lock(&target.cache).pool.finish(request.id, request.class, cell, width, height, generation, stamp);
+                lock(&target.cache).pool.finish_variant(
+                    request.id,
+                    request.class,
+                    request.original,
+                    cell,
+                    width,
+                    height,
+                    generation,
+                    stamp,
+                );
                 c.uploaded.fetch_add(1, Ordering::AcqRel);
                 shared.settled.fetch_add(1, Ordering::AcqRel);
             }
@@ -294,7 +351,7 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
             }
         }
         c.upload_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        lock(&shared.want).in_flight.remove(&request.id);
+        lock(&shared.want).in_flight.remove(&key);
     }
 }
 

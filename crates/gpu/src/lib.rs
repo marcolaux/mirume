@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 pub use wgpu;
 
+pub use liquid_glass::{GlassPrimitive, GlassShape, LiquidGlassConfig, LiquidGlassPass};
 pub use stats::FrameStats;
 
 /// The format the chrome texture must have.
@@ -204,6 +205,8 @@ struct State {
     messages: Vec<LayerMessage>,
     /// Minimum time between presents (a frame-rate cap); zero for none.
     min_interval: Duration,
+    glass_config: LiquidGlassConfig,
+    glass_primitives: Vec<GlassPrimitive>,
 }
 
 struct Shared {
@@ -272,6 +275,13 @@ impl WindowRenderer {
         }
         config.present_mode = options.present_mode;
         config.desired_maximum_frame_latency = 2;
+        if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+            config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+        } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+            config.alpha_mode = wgpu::CompositeAlphaMode::PostMultiplied;
+        } else if let Some(&first) = caps.alpha_modes.first() {
+            config.alpha_mode = first;
+        }
         configure(&gpu, &surface, &config);
         let format = config.format;
         let layer = make_layer(&gpu, format, extended);
@@ -292,6 +302,8 @@ impl WindowRenderer {
                 dirty: true,
                 messages: Vec::new(),
                 min_interval: Duration::ZERO,
+                glass_config: LiquidGlassConfig::default(),
+                glass_primitives: Vec::new(),
             }),
             wake: Condvar::new(),
             presented: Condvar::new(),
@@ -353,6 +365,19 @@ impl WindowRenderer {
         drop(st);
         self.shared.wake.notify_one();
         ticket
+    }
+
+    /// Sets the per-window Liquid Glass configuration and floating glass
+    /// primitive instances, applied atomically on the next frame.
+    pub fn set_liquid_glass(&self, config: LiquidGlassConfig, primitives: Vec<GlassPrimitive>) {
+        let mut st = lock(&self.shared.state);
+        if st.glass_config != config || st.glass_primitives != primitives {
+            st.glass_config = config;
+            st.glass_primitives = primitives;
+            st.dirty = true;
+            drop(st);
+            self.shared.wake.notify_one();
+        }
     }
 
     /// Asks for one frame without changing anything.
@@ -465,6 +490,7 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
     let epoch = Instant::now();
     let gpu = shared.gpu.clone();
     let compose = compose::Compose::new(&gpu.device, shared.format);
+    let mut glass = LiquidGlassPass::new(&gpu.device, shared.format);
     let mut chrome_bind: Option<(Arc<wgpu::TextureView>, wgpu::BindGroup)> = None;
     // Diagnostics: draw the photo without the chrome pass, to measure its cost.
     let skip_chrome = std::env::var_os("MIRUME_DIAG_NO_CHROME_PASS").is_some();
@@ -473,7 +499,7 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
 
     loop {
         // Wait for work: a change from the main thread, or a moving layer.
-        let (size_dirty, size, chrome, content, ticket, min_interval) = {
+        let (size_dirty, size, chrome, content, ticket, min_interval, glass_config, glass_primitives) = {
             let mut st = lock(&shared.state);
             loop {
                 if !st.running {
@@ -497,7 +523,16 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
             }
             st.dirty = false;
             let size_dirty = std::mem::take(&mut st.size_dirty);
-            (size_dirty, st.size, st.chrome.clone(), st.content, st.ticket, st.min_interval)
+            (
+                size_dirty,
+                st.size,
+                st.chrome.clone(),
+                st.content,
+                st.ticket,
+                st.min_interval,
+                st.glass_config,
+                st.glass_primitives.clone(),
+            )
         };
 
         // A frame-rate cap: wait out the rest of the interval (a few hundred
@@ -548,12 +583,52 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
 
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let viewport = content.clamp(config.width, config.height);
-        let info = FrameInfo { gpu: &gpu, format: shared.format, extended: shared.extended, viewport, time: epoch.elapsed() };
+        let has_glass = !glass_primitives.is_empty();
+        let use_glass_blur = has_glass && glass_config.active();
+        let info = FrameInfo {
+            gpu: &gpu,
+            format: shared.format,
+            extended: shared.extended,
+            viewport,
+            time: epoch.elapsed(),
+        };
         if !viewport.is_empty() {
             layer.prepare(&info);
         }
+        if has_glass {
+            glass.prepare(&gpu.device, &gpu.queue, (config.width, config.height), glass_config, &glass_primitives);
+        }
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        {
+        if use_glass_blur {
+            // 1. Render content layer into offscreen Rgba16Float scene texture.
+            if let Some(scene_view) = glass.scene_view() {
+                let mut scene_pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: scene_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                if !viewport.is_empty() {
+                    scene_pass.set_viewport(viewport.x, viewport.y, viewport.w, viewport.h, 0.0, 1.0);
+                    scene_pass.set_scissor_rect(
+                        viewport.x as u32,
+                        viewport.y as u32,
+                        viewport.w as u32,
+                        viewport.h as u32,
+                    );
+                    layer.draw(&mut scene_pass);
+                }
+            }
+            // 2. Build 3-mip Dual-Kawase blur pyramid.
+            glass.encode_blur(&mut enc);
+            // 3. Blit scene -> composite Liquid Glass -> composite egui chrome.
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -561,7 +636,27 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.008, g: 0.008, b: 0.009, a: 1.0 }),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            glass.draw_scene_blit(&mut pass);
+            glass.draw_primitives(&mut pass);
+            if let Some((_, bind)) = chrome_bind.as_ref().filter(|_| !skip_chrome) {
+                compose.draw(&mut pass, bind);
+            }
+        } else {
+            // Fast path (no glass primitives) or Reduce Transparency (solid pills, zero blur cost).
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("frame"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -573,6 +668,9 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
                 layer.draw(&mut pass);
                 pass.set_viewport(0.0, 0.0, config.width as f32, config.height as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, config.width, config.height);
+            }
+            if has_glass {
+                glass.draw_primitives(&mut pass);
             }
             if let Some((_, bind)) = chrome_bind.as_ref().filter(|_| !skip_chrome) {
                 compose.draw(&mut pass, bind);
@@ -600,7 +698,11 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
 mod tests {
     #[test]
     fn shaders_validate() {
-        for (name, src) in [("test_pattern", include_str!("test_pattern.wgsl")), ("compose", super::compose::WGSL)] {
+        for (name, src) in [
+            ("test_pattern", include_str!("test_pattern.wgsl")),
+            ("compose", super::compose::WGSL),
+            ("liquid_glass", super::liquid_glass::WGSL),
+        ] {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(&module)

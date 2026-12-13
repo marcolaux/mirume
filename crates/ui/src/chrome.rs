@@ -7,26 +7,39 @@
 //! The chrome never mutates library state directly: it returns [`Action`]s
 //! routed through `App` and the command registry (Design Rule 1).
 
+use std::time::Duration;
+
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Modifiers, Order, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use mirume_core::{CommandId, catalog};
 
+use crate::dialogs;
 use crate::grid_ui;
-use crate::i18n::Language;
 use crate::icons::{self, Icon};
 use crate::inspector;
 use crate::sidebar;
 use crate::theme::{Palette, semibold};
 use crate::viewer_ui;
 use crate::widgets;
+use crate::workspace_ui;
 
 pub use crate::state::*;
 
 pub const TOOLBAR_HEIGHT: f32 = grid_ui::GRID_HEADER_HEIGHT;
 pub const STATUS_HEIGHT: f32 = 24.0;
 pub const TRAFFIC_LIGHT_INSET: f32 = 92.0;
+
+const INSPECTOR_PEEK_ZONE: f32 = 16.0;
+const INSPECTOR_PEEK_DWELL_SECS: f64 = 0.18;
+const INSPECTOR_PEEK_GRACE_SECS: f64 = 0.18;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct InspectorPeekTimer {
+    entered_at: Option<f64>,
+    left_at: Option<f64>,
+}
 
 fn cmd(id: CommandId) -> Action {
     Action::Command(id, Vec::new())
@@ -51,15 +64,16 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
         inspector::show_animated(ui, st, &f, &mut out, inspector_t);
     }
 
+    let tree_is_split = matches!(st.extra.workspace_tree.root, WorkspaceNodeUi::Split { .. });
     let mut progress_anchor_rect = window_rect;
-    let show_tabs = (f.tabs.len() > 1 || f.split_active) && !st.focus_mode;
-    let viewer_touches_top = !show_tabs && f.viewing && f.selected_item.is_some() && !f.roots.is_empty();
+    let show_tabs = !tree_is_split && (f.tabs.len() > 1 || f.split_active) && !st.focus_mode;
+    let viewer_touches_top = !tree_is_split && !show_tabs && f.viewing && f.selected_item.is_some() && !f.roots.is_empty();
 
     egui::CentralPanel::no_frame().show(ui, |ui| {
         let full_rect = ui.max_rect();
         let mut rect = full_rect;
 
-        // 29 pt Workspace Tab Strip ONLY when multiple tabs or Split View are active.
+        // 29 pt Workspace Tab Strip ONLY when multiple tabs or legacy 2-pane Split View are active.
         if show_tabs {
             let tab_rect = Rect::from_min_max(
                 rect.min,
@@ -94,6 +108,27 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
             } else {
                 empty_state(ui, rect, &f, &mut out);
             }
+        } else if tree_is_split && !st.focus_mode {
+            // Recursive N-Pane Multi-Split Workspace Tree: renders per-leaf `LeafTabBar`s,
+            // draggable dividers, `SplitDropGeometry` drop/tear-off, and Link pills, then
+            // populates each leaf's inner Grid / Viewer chrome & GPU viewport.
+            workspace_ui::show_workspace_tree(ui, rect, st, &f, &mut out);
+            let leaf_panes = out.panes.clone();
+            let mut updated_panes = Vec::with_capacity(leaf_panes.len());
+            for mut pane in leaf_panes {
+                pane.rect = match pane.kind {
+                    PaneContentKind::Grid => show_grid_column(ui, pane.rect, st, &f, &mut out),
+                    PaneContentKind::Viewer => viewer_ui::viewer_area(ui, pane.rect, st, &f, &mut out),
+                };
+                updated_panes.push(pane);
+            }
+            if let Some(first_pane) = updated_panes.first() {
+                out.content = Some(first_pane.rect);
+            }
+            if let Some(second_pane) = updated_panes.get(1) {
+                out.split_secondary = Some(second_pane.rect);
+            }
+            out.panes = updated_panes;
         } else if f.split_active && !st.focus_mode {
             // Side-by-side Split View: Grid on the left (44%), live Viewer on the right (56%).
             let split_x = (rect.min.x + rect.width() * 0.44).round();
@@ -129,6 +164,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
         }
     }
 
+    // Focus Mode right-edge 16 pt 180 ms Edge-Peek Inspector overlay (`⇧F`).
+    update_focus_inspector_peek(ui.ctx(), window_rect, st, &f, &mut out);
+
     // Compact floating progress pill at bottom-left ONLY while scanning / generating thumbnails.
     if let Some(progress) = f.progress
         && !f.roots.is_empty()
@@ -138,13 +176,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
         } else {
             12.0
         };
-        paint_floating_progress_pill(ui.ctx(), progress_anchor_rect, bottom_offset, progress, &f);
+        paint_floating_progress_pill(ui.ctx(), progress_anchor_rect, bottom_offset, progress, &f, &mut out);
     }
 
     viewer_ui::note_popover(ui.ctx(), st, &f, &mut out);
     viewer_ui::export_sheet(ui.ctx(), st, &f, &mut out);
     viewer_ui::paste_edits_sheet(ui.ctx(), st, &f, &mut out);
-    settings_window(ui.ctx(), st, &f, &mut out);
+    dialogs::show_all_dialogs(ui, st, &f, &mut out);
     shortcuts_window(ui.ctx(), st, &f);
     about_window(ui.ctx(), st, &f);
     out
@@ -160,62 +198,100 @@ fn show_grid_column(
     f: &Frame<'_>,
     out: &mut Output,
 ) -> Rect {
-    let mut top = area.min.y;
-    let full_header_rect = Rect::from_min_max(
-        Pos2::new(area.min.x, top),
-        Pos2::new(area.max.x, (top + grid_ui::GRID_HEADER_HEIGHT).min(area.max.y)),
-    );
     let touches_top = area.min.y <= 1.0 && !st.focus_mode;
     let header_lead = if touches_top && !st.sidebar { f.leading_inset.max(10.0) + 64.0 } else { 0.0 };
     let header_trail = if touches_top && !st.inspector && !f.split_active { 38.0 } else { 0.0 };
     if header_lead > 0.0 || header_trail > 0.0 {
-        // Fill full edge-to-edge toolbar background + hairline behind the floating corner buttons.
-        ui.painter().rect_filled(full_header_rect, CornerRadius::ZERO, f.palette.toolbar);
-        ui.painter().hline(full_header_rect.x_range(), full_header_rect.max.y - 0.5, Stroke::new(1.0, f.palette.hairline));
-    }
-    let header_left = (full_header_rect.min.x + header_lead).min(full_header_rect.max.x);
-    let header_right = (full_header_rect.max.x - header_trail).max((header_left + 40.0).min(full_header_rect.max.x));
-    let header_rect = Rect::from_min_max(
-        Pos2::new(header_left, full_header_rect.min.y),
-        Pos2::new(header_right, full_header_rect.max.y),
-    );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
-        grid_ui::header_bar(ui, st, f, out);
-    });
-    top = full_header_rect.max.y;
-
-    let has_chips = f.scope != &SidebarScope::AllMedia || f.filter.has_active_filters();
-    if has_chips && top + 26.0 < area.max.y {
-        let chip_rect = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + 26.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(chip_rect), |ui| {
-            grid_ui::scope_chip_row(ui, f, out);
-        });
-        top = chip_rect.max.y;
-    }
-
-    let below_rect = Rect::from_min_max(Pos2::new(area.min.x, top), area.max);
-    if f.items.is_empty() && !f.roots.is_empty() {
-        grid_ui::empty_collection_state(ui, below_rect, f, out);
-        return below_rect;
-    }
-
-    let left_w = grid_ui::scrubber_inset(f, area.width());
-    let grid_rect = if left_w > 0.0 && left_w < below_rect.width() - 40.0 {
-        let scrubber_rect = Rect::from_min_max(
-            below_rect.min,
-            Pos2::new(below_rect.min.x + left_w, below_rect.max.y),
+        let inset_area = Rect::from_min_max(
+            Pos2::new((area.min.x + header_lead).min(area.max.x), area.min.y),
+            Pos2::new((area.max.x - header_trail).max((area.min.x + header_lead + 40.0).min(area.max.x)), area.max.y),
         );
-        grid_ui::paint_date_timeline(ui, scrubber_rect, f, out);
-        Rect::from_min_max(Pos2::new(scrubber_rect.max.x, below_rect.min.y), below_rect.max)
+        let _ = grid_ui::show_grid_pane(ui, inset_area, st, f, out);
+        area
     } else {
-        below_rect
-    };
-
-    grid_ui::grid_overlay(ui, grid_rect, f, out);
-    grid_rect
+        grid_ui::show_grid_pane(ui, area, st, f, out)
+    }
 }
 
 // ---- floating corner chrome & progress pill --------------------------------------
+
+fn update_focus_inspector_peek(
+    ctx: &egui::Context,
+    window_rect: Rect,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+) {
+    let timer_id = egui::Id::unique("focus-inspector-peek-timer");
+    let mut timer = ctx.data(|d| d.get_temp::<InspectorPeekTimer>(timer_id)).unwrap_or_default();
+
+    if !st.focus_mode || st.inspector {
+        st.inspector_peeked = false;
+        timer = InspectorPeekTimer::default();
+    } else {
+        let now = ctx.input(|i| i.time);
+        let ptr = ctx.input(|i| i.pointer.hover_pos());
+        let popup_open = egui::Popup::is_any_open(ctx);
+        let peek_w = st.inspector_width.clamp(inspector::MIN_WIDTH, inspector::MAX_WIDTH);
+        let peek_panel_rect = Rect::from_min_max(
+            Pos2::new((window_rect.max.x - peek_w).max(window_rect.min.x), window_rect.min.y),
+            window_rect.max,
+        );
+        let trigger_rect = Rect::from_min_max(
+            Pos2::new((window_rect.max.x - INSPECTOR_PEEK_ZONE).max(window_rect.min.x), window_rect.min.y),
+            window_rect.max,
+        );
+
+        if st.inspector_peeked {
+            let keep_open = popup_open || ptr.is_some_and(|p| peek_panel_rect.expand(12.0).contains(p));
+            if keep_open {
+                timer.left_at = None;
+            } else {
+                let left = *timer.left_at.get_or_insert(now);
+                let elapsed = (now - left).max(0.0);
+                if elapsed >= INSPECTOR_PEEK_GRACE_SECS {
+                    st.inspector_peeked = false;
+                    timer = InspectorPeekTimer::default();
+                } else {
+                    let rem_ms = ((INSPECTOR_PEEK_GRACE_SECS - elapsed) * 1000.0).ceil() as u64 + 16;
+                    ctx.request_repaint_after(Duration::from_millis(rem_ms));
+                }
+            }
+        } else if ptr.is_some_and(|p| trigger_rect.contains(p)) {
+            let entered = *timer.entered_at.get_or_insert(now);
+            let elapsed = (now - entered).max(0.0);
+            if elapsed >= INSPECTOR_PEEK_DWELL_SECS {
+                st.inspector_peeked = true;
+                timer.entered_at = None;
+                timer.left_at = None;
+            } else {
+                let rem_ms = ((INSPECTOR_PEEK_DWELL_SECS - elapsed) * 1000.0).ceil() as u64 + 16;
+                ctx.request_repaint_after(Duration::from_millis(rem_ms));
+            }
+        } else {
+            timer.entered_at = None;
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(timer_id, timer));
+
+    let peek_t = ctx.animate_bool_with_time(
+        egui::Id::unique("focus-inspector-peek-slide"),
+        st.focus_mode && !st.inspector && st.inspector_peeked,
+        0.18,
+    );
+    if peek_t > 0.01 {
+        let peek_w = st.inspector_width.clamp(inspector::MIN_WIDTH, inspector::MAX_WIDTH);
+        let slide_x = window_rect.max.x - peek_w * peek_t;
+        let panel_rect = Rect::from_min_size(Pos2::new(slide_x, window_rect.min.y), Vec2::new(peek_w, window_rect.height()));
+        egui::Area::new(egui::Id::unique("focus-inspector-edge-peek"))
+            .order(Order::Foreground)
+            .fixed_pos(panel_rect.min)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(window_rect);
+                inspector::show_edge_peek_overlay(ui, panel_rect, st, f, out);
+            });
+    }
+}
 
 fn paint_floating_leading_chrome(
     ctx: &egui::Context,
@@ -225,20 +301,21 @@ fn paint_floating_leading_chrome(
     f: &Frame<'_>,
     out: &mut Output,
 ) {
-    let p = if glass { floating_glass_palette(f.palette) } else { *f.palette };
+    let is_light = f.surround_bg.is_light();
+    let p = if glass { widgets::glass_ink_palette(f.palette, is_light) } else { *f.palette };
     let x = window_rect.min.x + f.leading_inset.max(10.0);
     let y = window_rect.min.y + 17.0 - if glass { 13.0 } else { 11.0 };
     let hit_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(if glass { 68.0 } else { 60.0 }, if glass { 26.0 } else { 22.0 }));
     let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| hit_rect.expand(4.0).contains(pos));
     let hover_t = ctx.animate_bool_with_time(egui::Id::unique("floating-leading-hover"), hovered, 0.14);
 
-    egui::Area::new(egui::Id::unique("floating-leading-chrome"))
+    let area_resp = egui::Area::new(egui::Id::unique("floating-leading-chrome"))
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
             ui.multiply_opacity(opacity.clamp(0.0, 1.0));
-            let frame = if glass { floating_glass_frame(hover_t) } else { egui::Frame::NONE };
-            frame.show(ui, |ui| {
+            let frame = if glass { floating_glass_frame(hover_t, is_light) } else { egui::Frame::NONE };
+            let inner = frame.show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if widgets::chrome_icon_button(ui, &p, Icon::Plus, false, &f.tr.t("cmd-library-add-folder"))
@@ -253,7 +330,20 @@ fn paint_floating_leading_chrome(
                     }
                 });
             });
+            // Multi-button pill -> interactive_press MUST be 0.0!
+            if glass && opacity >= 0.01 {
+                widgets::emit_glass_pill(
+                    out,
+                    inner.response.rect,
+                    ui.ctx().pixels_per_point(),
+                    is_light,
+                    0.0,
+                    hover_t,
+                    opacity,
+                );
+            }
         });
+    let _ = area_resp;
 }
 
 fn paint_floating_trailing_chrome(
@@ -264,7 +354,8 @@ fn paint_floating_trailing_chrome(
     f: &Frame<'_>,
     out: &mut Output,
 ) {
-    let p = if glass { floating_glass_palette(f.palette) } else { *f.palette };
+    let is_light = f.surround_bg.is_light();
+    let p = if glass { widgets::glass_ink_palette(f.palette, is_light) } else { *f.palette };
     let pad = if glass { 4.0 } else { 0.0 };
     let w = 28.0 + pad * 2.0;
     let x = (window_rect.max.x - 10.0 - w).max(window_rect.min.x);
@@ -278,34 +369,45 @@ fn paint_floating_trailing_chrome(
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
             ui.multiply_opacity(opacity.clamp(0.0, 1.0));
-            let frame = if glass { floating_glass_frame(hover_t) } else { egui::Frame::NONE };
-            frame.show(ui, |ui| {
-                if widgets::chrome_icon_button(ui, &p, Icon::Inspector, false, &f.tr.t("toolbar-inspector-tip"))
-                    .clicked()
-                {
+            let frame = if glass { floating_glass_frame(hover_t, is_light) } else { egui::Frame::NONE };
+            let mut pressed = false;
+            let inner = frame.show(ui, |ui| {
+                let btn = widgets::chrome_icon_button(ui, &p, Icon::Inspector, false, &f.tr.t("toolbar-inspector-tip"));
+                pressed = btn.is_pointer_button_down_on();
+                if btn.clicked() {
                     out.actions.push(cmd(catalog::VIEW_TOGGLE_INSPECTOR));
                 }
             });
+            // Single-button pill -> interactive_press animates smoothly on press!
+            let press_t = ctx.animate_bool_with_time(egui::Id::unique("floating-trailing-press"), pressed, 0.08);
+            if glass && opacity >= 0.01 {
+                widgets::emit_glass_pill(
+                    out,
+                    inner.response.rect,
+                    ui.ctx().pixels_per_point(),
+                    is_light,
+                    press_t,
+                    hover_t,
+                    opacity,
+                );
+            }
         });
 }
 
-fn floating_glass_palette(p: &Palette) -> Palette {
-    Palette {
-        dark: true,
-        text: Color32::from_rgb(0xf2, 0xf2, 0xf6),
-        secondary: Color32::from_rgb(0xc8, 0xc8, 0xd0),
-        hover: Color32::from_white_alpha(28),
-        ..*p
-    }
-}
-
-fn floating_glass_frame(hover_t: f32) -> egui::Frame {
+fn floating_glass_frame(hover_t: f32, is_light: bool) -> egui::Frame {
     let t = hover_t.clamp(0.0, 1.0);
-    let bg_alpha = (176.0 + 38.0 * t).round() as u8;
-    let rim_alpha = (30.0 + 28.0 * t).round() as u8;
+    let (fill, rim) = if is_light {
+        let bg_alpha = (188.0 + 34.0 * t).round() as u8;
+        let rim_alpha = (28.0 + 24.0 * t).round() as u8;
+        (Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, bg_alpha), Color32::from_black_alpha(rim_alpha))
+    } else {
+        let bg_alpha = (176.0 + 38.0 * t).round() as u8;
+        let rim_alpha = (30.0 + 28.0 * t).round() as u8;
+        (Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, bg_alpha), Color32::from_white_alpha(rim_alpha))
+    };
     egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, bg_alpha))
-        .stroke(Stroke::new(1.0, Color32::from_white_alpha(rim_alpha)))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, rim))
         .corner_radius(CornerRadius::same(13))
         .inner_margin(Margin::symmetric(4, 2))
 }
@@ -316,6 +418,7 @@ fn paint_floating_progress_pill(
     bottom_offset: f32,
     progress: &str,
     f: &Frame<'_>,
+    out: &mut Output,
 ) {
     let p = f.palette;
     let anchor_pos = Pos2::new(content_rect.min.x + 12.0, (content_rect.max.y - bottom_offset).max(content_rect.min.y + 40.0));
@@ -330,7 +433,7 @@ fn paint_floating_progress_pill(
             } else {
                 Color32::from_rgba_unmultiplied(0xf7, 0xf7, 0xf9, 236)
             };
-            egui::Frame::NONE
+            let inner = egui::Frame::NONE
                 .fill(fill)
                 .stroke(Stroke::new(1.0, p.pill_stroke))
                 .corner_radius(CornerRadius::same(13))
@@ -342,6 +445,17 @@ fn paint_floating_progress_pill(
                         ui.label(RichText::new(progress).size(11.5).color(p.text));
                     });
                 });
+            if f.viewing {
+                widgets::emit_glass_pill(
+                    out,
+                    inner.response.rect,
+                    ui.ctx().pixels_per_point(),
+                    f.surround_bg.is_light(),
+                    0.0,
+                    0.0,
+                    1.0,
+                );
+            }
         });
 }
 
@@ -456,251 +570,6 @@ fn drop_overlay(ui: &mut egui::Ui, rect: Rect, count: usize, f: &Frame<'_>) {
         FontId::proportional(13.0),
         p.secondary,
     );
-}
-
-// ---- Settings window (General & Team tabs) ---------------------------------------
-
-fn settings_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
-    if !st.settings_open {
-        return;
-    }
-
-    let p = f.palette;
-    let mut open = st.settings_open;
-    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        open = false;
-    }
-    let mut s = f.settings;
-
-    egui::Window::new(f.tr.t("settings-title"))
-        .id(egui::Id::unique("mirume-settings-window"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -32.0])
-        .fixed_size([460.0, 0.0])
-        .show(ctx, |ui| {
-            // Centered General | Team tab pill.
-            let general_lbl = f.tr.t("settings-tab-general");
-            let team_lbl = f.tr.t("settings-tab-team");
-            ui.vertical_centered(|ui| {
-                widgets::mode_pill(
-                    ui,
-                    p,
-                    &mut st.settings_tab,
-                    &[
-                        (SettingsTab::General, Icon::Wrench, &general_lbl),
-                        (SettingsTab::Team, Icon::FolderOpen, &team_lbl),
-                    ],
-                );
-            });
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            match st.settings_tab {
-                SettingsTab::General => settings_general_tab(ui, p, &mut s, f, out),
-                SettingsTab::Immich => {}
-                SettingsTab::Team => settings_team_tab(ui, p, st, f, out),
-            }
-        });
-
-    st.settings_open = open;
-    if s != f.settings {
-        out.actions.push(Action::Settings(s));
-    }
-}
-
-fn settings_general_tab(ui: &mut Ui, p: &Palette, s: &mut Settings, f: &Frame<'_>, out: &mut Output) {
-    egui::Grid::new("settings-general-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-        // Language selector
-        ui.label(f.tr.t("settings-language"));
-        let label = |l: Option<Language>| match l {
-            None => f.tr.t("settings-language-system"),
-            Some(Language::English) => "English".to_owned(),
-            Some(Language::German) => "Deutsch".to_owned(),
-        };
-        egui::ComboBox::from_id_salt("settings-language-combo")
-            .selected_text(label(s.language))
-            .show_ui(ui, |ui| {
-                for l in [None, Some(Language::English), Some(Language::German)] {
-                    ui.selectable_value(&mut s.language, l, label(l));
-                }
-            });
-        ui.end_row();
-
-        // Frame Rate
-        ui.label(f.tr.t("settings-frame-rate"));
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut s.cap_60, false, f.tr.t("settings-frame-rate-display"));
-            ui.radio_value(&mut s.cap_60, true, f.tr.t("settings-frame-rate-60"));
-        });
-        ui.end_row();
-
-        // Write ratings to .xmp sidecars
-        ui.label("");
-        ui.checkbox(&mut s.write_xmp_ratings, f.tr.t("settings-xmp-ratings"));
-        ui.end_row();
-
-        // Default Viewer Background (4 clickable swatches)
-        ui.label(f.tr.t("settings-viewer-bg"));
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let choices = [
-                (SurroundBg::Black, Color32::from_rgb(0x00, 0x00, 0x00), f.tr.t("viewer-bg-black")),
-                (SurroundBg::Dark, Color32::from_rgb(0x33, 0x33, 0x33), f.tr.t("viewer-bg-dark")),
-                (SurroundBg::MidGrey, Color32::from_rgb(0x80, 0x80, 0x80), f.tr.t("viewer-bg-grey")),
-                (SurroundBg::LightGrey, Color32::from_rgb(0xcc, 0xcc, 0xcc), "Light Grey".to_owned()),
-                (SurroundBg::White, Color32::from_rgb(0xff, 0xff, 0xff), f.tr.t("viewer-bg-white")),
-            ];
-            for (bg, swatch, tip) in choices {
-                let selected = s.default_surround_bg == bg;
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                if resp.clicked() {
-                    s.default_surround_bg = bg;
-                }
-                if ui.is_rect_visible(rect) {
-                    let c = rect.center();
-                    if selected {
-                        ui.painter().circle_stroke(c, 9.5, Stroke::new(2.0, p.accent));
-                    }
-                    ui.painter().circle_filled(c, 6.8, swatch);
-                    let rim = if selected || resp.hovered() { p.text } else { p.secondary };
-                    ui.painter().circle_stroke(c, 6.8, Stroke::new(1.0, rim));
-                }
-                let _ = resp.on_hover_text(tip);
-            }
-        });
-        ui.end_row();
-
-        // Thumbnail Cache size + Clear Cache button
-        ui.label(f.tr.t("settings-cache"));
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format_size(f.cache_bytes))
-                    .font(FontId::new(12.0, FontFamily::Monospace))
-                    .color(p.secondary),
-            );
-            ui.add_space(6.0);
-            if ui.button(f.tr.t("settings-cache-clear")).clicked() {
-                out.actions.push(Action::ClearThumbnailCache);
-            }
-        });
-        ui.end_row();
-
-        // Updates
-        ui.label(f.tr.t("settings-updates"));
-        ui.vertical(|ui| {
-            ui.label(RichText::new(f.app_version).color(p.secondary));
-            if f.updates_available {
-                ui.checkbox(&mut s.auto_check_updates, f.tr.t("settings-auto-check"));
-                if ui.button(f.tr.t("settings-check-now")).clicked() {
-                    out.actions.push(cmd(catalog::APP_CHECK_UPDATES));
-                }
-            } else {
-                ui.label(RichText::new(f.tr.t("settings-updates-unavailable")).size(11.5).color(p.secondary));
-            }
-        });
-        ui.end_row();
-    });
-}
-
-fn settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
-    let connected_status = f.team_status.filter(|t| t.connected);
-
-    if let Some(ts) = connected_status {
-        ui.horizontal(|ui| {
-            let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 4.2, Color32::from_rgb(0x30, 0xd1, 0x58));
-            ui.label(
-                RichText::new(format!("{} · {}", f.tr.t("team-connected"), ts.team_name))
-                    .font(FontId::new(13.5, semibold()))
-                    .color(p.text),
-            );
-        });
-        ui.add_space(8.0);
-
-        egui::Grid::new("settings-team-connected-grid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            ui.label(RichText::new(f.tr.t("team-author")).color(p.secondary));
-            ui.label(&ts.author);
-            ui.end_row();
-
-            if let Some(folder) = &ts.folder {
-                ui.label(RichText::new(f.tr.t("inspector-folder")).color(p.secondary));
-                ui.label(RichText::new(folder.display().to_string()).size(11.5).color(p.secondary));
-                ui.end_row();
-            }
-
-            ui.label(RichText::new(f.tr.t("team-pending")).color(p.secondary));
-            ui.label(RichText::new(ts.pending_ops.to_string()).font(FontId::new(12.0, FontFamily::Monospace)));
-            ui.end_row();
-
-            ui.label(RichText::new(f.tr.t("sidebar-sources")).color(p.secondary));
-            ui.label(RichText::new(ts.synced_roots.to_string()).font(FontId::new(12.0, FontFamily::Monospace)));
-            ui.end_row();
-        });
-
-        if let Some(msg) = ts.last_message.as_deref()
-            && !msg.is_empty()
-        {
-            ui.add_space(8.0);
-            ui.label(RichText::new(msg).size(11.5).color(p.secondary));
-        }
-
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if ui.button(f.tr.t("team-sync")).clicked() {
-                out.actions.push(Action::TeamSync);
-            }
-            if ui.button(f.tr.t("team-add-root")).clicked() {
-                out.actions.push(Action::TeamAddRoot);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(RichText::new(f.tr.t("team-leave")).color(p.danger)).clicked() {
-                    out.actions.push(Action::TeamLeave);
-                }
-            });
-        });
-    } else {
-        ui.horizontal(|ui| {
-            let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 4.2, p.tertiary);
-            ui.label(RichText::new(f.tr.t("team-not-connected")).font(FontId::new(13.0, semibold())).color(p.secondary));
-        });
-        ui.add_space(10.0);
-
-        egui::Grid::new("settings-team-disconnected-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-            ui.label(f.tr.t("team-name"));
-            ui.add(egui::TextEdit::singleline(&mut st.team_name_draft).desired_width(240.0));
-            ui.end_row();
-
-            ui.label(f.tr.t("team-author"));
-            ui.add(egui::TextEdit::singleline(&mut st.team_author_draft).desired_width(240.0));
-            ui.end_row();
-        });
-
-        if let Some(msg) = f.team_status.and_then(|t| t.last_message.as_deref())
-            && !msg.is_empty()
-        {
-            ui.add_space(8.0);
-            ui.label(RichText::new(msg).size(11.5).color(p.secondary));
-        }
-
-        ui.add_space(12.0);
-        let has_name = !st.team_name_draft.trim().is_empty();
-        let has_author = !st.team_author_draft.trim().is_empty();
-        ui.horizontal(|ui| {
-            if ui.add_enabled(has_name && has_author, egui::Button::new(f.tr.t("team-create"))).clicked() {
-                out.actions.push(Action::TeamCreate {
-                    name: st.team_name_draft.trim().to_owned(),
-                    author: st.team_author_draft.trim().to_owned(),
-                });
-            }
-            if ui.add_enabled(has_author, egui::Button::new(f.tr.t("team-join"))).clicked() {
-                out.actions.push(Action::TeamJoin { author: st.team_author_draft.trim().to_owned() });
-            }
-        });
-    }
 }
 
 // ---- Keyboard Shortcuts window (`⌘/` / `?`) -------------------------------------

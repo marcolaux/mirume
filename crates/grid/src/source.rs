@@ -27,6 +27,13 @@ pub trait ThumbnailReader: Send {
     /// Puts the encoded thumbnail of `id` into `out` (cleared first).
     /// `Ok(false)` when there is none (not generated yet).
     fn read(&mut self, id: i64, out: &mut Vec<u8>) -> Result<bool, SourceError>;
+
+    /// Reads the untouched original embedded thumbnail when the grid's `\`
+    /// (`show_original`) toggle is held. Defaults to [`Self::read`] for sources
+    /// that do not separate edited thumbnails from originals.
+    fn read_original(&mut self, id: i64, out: &mut Vec<u8>) -> Result<bool, SourceError> {
+        self.read(id, out)
+    }
 }
 
 /// A thumbnail cache in SQLite, opened read-only: one table keyed by the item
@@ -117,6 +124,81 @@ impl ThumbnailReader for MemoryThumbnails {
             }
             None => Ok(false),
         }
+    }
+}
+
+/// Thread-safe overlay map holding rendered edited JPEG thumbnails keyed by
+/// item id (or synthetic virtual-copy id).
+#[derive(Clone, Debug, Default)]
+pub struct EditedThumbStore(std::sync::Arc<std::sync::RwLock<std::collections::HashMap<i64, Vec<u8>>>>);
+
+impl EditedThumbStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, id: i64, jpeg: Vec<u8>) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(id, jpeg);
+    }
+
+    pub fn remove(&self, id: i64) -> Option<Vec<u8>> {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).remove(&id)
+    }
+
+    pub fn get(&self, id: i64) -> Option<Vec<u8>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
+    }
+
+    pub fn contains(&self, id: i64) -> bool {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).contains_key(&id)
+    }
+}
+
+/// Combines a base original [`ThumbnailSource`] with an [`EditedThumbStore`]
+/// so `read` returns edited thumbnails when present while `read_original` always
+/// returns the untouched embedded thumbnail for `\` (`show_original`).
+#[derive(Clone)]
+pub struct DualThumbnailSource {
+    originals: std::sync::Arc<dyn ThumbnailSource>,
+    edited: EditedThumbStore,
+}
+
+impl DualThumbnailSource {
+    pub fn new(originals: std::sync::Arc<dyn ThumbnailSource>, edited: EditedThumbStore) -> Self {
+        Self { originals, edited }
+    }
+
+    pub fn edited(&self) -> &EditedThumbStore {
+        &self.edited
+    }
+}
+
+impl ThumbnailSource for DualThumbnailSource {
+    fn open_reader(&self) -> Result<Box<dyn ThumbnailReader>, SourceError> {
+        Ok(Box::new(DualReader {
+            base: self.originals.open_reader()?,
+            edited: self.edited.clone(),
+        }))
+    }
+}
+
+struct DualReader {
+    base: Box<dyn ThumbnailReader>,
+    edited: EditedThumbStore,
+}
+
+impl ThumbnailReader for DualReader {
+    fn read(&mut self, id: i64, out: &mut Vec<u8>) -> Result<bool, SourceError> {
+        out.clear();
+        if let Some(bytes) = self.edited.get(id) {
+            out.extend_from_slice(&bytes);
+            return Ok(true);
+        }
+        self.base.read(id, out)
+    }
+
+    fn read_original(&mut self, id: i64, out: &mut Vec<u8>) -> Result<bool, SourceError> {
+        self.base.read_original(id, out)
     }
 }
 

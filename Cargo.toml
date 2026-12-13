@@ -49,7 +49,6 @@ fluent-bundle = "0.16"
 unic-langid = "0.9"
 sys-locale = "0.3"
 half = { version = "2.7", features = ["bytemuck", "std"] }
-rayon = "1.12"
 moxcms = "0.8"
 quick-xml = "0.41"
 img-parts = "0.4"

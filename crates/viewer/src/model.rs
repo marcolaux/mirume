@@ -50,6 +50,120 @@ impl CompareMode {
     }
 }
 
+/// Display-only inspection and diagnostic overlays rendered in `viewer.wgsl`
+/// (never baked into exports or thumbnails).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewerDiagnostics {
+    /// Focus Peaking (`P` shortcut).
+    pub focus_peaking: bool,
+    /// Focus Peaking sensitivity `0.0..=1.0` (default `0.5`).
+    pub focus_peaking_strength: f32,
+    /// Highlight (`>= 0.998` red) & Shadow (`<= 0.002` blue) clipping warning (`W`).
+    pub clipping_warning: bool,
+    /// Bitmask of active Ansel Adams tonal zones (`bit z` -> zone `0..=10`).
+    pub active_zones_mask: u16,
+    /// Enable the subtle `1 px` hairline pixel grid when zoomed `>= 600%` (default `true`).
+    pub pixel_grid: bool,
+    /// Picture-in-picture 100% Loupe active flag.
+    pub loupe_enabled: bool,
+    /// Square edge of the 100% Loupe picture-in-picture rect in physical pixels.
+    pub loupe_size_px: f32,
+}
+
+impl Default for ViewerDiagnostics {
+    fn default() -> Self {
+        Self {
+            focus_peaking: false,
+            focus_peaking_strength: 0.5,
+            clipping_warning: false,
+            active_zones_mask: 0,
+            pixel_grid: true,
+            loupe_enabled: false,
+            loupe_size_px: 220.0,
+        }
+    }
+}
+
+impl ViewerDiagnostics {
+    /// True when any visual diagnostic overlay (peaking, clipping, or zone hatch) is enabled.
+    #[inline]
+    pub const fn any_overlay_active(self) -> bool {
+        self.focus_peaking || self.clipping_warning || (self.active_zones_mask & 0x07FF) != 0
+    }
+}
+
+/// 3×3 averaged linear RGB + display luminance + Ansel Adams zone (`0..=10`)
+/// sampled under the pointer without blocking the render thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PointerSample {
+    pub rgb_linear: [f32; 3],
+    pub display_luma: f32,
+    pub zone: u8,
+}
+
+impl PointerSample {
+    /// Builds a [`PointerSample`] from a 3×3 averaged scene-linear RGB triplet.
+    pub fn from_linear_rgb(rgb: [f32; 3]) -> Self {
+        let luma_lin = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0);
+        let disp = if luma_lin <= 0.003_130_8 {
+            luma_lin * 12.92
+        } else {
+            1.055 * luma_lin.powf(1.0 / 2.4) - 0.055
+        }
+        .clamp(0.0, 1.0);
+        let zone = (disp.clamp(0.0, 0.9999) * 11.0).floor().clamp(0.0, 10.0) as u8;
+        Self { rgb_linear: rgb, display_luma: disp, zone }
+    }
+}
+
+/// Shared non-blocking handoff slot for the latest pointer 3×3 sample from the
+/// render thread to the UI thread.
+#[derive(Clone, Default)]
+pub struct PointerSampleSlot(Arc<Mutex<Option<PointerSample>>>);
+
+impl std::fmt::Debug for PointerSampleSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sample = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("PointerSampleSlot").field("sample", &sample).finish()
+    }
+}
+
+impl PointerSampleSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, sample: Option<PointerSample>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = sample;
+    }
+
+    pub fn latest(&self) -> Option<PointerSample> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Computes a square 100% Loupe picture-in-picture rectangle `[x, y, size, size]`
+/// in physical pixels centred on `anchor_px` and clamped inside `viewport_px`.
+pub fn loupe_rect(anchor_px: [f32; 2], viewport_px: [f32; 2], loupe_size_px: f32) -> [f32; 4] {
+    let vp_w = viewport_px[0].max(1.0);
+    let vp_h = viewport_px[1].max(1.0);
+    let size = loupe_size_px.clamp(32.0, vp_w.min(vp_h));
+    let x = (anchor_px[0] - size * 0.5).clamp(0.0, (vp_w - size).max(0.0));
+    let y = (anchor_px[1] - size * 0.5).clamp(0.0, (vp_h - size).max(0.0));
+    [x, y, size, size]
+}
+
+/// Computes the 1:1 (`scale = 1.0`) [`ZoomMode::Custom`] that centres a Loupe
+/// viewport of size `loupe_size_px` on the image pixel beneath `anchor_px` in
+/// `main_rect`.
+pub fn loupe_zoom(anchor_px: [f32; 2], main_rect: [f32; 4], img_px: [f32; 2], loupe_size_px: f32) -> ZoomMode {
+    let u = ((anchor_px[0] - main_rect[0]) / main_rect[2].max(1.0)).clamp(0.0, 1.0);
+    let v = ((anchor_px[1] - main_rect[1]) / main_rect[3].max(1.0)).clamp(0.0, 1.0);
+    let raw_pan = [(0.5 - u) * img_px[0], (0.5 - v) * img_px[1]];
+    let pan = clamp_pan(raw_pan, 1.0, img_px[0], img_px[1], loupe_size_px, loupe_size_px);
+    ZoomMode::Custom { scale: 1.0, pan }
+}
+
 /// Surround canvas background behind the photograph in linear light.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewerBackground {
@@ -182,6 +296,11 @@ pub struct ViewerView {
     pub background: ViewerBackground,
     /// True when the UI wants the settled GPU histogram computed (e.g. Edit inspector visible).
     pub want_histogram: bool,
+    /// Display-only inspection & diagnostic overlays (`P`, `W`, 11-zone hatch, pixel grid).
+    pub diagnostics: ViewerDiagnostics,
+    /// Optional normalized image UV `(0..=1, 0..=1)` under the pointer for
+    /// non-blocking 3×3 RGB & zone readout.
+    pub pointer_uv: Option<[f32; 2]>,
     pub serial: u64,
 }
 
@@ -267,6 +386,8 @@ pub struct ViewerModel {
     compare: CompareMode,
     background: ViewerBackground,
     want_histogram: bool,
+    diagnostics: ViewerDiagnostics,
+    pointer_uv: Option<[f32; 2]>,
     serial: u64,
     dirty: bool,
     slot: ViewSlot,
@@ -292,6 +413,8 @@ impl ViewerModel {
             compare: CompareMode::Off,
             background: ViewerBackground::Dark,
             want_histogram: false,
+            diagnostics: ViewerDiagnostics::default(),
+            pointer_uv: None,
             serial: 0,
             dirty: true,
             slot: ViewSlot::new(),
@@ -376,6 +499,72 @@ impl ViewerModel {
     pub fn set_want_histogram(&mut self, want: bool) {
         if self.want_histogram != want {
             self.want_histogram = want;
+            self.dirty = true;
+        }
+    }
+
+    pub fn diagnostics(&self) -> ViewerDiagnostics {
+        self.diagnostics
+    }
+
+    pub fn set_diagnostics(&mut self, mut diag: ViewerDiagnostics) {
+        diag.focus_peaking_strength = diag.focus_peaking_strength.clamp(0.0, 1.0);
+        diag.active_zones_mask &= 0x07FF;
+        if self.diagnostics != diag {
+            self.diagnostics = diag;
+            self.dirty = true;
+        }
+    }
+
+    pub fn toggle_focus_peaking(&mut self) {
+        self.diagnostics.focus_peaking = !self.diagnostics.focus_peaking;
+        self.dirty = true;
+    }
+
+    pub fn set_focus_peaking(&mut self, enabled: bool, strength: f32) {
+        let s = strength.clamp(0.0, 1.0);
+        if self.diagnostics.focus_peaking != enabled || self.diagnostics.focus_peaking_strength != s {
+            self.diagnostics.focus_peaking = enabled;
+            self.diagnostics.focus_peaking_strength = s;
+            self.dirty = true;
+        }
+    }
+
+    pub fn toggle_clipping_warning(&mut self) {
+        self.diagnostics.clipping_warning = !self.diagnostics.clipping_warning;
+        self.dirty = true;
+    }
+
+    pub fn set_clipping_warning(&mut self, enabled: bool) {
+        if self.diagnostics.clipping_warning != enabled {
+            self.diagnostics.clipping_warning = enabled;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_active_zones_mask(&mut self, mask: u16) {
+        let masked = mask & 0x07FF;
+        if self.diagnostics.active_zones_mask != masked {
+            self.diagnostics.active_zones_mask = masked;
+            self.dirty = true;
+        }
+    }
+
+    pub fn toggle_zone(&mut self, zone: u8) {
+        if zone <= 10 {
+            self.diagnostics.active_zones_mask ^= 1u16 << zone;
+            self.dirty = true;
+        }
+    }
+
+    pub fn pointer_uv(&self) -> Option<[f32; 2]> {
+        self.pointer_uv
+    }
+
+    pub fn set_pointer_uv(&mut self, uv: Option<[f32; 2]>) {
+        let clamped = uv.map(|[u, v]| [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]);
+        if self.pointer_uv != clamped {
+            self.pointer_uv = clamped;
             self.dirty = true;
         }
     }
@@ -555,6 +744,8 @@ impl ViewerModel {
             compare: self.compare,
             background: self.background,
             want_histogram: self.want_histogram,
+            diagnostics: self.diagnostics,
+            pointer_uv: self.pointer_uv,
             serial: self.serial,
         }));
         true

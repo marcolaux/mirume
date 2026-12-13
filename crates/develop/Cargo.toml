@@ -27,7 +27,6 @@ sha2.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
 half.workspace = true
-rayon.workspace = true
 moxcms.workspace = true
 img-parts.workspace = true
 quick-xml.workspace = true

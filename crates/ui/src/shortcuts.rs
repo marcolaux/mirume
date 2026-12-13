@@ -21,10 +21,52 @@ fn egui_key(key: Key) -> Option<egui::Key> {
             ',' => Some(egui::Key::Comma),
             '.' => Some(egui::Key::Period),
             '/' => Some(egui::Key::Slash),
+            '\\' => Some(egui::Key::Backslash),
+            '[' => Some(egui::Key::OpenBracket),
+            ']' => Some(egui::Key::CloseBracket),
             '\'' => Some(egui::Key::Quote),
+            '0' => Some(egui::Key::Num0),
+            '1' => Some(egui::Key::Num1),
+            '2' => Some(egui::Key::Num2),
+            '3' => Some(egui::Key::Num3),
+            '4' => Some(egui::Key::Num4),
+            '5' => Some(egui::Key::Num5),
+            '6' => Some(egui::Key::Num6),
+            '7' => Some(egui::Key::Num7),
+            '8' => Some(egui::Key::Num8),
+            '9' => Some(egui::Key::Num9),
             _ => None,
         })?,
     })
+}
+
+/// Layout-aware character match for symbol shortcuts that require `Option` /
+/// `Shift` / `AltGr` on non-US keyboards (e.g. German macOS `⌥5`=`[`, `⌥6`=`]`,
+/// `⌥⇧7`=`\`, `⇧ß`=`?`, ISO `<`/`>`).
+fn consume_text_char(input: &mut egui::InputState, wanted: &[char]) -> bool {
+    if input.modifiers.command || input.modifiers.mac_cmd {
+        return false;
+    }
+    let mut matched = false;
+    input.events.retain(|ev| {
+        if !matched
+            && let egui::Event::Text(text) = ev
+            && text.chars().count() == 1
+            && let Some(ch) = text.chars().next()
+            && wanted.contains(&ch)
+        {
+            matched = true;
+            return false;
+        }
+        true
+    });
+    matched
+}
+
+fn push_unique(out: &mut Vec<CommandId>, id: CommandId) {
+    if !out.contains(&id) {
+        out.push(id);
+    }
 }
 
 /// Commands triggered by this frame's key presses.
@@ -33,7 +75,7 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
     let mut out = Vec::new();
     ctx.input_mut(|input| {
         // Match shortcuts with more modifiers first so e.g. `⇧⌘T` / `⌥⇧⌘V` / `⇧⌘W`
-        // take precedence over `⌘T` / `⇧⌘V` / `⌘W`.
+        // / `⌃⌥⌘C` / `⇧⌘\` take precedence over fewer-modifier chords.
         let mut specs: Vec<_> = catalog::ALL.iter().filter(|s| s.shortcut.is_some()).collect();
         specs.sort_by_key(|spec| {
             let count = spec
@@ -63,46 +105,117 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
             if (suppress_while_typing && typing) || (menu_owned && menus_own_modified) {
                 continue;
             }
-            // In Browse mode, `grid_overlay` handles 2D arrow/Home/End navigation
+            // In Browse mode, `grid_overlay` handles bare 2D arrow/Home/End navigation
             // (with Shift/Cmd selection modifiers) directly on `GridModel`.
-            if !viewing && matches!(s.key, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End) {
+            if !viewing
+                && !menu_owned
+                && matches!(s.key, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End)
+            {
                 continue;
             }
             let Some(key) = egui_key(s.key) else { continue };
             let mods = egui::Modifiers { alt: s.alt, ctrl: s.ctrl, shift: s.shift, mac_cmd: false, command: s.primary };
             if input.consume_key(mods, key) {
-                out.push(spec.id);
+                push_unique(&mut out, spec.id);
             }
         }
         if !typing {
-            // Global single-key Swift shortcuts (never fire while editing text).
+            // Cross-platform pane focus cycle fallback (`F6` / `⇧F6`).
+            if input.consume_key(egui::Modifiers::SHIFT, egui::Key::F6) {
+                push_unique(&mut out, catalog::PANE_FOCUS_PREV);
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::F6) {
+                push_unique(&mut out, catalog::PANE_FOCUS_NEXT);
+            }
+
+            // Global single-key photography & chrome shortcuts (never fire while editing text).
             if input.consume_key(egui::Modifiers::NONE, egui::Key::I) {
-                out.push(catalog::VIEW_TOGGLE_INSPECTOR);
+                push_unique(&mut out, catalog::VIEW_TOGGLE_INSPECTOR);
             }
             if input.consume_key(egui::Modifiers::NONE, egui::Key::E) {
-                out.push(catalog::VIEW_TOGGLE_EDIT);
+                push_unique(&mut out, catalog::VIEW_TOGGLE_EDIT);
             }
             if input.consume_key(egui::Modifiers::NONE, egui::Key::T) {
-                out.push(catalog::ITEM_NOTE_POPOVER);
+                push_unique(&mut out, catalog::ITEM_NOTE_POPOVER);
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::P) {
+                push_unique(&mut out, catalog::VIEW_FOCUS_PEAKING);
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::W) {
+                push_unique(&mut out, catalog::VIEW_CLIPPING_WARNING);
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::M) {
+                push_unique(&mut out, catalog::VIEW_MASK_OVERLAY);
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::C) {
+                push_unique(&mut out, catalog::TOOL_CROP);
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::B) {
+                push_unique(&mut out, catalog::TOOL_BRUSH);
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::H) {
+                push_unique(&mut out, catalog::TOOL_HEAL);
             }
             if input.consume_key(egui::Modifiers::NONE, egui::Key::Questionmark)
                 || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Questionmark)
                 || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Slash)
+                || consume_text_char(input, &['?'])
             {
-                out.push(catalog::VIEW_SHORTCUTS);
+                push_unique(&mut out, catalog::VIEW_SHORTCUTS);
+            }
+
+            // Layout-aware symbol shortcuts (`[`, `]`, `\`) work identically on US,
+            // macOS German (`⌥5`, `⌥6`, `⌥⇧7`), and Windows/Linux AltGr layouts.
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Backslash)
+                || consume_text_char(input, &['\\'])
+            {
+                push_unique(&mut out, catalog::VIEW_BEFORE_TOGGLE);
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket)
+                || consume_text_char(input, &['['])
+            {
+                push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_DEC);
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket)
+                || consume_text_char(input, &[']'])
+            {
+                push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_INC);
             }
 
             if viewing {
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::Z) {
-                    out.push(catalog::VIEW_ZOOM_TOGGLE);
+                    push_unique(&mut out, catalog::VIEW_ZOOM_TOGGLE);
                 }
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::Y) {
-                    out.push(catalog::VIEW_TOGGLE_COMPARE);
+                    push_unique(&mut out, catalog::VIEW_TOGGLE_COMPARE);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    push_unique(&mut out, catalog::VIEW_TOGGLE_RAW_JPEG);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::J) {
+                    push_unique(&mut out, catalog::VIDEO_SHUTTLE_REVERSE);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::K) {
+                    push_unique(&mut out, catalog::VIDEO_SHUTTLE_PAUSE);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::L) {
+                    push_unique(&mut out, catalog::VIDEO_SHUTTLE_FORWARD);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::Comma)
+                    || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Comma)
+                    || consume_text_char(input, &['<', ','])
+                {
+                    push_unique(&mut out, catalog::VIDEO_STEP_BACK);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::Period)
+                    || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Period)
+                    || consume_text_char(input, &['>', '.'])
+                {
+                    push_unique(&mut out, catalog::VIDEO_STEP_FORWARD);
                 }
             } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                 || input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
             {
-                out.push(catalog::VIEW_OPEN_SELECTED);
+                push_unique(&mut out, catalog::VIEW_OPEN_SELECTED);
             }
         }
     });
@@ -225,5 +338,50 @@ mod tests {
             full.textures_delta.clear();
             assert!(got.is_empty(), "expected {key:?} with {modifiers:?} to be suppressed while typing, got {got:?}");
         }
+    }
+
+    #[test]
+    fn supports_german_and_international_text_symbols_and_photography_keys() {
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+
+        // Single-key photography shortcuts
+        assert_eq!(press(&ctx, egui::Key::P, none, true, true), vec![catalog::VIEW_FOCUS_PEAKING]);
+        assert_eq!(press(&ctx, egui::Key::W, none, true, true), vec![catalog::VIEW_CLIPPING_WARNING]);
+        assert_eq!(press(&ctx, egui::Key::M, none, true, true), vec![catalog::VIEW_MASK_OVERLAY]);
+        assert_eq!(press(&ctx, egui::Key::C, none, true, true), vec![catalog::TOOL_CROP]);
+        assert_eq!(press(&ctx, egui::Key::B, none, true, true), vec![catalog::TOOL_BRUSH]);
+        assert_eq!(press(&ctx, egui::Key::H, none, true, true), vec![catalog::TOOL_HEAL]);
+        assert_eq!(press(&ctx, egui::Key::ArrowDown, none, true, true), vec![catalog::VIEW_TOGGLE_RAW_JPEG]);
+        assert_eq!(press(&ctx, egui::Key::J, none, true, true), vec![catalog::VIDEO_SHUTTLE_REVERSE]);
+        assert_eq!(press(&ctx, egui::Key::K, none, true, true), vec![catalog::VIDEO_SHUTTLE_PAUSE]);
+        assert_eq!(press(&ctx, egui::Key::L, none, true, true), vec![catalog::VIDEO_SHUTTLE_FORWARD]);
+        assert_eq!(press(&ctx, egui::Key::Comma, none, true, true), vec![catalog::VIDEO_STEP_BACK]);
+        assert_eq!(press(&ctx, egui::Key::Period, none, true, true), vec![catalog::VIDEO_STEP_FORWARD]);
+        assert_eq!(press(&ctx, egui::Key::F6, none, true, false), vec![catalog::PANE_FOCUS_NEXT]);
+        assert_eq!(press(&ctx, egui::Key::F6, shift, true, false), vec![catalog::PANE_FOCUS_PREV]);
+
+        // macOS German layout: Option+5 -> `[`, Option+6 -> `]`, Option+Shift+7 -> `\`.
+        let press_text = |key: egui::Key, text: &str, modifiers: egui::Modifiers, viewing: bool| -> Vec<CommandId> {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            raw.events.push(egui::Event::Text(text.to_owned()));
+            let mut got = Vec::new();
+            let mut full = ctx.run_ui(raw, |ui| {
+                got = collect(ui.ctx(), true, viewing);
+            });
+            full.textures_delta.clear();
+            got
+        };
+        let opt = egui::Modifiers { alt: true, ..Default::default() };
+        let opt_shift = egui::Modifiers { alt: true, shift: true, ..Default::default() };
+        let alt_gr = egui::Modifiers { ctrl: true, alt: true, ..Default::default() };
+        assert_eq!(press_text(egui::Key::Num5, "[", opt, true), vec![catalog::TOOL_BRUSH_SIZE_DEC]);
+        assert_eq!(press_text(egui::Key::Num6, "]", opt, true), vec![catalog::TOOL_BRUSH_SIZE_INC]);
+        assert_eq!(press_text(egui::Key::Num7, "\\", opt_shift, true), vec![catalog::VIEW_BEFORE_TOGGLE]);
+        assert_eq!(press_text(egui::Key::Num7, "\\", alt_gr, false), vec![catalog::VIEW_BEFORE_TOGGLE]);
+        assert_eq!(press_text(egui::Key::Comma, "<", none, true), vec![catalog::VIDEO_STEP_BACK]);
+        assert_eq!(press_text(egui::Key::Period, ">", shift, true), vec![catalog::VIDEO_STEP_FORWARD]);
     }
 }

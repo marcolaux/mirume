@@ -7,16 +7,19 @@ use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::FRAC_PI_2;
 use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
+use std::time::{Duration, Instant};
 
 use egui::epaint::{Mesh, PathShape, Vertex};
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Pos2, Rect, Response, Sense, Shape, Stroke,
-    StrokeKind, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Pos2, Rect, Response, Sense, Shape,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use mirume_develop::Histogram;
+use mirume_gpu::liquid_glass::GlassPrimitive;
 
 use crate::icons::{self, Icon};
+use crate::state::Output;
 use crate::theme::{Palette, color_label_rgb, semibold};
 
 fn hash_salt(id: impl Hash) -> u64 {
@@ -398,16 +401,51 @@ pub fn sidebar_row(
     SidebarRowOut { clicked, middle_clicked, toggle_expanded, response: resp }
 }
 
-/// Track gradient style for [`precision_slider_gradient`].
+/// Track gradient style for [`precision_slider_gradient`] and [`edit_slider_v2`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SliderGradient {
     #[default]
     None,
     Kelvin,
     Tint,
+    Hue,
 }
 
-/// Interaction output of [`precision_slider`] and [`precision_slider_gradient`].
+/// How an [`edit_slider_v2`] maps track position (`0..=1`) to value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SliderScale {
+    #[default]
+    Linear,
+    /// Perceptual mired scale (`1e6 / kelvin`) for `2000..=50000 K` white balance.
+    Mired,
+}
+
+/// Fixed numeric readout box width in points (`>= 56 pt`) so label & track rects
+/// never shift by even 1 px during drag or inline numeric editing.
+pub const SLIDER_READOUT_WIDTH: f32 = 58.0;
+
+/// Coalescing idle window for `⌥`-scroll wheel nudging so a wheel burst commits
+/// one single undo step.
+pub const SLIDER_NUDGE_COALESCE_MS: u64 = 400;
+
+/// Converts a Kelvin temperature into normalized mired track space (`0..=1`).
+pub fn mired_to_unit(kelvin: f32, min_k: f32, max_k: f32) -> f32 {
+    let lo = 1_000_000.0 / max_k.max(1.0);
+    let hi = 1_000_000.0 / min_k.max(1.0);
+    let span = (hi - lo).max(1e-6);
+    (1.0 - (1_000_000.0 / kelvin.max(1.0) - lo) / span).clamp(0.0, 1.0)
+}
+
+/// Converts normalized mired track space (`0..=1`) back into Kelvin (`min_k..=max_k`).
+pub fn unit_to_mired(unit: f32, min_k: f32, max_k: f32) -> f32 {
+    let lo = 1_000_000.0 / max_k.max(1.0);
+    let hi = 1_000_000.0 / min_k.max(1.0);
+    let u = unit.clamp(0.0, 1.0);
+    let mired = hi - u * (hi - lo);
+    (1_000_000.0 / mired.max(1.0)).round().clamp(min_k, max_k)
+}
+
+/// Interaction output of [`precision_slider`], [`precision_slider_gradient`], and [`edit_slider_v2`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PrecisionSliderOut {
     pub changed: bool,
@@ -421,10 +459,23 @@ pub type SliderResult = PrecisionSliderOut;
 #[derive(Clone, Debug, Default)]
 struct InlineSliderEdit {
     draft: String,
+    initial: String,
     just_started: bool,
 }
 
-fn format_slider_value(v: f32, decimals: usize, suffix: &str, signed: bool) -> String {
+#[derive(Clone, Copy, Debug, Default)]
+struct SliderDragState {
+    anchor_unit: f32,
+    anchor_x: f32,
+    was_alt: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrollNudgeState {
+    last_nudge: Option<Instant>,
+}
+
+pub fn format_slider_value(v: f32, decimals: usize, suffix: &str, signed: bool) -> String {
     let clean = if v.abs() < 0.5 * 10f32.powi(-(decimals as i32)).min(1e-5) { 0.0 } else { v };
     let sign = if signed && clean > 0.0 { "+" } else { "" };
     if suffix.is_empty() {
@@ -434,7 +485,7 @@ fn format_slider_value(v: f32, decimals: usize, suffix: &str, signed: bool) -> S
     }
 }
 
-fn parse_slider_input(raw: &str, suffix: &str) -> Option<f32> {
+pub fn parse_slider_input(raw: &str, suffix: &str) -> Option<f32> {
     let trimmed = raw.trim();
     let stripped = if !suffix.is_empty() {
         trimmed.strip_suffix(suffix.trim()).unwrap_or(trimmed).trim()
@@ -445,40 +496,72 @@ fn parse_slider_input(raw: &str, suffix: &str) -> Option<f32> {
     normalized.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
-fn paint_gradient_groove(painter: &egui::Painter, groove: Rect, gradient: SliderGradient, dark: bool) {
-    let (c_left, c_mid, c_right) = match gradient {
-        SliderGradient::None => return,
-        SliderGradient::Kelvin => (
-            Color32::from_rgb(0x4e, 0x89, 0xff),
-            Color32::from_rgb(0xe8, 0xe8, 0xec),
-            Color32::from_rgb(0xff, 0xaa, 0x44),
-        ),
-        SliderGradient::Tint => (
-            Color32::from_rgb(0x46, 0xc4, 0x78),
-            Color32::from_rgb(0xe8, 0xe8, 0xec),
-            Color32::from_rgb(0xe0, 0x58, 0xb0),
-        ),
+fn hsv_hue_rgb(hue_deg: f32) -> Color32 {
+    let h = hue_deg.rem_euclid(360.0) / 60.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = if h < 1.0 {
+        (1.0, x, 0.0)
+    } else if h < 2.0 {
+        (x, 1.0, 0.0)
+    } else if h < 3.0 {
+        (0.0, 1.0, x)
+    } else if h < 4.0 {
+        (0.0, x, 1.0)
+    } else if h < 5.0 {
+        (x, 0.0, 1.0)
+    } else {
+        (1.0, 0.0, x)
     };
+    Color32::from_rgb((r * 230.0 + 18.0) as u8, (g * 230.0 + 18.0) as u8, (b * 230.0 + 18.0) as u8)
+}
+
+fn paint_gradient_groove(painter: &egui::Painter, groove: Rect, gradient: SliderGradient, dark: bool) {
+    if gradient == SliderGradient::None {
+        return;
+    }
 
     let cap_r = (groove.height() * 0.5).max(1.5);
     let inner_left = groove.left() + cap_r;
     let inner_right = (groove.right() - cap_r).max(inner_left);
 
-    // Rounded endcaps matching the outer stops.
-    painter.circle_filled(Pos2::new(inner_left, groove.center().y), cap_r, c_left);
-    painter.circle_filled(Pos2::new(inner_right, groove.center().y), cap_r, c_right);
+    let color_at = |t: f32| -> Color32 {
+        match gradient {
+            SliderGradient::None => Color32::TRANSPARENT,
+            SliderGradient::Kelvin => {
+                let c_left = Color32::from_rgb(0x4e, 0x89, 0xff);
+                let c_mid = Color32::from_rgb(0xe8, 0xe8, 0xec);
+                let c_right = Color32::from_rgb(0xff, 0xaa, 0x44);
+                if t <= 0.5 {
+                    lerp_color(c_left, c_mid, t * 2.0)
+                } else {
+                    lerp_color(c_mid, c_right, (t - 0.5) * 2.0)
+                }
+            }
+            SliderGradient::Tint => {
+                let c_left = Color32::from_rgb(0x46, 0xc4, 0x78);
+                let c_mid = Color32::from_rgb(0xe8, 0xe8, 0xec);
+                let c_right = Color32::from_rgb(0xe0, 0x58, 0xb0);
+                if t <= 0.5 {
+                    lerp_color(c_left, c_mid, t * 2.0)
+                } else {
+                    lerp_color(c_mid, c_right, (t - 0.5) * 2.0)
+                }
+            }
+            SliderGradient::Hue => hsv_hue_rgb(t * 360.0),
+        }
+    };
 
-    let segments = 16usize;
+    // Rounded endcaps matching the outer stops.
+    painter.circle_filled(Pos2::new(inner_left, groove.center().y), cap_r, color_at(0.0));
+    painter.circle_filled(Pos2::new(inner_right, groove.center().y), cap_r, color_at(1.0));
+
+    let segments = if gradient == SliderGradient::Hue { 24usize } else { 16usize };
     let mut mesh = Mesh::default();
     let span_w = (inner_right - inner_left).max(0.5);
     for i in 0..=segments {
         let t = i as f32 / segments as f32;
         let x = inner_left + t * span_w;
-        let color = if t <= 0.5 {
-            lerp_color(c_left, c_mid, t * 2.0)
-        } else {
-            lerp_color(c_mid, c_right, (t - 0.5) * 2.0)
-        };
+        let color = color_at(t);
         mesh.vertices.push(Vertex { pos: Pos2::new(x, groove.top()), uv: egui::epaint::WHITE_UV, color });
         mesh.vertices.push(Vertex { pos: Pos2::new(x, groove.bottom()), uv: egui::epaint::WHITE_UV, color });
     }
@@ -495,7 +578,7 @@ fn paint_gradient_groove(painter: &egui::Painter, groove: Rect, gradient: Slider
     );
 }
 
-/// Capture One / Swift Mirume precision slider (delegates to [`precision_slider_gradient`]).
+/// Capture One / Swift Mirume precision slider (delegates to [`edit_slider_v2`]).
 #[allow(clippy::too_many_arguments)]
 pub fn precision_slider(
     ui: &mut Ui,
@@ -508,12 +591,23 @@ pub fn precision_slider(
     decimals: usize,
     suffix: &str,
 ) -> PrecisionSliderOut {
-    precision_slider_gradient(ui, p, id, label, value, range, default_value, decimals, suffix, SliderGradient::None)
+    edit_slider_v2(
+        ui,
+        p,
+        id,
+        label,
+        value,
+        range,
+        default_value,
+        decimals,
+        suffix,
+        SliderGradient::None,
+        SliderScale::Linear,
+    )
 }
 
-/// Capture One / Swift Mirume precision slider with optional Kelvin/Tint gradient
-/// track, click-to-edit inline numeric input, double-click reset on label/track,
-/// Option/Alt fine drag, and Option/Alt + scroll wheel nudging.
+/// Capture One / Swift Mirume precision slider with optional Kelvin/Tint/Hue
+/// gradient track (delegates to [`edit_slider_v2`]).
 #[allow(clippy::too_many_arguments)]
 pub fn precision_slider_gradient(
     ui: &mut Ui,
@@ -527,14 +621,57 @@ pub fn precision_slider_gradient(
     suffix: &str,
     gradient: SliderGradient,
 ) -> PrecisionSliderOut {
+    edit_slider_v2(ui, p, id, label, value, range, default_value, decimals, suffix, gradient, SliderScale::Linear)
+}
+
+/// Pro `EditSlider` v2 (`EditControls.swift` parity):
+/// - Fixed numeric readout box width (`SLIDER_READOUT_WIDTH = 58 pt >= 56 pt`) for zero layout jump.
+/// - No jump within `6 pt` of knob; clicking open track jumps then drags smoothly.
+/// - `⌥`-drag `0.1×` fine gearing with smooth mid-drag re-anchoring (zero snap).
+/// - `⌥`-scroll wheel / trackpad nudge (`range / 200.0` per notch) coalesced over `400 ms`
+///   into one single undo commit (`dragging = true` during burst, `stopped = true` after 400 ms idle).
+/// - Double-click label or knob resets to `default_value` as a single clean undo step.
+/// - Click numeric readout for inline keyboard entry (`Enter` or focus-loss commits, `Esc` reverts,
+///   accepts `.` and `,` decimal separators).
+/// - Linear and Mired (`2000..=50000 K`) scale + bipolar centre-origin fill + AccessKit `WidgetInfo::slider`.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_slider_v2(
+    ui: &mut Ui,
+    p: &Palette,
+    id: impl Hash,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    default_value: f32,
+    decimals: usize,
+    suffix: &str,
+    gradient: SliderGradient,
+    scale: SliderScale,
+) -> PrecisionSliderOut {
     let min = *range.start();
     let max = *range.end();
     let span = (max - min).max(1e-6);
     let signed = min < 0.0 && max > 0.0;
 
+    let to_unit = |v: f32| -> f32 {
+        match scale {
+            SliderScale::Linear => ((v - min) / span).clamp(0.0, 1.0),
+            SliderScale::Mired => mired_to_unit(v, min, max),
+        }
+    };
+    let from_unit = |u: f32| -> f32 {
+        match scale {
+            SliderScale::Linear => (min + u.clamp(0.0, 1.0) * span).clamp(min, max),
+            SliderScale::Mired => unit_to_mired(u, min, max),
+        }
+    };
+
     let base_id = ui.make_persistent_id(hash_salt(id));
     let edit_state_id = base_id.with("inline_edit");
-    let width = ui.available_width().max(80.0);
+    let drag_state_id = base_id.with("drag_state");
+    let nudge_state_id = base_id.with("scroll_nudge");
+
+    let width = ui.available_width().max(110.0);
     let header_h = 17.0;
     let track_h = 16.0;
     let total_h = header_h + track_h;
@@ -549,23 +686,21 @@ pub fn precision_slider_gradient(
     let readout_font = FontId::new(11.0, FontFamily::Monospace);
     let readout_color = if is_modified { p.text.gamma_multiply(0.92) } else { p.secondary.gamma_multiply(0.84) };
     let readout_galley = ui.painter().layout_no_wrap(readout_text, readout_font, readout_color);
-    let readout_w = if inline_edit.is_some() {
-        (readout_galley.size().x + 14.0).max(54.0).min((width * 0.55).max(54.0))
-    } else {
-        (readout_galley.size().x + 8.0).max(36.0)
-    };
 
+    // Strictly fixed numeric readout box width (>= 56 pt) so label & track rects NEVER shift during drag!
+    let readout_w = SLIDER_READOUT_WIDTH.min((width * 0.45).max(SLIDER_READOUT_WIDTH));
     let readout_rect = Rect::from_min_max(
-        Pos2::new(header_rect.right() - readout_w, header_rect.top()),
+        Pos2::new((header_rect.right() - readout_w).max(header_rect.left() + 24.0), header_rect.top()),
         header_rect.max,
     );
     let label_rect = Rect::from_min_max(
         header_rect.min,
-        Pos2::new(readout_rect.left() - 4.0, header_rect.bottom()),
+        Pos2::new((readout_rect.left() - 4.0).max(header_rect.left()), header_rect.bottom()),
     );
 
     let label_resp = ui.interact(label_rect, base_id.with("label"), Sense::click());
     let track_resp = ui.interact(track_rect, base_id.with("track"), Sense::click_and_drag());
+    track_resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(*value), label));
 
     let mut out = PrecisionSliderOut::default();
 
@@ -573,6 +708,21 @@ pub fn precision_slider_gradient(
     let track_left = track_rect.left() + track_pad;
     let track_right = (track_rect.right() - track_pad).max(track_left + 1.0);
     let track_w = (track_right - track_left).max(1.0);
+
+    // Flush coalesced ⌥-scroll nudge once 400 ms idle window elapses.
+    let pending_nudge: Option<ScrollNudgeState> = ui.ctx().data(|d| d.get_temp(nudge_state_id));
+    if let Some(ns) = pending_nudge
+        && let Some(ts) = ns.last_nudge
+    {
+        let elapsed = ts.elapsed();
+        if elapsed >= Duration::from_millis(SLIDER_NUDGE_COALESCE_MS) {
+            ui.ctx().data_mut(|d| d.remove_temp::<ScrollNudgeState>(nudge_state_id));
+            out.stopped = true;
+        } else {
+            let rem = Duration::from_millis(SLIDER_NUDGE_COALESCE_MS + 10).saturating_sub(elapsed);
+            ui.ctx().request_repaint_after(rem);
+        }
+    }
 
     // Inline numeric editor or clickable readout pill
     let mut readout_hovered = false;
@@ -611,19 +761,21 @@ pub fn precision_slider_gradient(
         let escape = ui.input(|i| i.key_pressed(Key::Escape));
 
         if escape {
+            // Esc reverts without committing.
             ui.ctx().data_mut(|d| d.remove_temp::<InlineSliderEdit>(edit_state_id));
-        } else if enter && (edit_resp.has_focus() || edit_resp.lost_focus()) {
-            if let Some(parsed) = parse_slider_input(&edit.draft, suffix) {
+        } else if (enter && (edit_resp.has_focus() || edit_resp.lost_focus())) || edit_resp.lost_focus() {
+            // Enter or focus-loss commits if edited (matching Swift EditControls.swift).
+            if edit.draft != edit.initial
+                && let Some(parsed) = parse_slider_input(&edit.draft, suffix)
+            {
                 let clamped = parsed.clamp(min, max);
                 if (clamped - *value).abs() > 1e-7 {
                     *value = clamped;
                     out.changed = true;
                 }
+                ui.ctx().data_mut(|d| d.remove_temp::<ScrollNudgeState>(nudge_state_id));
                 out.stopped = true;
             }
-            ui.ctx().data_mut(|d| d.remove_temp::<InlineSliderEdit>(edit_state_id));
-        } else if edit_resp.lost_focus() {
-            // Losing focus without Enter cancels.
             ui.ctx().data_mut(|d| d.remove_temp::<InlineSliderEdit>(edit_state_id));
         } else {
             ui.ctx().data_mut(|d| d.insert_temp(edit_state_id, edit.clone()));
@@ -635,17 +787,21 @@ pub fn precision_slider_gradient(
         if readout_resp.clicked() {
             let clean = if value.abs() < 0.5 * 10f32.powi(-(decimals as i32)).min(1e-5) { 0.0 } else { *value };
             let draft = format!("{clean:.decimals$}");
-            let state = InlineSliderEdit { draft, just_started: true };
+            let state = InlineSliderEdit { draft: draft.clone(), initial: draft, just_started: true };
             ui.ctx().data_mut(|d| d.insert_temp(edit_state_id, state.clone()));
             inline_edit = Some(state);
         }
     }
 
-    // Double-click on label or track resets to default.
+    // Double-click on label or track/knob resets to default as one single undo step.
     let reset_requested = label_resp.double_clicked() || track_resp.double_clicked();
 
     if reset_requested {
-        ui.ctx().data_mut(|d| d.remove_temp::<InlineSliderEdit>(edit_state_id));
+        ui.ctx().data_mut(|d| {
+            d.remove_temp::<InlineSliderEdit>(edit_state_id);
+            d.remove_temp::<SliderDragState>(drag_state_id);
+            d.remove_temp::<ScrollNudgeState>(nudge_state_id);
+        });
         let clamped_def = default_value.clamp(min, max);
         if (*value - clamped_def).abs() > 1e-7 {
             *value = clamped_def;
@@ -654,37 +810,76 @@ pub fn precision_slider_gradient(
         }
     } else if track_resp.dragged() {
         out.dragging = true;
+        ui.ctx().data_mut(|d| d.remove_temp::<ScrollNudgeState>(nudge_state_id));
         let alt = ui.input(|i| i.modifiers.alt);
-        let next = if alt {
-            let dx = track_resp.drag_delta().x;
-            (*value + (dx / track_w) * span * 0.12).clamp(min, max)
-        } else if let Some(pos) = track_resp.interact_pointer_pos() {
-            let t = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
-            (min + t * span).clamp(min, max)
-        } else {
-            *value
-        };
-        if (next - *value).abs() > 1e-7 {
-            *value = next;
-            out.changed = true;
+        if let Some(pos) = track_resp.interact_pointer_pos() {
+            let mut state: SliderDragState = match ui.ctx().data(|d| d.get_temp(drag_state_id)) {
+                Some(s) => s,
+                None => {
+                    // First drag frame: no jump within 6 pt of knob; click on open track jumps then drags smoothly!
+                    let cur_unit = to_unit(*value);
+                    let knob_x = track_left + cur_unit * track_w;
+                    let start_unit = if (pos.x - knob_x).abs() <= 6.0 {
+                        cur_unit
+                    } else {
+                        ((pos.x - track_left) / track_w).clamp(0.0, 1.0)
+                    };
+                    let jumped = from_unit(start_unit);
+                    if (jumped - *value).abs() > 1e-7 {
+                        *value = jumped;
+                        out.changed = true;
+                    }
+                    SliderDragState { anchor_unit: start_unit, anchor_x: pos.x, was_alt: alt }
+                }
+            };
+
+            // Re-anchor smoothly whenever ⌥ is pressed or released mid-drag (zero value snap!).
+            if alt != state.was_alt {
+                state.anchor_unit = to_unit(*value);
+                state.anchor_x = pos.x;
+                state.was_alt = alt;
+            }
+
+            let gain = if alt { 0.1 } else { 1.0 };
+            let delta_unit = ((pos.x - state.anchor_x) / track_w) * gain;
+            let next_unit = (state.anchor_unit + delta_unit).clamp(0.0, 1.0);
+            let next = from_unit(next_unit);
+            if (next - *value).abs() > 1e-7 {
+                *value = next;
+                out.changed = true;
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(drag_state_id, state));
         }
     } else if track_resp.clicked()
         && let Some(pos) = track_resp.interact_pointer_pos()
     {
-        let t = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
-        let next = (min + t * span).clamp(min, max);
-        if (next - *value).abs() > 1e-7 {
-            *value = next;
-            out.changed = true;
-            out.stopped = true;
+        ui.ctx().data_mut(|d| {
+            d.remove_temp::<SliderDragState>(drag_state_id);
+            d.remove_temp::<ScrollNudgeState>(nudge_state_id);
+        });
+        let cur_unit = to_unit(*value);
+        let knob_x = track_left + cur_unit * track_w;
+        // No jump within 6 pt of knob on simple click; open-track click jumps cleanly.
+        if (pos.x - knob_x).abs() > 6.0 {
+            let t = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+            let next = from_unit(t);
+            if (next - *value).abs() > 1e-7 {
+                *value = next;
+                out.changed = true;
+                out.stopped = true;
+            }
         }
+    } else {
+        ui.ctx().data_mut(|d| d.remove_temp::<SliderDragState>(drag_state_id));
     }
 
     if track_resp.drag_stopped() {
+        ui.ctx().data_mut(|d| d.remove_temp::<SliderDragState>(drag_state_id));
         out.stopped = true;
     }
 
-    // Option/Alt + scroll wheel while hovering nudges smoothly by 0.5% of range per tick.
+    // Option/Alt + scroll wheel while hovering nudges by `range / 200.0` per notch,
+    // coalesced over a 400 ms idle window into one single undo step.
     let slider_hovered = inline_edit.is_none()
         && (track_resp.hovered()
             || label_resp.hovered()
@@ -705,11 +900,18 @@ pub fn precision_slider_gradient(
             } else {
                 nudge_y.signum()
             };
-            let next = (*value + ticks * span * 0.005).clamp(min, max);
+            let next = match scale {
+                SliderScale::Linear => (*value + ticks * (span / 200.0)).clamp(min, max),
+                SliderScale::Mired => from_unit((to_unit(*value) + ticks / 200.0).clamp(0.0, 1.0)),
+            };
             if (next - *value).abs() > 1e-7 {
                 *value = next;
                 out.changed = true;
-                out.stopped = true;
+                out.dragging = true;
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(nudge_state_id, ScrollNudgeState { last_nudge: Some(Instant::now()) }));
+                ui.ctx()
+                    .request_repaint_after(Duration::from_millis(SLIDER_NUDGE_COALESCE_MS + 10));
             }
         }
     }
@@ -752,7 +954,7 @@ pub fn precision_slider_gradient(
             );
         }
 
-        // Value readout pill on right (hidden while inline TextEdit is active)
+        // Value readout pill on right (fixed width, hidden while inline TextEdit is active)
         if inline_edit.is_none() {
             if readout_hov_t > 0.01 {
                 let pill_bg = lerp_color(Color32::TRANSPARENT, p.hover, readout_hov_t);
@@ -765,10 +967,10 @@ pub fn precision_slider_gradient(
             painter.galley(readout_pos, readout_galley, readout_color);
         }
 
-        // Sleek 3.0 pt track groove with subtle default center tick
+        // Sleek 3.0 pt track groove with subtle default center tick & bipolar fill
         let cy = track_rect.center().y;
-        let val_t = ((*value - min) / span).clamp(0.0, 1.0);
-        let def_t = ((default_value - min) / span).clamp(0.0, 1.0);
+        let val_t = to_unit(*value);
+        let def_t = to_unit(default_value);
         let val_x = track_left + val_t * track_w;
         let def_x = track_left + def_t * track_w;
         let groove = Rect::from_min_max(Pos2::new(track_left, cy - 1.5), Pos2::new(track_right, cy + 1.5));
@@ -782,7 +984,7 @@ pub fn precision_slider_gradient(
                 Stroke::new(1.0, p.tertiary.gamma_multiply(0.72)),
             );
 
-            // Active accent bar from default_value to current value
+            // Active accent bar from default_value to current value (bipolar centre-origin fill)
             if (val_x - def_x).abs() > 0.75 {
                 let fill_rect = Rect::from_min_max(
                     Pos2::new(val_x.min(def_x), cy - 1.5),
@@ -816,6 +1018,225 @@ pub fn precision_slider_gradient(
     }
 
     out
+}
+
+// ============================================================================
+// Liquid Glass Widget Helpers (GlassPill / GlassCard + Surround-Adaptive Ink)
+// ============================================================================
+
+/// Returns a foreground/control [`Palette`] adapted to `is_light_surround`
+/// (`SurroundBg::is_light()`): crisp dark ink on `MidGrey`/`LightGrey`/`White`
+/// surrounds, luminous light ink on `Black`/`Dark` surrounds.
+pub fn glass_ink_palette(p: &Palette, is_light_surround: bool) -> Palette {
+    if is_light_surround {
+        Palette {
+            dark: false,
+            text: Color32::from_rgb(0x18, 0x18, 0x1c),
+            secondary: Color32::from_rgb(0x4a, 0x4a, 0x52),
+            tertiary: Color32::from_rgb(0x6e, 0x6e, 0x76),
+            hover: Color32::from_black_alpha(20),
+            hairline: Color32::from_black_alpha(28),
+            pill_bg: Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, 198),
+            pill_active: Color32::from_black_alpha(26),
+            pill_stroke: Color32::from_black_alpha(36),
+            slider_track: Color32::from_black_alpha(44),
+            ..*p
+        }
+    } else {
+        Palette {
+            dark: true,
+            text: Color32::from_rgb(0xf2, 0xf2, 0xf6),
+            secondary: Color32::from_rgb(0xb4, 0xb4, 0xbc),
+            tertiary: Color32::from_rgb(0x78, 0x78, 0x82),
+            hover: Color32::from_white_alpha(26),
+            hairline: Color32::from_white_alpha(28),
+            pill_bg: Color32::from_white_alpha(16),
+            pill_active: Color32::from_white_alpha(38),
+            pill_stroke: Color32::from_white_alpha(36),
+            slider_track: Color32::from_white_alpha(48),
+            ..*p
+        }
+    }
+}
+
+/// Emits a [`GlassPrimitive`] capsule (`GlassShape::Capsule`) into `out.glass_primitives`
+/// when `opacity >= 0.01`. `interactive_press` MUST be non-zero ONLY for single-button pills.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_glass_pill(
+    out: &mut Output,
+    rect: Rect,
+    scale_factor: f32,
+    is_light_surround: bool,
+    interactive_press: f32,
+    hover: f32,
+    opacity: f32,
+) {
+    if opacity < 0.01 || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let mut prim = GlassPrimitive::pill_pts(
+        [rect.min.x, rect.min.y, rect.width(), rect.height()],
+        scale_factor,
+        is_light_surround,
+    );
+    prim.interactive_press = interactive_press.clamp(0.0, 1.0);
+    prim.hover = hover.clamp(0.0, 1.0);
+    prim.opacity = opacity.clamp(0.0, 1.0);
+    out.glass_primitives.push(prim);
+}
+
+/// Emits a [`GlassPrimitive`] squircle card (`12.0 pt` default radius) into `out.glass_primitives`
+/// when `opacity >= 0.01`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_glass_card(
+    out: &mut Output,
+    rect: Rect,
+    radius_pt: f32,
+    scale_factor: f32,
+    is_light_surround: bool,
+    hover: f32,
+    opacity: f32,
+) {
+    if opacity < 0.01 || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let mut prim = GlassPrimitive::card_pts(
+        [rect.min.x, rect.min.y, rect.width(), rect.height()],
+        radius_pt,
+        scale_factor,
+        is_light_surround,
+    );
+    prim.hover = hover.clamp(0.0, 1.0);
+    prim.opacity = opacity.clamp(0.0, 1.0);
+    out.glass_primitives.push(prim);
+}
+
+/// Paints a surround-adaptive Liquid Glass capsule fallback shell + rim and emits its
+/// [`GlassPrimitive::pill_pts`] onto `out.glass_primitives`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_glass_pill_shell(
+    painter: &egui::Painter,
+    out: &mut Output,
+    rect: Rect,
+    scale_factor: f32,
+    is_light_surround: bool,
+    interactive_press: f32,
+    hover: f32,
+    opacity: f32,
+) {
+    let alpha = opacity.clamp(0.0, 1.0);
+    if alpha < 0.01 {
+        return;
+    }
+    emit_glass_pill(out, rect, scale_factor, is_light_surround, interactive_press, hover, alpha);
+    let r = CornerRadius::same(((rect.height() * 0.5).round()).clamp(4.0, 255.0) as u8);
+    let shadow_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x - 1.0, rect.min.y + 1.5),
+        Pos2::new(rect.max.x + 1.0, rect.max.y + 3.5),
+    );
+    let shadow_alpha = if is_light_surround { 32.0 } else { 72.0 };
+    painter.rect_filled(shadow_rect, r, Color32::from_black_alpha((shadow_alpha * alpha) as u8));
+    let (fill, rim) = if is_light_surround {
+        let bg_a = ((216.0 + 18.0 * hover) * alpha).round().clamp(0.0, 255.0) as u8;
+        let rim_a = ((38.0 + 20.0 * hover) * alpha).round().clamp(0.0, 255.0) as u8;
+        (Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, bg_a), Color32::from_black_alpha(rim_a))
+    } else {
+        let bg_a = ((196.0 + 22.0 * hover) * alpha).round().clamp(0.0, 255.0) as u8;
+        let rim_a = ((38.0 + 22.0 * hover) * alpha).round().clamp(0.0, 255.0) as u8;
+        (Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, bg_a), Color32::from_white_alpha(rim_a))
+    };
+    painter.rect_filled(rect, r, fill);
+    painter.rect_stroke(rect, r, Stroke::new(1.0, rim), StrokeKind::Inside);
+}
+
+/// Convenience container that wraps contents inside a floating Liquid Glass capsule
+/// (`GlassPill`) and records its [`GlassPrimitive::pill_pts`] in `out.glass_primitives`.
+pub fn glass_pill_frame<R>(
+    ui: &mut Ui,
+    out: &mut Output,
+    is_light_surround: bool,
+    interactive_single_button: bool,
+    opacity: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let alpha = opacity.clamp(0.0, 1.0);
+    let (fill, rim) = if is_light_surround {
+        (
+            Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, (216.0 * alpha) as u8),
+            Color32::from_black_alpha((38.0 * alpha) as u8),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, (196.0 * alpha) as u8),
+            Color32::from_white_alpha((38.0 * alpha) as u8),
+        )
+    };
+    let inner = egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0, rim))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.multiply_opacity(alpha);
+            add_contents(ui)
+        });
+    let rect = inner.response.rect;
+    let hovered = ui.rect_contains_pointer(rect);
+    let pressed = interactive_single_button && hovered && ui.input(|i| i.pointer.primary_down());
+    emit_glass_pill(
+        out,
+        rect,
+        ui.ctx().pixels_per_point(),
+        is_light_surround,
+        if pressed { 1.0 } else { 0.0 },
+        if hovered { 1.0 } else { 0.0 },
+        alpha,
+    );
+    inner
+}
+
+/// Convenience container that wraps contents inside a floating Liquid Glass squircle card
+/// (`GlassCard`, `12.0 pt` radius) and records its [`GlassPrimitive::card_pts`] in `out.glass_primitives`.
+pub fn glass_card_frame<R>(
+    ui: &mut Ui,
+    out: &mut Output,
+    is_light_surround: bool,
+    opacity: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let alpha = opacity.clamp(0.0, 1.0);
+    let (fill, rim) = if is_light_surround {
+        (
+            Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, (224.0 * alpha) as u8),
+            Color32::from_black_alpha((40.0 * alpha) as u8),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(0x18, 0x18, 0x1c, (214.0 * alpha) as u8),
+            Color32::from_white_alpha((42.0 * alpha) as u8),
+        )
+    };
+    let inner = egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0, rim))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.multiply_opacity(alpha);
+            add_contents(ui)
+        });
+    let rect = inner.response.rect;
+    let hovered = ui.rect_contains_pointer(rect);
+    emit_glass_card(
+        out,
+        rect,
+        12.0,
+        ui.ctx().pixels_per_point(),
+        is_light_surround,
+        if hovered { 1.0 } else { 0.0 },
+        alpha,
+    );
+    inner
 }
 
 /// Collapsible inspector section with hairline top divider, animated chevron,
@@ -1184,41 +1605,90 @@ pub fn histogram_widget(ui: &mut Ui, p: &Palette, hist: Option<&Histogram>, heig
 /// 11-segment Ansel Adams Zone System tonal reference strip (`Zone 0` black
 /// through `Zone X` pure white) drawn directly beneath the histogram.
 pub fn zone_strip(ui: &mut Ui, p: &Palette, height: f32) {
-    let h = height.max(6.0);
-    let w = ui.available_width().max(80.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let _ = interactive_zone_strip_with_height(ui, p, height.max(6.0), None, None);
+}
 
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let seg_w = rect.width() / 11.0;
-        for i in 0..11usize {
-            let x0 = rect.left() + (i as f32) * seg_w;
-            let x1 = if i == 10 { rect.right() } else { rect.left() + ((i + 1) as f32) * seg_w };
-            let seg = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
-            let luma = ((i as f32 / 10.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+/// Clickable 11-Zone Ansel Adams strip (`0, I..X`, `14 pt` height, `3 pt` gap,
+/// chip grey `(z + 0.5) / 11.0`). Clicking zone `z` returns `Some(next_active_zone)`
+/// toggling `active_zone`, and highlights `hovered_zone` with a crisp indicator border.
+pub fn interactive_zone_strip(
+    ui: &mut Ui,
+    p: &Palette,
+    active_zone: Option<u8>,
+    hovered_zone: Option<u8>,
+) -> Option<Option<u8>> {
+    interactive_zone_strip_with_height(ui, p, 14.0, active_zone, hovered_zone)
+}
+
+fn interactive_zone_strip_with_height(
+    ui: &mut Ui,
+    p: &Palette,
+    height: f32,
+    active_zone: Option<u8>,
+    hovered_zone: Option<u8>,
+) -> Option<Option<u8>> {
+    const ZONES: [&str; 11] = ["0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
+    const ZONE_NAMES: [&str; 11] = [
+        "Zone 0", "Zone I", "Zone II", "Zone III", "Zone IV", "Zone V", "Zone VI", "Zone VII", "Zone VIII",
+        "Zone IX", "Zone X",
+    ];
+    let h = height.max(8.0);
+    let w = ui.available_width().max(80.0);
+    let gap = 3.0f32;
+    let (rect, outer_resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+
+    let chip_w = ((rect.width() - gap * 10.0) / 11.0).max(4.0);
+    let mut toggled = None;
+
+    for (i, (&short, &tip)) in ZONES.iter().zip(ZONE_NAMES.iter()).enumerate() {
+        let z = i as u8;
+        let x0 = rect.left() + (i as f32) * (chip_w + gap);
+        let x1 = if i == 10 { rect.right() } else { (x0 + chip_w).min(rect.right()) };
+        let chip = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
+        let resp = ui
+            .interact(chip, outer_resp.id.with(("zone-chip", i)), Sense::click())
+            .on_hover_text(tip);
+        if resp.clicked() {
+            toggled = Some(if active_zone == Some(z) { None } else { Some(z) });
+        }
+
+        if ui.is_rect_visible(chip) {
+            let painter = ui.painter();
+            let luma = (((z as f32 + 0.5) / 11.0) * 255.0).round().clamp(0.0, 255.0) as u8;
             let fill = Color32::from_gray(luma);
-            let cr = match i {
-                0 => CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 },
-                10 => CornerRadius { nw: 0, sw: 0, ne: 3, se: 3 },
-                _ => CornerRadius::ZERO,
-            };
-            painter.rect_filled(seg, cr, fill);
-            if i > 0 {
-                let divider = if i <= 5 { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(44) };
-                painter.line_segment([Pos2::new(x0, rect.top() + 0.5), Pos2::new(x0, rect.bottom() - 0.5)], Stroke::new(0.75, divider));
+            let cr = CornerRadius::same(2);
+            painter.rect_filled(chip, cr, fill);
+
+            let is_active = active_zone == Some(z);
+            let is_hovered = hovered_zone == Some(z) || resp.hovered();
+            if is_active {
+                painter.rect_stroke(chip, cr, Stroke::new(1.8, p.accent), StrokeKind::Inside);
+            } else if is_hovered {
+                let border = if z <= 5 { Color32::WHITE } else { p.accent };
+                painter.rect_stroke(chip, cr, Stroke::new(1.3, border), StrokeKind::Inside);
+            } else {
+                let subtle = if z <= 5 { Color32::from_white_alpha(28) } else { Color32::from_black_alpha(48) };
+                painter.rect_stroke(chip, cr, Stroke::new(0.75, subtle), StrokeKind::Inside);
+            }
+
+            if h >= 12.0 && chip.width() >= 11.0 {
+                let label_color = if z <= 5 {
+                    Color32::from_rgba_unmultiplied(0xf0, 0xf0, 0xf5, if is_active { 245 } else { 175 })
+                } else {
+                    Color32::from_rgba_unmultiplied(0x18, 0x18, 0x1c, if is_active { 245 } else { 185 })
+                };
+                painter.text(
+                    chip.center(),
+                    Align2::CENTER_CENTER,
+                    short,
+                    FontId::new(8.0, if is_active { semibold() } else { FontFamily::Proportional }),
+                    label_color,
+                );
             }
         }
-        painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
     }
 
-    if let Some(pos) = resp.hover_pos() {
-        let idx = (((pos.x - rect.left()) / rect.width().max(1.0)) * 11.0).floor().clamp(0.0, 10.0) as usize;
-        const ZONES: [&str; 11] = [
-            "Zone 0", "Zone I", "Zone II", "Zone III", "Zone IV", "Zone V", "Zone VI", "Zone VII", "Zone VIII",
-            "Zone IX", "Zone X",
-        ];
-        resp.on_hover_text(ZONES[idx]);
-    }
+    toggled
 }
 
 /// Compact removable filter pill chip (`label ×`). Returns `true` when dismissed.

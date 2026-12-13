@@ -10,11 +10,23 @@
 //! changed files on the root's volume queue (Pass B). The items a window
 //! shows are the library's grid rows.
 
+pub mod develop_services;
+pub mod immich_service;
 pub mod team_folder;
 pub mod team_sync;
+pub mod workflow;
 
+pub use develop_services::{
+    SessionAiMaskKind, convert_detected_faces, estimate_auto_wb, pick_white_balance_at, sample_color_range_at,
+    sample_linear_patch,
+};
+pub use immich_service::{ImmichConfigInput, is_under_immich_marker};
 pub use team_folder::{SegmentContents, TeamFolder, TeamFolderError};
 pub use team_sync::{ClaimOutcome, TeamPhase, TeamStatus, TeamSync};
+pub use workflow::{
+    CardImportReport, CardImportRequest, ForeignXmpInfo, ProjectInfo, QueryScope, TrashHistory, file_modified_secs,
+    smart_album_matching_keys,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,16 +34,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use mirume_core::{CommandError, MediaKind, ObservedFile, Outcome, Registry, catalog};
+use mirume_db::project::ProjectDocument;
 use mirume_db::{DbError, Library};
+use mirume_develop::look_match::{LookMatchModel, ReferenceLookStore};
+use mirume_develop::lut::FilmLutRegistry;
 use mirume_develop::{
     BlackAndWhite, Clarity, ClarityMode, Dehaze, EditHistory, EditRecipe, ExportFormat, ExportOptions, Exposure,
     Grain, HighDynamicRange, Layer, LayerAdjustments, Mask, TileImage, Vignette, WhiteBalance, export_tiled_image,
 };
 use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
+use mirume_immich::{KeyringSecretStore, SecretStore};
 use mirume_ingest::pass_b::{self, Job};
 use mirume_ingest::{ListOptions, Scheduler, priority};
+use mirume_media::full_meta::MetadataReader;
 use mirume_media::{DecoderScratch, PreviewPurpose, ThumbJob, ThumbOptions, ThumbStats, ThumbnailStore};
+use mirume_ml::CachedVisionService;
 use serde_json::json;
 
 /// Listing and metadata batches written per transaction.
@@ -94,6 +112,15 @@ pub struct Session {
     viewing: bool,
     last_scan: Option<ScanStats>,
     edit_histories: HashMap<i64, EditHistory>,
+    project: Option<ProjectDocument>,
+    recent_projects: Vec<PathBuf>,
+    trash_history: TrashHistory,
+    metadata_reader: MetadataReader,
+    film_luts: Option<Arc<FilmLutRegistry>>,
+    look_match_model: Option<Arc<LookMatchModel>>,
+    reference_looks: Option<ReferenceLookStore>,
+    vision: Option<Arc<CachedVisionService>>,
+    immich_secrets: Arc<dyn SecretStore>,
     /// Bumped on every change, so a UI knows when to rebuild.
     revision: u64,
 }
@@ -138,6 +165,9 @@ impl Session {
             std::env::consts::OS,
             concat!("Mirume ", env!("CARGO_PKG_VERSION")),
         );
+        let reference_looks = library.path().and_then(|p| p.parent()).map(|dir| {
+            ReferenceLookStore::with_gate(dir.join("reference_looks"), Arc::clone(&gate))
+        });
         let mut s = Self {
             fs,
             gate,
@@ -151,6 +181,15 @@ impl Session {
             viewing: false,
             last_scan: None,
             edit_histories: HashMap::new(),
+            project: None,
+            recent_projects: Vec::new(),
+            trash_history: TrashHistory::default(),
+            metadata_reader: MetadataReader::new(),
+            film_luts: FilmLutRegistry::load_bundled().ok().map(Arc::new),
+            look_match_model: None,
+            reference_looks,
+            vision: None,
+            immich_secrets: Arc::new(KeyringSecretStore::new()),
             revision: 0,
         };
         for r in s.library.roots().unwrap_or_default() {

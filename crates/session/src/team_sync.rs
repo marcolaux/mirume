@@ -264,6 +264,17 @@ impl TeamSync {
         self.status.clone()
     }
 
+    /// Resets colleague journal cursors and parked retry watermark, then re-reads
+    /// every colleague segment cleanly (`TeamForceReadAgain`).
+    pub fn force_read_again(&mut self) -> TeamStatus {
+        if let Err(e) = self.library.reset_team_cursors() {
+            self.status.phase = TeamPhase::Failed(e.to_string());
+            return self.status.clone();
+        }
+        self.parked_retry_watermark = -1;
+        self.sync()
+    }
+
     fn sync_inner(&mut self) -> Result<(), String> {
         let Some(m) = self.library.team_membership().map_err(|e| e.to_string())? else {
             self.status = TeamStatus::default();

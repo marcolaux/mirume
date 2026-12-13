@@ -14,8 +14,8 @@ use mirume_grid::{
 };
 use mirume_media::ThumbnailStore;
 use mirume_viewer::{
-    FsPreviewProvider, HistogramSlot, ImageSizeSlot, SandboxedRawProvider, ViewSlot as ViewerViewSlot, ViewerLayer,
-    ViewerOptions, ViewerRenderer,
+    FsPreviewProvider, HistogramSlot, ImageSizeSlot, PointerSampleSlot, SandboxedRawProvider, ViewSlot as ViewerViewSlot,
+    ViewerLayer, ViewerOptions, ViewerRenderer,
 };
 
 #[repr(u8)]
@@ -40,6 +40,14 @@ impl ActiveMode {
     }
 }
 
+/// One physical-pixel GPU viewport for a leaf pane in a multi-pane workspace tree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneLayerViewport {
+    pub pane_id: u64,
+    pub is_viewer: bool,
+    pub rect: PxRect,
+}
+
 /// Control handle kept by the main thread to steer [`ContentLayer`] on the
 /// render thread and share the live GPU histogram slot.
 #[derive(Clone)]
@@ -47,8 +55,10 @@ pub struct LayerHandle {
     mode: Arc<AtomicU8>,
     refresh_thumbs: Arc<AtomicBool>,
     split_rects: Arc<Mutex<Option<(PxRect, PxRect)>>>,
+    pane_viewports: Arc<Mutex<Vec<PaneLayerViewport>>>,
     histogram_slot: HistogramSlot,
     image_size_slot: ImageSizeSlot,
+    pointer_sample_slot: PointerSampleSlot,
 }
 
 impl LayerHandle {
@@ -57,8 +67,10 @@ impl LayerHandle {
             mode: Arc::new(AtomicU8::new(initial as u8)),
             refresh_thumbs: Arc::new(AtomicBool::new(false)),
             split_rects: Arc::new(Mutex::new(None)),
+            pane_viewports: Arc::new(Mutex::new(Vec::new())),
             histogram_slot: HistogramSlot::new(),
             image_size_slot: ImageSizeSlot::new(),
+            pointer_sample_slot: PointerSampleSlot::new(),
         }
     }
 
@@ -85,6 +97,16 @@ impl LayerHandle {
         *self.split_rects.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Publishes multi-pane GPU viewports from `Output::panes` in physical pixels.
+    pub fn set_pane_viewports(&self, panes: Vec<PaneLayerViewport>) {
+        *self.pane_viewports.lock().unwrap_or_else(|e| e.into_inner()) = panes;
+    }
+
+    #[allow(dead_code)]
+    pub fn pane_viewports(&self) -> Vec<PaneLayerViewport> {
+        self.pane_viewports.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Shared slot populated with the latest settled GPU histogram by the
     /// render thread's [`ViewerRenderer`].
     pub fn histogram_slot(&self) -> HistogramSlot {
@@ -94,6 +116,11 @@ impl LayerHandle {
     /// Exact GPU-rendered oriented `(width, height)` of the active viewer frame.
     pub fn active_viewer_image_size(&self) -> Option<(u32, u32)> {
         self.image_size_slot.get()
+    }
+
+    /// Non-blocking 3×3 pointer RGB/zone readback slot populated by `ViewerRenderer`.
+    pub fn pointer_sample_slot(&self) -> PointerSampleSlot {
+        self.pointer_sample_slot.clone()
     }
 }
 
@@ -130,6 +157,8 @@ pub struct ContentLayer {
     viewer: Option<ViewerLayer>,
     test_pattern: Option<TestPattern>,
     split_rects: Option<(PxRect, PxRect)>,
+    prepared_panes: Vec<PaneLayerViewport>,
+    full_target_px: (u32, u32),
 }
 
 struct GridInit {
@@ -164,6 +193,8 @@ impl ContentLayer {
                 viewer: None,
                 test_pattern: Some(TestPattern::new(gpu, format, size, animate)),
                 split_rects: None,
+                prepared_panes: Vec::new(),
+                full_target_px: (1, 1),
             };
         }
 
@@ -178,6 +209,8 @@ impl ContentLayer {
             viewer: None,
             test_pattern: None,
             split_rects: None,
+            prepared_panes: Vec::new(),
+            full_target_px: (1, 1),
         }
     }
 
@@ -213,6 +246,7 @@ impl ContentLayer {
         let options = ViewerOptions {
             histogram_slot: Some(self.handle.histogram_slot()),
             image_size_slot: Some(self.handle.image_size_slot.clone()),
+            pointer_sample_slot: Some(self.handle.pointer_sample_slot.clone()),
             ..ViewerOptions::default()
         };
         self.viewer = Some(ViewerLayer::new(
@@ -275,6 +309,11 @@ impl Layer for ContentLayer {
         {
             grid.renderer_mut().refresh_thumbnails();
         }
+        self.prepared_panes.clear();
+        self.full_target_px = (
+            (frame.viewport.x + frame.viewport.w).ceil().max(1.0) as u32,
+            (frame.viewport.y + frame.viewport.h).ceil().max(1.0) as u32,
+        );
         match self.handle.mode() {
             ActiveMode::Empty => {
                 self.split_rects = None;
@@ -300,36 +339,83 @@ impl Layer for ContentLayer {
                 }
             }
             ActiveMode::Split => {
-                self.ensure_grid(frame);
-                self.ensure_viewer(frame);
-                let (raw_left, raw_right) =
-                    self.handle.split_rects().unwrap_or_else(|| default_split_rects(frame.viewport));
-                let left = clamp_to_bounds(raw_left, frame.viewport);
-                let right = clamp_to_bounds(raw_right, frame.viewport);
-                self.split_rects = Some((left, right));
-                if !left.is_empty()
-                    && let Some(grid) = self.grid.as_mut()
-                {
-                    let left_frame = FrameInfo {
-                        gpu: frame.gpu,
-                        format: frame.format,
-                        extended: frame.extended,
-                        viewport: left,
-                        time: frame.time,
-                    };
-                    grid.prepare(&left_frame);
-                }
-                if !right.is_empty()
-                    && let Some(viewer) = self.viewer.as_mut()
-                {
-                    let right_frame = FrameInfo {
-                        gpu: frame.gpu,
-                        format: frame.format,
-                        extended: frame.extended,
-                        viewport: right,
-                        time: frame.time,
-                    };
-                    viewer.prepare(&right_frame);
+                let panes = self.handle.pane_viewports();
+                if panes.len() >= 2 {
+                    self.split_rects = None;
+                    let has_grid = panes.iter().any(|p| !p.is_viewer);
+                    let has_viewer = panes.iter().any(|p| p.is_viewer);
+                    if has_grid {
+                        self.ensure_grid(frame);
+                    }
+                    if has_viewer {
+                        self.ensure_viewer(frame);
+                    }
+                    let mut clamped_panes = Vec::with_capacity(panes.len());
+                    for mut p in panes {
+                        p.rect = clamp_to_bounds(p.rect, frame.viewport);
+                        if !p.rect.is_empty() {
+                            clamped_panes.push(p);
+                        }
+                    }
+                    if let Some(grid) = self.grid.as_mut()
+                        && let Some(view) = grid.slot().latest()
+                    {
+                        let grid_vps: Vec<(u64, &mirume_grid::View, PxRect)> = clamped_panes
+                            .iter()
+                            .filter(|p| !p.is_viewer)
+                            .map(|p| (p.pane_id, &*view, p.rect))
+                            .collect();
+                        if !grid_vps.is_empty() {
+                            grid.renderer_mut().prepare_viewports(&grid_vps);
+                        }
+                    }
+                    if let Some(viewer) = self.viewer.as_mut()
+                        && let Some(view) = viewer.slot().latest()
+                    {
+                        let mut first_viewer = true;
+                        for p in clamped_panes.iter().filter(|p| p.is_viewer) {
+                            let r = [p.rect.x, p.rect.y, p.rect.w, p.rect.h];
+                            if first_viewer {
+                                viewer.renderer_mut().prepare_rect(&view, r);
+                                first_viewer = false;
+                            } else {
+                                viewer.renderer_mut().prepare_secondary_viewport(p.pane_id.max(1), &view, r);
+                            }
+                        }
+                    }
+                    self.prepared_panes = clamped_panes;
+                } else {
+                    self.ensure_grid(frame);
+                    self.ensure_viewer(frame);
+                    let (raw_left, raw_right) =
+                        self.handle.split_rects().unwrap_or_else(|| default_split_rects(frame.viewport));
+                    let left = clamp_to_bounds(raw_left, frame.viewport);
+                    let right = clamp_to_bounds(raw_right, frame.viewport);
+                    self.split_rects = Some((left, right));
+                    if !left.is_empty()
+                        && let Some(grid) = self.grid.as_mut()
+                    {
+                        let left_frame = FrameInfo {
+                            gpu: frame.gpu,
+                            format: frame.format,
+                            extended: frame.extended,
+                            viewport: left,
+                            time: frame.time,
+                        };
+                        grid.prepare(&left_frame);
+                    }
+                    if !right.is_empty()
+                        && let Some(viewer) = self.viewer.as_mut()
+                    {
+                        let right_frame = FrameInfo {
+                            gpu: frame.gpu,
+                            format: frame.format,
+                            extended: frame.extended,
+                            viewport: right,
+                            time: frame.time,
+                        };
+                        viewer.prepare(&right_frame);
+                    }
                 }
             }
         }
@@ -354,7 +440,24 @@ impl Layer for ContentLayer {
                 }
             }
             ActiveMode::Split => {
-                if let Some((left, right)) = self.split_rects {
+                if !self.prepared_panes.is_empty() {
+                    let mut first_viewer = true;
+                    for p in &self.prepared_panes {
+                        if !p.is_viewer {
+                            if let Some(grid) = self.grid.as_ref() {
+                                grid.renderer().draw_viewport(pass, p.pane_id, self.full_target_px);
+                            }
+                        } else if let Some(viewer) = self.viewer.as_ref() {
+                            let id = if first_viewer {
+                                first_viewer = false;
+                                0
+                            } else {
+                                p.pane_id.max(1)
+                            };
+                            viewer.renderer().draw_viewport(pass, id, self.full_target_px);
+                        }
+                    }
+                } else if let Some((left, right)) = self.split_rects {
                     if let Some(grid) = self.grid.as_ref()
                         && set_sub_viewport(pass, left)
                     {

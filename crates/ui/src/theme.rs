@@ -6,7 +6,169 @@ use std::sync::Arc;
 
 use egui::epaint::Shadow;
 use egui::epaint::text::VariationCoords;
-use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, Stroke, TextStyle};
+use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, Stroke, StrokeKind, TextStyle};
+use mirume_gpu::liquid_glass::GlassPrimitive;
+
+use crate::state::{Output, Settings, SurroundBg};
+
+/// Swift `ViewerView.swift` chrome timing tokens (in seconds).
+pub struct ChromeTiming;
+
+impl ChromeTiming {
+    pub const QUICK_FADE: f32 = 0.15;
+    pub const PANEL_SLIDE: f32 = 0.22;
+    pub const REVEAL_HOLD: f32 = 2.0;
+    pub const CURSOR_HOLD: f32 = 2.0;
+    pub const TOOL_HINT_HOLD: f32 = 3.0;
+    pub const PEEK_DWELL: f32 = 0.18;
+    pub const PEEK_GRACE: f32 = 0.18;
+}
+
+/// Smoothly animates a boolean in `[0.0, 1.0]`, snapping immediately when
+/// macOS *Reduce Motion* is enabled or `duration <= 0.0`.
+pub fn anim_bool(ctx: &egui::Context, id: egui::Id, value: bool, duration: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion || duration <= 0.0 {
+        if value { 1.0 } else { 0.0 }
+    } else {
+        ctx.animate_bool_with_time(id, value, duration)
+    }
+}
+
+/// Returns `true` on `MidGrey`, `LightGrey`, and `White` viewer surrounds so
+/// floating Liquid Glass pills switch to dark-on-light frost and ink.
+#[inline]
+pub const fn surround_is_light(bg: SurroundBg) -> bool {
+    bg.is_light()
+}
+
+/// Foreground ink and hairline rim tokens derived from a viewer surround tone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurroundScheme {
+    pub is_light: bool,
+}
+
+impl SurroundScheme {
+    pub const fn from_surround(bg: SurroundBg) -> Self {
+        Self { is_light: surround_is_light(bg) }
+    }
+
+    pub const fn ink_primary(self) -> Color32 {
+        if self.is_light {
+            Color32::from_rgb(0x16, 0x16, 0x18)
+        } else {
+            Color32::from_rgb(0xf4, 0xf4, 0xf7)
+        }
+    }
+
+    pub const fn ink_secondary(self) -> Color32 {
+        if self.is_light {
+            Color32::from_rgb(0x4a, 0x4a, 0x52)
+        } else {
+            Color32::from_rgb(0xc2, 0xc2, 0xca)
+        }
+    }
+
+    pub fn rim_color(self, hover: f32, opacity: f32) -> Color32 {
+        let h = hover.clamp(0.0, 1.0);
+        let op = opacity.clamp(0.0, 1.0);
+        if self.is_light {
+            let a = ((30.0 + 24.0 * h) * op).round().clamp(0.0, 255.0) as u8;
+            Color32::from_black_alpha(a)
+        } else {
+            let a = ((34.0 + 28.0 * h) * op).round().clamp(0.0, 255.0) as u8;
+            Color32::from_white_alpha(a)
+        }
+    }
+}
+
+/// Emits a floating Liquid Glass capsule (`GlassPill`) for `LiquidGlassPass`
+/// and paints only a crisp subtle hairline rim in egui so the GPU frosted
+/// backdrop shines underneath crisp text and vector icons.
+pub fn emit_glass_pill(
+    ui: &egui::Ui,
+    out: &mut Output,
+    rect: egui::Rect,
+    is_light_surround: bool,
+    interactive_press: f32,
+    hover: f32,
+    opacity: f32,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if !rect.is_positive() || op <= 0.004 {
+        return;
+    }
+    let scale = ui.ctx().pixels_per_point();
+    let mut prim = GlassPrimitive::pill_pts(
+        [rect.min.x, rect.min.y, rect.width(), rect.height()],
+        scale,
+        is_light_surround,
+    );
+    prim.interactive_press = interactive_press.clamp(0.0, 1.0);
+    prim.hover = hover.clamp(0.0, 1.0);
+    prim.opacity = op;
+    out.glass_primitives.push(prim);
+
+    if ui.is_rect_visible(rect) {
+        let radius = CornerRadius::same((rect.width().min(rect.height()) * 0.5).round().clamp(1.0, 255.0) as u8);
+        let scheme = SurroundScheme { is_light: is_light_surround };
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, scheme.rim_color(hover, op)), StrokeKind::Inside);
+    }
+}
+
+/// Emits a floating Liquid Glass squircle card (`GlassCard`: `12.0 pt` default,
+/// `5.0 pt` for `DateTimelineScroller`) for `LiquidGlassPass` and paints only
+/// a delicate hairline rim in egui.
+pub fn emit_glass_card(
+    ui: &egui::Ui,
+    out: &mut Output,
+    rect: egui::Rect,
+    radius_pt: f32,
+    is_light_surround: bool,
+    hover: f32,
+    opacity: f32,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if !rect.is_positive() || op <= 0.004 {
+        return;
+    }
+    let scale = ui.ctx().pixels_per_point();
+    let mut prim = GlassPrimitive::card_pts(
+        [rect.min.x, rect.min.y, rect.width(), rect.height()],
+        radius_pt,
+        scale,
+        is_light_surround,
+    );
+    prim.hover = hover.clamp(0.0, 1.0);
+    prim.opacity = op;
+    out.glass_primitives.push(prim);
+
+    if ui.is_rect_visible(rect) {
+        let radius = CornerRadius::same(radius_pt.round().clamp(0.0, 255.0) as u8);
+        let scheme = SurroundScheme { is_light: is_light_surround };
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, scheme.rim_color(hover, op)), StrokeKind::Inside);
+    }
+}
+
+/// Strict Color-Grading Guardrail surface fill for the Sidebar & empty titlebar band ONLY.
+///
+/// When `settings.liquid_glass_transparency && !reduce_transparency`, returns a translucent
+/// tint (`alpha = 186` dark / `198` light) so native macOS behind-window vibrancy softly
+/// tints navigation chrome. When disabled or *Reduce Transparency* is active, returns
+/// strictly opaque `p.panel` (`alpha = 255`).
+///
+/// `p.panel` (Develop/Edit Inspector) and `p.content` remain strictly `alpha = 255` opaque
+/// so desktop wallpaper hues never bleed into photo grading surfaces.
+pub fn sidebar_surface_fill(p: &Palette, settings: &Settings, reduce_transparency: bool) -> Color32 {
+    if settings.liquid_glass_transparency && !reduce_transparency {
+        if p.dark {
+            Color32::from_rgba_unmultiplied(0x22, 0x22, 0x25, 186)
+        } else {
+            Color32::from_rgba_unmultiplied(0xef, 0xef, 0xf2, 198)
+        }
+    } else {
+        p.panel
+    }
+}
 
 /// The system's look, read by the app's platform layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,6 +202,9 @@ pub struct Palette {
     pub dark: bool,
     pub window: Color32,
     pub toolbar: Color32,
+    /// Strictly opaque (`alpha = 255`) neutral surface for Develop/Edit Inspector
+    /// and solid sidebar fallback (color-grading guardrail).
+    pub panel: Color32,
     pub sidebar: Color32,
     /// Subtle neutral macOS source-list selection capsule in the sidebar.
     pub sidebar_selected: Color32,
@@ -85,6 +250,7 @@ impl Palette {
                 dark: true,
                 window: Color32::from_rgb(0x1e, 0x1e, 0x1e),
                 toolbar: Color32::from_rgb(0x28, 0x28, 0x2a),
+                panel: Color32::from_rgb(0x24, 0x24, 0x26),
                 sidebar: Color32::from_rgb(0x24, 0x24, 0x26),
                 sidebar_selected: Color32::from_rgb(0x36, 0x36, 0x3a),
                 content: Color32::from_rgb(0x16, 0x16, 0x18),
@@ -113,6 +279,7 @@ impl Palette {
                 dark: false,
                 window: Color32::from_rgb(0xff, 0xff, 0xff),
                 toolbar: Color32::from_rgb(0xf5, 0xf5, 0xf7),
+                panel: Color32::from_rgb(0xee, 0xee, 0xf0),
                 sidebar: Color32::from_rgb(0xee, 0xee, 0xf0),
                 sidebar_selected: Color32::from_rgb(0xe0, 0xe0, 0xe5),
                 content: Color32::from_rgb(0xfa, 0xfa, 0xfb),

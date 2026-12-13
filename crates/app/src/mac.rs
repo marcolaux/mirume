@@ -1,18 +1,31 @@
-//! macOS glue the toolkit lacks: the system's appearance and accent colour,
-//! the system font, dragging files out to Finder, Zoom by the user's
-//! title-bar preference, Show in Finder, and the display's EDR headroom.
+//! macOS glue the toolkit lacks: native behind-window vibrancy & Liquid Glass
+//! probing, Accessibility queries (`reduce_transparency`, `reduce_motion`),
+//! traffic-light fading, stylus/Force-Touch `NSEvent.pressure`, rich
+//! `NSPasteboard` file-URL & text copy, synthesized `AVAudioPlayer` rating
+//! chime, `NSAppleEventManager` Open-File / Dock drop handling, system
+//! appearance & accent colour, system fonts, dragging files out to Finder,
+//! title-bar Zoom, Show in Finder, and the display's EDR headroom.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use mirume_ui::theme::{SystemFonts, SystemLook};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSColorSpace, NSDragOperation, NSDraggingContext,
-    NSDraggingItem, NSDraggingSession, NSDraggingSource, NSView, NSWindow, NSWorkspace,
+    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSColor, NSColorSpace,
+    NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSPasteboard,
+    NSPasteboardTypeString, NSPasteboardWriting, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowOrderingMode, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL, NSUserDefaults, ns_string};
+use objc2_avf_audio::AVAudioPlayer;
+use objc2_foundation::{
+    NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSData, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSString, NSURL, NSUserDefaults, ns_string,
+};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -200,5 +213,367 @@ pub fn place_on_screen(window: &Window, most_headroom: bool) {
             visible.origin.y + (visible.size.height - size.height).max(0.0) / 2.0,
         );
         w.setFrame_display(NSRect::new(origin, size), true);
+    }
+}
+
+// ---- Accessibility queries -------------------------------------------------------
+
+/// System Settings -> Accessibility -> Display -> Reduce Transparency.
+pub fn reduce_transparency() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+}
+
+/// System Settings -> Accessibility -> Display -> Reduce Motion.
+pub fn reduce_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+// ---- Behind-Window Vibrancy (Sidebar & Titlebar) ---------------------------------
+
+thread_local! {
+    static VIBRANCY_VIEWS: RefCell<HashMap<isize, Retained<NSView>>> = RefCell::new(HashMap::new());
+}
+
+/// Returns true when macOS 26/27 AppKit `NSGlassEffectView` is present at runtime.
+pub fn has_native_glass_effect_view() -> bool {
+    AnyClass::get(c"NSGlassEffectView").is_some()
+}
+
+/// Configures native behind-window vibrancy for the Sidebar & empty titlebar
+/// while keeping the photo/video canvas and Develop Inspector strictly opaque
+/// (`alpha = 1.0` emitted by egui/wgpu).
+///
+/// Honors `reduce_transparency()` live: when `enabled == false` or Reduce
+/// Transparency is active, hides the behind-window effect view and restores an
+/// opaque `NSWindow` and `CALayer`.
+pub fn install_window_vibrancy(window: &Window, enabled: bool) {
+    let (Some(mtm), Some(view), Some(w)) = (mtm(), ns_view(window), ns_window(window)) else {
+        return;
+    };
+    let active = enabled && !reduce_transparency();
+    let win_num = w.windowNumber();
+
+    w.setOpaque(!active);
+    if active {
+        w.setBackgroundColor(Some(&NSColor::clearColor()));
+    } else {
+        w.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+    }
+
+    // Ensure winit's NSView backing CALayer / CAMetalLayer honors transparency.
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setOpaque(!active);
+        // SAFETY: `layer` is owned by the view on the main thread; sublayers are CALayers.
+        if let Some(sublayers) = unsafe { layer.sublayers() } {
+            for i in 0..sublayers.count() {
+                let sub = sublayers.objectAtIndex(i);
+                sub.setOpaque(!active);
+            }
+        }
+    }
+
+    // Probe macOS 26+ NSGlassEffectView availability (we use NSVisualEffectView
+    // BehindWindow + Sidebar material for desktop wallpaper blur behind our
+    // premultiplied wgpu Metal surface so it works cleanly across macOS 13..27).
+    let _native_glass_available = has_native_glass_effect_view();
+
+    VIBRANCY_VIEWS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(existing) = map.get(&win_num) {
+            existing.setHidden(!active);
+            return;
+        }
+        if !active {
+            return;
+        }
+        // Attach an NSVisualEffectView behind winit's Metal contentView in NSThemeFrame.
+        // SAFETY: `superview` is the window's theme frame owned by AppKit on the main thread.
+        let Some(superview) = (unsafe { view.superview() }) else {
+            return;
+        };
+        let frame = view.frame();
+        let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        effect.setMaterial(NSVisualEffectMaterial::Sidebar);
+        effect.setState(NSVisualEffectState::Active);
+        effect.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        let effect_as_view: Retained<NSView> = Retained::into_super(effect);
+        superview.addSubview_positioned_relativeTo(
+            &effect_as_view,
+            NSWindowOrderingMode::Below,
+            Some(&view),
+        );
+        map.insert(win_num, effect_as_view);
+    });
+}
+
+/// Releases any tracked behind-window vibrancy view when a window closes.
+pub fn remove_window_vibrancy(window: &Window) {
+    let Some(w) = ns_window(window) else { return };
+    let win_num = w.windowNumber();
+    VIBRANCY_VIEWS.with(|cell| {
+        if let Some(v) = cell.borrow_mut().remove(&win_num) {
+            v.removeFromSuperview();
+        }
+    });
+}
+
+// ---- Focus Mode Traffic Lights Fade ----------------------------------------------
+
+/// Smoothly fades macOS Close / Minimize / Zoom window buttons (used by `⇧F` Focus Mode).
+pub fn set_traffic_lights_alpha(window: &Window, alpha: f32) {
+    let Some(w) = ns_window(window) else { return };
+    let a = f64::from(alpha.clamp(0.0, 1.0));
+    for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+        if let Some(btn) = w.standardWindowButton(kind) {
+            btn.setAlphaValue(a);
+        }
+    }
+}
+
+// ---- Stylus / Force-Touch Pressure -----------------------------------------------
+
+/// Reads live pressure (`0.0..=1.0`) from the current AppKit `NSEvent`
+/// (Wacom / Apple Pencil / Force Touch trackpad), defaulting to `1.0` for standard
+/// mouse clicks where AppKit reports `0.0`.
+pub fn current_event_pressure() -> f32 {
+    let Some(mtm) = mtm() else { return 1.0 };
+    let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
+        return 1.0;
+    };
+    let p = event.pressure();
+    if p.is_finite() && p > 0.001 { p.clamp(0.0, 1.0) } else { 1.0 }
+}
+
+// ---- Rich NSPasteboard (File URLs & Text) ----------------------------------------
+
+/// Copies media files as `NSURL` file objects onto `NSPasteboard::generalPasteboard`
+/// so pasting into Finder, Messages, or Mail pastes the actual photo/video file(s).
+pub fn copy_media_files_to_pasteboard(paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let urls: Vec<Retained<NSURL>> = paths
+        .iter()
+        .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy())))
+        .collect();
+    let writers: Vec<&ProtocolObject<dyn NSPasteboardWriting>> =
+        urls.iter().map(|u| ProtocolObject::from_ref(&**u)).collect();
+    let array = NSArray::from_slice(&writers);
+    pb.writeObjects(&array)
+}
+
+/// Copies plain UTF-8 text (`Copy Filename`, `Copy Path`) onto the general pasteboard.
+pub fn copy_text_to_pasteboard(text: &str) -> bool {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
+    unsafe { pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) }
+}
+
+// ---- RatingChime (Synthesized Warm Marimba/Bell WAV via AVAudioPlayer) -----------
+
+thread_local! {
+    static ACTIVE_CHIME: RefCell<Option<Retained<AVAudioPlayer>>> = const { RefCell::new(None) };
+}
+
+/// Synthesizes a subtle, warm pentatonic marimba/bell chime (16-bit 44.1 kHz mono WAV)
+/// pitched gently by star rating (`1..=5`).
+pub fn synthesize_rating_chime_wav(stars: u8) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 44_100;
+    const DURATION_MS: usize = 175;
+    let num_samples = (SAMPLE_RATE as usize * DURATION_MS) / 1000;
+    // Gentle C5 major pentatonic intervals (Hz) for 1..=5 stars.
+    let freq: f64 = match stars.clamp(1, 5) {
+        1 => 523.25, // C5
+        2 => 587.33, // D5
+        3 => 659.25, // E5
+        4 => 783.99, // G5
+        _ => 880.00, // A5
+    };
+    let data_bytes = (num_samples * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // Byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // Block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let two_pi = std::f64::consts::TAU;
+    for i in 0..num_samples {
+        let t = i as f64 / f64::from(SAMPLE_RATE);
+        let attack = (t / 0.005).min(1.0);
+        let decay = (-t * 22.0).exp();
+        let overtone_decay = (-t * 42.0).exp();
+        let fundamental = (two_pi * freq * t).sin();
+        let harmonic2 = 0.22 * (two_pi * freq * 2.0 * t).sin() * overtone_decay;
+        let sample = (attack * (fundamental * decay + harmonic2) * 0.45).clamp(-1.0, 1.0);
+        let pcm = (sample * f64::from(i16::MAX)).round() as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    wav
+}
+
+/// Plays a subtle non-blocking rating confirmation chime for `1..=5` stars.
+pub fn play_rating_chime(stars: u8) {
+    if !(1..=5).contains(&stars) {
+        return;
+    }
+    let wav = synthesize_rating_chime_wav(stars);
+    let data = NSData::with_bytes(&wav);
+    // SAFETY: `data` is a valid in-memory PCM WAV NSData; AVAudioPlayer methods are called on main thread.
+    let Ok(player) = (unsafe { AVAudioPlayer::initWithData_error(AVAudioPlayer::alloc(), &data) }) else {
+        return;
+    };
+    unsafe {
+        player.setVolume(0.24);
+        player.prepareToPlay();
+        player.play();
+    }
+    ACTIVE_CHIME.with(|slot| {
+        *slot.borrow_mut() = Some(player);
+    });
+}
+
+// ---- Open-File / Dock Drop (NSAppleEventManager kAEOpenDocuments) ----------------
+
+type OpenFilesCallback = Box<dyn Fn(Vec<PathBuf>) + Send + 'static>;
+
+static OPEN_FILES_CB: OnceLock<Mutex<Option<OpenFilesCallback>>> = OnceLock::new();
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MirumeOpenDocHandler"]
+    struct OpenDocHandler;
+
+    unsafe impl NSObjectProtocol for OpenDocHandler {}
+
+    impl OpenDocHandler {
+        #[unsafe(method(handleOpenDocuments:withReplyEvent:))]
+        fn handle_open_documents(
+            &self,
+            event: &NSAppleEventDescriptor,
+            _reply: &NSAppleEventDescriptor,
+        ) {
+            const KEY_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+            // SAFETY: `event` is a valid AppleEvent descriptor supplied by NSAppleEventManager.
+            let list: Option<Retained<NSAppleEventDescriptor>> =
+                unsafe { msg_send![event, paramDescriptorForKeyword: KEY_DIRECT_OBJECT] };
+            let Some(list) = list else {
+                return;
+            };
+            let count = list.numberOfItems();
+            let mut paths = Vec::new();
+            if count > 0 {
+                for idx in 1..=count {
+                    if let Some(item) = list.descriptorAtIndex(idx)
+                        && let Some(path) = descriptor_to_path(&item)
+                    {
+                        paths.push(path);
+                    }
+                }
+            } else if let Some(path) = descriptor_to_path(&list) {
+                paths.push(path);
+            }
+            if !paths.is_empty()
+                && let Some(lock) = OPEN_FILES_CB.get()
+                && let Ok(guard) = lock.lock()
+                && let Some(cb) = guard.as_ref()
+            {
+                cb(paths);
+            }
+        }
+    }
+);
+
+fn descriptor_to_path(desc: &NSAppleEventDescriptor) -> Option<PathBuf> {
+    if let Some(url) = desc.fileURLValue()
+        && let Some(p) = url.path()
+    {
+        return Some(PathBuf::from(p.to_string()));
+    }
+    if let Some(s) = desc.stringValue() {
+        let raw = s.to_string();
+        if let Some(stripped) = raw.strip_prefix("file://") {
+            let ns_url = NSURL::URLWithString(&NSString::from_str(&raw));
+            if let Some(path) = ns_url.and_then(|u| u.path()) {
+                return Some(PathBuf::from(path.to_string()));
+            }
+            return Some(PathBuf::from(stripped));
+        }
+        if raw.starts_with('/') {
+            return Some(PathBuf::from(raw));
+        }
+    }
+    None
+}
+
+impl OpenDocHandler {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: plain NSObject init on main thread.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+thread_local! {
+    static OPEN_DOC_HANDLER: std::cell::OnceCell<Retained<OpenDocHandler>> = const { std::cell::OnceCell::new() };
+}
+
+/// Registers an `NSAppleEventManager` handler for `kAEOpenDocuments` so opening
+/// `.mirume` projects, `.mirumestyle` styles, `.cube` LUTs, or folders from Finder
+/// or dropping them onto the Dock icon delivers their paths into `callback`.
+pub fn install_open_files_handler(callback: impl Fn(Vec<PathBuf>) + Send + 'static) {
+    let Some(mtm) = mtm() else { return };
+    let lock = OPEN_FILES_CB.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(Box::new(callback));
+    }
+    OPEN_DOC_HANDLER.with(|cell| {
+        let handler = cell.get_or_init(|| OpenDocHandler::new(mtm));
+        let mgr = NSAppleEventManager::sharedAppleEventManager();
+        const K_CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
+        const K_AE_OPEN_DOCUMENTS: u32 = u32::from_be_bytes(*b"odoc");
+        // SAFETY: `handler` stays alive in thread-local storage for the app's lifetime
+        // and implements `handleOpenDocuments:withReplyEvent:`.
+        unsafe {
+            let _: () = msg_send![
+                &mgr,
+                setEventHandler: &**handler,
+                andSelector: sel!(handleOpenDocuments:withReplyEvent:),
+                forEventClass: K_CORE_EVENT_CLASS,
+                andEventID: K_AE_OPEN_DOCUMENTS
+            ];
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rating_chime_synthesizes_valid_pcm_wav() {
+        for stars in 1..=5 {
+            let wav = synthesize_rating_chime_wav(stars);
+            assert!(wav.len() > 44);
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert_eq!(&wav[8..12], b"WAVE");
+            assert_eq!(&wav[36..40], b"data");
+        }
     }
 }

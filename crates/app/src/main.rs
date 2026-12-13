@@ -18,6 +18,7 @@ mod mac;
 mod prefs;
 mod storage;
 mod updater;
+mod wave3_actions;
 mod workspace;
 
 use std::collections::{HashMap, VecDeque};
@@ -28,34 +29,56 @@ use std::time::{Duration, Instant};
 
 use egui_winit::accesskit_winit;
 use mirume_core::{CommandId, FileMetadata, MediaKind, Registry, Scope, catalog};
+use mirume_db::capture_one::CaptureOneImportOptions;
 use mirume_db::{EditSnapshotRecord, Library, VirtualCopyRecord};
+use mirume_develop::look_match::LookMatchReferenceProfile;
+use mirume_develop::lut::ExportLutOptions;
+use mirume_develop::portrait::PortraitSliders;
 use mirume_develop::{EditHistory, EditRecipe};
+use mirume_fsio::copier::ImportNameScheme;
+use mirume_fsio::volume::VolumeWatcher;
 use mirume_fsio::write::WriteGate;
 use mirume_fsio::{LocalFs, SourceFs};
+use mirume_gpu::liquid_glass::LiquidGlassConfig;
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{CHROME_FORMAT, FrameUpdate, GpuContext, PxRect, SurfaceOptions, WindowRenderer, wgpu};
-use mirume_grid::{GridModel, Hit, Item as GridItem, Modifiers as GridModifiers, Nav, Params, day_number};
+use mirume_grid::{CopyGroupRole, GridModel, Hit, Item as GridItem, Modifiers as GridModifiers, Nav, Params, day_number};
+use mirume_immich::{PublishCandidate, PublishConfig, PublishFormat};
 use mirume_media::log_color::LogProfile;
+use mirume_media::log_detect::LogDetectionOutcome;
 use mirume_media::{DecoderScratch, ThumbnailStore};
-use mirume_session::{Item as SessionItem, ScanStats, Session};
+use mirume_ml::Rgba8ImageView;
+use mirume_session::{
+    CardImportRequest, ImmichConfigInput, Item as SessionItem, ScanStats, Session, SessionAiMaskKind,
+    estimate_auto_wb, pick_white_balance_at, sample_color_range_at,
+};
 use mirume_ui::chrome::{
-    self, Action, CompareChoice, CopyEntry, DayBand, GridHeader, GridKey, InspectorFace, Settings, SidebarScope,
-    SnapshotEntry, SurroundBg, VisibleTile, WindowUi,
+    self, Action, ActivityEntryUi, AiMaskRequestKind, CameraCardUi, CompareChoice, CopyEntry, CopyRailRole, DayBand,
+    DuplicateGroupUi, FilmLutUi, FocusDirection, ForeignXmpBannerUi, GridHeader, GridKey, InspectorFace,
+    OverlayTool, PaneContentKind, ReferenceLookUi, Settings, SidebarScope, SnapshotEntry, SurroundBg,
+    TeamClaimBannerUi, VisibleTile, WindowUi, WorkspaceSplitAxis,
 };
 use mirume_ui::i18n::{Language, Tr};
 use mirume_ui::theme::{self, Palette, SystemFonts, SystemLook};
 use mirume_video::VideoPlayer;
-use mirume_viewer::{ViewerItem, ViewerModel, ZoomMode};
+use mirume_viewer::{ViewerDiagnostics, ViewerItem, ViewerModel, ZoomMode};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use crate::layer::{ActiveMode, ContentConfig, ContentLayer, LayerHandle};
+use crate::layer::{ActiveMode, ContentConfig, ContentLayer, LayerHandle, PaneLayerViewport};
 use crate::prefs::UiPrefs;
+use crate::wave3_actions::{
+    OpenedFileKind, apply_brush_dab_to_recipe, apply_lut_to_recipe, build_camera_cards_ui,
+    build_duplicate_groups_ui, build_film_lut_ui_list, build_reference_look_ui_list, cancel_token,
+    classify_opened_path, decode_image_file_srgb, decode_item_pixels, load_cube_metadata,
+    run_multi_recipe_export_job, set_ai_mask_component_on_recipe, set_color_range_on_recipe,
+};
 use crate::workspace::{
-    ExportItemSpec, ExportRequest, LibrarySnapshot, WorkspaceTab, apply_selective_paste, filter_and_sort_items,
-    rate_file_with_xmp, read_snapshot, run_export_job, to_viewer_bg, to_viewer_compare,
+    ExportItemSpec, ExportRequest, LibrarySnapshot, WorkspaceManager, WorkspaceTab, apply_selective_paste,
+    filter_and_sort_items_multi, rate_file_with_xmp, read_snapshot, run_export_job, to_viewer_bg,
+    to_viewer_compare,
 };
 
 // ---- arguments -------------------------------------------------------------------
@@ -125,6 +148,7 @@ impl Args {
                 }
                 // macOS passes -psn_… when launched from Finder on old systems.
                 s if s.starts_with("-psn") => {}
+                other if !other.starts_with('-') => a.open.push(PathBuf::from(other)),
                 other => eprintln!("ignoring argument {other}"),
             }
         }
@@ -156,6 +180,20 @@ enum UserEvent {
     SessionChanged(Option<ScanStats>),
     /// Background tiled export finished.
     ExportFinished { window: WindowId, result: Result<String, String> },
+    /// Background multi-recipe export finished.
+    MultiExportFinished { window: WindowId, activity_id: u64, result: Result<String, String> },
+    /// Background verified import finished.
+    ImportFinished { window: WindowId, activity_id: u64, result: Result<String, String> },
+    /// Background duplicates scan finished.
+    DuplicatesFinished { window: WindowId, activity_id: u64, result: Result<Vec<DuplicateGroupUi>, String> },
+    /// Background activity progress update.
+    ActivityUpdate { id: u64, title: String, detail: String, fraction: Option<f32>, finished: bool },
+    /// Background Immich status update.
+    ImmichStatus { window: Option<WindowId>, connected: Option<bool>, status: String, refresh: bool },
+    /// Background 10s TeamSync tick finished.
+    TeamSyncFinished,
+    /// Open-File / Dock drop event from Finder (`kAEOpenDocuments`).
+    OpenFiles(Vec<PathBuf>),
     /// A window's render thread presented its first frame.
     FirstPresent,
     /// A window presented the frame the main thread was waiting for.
@@ -334,10 +372,7 @@ struct Win {
     layer: LayerHandle,
     grid: GridModel,
     viewer: ViewerModel,
-    tabs: Vec<WorkspaceTab>,
-    closed_tabs: Vec<WorkspaceTab>,
-    active_tab: usize,
-    next_tab_id: u64,
+    workspace: WorkspaceManager,
     /// Filtered & sorted view of `App::snapshot.items` shown in the active tab.
     items: Vec<SessionItem>,
     selected: Option<usize>,
@@ -347,6 +382,13 @@ struct Win {
     log_profile: Option<LogProfile>,
     compare: CompareChoice,
     surround_bg: SurroundBg,
+    showing_jpeg_companion: bool,
+    has_faces: bool,
+    foreign_xmp: Option<ForeignXmpBannerUi>,
+    foreign_xmp_checked_key: Option<i64>,
+    active_brush_stroke_open: bool,
+    active_look_profile: Option<(String, LookMatchReferenceProfile)>,
+    last_traffic_lights_alpha: f32,
     /// Cached metadata/notes/tags/snapshots/copies for the currently selected item.
     selected_meta: Option<SelectedMeta>,
     /// Active virtual copy ID for the selected item (`None` = Master).
@@ -386,12 +428,11 @@ struct Win {
 
 impl Win {
     fn tab(&self) -> &WorkspaceTab {
-        &self.tabs[self.active_tab.min(self.tabs.len().saturating_sub(1))]
+        self.workspace.active_tab()
     }
 
     fn tab_mut(&mut self) -> &mut WorkspaceTab {
-        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
-        &mut self.tabs[idx]
+        self.workspace.active_tab_mut()
     }
 
     fn is_viewing(&self) -> bool {
@@ -399,7 +440,7 @@ impl Win {
     }
 
     fn is_split(&self) -> bool {
-        self.tab().split
+        self.tab().split || self.workspace.has_split()
     }
 
     fn sync_items(&mut self, snap: &LibrarySnapshot) {
@@ -410,10 +451,11 @@ impl Win {
             .or_else(|| self.tab().selected_key);
 
         let scope = self.tab().scope.clone();
+        let multi_scopes = self.tab().multi_scopes.clone();
         let filter = self.tab().filter.clone();
         self.ui.search = filter.search.clone();
 
-        let (filtered, grid_order) = filter_and_sort_items(snap, &scope, &filter);
+        let (filtered, grid_order) = filter_and_sort_items_multi(snap, &scope, &multi_scopes, &filter);
         self.items = filtered;
 
         let at_top = self.grid.scroll() <= 0.5;
@@ -423,8 +465,7 @@ impl Win {
             // Streaming scan batches keep a browser that sits at the top at the top.
             self.grid.set_scroll(0.0);
         }
-        let viewer_items: Arc<Vec<ViewerItem>> = Arc::new(self.items.iter().map(to_viewer_item).collect());
-        self.viewer.set_items(viewer_items);
+        self.rebuild_viewer_items(snap);
 
         self.selected = prev_key.and_then(|k| self.items.iter().position(|it| it.key == k));
         if self.selected.is_none() && self.is_split() && !self.items.is_empty() {
@@ -434,13 +475,40 @@ impl Win {
         if self.selected.is_none() {
             self.tab_mut().viewing = false;
         }
-        self.tab_mut().selected_key = self.selected.and_then(|i| self.items.get(i)).map(|it| it.key);
+        let next_key = self.selected.and_then(|i| self.items.get(i)).map(|it| it.key);
+        self.tab_mut().selected_key = next_key;
+        self.workspace.sync_linked_selection(next_key);
         self.viewer.set_current(self.selected);
         self.sync_video_player();
         if self.grid.publish() | self.viewer.publish() {
             self.renderer.request_frame();
         }
         self.dirty = true;
+    }
+
+    fn rebuild_viewer_items(&mut self, snap: &LibrarySnapshot) {
+        let active_key = self.selected.and_then(|i| self.items.get(i)).map(|it| it.key);
+        let viewer_items: Arc<Vec<ViewerItem>> = Arc::new(
+            self.items
+                .iter()
+                .map(|it| {
+                    if self.showing_jpeg_companion
+                        && Some(it.key) == active_key
+                        && let Some(jpg) = snap.raw_to_jpeg_companion.get(&it.key)
+                    {
+                        ViewerItem {
+                            id: it.key,
+                            path: jpg.clone(),
+                            kind: MediaKind::Image,
+                            orientation: it.orientation,
+                        }
+                    } else {
+                        to_viewer_item(it)
+                    }
+                })
+                .collect(),
+        );
+        self.viewer.set_items(viewer_items);
     }
 
     fn set_selected(&mut self, index: Option<usize>, reveal_grid: bool) {
@@ -450,9 +518,15 @@ impl Win {
         if prev_key != next_key {
             self.active_copy_id = None;
             self.ui.notes_expanded = false;
+            self.showing_jpeg_companion = false;
+            self.foreign_xmp = None;
+            self.foreign_xmp_checked_key = None;
+            self.has_faces = false;
+            self.active_brush_stroke_open = false;
         }
         self.selected = next;
         self.tab_mut().selected_key = next_key;
+        self.workspace.sync_linked_selection(next_key);
         if self.selected.is_none() {
             self.tab_mut().viewing = false;
         }
@@ -889,6 +963,22 @@ struct App {
     updater: updater::Updater,
     bench: Option<Bench>,
     first_present: bool,
+    // Wave-3 shared view-model caches & background services
+    film_luts_ui: Vec<FilmLutUi>,
+    reference_looks_ui: Vec<ReferenceLookUi>,
+    camera_cards_ui: Vec<CameraCardUi>,
+    recent_projects: Vec<PathBuf>,
+    project_name: Option<String>,
+    project_path: Option<PathBuf>,
+    team_claim: Option<TeamClaimBannerUi>,
+    can_put_back_trash: bool,
+    next_activity_id: u64,
+    activities: Vec<ActivityEntryUi>,
+    activity_cancellers: HashMap<u64, Arc<AtomicBool>>,
+    last_team_sync: Instant,
+    team_sync_in_flight: Arc<AtomicBool>,
+    volume_watcher: VolumeWatcher,
+    last_volume_poll: Instant,
 }
 
 struct Bench {
@@ -946,12 +1036,131 @@ impl App {
         }
     }
 
+    fn refresh_session_views(&mut self) {
+        if let Ok(s) = self.session.try_lock() {
+            self.film_luts_ui = build_film_lut_ui_list(&s);
+            self.reference_looks_ui = build_reference_look_ui_list(&s);
+            self.camera_cards_ui = build_camera_cards_ui(&s);
+            self.can_put_back_trash = s.can_put_back_trash();
+            if let Some(info) = s.project_info() {
+                self.project_name = Some(info.name);
+                self.project_path = Some(info.path);
+            } else {
+                self.project_name = None;
+                self.project_path = None;
+            }
+            if !s.recent_projects().is_empty() {
+                self.recent_projects = s.recent_projects().to_vec();
+            }
+        }
+        self.team_claim = if self.snapshot.team_status.connected {
+            let active_peers = self
+                .session
+                .try_lock()
+                .map(|s| {
+                    s.team()
+                        .status()
+                        .presences
+                        .iter()
+                        .map(|p| p.author.clone())
+                        .filter(|a| !a.is_empty() && a != &self.snapshot.team_status.author)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(TeamClaimBannerUi {
+                scope_label: self.snapshot.team_status.team_name.clone(),
+                claimed_by: self.team_claim.as_ref().and_then(|c| c.claimed_by.clone()),
+                claimed_by_self: self.team_claim.as_ref().is_some_and(|c| c.claimed_by_self),
+                active_peers,
+            })
+        } else {
+            None
+        };
+    }
+
+    fn sync_immich_settings_into_window(&self, win: &mut Win) {
+        if let Ok(accounts) = self.library.immich_accounts()
+            && let Some(acc) = accounts.into_iter().next()
+        {
+            win.ui.immich_settings.server_url = acc.server_url;
+            win.ui.immich_settings.connected = self.snapshot.immich_connected;
+            win.ui.immich_settings.asset_count = self.snapshot.immich_all_count;
+            if let Ok(mappings) = self.library.immich_path_mappings(&acc.id) {
+                win.ui.immich_settings.path_mappings = mappings
+                    .into_iter()
+                    .map(|m| (m.server_prefix, PathBuf::from(m.local_prefix)))
+                    .collect();
+            }
+            if let Ok(s) = self.session.try_lock() {
+                win.ui.immich_settings.has_saved_key = s.immich_has_saved_key(&acc.id);
+            }
+        }
+    }
+
+    fn begin_activity(&mut self, title: impl Into<String>, detail: impl Into<String>, cancellable: bool) -> (u64, Arc<AtomicBool>) {
+        let id = self.next_activity_id;
+        self.next_activity_id += 1;
+        let token = cancel_token();
+        self.activities.push(ActivityEntryUi {
+            id,
+            title: title.into(),
+            detail: detail.into(),
+            fraction: Some(0.0),
+            cancellable,
+            finished: false,
+        });
+        if self.activities.len() > 24 {
+            let excess = self.activities.len() - 24;
+            self.activities.drain(..excess);
+        }
+        if cancellable {
+            self.activity_cancellers.insert(id, Arc::clone(&token));
+        }
+        self.mark_all_dirty();
+        (id, token)
+    }
+
+    fn update_activity(
+        &mut self,
+        id: u64,
+        title: Option<String>,
+        detail: String,
+        fraction: Option<f32>,
+        finished: bool,
+    ) {
+        if let Some(entry) = self.activities.iter_mut().find(|e| e.id == id) {
+            if let Some(t) = title {
+                entry.title = t;
+            }
+            entry.detail = detail;
+            entry.fraction = fraction;
+            entry.finished = finished;
+            if finished {
+                entry.cancellable = false;
+            }
+        } else {
+            self.activities.push(ActivityEntryUi {
+                id,
+                title: title.unwrap_or_else(|| "Task".to_owned()),
+                detail,
+                fraction,
+                cancellable: !finished,
+                finished,
+            });
+        }
+        if finished {
+            self.activity_cancellers.remove(&id);
+        }
+        self.mark_all_dirty();
+    }
+
     fn refresh_snapshot(&mut self, last_scan: Option<ScanStats>) {
         let scan = last_scan.or_else(|| self.snapshot.last_scan.clone());
         self.snapshot = read_snapshot(&self.library, &self.thumbs, scan);
         for root in &self.snapshot.roots {
             let _ = self.gate.protect(root);
         }
+        self.refresh_session_views();
         for win in self.windows.values_mut() {
             win.sync_items(&self.snapshot);
         }
@@ -986,6 +1195,10 @@ impl App {
     }
 
     fn open_window(&mut self, event_loop: &ActiveEventLoop) {
+        self.open_window_with_tab(event_loop, None);
+    }
+
+    fn open_window_with_tab(&mut self, event_loop: &ActiveEventLoop, custom_tab: Option<WorkspaceTab>) {
         let n = self.order.len();
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
@@ -996,7 +1209,11 @@ impl App {
         #[cfg(target_os = "macos")]
         {
             use winit::platform::macos::WindowAttributesExtMacOS;
-            attrs = attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
+            attrs = attrs
+                .with_transparent(true)
+                .with_titlebar_transparent(true)
+                .with_title_hidden(true)
+                .with_fullsize_content_view(true);
         }
         // Cascade new windows from the focused one, as AppKit does.
         if let Some(prev) = self.focused.and_then(|id| self.windows.get(&id))
@@ -1057,10 +1274,26 @@ impl App {
         trace(self.started, "window + gpu");
         let size = window.inner_size();
         let scale = window.scale_factor();
-        let mut initial_tab = WorkspaceTab::new(1, self.prefs.sidebar_scope());
-        initial_tab.filter.sort = self.prefs.sort_mode();
-        let (initial_items, initial_order) =
-            filter_and_sort_items(&self.snapshot, &initial_tab.scope, &initial_tab.filter);
+        let initial_tab = match custom_tab {
+            Some(mut t) => {
+                t.id = 1;
+                t
+            }
+            None => {
+                let mut t = WorkspaceTab::new(1, self.prefs.sidebar_scope());
+                t.filter.sort = self.prefs.sort_mode();
+                t
+            }
+        };
+        let (initial_items, initial_order) = filter_and_sort_items_multi(
+            &self.snapshot,
+            &initial_tab.scope,
+            &initial_tab.multi_scopes,
+            &initial_tab.filter,
+        );
+        let initial_selected = initial_tab
+            .selected_key
+            .and_then(|k| initial_items.iter().position(|it| it.key == k));
         let mut grid = GridModel::new(
             initial_items.iter().map(to_grid_item).collect(),
             initial_order,
@@ -1072,16 +1305,24 @@ impl App {
             },
             scale,
         );
+        if let Some(idx) = initial_selected {
+            grid.select_single(Some(idx as u32));
+        }
         grid.publish();
         let mut viewer = ViewerModel::new();
         viewer.set_background(to_viewer_bg(self.settings.default_surround_bg));
         viewer.set_items(Arc::new(initial_items.iter().map(to_viewer_item).collect()));
+        viewer.set_current(initial_selected);
         viewer.publish();
 
         let initial_mode = if self.args.test_image {
             ActiveMode::TestPattern
         } else if self.snapshot.roots.is_empty() || initial_items.is_empty() {
             ActiveMode::Empty
+        } else if initial_tab.split {
+            ActiveMode::Split
+        } else if initial_tab.viewing && initial_selected.is_some() {
+            ActiveMode::Viewer
         } else {
             ActiveMode::Grid
         };
@@ -1173,57 +1414,64 @@ impl App {
             if std::env::var_os("MIRUME_NO_TOOLBAR").is_none() {
                 mac::install_unified_toolbar(&window);
             }
+            if std::env::var_os("MIRUME_NO_VIBRANCY").is_none() {
+                mac::install_window_vibrancy(&window, self.settings.liquid_glass_transparency);
+            }
             if std::env::var_os("MIRUME_PROBE_HITTEST").is_some() {
                 mac::probe_hit_test(&window);
             }
         }
         let id = window.id();
-        self.windows.insert(
-            id,
-            Win {
-                window,
-                renderer,
-                layer: layer_handle,
-                grid,
-                viewer,
-                tabs: vec![initial_tab],
-                closed_tabs: Vec::new(),
-                active_tab: 0,
-                next_tab_id: 2,
-                items: initial_items,
-                selected: None,
-                video_player: None,
-                video_muted: false,
-                video_volume: 1.0,
-                log_profile: None,
-                compare: CompareChoice::Off,
-                surround_bg: self.settings.default_surround_bg,
-                selected_meta: None,
-                active_copy_id: None,
-                active_edit: None,
-                filmstrip_thumbs: FilmstripThumbCache::default(),
-                last_histogram_ptr: 0,
-                last_viewer_image_size: None,
-                content_rect_pts: None,
-                viewer_rect_pts: None,
-                ctx,
-                state,
-                egui,
-                chrome: None,
-                ui,
-                dirty: true,
-                next_repaint: None,
-                injected: Vec::new(),
-                release_pointer: false,
-                surface_label,
-                headroom: None,
-                fps: None,
-                fps_window: (Instant::now(), 0),
-                chrome_ms: Vec::new(),
-                last_ticket: 0,
-                want_present,
-            },
-        );
+        let mut win = Win {
+            window,
+            renderer,
+            layer: layer_handle,
+            grid,
+            viewer,
+            workspace: WorkspaceManager::new(initial_tab),
+            items: initial_items,
+            selected: initial_selected,
+            video_player: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_profile: None,
+            compare: CompareChoice::Off,
+            surround_bg: self.settings.default_surround_bg,
+            showing_jpeg_companion: false,
+            has_faces: false,
+            foreign_xmp: None,
+            foreign_xmp_checked_key: None,
+            active_brush_stroke_open: false,
+            active_look_profile: None,
+            last_traffic_lights_alpha: 1.0,
+            selected_meta: None,
+            active_copy_id: None,
+            active_edit: None,
+            filmstrip_thumbs: FilmstripThumbCache::default(),
+            last_histogram_ptr: 0,
+            last_viewer_image_size: None,
+            content_rect_pts: None,
+            viewer_rect_pts: None,
+            ctx,
+            state,
+            egui,
+            chrome: None,
+            ui,
+            dirty: true,
+            next_repaint: None,
+            injected: Vec::new(),
+            release_pointer: false,
+            surface_label,
+            headroom: None,
+            fps: None,
+            fps_window: (Instant::now(), 0),
+            chrome_ms: Vec::new(),
+            last_ticket: 0,
+            want_present,
+        };
+        win.sync_video_player();
+        self.sync_immich_settings_into_window(&mut win);
+        self.windows.insert(id, win);
         self.order.push(id);
         self.focused = Some(id);
         self.update_headroom(id);
@@ -1241,6 +1489,8 @@ impl App {
     fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         self.save_prefs_from_focused(true);
         if let Some(mut win) = self.windows.remove(&id) {
+            #[cfg(target_os = "macos")]
+            mac::remove_window_vibrancy(&win.window);
             win.renderer.stop();
         }
         self.order.retain(|w| *w != id);
@@ -1271,6 +1521,13 @@ impl App {
                 win.dirty = true;
             }
         }
+        // Re-evaluate behind-window vibrancy in case macOS Reduce Transparency changed live.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("MIRUME_NO_VIBRANCY").is_none() {
+            for win in self.windows.values() {
+                mac::install_window_vibrancy(&win.window, self.settings.liquid_glass_transparency);
+            }
+        }
     }
 
     fn rebuild_menu(&mut self) {
@@ -1298,6 +1555,13 @@ impl App {
         let has_copied_recipe = self.copied_recipe.is_some();
         let library = Arc::clone(&self.library);
         let thumbs = Arc::clone(&self.thumbs);
+        let read_foreign_xmp = self.settings.read_foreign_xmp;
+        let session_arc = Arc::clone(&self.session);
+        #[cfg(target_os = "macos")]
+        let (reduce_transparency, reduce_motion) = (mac::reduce_transparency(), mac::reduce_motion());
+        #[cfg(not(target_os = "macos"))]
+        let (reduce_transparency, reduce_motion) = (false, false);
+
         let win = self.windows.get_mut(&id)?;
         let t0 = Instant::now();
         if std::env::var_os("MIRUME_DEBUG_REPAINT").is_some() {
@@ -1329,6 +1593,32 @@ impl App {
 
         win.sync_selection_meta(&library);
         win.sync_edit_for_selection(&library);
+
+        // Non-blocking foreign XMP detection (Lightroom crs:) & automatic video LOG detection.
+        if let Some(item) = win.selected.and_then(|i| win.items.get(i)) {
+            if read_foreign_xmp && win.foreign_xmp_checked_key != Some(item.key) {
+                win.foreign_xmp_checked_key = Some(item.key);
+                if let Ok(s) = session_arc.try_lock() {
+                    win.foreign_xmp = s.detect_foreign_xmp(&item.path).ok().flatten().map(|info| {
+                        ForeignXmpBannerUi { item_key: item.key, source_app: info.source_app }
+                    });
+                    if item.kind == MediaKind::Video
+                        && win.log_profile.is_none()
+                        && let LogDetectionOutcome::Log(det) = s.detect_log_profile(&item.path, None)
+                        && det.confidence.applies_automatically()
+                    {
+                        win.log_profile = Some(det.profile);
+                        if let Some((_, p)) = &mut win.video_player {
+                            p.set_log_profile(Some(det.profile));
+                        }
+                        win.viewer.set_log_profile(Some(det.profile));
+                    }
+                }
+            }
+        } else {
+            win.foreign_xmp = None;
+            win.foreign_xmp_checked_key = None;
+        }
 
         let split_active = win.is_split() && !win.ui.focus_mode && !roots.is_empty();
         let viewing = win.is_viewing() && win.selected.is_some() && !split_active;
@@ -1384,16 +1674,14 @@ impl App {
         let (selected_count, selected_total_bytes) = win.selected_count_and_bytes();
         let selected_items = win.selected_items_cloned();
 
-        let tab_headers: Vec<chrome::TabHeader> = win
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(idx, tab)| tab.header(idx == win.active_tab, sidebar_data, &self.tr))
-            .collect();
+        let tab_headers: Vec<chrome::TabHeader> = win.workspace.tab_headers_for_focused_pane(sidebar_data, &self.tr);
+        let workspace_tree = win.workspace.to_tree_ui(sidebar_data, &self.tr);
+        let multi_scopes = win.tab().multi_scopes.clone();
 
         let latest_histogram = win.layer.histogram_slot().latest();
         win.last_histogram_ptr = latest_histogram.as_ref().map_or(0, |h| Arc::as_ptr(h) as usize);
         win.last_viewer_image_size = win.layer.active_viewer_image_size();
+        win.ui.diagnostics.hovered_zone = win.layer.pointer_sample_slot().latest().map(|s| s.zone);
 
         let selected_item = win.selected.and_then(|i| win.items.get(i));
         let selected_exif = win.selected_meta.as_ref().and_then(|m| m.exif.as_ref());
@@ -1420,13 +1708,44 @@ impl App {
         let video_state = win.video_player.as_ref().map(|(_, p)| p.state());
         let video_playing = video_state.map(|s| s.playing);
         let video_time = video_state.map(|s| (s.position_secs, s.duration_secs));
+        let video_shuttle_rate = win.video_player.as_ref().map_or(0.0, |(_, p)| p.shuttle_rate());
         let log_label = win.log_profile_label();
         let active_recipe = win.active_edit.as_ref().map(|e| &e.recipe);
+        let portrait_sliders = active_recipe
+            .map(|r| PortraitSliders::read_from_recipe(r, None))
+            .unwrap_or_default();
         let can_undo_edit = win.active_edit.as_ref().is_some_and(|e| e.history.can_undo());
         let can_redo_edit = win.active_edit.as_ref().is_some_and(|e| e.history.can_redo());
-        let active_tab_idx = win.active_tab.min(win.tabs.len().saturating_sub(1));
-        let scope_ref = &win.tabs[active_tab_idx].scope;
-        let filter_ref = &win.tabs[active_tab_idx].filter;
+
+        // Populate Wave-3 `WindowSnapshotExtra` before running chrome::show.
+        win.ui.activity_sheet.entries = self.activities.clone();
+        win.ui.extra.workspace_tree = workspace_tree;
+        win.ui.extra.multi_scopes = multi_scopes;
+        win.ui.extra.camera_cards = self.camera_cards_ui.clone();
+        win.ui.extra.immich_connected = self.snapshot.immich_connected;
+        win.ui.extra.immich_all_count = self.snapshot.immich_all_count;
+        win.ui.extra.immich_bin_count = self.snapshot.immich_bin_count;
+        win.ui.extra.immich_albums = self.snapshot.immich_albums.clone();
+        win.ui.extra.foreign_xmp = win.foreign_xmp.clone();
+        win.ui.extra.team_claim = self.team_claim.clone();
+        win.ui.extra.film_luts = self.film_luts_ui.clone();
+        win.ui.extra.reference_looks = self.reference_looks_ui.clone();
+        win.ui.extra.portrait_sliders = portrait_sliders;
+        win.ui.extra.has_faces = win.has_faces;
+        win.ui.extra.reduce_transparency = reduce_transparency;
+        win.ui.extra.reduce_motion = reduce_motion;
+        win.ui.extra.project_name = self.project_name.clone();
+        win.ui.extra.project_path = self.project_path.clone();
+        win.ui.extra.recent_projects = self.recent_projects.clone();
+        win.ui.extra.raw_jpg_paired_keys = self.snapshot.raw_jpg_paired_keys.clone();
+        win.ui.extra.showing_jpeg_companion = win.showing_jpeg_companion;
+        win.ui.extra.copy_group_positions = self.snapshot.copy_group_positions.clone();
+        win.ui.extra.video_shuttle_rate = video_shuttle_rate;
+        win.ui.extra.can_put_back_trash = self.can_put_back_trash;
+
+        let active_tab = win.workspace.active_tab();
+        let scope_ref = &active_tab.scope;
+        let filter_ref = &active_tab.filter;
 
         let frame = chrome::Frame {
             tr: &self.tr,
@@ -1534,13 +1853,65 @@ impl App {
             }
         }
 
-        // Sync GPU grid viewport, split rects, and active layer mode before submitting chrome.
+        // Smooth Focus Mode (⇧F) macOS traffic lights fade-on-idle / wake-on-pointer.
+        #[cfg(target_os = "macos")]
+        {
+            let target_alpha = if win.ui.focus_mode {
+                let near_controls = win
+                    .ui
+                    .viewer_last_pointer
+                    .is_some_and(|p| p.x <= 112.0 && p.y <= 52.0);
+                let recent = win
+                    .ui
+                    .viewer_chrome_last_active
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(2400));
+                if near_controls || recent { 1.0 } else { 0.0 }
+            } else {
+                1.0
+            };
+            if (target_alpha - win.last_traffic_lights_alpha).abs() > 0.02 {
+                mac::set_traffic_lights_alpha(&win.window, target_alpha);
+                win.last_traffic_lights_alpha = target_alpha;
+            }
+        }
+
+        // Sync GPU grid viewport, multi-pane viewports, split rects, and active layer mode.
         let ppp = full.pixels_per_point;
+        let pane_vps: Vec<PaneLayerViewport> = output
+            .panes
+            .iter()
+            .map(|p| PaneLayerViewport {
+                pane_id: p.pane_id,
+                is_viewer: p.kind == PaneContentKind::Viewer,
+                rect: rect_to_px(p.rect, ppp),
+            })
+            .collect();
+        win.layer.set_pane_viewports(pane_vps);
+
         let grid_before = (win.grid.params(), win.grid.scroll());
         win.content_rect_pts = output.content;
         let desired = win.desired_mode(roots.is_empty());
+        let split_rects_pts = match (output.content, output.split_secondary) {
+            (Some(l), Some(r)) => Some((l, r)),
+            _ if output.panes.len() >= 2 => {
+                let grid_r = output
+                    .panes
+                    .iter()
+                    .find(|p| p.kind == PaneContentKind::Grid)
+                    .map(|p| p.rect)
+                    .unwrap_or(output.panes[0].rect);
+                let viewer_r = output
+                    .panes
+                    .iter()
+                    .find(|p| p.kind == PaneContentKind::Viewer)
+                    .map(|p| p.rect)
+                    .unwrap_or(output.panes[1].rect);
+                Some((grid_r, viewer_r))
+            }
+            _ => None,
+        };
         let content = if desired == ActiveMode::Split
-            && let (Some(left_r), Some(right_r)) = (output.content, output.split_secondary)
+            && let Some((left_r, right_r)) = split_rects_pts
         {
             win.viewer_rect_pts = Some(right_r);
             win.grid.set_viewport(left_r.width() as f64, left_r.height() as f64, ppp as f64);
@@ -1563,7 +1934,45 @@ impl App {
         if grid_before.1 <= 0.5 && win.grid.scroll() > 0.0 {
             win.grid.set_scroll(0.0);
         }
+        win.grid.set_show_original(win.ui.diagnostics.grid_show_original);
+        win.grid.set_paired_items(self.snapshot.raw_jpg_paired_keys.clone());
+        let rail_roles = self
+            .snapshot
+            .copy_group_positions
+            .iter()
+            .map(|(&k, role)| {
+                let r = match role {
+                    CopyRailRole::Solo => CopyGroupRole::Solo,
+                    CopyRailRole::Leading => CopyGroupRole::Leading,
+                    CopyRailRole::Middle => CopyGroupRole::Middle,
+                    CopyRailRole::Trailing => CopyGroupRole::Trailing,
+                };
+                (k, r)
+            })
+            .collect();
+        win.grid.set_copy_rail_roles(rail_roles);
         win.grid.publish();
+
+        win.viewer.set_diagnostics(ViewerDiagnostics {
+            focus_peaking: win.ui.diagnostics.focus_peaking,
+            focus_peaking_strength: 0.5,
+            clipping_warning: win.ui.diagnostics.clipping_warnings,
+            active_zones_mask: win.ui.diagnostics.active_zone.map_or(0, |z| 1u16 << z.min(10)),
+            pixel_grid: true,
+            loupe_enabled: win.ui.diagnostics.loupe_100,
+            loupe_size_px: 220.0 * ppp,
+        });
+        let pointer_uv = win.ui.viewer_last_pointer.and_then(|pos| {
+            let r = win.viewer_rect_pts.or(win.content_rect_pts)?;
+            if !r.contains(pos) || r.width() < 1.0 || r.height() < 1.0 {
+                return None;
+            }
+            Some([
+                ((pos.x - r.min.x) / r.width()).clamp(0.0, 1.0),
+                ((pos.y - r.min.y) / r.height()).clamp(0.0, 1.0),
+            ])
+        });
+        win.viewer.set_pointer_uv(pointer_uv);
         win.viewer.publish();
         win.layer.set_mode(desired);
         if (win.grid.params(), win.grid.scroll()) != grid_before {
@@ -1621,6 +2030,14 @@ impl App {
         if !self.first_present {
             trace(self.started, "chrome rendered");
         }
+        win.renderer.set_liquid_glass(
+            LiquidGlassConfig {
+                enabled: self.settings.liquid_glass_transparency,
+                reduce_transparency: win.ui.extra.reduce_transparency,
+                scale_factor: full.pixels_per_point,
+            },
+            output.glass_primitives,
+        );
         let ticket = win.renderer.update(FrameUpdate { size: Some((w, h)), chrome: Some(target), content: Some(content) });
         win.last_ticket = ticket;
         if win.ui.animate_overlay {
@@ -1660,36 +2077,106 @@ impl App {
                     }
                 }
                 Action::Reveal(path) => reveal_path(&path),
-                Action::CopyText(text) => {
-                    if let Some(win) = self.windows.get_mut(&id) {
-                        win.ctx.copy_text(text);
-                    }
-                }
+                Action::CopyText(text) => self.copy_text_for_window(id, &text),
+                Action::CopyMediaToClipboard => self.copy_selected_media_to_clipboard(id),
+                Action::CopyFilenameToClipboard => self.copy_selected_filenames_to_clipboard(id),
+                Action::CopyPathToClipboard => self.copy_selected_paths_to_clipboard(id),
                 Action::Settings(s) => self.apply_settings(s),
 
-                // ---- Sidebar & Filter ----
+                // ---- Projects (.mirume) ----
+                Action::NewProject => {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_title(self.tr.t("cmd-project-new"))
+                        .set_file_name("Untitled.mirume")
+                        .add_filter("Mirume Project", &["mirume"])
+                        .save_file()
+                    {
+                        if let Ok(mut s) = self.session.lock()
+                            && let Err(e) = s.create_project(&dest)
+                        {
+                            eprintln!("mirume: create_project: {e}");
+                        }
+                        self.refresh_session_views();
+                        self.mark_all_dirty();
+                    }
+                }
+                Action::OpenProject(path_opt) => {
+                    let picked = path_opt.or_else(|| {
+                        rfd::FileDialog::new()
+                            .set_title(self.tr.t("cmd-project-open"))
+                            .add_filter("Mirume Project", &["mirume"])
+                            .pick_file()
+                    });
+                    if let Some(path) = picked {
+                        if let Ok(mut s) = self.session.lock()
+                            && let Err(e) = s.open_project(&path)
+                        {
+                            eprintln!("mirume: open_project: {e}");
+                        }
+                        self.refresh_session_views();
+                        self.mark_all_dirty();
+                    }
+                }
+                Action::SaveProjectAs => {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_title(self.tr.t("cmd-project-save-as"))
+                        .set_file_name("Project.mirume")
+                        .add_filter("Mirume Project", &["mirume"])
+                        .save_file()
+                    {
+                        if let Ok(mut s) = self.session.lock()
+                            && let Err(e) = s.save_project_as(&dest)
+                        {
+                            eprintln!("mirume: save_project_as: {e}");
+                        }
+                        self.refresh_session_views();
+                        self.mark_all_dirty();
+                    }
+                }
+
+                // ---- Sidebar, Multi-Scope, Albums, Album Groups & Smart Albums ----
                 Action::SetScope(scope) => {
                     if let Some(win) = self.windows.get_mut(&id) {
-                        win.tab_mut().scope = scope;
-                        win.tab_mut().viewing = false;
+                        let tab = win.tab_mut();
+                        tab.scope = scope;
+                        tab.multi_scopes.clear();
+                        tab.viewing = false;
+                        win.sync_items(&self.snapshot);
+                    }
+                }
+                Action::ToggleMultiScope { scope, range: _ } => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let tab = win.tab_mut();
+                        if tab.multi_scopes.is_empty() && tab.scope != scope {
+                            tab.multi_scopes.push(tab.scope.clone());
+                        }
+                        if let Some(pos) = tab.multi_scopes.iter().position(|s| *s == scope) {
+                            tab.multi_scopes.remove(pos);
+                            if tab.multi_scopes.len() == 1 {
+                                tab.scope = tab.multi_scopes.remove(0);
+                            }
+                        } else {
+                            tab.multi_scopes.push(scope.clone());
+                            tab.scope = scope;
+                        }
+                        tab.viewing = false;
                         win.sync_items(&self.snapshot);
                     }
                 }
                 Action::OpenInNewTab(scope) => {
                     if let Some(win) = self.windows.get_mut(&id) {
-                        let tid = win.next_tab_id;
-                        win.next_tab_id += 1;
-                        win.tabs.push(WorkspaceTab::new(tid, scope));
-                        win.active_tab = win.tabs.len() - 1;
+                        win.workspace.new_tab(scope);
                         win.sync_items(&self.snapshot);
                     }
                 }
                 Action::OpenInSplit(scope) => {
                     let roots_empty = self.snapshot.roots.is_empty();
                     if let Some(win) = self.windows.get_mut(&id) {
-                        win.tab_mut().scope = scope;
-                        win.tab_mut().split = true;
-                        win.tab_mut().viewing = false;
+                        let tab = win.tab_mut();
+                        tab.scope = scope;
+                        tab.multi_scopes.clear();
+                        tab.split = true;
+                        tab.viewing = false;
                         win.ui.focus_mode = false;
                         win.sync_items(&self.snapshot);
                         let mode = win.desired_mode(roots_empty);
@@ -1716,11 +2203,29 @@ impl App {
                                 self.refresh_snapshot(None);
                                 if let Some(win) = self.windows.get_mut(&id) {
                                     win.tab_mut().scope = SidebarScope::Album(rec.key);
+                                    win.tab_mut().multi_scopes.clear();
                                     win.sync_items(&self.snapshot);
                                 }
                             }
                             Err(e) => eprintln!("mirume: create_album: {e}"),
                         }
+                    }
+                }
+                Action::CreateAlbumGroup { name, parent_key } => {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        if let Err(e) = self.library.create_album_group(trimmed, parent_key) {
+                            eprintln!("mirume: create_album_group: {e}");
+                        } else {
+                            self.refresh_snapshot(None);
+                        }
+                    }
+                }
+                Action::MoveAlbumToGroup { album_key, group_key } => {
+                    if let Err(e) = self.library.move_album(album_key, group_key) {
+                        eprintln!("mirume: move_album: {e}");
+                    } else {
+                        self.refresh_snapshot(None);
                     }
                 }
                 Action::NewAlbumWithSelected(name) => {
@@ -1746,12 +2251,20 @@ impl App {
                         eprintln!("mirume: delete_album: {e}");
                     } else {
                         for win in self.windows.values_mut() {
-                            for tab in &mut win.tabs {
+                            win.workspace.for_each_tab_mut(|tab| {
                                 if tab.scope == SidebarScope::Album(album_key) {
                                     tab.scope = SidebarScope::AllMedia;
                                 }
-                            }
+                                tab.multi_scopes.retain(|s| *s != SidebarScope::Album(album_key));
+                            });
                         }
+                        self.refresh_snapshot(None);
+                    }
+                }
+                Action::DeleteAlbumGroup(group_key) => {
+                    if let Err(e) = self.library.delete_album_group(group_key) {
+                        eprintln!("mirume: delete_album_group: {e}");
+                    } else {
                         self.refresh_snapshot(None);
                     }
                 }
@@ -1769,6 +2282,346 @@ impl App {
                     }
                     self.refresh_snapshot(None);
                 }
+                Action::OpenSmartAlbumEditor(key_opt) => {
+                    let existing = key_opt.and_then(|k| {
+                        self.library
+                            .smart_albums()
+                            .ok()?
+                            .into_iter()
+                            .find(|sa| sa.key == k)
+                    });
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.smart_album_sheet.open = true;
+                        win.ui.smart_album_sheet.editing_key = key_opt;
+                        if let Some(rec) = existing {
+                            win.ui.smart_album_sheet.name = rec.name;
+                            if let Ok(pred) = serde_json::from_str(&rec.predicate_json) {
+                                win.ui.smart_album_sheet.predicate = pred;
+                            }
+                        } else {
+                            win.ui.smart_album_sheet.name.clear();
+                            win.ui.smart_album_sheet.predicate =
+                                mirume_core::smart_album::SmartAlbumPredicate::all(std::iter::empty());
+                        }
+                        win.dirty = true;
+                    }
+                }
+                Action::SaveSmartAlbum { key, name, predicate } => {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        let res = match key {
+                            Some(k) => self
+                                .library
+                                .update_smart_album(k, trimmed, &predicate, None)
+                                .map(|()| k),
+                            None => self.library.create_smart_album(trimmed, &predicate, None).map(|r| r.key),
+                        };
+                        if let Ok(sa_key) = res {
+                            self.refresh_snapshot(None);
+                            if let Some(win) = self.windows.get_mut(&id) {
+                                win.ui.smart_album_sheet.open = false;
+                                win.tab_mut().scope = SidebarScope::SmartAlbum(sa_key);
+                                win.tab_mut().multi_scopes.clear();
+                                win.sync_items(&self.snapshot);
+                            }
+                        }
+                    }
+                }
+                Action::DeleteSmartAlbum(sa_key) => {
+                    if let Err(e) = self.library.delete_smart_album(sa_key) {
+                        eprintln!("mirume: delete_smart_album: {e}");
+                    } else {
+                        for win in self.windows.values_mut() {
+                            win.workspace.for_each_tab_mut(|tab| {
+                                if tab.scope == SidebarScope::SmartAlbum(sa_key) {
+                                    tab.scope = SidebarScope::AllMedia;
+                                }
+                                tab.multi_scopes.retain(|s| *s != SidebarScope::SmartAlbum(sa_key));
+                            });
+                        }
+                        self.refresh_snapshot(None);
+                    }
+                }
+
+                // ---- Camera Cards & Import / Relink / Duplicates / Capture One / Trash ----
+                Action::OpenImportSheet(src_opt) => {
+                    let discovered = src_opt.as_ref().and_then(|p| {
+                        self.session.try_lock().ok().and_then(|s| s.discover_import_groups(p).ok()).map(|g| g.len())
+                    });
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.import_sheet.open = true;
+                        if let Some(src) = src_opt {
+                            win.ui.import_sheet.source = Some(src);
+                        }
+                        if let Some(cnt) = discovered {
+                            win.ui.import_sheet.discovered_count = cnt;
+                        }
+                        win.ui.import_sheet.status = None;
+                        win.dirty = true;
+                    }
+                }
+                Action::PickImportSource => {
+                    if let Some(folder) =
+                        rfd::FileDialog::new().set_title(self.tr.t("cmd-library-import-media")).pick_folder()
+                    {
+                        let count = self
+                            .session
+                            .try_lock()
+                            .ok()
+                            .and_then(|s| s.discover_import_groups(&folder).ok())
+                            .map_or(0, |g| g.len());
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.ui.import_sheet.source = Some(folder);
+                            win.ui.import_sheet.discovered_count = count;
+                            win.ui.import_sheet.status = None;
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::PickImportDestination => {
+                    if let Some(folder) =
+                        rfd::FileDialog::new().set_title(self.tr.t("export-choose-folder")).pick_folder()
+                        && let Some(win) = self.windows.get_mut(&id)
+                    {
+                        win.ui.import_sheet.destination = Some(folder);
+                        win.ui.import_sheet.status = None;
+                        win.dirty = true;
+                    }
+                }
+                Action::RunImport { source, destination, subfolder_template, copy_companions, eject_after } => {
+                    let (act_id, _cancel) = self.begin_activity(
+                        self.tr.t("cmd-library-import-media"),
+                        format!("{} -> {}", source.display(), destination.display()),
+                        false,
+                    );
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.import_sheet.running = true;
+                        win.ui.import_sheet.completed = 0;
+                        win.ui.import_sheet.status = Some("Importing…".to_owned());
+                        win.dirty = true;
+                    }
+                    let req = CardImportRequest {
+                        source,
+                        destination,
+                        subfolder_template,
+                        name_scheme: ImportNameScheme::Original,
+                        copy_companions,
+                        eject_after,
+                        auto_add_and_scan: true,
+                    };
+                    let session = Arc::clone(&self.session);
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-import".into()).spawn(move || {
+                        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                        let p2 = proxy.clone();
+                        let res = s.run_verified_import(&req, move |done, total| {
+                            let frac = (total > 0).then_some(done as f32 / total as f32);
+                            let _ = p2.send_event(UserEvent::ActivityUpdate {
+                                id: act_id,
+                                title: "Import".to_owned(),
+                                detail: format!("{done} / {total} files verified"),
+                                fraction: frac,
+                                finished: false,
+                            });
+                        });
+                        let msg = res
+                            .map(|rep| {
+                                format!(
+                                    "Imported {} files ({} skipped, {:.1} MB){}",
+                                    rep.files_copied,
+                                    rep.files_skipped,
+                                    rep.bytes_copied as f64 / (1024.0 * 1024.0),
+                                    if rep.ejected { " · Ejected" } else { "" }
+                                )
+                            })
+                            .map_err(|e| e.to_string());
+                        let _ = proxy.send_event(UserEvent::ImportFinished { window: id, activity_id: act_id, result: msg });
+                    });
+                }
+                Action::EjectVolume(mount_path) => {
+                    if let Err(e) = mirume_fsio::volume::eject_volume(&mount_path) {
+                        eprintln!("mirume: eject {}: {e}", mount_path.display());
+                    }
+                    self.refresh_session_views();
+                    self.mark_all_dirty();
+                }
+                Action::OpenRelinkSheet => {
+                    let missing = self.snapshot.missing_items.len();
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.relink_sheet.open = true;
+                        win.ui.relink_sheet.missing_count = missing;
+                        win.ui.relink_sheet.status = None;
+                        win.dirty = true;
+                    }
+                }
+                Action::PickRelinkFolder => {
+                    if let Some(folder) =
+                        rfd::FileDialog::new().set_title(self.tr.t("cmd-library-relink")).pick_folder()
+                        && let Some(win) = self.windows.get_mut(&id)
+                    {
+                        win.ui.relink_sheet.search_folder = Some(folder);
+                        win.ui.relink_sheet.status = None;
+                        win.dirty = true;
+                    }
+                }
+                Action::RunRelink(folder) => {
+                    let outcome = self.session.lock().ok().map(|mut s| s.relink_all_missing_from_folder(&folder));
+                    if let Some(res) = outcome {
+                        match res {
+                            Ok(reports) => {
+                                let relinked: usize = reports.iter().map(|r| r.relinked.len()).sum();
+                                let missing_left: usize = reports.iter().map(|r| r.still_missing.len()).sum();
+                                self.refresh_snapshot(None);
+                                if let Some(win) = self.windows.get_mut(&id) {
+                                    win.ui.relink_sheet.matched_count = relinked;
+                                    win.ui.relink_sheet.missing_count = self.snapshot.missing_items.len();
+                                    win.ui.relink_sheet.status =
+                                        Some(format!("Relinked {relinked} files ({missing_left} remaining)"));
+                                    win.dirty = true;
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(win) = self.windows.get_mut(&id) {
+                                    win.ui.relink_sheet.status = Some(format!("Relink error: {e}"));
+                                    win.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Action::OpenDuplicatesSheet => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.duplicates_sheet.open = true;
+                        win.ui.duplicates_sheet.status = None;
+                        win.dirty = true;
+                    }
+                }
+                Action::ScanDuplicates => {
+                    let (act_id, _) = self.begin_activity(self.tr.t("cmd-library-duplicates"), "Scanning…", false);
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.duplicates_sheet.scanning = true;
+                        win.ui.duplicates_sheet.status = Some("Hashing size-matched candidates…".to_owned());
+                        win.dirty = true;
+                    }
+                    let session = Arc::clone(&self.session);
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-dupes".into()).spawn(move || {
+                        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                        let result = s
+                            .scan_duplicates()
+                            .map(build_duplicate_groups_ui)
+                            .map_err(|e| e.to_string());
+                        let _ = proxy.send_event(UserEvent::DuplicatesFinished {
+                            window: id,
+                            activity_id: act_id,
+                            result,
+                        });
+                    });
+                }
+                Action::TrashDuplicates(keys) => {
+                    if !keys.is_empty() {
+                        let res = self.session.lock().ok().map(|mut s| s.move_items_to_trash(&keys, None));
+                        self.refresh_snapshot(None);
+                        if let Some(Ok(outcome)) = res
+                            && let Some(win) = self.windows.get_mut(&id)
+                        {
+                            let trashed = outcome.moves.len();
+                            win.ui.duplicates_sheet.selected_trash_keys.clear();
+                            win.ui.duplicates_sheet.status = Some(format!("Moved {trashed} duplicate files to Trash"));
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::OpenCaptureOneSheet => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.capture_one_sheet.open = true;
+                        win.ui.capture_one_sheet.status = None;
+                        win.dirty = true;
+                    }
+                }
+                Action::PickCaptureOneCatalog => {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title(self.tr.t("cmd-library-import-capture-one"))
+                        .add_filter("Capture One Catalog", &["cocatalogdb", "cocatalog"])
+                        .pick_file()
+                        && let Some(win) = self.windows.get_mut(&id)
+                    {
+                        win.ui.capture_one_sheet.catalog_path = Some(file);
+                        win.ui.capture_one_sheet.status = None;
+                        win.dirty = true;
+                    }
+                }
+                Action::RunCaptureOneImport(catalog_path) => {
+                    let res = self.session.lock().ok().map(|mut s| {
+                        s.import_capture_one(&catalog_path, None, &CaptureOneImportOptions::default())
+                    });
+                    if let Some(res) = res {
+                        self.refresh_snapshot(None);
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            match res {
+                                Ok(rep) => {
+                                    win.ui.capture_one_sheet.imported_items = rep.matched_images;
+                                    win.ui.capture_one_sheet.imported_recipes = rep.ratings_applied;
+                                    win.ui.capture_one_sheet.status = Some(format!(
+                                        "Matched {} images · {} ratings, {} albums, {} keywords",
+                                        rep.matched_images,
+                                        rep.ratings_applied,
+                                        rep.albums_created + rep.albums_updated,
+                                        rep.keyword_links_added
+                                    ));
+                                }
+                                Err(e) => {
+                                    win.ui.capture_one_sheet.status = Some(format!("Capture One import error: {e}"));
+                                }
+                            }
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::PutBackFromTrash => {
+                    if let Ok(mut s) = self.session.lock()
+                        && let Err(e) = s.put_back_last_trash()
+                    {
+                        eprintln!("mirume: put_back_last_trash: {e}");
+                    }
+                    self.refresh_snapshot(None);
+                }
+                Action::MoveSelectedToOsTrash => {
+                    let keys = self.windows.get(&id).map(Win::selected_file_keys).unwrap_or_default();
+                    if !keys.is_empty() {
+                        if let Ok(mut s) = self.session.lock()
+                            && let Err(e) = s.move_items_to_trash(&keys, None)
+                        {
+                            eprintln!("mirume: move_items_to_trash: {e}");
+                        }
+                        self.refresh_snapshot(None);
+                    }
+                }
+
+                // ---- Foreign XMP (Lightroom crs:) ----
+                Action::ResolveForeignXmp { item_key, import_theirs } => {
+                    let path_opt = self
+                        .windows
+                        .get(&id)
+                        .and_then(|w| w.items.iter().find(|it| it.key == item_key).map(|it| it.path.clone()));
+                    if let Some(path) = path_opt {
+                        let imported = self
+                            .session
+                            .lock()
+                            .ok()
+                            .and_then(|mut s| s.resolve_foreign_xmp(item_key, &path, import_theirs).ok())
+                            .flatten();
+                        let lib = Arc::clone(&self.library);
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.foreign_xmp = None;
+                            if let Some(recipe) = imported {
+                                win.commit_recipe(&lib, recipe);
+                            }
+                            win.dirty = true;
+                        }
+                        self.refresh_snapshot(None);
+                    }
+                }
 
                 // ---- Grid interactions ----
                 Action::GridClick { pos, shift, toggle, double } => {
@@ -1785,6 +2638,32 @@ impl App {
                             win.viewer.publish();
                             win.renderer.request_frame();
                             win.dirty = true;
+                        }
+                    }
+                }
+                Action::GridMarqueeSelect { min, max, additive } => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let x0 = f64::from(min[0].min(max[0]));
+                        let y0 = f64::from(min[1].min(max[1]));
+                        let x1 = f64::from(min[0].max(max[0]));
+                        let y1 = f64::from(min[1].max(max[1]));
+                        let mut hit_centers = Vec::new();
+                        win.grid.visible_tiles(|idx, r| {
+                            let overlaps = r.x + r.w >= x0 && r.x <= x1 && r.y + r.h >= y0 && r.y <= y1;
+                            if overlaps {
+                                hit_centers.push((idx as usize, r.x + r.w * 0.5, r.y + r.h * 0.5));
+                            }
+                        });
+                        if !additive {
+                            win.grid.clear_selection();
+                        }
+                        for (_, cx, cy) in &hit_centers {
+                            win.grid.click(*cx, *cy, GridModifiers { extend: false, toggle: true });
+                        }
+                        if let Some((last_idx, _, _)) = hit_centers.last().copied() {
+                            win.set_selected(Some(last_idx), false);
+                        } else if !additive {
+                            win.set_selected(None, false);
                         }
                     }
                 }
@@ -1871,6 +2750,25 @@ impl App {
                         }
                     }
                 }
+                Action::ToggleGridShowOriginal => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.diagnostics.grid_show_original = !win.ui.diagnostics.grid_show_original;
+                        win.dirty = true;
+                    }
+                }
+                Action::ToggleRawJpegCompanion => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(item) = win.selected.and_then(|i| win.items.get(i))
+                        && self.snapshot.raw_to_jpeg_companion.contains_key(&item.key)
+                    {
+                        win.showing_jpeg_companion = !win.showing_jpeg_companion;
+                        win.rebuild_viewer_items(&self.snapshot);
+                        if win.viewer.publish() {
+                            win.renderer.request_frame();
+                        }
+                        win.dirty = true;
+                    }
+                }
 
                 // ---- Item triage & metadata ----
                 Action::SetRating(rating) => self.apply_rating_to_selected(id, rating),
@@ -1897,21 +2795,31 @@ impl App {
                     }
                 }
                 Action::AddTag(tag) => {
-                    let keys = self.windows.get(&id).map(Win::selected_file_keys).unwrap_or_default();
-                    for k in keys {
-                        let _ = self.library.set_user_tag(k, &tag, true);
+                    let targets = self.windows.get(&id).map(Win::selected_items_cloned).unwrap_or_default();
+                    for it in &targets {
+                        let _ = self.library.set_user_tag(it.key, &tag, true);
+                        if self.settings.write_xmp_ratings
+                            && let Ok(s) = self.session.try_lock()
+                        {
+                            let _ = s.sync_item_xmp(it.key, &it.path, true);
+                        }
                     }
                     self.refresh_snapshot(None);
                 }
                 Action::RemoveTag(tag) => {
-                    let keys = self.windows.get(&id).map(Win::selected_file_keys).unwrap_or_default();
-                    for k in keys {
-                        let _ = self.library.set_user_tag(k, &tag, false);
+                    let targets = self.windows.get(&id).map(Win::selected_items_cloned).unwrap_or_default();
+                    for it in &targets {
+                        let _ = self.library.set_user_tag(it.key, &tag, false);
+                        if self.settings.write_xmp_ratings
+                            && let Ok(s) = self.session.try_lock()
+                        {
+                            let _ = s.sync_item_xmp(it.key, &it.path, true);
+                        }
                     }
                     self.refresh_snapshot(None);
                 }
 
-                // ---- Viewer & Filmstrip ----
+                // ---- Viewer, Diagnostics, Overlays & Video ----
                 Action::SelectFilmstripIndex(idx) => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.set_selected(Some(idx), true);
@@ -2020,6 +2928,19 @@ impl App {
                         win.dirty = true;
                     }
                 }
+                Action::SetDiagnostics(diag) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.diagnostics = diag;
+                        win.dirty = true;
+                    }
+                }
+                Action::SetOverlayTool(tool) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.overlay_tool = tool;
+                        win.active_brush_stroke_open = false;
+                        win.dirty = true;
+                    }
+                }
                 Action::VideoTogglePlay => {
                     if let Some(win) = self.windows.get_mut(&id)
                         && let Some((_, player)) = &mut win.video_player
@@ -2045,6 +2966,30 @@ impl App {
                         let st = player.state();
                         let next = (st.position_secs + delta).clamp(0.0, st.duration_secs.max(0.0));
                         player.seek_secs(next);
+                        win.renderer.request_frame();
+                        win.dirty = true;
+                    }
+                }
+                Action::VideoStepFrames(count) => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some((_, player)) = &mut win.video_player
+                    {
+                        player.step_frames(count);
+                        win.renderer.request_frame();
+                        win.dirty = true;
+                    }
+                }
+                Action::VideoShuttle(rate) => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some((_, player)) = &mut win.video_player
+                    {
+                        if rate.abs() < 0.01 {
+                            player.shuttle_pause();
+                        } else if rate > 0.0 {
+                            player.shuttle_forward();
+                        } else {
+                            player.shuttle_reverse();
+                        }
                         win.renderer.request_frame();
                         win.dirty = true;
                     }
@@ -2075,7 +3020,7 @@ impl App {
                     }
                 }
 
-                // ---- Develop, History, Copy/Paste, Snapshots, Styles, Virtual Copies ----
+                // ---- Develop, Solvers, AI Masks, LookMatch, LUTs, History, Copy/Paste, Snapshots, Styles, Virtual Copies ----
                 Action::DevelopPreview { recipe, wb_dragging } => {
                     if let Some(win) = self.windows.get_mut(&id)
                         && let Some(edit) = &mut win.active_edit
@@ -2130,6 +3075,211 @@ impl App {
                         }
                         self.refresh_snapshot(None);
                     }
+                }
+                Action::AutoLight => self.run_auto_light(id),
+                Action::AutoWhiteBalance => self.run_auto_wb(id),
+                Action::AutoStraighten => self.run_auto_straighten(id),
+                Action::PickWhiteBalanceAt(pt) => self.run_pick_wb(id, pt),
+                Action::SampleColorRangeAt { layer_idx, component_idx, point } => {
+                    self.run_sample_color_range(id, layer_idx, component_idx, point);
+                }
+                Action::RequestAiMask { layer_idx, kind } => self.run_request_ai_mask(id, layer_idx, kind),
+                Action::SetPortraitSliders { sliders, commit } => {
+                    let lib = Arc::clone(&self.library);
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(edit) = &win.active_edit
+                    {
+                        let mut recipe = edit.recipe.clone();
+                        sliders.sync_into_recipe(&mut recipe, None);
+                        if commit {
+                            win.commit_recipe(&lib, recipe);
+                        } else if let Some(edit_mut) = &mut win.active_edit {
+                            edit_mut.recipe = recipe.clone();
+                            win.viewer.set_recipe(recipe, false);
+                            if win.viewer.publish() {
+                                win.renderer.request_frame();
+                            }
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::BrushDab { layer_idx, component_idx, point, radius, hardness, flow, pressure, erase, finished } => {
+                    #[cfg(target_os = "macos")]
+                    let effective_pressure = {
+                        let p = mac::current_event_pressure();
+                        if (p - 1.0).abs() > 0.01 { p } else { pressure }
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let effective_pressure = pressure;
+
+                    let lib = Arc::clone(&self.library);
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && let Some(edit) = &win.active_edit
+                    {
+                        let mut recipe = edit.recipe.clone();
+                        let start_new = !win.active_brush_stroke_open;
+                        apply_brush_dab_to_recipe(
+                            &mut recipe,
+                            layer_idx,
+                            component_idx,
+                            point,
+                            radius,
+                            hardness,
+                            flow,
+                            effective_pressure,
+                            erase,
+                            start_new,
+                        );
+                        win.active_brush_stroke_open = !finished;
+                        if finished {
+                            win.commit_recipe(&lib, recipe);
+                        } else if let Some(edit_mut) = &mut win.active_edit {
+                            edit_mut.recipe = recipe.clone();
+                            win.viewer.set_recipe(recipe, false);
+                            if win.viewer.publish() {
+                                win.renderer.request_frame();
+                            }
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::PickLutFile { slot_idx } => {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Choose 3D LUT (.cube)")
+                        .add_filter("3D LUT", &["cube"])
+                        .pick_file()
+                    {
+                        match load_cube_metadata(&file) {
+                            Ok((name, digest)) => {
+                                let lib = Arc::clone(&self.library);
+                                if let Some(win) = self.windows.get_mut(&id)
+                                    && let Some(edit) = &win.active_edit
+                                {
+                                    let mut recipe = edit.recipe.clone();
+                                    apply_lut_to_recipe(&mut recipe, slot_idx, name, digest);
+                                    win.commit_recipe(&lib, recipe);
+                                }
+                            }
+                            Err(e) => eprintln!("mirume: load LUT {}: {e}", file.display()),
+                        }
+                    }
+                }
+                Action::ApplyBundledFilmLut { slot_idx, lut_id } => {
+                    if let Some(meta) = self.film_luts_ui.iter().find(|l| l.id == lut_id).cloned() {
+                        let lib = Arc::clone(&self.library);
+                        if let Some(win) = self.windows.get_mut(&id)
+                            && let Some(edit) = &win.active_edit
+                        {
+                            let mut recipe = edit.recipe.clone();
+                            apply_lut_to_recipe(&mut recipe, slot_idx, meta.name, meta.id);
+                            win.commit_recipe(&lib, recipe);
+                        }
+                    }
+                }
+                Action::OpenExportLutSheet => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.export_lut_sheet.open = true;
+                        win.ui.export_lut_sheet.status = None;
+                        win.dirty = true;
+                    }
+                }
+                Action::RunExportLut { cube_size, lumix_photo_style, title, destination } => {
+                    let file_key = self.windows.get(&id).and_then(|w| w.active_edit.as_ref().map(|e| e.file_key));
+                    if let Some(fk) = file_key {
+                        let opts = ExportLutOptions {
+                            size: cube_size.clamp(17, 65) as usize,
+                            lumix_realtime_lut: lumix_photo_style,
+                            title: Some(title.clone()),
+                            ..ExportLutOptions::default()
+                        };
+                        let res = self
+                            .session
+                            .lock()
+                            .ok()
+                            .map(|mut s| s.export_cube_lut(fk, &destination, &opts));
+                        if let Some(res) = res
+                            && let Some(win) = self.windows.get_mut(&id)
+                        {
+                            win.ui.export_lut_sheet.status = Some(match res {
+                                Ok((bytes, warnings)) => {
+                                    if warnings.is_empty() {
+                                        format!("Exported {} ({:.1} KB)", destination.display(), bytes as f64 / 1024.0)
+                                    } else {
+                                        format!("Exported ({:.1} KB) · {}", bytes as f64 / 1024.0, warnings.join("; "))
+                                    }
+                                }
+                                Err(e) => format!("LUT export error: {e}"),
+                            });
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::PickLookMatchReferenceImage => {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Choose Reference Image")
+                        .add_filter("Images", &["jpg", "jpeg", "png", "tif", "tiff", "heic", "webp"])
+                        .pick_file()
+                    {
+                        let ref_name = file
+                            .file_stem()
+                            .map_or_else(|| "Reference".to_owned(), |s| s.to_string_lossy().into_owned());
+                        if let Ok((w, h, rgba)) = decode_image_file_srgb(&*self.fs, &file, 512) {
+                            let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+                            let hash = format!("ref:{}:{w}x{h}", file.display());
+                            let profile = self
+                                .session
+                                .lock()
+                                .ok()
+                                .map(|mut s| s.extract_reference_look(&hash, 1, &view));
+                            if let Some(profile) = profile
+                                && let Some(win) = self.windows.get_mut(&id)
+                            {
+                                win.active_look_profile = Some((ref_name, profile));
+                                win.dirty = true;
+                            }
+                        }
+                    }
+                }
+                Action::ApplyLookMatchTake(take) => self.run_apply_look_match_take(id, take),
+                Action::SaveReferenceLook(name) => {
+                    let trimmed = name.trim();
+                    let profile = self
+                        .windows
+                        .get(&id)
+                        .and_then(|w| w.active_look_profile.as_ref().map(|(_, p)| p.clone()));
+                    if !trimmed.is_empty()
+                        && let Some(prof) = profile
+                        && let Ok(mut s) = self.session.lock()
+                        && let Err(e) = s.save_reference_look(
+                            trimmed,
+                            &prof,
+                            mirume_develop::look_match::LookMatchTake::Balanced,
+                        )
+                    {
+                        eprintln!("mirume: save_reference_look: {e}");
+                    }
+                    self.refresh_session_views();
+                    self.mark_all_dirty();
+                }
+                Action::ApplySavedReferenceLook { id: look_id, take } => {
+                    let loaded = self.session.try_lock().ok().and_then(|s| {
+                        let meta = s.saved_reference_looks().into_iter().find(|l| l.id == look_id)?;
+                        let prof = s.load_reference_look_profile(&look_id)?;
+                        Some((meta.name, prof))
+                    });
+                    if let Some((name, prof)) = loaded {
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.active_look_profile = Some((name, prof));
+                        }
+                        self.run_apply_look_match_take(id, take);
+                    }
+                }
+                Action::DeleteSavedReferenceLook(look_id) => {
+                    if let Ok(mut s) = self.session.lock() {
+                        let _ = s.delete_reference_look(&look_id);
+                    }
+                    self.refresh_session_views();
+                    self.mark_all_dirty();
                 }
                 Action::CopyEdits => {
                     if let Some(recipe) = self
@@ -2218,6 +3368,29 @@ impl App {
                     let _ = self.library.delete_edit_style(&style_id);
                     self.refresh_snapshot(None);
                 }
+                Action::ImportStyleFile => {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Import Mirume Style")
+                        .add_filter("Mirume Style", &["mirumestyle"])
+                        .pick_file()
+                    {
+                        if let Ok(mut s) = self.session.lock()
+                            && let Err(e) = s.import_style_file(&file)
+                        {
+                            eprintln!("mirume: import_style_file: {e}");
+                        }
+                        self.refresh_snapshot(None);
+                    }
+                }
+                Action::ExportStyleFile(style_id) => {
+                    if let Some(folder) =
+                        rfd::FileDialog::new().set_title("Export Mirume Style").pick_folder()
+                        && let Ok(s) = self.session.lock()
+                        && let Err(e) = s.export_style_file(&style_id, &folder)
+                    {
+                        eprintln!("mirume: export_style_file: {e}");
+                    }
+                }
                 Action::CreateVirtualCopy => self.create_virtual_copy(id),
                 Action::SelectVirtualCopy(copy_id) => {
                     if let Some(win) = self.windows.get_mut(&id) {
@@ -2235,7 +3408,7 @@ impl App {
                     }
                 }
 
-                // ---- Export Sheet (single & batch + resize) ----
+                // ---- Export Sheet (single & batch + Capture One Multi-Recipe) ----
                 Action::OpenExportSheet => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.open_export_sheet();
@@ -2246,8 +3419,9 @@ impl App {
                         rfd::FileDialog::new().set_title(self.tr.t("export-choose-folder")).pick_folder()
                         && let Some(win) = self.windows.get_mut(&id)
                     {
-                        win.ui.export_sheet.destination = Some(folder);
+                        win.ui.export_sheet.destination = Some(folder.clone());
                         win.ui.export_sheet.status = None;
+                        win.ui.multi_export_sheet.library.last_folder = Some(folder.to_string_lossy().into_owned());
                         win.dirty = true;
                     }
                 }
@@ -2318,92 +3492,125 @@ impl App {
                         });
                     }
                 }
+                Action::SaveExportPresetLibrary(preset_lib) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.multi_export_sheet.library = preset_lib;
+                        win.dirty = true;
+                    }
+                    self.save_prefs_from_focused(true);
+                }
+                Action::RunMultiRecipeExport(preset_lib) => {
+                    let selected = self.windows.get(&id).map(Win::selected_items_cloned).unwrap_or_default();
+                    if selected.is_empty() {
+                        continue;
+                    }
+                    let chosen_folder = preset_lib.last_folder.as_deref().map(PathBuf::from).or_else(|| {
+                        rfd::FileDialog::new().set_title(self.tr.t("export-choose-folder")).pick_folder()
+                    });
+                    let total = selected.len();
+                    let (act_id, cancel) = self.begin_activity(
+                        self.tr.t("cmd-develop-export"),
+                        format!("0 / {total} items"),
+                        true,
+                    );
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.multi_export_sheet.library = preset_lib.clone();
+                        win.ui.multi_export_sheet.running = true;
+                        win.ui.multi_export_sheet.completed_files = 0;
+                        win.ui.multi_export_sheet.total_files = total;
+                        win.ui.multi_export_sheet.status = Some("Exporting…".to_owned());
+                        win.dirty = true;
+                    }
+                    let fs = Arc::clone(&self.fs);
+                    let library = Arc::clone(&self.library);
+                    let roots = self.snapshot.roots.clone();
+                    let gpu = self.gpu.clone();
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-multi-export".into()).spawn(move || {
+                        let p2 = proxy.clone();
+                        let result = run_multi_recipe_export_job(
+                            &*fs,
+                            &library,
+                            &roots,
+                            &selected,
+                            &preset_lib,
+                            chosen_folder.as_deref(),
+                            gpu.as_deref(),
+                            &cancel,
+                            move |done, tot| {
+                                let _ = p2.send_event(UserEvent::ActivityUpdate {
+                                    id: act_id,
+                                    title: "Multi-Recipe Export".to_owned(),
+                                    detail: format!("{done} / {tot} items"),
+                                    fraction: (tot > 0).then_some(done as f32 / tot as f32),
+                                    finished: false,
+                                });
+                            },
+                        );
+                        let _ = proxy.send_event(UserEvent::MultiExportFinished {
+                            window: id,
+                            activity_id: act_id,
+                            result,
+                        });
+                    });
+                }
+                Action::CancelActivity(act_id) => {
+                    if let Some(token) = self.activity_cancellers.get(&act_id) {
+                        token.store(true, Ordering::Release);
+                    }
+                    self.update_activity(act_id, None, "Cancelling…".to_owned(), None, false);
+                }
 
-                // ---- Tabs & Split View ----
+                // ---- Recursive Workspace Tree, Tabs, Splits, Linked Panes & Tear-Off Windows ----
                 Action::NewTab => {
                     if let Some(win) = self.windows.get_mut(&id) {
-                        let tid = win.next_tab_id;
-                        win.next_tab_id += 1;
                         let scope = win.tab().scope.clone();
-                        win.tabs.push(WorkspaceTab::new(tid, scope));
-                        win.active_tab = win.tabs.len() - 1;
+                        win.workspace.new_tab(scope);
                         win.sync_items(&self.snapshot);
                     }
                 }
                 Action::DuplicateTab(tab_id) => {
                     if let Some(win) = self.windows.get_mut(&id)
-                        && let Some(orig) = win.tabs.iter().find(|t| t.id == tab_id).cloned()
+                        && win.workspace.duplicate_tab(tab_id).is_some()
                     {
-                        let tid = win.next_tab_id;
-                        win.next_tab_id += 1;
-                        let mut dup = orig;
-                        dup.id = tid;
-                        win.tabs.push(dup);
-                        win.active_tab = win.tabs.len() - 1;
                         win.sync_items(&self.snapshot);
                     }
                 }
                 Action::SelectTab(tab_id) => {
                     if let Some(win) = self.windows.get_mut(&id)
-                        && let Some(pos) = win.tabs.iter().position(|t| t.id == tab_id)
-                        && pos != win.active_tab
+                        && win.workspace.select_tab(tab_id)
                     {
-                        win.active_tab = pos;
                         win.active_copy_id = None;
                         win.sync_items(&self.snapshot);
                     }
                 }
                 Action::CloseTab(tab_id) => {
                     if let Some(win) = self.windows.get_mut(&id)
-                        && win.tabs.len() > 1
-                        && let Some(pos) = win.tabs.iter().position(|t| t.id == tab_id)
+                        && win.workspace.close_tab(tab_id)
                     {
-                        let removed = win.tabs.remove(pos);
-                        win.closed_tabs.push(removed);
-                        if win.active_tab >= win.tabs.len() {
-                            win.active_tab = win.tabs.len() - 1;
-                        }
                         win.active_copy_id = None;
                         win.sync_items(&self.snapshot);
                     }
                 }
                 Action::CloseOtherTabs(keep_id) => {
                     if let Some(win) = self.windows.get_mut(&id)
-                        && win.tabs.len() > 1
+                        && win.workspace.close_other_tabs(keep_id)
                     {
-                        let mut kept = Vec::new();
-                        for tab in std::mem::take(&mut win.tabs) {
-                            if tab.id == keep_id {
-                                kept.push(tab);
-                            } else {
-                                win.closed_tabs.push(tab);
-                            }
-                        }
-                        if kept.is_empty() {
-                            kept.push(WorkspaceTab::new(win.next_tab_id, SidebarScope::AllMedia));
-                            win.next_tab_id += 1;
-                        }
-                        win.tabs = kept;
-                        win.active_tab = 0;
                         win.active_copy_id = None;
                         win.sync_items(&self.snapshot);
                     }
                 }
                 Action::ReopenClosedTab => {
                     if let Some(win) = self.windows.get_mut(&id)
-                        && let Some(mut tab) = win.closed_tabs.pop()
+                        && win.workspace.reopen_closed_tab().is_some()
                     {
-                        tab.id = win.next_tab_id;
-                        win.next_tab_id += 1;
-                        win.tabs.push(tab);
-                        win.active_tab = win.tabs.len() - 1;
                         win.sync_items(&self.snapshot);
                     }
                 }
                 Action::ToggleSplit => {
                     let roots_empty = self.snapshot.roots.is_empty();
                     if let Some(win) = self.windows.get_mut(&id) {
-                        let next = !win.is_split();
+                        let next = !win.tab().split;
                         win.tab_mut().split = next;
                         if next {
                             win.ui.focus_mode = false;
@@ -2420,8 +3627,67 @@ impl App {
                         win.dirty = true;
                     }
                 }
+                Action::SplitFocusedPane(axis) => {
+                    let roots_empty = self.snapshot.roots.is_empty();
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let cur_viewing = win.is_viewing();
+                        win.workspace.split_focused_pane(axis, !cur_viewing, true);
+                        win.ui.focus_mode = false;
+                        win.sync_items(&self.snapshot);
+                        let mode = win.desired_mode(roots_empty);
+                        win.layer.set_mode(mode);
+                    }
+                }
+                Action::SetSplitRatio { split_id, ratio } => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && win.workspace.set_split_ratio(split_id, ratio)
+                    {
+                        win.dirty = true;
+                    }
+                }
+                Action::FocusPane(pane_id) => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && win.workspace.focus_pane(pane_id)
+                    {
+                        win.sync_items(&self.snapshot);
+                    }
+                }
+                Action::FocusPaneInDirection(dir) => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && win.workspace.focus_pane_in_direction(dir)
+                    {
+                        win.sync_items(&self.snapshot);
+                    }
+                }
+                Action::ToggleLinkPanes(pane_id) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let target_pane = if pane_id == 0 { win.workspace.focused_pane_id } else { pane_id };
+                        if win.workspace.toggle_link_pane(target_pane) {
+                            let cur_key = win.selected.and_then(|i| win.items.get(i)).map(|it| it.key);
+                            win.workspace.sync_linked_selection(cur_key);
+                            win.dirty = true;
+                        }
+                    }
+                }
+                Action::MoveTabToPane { tab_id, target_pane_id, split } => {
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && win.workspace.move_tab_to_pane(tab_id, target_pane_id, split)
+                    {
+                        win.sync_items(&self.snapshot);
+                    }
+                }
+                Action::TearOffTabToNewWindow(tab_id) => {
+                    let torn = self.windows.get_mut(&id).and_then(|win| {
+                        let tab = win.workspace.tear_off_tab(tab_id)?;
+                        win.sync_items(&self.snapshot);
+                        Some(tab)
+                    });
+                    if let Some(tab) = torn {
+                        self.open_window_with_tab(event_loop, Some(tab));
+                    }
+                }
 
-                // ---- Settings: Cache & Team ----
+                // ---- Settings: Cache, Immich & Team ----
                 Action::ClearThumbnailCache => {
                     if self.thumbs.clear().is_ok() {
                         for win in self.windows.values_mut() {
@@ -2431,6 +3697,180 @@ impl App {
                         }
                         self.refresh_snapshot(None);
                         self.spawn_session_job(vec![(catalog::LIBRARY_THUMBNAILS, vec![])]);
+                    }
+                }
+                Action::ImmichSaveConfig { server_url, api_key, publish_edits, edits_root, path_mappings } => {
+                    let cfg = ImmichConfigInput {
+                        account_id: "default".to_owned(),
+                        server_url: server_url.clone(),
+                        api_key,
+                        path_mappings: path_mappings.clone(),
+                    };
+                    let res = self.session.lock().ok().map(|mut s| s.immich_save_config(&cfg));
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.immich_settings.server_url = server_url;
+                        win.ui.immich_settings.publish_edits = publish_edits;
+                        win.ui.immich_settings.edits_root = edits_root;
+                        win.ui.immich_settings.path_mappings = path_mappings;
+                        win.ui.immich_settings.api_key_draft.clear();
+                        match res {
+                            Some(Ok(_)) => {
+                                win.ui.immich_settings.has_saved_key = true;
+                                win.ui.immich_settings.status = Some("Saved Immich configuration".to_owned());
+                            }
+                            Some(Err(e)) => {
+                                win.ui.immich_settings.status = Some(format!("Immich save error: {e}"));
+                            }
+                            None => {}
+                        }
+                        win.dirty = true;
+                    }
+                    self.refresh_snapshot(None);
+                }
+                Action::ImmichTestConnection => {
+                    let (server_url, key_opt) = self
+                        .windows
+                        .get(&id)
+                        .map(|w| {
+                            let draft = w.ui.immich_settings.api_key_draft.trim().to_owned();
+                            (w.ui.immich_settings.server_url.clone(), (!draft.is_empty()).then_some(draft))
+                        })
+                        .unwrap_or_default();
+                    let session = Arc::clone(&self.session);
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-immich-test".into()).spawn(move || {
+                        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                        let (connected, status) = match s.immich_test_connection("default", &server_url, key_opt.as_deref()) {
+                            Ok((about, user)) => (
+                                Some(true),
+                                format!(
+                                    "Connected as {} (Immich {}.{}.{})",
+                                    user.name, about.version.major, about.version.minor, about.version.patch
+                                ),
+                            ),
+                            Err(e) => (Some(false), format!("Connection failed: {e}")),
+                        };
+                        let _ = proxy.send_event(UserEvent::ImmichStatus {
+                            window: Some(id),
+                            connected,
+                            status,
+                            refresh: true,
+                        });
+                    });
+                }
+                Action::ImmichSyncNow => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.immich_settings.syncing = true;
+                        win.ui.immich_settings.status = Some("Syncing Immich mirror…".to_owned());
+                        win.dirty = true;
+                    }
+                    let session = Arc::clone(&self.session);
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-immich-sync".into()).spawn(move || {
+                        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                        let (connected, status) = match s.immich_sync_now("default") {
+                            Ok(rep) => (
+                                Some(true),
+                                format!(
+                                    "Synced {} assets, {} albums ({} deleted)",
+                                    rep.assets_seen, rep.albums, rep.assets_deleted
+                                ),
+                            ),
+                            Err(e) => (None, format!("Immich sync failed: {e}")),
+                        };
+                        let _ = proxy.send_event(UserEvent::ImmichStatus {
+                            window: Some(id),
+                            connected,
+                            status,
+                            refresh: true,
+                        });
+                    });
+                }
+                Action::ImmichFindMyMappings => {
+                    let discovered = self
+                        .session
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.immich_find_my_mappings("default", &[]).ok())
+                        .unwrap_or_default();
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let found = discovered.len();
+                        for d in discovered {
+                            let pair = (d.mapping.server_prefix, PathBuf::from(d.mapping.local_prefix));
+                            if !win.ui.immich_settings.path_mappings.contains(&pair) {
+                                win.ui.immich_settings.path_mappings.push(pair);
+                            }
+                        }
+                        win.ui.immich_settings.status = Some(format!("Discovered {found} local mount mappings"));
+                        win.dirty = true;
+                    }
+                }
+                Action::ImmichPublishSelectedEdits => {
+                    let info = self.windows.get(&id).and_then(|w| {
+                        let edits_root = w.ui.immich_settings.edits_root.clone()?;
+                        let items = w.selected_items_cloned();
+                        (!items.is_empty()).then_some((edits_root, items))
+                    });
+                    if let Some((edits_root, items)) = info {
+                        let mut published = 0usize;
+                        let mut last_err = None;
+                        let cfg = PublishConfig {
+                            edits_root,
+                            enabled: true,
+                            paused: false,
+                            format: PublishFormat::Jpeg,
+                            rest_seconds: 0.0,
+                            library_id: None,
+                        };
+                        let root_map: HashMap<i64, PathBuf> = self
+                            .library
+                            .roots()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|r| (r.key, PathBuf::from(r.path)))
+                            .collect();
+                        for item in &items {
+                            let Some(root_path) = root_map.get(&item.root_key).cloned() else {
+                                continue;
+                            };
+                            let recipe = self
+                                .library
+                                .file_edit(item.key)
+                                .ok()
+                                .flatten()
+                                .and_then(|r| EditRecipe::from_json_bytes(&r.recipe).ok())
+                                .unwrap_or_default();
+                            if recipe.is_identity() {
+                                continue;
+                            }
+                            let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, item, u32::MAX) else {
+                                continue;
+                            };
+                            let tiles = mirume_develop::TileImage::from_rgba8_srgb(w, h, &rgba);
+                            let cand = PublishCandidate {
+                                file_id: item.key.to_string(),
+                                copy_id: String::new(),
+                                copy_number: 0,
+                                root_path,
+                                relative_path: item.rel_path.clone(),
+                                original_immich_asset_id: None,
+                                recipe_hash: recipe.content_hash(),
+                                recipe,
+                            };
+                            if let Ok(s) = self.session.lock() {
+                                match s.immich_publish_edit("default", &cand, &tiles, &cfg) {
+                                    Ok(_) => published += 1,
+                                    Err(e) => last_err = Some(e.to_string()),
+                                }
+                            }
+                        }
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.ui.immich_settings.status = Some(match last_err {
+                                Some(e) if published == 0 => format!("Publish error: {e}"),
+                                _ => format!("Published {published} __edit renders"),
+                            });
+                            win.dirty = true;
+                        }
                     }
                 }
                 Action::TeamCreate { name, author } => {
@@ -2467,11 +3907,319 @@ impl App {
                 Action::TeamSync => {
                     self.spawn_session_job(vec![(catalog::TEAM_SYNC, vec![])]);
                 }
+                Action::TeamToggleClaim => {
+                    if let Some(claim) = &mut self.team_claim {
+                        if claim.claimed_by_self {
+                            claim.claimed_by_self = false;
+                            claim.claimed_by = None;
+                        } else {
+                            claim.claimed_by_self = true;
+                            claim.claimed_by = Some(self.snapshot.team_status.author.clone());
+                        }
+                    }
+                    self.spawn_session_job(vec![(catalog::TEAM_SYNC, vec![])]);
+                    self.mark_all_dirty();
+                }
+                Action::TeamForceReadAgain => {
+                    if let Ok(mut s) = self.session.lock() {
+                        let _ = s.team_mut().force_read_again();
+                    }
+                    self.refresh_snapshot(None);
+                }
                 Action::TeamLeave => {
                     self.spawn_session_job(vec![(catalog::TEAM_LEAVE, vec![])]);
                 }
-                _ => {}
             }
+        }
+    }
+
+    fn copy_text_for_window(&mut self, id: WindowId, text: &str) {
+        #[cfg(target_os = "macos")]
+        mac::copy_text_to_pasteboard(text);
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.ctx.copy_text(text.to_owned());
+        }
+    }
+
+    fn copy_selected_media_to_clipboard(&mut self, id: WindowId) {
+        let paths: Vec<PathBuf> = self
+            .windows
+            .get(&id)
+            .map(|w| w.selected_items_cloned().into_iter().map(|it| it.path).collect())
+            .unwrap_or_default();
+        if paths.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        mac::copy_media_files_to_pasteboard(&paths);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let joined = paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\n");
+            self.copy_text_for_window(id, &joined);
+        }
+    }
+
+    fn copy_selected_filenames_to_clipboard(&mut self, id: WindowId) {
+        let names: Vec<String> = self
+            .windows
+            .get(&id)
+            .map(|w| {
+                w.selected_items_cloned()
+                    .into_iter()
+                    .filter_map(|it| it.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !names.is_empty() {
+            self.copy_text_for_window(id, &names.join("\n"));
+        }
+    }
+
+    fn copy_selected_paths_to_clipboard(&mut self, id: WindowId) {
+        let paths: Vec<String> = self
+            .windows
+            .get(&id)
+            .map(|w| {
+                w.selected_items_cloned()
+                    .into_iter()
+                    .map(|it| it.path.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !paths.is_empty() {
+            self.copy_text_for_window(id, &paths.join("\n"));
+        }
+    }
+
+    fn run_auto_light(&mut self, id: WindowId) {
+        let Some((item, base)) = self.windows.get(&id).and_then(|w| {
+            let item = w.selected.and_then(|i| w.items.get(i))?.clone();
+            let base = w.active_edit.as_ref()?.recipe.clone();
+            Some((item, base))
+        }) else {
+            return;
+        };
+        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
+            let solved = self
+                .session
+                .lock()
+                .ok()
+                .map(|s| s.solve_auto_light_for_pixels(&linear, w, h, &base));
+            if let Some(next) = solved {
+                let lib = Arc::clone(&self.library);
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.commit_recipe(&lib, next);
+                }
+            }
+        }
+    }
+
+    fn run_auto_wb(&mut self, id: WindowId) {
+        let Some((item, base)) = self.windows.get(&id).and_then(|w| {
+            let item = w.selected.and_then(|i| w.items.get(i))?.clone();
+            let base = w.active_edit.as_ref()?.recipe.clone();
+            Some((item, base))
+        }) else {
+            return;
+        };
+        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
+            let wb = estimate_auto_wb(&linear, w, h, base.white_balance);
+            let mut next = base;
+            next.white_balance = Some(wb);
+            let lib = Arc::clone(&self.library);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.commit_recipe(&lib, next);
+            }
+        }
+    }
+
+    fn run_auto_straighten(&mut self, id: WindowId) {
+        let Some((item, base)) = self.windows.get(&id).and_then(|w| {
+            let item = w.selected.and_then(|i| w.items.get(i))?.clone();
+            let base = w.active_edit.as_ref()?.recipe.clone();
+            Some((item, base))
+        }) else {
+            return;
+        };
+        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512)
+            && let Ok(s) = self.session.lock()
+            && let Some(angle) = s.estimate_auto_straighten_for_pixels(&linear, w, h)
+        {
+            let mut next = base;
+            let mut geo = next.geometry.unwrap_or_default();
+            geo.angle = angle;
+            next.geometry = Some(geo);
+            let lib = Arc::clone(&self.library);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.commit_recipe(&lib, next);
+            }
+        }
+    }
+
+    fn run_pick_wb(&mut self, id: WindowId, pt: mirume_develop::NormalizedPoint) {
+        let Some((item, base)) = self.windows.get(&id).and_then(|w| {
+            let item = w.selected.and_then(|i| w.items.get(i))?.clone();
+            let base = w.active_edit.as_ref()?.recipe.clone();
+            Some((item, base))
+        }) else {
+            return;
+        };
+        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
+            let wb = pick_white_balance_at(&linear, w, h, pt, base.white_balance);
+            let mut next = base;
+            next.white_balance = Some(wb);
+            let lib = Arc::clone(&self.library);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.commit_recipe(&lib, next);
+            }
+        }
+    }
+
+    fn run_sample_color_range(
+        &mut self,
+        id: WindowId,
+        layer_idx: usize,
+        component_idx: usize,
+        pt: mirume_develop::NormalizedPoint,
+    ) {
+        let Some((item, base)) = self.windows.get(&id).and_then(|w| {
+            let item = w.selected.and_then(|i| w.items.get(i))?.clone();
+            let base = w.active_edit.as_ref()?.recipe.clone();
+            Some((item, base))
+        }) else {
+            return;
+        };
+        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
+            let range = sample_color_range_at(&linear, w, h, pt);
+            let mut next = base;
+            set_color_range_on_recipe(&mut next, layer_idx, component_idx, range);
+            let lib = Arc::clone(&self.library);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.commit_recipe(&lib, next);
+            }
+        }
+    }
+
+    fn run_request_ai_mask(&mut self, id: WindowId, layer_idx: usize, kind: AiMaskRequestKind) {
+        let Some((item, base)) = self.windows.get(&id).and_then(|w| {
+            let item = w.selected.and_then(|i| w.items.get(i))?.clone();
+            let base = w.active_edit.as_ref()?.recipe.clone();
+            Some((item, base))
+        }) else {
+            return;
+        };
+        if let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, &item, 512) {
+            let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+            let hash = format!("item:{}:{}", item.key, item.size);
+            let orient = item.orientation.unwrap_or(1) as u8;
+            let req = match &kind {
+                AiMaskRequestKind::Subject => SessionAiMaskKind::Subject,
+                AiMaskRequestKind::People => SessionAiMaskKind::People,
+                AiMaskRequestKind::Select { positive, negative } => SessionAiMaskKind::Select {
+                    positive: positive.iter().map(|p| [p.x as f32, p.y as f32]).collect(),
+                    negative: negative.iter().map(|p| [p.x as f32, p.y as f32]).collect(),
+                    bbox: None,
+                },
+                AiMaskRequestKind::Face(part) => SessionAiMaskKind::Face(*part),
+            };
+            let detected_faces = self.session.lock().ok().map(|mut s| {
+                let _ = s.compute_ai_mask(&hash, orient, &view, &req);
+                s.detect_faces_for_image(&hash, orient, &view).ok().is_some_and(|f| !f.is_empty())
+            });
+            let mut next = base;
+            set_ai_mask_component_on_recipe(&mut next, layer_idx, &kind);
+            let lib = Arc::clone(&self.library);
+            if let Some(win) = self.windows.get_mut(&id) {
+                if let Some(has_faces) = detected_faces {
+                    win.has_faces = has_faces;
+                }
+                win.commit_recipe(&lib, next);
+            }
+        }
+    }
+
+    fn run_apply_look_match_take(&mut self, id: WindowId, take: mirume_develop::look_match::LookMatchTake) {
+        let Some((item, base, ref_name, profile)) = self.windows.get(&id).and_then(|w| {
+            let item = w.selected.and_then(|i| w.items.get(i))?.clone();
+            let base = w.active_edit.as_ref()?.recipe.clone();
+            let (name, prof) = w.active_look_profile.as_ref()?.clone();
+            Some((item, base, name, prof))
+        }) else {
+            return;
+        };
+        if let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, &item, 512) {
+            let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+            let hash = format!("item:{}:{}", item.key, item.size);
+            let orient = item.orientation.unwrap_or(1) as u8;
+            let predicted = self.session.lock().ok().and_then(|mut s| {
+                s.predict_look_match_takes(&profile, &ref_name, &hash, orient, &view, &base)
+                    .ok()
+                    .and_then(|mut map| map.remove(&take))
+            });
+            if let Some(recipe) = predicted {
+                let lib = Arc::clone(&self.library);
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.commit_recipe(&lib, recipe);
+                }
+            }
+        }
+    }
+
+    fn handle_opened_paths(&mut self, window: Option<WindowId>, paths: Vec<PathBuf>) {
+        let mut folders_to_add = Vec::new();
+        for path in paths {
+            match classify_opened_path(&path) {
+                OpenedFileKind::Project => {
+                    if let Ok(mut s) = self.session.lock()
+                        && let Err(e) = s.open_project(&path)
+                    {
+                        eprintln!("mirume: open project {}: {e}", path.display());
+                    }
+                    self.refresh_session_views();
+                    self.mark_all_dirty();
+                }
+                OpenedFileKind::Style => {
+                    if let Ok(mut s) = self.session.lock()
+                        && let Err(e) = s.import_style_file(&path)
+                    {
+                        eprintln!("mirume: import style {}: {e}", path.display());
+                    }
+                    self.refresh_snapshot(None);
+                }
+                OpenedFileKind::CubeLut => {
+                    let target = window.or(self.focused).or_else(|| self.order.first().copied());
+                    if let Some(wid) = target
+                        && let Ok((name, digest)) = load_cube_metadata(&path)
+                    {
+                        let lib = Arc::clone(&self.library);
+                        if let Some(win) = self.windows.get_mut(&wid)
+                            && let Some(edit) = &win.active_edit
+                        {
+                            let mut recipe = edit.recipe.clone();
+                            apply_lut_to_recipe(&mut recipe, 0, name, digest);
+                            win.commit_recipe(&lib, recipe);
+                        }
+                    }
+                }
+                OpenedFileKind::FolderOrMedia => {
+                    if let Some(dir) = if path.is_dir() { Some(path) } else { path.parent().map(PathBuf::from) } {
+                        folders_to_add.push(dir);
+                    }
+                }
+            }
+        }
+        if !folders_to_add.is_empty() {
+            folders_to_add.sort();
+            folders_to_add.dedup();
+            let mut jobs: Vec<_> = folders_to_add
+                .into_iter()
+                .map(|p| (catalog::LIBRARY_ADD_FOLDER, vec![p.to_string_lossy().into_owned()]))
+                .collect();
+            jobs.push((catalog::LIBRARY_SCAN, vec![]));
+            if self.args.bench.is_none() {
+                jobs.push((catalog::LIBRARY_THUMBNAILS, vec![]));
+            }
+            self.spawn_session_job(jobs);
         }
     }
 
@@ -2494,6 +4242,7 @@ impl App {
         let clamped = rating.min(5);
         let db_r = (clamped > 0).then_some(clamped);
         let write_xmp = self.settings.write_xmp_ratings;
+        let mut any_updated = false;
         for (key, path) in &targets {
             if let Err(e) =
                 rate_file_with_xmp(&*self.fs, &self.gate, &self.library, path, *key, clamped, write_xmp)
@@ -2501,6 +4250,7 @@ impl App {
                 eprintln!("mirume: item.rate: {e}");
                 continue;
             }
+            any_updated = true;
             for it in &mut self.snapshot.items {
                 if it.key == *key {
                     it.rating = db_r;
@@ -2515,6 +4265,12 @@ impl App {
                 win.dirty = true;
             }
         }
+        #[cfg(target_os = "macos")]
+        if any_updated && clamped > 0 && self.settings.rating_chime {
+            mac::play_rating_chime(clamped);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = any_updated;
     }
 
     fn toggle_reject_selected(&mut self, id: WindowId) {
@@ -2541,12 +4297,17 @@ impl App {
     }
 
     fn set_label_selected(&mut self, id: WindowId, label: Option<&str>) {
-        let keys = self.windows.get(&id).map(Win::selected_file_keys).unwrap_or_default();
-        if keys.is_empty() {
+        let targets = self.windows.get(&id).map(Win::selected_items_cloned).unwrap_or_default();
+        if targets.is_empty() {
             return;
         }
-        for key in keys {
-            let _ = self.library.set_label(key, label);
+        for it in &targets {
+            let _ = self.library.set_label(it.key, label);
+            if self.settings.write_xmp_ratings
+                && let Ok(s) = self.session.try_lock()
+            {
+                let _ = s.sync_item_xmp(it.key, &it.path, true);
+            }
         }
         self.refresh_snapshot(None);
     }
@@ -2635,6 +4396,12 @@ impl App {
             if s.default_surround_bg != old.default_surround_bg {
                 win.set_surround_bg(s.default_surround_bg);
             }
+            #[cfg(target_os = "macos")]
+            if s.liquid_glass_transparency != old.liquid_glass_transparency
+                && std::env::var_os("MIRUME_NO_VIBRANCY").is_none()
+            {
+                mac::install_window_vibrancy(&win.window, s.liquid_glass_transparency);
+            }
             win.dirty = true;
         }
     }
@@ -2655,9 +4422,56 @@ impl App {
                     self.close_window(event_loop, t);
                 }
             }
+            catalog::PROJECT_NEW => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::NewProject], Vec::new());
+                }
+            }
+            catalog::PROJECT_OPEN => {
+                if let Some(t) = target {
+                    let p = args.first().map(PathBuf::from);
+                    self.handle_actions(event_loop, t, vec![Action::OpenProject(p)], Vec::new());
+                }
+            }
+            catalog::PROJECT_SAVE_AS => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::SaveProjectAs], Vec::new());
+                }
+            }
+            catalog::LIBRARY_IMPORT_MEDIA => {
+                if let Some(t) = target {
+                    let src = args.first().map(PathBuf::from);
+                    self.handle_actions(event_loop, t, vec![Action::OpenImportSheet(src)], Vec::new());
+                }
+            }
+            catalog::LIBRARY_RELINK => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::OpenRelinkSheet], Vec::new());
+                }
+            }
+            catalog::LIBRARY_DUPLICATES => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::OpenDuplicatesSheet], Vec::new());
+                }
+            }
+            catalog::LIBRARY_IMPORT_CAPTURE_ONE => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::OpenCaptureOneSheet], Vec::new());
+                }
+            }
+            catalog::EDIT_COPY_FILENAME => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::CopyFilenameToClipboard], Vec::new());
+                }
+            }
+            catalog::EDIT_COPY_PATH => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::CopyPathToClipboard], Vec::new());
+                }
+            }
             catalog::TAB_CLOSE => {
                 if let Some(t) = target {
-                    let single_tab = self.windows.get(&t).is_some_and(|w| w.tabs.len() <= 1);
+                    let single_tab = self.windows.get(&t).is_some_and(|w| w.workspace.total_tab_count() <= 1);
                     if single_tab {
                         self.close_window(event_loop, t);
                     } else if let Some(active_id) = self.windows.get(&t).map(|w| w.tab().id) {
@@ -2670,6 +4484,22 @@ impl App {
                     self.handle_actions(event_loop, t, vec![Action::NewTab], Vec::new());
                 }
             }
+            catalog::TAB_NEXT => {
+                if let Some(t) = target
+                    && let Some(win) = self.windows.get_mut(&t)
+                    && win.workspace.select_relative_tab(1)
+                {
+                    win.sync_items(&self.snapshot);
+                }
+            }
+            catalog::TAB_PREVIOUS => {
+                if let Some(t) = target
+                    && let Some(win) = self.windows.get_mut(&t)
+                    && win.workspace.select_relative_tab(-1)
+                {
+                    win.sync_items(&self.snapshot);
+                }
+            }
             catalog::TAB_REOPEN => {
                 if let Some(t) = target {
                     self.handle_actions(event_loop, t, vec![Action::ReopenClosedTab], Vec::new());
@@ -2678,6 +4508,92 @@ impl App {
             catalog::TAB_SPLIT => {
                 if let Some(t) = target {
                     self.handle_actions(event_loop, t, vec![Action::ToggleSplit], Vec::new());
+                }
+            }
+            catalog::PANE_SPLIT_RIGHT => {
+                if let Some(t) = target {
+                    self.handle_actions(
+                        event_loop,
+                        t,
+                        vec![Action::SplitFocusedPane(WorkspaceSplitAxis::Horizontal)],
+                        Vec::new(),
+                    );
+                }
+            }
+            catalog::PANE_SPLIT_DOWN => {
+                if let Some(t) = target {
+                    self.handle_actions(
+                        event_loop,
+                        t,
+                        vec![Action::SplitFocusedPane(WorkspaceSplitAxis::Vertical)],
+                        Vec::new(),
+                    );
+                }
+            }
+            catalog::PANE_FOCUS_LEFT => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::FocusPaneInDirection(FocusDirection::Left)], Vec::new());
+                }
+            }
+            catalog::PANE_FOCUS_RIGHT => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::FocusPaneInDirection(FocusDirection::Right)], Vec::new());
+                }
+            }
+            catalog::PANE_FOCUS_UP => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::FocusPaneInDirection(FocusDirection::Up)], Vec::new());
+                }
+            }
+            catalog::PANE_FOCUS_DOWN => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::FocusPaneInDirection(FocusDirection::Down)], Vec::new());
+                }
+            }
+            catalog::PANE_FOCUS_NEXT => {
+                if let Some(t) = target
+                    && let Some(win) = self.windows.get_mut(&t)
+                    && win.workspace.focus_next_pane(false)
+                {
+                    win.sync_items(&self.snapshot);
+                }
+            }
+            catalog::PANE_FOCUS_PREV => {
+                if let Some(t) = target
+                    && let Some(win) = self.windows.get_mut(&t)
+                    && win.workspace.focus_next_pane(true)
+                {
+                    win.sync_items(&self.snapshot);
+                }
+            }
+            catalog::VIEWER_LINK_TOGGLE => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::ToggleLinkPanes(0)], Vec::new());
+                }
+            }
+            catalog::VIEW_TOGGLE_RAW_JPEG => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::ToggleRawJpegCompanion], Vec::new());
+                }
+            }
+            catalog::DEVELOP_AUTO_LIGHT => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::AutoLight], Vec::new());
+                }
+            }
+            catalog::DEVELOP_AUTO_WB => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::AutoWhiteBalance], Vec::new());
+                }
+            }
+            catalog::DEVELOP_AUTO_STRAIGHTEN => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::AutoStraighten], Vec::new());
+                }
+            }
+            catalog::DEVELOP_EXPORT_LUT => {
+                if let Some(t) = target {
+                    self.handle_actions(event_loop, t, vec![Action::OpenExportLutSheet], Vec::new());
                 }
             }
             catalog::DEVELOP_COPY => {
@@ -2713,6 +4629,7 @@ impl App {
                     catalog::APP_ABOUT => win.ui.about_open = true,
                     catalog::APP_SETTINGS => win.ui.settings_open = true,
                     catalog::VIEW_SHORTCUTS => win.ui.shortcuts_open = !win.ui.shortcuts_open,
+                    catalog::VIEW_ACTIVITY => win.ui.activity_sheet.open = !win.ui.activity_sheet.open,
                     catalog::WINDOW_FULL_SCREEN => {
                         let fs = win.window.fullscreen().is_some();
                         win.window.set_fullscreen((!fs).then_some(winit::window::Fullscreen::Borderless(None)));
@@ -2720,7 +4637,9 @@ impl App {
                     catalog::VIEW_TOGGLE_SIDEBAR => win.ui.sidebar = !win.ui.sidebar,
                     catalog::VIEW_TOGGLE_INSPECTOR => win.ui.inspector = !win.ui.inspector,
                     catalog::VIEW_TOGGLE_EDIT => {
-                        if win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit {
+                        if win.ui.overlay_tool == OverlayTool::MaskBrush {
+                            win.ui.brush_erase = !win.ui.brush_erase;
+                        } else if win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit {
                             win.ui.inspector = false;
                         } else {
                             win.ui.inspector = true;
@@ -2748,6 +4667,31 @@ impl App {
                     }
                     catalog::VIEW_TOGGLE_FOCUS => win.ui.focus_mode = !win.ui.focus_mode,
                     catalog::VIEW_TOGGLE_FILMSTRIP => win.ui.filmstrip_pinned = !win.ui.filmstrip_pinned,
+                    catalog::VIEW_FOCUS_PEAKING => {
+                        win.ui.diagnostics.focus_peaking = !win.ui.diagnostics.focus_peaking;
+                    }
+                    catalog::VIEW_CLIPPING_WARNING => {
+                        win.ui.diagnostics.clipping_warnings = !win.ui.diagnostics.clipping_warnings;
+                    }
+                    catalog::VIEW_MASK_OVERLAY => {
+                        win.ui.show_mask_overlay = !win.ui.show_mask_overlay;
+                    }
+                    catalog::VIEW_BEFORE_TOGGLE => {
+                        if win.is_viewing() || win.is_split() {
+                            let next = if win.compare == CompareChoice::Before {
+                                CompareChoice::Off
+                            } else {
+                                CompareChoice::Before
+                            };
+                            win.set_compare(next);
+                        } else {
+                            win.ui.diagnostics.grid_show_original = !win.ui.diagnostics.grid_show_original;
+                        }
+                    }
+                    catalog::VIEW_SURROUND_CYCLE => {
+                        let next = win.surround_bg.next();
+                        win.set_surround_bg(next);
+                    }
                     catalog::VIEW_TOGGLE_COMPARE => {
                         let next = match win.compare {
                             CompareChoice::Off => CompareChoice::SideBySide,
@@ -2756,6 +4700,33 @@ impl App {
                             CompareChoice::Before => CompareChoice::Off,
                         };
                         win.set_compare(next);
+                    }
+                    catalog::TOOL_CROP => {
+                        win.ui.overlay_tool = if win.ui.overlay_tool == OverlayTool::Crop {
+                            OverlayTool::None
+                        } else {
+                            OverlayTool::Crop
+                        };
+                    }
+                    catalog::TOOL_BRUSH => {
+                        win.ui.overlay_tool = if win.ui.overlay_tool == OverlayTool::MaskBrush {
+                            OverlayTool::None
+                        } else {
+                            OverlayTool::MaskBrush
+                        };
+                    }
+                    catalog::TOOL_HEAL => {
+                        win.ui.overlay_tool = if win.ui.overlay_tool == OverlayTool::Heal {
+                            OverlayTool::None
+                        } else {
+                            OverlayTool::Heal
+                        };
+                    }
+                    catalog::TOOL_BRUSH_SIZE_DEC => {
+                        win.ui.brush_radius_norm = (win.ui.brush_radius_norm * 0.85).clamp(0.004, 0.35);
+                    }
+                    catalog::TOOL_BRUSH_SIZE_INC => {
+                        win.ui.brush_radius_norm = (win.ui.brush_radius_norm / 0.85).clamp(0.004, 0.35);
                     }
                     catalog::DEVELOP_EXPORT_SHEET => win.open_export_sheet(),
                     catalog::DEVELOP_PASTE_SELECTIVE => {
@@ -2770,11 +4741,50 @@ impl App {
                             win.renderer.request_frame();
                         }
                     }
+                    catalog::VIDEO_SHUTTLE_REVERSE => {
+                        if let Some((_, player)) = &mut win.video_player {
+                            player.shuttle_reverse();
+                            win.renderer.request_frame();
+                        }
+                    }
+                    catalog::VIDEO_SHUTTLE_PAUSE => {
+                        if let Some((_, player)) = &mut win.video_player {
+                            player.shuttle_pause();
+                            win.renderer.request_frame();
+                        }
+                    }
+                    catalog::VIDEO_SHUTTLE_FORWARD => {
+                        if let Some((_, player)) = &mut win.video_player {
+                            player.shuttle_forward();
+                            win.renderer.request_frame();
+                        }
+                    }
+                    catalog::VIDEO_STEP_BACK => {
+                        if let Some((_, player)) = &mut win.video_player {
+                            player.step_frames(-1);
+                            win.renderer.request_frame();
+                        }
+                    }
+                    catalog::VIDEO_STEP_FORWARD => {
+                        if let Some((_, player)) = &mut win.video_player {
+                            player.step_frames(1);
+                            win.renderer.request_frame();
+                        }
+                    }
                     catalog::EDIT_COPY => {
                         if win.ctx.egui_wants_keyboard_input() {
                             win.injected.push(egui::Event::Copy);
-                        } else if let Some(item) = win.selected.and_then(|i| win.items.get(i)) {
-                            win.ctx.copy_text(item.path.to_string_lossy().into_owned());
+                        } else {
+                            let paths: Vec<PathBuf> =
+                                win.selected_items_cloned().into_iter().map(|it| it.path).collect();
+                            if !paths.is_empty() {
+                                #[cfg(target_os = "macos")]
+                                mac::copy_media_files_to_pasteboard(&paths);
+                                #[cfg(not(target_os = "macos"))]
+                                win.ctx.copy_text(
+                                    paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\n"),
+                                );
+                            }
                         }
                     }
                     catalog::EDIT_CUT => win.injected.push(egui::Event::Cut),
@@ -3057,22 +5067,18 @@ impl ApplicationHandler<UserEvent> for App {
             muda::MenuEvent::set_event_handler(Some(Arc::new(move |e: muda::MenuEvent| {
                 let _ = proxy.send_event(UserEvent::Menu(e.id));
             })));
+            let open_proxy = self.proxy.clone();
+            mac::install_open_files_handler(move |paths| {
+                let _ = open_proxy.send_event(UserEvent::OpenFiles(paths));
+            });
         }
         trace(self.started, "menu");
+        self.refresh_session_views();
         self.open_window(event_loop);
-        let has_initial_scan = !self.args.open.is_empty();
+        let initial_open = self.args.open.clone();
+        let has_initial_scan = !initial_open.is_empty();
         if has_initial_scan {
-            let mut jobs: Vec<_> = self
-                .args
-                .open
-                .iter()
-                .map(|p| (catalog::LIBRARY_ADD_FOLDER, vec![p.to_string_lossy().into_owned()]))
-                .collect();
-            jobs.push((catalog::LIBRARY_SCAN, vec![]));
-            if self.args.bench.is_none() {
-                jobs.push((catalog::LIBRARY_THUMBNAILS, vec![]));
-            }
-            self.spawn_session_job(jobs);
+            self.handle_opened_paths(None, initial_open);
         } else if !self.snapshot.roots.is_empty() && self.args.bench.is_none() {
             self.spawn_session_job(vec![(catalog::LIBRARY_SCAN, vec![]), (catalog::LIBRARY_THUMBNAILS, vec![])]);
         }
@@ -3241,25 +5247,124 @@ impl ApplicationHandler<UserEvent> for App {
                     win.dirty = true;
                 }
             }
+            UserEvent::MultiExportFinished { window, activity_id, result } => {
+                let detail = match &result {
+                    Ok(msg) => msg.clone(),
+                    Err(err) => format!("Export error: {err}"),
+                };
+                self.update_activity(activity_id, None, detail.clone(), Some(1.0), true);
+                if let Some(win) = self.windows.get_mut(&window) {
+                    win.ui.multi_export_sheet.running = false;
+                    win.ui.multi_export_sheet.status = Some(detail);
+                    win.dirty = true;
+                }
+            }
+            UserEvent::ImportFinished { window, activity_id, result } => {
+                let detail = match &result {
+                    Ok(msg) => msg.clone(),
+                    Err(err) => format!("Import error: {err}"),
+                };
+                self.update_activity(activity_id, None, detail.clone(), Some(1.0), true);
+                self.refresh_snapshot(None);
+                if let Some(win) = self.windows.get_mut(&window) {
+                    win.ui.import_sheet.running = false;
+                    win.ui.import_sheet.status = Some(detail);
+                    win.dirty = true;
+                }
+            }
+            UserEvent::DuplicatesFinished { window, activity_id, result } => {
+                let (groups_opt, detail) = match result {
+                    Ok(groups) => {
+                        let n = groups.len();
+                        (Some(groups), format!("Found {n} duplicate groups"))
+                    }
+                    Err(err) => (None, format!("Duplicates error: {err}")),
+                };
+                self.update_activity(activity_id, None, detail.clone(), Some(1.0), true);
+                if let Some(win) = self.windows.get_mut(&window) {
+                    win.ui.duplicates_sheet.scanning = false;
+                    if let Some(groups) = groups_opt {
+                        win.ui.duplicates_sheet.groups = groups;
+                    }
+                    win.ui.duplicates_sheet.status = Some(detail);
+                    win.dirty = true;
+                }
+            }
+            UserEvent::ActivityUpdate { id, title, detail, fraction, finished } => {
+                self.update_activity(id, Some(title), detail, fraction, finished);
+            }
+            UserEvent::ImmichStatus { window, connected, status, refresh } => {
+                if refresh {
+                    self.refresh_snapshot(None);
+                }
+                if let Some(wid) = window
+                    && let Some(win) = self.windows.get_mut(&wid)
+                {
+                    win.ui.immich_settings.syncing = false;
+                    if let Some(c) = connected {
+                        win.ui.immich_settings.connected = c;
+                    }
+                    win.ui.immich_settings.asset_count = self.snapshot.immich_all_count;
+                    win.ui.immich_settings.status = Some(status);
+                    win.dirty = true;
+                }
+            }
+            UserEvent::TeamSyncFinished => {
+                self.team_sync_in_flight.store(false, Ordering::Release);
+                self.refresh_snapshot(None);
+            }
+            UserEvent::OpenFiles(paths) => {
+                let focused = self.focused;
+                self.handle_opened_paths(focused, paths);
+            }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if !self.pending_drops.is_empty() {
-            let mut jobs: Vec<_> = std::mem::take(&mut self.pending_drops)
-                .into_iter()
-                .filter_map(|p| if p.is_dir() { Some(p) } else { p.parent().map(PathBuf::from) })
-                .map(|p| (catalog::LIBRARY_ADD_FOLDER, vec![p.to_string_lossy().into_owned()]))
-                .collect();
-            jobs.dedup();
-            jobs.push((catalog::LIBRARY_SCAN, vec![]));
-            jobs.push((catalog::LIBRARY_THUMBNAILS, vec![]));
-            self.spawn_session_job(jobs);
+            let paths = std::mem::take(&mut self.pending_drops);
+            let focused = self.focused;
+            self.handle_opened_paths(focused, paths);
         }
+        let now = Instant::now();
+
+        // Poll OS mount/unmount notifications to keep Camera Cards live in the sidebar.
+        if now.duration_since(self.last_volume_poll) >= Duration::from_secs(2) {
+            self.last_volume_poll = now;
+            if !self.volume_watcher.poll_events().is_empty() {
+                self.refresh_session_views();
+                self.mark_all_dirty();
+            }
+        }
+
+        // Non-blocking 10s background TeamSync when connected to a `.mirume-team` folder.
+        if self.snapshot.team_status.connected
+            && now.duration_since(self.last_team_sync) >= Duration::from_secs(10)
+            && !self.busy.load(Ordering::Acquire)
+            && !self.team_sync_in_flight.swap(true, Ordering::AcqRel)
+        {
+            self.last_team_sync = now;
+            let session = Arc::clone(&self.session);
+            let proxy = self.proxy.clone();
+            let flag = Arc::clone(&self.team_sync_in_flight);
+            let spawned = std::thread::Builder::new().name("mirume-team-tick".into()).spawn(move || {
+                if let Ok(mut s) = session.try_lock() {
+                    let _ = s.team_mut().sync();
+                }
+                let _ = proxy.send_event(UserEvent::TeamSyncFinished);
+            });
+            if spawned.is_err() {
+                flag.store(false, Ordering::Release);
+            }
+        }
+
         self.tick_bench(event_loop);
 
-        let now = Instant::now();
         let mut wake: Option<Instant> = self.bench.as_ref().map(|b| if b.recording { b.end_at } else { b.record_at });
+        if self.snapshot.team_status.connected {
+            let next_team = self.last_team_sync + Duration::from_secs(10);
+            wake = Some(wake.map_or(next_team, |w| w.min(next_team)));
+        }
         for win in self.windows.values_mut() {
             let hist_ptr = win.layer.histogram_slot().latest().map_or(0, |h| Arc::as_ptr(&h) as usize);
             if hist_ptr != win.last_histogram_ptr {
@@ -3348,20 +5453,27 @@ fn main() {
     let fs: Arc<dyn SourceFs> = Arc::new(LocalFs);
     let (library, thumbs, thumbs_path) = storage::open_storage(args.library.as_deref(), args.memory, &gate);
     spawn_db_watcher(&library, proxy.clone());
-    let session = Arc::new(Mutex::new(Session::with_shared(
+    let prefs_path = if args.memory { None } else { UiPrefs::path_for_library(library.path()) };
+    let prefs = UiPrefs::load(prefs_path.as_deref());
+    let recent_projects = prefs.recent_projects.clone();
+    let mut session_inner = Session::with_shared(
         Arc::clone(&fs),
         Arc::clone(&gate),
         Arc::clone(&library),
         Arc::clone(&thumbs),
-    )));
+    );
+    session_inner.set_recent_projects(recent_projects.clone());
+    let film_luts_ui = build_film_lut_ui_list(&session_inner);
+    let reference_looks_ui = build_reference_look_ui_list(&session_inner);
+    let camera_cards_ui = build_camera_cards_ui(&session_inner);
+    let session = Arc::new(Mutex::new(session_inner));
+
     let snapshot = read_snapshot(&library, &thumbs, None);
     for root in &snapshot.roots {
         let _ = gate.protect(root);
     }
 
     let updater = updater::Updater::new();
-    let prefs_path = if args.memory { None } else { UiPrefs::path_for_library(library.path()) };
-    let prefs = UiPrefs::load(prefs_path.as_deref());
     let settings = prefs.to_settings(updater.state().auto_checks);
     let language = settings.language.unwrap_or_else(Language::from_system);
     #[cfg(target_os = "macos")]
@@ -3373,6 +5485,7 @@ fn main() {
     let fonts = (None, None);
     trace(started, "fonts read");
     let look = SystemLook::default();
+    let now = Instant::now();
     let mut app = App {
         gpu_init,
         started,
@@ -3388,7 +5501,7 @@ fn main() {
         thumbs_path,
         prefs_path,
         prefs,
-        prefs_last_saved: Instant::now(),
+        prefs_last_saved: now,
         snapshot,
         copied_recipe: None,
         progress: None,
@@ -3408,6 +5521,21 @@ fn main() {
         updater,
         bench: None,
         first_present: false,
+        film_luts_ui,
+        reference_looks_ui,
+        camera_cards_ui,
+        recent_projects,
+        project_name: None,
+        project_path: None,
+        team_claim: None,
+        can_put_back_trash: false,
+        next_activity_id: 1,
+        activities: Vec::new(),
+        activity_cancellers: HashMap::new(),
+        last_team_sync: now,
+        team_sync_in_flight: Arc::new(AtomicBool::new(false)),
+        volume_watcher: VolumeWatcher::start(),
+        last_volume_poll: now,
         args,
     };
     if let Err(e) = event_loop.run_app(&mut app) {

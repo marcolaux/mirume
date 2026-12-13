@@ -1028,6 +1028,104 @@ impl Default for ExportLutOptions {
     }
 }
 
+impl ExportLutOptions {
+    /// Returns a copy of `self` carrying the `spektrafilm` CC BY-SA 4.0 attribution
+    /// & license header comments whenever any active LUT in `recipe` references a
+    /// bundled (or comment-tagged) `spektrafilm` LUT.
+    pub fn with_spektrafilm_attribution(&self, recipe: &EditRecipe, resolver: Option<&dyn LutResolver>) -> Self {
+        let attr = spektrafilm_attribution_comments(recipe, resolver);
+        if attr.is_empty() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        let mut merged = Vec::with_capacity(attr.len() + self.comments.len());
+        for line in attr {
+            if !merged.contains(&line) {
+                merged.push(line);
+            }
+        }
+        for line in &self.comments {
+            if !merged.contains(line) {
+                merged.push(line.clone());
+            }
+        }
+        out.comments = merged;
+        out
+    }
+}
+
+/// Returns clean `.cube` attribution comment lines (without leading `#`) carrying the
+/// `spektrafilm` CC BY-SA 4.0 attribution & license notice whenever any active
+/// [`LutEntry`] in `recipe` references a bundled `spektrafilm` LUT digest/film or
+/// resolves to a `.cube` carrying `spektrafilm` provenance comments.
+pub fn spektrafilm_attribution_comments(recipe: &EditRecipe, resolver: Option<&dyn LutResolver>) -> Vec<String> {
+    let Some(entries) = recipe.luts.as_deref() else {
+        return Vec::new();
+    };
+    let registry = bundled_film_luts();
+    let mut matched_films: Vec<String> = Vec::new();
+    let mut version: Option<String> = None;
+    let mut any_spektrafilm = false;
+
+    for entry in entries.iter().take(LutEntry::MAX_STACK) {
+        if !entry.is_enabled || entry.intensity <= 0.0 || entry.digest.is_empty() {
+            continue;
+        }
+        if let Some(reg) = registry
+            && let Some(meta) = reg.meta_by_digest(&entry.digest)
+        {
+            any_spektrafilm = true;
+            if version.is_none() && !meta.spektrafilm_version.is_empty() {
+                version = Some(meta.spektrafilm_version.clone());
+            }
+            if !matched_films.contains(&meta.name) {
+                matched_films.push(meta.name.clone());
+            }
+            continue;
+        }
+        // Also detect spektrafilm provenance when a custom resolver returns a spektrafilm cube
+        // or the entry's digest/name explicitly references spektrafilm.
+        let resolved_has_tag = resolver
+            .and_then(|r| r.resolve(&entry.digest))
+            .is_some_and(|cube| {
+                cube.comments
+                    .iter()
+                    .any(|c| c.to_ascii_lowercase().contains("spektrafilm"))
+            });
+        let entry_has_tag = entry.digest.to_ascii_lowercase().contains("spektrafilm")
+            || entry.name.to_ascii_lowercase().contains("spektrafilm");
+        if resolved_has_tag || entry_has_tag {
+            any_spektrafilm = true;
+            let label = if entry.name.is_empty() { &entry.digest } else { &entry.name };
+            if !matched_films.iter().any(|f| f == label) {
+                matched_films.push(label.to_owned());
+            }
+        }
+    }
+
+    if !any_spektrafilm {
+        return Vec::new();
+    }
+
+    let url = registry
+        .map(|r| r.attribution().url.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://github.com/andreavolpato/spektrafilm");
+    let ver_suffix = version.as_deref().map_or_else(String::new, |v| format!(" {v}"));
+    let films_suffix = if matched_films.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", matched_films.join(", "))
+    };
+
+    vec![
+        format!("Derived from spektrafilm{ver_suffix} by Andrea Volpato{films_suffix}"),
+        url.to_owned(),
+        "Licensed under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/) - see SPEKTRAFILM_LICENSE.txt"
+            .to_owned(),
+    ]
+}
+
 /// Strips non-pointwise / spatial / geometry / decoder stages from `recipe`,
 /// returning `(reduced_recipe, excluded_tool_names)` matching Swift `ExportLUT.bakeableRecipe`.
 pub fn bakeable_recipe(whole: &EditRecipe) -> (EditRecipe, Vec<String>) {
@@ -1132,12 +1230,26 @@ pub fn format_cube(cube: &CubeLut, options: &ExportLutOptions) -> String {
         }
     }
     lines.push(format!("# Input domain: {}", LutAdapter::domain_raw_name(options.domain)));
-    for c in &options.comments {
-        let flat = c.replace("\r\n", " ").replace(['\n', '\r'], " ");
+    let mut emitted_comments: Vec<String> = Vec::new();
+    let mut push_comment = |raw: &str| {
+        let flat = raw.replace("\r\n", " ").replace(['\n', '\r'], " ");
         let trimmed = flat.trim();
-        if !trimmed.is_empty() {
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("LUMIXPHOTOSTYLE")
+            || trimmed.starts_with("Input domain:")
+        {
+            return;
+        }
+        if !emitted_comments.iter().any(|existing| existing == trimmed) {
+            emitted_comments.push(trimmed.to_owned());
             lines.push(format!("# {trimmed}"));
         }
+    };
+    for c in &cube.comments {
+        push_comment(c);
+    }
+    for c in &options.comments {
+        push_comment(c);
     }
     lines.push(format!("LUT_3D_SIZE {}", cube.dimension));
     if !cube.has_unit_domain() {
@@ -1200,8 +1312,10 @@ pub fn bake_export_lut(
     resolver: Option<&dyn LutResolver>,
 ) -> Result<(CubeLut, Vec<String>), LutError> {
     let (reduced, excluded) = bakeable_recipe(recipe);
+    let effective_options = options.with_spektrafilm_attribution(&reduced, resolver);
     let plan = crate::pointwise::Stage3Plan::from_recipe(&reduced, resolver, true, true, false);
-    let cube = bake_lut_with_eval(options, |rgb| crate::pointwise::eval_recipe_pointwise_rgb(rgb, &reduced, &plan))?;
+    let cube =
+        bake_lut_with_eval(&effective_options, |rgb| crate::pointwise::eval_recipe_pointwise_rgb(rgb, &reduced, &plan))?;
     Ok((cube, excluded))
 }
 
@@ -1218,4 +1332,67 @@ pub fn write_export_lut(
     let (cube, excluded) = bake_export_lut(recipe, options, resolver)?;
     let bytes = write_cube_file(path, &cube, options, gate)?;
     Ok((bytes, excluded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spektrafilm_export_emits_cc_by_sa_attribution_and_preserves_lumix_line_one() {
+        let reg = bundled_film_luts().expect("bundled spektrafilm registry");
+        let film = &reg.entries()[0];
+
+        let recipe = EditRecipe {
+            luts: Some(vec![LutEntry {
+                digest: film.digest.clone(),
+                name: film.name.clone(),
+                input_domain: LutDomain::DisplaySrgb,
+                intensity: 85.0,
+                is_enabled: true,
+            }]),
+            ..Default::default()
+        };
+
+        let opts = ExportLutOptions {
+            size: 17,
+            title: Some("Portra Derivative".into()),
+            lumix_realtime_lut: true,
+            domain: LutDomain::DisplaySrgb,
+            comments: vec!["Exported for Lumix S9".into()],
+        };
+
+        let (baked, _excluded) = bake_export_lut(&recipe, &opts, None).expect("bake_export_lut");
+        let text = format_cube(&baked, &opts);
+
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "#LUMIXPHOTOSTYLE", "line 1 must remain #LUMIXPHOTOSTYLE");
+        assert_eq!(lines[1], "TITLE \"Portra Derivative\"");
+        assert_eq!(lines[2], "# Input domain: displaySRGB");
+        assert!(
+            text.contains("# Derived from spektrafilm") && text.contains(&film.name),
+            "expected spektrafilm attribution line:\n{text}"
+        );
+        assert!(
+            text.contains("CC BY-SA 4.0") && text.contains("SPEKTRAFILM_LICENSE.txt"),
+            "expected CC BY-SA 4.0 license notice:\n{text}"
+        );
+        assert!(text.contains("# Exported for Lumix S9"));
+
+        // Must parse back cleanly as a valid 3D .cube LUT with matching dimension and entry count.
+        let parsed = CubeLut::parse_bytes(text.as_bytes(), "fallback").expect("valid .cube parse");
+        assert_eq!(parsed.dimension, 17);
+        assert_eq!(parsed.title, "Portra Derivative");
+        assert_eq!(parsed.data.len(), 17 * 17 * 17);
+        assert!(parsed.comments.iter().any(|c| c == "LUMIXPHOTOSTYLE"));
+        assert!(parsed.comments.iter().any(|c| c.contains("CC BY-SA 4.0")));
+
+        // Disabled spektrafilm LUT must NOT emit attribution.
+        let mut disabled_recipe = recipe.clone();
+        disabled_recipe.luts.as_mut().unwrap()[0].is_enabled = false;
+        assert!(spektrafilm_attribution_comments(&disabled_recipe, None).is_empty());
+        let (no_attr_cube, _) = bake_export_lut(&disabled_recipe, &opts, None).expect("bake disabled");
+        let no_attr_text = format_cube(&no_attr_cube, &opts);
+        assert!(!no_attr_text.contains("CC BY-SA 4.0"));
+    }
 }

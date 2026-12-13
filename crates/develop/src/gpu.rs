@@ -9,11 +9,15 @@
 //! - Workgroup-privatised 256-bin GPU histogram (4 KiB readback).
 //! - Live `Rgba16Float` viewport render pass and 256²/2048² tiled export.
 
+use std::collections::HashMap;
+use std::mem::offset_of;
 use std::sync::Arc;
 use std::time::Instant;
 
+use bytemuck::{Pod, Zeroable};
 use mirume_gpu::wgpu;
 use mirume_raw::{DngFixVignetteRadial, DngWarpRectilinear};
+use sha2::{Digest, Sha256};
 
 use crate::compositor::{LayerCompositor, MaskOverlayConfig};
 use crate::cpu::{
@@ -21,15 +25,17 @@ use crate::cpu::{
 };
 use crate::lut::LutResolver;
 use crate::masks::ExternalMaskProvider;
-use crate::optics::{DngOptics, GeometryMath, OpticsGpuPass, OpticsUniforms};
+use crate::optics::{DngOptics, GeometryMath, OPTICS_WGSL, OpticsUniforms};
 use crate::params::{
     DevelopPlan, DevelopUniforms, GuidedUniforms, LLAP_MAX_LOG, LLAP_MIN_LOG, LLAP_SAMPLES,
     LaplacianUniforms, StageFlags,
 };
-use crate::pointwise::{PointwiseGpuPass, Stage3Plan, compute_tonality_extremes_cpu};
+use crate::pointwise::{
+    COLOR_LUT_LEN, POINTWISE_WGSL, PointwiseUniforms, Stage3Plan, TONE_LUT_1024_LEN,
+};
 use crate::recipe::EditRecipe;
 use crate::retouch::RetouchGpuProcessor;
-use crate::spatial::{SpatialGpuPass, proxy_dims};
+use crate::spatial::SpatialGpuPass;
 use crate::tiles::{RgbaTile, TILE_SIZE, TileImage, srgb_to_linear};
 
 pub(crate) const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
@@ -40,6 +46,345 @@ pub(crate) const VIEW_WGSL: &str = include_str!("shaders/view.wgsl");
 pub(crate) const EXPORT_WGSL: &str = include_str!("shaders/export.wgsl");
 pub(crate) const HISTOGRAM_WGSL: &str = include_str!("shaders/histogram.wgsl");
 pub(crate) const DEBUG_WGSL: &str = include_str!("shaders/debug.wgsl");
+
+pub(crate) const BLIT_F16_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var dst_tex: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(dst_tex);
+    if (id.x >= size.x || id.y >= size.y) {
+        return;
+    }
+    let px = textureLoad(src_tex, vec2<i32>(id.xy), 0);
+    textureStore(dst_tex, vec2<i32>(id.xy), px);
+}
+"#;
+
+/// Pure-GPU 2-pass TonalityProtection extremes reduction (eliminates blocking CPU readback
+/// in `prepare_view`, matching `pointwise::compute_tonality_extremes_cpu` exactly).
+pub(crate) const TONALITY_REDUCE_WGSL: &str = r#"
+struct TonalityReduceUniforms {
+    // [src_w, src_h, pw, ph]
+    dims: vec4<u32>,
+    // [step, base_mode (0=off, 1=AutoSDR, 2=AutoHDR), tone_rgb_active, tone_luma_active]
+    cfg: vec4<f32>,
+    // [knee_low, knee_high, 0.0, 0.0]
+    knees: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> tr: TonalityReduceUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> tone_lut: array<vec4<f32>, 1024>;
+@group(0) @binding(3) var<storage, read_write> proxy_luma: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out_protection: array<vec4<f32>, 1>;
+
+const TR_LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+
+fn encode_display_scalar(v: f32) -> f32 {
+    let a = abs(v);
+    let s = select(-1.0, 1.0, v >= 0.0);
+    if (a <= 0.0031308) {
+        return s * a * 12.92;
+    }
+    return s * (1.055 * pow(a, 1.0 / 2.4) - 0.055);
+}
+
+fn decode_display_scalar(v: f32) -> f32 {
+    let a = abs(v);
+    let s = select(-1.0, 1.0, v >= 0.0);
+    if (a <= 0.04045) {
+        return s * (a / 12.92);
+    }
+    return s * pow((a + 0.055) / 1.055, 2.4);
+}
+
+fn encode_display3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(encode_display_scalar(c.r), encode_display_scalar(c.g), encode_display_scalar(c.b));
+}
+
+fn decode_display3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(decode_display_scalar(c.r), decode_display_scalar(c.g), decode_display_scalar(c.b));
+}
+
+fn filmic_curve(x: f32, ceiling: f32) -> f32 {
+    let v = max(x, 0.0);
+    if (v <= 0.18) {
+        return 0.18 * pow(v / 0.18, 1.06);
+    }
+    let t = v - 0.18;
+    let span = ceiling - 0.18;
+    let s0 = 1.06;
+    return 0.18 + span * (s0 * t) / (span + s0 * t);
+}
+
+fn apply_base_curve(rgb: vec3<f32>, mode: f32) -> vec3<f32> {
+    if (mode < 0.5) {
+        return rgb;
+    }
+    let ceiling = select(1.0, 4.0, mode > 1.5);
+    return vec3<f32>(
+        filmic_curve(rgb.r, ceiling),
+        filmic_curve(rgb.g, ceiling),
+        filmic_curve(rgb.b, ceiling),
+    );
+}
+
+fn sample_tone_lut_1024(x: f32, ch: u32) -> f32 {
+    let clamped = clamp(x, 0.0, 1.0);
+    let t = clamped * 1023.0;
+    let i0 = min(u32(floor(t)), 1023u);
+    let i1 = min(i0 + 1u, 1023u);
+    let frac = t - floor(t);
+    let v = mix(tone_lut[i0], tone_lut[i1], frac);
+    var y = v.r;
+    if (ch == 1u) { y = v.g; }
+    else if (ch == 2u) { y = v.b; }
+    else if (ch == 3u) { y = v.a; }
+    return y + (x - clamped);
+}
+
+@compute @workgroup_size(16, 16)
+fn luma_proxy(@builtin(global_invocation_id) id: vec3<u32>) {
+    let pw = tr.dims.z;
+    let ph = tr.dims.w;
+    if (id.x >= pw || id.y >= ph) {
+        return;
+    }
+    let step = max(u32(tr.cfg.x + 0.5), 1u);
+    let sx = min(id.x * step, tr.dims.x - 1u);
+    let sy = min(id.y * step, tr.dims.y - 1u);
+    let p = textureLoad(src_tex, vec2<i32>(i32(sx), i32(sy)), 0);
+    var c = apply_base_curve(p.rgb, tr.cfg.y);
+    if (tr.cfg.z > 0.5 || tr.cfg.w > 0.5) {
+        var d = encode_display3(c);
+        if (tr.cfg.z > 0.5) {
+            d = vec3<f32>(
+                sample_tone_lut_1024(d.r, 0u),
+                sample_tone_lut_1024(d.g, 1u),
+                sample_tone_lut_1024(d.b, 2u),
+            );
+        }
+        if (tr.cfg.w > 0.5) {
+            let y = dot(d, TR_LUMA);
+            if (y > 1e-5) {
+                d = d * (sample_tone_lut_1024(y, 3u) / y);
+            }
+        }
+        c = decode_display3(d);
+    }
+    proxy_luma[id.y * pw + id.x] = dot(c, TR_LUMA);
+}
+
+var<workgroup> smax: array<f32, 256>;
+var<workgroup> smin: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn reduce_extremes(@builtin(local_invocation_index) lid: u32) {
+    let pw = tr.dims.z;
+    let ph = tr.dims.w;
+    let total = pw * ph;
+    let max_x = i32(pw) - 1;
+    let max_y = i32(ph) - 1;
+
+    var local_hi: f32 = 1.0;
+    var local_lo: f32 = 0.0;
+
+    for (var idx = lid; idx < total; idx = idx + 256u) {
+        let px = i32(idx % pw);
+        let py = i32(idx / pw);
+        var sum: f32 = 0.0;
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            let ny = clamp(py + dy, 0, max_y);
+            let row = u32(ny) * pw;
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                let nx = clamp(px + dx, 0, max_x);
+                sum = sum + proxy_luma[row + u32(nx)];
+            }
+        }
+        let avg = sum / 9.0;
+        local_hi = max(local_hi, avg);
+        local_lo = min(local_lo, avg);
+    }
+
+    smax[lid] = local_hi;
+    smin[lid] = local_lo;
+    workgroupBarrier();
+
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lid < stride) {
+            smax[lid] = max(smax[lid], smax[lid + stride]);
+            smin[lid] = min(smin[lid], smin[lid + stride]);
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+
+    if (lid == 0u) {
+        let hi_disp = max(encode_display_scalar(smax[0]), 1.0);
+        let lo_disp = min(encode_display_scalar(smin[0]), 0.0);
+        out_protection[0] = vec4<f32>(tr.knees.x, tr.knees.y, hi_disp, lo_disp);
+    }
+}
+"#;
+
+const TONALITY_PROXY_MAX: u32 = 192;
+const MAX_IDLE_POOL_BYTES: u64 = 1_800_000_000;
+
+fn with_rgba16f_storage(src: &str) -> String {
+    src.replace("texture_storage_2d<rgba32float, write>", "texture_storage_2d<rgba16float, write>")
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct TonalityReduceUniforms {
+    dims: [u32; 4],
+    cfg: [f32; 4],
+    knees: [f32; 4],
+}
+
+/// Telemetry for the intermediate texture pool inside [`DevelopEngine`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TexturePoolStats {
+    pub allocations: u64,
+    pub reuses: u64,
+    pub pooled_textures: usize,
+    pub pooled_bytes: u64,
+}
+
+/// Telemetry for stage-specific sub-hash cache hits inside [`DevelopEngine`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageCacheStats {
+    pub stage1_lens_hits: u64,
+    pub stage2a_nr_moire_hits: u64,
+    pub stage2b_pre_core_hits: u64,
+    pub stage2c_core_hits: u64,
+    pub stage4c_pre_finish_hits: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+}
+
+fn format_bytes_per_pixel(format: wgpu::TextureFormat) -> u64 {
+    match format {
+        wgpu::TextureFormat::Rgba16Float => 8,
+        wgpu::TextureFormat::Rgba32Float => 16,
+        wgpu::TextureFormat::R32Float => 4,
+        _ => 8,
+    }
+}
+
+fn pool_key_bytes(key: PoolKey) -> u64 {
+    u64::from(key.width.max(1)) * u64::from(key.height.max(1)) * format_bytes_per_pixel(key.format)
+}
+
+#[derive(Default)]
+struct TexturePool {
+    free: HashMap<PoolKey, Vec<wgpu::Texture>>,
+    allocations: u64,
+    reuses: u64,
+    pooled_textures: usize,
+    pooled_bytes: u64,
+}
+
+impl TexturePool {
+    fn acquire(
+        &mut self,
+        device: &wgpu::Device,
+        label: &str,
+        (w, h): (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> wgpu::Texture {
+        let key = PoolKey { width: w.max(1), height: h.max(1), format };
+        if let Some(bucket) = self.free.get_mut(&key)
+            && let Some(tex) = bucket.pop()
+        {
+            self.reuses += 1;
+            self.pooled_textures = self.pooled_textures.saturating_sub(1);
+            self.pooled_bytes = self.pooled_bytes.saturating_sub(pool_key_bytes(key));
+            return tex;
+        }
+        self.allocations += 1;
+        storage_tex(
+            device,
+            label,
+            (key.width, key.height),
+            format,
+            wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        )
+    }
+
+    fn release(&mut self, tex: wgpu::Texture) {
+        let usage = tex.usage();
+        if !usage.contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING) {
+            return;
+        }
+        let key = PoolKey { width: tex.width(), height: tex.height(), format: tex.format() };
+        let bytes = pool_key_bytes(key);
+        let max_per_key = if bytes > 256 * 1024 * 1024 { 2 } else { 4 };
+        if self.free.get(&key).is_some_and(|v| v.len() >= max_per_key) {
+            return;
+        }
+        while self.pooled_bytes.saturating_add(bytes) > MAX_IDLE_POOL_BYTES {
+            let victim = self
+                .free
+                .iter()
+                .find(|&(k, v)| *k != key && !v.is_empty())
+                .or_else(|| self.free.iter().find(|&(_, v)| !v.is_empty()))
+                .map(|(k, _)| *k);
+            let Some(vk) = victim else { break };
+            if let Some(bucket) = self.free.get_mut(&vk)
+                && bucket.pop().is_some()
+            {
+                self.pooled_textures = self.pooled_textures.saturating_sub(1);
+                self.pooled_bytes = self.pooled_bytes.saturating_sub(pool_key_bytes(vk));
+            }
+        }
+        if self.pooled_bytes.saturating_add(bytes) > MAX_IDLE_POOL_BYTES {
+            return;
+        }
+        self.free.entry(key).or_default().push(tex);
+        self.pooled_textures += 1;
+        self.pooled_bytes += bytes;
+    }
+
+    fn evict_other_dimensions(&mut self, keep_w: u32, keep_h: u32) {
+        self.free.retain(|k, v| {
+            if k.width == keep_w && k.height == keep_h {
+                true
+            } else {
+                let count = v.len();
+                self.pooled_textures = self.pooled_textures.saturating_sub(count);
+                self.pooled_bytes = self.pooled_bytes.saturating_sub(pool_key_bytes(*k) * count as u64);
+                false
+            }
+        });
+    }
+
+    fn clear(&mut self) {
+        self.free.clear();
+        self.pooled_textures = 0;
+        self.pooled_bytes = 0;
+    }
+
+    fn stats(&self) -> TexturePoolStats {
+        TexturePoolStats {
+            allocations: self.allocations,
+            reuses: self.reuses,
+            pooled_textures: self.pooled_textures,
+            pooled_bytes: self.pooled_bytes,
+        }
+    }
+}
 
 /// Viewport placement for the live develop render pass.
 #[derive(Clone, Copy, Debug)]
@@ -139,19 +484,52 @@ pub struct DevelopPipelines {
     llap_accum: wgpu::ComputePipeline,
     llap_collapse: wgpu::ComputePipeline,
     export: wgpu::ComputePipeline,
+    export_f16: wgpu::ComputePipeline,
     histogram: wgpu::ComputePipeline,
     view_module: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
-    optics: OpticsGpuPass,
+    optics_lens_f16: wgpu::ComputePipeline,
+    optics_geom_f16: wgpu::ComputePipeline,
+    stage3_f16: wgpu::ComputePipeline,
+    finish_f16: wgpu::ComputePipeline,
+    blit_f16: wgpu::ComputePipeline,
+    tonality_luma_proxy: wgpu::ComputePipeline,
+    tonality_reduce_extremes: wgpu::ComputePipeline,
     spatial: SpatialGpuPass,
-    pointwise: PointwiseGpuPass,
 }
 
 impl DevelopPipelines {
     pub fn new(device: &wgpu::Device) -> Self {
         let view_src = format!("{COMMON_WGSL}\n{VIEW_WGSL}");
         let export_src = format!("{COMMON_WGSL}\n{EXPORT_WGSL}");
+        let export_f16_src = with_rgba16f_storage(&export_src);
         let hist_src = format!("{COMMON_WGSL}\n{HISTOGRAM_WGSL}");
+        let optics_f16_src = with_rgba16f_storage(OPTICS_WGSL);
+        let pointwise_f16_src = with_rgba16f_storage(POINTWISE_WGSL);
+
+        let optics_f16_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("develop optics f16"),
+            source: wgpu::ShaderSource::Wgsl(optics_f16_src.into()),
+        });
+        let pointwise_f16_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("develop pointwise f16"),
+            source: wgpu::ShaderSource::Wgsl(pointwise_f16_src.into()),
+        });
+        let tonality_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("develop tonality reduce"),
+            source: wgpu::ShaderSource::Wgsl(TONALITY_REDUCE_WGSL.into()),
+        });
+
+        let make_from_mod = |module: &wgpu::ShaderModule, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
 
         let view_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("develop view"),
@@ -182,12 +560,18 @@ impl DevelopPipelines {
             llap_accum: compute_pipe(device, LAPLACIAN_WGSL, "accum_lap"),
             llap_collapse: compute_pipe(device, LAPLACIAN_WGSL, "collapse"),
             export: compute_pipe(device, &export_src, "main"),
+            export_f16: compute_pipe(device, &export_f16_src, "main"),
             histogram: compute_pipe(device, &hist_src, "main"),
             view_module,
             sampler,
-            optics: OpticsGpuPass::new(device),
+            optics_lens_f16: make_from_mod(&optics_f16_mod, "lens_correct"),
+            optics_geom_f16: make_from_mod(&optics_f16_mod, "geometry_warp"),
+            stage3_f16: make_from_mod(&pointwise_f16_mod, "stage3_color"),
+            finish_f16: make_from_mod(&pointwise_f16_mod, "finish_pass"),
+            blit_f16: compute_pipe(device, BLIT_F16_WGSL, "main"),
+            tonality_luma_proxy: make_from_mod(&tonality_mod, "luma_proxy"),
+            tonality_reduce_extremes: make_from_mod(&tonality_mod, "reduce_extremes"),
             spatial: SpatialGpuPass::new(device),
-            pointwise: PointwiseGpuPass::new(device),
         }
     }
 
@@ -262,6 +646,82 @@ struct ExtendedCache {
     view_binds: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
 }
 
+/// Cached Guided/Local-Laplacian compute resources for extended pre-core outputs
+/// so dragging Exposure/HDR/Clarity with active Lens/NR/Moiré allocates 0 GPU objects.
+struct ExtCoreCache {
+    input_key: [u8; 32],
+    width: u32,
+    height: u32,
+    guided: GuidedResources,
+    llap: LaplacianResources,
+    moments_cache: Option<([u32; 3], MomentsQuality)>,
+    guided_cache: Option<([u32; 6], MomentsQuality)>,
+    llap_cache: Option<([u32; 4], MomentsQuality)>,
+    uniforms_buf: wgpu::Buffer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageCacheSlot {
+    Stage1Lens,
+    Stage2aNrMoire,
+    Stage2bPreCore,
+    Stage2cCore,
+    Stage4cPreFinish,
+}
+
+#[derive(Default)]
+struct ExtendedStageCaches {
+    stage1_lens: Option<([u8; 32], wgpu::Texture)>,
+    stage2a_nr_moire: Option<([u8; 32], wgpu::Texture)>,
+    stage2b_pre_core: Option<([u8; 32], wgpu::Texture)>,
+    stage2c_core: Option<([u8; 32], wgpu::Texture)>,
+    stage4c_pre_finish: Option<([u8; 32], (u32, u32), wgpu::Texture)>,
+    ext_core: Option<ExtCoreCache>,
+}
+
+impl ExtendedStageCaches {
+    fn get_tex(&self, slot: StageCacheSlot) -> Option<&wgpu::Texture> {
+        match slot {
+            StageCacheSlot::Stage1Lens => self.stage1_lens.as_ref().map(|(_, t)| t),
+            StageCacheSlot::Stage2aNrMoire => self.stage2a_nr_moire.as_ref().map(|(_, t)| t),
+            StageCacheSlot::Stage2bPreCore => self.stage2b_pre_core.as_ref().map(|(_, t)| t),
+            StageCacheSlot::Stage2cCore => self.stage2c_core.as_ref().map(|(_, t)| t),
+            StageCacheSlot::Stage4cPreFinish => self.stage4c_pre_finish.as_ref().map(|(_, _, t)| t),
+        }
+    }
+
+    fn clear_into_pool(&mut self, pool: &mut TexturePool) {
+        if let Some((_, t)) = self.stage1_lens.take() {
+            pool.release(t);
+        }
+        if let Some((_, t)) = self.stage2a_nr_moire.take() {
+            pool.release(t);
+        }
+        if let Some((_, t)) = self.stage2b_pre_core.take() {
+            pool.release(t);
+        }
+        if let Some((_, t)) = self.stage2c_core.take() {
+            pool.release(t);
+        }
+        if let Some((_, _, t)) = self.stage4c_pre_finish.take() {
+            pool.release(t);
+        }
+        self.ext_core = None;
+    }
+
+    fn invalidate_from_stage3(&mut self, pool: &mut TexturePool) {
+        if let Some((_, _, t)) = self.stage4c_pre_finish.take() {
+            pool.release(t);
+        }
+    }
+}
+
+enum WorkingTex {
+    Source,
+    Cached(StageCacheSlot),
+    Owned(wgpu::Texture),
+}
+
 struct LoadedImage {
     width: u32,
     height: u32,
@@ -276,6 +736,7 @@ struct LoadedImage {
     llap_cache: Option<([u32; 4], MomentsQuality)>,
     view_binds: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
     extended_cache: Option<ExtendedCache>,
+    stage_caches: ExtendedStageCaches,
     use_extended_view: bool,
 }
 
@@ -285,6 +746,18 @@ pub struct DevelopEngine {
     queue: wgpu::Queue,
     pipes: DevelopPipelines,
     uniforms_buf: wgpu::Buffer,
+    optics_lens_u_buf: wgpu::Buffer,
+    optics_geom_u_buf: wgpu::Buffer,
+    stage3_u_buf: wgpu::Buffer,
+    finish_u_buf: wgpu::Buffer,
+    tone_lut_buf: wgpu::Buffer,
+    color_lut_buf: wgpu::Buffer,
+    lut_data_buf: wgpu::Buffer,
+    lut_data_cap: usize,
+    lut_cache_key: Option<Vec<(String, u32, u32)>>,
+    tonality_u_buf: wgpu::Buffer,
+    tonality_luma_buf: wgpu::Buffer,
+    tonality_extremes_buf: wgpu::Buffer,
     view_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     active: Option<LoadedImage>,
     hist_buf: wgpu::Buffer,
@@ -294,9 +767,13 @@ pub struct DevelopEngine {
     compositor: LayerCompositor,
     retouch_gpu: RetouchGpuProcessor,
     external_masks: Option<Arc<ExternalMaskProvider>>,
+    external_masks_tag: u64,
     active_layer_index: Option<usize>,
     mask_overlay: MaskOverlayConfig,
     source_tag: u64,
+    tex_pool: TexturePool,
+    stage_cache_stats: StageCacheStats,
+    offscreen_target: Option<((u32, u32), wgpu::Texture)>,
 }
 
 impl DevelopEngine {
@@ -306,6 +783,67 @@ impl DevelopEngine {
             label: Some("develop uniforms"),
             size: std::mem::size_of::<DevelopUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let optics_lens_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop optics lens uniforms"),
+            size: std::mem::size_of::<OpticsUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let optics_geom_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop optics geom uniforms"),
+            size: std::mem::size_of::<OpticsUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stage3_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop stage3 uniforms"),
+            size: std::mem::size_of::<PointwiseUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let finish_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop finish uniforms"),
+            size: std::mem::size_of::<PointwiseUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tone_lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop tone_lut 1024"),
+            size: (TONE_LUT_1024_LEN * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let color_lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop color_lut 361x2"),
+            size: (COLOR_LUT_LEN * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let lut_data_cap = 16usize;
+        let lut_data_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop 3d lut data"),
+            size: lut_data_cap as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tonality_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop tonality reduce uniforms"),
+            size: std::mem::size_of::<TonalityReduceUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tonality_luma_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop tonality proxy luma"),
+            size: u64::from(TONALITY_PROXY_MAX * TONALITY_PROXY_MAX * 4),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let tonality_extremes_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop tonality extremes"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let hist_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -327,6 +865,18 @@ impl DevelopEngine {
             queue,
             pipes,
             uniforms_buf,
+            optics_lens_u_buf,
+            optics_geom_u_buf,
+            stage3_u_buf,
+            finish_u_buf,
+            tone_lut_buf,
+            color_lut_buf,
+            lut_data_buf,
+            lut_data_cap,
+            lut_cache_key: None,
+            tonality_u_buf,
+            tonality_luma_buf,
+            tonality_extremes_buf,
             view_pipelines: Vec::new(),
             active: None,
             hist_buf,
@@ -336,10 +886,24 @@ impl DevelopEngine {
             compositor,
             retouch_gpu,
             external_masks: None,
+            external_masks_tag: 0,
             active_layer_index: None,
             mask_overlay: MaskOverlayConfig::default(),
             source_tag: 0,
+            tex_pool: TexturePool::default(),
+            stage_cache_stats: StageCacheStats::default(),
+            offscreen_target: None,
         }
+    }
+
+    /// Returns texture pooling allocation & reuse telemetry.
+    pub fn texture_pool_stats(&self) -> TexturePoolStats {
+        self.tex_pool.stats()
+    }
+
+    /// Returns stage-specific cache hit counters for the extended pipeline.
+    pub fn stage_cache_stats(&self) -> StageCacheStats {
+        self.stage_cache_stats
     }
 
     /// Attaches optional embedded DNG `WarpRectilinear` / `FixVignetteRadial` opcodes
@@ -355,24 +919,35 @@ impl DevelopEngine {
             Some(DngOptics { warp, vignette })
         };
         if let Some(a) = self.active.as_mut() {
-            a.extended_cache = None;
+            if let Some(prev) = a.extended_cache.take() {
+                self.tex_pool.release(prev.texture);
+            }
+            a.stage_caches.clear_into_pool(&mut self.tex_pool);
         }
     }
 
     /// Attaches a custom [`LutResolver`] (in addition to the bundled `spektrafilm` registry fallback).
     pub fn set_lut_resolver(&mut self, resolver: Option<Arc<dyn LutResolver>>) {
         self.lut_resolver = resolver;
+        self.lut_cache_key = None;
         if let Some(a) = self.active.as_mut() {
-            a.extended_cache = None;
+            if let Some(prev) = a.extended_cache.take() {
+                self.tex_pool.release(prev.texture);
+            }
+            a.stage_caches.invalidate_from_stage3(&mut self.tex_pool);
         }
     }
 
     /// Attaches externally computed AI (`Subject`, `People`, `Select`) and Portrait (`Face`) R8 masks.
     pub fn set_external_masks(&mut self, masks: Option<Arc<ExternalMaskProvider>>) {
         self.external_masks = masks;
+        self.external_masks_tag = self.external_masks_tag.wrapping_add(1);
         self.compositor.invalidate_cache();
         if let Some(a) = self.active.as_mut() {
-            a.extended_cache = None;
+            if let Some(prev) = a.extended_cache.take() {
+                self.tex_pool.release(prev.texture);
+            }
+            a.stage_caches.invalidate_from_stage3(&mut self.tex_pool);
         }
     }
 
@@ -386,7 +961,10 @@ impl DevelopEngine {
         if self.mask_overlay != overlay {
             self.mask_overlay = overlay;
             if let Some(a) = self.active.as_mut() {
-                a.extended_cache = None;
+                if let Some(prev) = a.extended_cache.take() {
+                    self.tex_pool.release(prev.texture);
+                }
+                a.stage_caches.invalidate_from_stage3(&mut self.tex_pool);
             }
         }
     }
@@ -414,7 +992,14 @@ impl DevelopEngine {
     }
 
     pub fn clear_image(&mut self) {
-        self.active = None;
+        if let Some(mut old) = self.active.take() {
+            if let Some(prev) = old.extended_cache.take() {
+                self.tex_pool.release(prev.texture);
+            }
+            old.stage_caches.clear_into_pool(&mut self.tex_pool);
+        }
+        self.tex_pool.clear();
+        self.offscreen_target = None;
         self.source_tag = self.source_tag.wrapping_add(1);
         self.compositor.invalidate_cache();
     }
@@ -479,7 +1064,7 @@ impl DevelopEngine {
         loaded.llap_cache = None;
         self.source_tag = self.source_tag.wrapping_add(1);
         self.compositor.invalidate_cache();
-        self.active = Some(loaded);
+        self.replace_active_image(loaded);
     }
 
     /// Generates the synthetic scene-linear target directly on the GPU (supports 100 MP).
@@ -509,7 +1094,7 @@ impl DevelopEngine {
         self.queue.submit([enc.finish()]);
         self.source_tag = self.source_tag.wrapping_add(1);
         self.compositor.invalidate_cache();
-        self.active = Some(loaded);
+        self.replace_active_image(loaded);
     }
 
     fn load_rgba16f_bytes(&mut self, width: u32, height: u32, bytes: &[u8], orientation: u16) {
@@ -536,7 +1121,18 @@ impl DevelopEngine {
         });
         self.encode_mips(&mut enc, &loaded);
         self.queue.submit([enc.finish()]);
-        self.active = Some(loaded);
+        self.replace_active_image(loaded);
+    }
+
+    fn replace_active_image(&mut self, loaded: LoadedImage) {
+        let (w, h) = (loaded.width, loaded.height);
+        if let Some(mut old) = self.active.replace(loaded) {
+            if let Some(prev) = old.extended_cache.take() {
+                self.tex_pool.release(prev.texture);
+            }
+            old.stage_caches.clear_into_pool(&mut self.tex_pool);
+        }
+        self.tex_pool.evict_other_dimensions(w, h);
     }
 
     fn alloc_image(&self, width: u32, height: u32, orientation: u16) -> LoadedImage {
@@ -572,6 +1168,7 @@ impl DevelopEngine {
             llap_cache: None,
             view_binds: Vec::new(),
             extended_cache: None,
+            stage_caches: ExtendedStageCaches::default(),
             use_extended_view: false,
         }
     }
@@ -1121,11 +1718,16 @@ impl DevelopEngine {
         }
     }
 
-    fn readback_rgba32f_texture(&self, tex: &wgpu::Texture, w: u32, h: u32) -> Option<Vec<[f32; 4]>> {
-        let unpadded = w * 16;
+    fn readback_texture_rgba_f32(&self, tex: &wgpu::Texture, w: u32, h: u32) -> Option<Vec<[f32; 4]>> {
+        let bpp: u32 = match tex.format() {
+            wgpu::TextureFormat::Rgba16Float => 8,
+            wgpu::TextureFormat::Rgba32Float => 16,
+            _ => return None,
+        };
+        let unpadded = w * bpp;
         let row_bytes = unpadded.div_ceil(256) * 256;
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("develop rgba32f readback"),
+            label: Some("develop texture readback"),
             size: u64::from(row_bytes) * u64::from(h),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -1152,52 +1754,374 @@ impl DevelopEngine {
         );
         self.queue.submit([enc.finish()]);
         let slice = buf.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map rgba32f"));
+        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map texture readback"));
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
         let mapped = slice.get_mapped_range().ok()?;
-        let row_stride = (row_bytes / 16) as usize;
-        let all: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
         let mut pixels = Vec::with_capacity(w as usize * h as usize);
-        for y in 0..h as usize {
-            let start = y * row_stride;
-            pixels.extend_from_slice(&all[start..start + w as usize]);
+        if bpp == 8 {
+            let row_stride = (row_bytes / 2) as usize;
+            let all: &[u16] = bytemuck::cast_slice(&mapped);
+            for y in 0..h as usize {
+                let start = y * row_stride;
+                for x in 0..w as usize {
+                    let i = start + x * 4;
+                    pixels.push([
+                        half::f16::from_bits(all[i]).to_f32(),
+                        half::f16::from_bits(all[i + 1]).to_f32(),
+                        half::f16::from_bits(all[i + 2]).to_f32(),
+                        half::f16::from_bits(all[i + 3]).to_f32(),
+                    ]);
+                }
+            }
+        } else {
+            let row_stride = (row_bytes / 16) as usize;
+            let all: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+            for y in 0..h as usize {
+                let start = y * row_stride;
+                pixels.extend_from_slice(&all[start..start + w as usize]);
+            }
         }
         drop(mapped);
         buf.unmap();
         Some(pixels)
     }
 
-    /// Runs the core Guided / Local-Laplacian / `develop()` compute pass on an arbitrary
-    /// input `Rgba32Float` / `Rgba16Float` texture, writing a full-frame `Rgba32Float` output.
-    fn run_core_on_texture(
+    fn encode_blit_f16(
         &self,
-        src_tex: &wgpu::Texture,
+        enc: &mut wgpu::CommandEncoder,
+        src_v: &wgpu::TextureView,
+        dst_v: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+    ) {
+        let bg = bind(
+            &self.device,
+            &self.pipes.blit_f16.get_bind_group_layout(0),
+            &[
+                (0, wgpu::BindingResource::TextureView(src_v)),
+                (1, wgpu::BindingResource::TextureView(dst_v)),
+            ],
+        );
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("develop blit f16"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipes.blit_f16);
+        pass.set_bind_group(0, &bg, &[]);
+        let (gx, gy) = groups(w, h);
+        pass.dispatch_workgroups(gx, gy, 1);
+    }
+
+    fn blit_to_pooled_f16(&mut self, src: &wgpu::Texture, w: u32, h: u32, label: &str) -> wgpu::Texture {
+        let dst = self.tex_pool.acquire(&self.device, label, (w, h), wgpu::TextureFormat::Rgba16Float);
+        let sv = view_of(src);
+        let dv = view_of(&dst);
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(label),
+        });
+        self.encode_blit_f16(&mut enc, &sv, &dv, w, h);
+        self.queue.submit([enc.finish()]);
+        dst
+    }
+
+    fn encode_optics_lens_f16(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        src_v: &wgpu::TextureView,
+        dst_v: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        lu: &OpticsUniforms,
+    ) {
+        self.queue.write_buffer(&self.optics_lens_u_buf, 0, bytemuck::bytes_of(lu));
+        let bg = bind(
+            &self.device,
+            &self.pipes.optics_lens_f16.get_bind_group_layout(0),
+            &[
+                (0, self.optics_lens_u_buf.as_entire_binding()),
+                (1, wgpu::BindingResource::TextureView(src_v)),
+                (2, wgpu::BindingResource::TextureView(dst_v)),
+            ],
+        );
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("develop optics lens f16"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipes.optics_lens_f16);
+        pass.set_bind_group(0, &bg, &[]);
+        let (gx, gy) = groups(w, h);
+        pass.dispatch_workgroups(gx, gy, 1);
+    }
+
+    fn encode_optics_geom_f16(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        src_v: &wgpu::TextureView,
+        dst_v: &wgpu::TextureView,
+        out_w: u32,
+        out_h: u32,
+        gu: &OpticsUniforms,
+    ) {
+        self.queue.write_buffer(&self.optics_geom_u_buf, 0, bytemuck::bytes_of(gu));
+        let bg = bind(
+            &self.device,
+            &self.pipes.optics_geom_f16.get_bind_group_layout(0),
+            &[
+                (0, self.optics_geom_u_buf.as_entire_binding()),
+                (1, wgpu::BindingResource::TextureView(src_v)),
+                (2, wgpu::BindingResource::TextureView(dst_v)),
+            ],
+        );
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("develop optics geom f16"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipes.optics_geom_f16);
+        pass.set_bind_group(0, &bg, &[]);
+        let (gx, gy) = groups(out_w, out_h);
+        pass.dispatch_workgroups(gx, gy, 1);
+    }
+
+    /// Encodes Stage 3 pointwise pass (including pure-GPU 2-pass `TonalityProtection`
+    /// extremes reduction + GPU-side `copy_buffer_to_buffer` uniform patch, with ZERO
+    /// CPU readback!) into `enc`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_stage3_f16(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        src_v: &wgpu::TextureView,
+        dst_v: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        stage3: &Stage3Plan,
+    ) {
+        let mut u = stage3.uniforms;
+        u.dims[0] = w as f32;
+        u.dims[1] = h as f32;
+        self.queue.write_buffer(&self.stage3_u_buf, 0, bytemuck::bytes_of(&u));
+        self.queue
+            .write_buffer(&self.tone_lut_buf, 0, bytemuck::cast_slice(&stage3.tone_lut.data));
+        self.queue
+            .write_buffer(&self.color_lut_buf, 0, bytemuck::cast_slice(&stage3.color_lut.data));
+
+        // Reuse 3D LUT storage buffer and skip redundant uploads when LUT stack is unchanged.
+        let lut_key = stage3.lut_stack.cache_key();
+        if self.lut_cache_key.as_ref() != Some(&lut_key) {
+            let lut_bytes: &[u8] = bytemuck::cast_slice(&stage3.lut_gpu_data);
+            let needed = lut_bytes.len().max(16);
+            if needed > self.lut_data_cap {
+                self.lut_data_cap = needed.next_power_of_two();
+                self.lut_data_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("develop 3d lut data"),
+                    size: self.lut_data_cap as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            self.queue.write_buffer(&self.lut_data_buf, 0, lut_bytes);
+            self.lut_cache_key = Some(lut_key);
+        }
+
+        // Pure-GPU TonalityProtection extremes reduction (NO blocking CPU readback!).
+        if stage3.uniforms.flags1[1] > 0.5 {
+            let step = w.max(h).div_ceil(TONALITY_PROXY_MAX).max(1);
+            let pw = (w / step).max(1);
+            let ph = (h / step).max(1);
+            let tru = TonalityReduceUniforms {
+                dims: [w, h, pw, ph],
+                cfg: [step as f32, u.dims[2], u.dims[3], u.flags0[0]],
+                knees: [u.protection[0], u.protection[1], 0.0, 0.0],
+            };
+            self.queue.write_buffer(&self.tonality_u_buf, 0, bytemuck::bytes_of(&tru));
+
+            let luma_bg = bind(
+                &self.device,
+                &self.pipes.tonality_luma_proxy.get_bind_group_layout(0),
+                &[
+                    (0, self.tonality_u_buf.as_entire_binding()),
+                    (1, wgpu::BindingResource::TextureView(src_v)),
+                    (2, self.tone_lut_buf.as_entire_binding()),
+                    (3, self.tonality_luma_buf.as_entire_binding()),
+                ],
+            );
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("develop tonality luma proxy"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipes.tonality_luma_proxy);
+                pass.set_bind_group(0, &luma_bg, &[]);
+                let (gx, gy) = groups(pw, ph);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+
+            let red_bg = bind(
+                &self.device,
+                &self.pipes.tonality_reduce_extremes.get_bind_group_layout(0),
+                &[
+                    (0, self.tonality_u_buf.as_entire_binding()),
+                    (3, self.tonality_luma_buf.as_entire_binding()),
+                    (4, self.tonality_extremes_buf.as_entire_binding()),
+                ],
+            );
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("develop tonality reduce extremes"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipes.tonality_reduce_extremes);
+                pass.set_bind_group(0, &red_bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+
+            // Patch `PointwiseUniforms.protection` directly on the GPU before `stage3_color`!
+            enc.copy_buffer_to_buffer(
+                &self.tonality_extremes_buf,
+                0,
+                &self.stage3_u_buf,
+                offset_of!(PointwiseUniforms, protection) as u64,
+                16,
+            );
+        }
+
+        let bg = bind(
+            &self.device,
+            &self.pipes.stage3_f16.get_bind_group_layout(0),
+            &[
+                (0, self.stage3_u_buf.as_entire_binding()),
+                (1, wgpu::BindingResource::TextureView(src_v)),
+                (2, wgpu::BindingResource::TextureView(dst_v)),
+                (3, self.tone_lut_buf.as_entire_binding()),
+                (4, self.color_lut_buf.as_entire_binding()),
+                (5, self.lut_data_buf.as_entire_binding()),
+            ],
+        );
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("develop stage3 f16"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipes.stage3_f16);
+        pass.set_bind_group(0, &bg, &[]);
+        let (gx, gy) = groups(w, h);
+        pass.dispatch_workgroups(gx, gy, 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_finish_f16(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        src_v: &wgpu::TextureView,
+        dst_v: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        stage3: &Stage3Plan,
+        render_scale: f32,
+    ) {
+        let mut u = stage3.uniforms;
+        u.fin_frame[0] = w as f32;
+        u.fin_frame[1] = h as f32;
+        u.fin_frame[2] = render_scale;
+        self.queue.write_buffer(&self.finish_u_buf, 0, bytemuck::bytes_of(&u));
+        let bg = bind(
+            &self.device,
+            &self.pipes.finish_f16.get_bind_group_layout(0),
+            &[
+                (0, self.finish_u_buf.as_entire_binding()),
+                (1, wgpu::BindingResource::TextureView(src_v)),
+                (2, wgpu::BindingResource::TextureView(dst_v)),
+            ],
+        );
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("develop finish f16"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipes.finish_f16);
+        pass.set_bind_group(0, &bg, &[]);
+        let (gx, gy) = groups(w, h);
+        pass.dispatch_workgroups(gx, gy, 1);
+    }
+
+    /// Runs Guided / Local-Laplacian / `develop()` on a cached pre-core texture,
+    /// reusing `ExtCoreCache` so dragging Exposure/HDR/Clarity with active NR/Moiré/Lens
+    /// skips Moments/Guided/Local-Laplacian rebuilds and allocates 0 GPU objects.
+    fn run_core_on_cached_slot(
+        &mut self,
+        slot: StageCacheSlot,
+        input_key: [u8; 32],
         w: u32,
         h: u32,
         plan: &DevelopPlan,
         core_u: DevelopUniforms,
-    ) -> wgpu::Texture {
-        let proxy_level = choose_proxy_level(w, h);
-        let guided = self.build_guided(src_tex, w, h, proxy_level, 1);
-        let llap = self.build_laplacian(&guided.textures[3], guided.proxy_size);
-        let (pw, ph) = guided.proxy_size;
+    ) -> Option<wgpu::Texture> {
+        let need_rebuild_res = self
+            .active
+            .as_ref()?
+            .stage_caches
+            .ext_core
+            .as_ref()
+            .is_none_or(|c| c.input_key != input_key || c.width != w || c.height != h);
+
+        if need_rebuild_res {
+            let proxy_level = choose_proxy_level(w, h);
+            let (guided, llap) = {
+                let loaded = self.active.as_ref()?;
+                let src_tex = loaded.stage_caches.get_tex(slot)?;
+                let guided = self.build_guided(src_tex, w, h, proxy_level, 1);
+                let llap = self.build_laplacian(&guided.textures[3], guided.proxy_size);
+                (guided, llap)
+            };
+            let uniforms_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("develop ext core u"),
+                size: std::mem::size_of::<DevelopUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let loaded = self.active.as_mut()?;
+            loaded.stage_caches.ext_core = Some(ExtCoreCache {
+                input_key,
+                width: w,
+                height: h,
+                guided,
+                llap,
+                moments_cache: None,
+                guided_cache: None,
+                llap_cache: None,
+                uniforms_buf,
+            });
+        }
+
+        let out = self
+            .tex_pool
+            .acquire(&self.device, "develop ext core out", (w, h), wgpu::TextureFormat::Rgba16Float);
+
+        let loaded = self.active.as_mut()?;
+        let ec = loaded.stage_caches.ext_core.as_mut()?;
+        let (pw, ph) = ec.guided.proxy_size;
         let (gx, gy) = groups(pw, ph);
 
-        let scale = pw as f32 / w as f32;
-        let gu = GuidedUniforms {
-            wb: [plan.wb[0], plan.wb[1], plan.wb[2], 0.0],
-            cfg: [
-                (plan.guided_radius * scale).round().max(1.0),
-                plan.guided_eps,
-                if plan.plain_blur { 1.0 } else { 0.0 },
-                (1u32 << guided.proxy_level) as f32,
-            ],
-        };
-        self.queue.write_buffer(&guided.uniform, 0, bytemuck::bytes_of(&gu));
+        let m_key = plan.moments_key();
+        let need_moments = ec.moments_cache != Some((m_key, MomentsQuality::Full));
+        let g_key = plan.guided_key();
+        let need_guided = need_moments || ec.guided_cache != Some((g_key, MomentsQuality::Full));
+        let l_key = plan.llap_key();
+        let need_llap = plan.llap_active && (need_moments || ec.llap_cache != Some((l_key, MomentsQuality::Full)));
 
-        if plan.llap_active && llap.n_levels >= 2 {
+        if need_moments || need_guided {
+            let scale = pw as f32 / w as f32;
+            let gu = GuidedUniforms {
+                wb: [plan.wb[0], plan.wb[1], plan.wb[2], 0.0],
+                cfg: [
+                    (plan.guided_radius * scale).round().max(1.0),
+                    plan.guided_eps,
+                    if plan.plain_blur { 1.0 } else { 0.0 },
+                    (1u32 << ec.guided.proxy_level) as f32,
+                ],
+            };
+            self.queue.write_buffer(&ec.guided.uniform, 0, bytemuck::bytes_of(&gu));
+        }
+        if need_llap && ec.llap.n_levels >= 2 {
             let step = (LLAP_MAX_LOG - LLAP_MIN_LOG) / (LLAP_SAMPLES - 1) as f32;
-            for (k, k_buf) in llap.k_uniforms.iter().enumerate() {
+            for (k, k_buf) in ec.llap.k_uniforms.iter().enumerate() {
                 let lu = LaplacianUniforms {
                     p0: [LLAP_MIN_LOG + k as f32 * step, plan.llap_sigma_r, LLAP_MIN_LOG, LLAP_MAX_LOG],
                     p1: [k as f32, LLAP_SAMPLES as f32, 0.0, 0.0],
@@ -1210,48 +2134,15 @@ impl DevelopEngine {
         u.sizes = [w as f32, h as f32, pw as f32, ph as f32];
         u.view = [0.0, 0.0, 1.0, 0.0];
         u.dest = [w as f32, h as f32, 1.0, 1.0];
-        let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("develop ext core u"),
-            size: std::mem::size_of::<DevelopUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&u));
-
-        let out = storage_tex(
-            &self.device,
-            "develop ext core out",
-            (w, h),
-            wgpu::TextureFormat::Rgba32Float,
-            wgpu::TextureUsages::COPY_SRC,
-        );
-        let src_v = src_tex.create_view(&wgpu::TextureViewDescriptor {
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            ..Default::default()
-        });
-        let ab_v = view_of(&guided.textures[2]);
-        let llap_v = view_of(&llap.collapse_pyr[0]);
-        let out_v = view_of(&out);
-        let bg = bind(
-            &self.device,
-            &self.pipes.export.get_bind_group_layout(0),
-            &[
-                (0, ubuf.as_entire_binding()),
-                (1, wgpu::BindingResource::TextureView(&src_v)),
-                (2, wgpu::BindingResource::TextureView(&ab_v)),
-                (3, wgpu::BindingResource::TextureView(&llap_v)),
-                (4, wgpu::BindingResource::TextureView(&out_v)),
-            ],
-        );
+        self.queue.write_buffer(&ec.uniforms_buf, 0, bytemuck::bytes_of(&u));
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("develop ext core"),
+            label: Some("develop ext core cached"),
         });
-        // Moments
-        {
+
+        if need_moments {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            match &guided.moments_full {
+            match &ec.guided.moments_full {
                 MomentsPass::Direct { pipe_full, bind } => {
                     pass.set_pipeline(if *pipe_full { &self.pipes.guided_prep_full } else { &self.pipes.guided_prep });
                     pass.set_bind_group(0, bind, &[]);
@@ -1267,9 +2158,10 @@ impl DevelopEngine {
                     pass.dispatch_workgroups(gx, gy, 1);
                 }
             }
+            ec.moments_cache = Some((m_key, MomentsQuality::Full));
         }
-        // Guided filter
-        {
+
+        if need_guided {
             let mut pass = enc.begin_compute_pass(&Default::default());
             let pipes = [
                 &self.pipes.guided_box_h,
@@ -1280,78 +2172,357 @@ impl DevelopEngine {
             ];
             for (step, pipe) in pipes.iter().enumerate() {
                 pass.set_pipeline(pipe);
-                pass.set_bind_group(0, &guided.steps[step], &[]);
+                pass.set_bind_group(0, &ec.guided.steps[step], &[]);
                 match step {
                     0 | 3 => pass.dispatch_workgroups(pw.div_ceil(256), ph, 1),
                     1 | 4 => pass.dispatch_workgroups(ph.div_ceil(256), pw, 1),
                     _ => pass.dispatch_workgroups(gx, gy, 1),
                 }
             }
+            ec.guided_cache = Some((g_key, MomentsQuality::Full));
         }
-        // Local Laplacian
-        if plan.llap_active && llap.n_levels >= 2 {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipes.llap_down);
-            for (l, b) in llap.g_down_binds.iter().enumerate() {
-                let (dw, dh) = llap.sizes[l + 1];
-                let (dgx, dgy) = groups(dw, dh);
-                pass.set_bind_group(0, b, &[]);
-                pass.dispatch_workgroups(dgx, dgy, 1);
-            }
-            pass.set_pipeline(&self.pipes.llap_clear);
-            for (l, b) in llap.clear_acc_binds.iter().enumerate() {
-                let (lw, lh) = llap.sizes[l];
-                let (lgx, lgy) = groups(lw, lh);
-                pass.set_bind_group(0, b, &[]);
-                pass.dispatch_workgroups(lgx, lgy, 1);
-            }
-            {
-                let (cw, ch) = llap.sizes[llap.n_levels - 1];
-                let (cgx, cgy) = groups(cw, ch);
-                pass.set_bind_group(0, &llap.clear_coarsest_bind, &[]);
-                pass.dispatch_workgroups(cgx, cgy, 1);
-            }
-            for k in 0..LLAP_SAMPLES {
-                pass.set_pipeline(&self.pipes.llap_remap);
-                pass.set_bind_group(0, &llap.remap_binds[k], &[]);
-                pass.dispatch_workgroups(gx, gy, 1);
+
+        if need_llap {
+            if ec.llap.n_levels >= 2 {
+                let mut pass = enc.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipes.llap_down);
-                for (l, b) in llap.r_down_binds.iter().enumerate() {
-                    let (dw, dh) = llap.sizes[l + 1];
+                for (l, b) in ec.llap.g_down_binds.iter().enumerate() {
+                    let (dw, dh) = ec.llap.sizes[l + 1];
                     let (dgx, dgy) = groups(dw, dh);
                     pass.set_bind_group(0, b, &[]);
                     pass.dispatch_workgroups(dgx, dgy, 1);
                 }
-                pass.set_pipeline(&self.pipes.llap_accum);
-                for (l, b) in llap.accum_binds[k].iter().enumerate() {
-                    let (lw, lh) = llap.sizes[l];
+                pass.set_pipeline(&self.pipes.llap_clear);
+                for (l, b) in ec.llap.clear_acc_binds.iter().enumerate() {
+                    let (lw, lh) = ec.llap.sizes[l];
                     let (lgx, lgy) = groups(lw, lh);
                     pass.set_bind_group(0, b, &[]);
                     pass.dispatch_workgroups(lgx, lgy, 1);
                 }
+                {
+                    let (cw, ch) = ec.llap.sizes[ec.llap.n_levels - 1];
+                    let (cgx, cgy) = groups(cw, ch);
+                    pass.set_bind_group(0, &ec.llap.clear_coarsest_bind, &[]);
+                    pass.dispatch_workgroups(cgx, cgy, 1);
+                }
+                for k in 0..LLAP_SAMPLES {
+                    pass.set_pipeline(&self.pipes.llap_remap);
+                    pass.set_bind_group(0, &ec.llap.remap_binds[k], &[]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                    pass.set_pipeline(&self.pipes.llap_down);
+                    for (l, b) in ec.llap.r_down_binds.iter().enumerate() {
+                        let (dw, dh) = ec.llap.sizes[l + 1];
+                        let (dgx, dgy) = groups(dw, dh);
+                        pass.set_bind_group(0, b, &[]);
+                        pass.dispatch_workgroups(dgx, dgy, 1);
+                    }
+                    pass.set_pipeline(&self.pipes.llap_accum);
+                    for (l, b) in ec.llap.accum_binds[k].iter().enumerate() {
+                        let (lw, lh) = ec.llap.sizes[l];
+                        let (lgx, lgy) = groups(lw, lh);
+                        pass.set_bind_group(0, b, &[]);
+                        pass.dispatch_workgroups(lgx, lgy, 1);
+                    }
+                }
+                pass.set_pipeline(&self.pipes.llap_collapse);
+                for l in (0..ec.llap.n_levels - 1).rev() {
+                    let (lw, lh) = ec.llap.sizes[l];
+                    let (lgx, lgy) = groups(lw, lh);
+                    pass.set_bind_group(0, &ec.llap.collapse_binds[l], &[]);
+                    pass.dispatch_workgroups(lgx, lgy, 1);
+                }
             }
-            pass.set_pipeline(&self.pipes.llap_collapse);
-            for l in (0..llap.n_levels - 1).rev() {
-                let (lw, lh) = llap.sizes[l];
-                let (lgx, lgy) = groups(lw, lh);
-                pass.set_bind_group(0, &llap.collapse_binds[l], &[]);
-                pass.dispatch_workgroups(lgx, lgy, 1);
-            }
+            ec.llap_cache = Some((l_key, MomentsQuality::Full));
         }
-        // Apply develop() across full frame
+
+        let src_tex = loaded.stage_caches.get_tex(slot)?;
+        let ec_ref = loaded.stage_caches.ext_core.as_ref()?;
+        let src_v = src_tex.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let ab_v = view_of(&ec_ref.guided.textures[2]);
+        let llap_v = view_of(&ec_ref.llap.collapse_pyr[0]);
+        let out_v = view_of(&out);
+        let bg = bind(
+            &self.device,
+            &self.pipes.export_f16.get_bind_group_layout(0),
+            &[
+                (0, ec_ref.uniforms_buf.as_entire_binding()),
+                (1, wgpu::BindingResource::TextureView(&src_v)),
+                (2, wgpu::BindingResource::TextureView(&ab_v)),
+                (3, wgpu::BindingResource::TextureView(&llap_v)),
+                (4, wgpu::BindingResource::TextureView(&out_v)),
+            ],
+        );
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipes.export);
+            pass.set_pipeline(&self.pipes.export_f16);
             pass.set_bind_group(0, &bg, &[]);
             let (fgx, fgy) = groups(w, h);
             pass.dispatch_workgroups(fgx, fgy, 1);
         }
         self.queue.submit([enc.finish()]);
-        out
+        Some(out)
+    }
+
+    fn hash_stage1_lens(
+        &self,
+        w: u32,
+        h: u32,
+        has_pre_lens: bool,
+        lu: Option<&OpticsUniforms>,
+    ) -> [u8; 32] {
+        let mut hsh = Sha256::new();
+        hsh.update(b"s1_lens");
+        hsh.update(self.source_tag.to_le_bytes());
+        hsh.update(w.to_le_bytes());
+        hsh.update(h.to_le_bytes());
+        hsh.update([u8::from(has_pre_lens)]);
+        if let Some(u) = lu {
+            hsh.update(bytemuck::bytes_of(u));
+        }
+        hsh.finalize().into()
+    }
+
+    fn hash_stage2a_nr_moire(stage1_key: &[u8; 32], flags: StageFlags, norm: &EditRecipe) -> [u8; 32] {
+        let mut hsh = Sha256::new();
+        hsh.update(b"s2a_nr_moire");
+        hsh.update(stage1_key);
+        hsh.update([u8::from(flags.has_noise_reduction), u8::from(flags.has_moire)]);
+        if flags.has_noise_reduction
+            && let Some(nr) = norm.noise_reduction
+        {
+            for opt in [nr.luminance, nr.color, nr.detail] {
+                match opt {
+                    Some(v) => {
+                        hsh.update([1u8]);
+                        hsh.update(v.to_bits().to_le_bytes());
+                    }
+                    None => hsh.update([0u8]),
+                }
+            }
+        }
+        if flags.has_moire
+            && let Some(m) = norm.moire
+        {
+            match m.amount {
+                Some(v) => {
+                    hsh.update([1u8]);
+                    hsh.update(v.to_bits().to_le_bytes());
+                }
+                None => hsh.update([0u8]),
+            }
+        }
+        hsh.finalize().into()
+    }
+
+    fn hash_stage2b_pre_core(stage2a_key: &[u8; 32], flags: StageFlags, norm: &EditRecipe) -> [u8; 32] {
+        let mut hsh = Sha256::new();
+        hsh.update(b"s2b_pre_core");
+        hsh.update(stage2a_key);
+        hsh.update([
+            u8::from(flags.has_dehaze),
+            u8::from(flags.has_adaptive_tone),
+            u8::from(flags.has_monochrome_structure),
+        ]);
+        if flags.has_dehaze
+            && let Some(dh) = norm.dehaze
+        {
+            hsh.update(dh.amount.to_bits().to_le_bytes());
+        }
+        if flags.has_adaptive_tone
+            && let Some(at) = norm.adaptive_tone
+        {
+            for v in [at.dynamic_brightness, at.amplify_whites, at.amplify_blacks, at.soft_contrast] {
+                hsh.update(v.to_bits().to_le_bytes());
+            }
+        }
+        if flags.has_monochrome_structure
+            && let Some(m) = norm.monochrome
+        {
+            for v in [
+                m.structure,
+                m.structure_shadows,
+                m.structure_midtones,
+                m.structure_highlights,
+                m.fine_structure,
+            ] {
+                hsh.update(v.to_bits().to_le_bytes());
+            }
+        }
+        hsh.finalize().into()
+    }
+
+    fn hash_stage2c_core(stage2b_key: &[u8; 32], plan: &DevelopPlan, core_u: &DevelopUniforms) -> [u8; 32] {
+        let mut hsh = Sha256::new();
+        hsh.update(b"s2c_core");
+        hsh.update(stage2b_key);
+        hsh.update(bytemuck::bytes_of(core_u));
+        hsh.update(plan.guided_radius.to_bits().to_le_bytes());
+        hsh.update(plan.guided_eps.to_bits().to_le_bytes());
+        hsh.update([u8::from(plan.plain_blur), u8::from(plan.llap_active)]);
+        hsh.update(plan.llap_sigma_r.to_bits().to_le_bytes());
+        hsh.finalize().into()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hash_stage4c_pre_finish(
+        &self,
+        core_key: &[u8; 32],
+        flags: StageFlags,
+        norm: &EditRecipe,
+        stage3: &Stage3Plan,
+        orientation: u16,
+    ) -> [u8; 32] {
+        let mut hsh = Sha256::new();
+        hsh.update(b"s4c_pre_finish");
+        hsh.update(core_key);
+        hsh.update([
+            u8::from(stage3.stage3_active),
+            u8::from(flags.has_smoothing),
+            u8::from(flags.has_compositor_layers),
+            u8::from(flags.has_sharpening),
+            u8::from(flags.has_purple_fringe),
+            u8::from(flags.has_geometry),
+        ]);
+        hsh.update(orientation.to_le_bytes());
+        if stage3.stage3_active {
+            // Hash Stage 3 uniforms with Finish fields zeroed so Vignette/BurnEdges/Grain drags hit this cache!
+            let mut u = stage3.uniforms;
+            u.fin_frame = [0.0; 4];
+            u.fin_vig = [0.0; 4];
+            u.fin_cg = [0.0; 4];
+            u.fin_grain = [0.0; 4];
+            u.burn_strength = [0.0; 4];
+            u.burn_low = [0.0; 4];
+            u.burn_high = [0.0; 4];
+            hsh.update(bytemuck::bytes_of(&u));
+            hsh.update(bytemuck::cast_slice(&stage3.tone_lut.data));
+            hsh.update(bytemuck::cast_slice(&stage3.color_lut.data));
+            for (d, dom, int_bits) in stage3.lut_stack.cache_key() {
+                hsh.update(d.as_bytes());
+                hsh.update(dom.to_le_bytes());
+                hsh.update(int_bits.to_le_bytes());
+            }
+        }
+        if flags.has_smoothing
+            && let Some(sm) = norm.smoothing
+        {
+            hsh.update(sm.amount.to_bits().to_le_bytes());
+            hsh.update(sm.texture.to_bits().to_le_bytes());
+        }
+        if flags.has_compositor_layers || self.mask_overlay.active_layer_index.is_some() {
+            hsh.update(self.external_masks_tag.to_le_bytes());
+            if let Ok(bytes) = serde_json::to_vec(&norm.effective_mask_layers()) {
+                hsh.update(&bytes);
+            }
+            if let Some(idx) = self.mask_overlay.active_layer_index {
+                hsh.update([1u8]);
+                hsh.update((idx as u64).to_le_bytes());
+                for c in self.mask_overlay.color {
+                    hsh.update(c.to_bits().to_le_bytes());
+                }
+            } else {
+                hsh.update([0u8]);
+            }
+        }
+        if flags.has_sharpening
+            && let Some(sh) = norm.sharpening
+        {
+            for v in [sh.amount, sh.radius, sh.threshold, sh.halo_suppression] {
+                hsh.update(v.to_bits().to_le_bytes());
+            }
+        }
+        if flags.has_purple_fringe
+            && let Some(pf) = norm.purple_fringe
+        {
+            hsh.update(pf.amount.to_bits().to_le_bytes());
+        }
+        if flags.has_geometry {
+            if let Some(g) = norm.geometry
+                && let Ok(bytes) = serde_json::to_vec(&g)
+            {
+                hsh.update(&bytes);
+            }
+            if let Some(k) = norm.keystone
+                && let Ok(bytes) = serde_json::to_vec(&k)
+            {
+                hsh.update(&bytes);
+            }
+        }
+        hsh.finalize().into()
+    }
+
+    fn release_working(&mut self, wt: WorkingTex) {
+        if let WorkingTex::Owned(tex) = wt {
+            // Only pool Rgba16Float intermediates; temporary Rgba32Float spatial outputs drop immediately.
+            if tex.format() == wgpu::TextureFormat::Rgba16Float {
+                self.tex_pool.release(tex);
+            }
+        }
+    }
+
+    fn working_view(&self, wt: &WorkingTex) -> Option<wgpu::TextureView> {
+        let loaded = self.active.as_ref()?;
+        match wt {
+            WorkingTex::Source => Some(loaded.source.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })),
+            WorkingTex::Cached(slot) => loaded.stage_caches.get_tex(*slot).map(view_of),
+            WorkingTex::Owned(tex) => Some(view_of(tex)),
+        }
+    }
+
+    fn store_in_stage_cache(
+        &mut self,
+        slot: StageCacheSlot,
+        key: [u8; 32],
+        dims: (u32, u32),
+        wt: WorkingTex,
+    ) -> WorkingTex {
+        let tex_f16 = match wt {
+            WorkingTex::Owned(tex) if tex.format() == wgpu::TextureFormat::Rgba16Float => tex,
+            WorkingTex::Owned(tex) => {
+                // Convert Rgba32Float spatial/compositor output to half-VRAM Rgba16Float for caching.
+                let f16 = self.blit_to_pooled_f16(&tex, dims.0, dims.1, "stage cache f16");
+                drop(tex);
+                f16
+            }
+            other => return other,
+        };
+        if let Some(loaded) = self.active.as_mut() {
+            let old = match slot {
+                StageCacheSlot::Stage1Lens => loaded.stage_caches.stage1_lens.replace((key, tex_f16)).map(|(_, t)| t),
+                StageCacheSlot::Stage2aNrMoire => {
+                    loaded.stage_caches.stage2a_nr_moire.replace((key, tex_f16)).map(|(_, t)| t)
+                }
+                StageCacheSlot::Stage2bPreCore => {
+                    loaded.stage_caches.stage2b_pre_core.replace((key, tex_f16)).map(|(_, t)| t)
+                }
+                StageCacheSlot::Stage2cCore => {
+                    loaded.stage_caches.stage2c_core.replace((key, tex_f16)).map(|(_, t)| t)
+                }
+                StageCacheSlot::Stage4cPreFinish => loaded
+                    .stage_caches
+                    .stage4c_pre_finish
+                    .replace((key, dims, tex_f16))
+                    .map(|(_, _, t)| t),
+            };
+            if let Some(old_tex) = old {
+                self.tex_pool.release(old_tex);
+            }
+            return WorkingTex::Cached(slot);
+        }
+        WorkingTex::Owned(tex_f16)
     }
 
     /// Executes the full GPU Stage 1 -> Stage 2A/2B -> Core -> Stage 3 -> Detail -> Geometry -> Finish
-    /// pipeline matching `cpu::render_cpu_with_context` instruction-for-instruction.
+    /// pipeline matching `cpu::render_cpu_with_context` instruction-for-instruction, using pooled
+    /// `Rgba16Float` intermediates, stage-specific sub-hash caching, and pure-GPU TonalityProtection.
     fn run_extended_gpu(&mut self, recipe: &EditRecipe) -> Option<(wgpu::Texture, u32, u32)> {
         let norm = recipe.normalized();
         let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
@@ -1362,198 +2533,400 @@ impl DevelopEngine {
             let loaded = self.active.as_ref()?;
             (loaded.width, loaded.height, loaded.orientation)
         };
-        let mut cur_w = src_w;
-        let mut cur_h = src_h;
-        let mut cur_tex: Option<wgpu::Texture> = None;
+        let px_count = u64::from(src_w) * u64::from(src_h);
+        // Keep steady-state VRAM well below 3 GB even on 100 MP frames (>50 MP caches at most 1 checkpoint).
+        let allow_fine_caches = px_count <= 25_000_000;
+        let allow_mid_caches = px_count <= 50_000_000;
 
-        // 1. Pre-tone Lens Correction (DNG + manual).
-        if flags.has_pre_lens {
-            let vendor_lens = norm.base.is_none_or(|b| b.vendor_lens_correction);
-            let lu = OpticsUniforms::for_lens(cur_w, cur_h, norm.lens.as_ref(), self.dng_optics.as_ref(), vendor_lens);
-            if lu.is_lens_active() {
-                let loaded = self.active.as_ref()?;
-                let src_v = loaded.source.create_view(&wgpu::TextureViewDescriptor {
-                    base_mip_level: 0,
-                    mip_level_count: Some(1),
-                    ..Default::default()
-                });
-                let dst = storage_tex(&self.device, "ext lens", (cur_w, cur_h), wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::COPY_SRC);
-                let dst_v = view_of(&dst);
-                let mut enc = self.device.create_command_encoder(&Default::default());
-                self.pipes.optics.dispatch_lens(&self.device, &self.queue, &mut enc, &src_v, &dst_v, cur_w, cur_h, &lu);
-                self.queue.submit([enc.finish()]);
-                cur_tex = Some(dst);
-            }
-        }
-
-        // Helper to obtain view of current working texture (or loaded.source mip 0).
-        let current_view = |cur: &Option<wgpu::Texture>, active: &LoadedImage| -> wgpu::TextureView {
-            match cur {
-                Some(t) => view_of(t),
-                None => active.source.create_view(&wgpu::TextureViewDescriptor {
-                    base_mip_level: 0,
-                    mip_level_count: Some(1),
-                    ..Default::default()
-                }),
-            }
+        let vendor_lens = norm.base.is_none_or(|b| b.vendor_lens_correction);
+        let lens_uniforms = if flags.has_pre_lens {
+            let lu = OpticsUniforms::for_lens(src_w, src_h, norm.lens.as_ref(), self.dng_optics.as_ref(), vendor_lens);
+            lu.is_lens_active().then_some(lu)
+        } else {
+            None
         };
+        let has_pre_lens_active = lens_uniforms.is_some();
+        let has_stage2a_active = flags.has_noise_reduction || flags.has_moire;
+        let has_stage2b_active = flags.has_dehaze || flags.has_adaptive_tone || flags.has_monochrome_structure;
+        let has_any_pre_core = has_pre_lens_active || has_stage2a_active || has_stage2b_active;
 
-        // 2. Pre-tone Spatial Passes (NoiseReduction, Moire, Dehaze, AdaptiveTone, Monochrome structure).
-        if flags.has_noise_reduction
-            && let Some(nr) = norm.noise_reduction.as_ref()
-        {
-            let loaded = self.active.as_ref()?;
-            let sv = current_view(&cur_tex, loaded);
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            if let Some(next) = self.pipes.spatial.encode_noise_reduction(&self.device, &self.queue, &mut enc, &sv, cur_w, cur_h, nr) {
-                self.queue.submit([enc.finish()]);
-                cur_tex = Some(next);
-            }
-        }
-        if flags.has_moire
-            && let Some(moire) = norm.moire.as_ref()
-        {
-            let loaded = self.active.as_ref()?;
-            let sv = current_view(&cur_tex, loaded);
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            let next = self.pipes.spatial.encode_moire(&self.device, &self.queue, &mut enc, &sv, cur_w, cur_h, moire);
-            self.queue.submit([enc.finish()]);
-            cur_tex = Some(next);
-        }
-        if flags.has_dehaze
-            && let Some(dh) = norm.dehaze.as_ref()
-        {
-            let loaded = self.active.as_ref()?;
-            let sv = current_view(&cur_tex, loaded);
-            let next = self.pipes.spatial.run_dehaze(&self.device, &self.queue, &sv, cur_w, cur_h, dh);
-            cur_tex = Some(next);
-        }
-        if flags.has_adaptive_tone
-            && let Some(at) = norm.adaptive_tone.as_ref()
-        {
-            let loaded = self.active.as_ref()?;
-            let sv = current_view(&cur_tex, loaded);
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            let next = self.pipes.spatial.encode_adaptive_tone(&self.device, &self.queue, &mut enc, &sv, cur_w, cur_h, at);
-            self.queue.submit([enc.finish()]);
-            cur_tex = Some(next);
-        }
-        if flags.has_monochrome_structure
-            && let Some(mono) = norm.monochrome.as_ref()
-        {
-            let loaded = self.active.as_ref()?;
-            let sv = current_view(&cur_tex, loaded);
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            let next = self.pipes.spatial.encode_monochrome_structure(&self.device, &self.queue, &mut enc, &sv, cur_w, cur_h, mono);
-            self.queue.submit([enc.finish()]);
-            cur_tex = Some(next);
-        }
-
-        // 3. Core Guided/Local-Laplacian Tone/HDR/Clarity/Layers pass.
         let core_u = plan.uniforms_for_extended_core(flags);
-        let core_out = match &cur_tex {
-            Some(t) => self.run_core_on_texture(t, cur_w, cur_h, &plan, core_u),
-            None => {
-                // Reuse cached guided/llap on loaded.source directly.
-                let mut enc = self.device.create_command_encoder(&Default::default());
-                self.update_stages(&mut enc, &plan, MomentsQuality::Full);
-                self.queue.submit([enc.finish()]);
-
-                let loaded = self.active.as_ref()?;
-                let mut u = core_u;
-                u.sizes = [
-                    cur_w as f32,
-                    cur_h as f32,
-                    loaded.guided.proxy_size.0 as f32,
-                    loaded.guided.proxy_size.1 as f32,
-                ];
-                u.view = [0.0, 0.0, 1.0, 0.0];
-                u.dest = [cur_w as f32, cur_h as f32, 1.0, 1.0];
-                self.queue.write_buffer(&self.uniforms_buf, 0, bytemuck::bytes_of(&u));
-
-                let out = storage_tex(&self.device, "ext core cached", (cur_w, cur_h), wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::COPY_SRC);
-                let ab_v = view_of(&loaded.guided.textures[2]);
-                let llap_v = view_of(&loaded.llap.collapse_pyr[0]);
-                let out_v = view_of(&out);
-                let bg = bind(
-                    &self.device,
-                    &self.pipes.export.get_bind_group_layout(0),
-                    &[
-                        (0, self.uniforms_buf.as_entire_binding()),
-                        (1, wgpu::BindingResource::TextureView(&loaded.source_all)),
-                        (2, wgpu::BindingResource::TextureView(&ab_v)),
-                        (3, wgpu::BindingResource::TextureView(&llap_v)),
-                        (4, wgpu::BindingResource::TextureView(&out_v)),
-                    ],
-                );
-                let mut enc2 = self.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = enc2.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(&self.pipes.export);
-                    pass.set_bind_group(0, &bg, &[]);
-                    let (fgx, fgy) = groups(cur_w, cur_h);
-                    pass.dispatch_workgroups(fgx, fgy, 1);
-                }
-                self.queue.submit([enc2.finish()]);
-                out
-            }
-        };
-        let mut tex = core_out;
-
-        // 4. Stage 3 Pointwise (Base, ToneLut1024, ColorLut361, ColorBalance, Protection, LutStack, Toning).
-        let mut stage3 = Stage3Plan::from_recipe(
+        let stage3 = Stage3Plan::from_recipe(
             recipe,
             self.lut_resolver.as_deref(),
             flags.stage3_handles_tone_lut(),
             flags.stage3_handles_bw(),
             flags.has_extended_finish,
         );
-        if stage3.stage3_active {
-            if stage3.uniforms.flags1[1] > 0.5 {
-                let (pw, ph) = proxy_dims(cur_w, cur_h, 192);
-                let sv = view_of(&tex);
-                let mut enc = self.device.create_command_encoder(&Default::default());
-                let p_tex = self.pipes.spatial.run_downsample(&self.device, &self.queue, &mut enc, &sv, cur_w, cur_h, pw, ph);
-                self.queue.submit([enc.finish()]);
-                if let Some(proxy_px) = self.readback_rgba32f_texture(&p_tex, pw, ph) {
-                    let (hi, lo) = compute_tonality_extremes_cpu(&proxy_px, pw, ph, &stage3);
-                    stage3.set_protection_extremes(hi, lo);
+
+        let s1_key = self.hash_stage1_lens(src_w, src_h, has_pre_lens_active, lens_uniforms.as_ref());
+        let s2a_key = Self::hash_stage2a_nr_moire(&s1_key, flags, &norm);
+        let s2b_key = Self::hash_stage2b_pre_core(&s2a_key, flags, &norm);
+        let s2c_key = Self::hash_stage2c_core(&s2b_key, &plan, &core_u);
+        let s4c_key = self.hash_stage4c_pre_finish(&s2c_key, flags, &norm, &stage3, orientation);
+
+        // Fast-path: check downstream-most cached checkpoints first so Stage 3/4 drags skip upstream stages!
+        if stage3.finish_active
+            && let Some((cw, ch)) = self
+                .active
+                .as_ref()
+                .and_then(|a| a.stage_caches.stage4c_pre_finish.as_ref())
+                .filter(|(k, _, _)| *k == s4c_key)
+                .map(|(_, dims, _)| *dims)
+        {
+            self.stage_cache_stats.stage4c_pre_finish_hits += 1;
+            let dst = self
+                .tex_pool
+                .acquire(&self.device, "ext finish", (cw, ch), wgpu::TextureFormat::Rgba16Float);
+            let sv = self.working_view(&WorkingTex::Cached(StageCacheSlot::Stage4cPreFinish))?;
+            let dv = view_of(&dst);
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.encode_finish_f16(&mut enc, &sv, &dv, cw, ch, &stage3, 1.0);
+            self.queue.submit([enc.finish()]);
+            return Some((dst, cw, ch));
+        }
+
+        let mut cur_w = src_w;
+        let mut cur_h = src_h;
+        let mut cur = WorkingTex::Source;
+
+        let s2c_hit = self
+            .active
+            .as_ref()
+            .and_then(|a| a.stage_caches.stage2c_core.as_ref())
+            .is_some_and(|(k, _)| *k == s2c_key);
+
+        if s2c_hit {
+            self.stage_cache_stats.stage2c_core_hits += 1;
+            if has_pre_lens_active {
+                self.stage_cache_stats.stage1_lens_hits += 1;
+            }
+            if has_stage2a_active {
+                self.stage_cache_stats.stage2a_nr_moire_hits += 1;
+            }
+            if has_any_pre_core {
+                self.stage_cache_stats.stage2b_pre_core_hits += 1;
+            }
+            cur = WorkingTex::Cached(StageCacheSlot::Stage2cCore);
+        } else {
+            let s2b_hit = has_any_pre_core
+                && self
+                    .active
+                    .as_ref()
+                    .and_then(|a| a.stage_caches.stage2b_pre_core.as_ref())
+                    .is_some_and(|(k, _)| *k == s2b_key);
+
+            if s2b_hit {
+                self.stage_cache_stats.stage2b_pre_core_hits += 1;
+                if has_pre_lens_active {
+                    self.stage_cache_stats.stage1_lens_hits += 1;
+                }
+                if has_stage2a_active {
+                    self.stage_cache_stats.stage2a_nr_moire_hits += 1;
+                }
+                cur = WorkingTex::Cached(StageCacheSlot::Stage2bPreCore);
+            } else {
+                let s2a_hit = has_stage2a_active
+                    && self
+                        .active
+                        .as_ref()
+                        .and_then(|a| a.stage_caches.stage2a_nr_moire.as_ref())
+                        .is_some_and(|(k, _)| *k == s2a_key);
+
+                if s2a_hit {
+                    self.stage_cache_stats.stage2a_nr_moire_hits += 1;
+                    if has_pre_lens_active {
+                        self.stage_cache_stats.stage1_lens_hits += 1;
+                    }
+                    cur = WorkingTex::Cached(StageCacheSlot::Stage2aNrMoire);
+                } else {
+                    // 1. Pre-tone Lens Correction (DNG + manual).
+                    if let Some(lu) = lens_uniforms.as_ref() {
+                        let s1_hit = self
+                            .active
+                            .as_ref()
+                            .and_then(|a| a.stage_caches.stage1_lens.as_ref())
+                            .is_some_and(|(k, _)| *k == s1_key);
+                        if s1_hit {
+                            self.stage_cache_stats.stage1_lens_hits += 1;
+                            cur = WorkingTex::Cached(StageCacheSlot::Stage1Lens);
+                        } else {
+                            let src_v = self.working_view(&cur)?;
+                            let dst = self.tex_pool.acquire(
+                                &self.device,
+                                "ext lens",
+                                (cur_w, cur_h),
+                                wgpu::TextureFormat::Rgba16Float,
+                            );
+                            let dst_v = view_of(&dst);
+                            let mut enc = self.device.create_command_encoder(&Default::default());
+                            self.encode_optics_lens_f16(&mut enc, &src_v, &dst_v, cur_w, cur_h, lu);
+                            self.queue.submit([enc.finish()]);
+                            self.release_working(cur);
+                            cur = WorkingTex::Owned(dst);
+                            if allow_fine_caches {
+                                cur = self.store_in_stage_cache(StageCacheSlot::Stage1Lens, s1_key, (cur_w, cur_h), cur);
+                            }
+                        }
+                    }
+
+                    // 2a. Pre-tone Spatial Passes: NoiseReduction & Moire.
+                    let mut ran_2a = false;
+                    if flags.has_noise_reduction
+                        && let Some(nr) = norm.noise_reduction.as_ref()
+                    {
+                        let sv = self.working_view(&cur)?;
+                        let mut enc = self.device.create_command_encoder(&Default::default());
+                        if let Some(next) = self.pipes.spatial.encode_noise_reduction(
+                            &self.device,
+                            &self.queue,
+                            &mut enc,
+                            &sv,
+                            cur_w,
+                            cur_h,
+                            nr,
+                        ) {
+                            self.queue.submit([enc.finish()]);
+                            self.release_working(cur);
+                            cur = WorkingTex::Owned(next);
+                            ran_2a = true;
+                        }
+                    }
+                    if flags.has_moire
+                        && let Some(moire) = norm.moire.as_ref()
+                    {
+                        let sv = self.working_view(&cur)?;
+                        let mut enc = self.device.create_command_encoder(&Default::default());
+                        let next = self.pipes.spatial.encode_moire(
+                            &self.device,
+                            &self.queue,
+                            &mut enc,
+                            &sv,
+                            cur_w,
+                            cur_h,
+                            moire,
+                        );
+                        self.queue.submit([enc.finish()]);
+                        self.release_working(cur);
+                        cur = WorkingTex::Owned(next);
+                        ran_2a = true;
+                    }
+                    if ran_2a && allow_fine_caches {
+                        cur = self.store_in_stage_cache(StageCacheSlot::Stage2aNrMoire, s2a_key, (cur_w, cur_h), cur);
+                    }
+                }
+
+                // 2b. Pre-tone Spatial Passes: Dehaze, AdaptiveTone, Monochrome structure.
+                if flags.has_dehaze
+                    && let Some(dh) = norm.dehaze.as_ref()
+                {
+                    let sv = self.working_view(&cur)?;
+                    let next = self.pipes.spatial.run_dehaze(&self.device, &self.queue, &sv, cur_w, cur_h, dh);
+                    self.release_working(cur);
+                    cur = WorkingTex::Owned(next);
+                }
+                if flags.has_adaptive_tone
+                    && let Some(at) = norm.adaptive_tone.as_ref()
+                {
+                    let sv = self.working_view(&cur)?;
+                    let mut enc = self.device.create_command_encoder(&Default::default());
+                    let next = self.pipes.spatial.encode_adaptive_tone(
+                        &self.device,
+                        &self.queue,
+                        &mut enc,
+                        &sv,
+                        cur_w,
+                        cur_h,
+                        at,
+                    );
+                    self.queue.submit([enc.finish()]);
+                    self.release_working(cur);
+                    cur = WorkingTex::Owned(next);
+                }
+                if flags.has_monochrome_structure
+                    && let Some(mono) = norm.monochrome.as_ref()
+                {
+                    let sv = self.working_view(&cur)?;
+                    let mut enc = self.device.create_command_encoder(&Default::default());
+                    let next = self.pipes.spatial.encode_monochrome_structure(
+                        &self.device,
+                        &self.queue,
+                        &mut enc,
+                        &sv,
+                        cur_w,
+                        cur_h,
+                        mono,
+                    );
+                    self.queue.submit([enc.finish()]);
+                    self.release_working(cur);
+                    cur = WorkingTex::Owned(next);
+                }
+
+                // Cache the pre-core checkpoint (even on 100 MP frames, this single Rgba16Float checkpoint
+                // lets Exposure/Curves/LUT drags skip Lens + NR + Moire + Dehaze completely!).
+                if has_any_pre_core && matches!(cur, WorkingTex::Owned(_)) {
+                    cur = self.store_in_stage_cache(StageCacheSlot::Stage2bPreCore, s2b_key, (cur_w, cur_h), cur);
                 }
             }
-            let next = storage_tex(&self.device, "ext stage3", (cur_w, cur_h), wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::COPY_SRC);
-            let sv = view_of(&tex);
+
+            // 3. Core Guided/Local-Laplacian Tone/HDR/Clarity/Layers pass.
+            let core_out = match cur {
+                WorkingTex::Cached(slot) => {
+                    self.run_core_on_cached_slot(slot, s2b_key, cur_w, cur_h, &plan, core_u)?
+                }
+                WorkingTex::Owned(tex) => {
+                    let cached = self.store_in_stage_cache(
+                        StageCacheSlot::Stage2bPreCore,
+                        s2b_key,
+                        (cur_w, cur_h),
+                        WorkingTex::Owned(tex),
+                    );
+                    match cached {
+                        WorkingTex::Cached(slot) => {
+                            self.run_core_on_cached_slot(slot, s2b_key, cur_w, cur_h, &plan, core_u)?
+                        }
+                        _ => return None,
+                    }
+                }
+                WorkingTex::Source => {
+                    let mut enc = self.device.create_command_encoder(&Default::default());
+                    self.update_stages(&mut enc, &plan, MomentsQuality::Full);
+                    self.queue.submit([enc.finish()]);
+
+                    let out = self.tex_pool.acquire(
+                        &self.device,
+                        "ext core cached",
+                        (cur_w, cur_h),
+                        wgpu::TextureFormat::Rgba16Float,
+                    );
+                    let loaded = self.active.as_ref()?;
+                    let mut u = core_u;
+                    u.sizes = [
+                        cur_w as f32,
+                        cur_h as f32,
+                        loaded.guided.proxy_size.0 as f32,
+                        loaded.guided.proxy_size.1 as f32,
+                    ];
+                    u.view = [0.0, 0.0, 1.0, 0.0];
+                    u.dest = [cur_w as f32, cur_h as f32, 1.0, 1.0];
+                    self.queue.write_buffer(&self.uniforms_buf, 0, bytemuck::bytes_of(&u));
+
+                    let ab_v = view_of(&loaded.guided.textures[2]);
+                    let llap_v = view_of(&loaded.llap.collapse_pyr[0]);
+                    let out_v = view_of(&out);
+                    let bg = bind(
+                        &self.device,
+                        &self.pipes.export_f16.get_bind_group_layout(0),
+                        &[
+                            (0, self.uniforms_buf.as_entire_binding()),
+                            (1, wgpu::BindingResource::TextureView(&loaded.source_all)),
+                            (2, wgpu::BindingResource::TextureView(&ab_v)),
+                            (3, wgpu::BindingResource::TextureView(&llap_v)),
+                            (4, wgpu::BindingResource::TextureView(&out_v)),
+                        ],
+                    );
+                    let mut enc2 = self.device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = enc2.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&self.pipes.export_f16);
+                        pass.set_bind_group(0, &bg, &[]);
+                        let (fgx, fgy) = groups(cur_w, cur_h);
+                        pass.dispatch_workgroups(fgx, fgy, 1);
+                    }
+                    self.queue.submit([enc2.finish()]);
+                    out
+                }
+            };
+            cur = WorkingTex::Owned(core_out);
+
+            let has_downstream = stage3.stage3_active
+                || flags.has_smoothing
+                || flags.has_compositor_layers
+                || self.mask_overlay.active_layer_index.is_some()
+                || flags.has_sharpening
+                || flags.has_purple_fringe
+                || flags.has_geometry
+                || orientation != 1
+                || stage3.finish_active;
+            // Cache Core output when budget allows (<= 50 MP, or > 50 MP when no pre-core checkpoint is held).
+            if has_downstream && (allow_mid_caches || !has_any_pre_core) {
+                cur = self.store_in_stage_cache(StageCacheSlot::Stage2cCore, s2c_key, (cur_w, cur_h), cur);
+            }
+        }
+
+        // 4. Stage 3 Pointwise (Base, ToneLut1024, ColorLut361, ColorBalance, Protection, LutStack, Toning).
+        if stage3.stage3_active {
+            let next = self.tex_pool.acquire(
+                &self.device,
+                "ext stage3",
+                (cur_w, cur_h),
+                wgpu::TextureFormat::Rgba16Float,
+            );
+            let sv = self.working_view(&cur)?;
             let dv = view_of(&next);
             let mut enc = self.device.create_command_encoder(&Default::default());
-            self.pipes.pointwise.dispatch_stage3(&self.device, &self.queue, &mut enc, &sv, &dv, cur_w, cur_h, &stage3);
+            self.encode_stage3_f16(&mut enc, &sv, &dv, cur_w, cur_h, &stage3);
             self.queue.submit([enc.finish()]);
-            tex = next;
+            self.release_working(cur);
+            cur = WorkingTex::Owned(next);
         }
 
         // 4b. Global 3-Band Skin Smoothing + Unlimited-Layer Compositor (pre-geometry space).
         if flags.has_smoothing
             && let Some(sm) = norm.smoothing
         {
-            tex = self.retouch_gpu.apply_smoothing(&self.device, &self.queue, &tex, cur_w, cur_h, sm);
+            let next = match &cur {
+                WorkingTex::Source => {
+                    let loaded = self.active.as_ref()?;
+                    self.retouch_gpu
+                        .apply_smoothing(&self.device, &self.queue, &loaded.source, cur_w, cur_h, sm)
+                }
+                WorkingTex::Cached(slot) => {
+                    let loaded = self.active.as_ref()?;
+                    let tex_ref = loaded.stage_caches.get_tex(*slot)?;
+                    self.retouch_gpu
+                        .apply_smoothing(&self.device, &self.queue, tex_ref, cur_w, cur_h, sm)
+                }
+                WorkingTex::Owned(tex) => {
+                    self.retouch_gpu
+                        .apply_smoothing(&self.device, &self.queue, tex, cur_w, cur_h, sm)
+                }
+            };
+            self.release_working(cur);
+            cur = WorkingTex::Owned(next);
         }
         if flags.has_compositor_layers || self.mask_overlay.active_layer_index.is_some() {
             let mask_layers = norm.effective_mask_layers();
-            if !mask_layers.is_empty()
-                && let Some(base_px) = self.readback_rgba32f_texture(&tex, cur_w, cur_h)
-            {
-                let (layered_tex, _) = self.compositor.composite_layers(
-                    &self.device,
-                    &self.queue,
-                    &base_px,
-                    None,
-                    cur_w,
-                    cur_h,
-                    self.source_tag,
-                    &mask_layers,
-                    self.external_masks.as_deref(),
-                    self.active_layer_index,
-                    self.mask_overlay,
-                );
-                tex = layered_tex;
+            if !mask_layers.is_empty() {
+                let base_px = match &cur {
+                    WorkingTex::Source => {
+                        let loaded = self.active.as_ref()?;
+                        self.readback_texture_rgba_f32(&loaded.source, cur_w, cur_h)
+                    }
+                    WorkingTex::Cached(slot) => {
+                        let loaded = self.active.as_ref()?;
+                        let tex_ref = loaded.stage_caches.get_tex(*slot)?;
+                        self.readback_texture_rgba_f32(tex_ref, cur_w, cur_h)
+                    }
+                    WorkingTex::Owned(tex) => self.readback_texture_rgba_f32(tex, cur_w, cur_h),
+                };
+                if let Some(base_px) = base_px {
+                    let (layered_tex, _) = self.compositor.composite_layers(
+                        &self.device,
+                        &self.queue,
+                        &base_px,
+                        None,
+                        cur_w,
+                        cur_h,
+                        self.source_tag,
+                        &mask_layers,
+                        self.external_masks.as_deref(),
+                        self.active_layer_index,
+                        self.mask_overlay,
+                    );
+                    self.release_working(cur);
+                    cur = WorkingTex::Owned(layered_tex);
+                }
             }
         }
 
@@ -1561,20 +2934,38 @@ impl DevelopEngine {
         if flags.has_sharpening
             && let Some(sh) = norm.sharpening.as_ref()
         {
-            let sv = view_of(&tex);
+            let sv = self.working_view(&cur)?;
             let mut enc = self.device.create_command_encoder(&Default::default());
-            let next = self.pipes.spatial.encode_sharpening(&self.device, &self.queue, &mut enc, &sv, cur_w, cur_h, sh);
+            let next = self.pipes.spatial.encode_sharpening(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &sv,
+                cur_w,
+                cur_h,
+                sh,
+            );
             self.queue.submit([enc.finish()]);
-            tex = next;
+            self.release_working(cur);
+            cur = WorkingTex::Owned(next);
         }
         if flags.has_purple_fringe
             && let Some(pf) = norm.purple_fringe.as_ref()
         {
-            let sv = view_of(&tex);
+            let sv = self.working_view(&cur)?;
             let mut enc = self.device.create_command_encoder(&Default::default());
-            let next = self.pipes.spatial.encode_purple_fringe(&self.device, &self.queue, &mut enc, &sv, cur_w, cur_h, pf);
+            let next = self.pipes.spatial.encode_purple_fringe(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &sv,
+                cur_w,
+                cur_h,
+                pf,
+            );
             self.queue.submit([enc.finish()]);
-            tex = next;
+            self.release_working(cur);
+            cur = WorkingTex::Owned(next);
         }
 
         // 6. Stage 1 Geometry & EXIF Orientation.
@@ -1586,29 +2977,82 @@ impl DevelopEngine {
                 norm.geometry.as_ref(),
                 norm.keystone.as_ref(),
             );
-            let next = storage_tex(&self.device, "ext geom", (out_w, out_h), wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::COPY_SRC);
-            let sv = view_of(&tex);
+            let next = self.tex_pool.acquire(
+                &self.device,
+                "ext geom",
+                (out_w, out_h),
+                wgpu::TextureFormat::Rgba16Float,
+            );
+            let sv = self.working_view(&cur)?;
             let dv = view_of(&next);
             let mut enc = self.device.create_command_encoder(&Default::default());
-            self.pipes.optics.dispatch_geometry(&self.device, &self.queue, &mut enc, &sv, &dv, out_w, out_h, &gu);
+            self.encode_optics_geom_f16(&mut enc, &sv, &dv, out_w, out_h, &gu);
             self.queue.submit([enc.finish()]);
-            tex = next;
+            self.release_working(cur);
+            cur = WorkingTex::Owned(next);
             cur_w = out_w;
             cur_h = out_h;
         }
 
         // 7. Finish Pass on final output frame (VignetteFull, BurnEdges, 4-Style GrainFull).
         if stage3.finish_active {
-            let next = storage_tex(&self.device, "ext finish", (cur_w, cur_h), wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::COPY_SRC);
-            let sv = view_of(&tex);
+            if allow_fine_caches && matches!(cur, WorkingTex::Owned(_)) {
+                cur = self.store_in_stage_cache(StageCacheSlot::Stage4cPreFinish, s4c_key, (cur_w, cur_h), cur);
+            }
+            let next = self.tex_pool.acquire(
+                &self.device,
+                "ext finish",
+                (cur_w, cur_h),
+                wgpu::TextureFormat::Rgba16Float,
+            );
+            let sv = self.working_view(&cur)?;
             let dv = view_of(&next);
             let mut enc = self.device.create_command_encoder(&Default::default());
-            self.pipes.pointwise.dispatch_finish(&self.device, &self.queue, &mut enc, &sv, &dv, cur_w, cur_h, &stage3, 1.0);
+            self.encode_finish_f16(&mut enc, &sv, &dv, cur_w, cur_h, &stage3, 1.0);
             self.queue.submit([enc.finish()]);
-            tex = next;
+            self.release_working(cur);
+            cur = WorkingTex::Owned(next);
         }
 
-        Some((tex, cur_w, cur_h))
+        // Materialize an owned Rgba16Float texture for the caller (`ExtendedCache` or `export_tiled`).
+        let final_tex = match cur {
+            WorkingTex::Owned(tex) if tex.format() == wgpu::TextureFormat::Rgba16Float => tex,
+            WorkingTex::Owned(tex) => {
+                let f16 = self.blit_to_pooled_f16(&tex, cur_w, cur_h, "ext final f16");
+                drop(tex);
+                f16
+            }
+            WorkingTex::Cached(slot) => {
+                let dst = self.tex_pool.acquire(
+                    &self.device,
+                    "ext final copy",
+                    (cur_w, cur_h),
+                    wgpu::TextureFormat::Rgba16Float,
+                );
+                let sv = self.working_view(&WorkingTex::Cached(slot))?;
+                let dv = view_of(&dst);
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                self.encode_blit_f16(&mut enc, &sv, &dv, cur_w, cur_h);
+                self.queue.submit([enc.finish()]);
+                dst
+            }
+            WorkingTex::Source => {
+                let dst = self.tex_pool.acquire(
+                    &self.device,
+                    "ext final src copy",
+                    (cur_w, cur_h),
+                    wgpu::TextureFormat::Rgba16Float,
+                );
+                let sv = self.working_view(&WorkingTex::Source)?;
+                let dv = view_of(&dst);
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                self.encode_blit_f16(&mut enc, &sv, &dv, cur_w, cur_h);
+                self.queue.submit([enc.finish()]);
+                dst
+            }
+        };
+
+        Some((final_tex, cur_w, cur_h))
     }
 
     /// Prepares GPU compute stages and uniforms for rendering the active image into
@@ -1640,15 +3084,22 @@ impl DevelopEngine {
                 .as_ref()
                 .and_then(|a| a.extended_cache.as_ref())
                 .is_none_or(|c| c.recipe_hash != recipe_hash);
-            if need_rebuild && let Some((tex, ow, oh)) = self.run_extended_gpu(recipe)
-                && let Some(loaded) = self.active.as_mut()
-            {
-                loaded.extended_cache = Some(ExtendedCache {
-                    recipe_hash,
-                    out_size: (ow, oh),
-                    texture: tex,
-                    view_binds: Vec::new(),
-                });
+            if need_rebuild {
+                // Recycle the previous output texture into the pool BEFORE running `run_extended_gpu`
+                // so slider drags ping-pong with ZERO new texture allocations!
+                if let Some(prev) = self.active.as_mut().and_then(|a| a.extended_cache.take()) {
+                    self.tex_pool.release(prev.texture);
+                }
+                if let Some((tex, ow, oh)) = self.run_extended_gpu(recipe)
+                    && let Some(loaded) = self.active.as_mut()
+                {
+                    loaded.extended_cache = Some(ExtendedCache {
+                        recipe_hash,
+                        out_size: (ow, oh),
+                        texture: tex,
+                        view_binds: Vec::new(),
+                    });
+                }
             }
             let loaded = self.active.as_mut().expect("active checked");
             loaded.use_extended_view = true;
@@ -1858,7 +3309,8 @@ impl DevelopEngine {
         let flags = StageFlags::from_recipe(recipe, has_dng);
         if flags.uses_extended_pipeline() {
             let (tex, out_w, out_h) = self.run_extended_gpu(recipe)?;
-            let pixels = self.readback_rgba32f_texture(&tex, out_w, out_h)?;
+            let pixels = self.readback_texture_rgba_f32(&tex, out_w, out_h)?;
+            self.tex_pool.release(tex);
             let out = TileImage::from_rgba_f32(out_w, out_h, &pixels);
             let tiles = out.tile_count() as u32;
             return Some((out, ExportStats { tiles, tile_size: TILE_SIZE, wall_ms: started.elapsed().as_secs_f64() * 1000.0 }));
@@ -2052,18 +3504,22 @@ impl DevelopEngine {
     ) -> (PrepareStats, f64) {
         let started = Instant::now();
         let format = wgpu::TextureFormat::Rgba16Float;
-        let stats = self.prepare_view(format, size, view, recipe, quality);
-        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("develop offscreen"),
-            size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let tv = view_of(&tex);
+        let target_size = (size.0.max(1), size.1.max(1));
+        let stats = self.prepare_view(format, target_size, view, recipe, quality);
+        if self.offscreen_target.as_ref().is_none_or(|(sz, _)| *sz != target_size) {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("develop offscreen"),
+                size: wgpu::Extent3d { width: target_size.0, height: target_size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            self.offscreen_target = Some((target_size, tex));
+        }
+        let tv = view_of(&self.offscreen_target.as_ref().expect("offscreen target allocated").1);
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2175,6 +3631,129 @@ mod tests {
         validate_wgsl("compositor", crate::compositor::COMPOSITOR_WGSL);
         validate_wgsl("view", &format!("{COMMON_WGSL}\n{VIEW_WGSL}"));
         validate_wgsl("export", &format!("{COMMON_WGSL}\n{EXPORT_WGSL}"));
+        validate_wgsl("export_f16", &with_rgba16f_storage(&format!("{COMMON_WGSL}\n{EXPORT_WGSL}")));
+        validate_wgsl("optics_f16", &with_rgba16f_storage(OPTICS_WGSL));
+        validate_wgsl("pointwise_f16", &with_rgba16f_storage(POINTWISE_WGSL));
+        validate_wgsl("blit_f16", BLIT_F16_WGSL);
+        validate_wgsl("tonality_reduce", TONALITY_REDUCE_WGSL);
         validate_wgsl("histogram", &format!("{COMMON_WGSL}\n{HISTOGRAM_WGSL}"));
+    }
+
+    #[test]
+    fn texture_pool_stage_caches_and_pure_gpu_tonality_extremes() {
+        let gpu = match mirume_gpu::GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU adapter, skipping pool/cache test: {e}");
+                return;
+            }
+        };
+        let (w, h) = (160u32, 128u32);
+        let src = crate::cpu::generate_synthetic_target(w, h);
+        let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+        engine.load_rgba_f32(w, h, &src, 1);
+
+        let mut recipe = EditRecipe {
+            lens: Some(crate::recipe::LensCorrection {
+                distortion: 8.0,
+                red_cyan: -3.0,
+                blue_yellow: 2.0,
+                light_falloff: 10.0,
+            }),
+            noise_reduction: Some(crate::recipe::NoiseReduction {
+                luminance: Some(35.0),
+                color: Some(25.0),
+                detail: Some(50.0),
+            }),
+            moire: Some(crate::recipe::Moire { amount: Some(20.0) }),
+            exposure: Some(crate::recipe::Exposure {
+                exposure: 0.2,
+                contrast: 10.0,
+                brightness: 0.0,
+                saturation: 5.0,
+            }),
+            color_balance: Some(crate::recipe::ColorBalance {
+                shadows: crate::recipe::ColorBalanceZone::new(220.0, 20.0, 0.0, 0.0),
+                ..Default::default()
+            }),
+            protection: Some(crate::recipe::TonalityProtection::new(50.0, 60.0)),
+            ..Default::default()
+        };
+        recipe.set_vignette_full(Some(crate::recipe::VignetteFull {
+            amount: -35.0,
+            midpoint: 45.0,
+            roundness: 25.0,
+            feather: 55.0,
+            center_x: 5.0,
+            center_y: -5.0,
+        }));
+
+        let fmt = wgpu::TextureFormat::Rgba16Float;
+
+        // Frame 1: cold build populates Stage 1, Stage 2a, Stage 2b, Stage 2c, Stage 4c caches.
+        engine.prepare_view(fmt, (320, 256), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        // Frame 2: drag Stage 3 ColorBalance once to warm ping-pong pool slot.
+        recipe.color_balance.as_mut().unwrap().shadows.amount = 25.0;
+        engine.prepare_view(fmt, (320, 256), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        let pool_warm = engine.texture_pool_stats();
+        let cache_warm = engine.stage_cache_stats();
+        assert!(cache_warm.stage2c_core_hits >= 1, "Stage 3 drag must hit Core cache: {cache_warm:?}");
+        assert!(cache_warm.stage1_lens_hits >= 1, "Stage 3 drag must skip Stage 1 Lens: {cache_warm:?}");
+        assert!(cache_warm.stage2a_nr_moire_hits >= 1, "Stage 3 drag must skip Stage 2a NR/Moire: {cache_warm:?}");
+
+        // Frames 3..7: repeated Stage 3 (ColorBalance + TonalityProtection) drags must allocate ZERO new textures!
+        for step in 0..5 {
+            recipe.color_balance.as_mut().unwrap().shadows.amount = 30.0 + step as f64 * 4.0;
+            engine.prepare_view(fmt, (320, 256), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        }
+        let pool_after_s3 = engine.texture_pool_stats();
+        let cache_after_s3 = engine.stage_cache_stats();
+        assert_eq!(
+            pool_after_s3.allocations, pool_warm.allocations,
+            "steady-state Stage 3 drags must allocate 0 new textures: {pool_warm:?} -> {pool_after_s3:?}"
+        );
+        assert!(pool_after_s3.reuses > pool_warm.reuses, "texture pool must actively reuse intermediates");
+        assert_eq!(cache_after_s3.stage2c_core_hits, cache_warm.stage2c_core_hits + 5);
+
+        // Dragging Vignette (Finish stage) must hit Stage 4c pre-finish cache and allocate 0 new textures!
+        let before_vig = engine.stage_cache_stats();
+        for step in 0..4 {
+            recipe.set_vignette_full(Some(crate::recipe::VignetteFull {
+                amount: -40.0 - step as f64 * 5.0,
+                midpoint: 45.0,
+                roundness: 25.0,
+                feather: 55.0,
+                center_x: 5.0,
+                center_y: -5.0,
+            }));
+            engine.prepare_view(fmt, (320, 256), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        }
+        let after_vig = engine.stage_cache_stats();
+        let pool_after_vig = engine.texture_pool_stats();
+        assert_eq!(after_vig.stage4c_pre_finish_hits, before_vig.stage4c_pre_finish_hits + 4);
+        assert_eq!(pool_after_vig.allocations, pool_after_s3.allocations);
+
+        // Dragging Exposure must skip Stage 1 Lens + Stage 2a NR/Moire via Stage 2a cache
+        // (and allocate 0 new textures on steady-state Exposure drags)!
+        recipe.exposure.as_mut().unwrap().exposure = 0.3;
+        engine.prepare_view(fmt, (320, 256), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        let pool_before_exp = engine.texture_pool_stats();
+        let before_exp = engine.stage_cache_stats();
+        for step in 0..3 {
+            recipe.exposure.as_mut().unwrap().exposure = 0.45 + step as f64 * 0.15;
+            engine.prepare_view(fmt, (320, 256), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        }
+        let after_exp = engine.stage_cache_stats();
+        let pool_after_exp = engine.texture_pool_stats();
+        assert_eq!(after_exp.stage1_lens_hits, before_exp.stage1_lens_hits + 3);
+        assert_eq!(after_exp.stage2a_nr_moire_hits, before_exp.stage2a_nr_moire_hits + 3);
+        assert_eq!(
+            pool_after_exp.allocations, pool_before_exp.allocations,
+            "steady-state Exposure drags must allocate 0 new textures"
+        );
+
+        // Verify extended_cache output uses Rgba16Float (8 bytes/px, halving VRAM vs Rgba32Float).
+        let ext_fmt = engine.active.as_ref().unwrap().extended_cache.as_ref().unwrap().texture.format();
+        assert_eq!(ext_fmt, wgpu::TextureFormat::Rgba16Float);
     }
 }

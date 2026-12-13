@@ -67,9 +67,43 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resourc
 cp "$ROOT/build/target/release/mirume" "$APP/Contents/MacOS/mirume"
 cp "$ROOT/build/target/release/mirume-raw-worker" "$APP/Contents/MacOS/mirume-raw-worker"
 
+if [ -d "$ROOT/App/Mirume/Resources/FilmLuts" ]; then
+  rm -rf "$APP/Contents/Resources/FilmLuts"
+  cp -R "$ROOT/App/Mirume/Resources/FilmLuts" "$APP/Contents/Resources/FilmLuts"
+fi
+if [ -f "$ROOT/Sources/MirumeDevelop/Resources/LookMatch2Bv3.bin" ]; then
+  cp "$ROOT/Sources/MirumeDevelop/Resources/LookMatch2Bv3.bin" "$APP/Contents/Resources/LookMatch2Bv3.bin"
+fi
+if [ -f "$ROOT/App/Mirume/Resources/AppIcon.icns" ]; then
+  cp "$ROOT/App/Mirume/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+fi
+
 if [ "$RELEASE_CHANNEL" -eq 1 ] && [ -n "$SPARKLE_FW" ] && [ -d "$SPARKLE_FW" ]; then
   ditto "$SPARKLE_FW" "$APP/Contents/Frameworks/Sparkle.framework"
 fi
+
+ICON_KEY=""
+if [ -f "$APP/Contents/Resources/AppIcon.icns" ]; then
+  ICON_KEY='  <key>CFBundleIconFile</key><string>AppIcon</string>'
+fi
+
+DOC_TYPES='  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Mirume Project</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>LSHandlerRank</key><string>Owner</string>
+      <key>LSItemContentTypes</key><array><string>wtf.laux.mirume.project</string></array>
+      <key>CFBundleTypeExtensions</key><array><string>mirume</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Mirume Style</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Owner</string>
+      <key>LSItemContentTypes</key><array><string>wtf.laux.mirume.style</string></array>
+      <key>CFBundleTypeExtensions</key><array><string>mirumestyle</string></array>
+    </dict>
+  </array>'
 
 SPARKLE_KEYS=""
 if [ "$RELEASE_CHANNEL" -eq 1 ]; then
@@ -111,6 +145,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+$ICON_KEY
+$DOC_TYPES
 $SPARKLE_KEYS
 </dict>
 </plist>

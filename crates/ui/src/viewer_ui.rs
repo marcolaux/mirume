@@ -38,11 +38,19 @@ const FILMSTRIP_LEFT_MAX: f32 = 336.0;
 const FILMSTRIP_BOTTOM_MIN: f32 = 64.0;
 const FILMSTRIP_BOTTOM_MAX: f32 = 260.0;
 const EDGE_PEEK_ZONE: f32 = 16.0;
+const PEEK_DWELL_SECS: f64 = 0.18;
+const PEEK_GRACE_SECS: f64 = 0.18;
 
 const FLOATING_PILL_HEIGHT: f32 = 34.0;
 const FLOATING_PILL_BOTTOM_MARGIN: f32 = 14.0;
 const FOCUS_PILL_HEIGHT: f32 = 30.0;
-const CHROME_IDLE_SECS: f64 = 2.4;
+const CHROME_IDLE_SECS: f64 = 2.0;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FilmstripPeekTimer {
+    entered_at: Option<f64>,
+    left_at: Option<f64>,
+}
 
 fn cmd(id: CommandId) -> Action {
     Action::Command(id, Vec::new())
@@ -56,22 +64,10 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
 }
 
-/// High-contrast dark frosted-glass palette for floating viewer HUD capsules
-/// so icons and typography remain crisp in both macOS Dark and Light modes.
-fn hud_glass_palette(p: &Palette) -> Palette {
-    Palette {
-        dark: true,
-        text: Color32::from_rgb(0xf2, 0xf2, 0xf6),
-        secondary: Color32::from_rgb(0xb4, 0xb4, 0xbc),
-        tertiary: Color32::from_rgb(0x78, 0x78, 0x82),
-        hover: Color32::from_white_alpha(26),
-        hairline: Color32::from_white_alpha(28),
-        pill_bg: Color32::from_white_alpha(16),
-        pill_active: Color32::from_white_alpha(38),
-        pill_stroke: Color32::from_white_alpha(36),
-        slider_track: Color32::from_white_alpha(48),
-        ..*p
-    }
+/// Surround-adaptive Liquid Glass HUD palette: switches to crisp dark ink over
+/// `MidGrey` / `LightGrey` / `White` surrounds and luminous light ink over dark surrounds.
+fn hud_glass_palette(p: &Palette, surround_bg: SurroundBg) -> Palette {
+    widgets::glass_ink_palette(p, surround_bg.is_light())
 }
 
 // ============================================================================
@@ -292,7 +288,9 @@ fn paint_tab_pill(
 pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) -> Rect {
     let p = f.palette;
     let now = Instant::now();
-    let eligible = !st.focus_mode && !f.split_active && !f.items.is_empty();
+    // Filmstrip is eligible in single-pane Viewer AND in Focus Mode (as an Edge-Peek overlay).
+    let eligible = !f.split_active && !f.items.is_empty();
+    let effective_pinned = st.filmstrip_pinned && !st.focus_mode;
 
     let left_max = (rect.width() - 120.0).clamp(FILMSTRIP_LEFT_MIN, FILMSTRIP_LEFT_MAX);
     let left_w = st.filmstrip_left_width.clamp(FILMSTRIP_LEFT_MIN, left_max);
@@ -310,19 +308,35 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
 
     let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
     let popup_open = egui::Popup::is_any_open(ui.ctx());
+    let now_s = ui.ctx().input(|i| i.time);
+    let peek_timer_id = egui::Id::unique("filmstrip-edge-peek-timer");
+    let mut peek_timer = ui.ctx().data(|d| d.get_temp::<FilmstripPeekTimer>(peek_timer_id)).unwrap_or_default();
 
-    // Edge-peek hover detection when unpinned (Swift `FilmstripBar` parity).
+    // Edge-peek hover detection with 180 ms dwell (`PEEK_DWELL_SECS`) & 180 ms grace (`PEEK_GRACE_SECS`).
     if !eligible {
         st.filmstrip_peeked = false;
         st.filmstrip_resizing = false;
-    } else if st.filmstrip_pinned {
+        peek_timer = FilmstripPeekTimer::default();
+    } else if effective_pinned {
         st.filmstrip_peeked = false;
+        peek_timer = FilmstripPeekTimer::default();
     } else if st.filmstrip_resizing {
         st.filmstrip_peeked = true;
+        peek_timer.left_at = None;
     } else if st.filmstrip_peeked {
         let keep_open = popup_open || pointer_pos.is_some_and(|pos| full_fs_rect.expand(12.0).contains(pos));
-        if !keep_open {
-            st.filmstrip_peeked = false;
+        if keep_open {
+            peek_timer.left_at = None;
+        } else {
+            let left_since = *peek_timer.left_at.get_or_insert(now_s);
+            let elapsed = (now_s - left_since).max(0.0);
+            if elapsed >= PEEK_GRACE_SECS {
+                st.filmstrip_peeked = false;
+                peek_timer = FilmstripPeekTimer::default();
+            } else {
+                let rem_ms = ((PEEK_GRACE_SECS - elapsed) * 1000.0).ceil() as u64 + 16;
+                ui.ctx().request_repaint_after(Duration::from_millis(rem_ms));
+            }
         }
     } else {
         let peek_zone = match st.filmstrip_edge {
@@ -336,16 +350,34 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
             ),
         };
         if pointer_pos.is_some_and(|pos| peek_zone.contains(pos)) {
-            st.filmstrip_peeked = true;
+            if st.viewer_last_pointer.is_none() {
+                // Immediate activation if pointer spawned inside the peek zone on frame 0.
+                st.filmstrip_peeked = true;
+                peek_timer = FilmstripPeekTimer::default();
+            } else {
+                let entered = *peek_timer.entered_at.get_or_insert(now_s);
+                let elapsed = (now_s - entered).max(0.0);
+                if elapsed >= PEEK_DWELL_SECS {
+                    st.filmstrip_peeked = true;
+                    peek_timer.entered_at = None;
+                    peek_timer.left_at = None;
+                } else {
+                    let rem_ms = ((PEEK_DWELL_SECS - elapsed) * 1000.0).ceil() as u64 + 16;
+                    ui.ctx().request_repaint_after(Duration::from_millis(rem_ms));
+                }
+            }
+        } else {
+            peek_timer.entered_at = None;
         }
     }
+    ui.ctx().data_mut(|d| d.insert_temp(peek_timer_id, peek_timer));
 
-    let show_target = eligible && (st.filmstrip_pinned || st.filmstrip_peeked);
+    let show_target = eligible && (effective_pinned || st.filmstrip_peeked);
     let slide_t = ui.ctx().animate_bool_with_time(egui::Id::unique("filmstrip-slide"), show_target, 0.18);
 
     // Pinned docks beside/below the photo; Edge-Peek slides OVER the photo with ZERO resizing!
-    let is_overlay = !st.filmstrip_pinned;
-    let photo_rect = if eligible && st.filmstrip_pinned && slide_t > 0.001 {
+    let is_overlay = !effective_pinned;
+    let photo_rect = if eligible && effective_pinned && slide_t > 0.001 {
         match st.filmstrip_edge {
             FilmstripEdge::Left => {
                 let inset = (left_w * slide_t).round();
@@ -421,9 +453,14 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
         overlay_blocked |= paint_compare_overlay(ui, photo_rect, st, p, f, out);
     }
 
+    // 2b. 120 Hz On-Canvas Tools & Overlays (`overlays.rs`).
+    if photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
+        overlay_blocked |= crate::overlays::show_canvas_overlays(ui, photo_rect, st, f, out);
+    }
+
     // 3. Auto-hiding floating Top StatusStrip & Back-to-Grid button.
     let left_fs_docked =
-        eligible && st.filmstrip_pinned && st.filmstrip_edge == FilmstripEdge::Left && slide_t > 0.5;
+        eligible && effective_pinned && st.filmstrip_edge == FilmstripEdge::Left && slide_t > 0.5;
     if !st.focus_mode && chrome_alpha > 0.01 && photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
         overlay_blocked |=
             paint_floating_top_chrome(ui, photo_rect, st, left_fs_docked, chrome_alpha, p, f, out);
@@ -1066,14 +1103,24 @@ fn paint_horizontal_gradient(painter: &egui::Painter, rect: Rect, left_color: Co
 
 // ---- Serene Floating Bottom Pill & Focus Pill ------------------------------
 
-fn paint_floating_capsule_shell(painter: &egui::Painter, rect: Rect, radius: CornerRadius) {
-    let shadow_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x - 1.0, rect.min.y + 2.0),
-        Pos2::new(rect.max.x + 1.0, rect.max.y + 4.0),
+fn paint_floating_capsule_shell(
+    ui: &Ui,
+    rect: Rect,
+    is_light_surround: bool,
+    opacity: f32,
+    interactive_press: f32,
+    out: &mut Output,
+) {
+    widgets::paint_glass_pill_shell(
+        ui.painter(),
+        out,
+        rect,
+        ui.ctx().pixels_per_point(),
+        is_light_surround,
+        interactive_press,
+        0.0,
+        opacity,
     );
-    painter.rect_filled(shadow_rect, radius, Color32::from_black_alpha(72));
-    painter.rect_filled(rect, radius, Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, 206));
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, Color32::from_white_alpha(38)), StrokeKind::Inside);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1091,7 +1138,8 @@ fn paint_floating_focus_pill(
         return false;
     }
 
-    let glass_p = hud_glass_palette(p);
+    let is_light = f.surround_bg.is_light();
+    let glass_p = hud_glass_palette(p, f.surround_bg);
     let name = f
         .selected_item
         .and_then(|it| it.path.file_name())
@@ -1171,7 +1219,7 @@ fn paint_floating_focus_pill(
             blocked = true;
         }
 
-        paint_floating_capsule_shell(ui.painter(), pill_rect, CornerRadius::same(15));
+        paint_floating_capsule_shell(ui, pill_rect, is_light, chrome_alpha, 0.0, out);
 
         let inner = pill_rect.shrink2(Vec2::new(11.0, 2.0));
         ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
@@ -1249,7 +1297,8 @@ fn paint_floating_bottom_pill(
         return false;
     }
 
-    let glass_p = hud_glass_palette(p);
+    let is_light = f.surround_bg.is_light();
+    let glass_p = hud_glass_palette(p, f.surround_bg);
     let is_video = f.video_playing.is_some();
     let has_edit = f.selected_item.is_some_and(|it| it.has_edit)
         || f.recipe.is_some_and(|r| !r.is_visually_neutral());
@@ -1268,10 +1317,29 @@ fn paint_floating_bottom_pill(
         + 14.0)
         .max(40.0);
 
+    let show_video_step_shuttle = is_video && max_pill_w >= 460.0;
+    let shuttle_rate = st.extra.video_shuttle_rate;
+    let shuttle_label = if shuttle_rate.abs() < 0.05 {
+        "1×".to_owned()
+    } else {
+        format!("{shuttle_rate:.0}×")
+    };
+    let shuttle_w = if show_video_step_shuttle {
+        (ui
+            .painter()
+            .layout_no_wrap(shuttle_label.clone(), FontId::new(10.5, semibold()), glass_p.text)
+            .size()
+            .x
+            + 12.0)
+            .max(28.0)
+    } else {
+        0.0
+    };
+
     let show_scrub = is_video
         && f.video_time.is_some_and(|(_, dur)| dur > 0.05)
-        && max_pill_w >= 430.0;
-    let scrub_w = if show_scrub { (max_pill_w * 0.20).clamp(72.0, 144.0) } else { 0.0 };
+        && max_pill_w >= 520.0;
+    let scrub_w = if show_scrub { (max_pill_w * 0.16).clamp(64.0, 128.0) } else { 0.0 };
     let timecode_str = if show_scrub {
         f.video_time.map(|(pos, dur)| format!("{} / {}", format_mm_ss(pos), format_mm_ss(dur)))
     } else {
@@ -1283,7 +1351,7 @@ fn paint_floating_bottom_pill(
             .size()
             .x
     });
-    let show_volume_slider = is_video && max_pill_w >= 560.0;
+    let show_volume_slider = is_video && max_pill_w >= 680.0;
     let log_text = match f.log_label {
         Some(lbl) => format!("LOG · {lbl}"),
         None => "LOG".to_owned(),
@@ -1298,8 +1366,10 @@ fn paint_floating_bottom_pill(
         0.0
     };
 
-    let show_compare = (has_edit || f.compare != CompareChoice::Off) && max_pill_w >= 340.0;
+    let show_compare = (has_edit || f.compare != CompareChoice::Off) && max_pill_w >= 420.0;
     let compare_w = if show_compare { measure_compare_pill_width(ui, &glass_p, f) } else { 0.0 };
+    let show_diag = !is_video && max_pill_w >= 360.0;
+    let diag_w = if show_diag { 24.0 + 4.0 + 24.0 + 4.0 + 44.0 } else { 0.0 };
 
     let gap = 6.0;
     let mut content_w = 0.0f32;
@@ -1313,7 +1383,14 @@ fn paint_floating_bottom_pill(
     };
 
     if is_video {
+        if show_video_step_shuttle {
+            add_item(22.0); // `<` prev frame
+        }
         add_item(28.0); // play/pause
+        if show_video_step_shuttle {
+            add_item(22.0); // `>` next frame
+            add_item(shuttle_w); // J/K/L shuttle speed pill
+        }
         if show_scrub {
             add_item(scrub_w);
             add_item(timecode_w);
@@ -1327,6 +1404,10 @@ fn paint_floating_bottom_pill(
     }
     if show_compare {
         add_item(compare_w);
+        add_item(5.0); // hairline
+    }
+    if show_diag {
+        add_item(diag_w);
         add_item(5.0); // hairline
     }
     add_item(26.0); // surround bg swatch
@@ -1355,19 +1436,45 @@ fn paint_floating_bottom_pill(
             blocked = true;
         }
 
-        paint_floating_capsule_shell(ui.painter(), pill_rect, CornerRadius::same(17));
+        paint_floating_capsule_shell(ui, pill_rect, is_light, chrome_alpha, 0.0, out);
 
         let inner = pill_rect.shrink2(Vec2::new(11.0, 2.0));
         ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
-            // Video transport (ONLY when video).
+            // Video transport (ONLY when video): `<`, Play/Pause, `>`, J/K/L Shuttle, Scrub, Volume, LOG.
             if let Some(playing) = f.video_playing {
+                if show_video_step_shuttle
+                    && paint_glass_micro_pill(ui, &glass_p, "<", false)
+                        .on_hover_text("Previous frame (,)")
+                        .clicked()
+                {
+                    out.actions.push(Action::VideoStepFrames(-1));
+                }
+
                 let play_icon = if playing { Icon::Pause } else { Icon::Play };
                 if widgets::chrome_icon_button(ui, &glass_p, play_icon, playing, &f.tr.t("cmd-video-toggle-play"))
                     .clicked()
                 {
                     out.actions.push(Action::VideoTogglePlay);
+                }
+
+                if show_video_step_shuttle {
+                    if paint_glass_micro_pill(ui, &glass_p, ">", false)
+                        .on_hover_text("Next frame (.)")
+                        .clicked()
+                    {
+                        out.actions.push(Action::VideoStepFrames(1));
+                    }
+                    let shuttle_active = (shuttle_rate - 1.0).abs() > 0.05 && shuttle_rate.abs() > 0.05;
+                    if paint_glass_micro_pill(ui, &glass_p, &shuttle_label, shuttle_active)
+                        .on_hover_text("Shuttle speed (J / K / L, -8×..+8×)")
+                        .clicked()
+                    {
+                        let next_rate = next_shuttle_forward(shuttle_rate);
+                        st.extra.video_shuttle_rate = next_rate;
+                        out.actions.push(Action::VideoShuttle(next_rate));
+                    }
                 }
 
                 if show_scrub
@@ -1411,9 +1518,41 @@ fn paint_floating_bottom_pill(
                 paint_vertical_hairline(ui, &glass_p, 14.0);
             }
 
-            // Compare pill (`Off | Before | Split`) ONLY when edited or active.
+            // Compare pill (`Off | Side | Wipe | Before`) ONLY when edited or active.
             if show_compare {
                 paint_compare_pill(ui, &glass_p, f, out);
+                paint_vertical_hairline(ui, &glass_p, 14.0);
+            }
+
+            // Diagnostics quick toggles (`P` Focus Peaking, `W` Clipping, `Loupe`).
+            if show_diag {
+                let mut next_diag = st.diagnostics;
+                let mut diag_changed = false;
+                if paint_glass_micro_pill(ui, &glass_p, "P", st.diagnostics.focus_peaking)
+                    .on_hover_text("Focus Peaking (P)")
+                    .clicked()
+                {
+                    next_diag.focus_peaking = !next_diag.focus_peaking;
+                    diag_changed = true;
+                }
+                if paint_glass_micro_pill(ui, &glass_p, "W", st.diagnostics.clipping_warnings)
+                    .on_hover_text("Shadow & Highlight Clipping (W)")
+                    .clicked()
+                {
+                    next_diag.clipping_warnings = !next_diag.clipping_warnings;
+                    diag_changed = true;
+                }
+                if paint_glass_micro_pill(ui, &glass_p, "Loupe", st.diagnostics.loupe_100)
+                    .on_hover_text("100% Inspection Loupe")
+                    .clicked()
+                {
+                    next_diag.loupe_100 = !next_diag.loupe_100;
+                    diag_changed = true;
+                }
+                if diag_changed {
+                    st.diagnostics = next_diag;
+                    out.actions.push(Action::SetDiagnostics(next_diag));
+                }
                 paint_vertical_hairline(ui, &glass_p, 14.0);
             }
 
@@ -1564,56 +1703,84 @@ fn paint_video_scrub_bar(ui: &mut Ui, p: &Palette, pos_s: f64, dur_s: f64, width
     seek
 }
 
+fn next_shuttle_forward(cur: f32) -> f32 {
+    if !(1.0..8.0).contains(&cur) {
+        1.0
+    } else if cur < 2.0 {
+        2.0
+    } else if cur < 4.0 {
+        4.0
+    } else {
+        8.0
+    }
+}
+
+fn next_shuttle_reverse(cur: f32) -> f32 {
+    if cur >= 0.0 {
+        -1.0
+    } else if cur > -2.0 {
+        -2.0
+    } else if cur > -4.0 {
+        -4.0
+    } else {
+        -8.0
+    }
+}
+
 fn measure_compare_pill_width(ui: &Ui, p: &Palette, f: &Frame<'_>) -> f32 {
     let labels = [
         (matches!(f.compare, CompareChoice::Off), f.tr.t("viewer-compare-off")),
+        (matches!(f.compare, CompareChoice::SideBySide), "Side".to_owned()),
+        (matches!(f.compare, CompareChoice::Split(_)), "Wipe".to_owned()),
         (matches!(f.compare, CompareChoice::Before), f.tr.t("viewer-before")),
-        (matches!(f.compare, CompareChoice::Split(_)), f.tr.t("viewer-split")),
     ];
     let mut sum = 0.0f32;
     for (active, lbl) in labels {
         let font = if active { FontId::new(11.0, semibold()) } else { FontId::new(11.0, FontFamily::Proportional) };
-        sum += ui.painter().layout_no_wrap(lbl, font, p.text).size().x + 14.0;
+        sum += ui.painter().layout_no_wrap(lbl, font, p.text).size().x + 12.0;
     }
-    4.0 + sum + 4.0
+    4.0 + sum + 6.0
 }
 
 fn paint_compare_pill(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CmpSeg {
         Off,
+        SideBySide,
+        Wipe,
         Before,
-        Split,
     }
 
     let current = match f.compare {
         CompareChoice::Off => CmpSeg::Off,
+        CompareChoice::SideBySide => CmpSeg::SideBySide,
+        CompareChoice::Split(_) => CmpSeg::Wipe,
         CompareChoice::Before => CmpSeg::Before,
-        CompareChoice::Split(_) | CompareChoice::SideBySide => CmpSeg::Split,
     };
 
     let labels = [
         (CmpSeg::Off, f.tr.t("viewer-compare-off")),
+        (CmpSeg::SideBySide, "Side".to_owned()),
+        (CmpSeg::Wipe, "Wipe".to_owned()),
         (CmpSeg::Before, f.tr.t("viewer-before")),
-        (CmpSeg::Split, f.tr.t("viewer-split")),
     ];
 
     let outer_pad = 2.0;
     let seg_h = 18.0;
     let total_h = seg_h + outer_pad * 2.0;
-    let mut widths = [0.0f32; 3];
-    let mut galleys = Vec::with_capacity(3);
+    let mut widths = [0.0f32; 4];
+    let mut galleys = Vec::with_capacity(4);
 
     for (i, (seg, lbl)) in labels.iter().enumerate() {
         let active = *seg == current;
         let font = if active { FontId::new(11.0, semibold()) } else { FontId::new(11.0, FontFamily::Proportional) };
         let col = if active { p.text } else { p.secondary };
         let g = ui.painter().layout_no_wrap(lbl.clone(), font, col);
-        widths[i] = g.size().x + 14.0;
+        widths[i] = g.size().x + 12.0;
         galleys.push(g);
     }
 
-    let total_w = outer_pad * 2.0 + widths.iter().sum::<f32>() + 4.0;
+    let total_w = outer_pad * 2.0 + widths.iter().sum::<f32>() + 6.0;
     let (outer_rect, outer_resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
     let outer_r = CornerRadius::same(11);
 
@@ -1631,8 +1798,9 @@ fn paint_compare_pill(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output)
         if resp.clicked() && !active {
             let next = match seg {
                 CmpSeg::Off => CompareChoice::Off,
+                CmpSeg::SideBySide => CompareChoice::SideBySide,
+                CmpSeg::Wipe => CompareChoice::Split(0.5),
                 CmpSeg::Before => CompareChoice::Before,
-                CmpSeg::Split => CompareChoice::Split(0.5),
             };
             out.actions.push(Action::SetCompare(next));
         }
@@ -1804,11 +1972,17 @@ fn paint_compare_overlay(
         painter.add(Shape::line(left_arrow, arrow_stroke));
         painter.add(Shape::line(right_arrow, arrow_stroke));
 
-        paint_dark_glass_pill(&painter, Pos2::new(photo.min.x + 12.0, compare_pill_y), Align2::LEFT_TOP, &f.tr.t("viewer-before"));
-        paint_dark_glass_pill(&painter, Pos2::new(photo.max.x - 12.0, compare_pill_y), Align2::RIGHT_TOP, &f.tr.t("viewer-after"));
+        paint_compare_glass_badge(ui, &painter, Pos2::new(photo.min.x + 12.0, compare_pill_y), Align2::LEFT_TOP, &f.tr.t("viewer-before"), f.surround_bg, out);
+        paint_compare_glass_badge(ui, &painter, Pos2::new(photo.max.x - 12.0, compare_pill_y), Align2::RIGHT_TOP, &f.tr.t("viewer-after"), f.surround_bg, out);
+    } else if f.compare == CompareChoice::SideBySide {
+        let painter = ui.painter().with_clip_rect(photo);
+        let mid_x = photo.center().x;
+        painter.vline(mid_x, photo.y_range(), Stroke::new(1.0, Color32::from_white_alpha(120)));
+        paint_compare_glass_badge(ui, &painter, Pos2::new(photo.min.x + 12.0, compare_pill_y), Align2::LEFT_TOP, &f.tr.t("viewer-before"), f.surround_bg, out);
+        paint_compare_glass_badge(ui, &painter, Pos2::new(photo.max.x - 12.0, compare_pill_y), Align2::RIGHT_TOP, &f.tr.t("viewer-after"), f.surround_bg, out);
     } else if f.compare == CompareChoice::Before {
         let painter = ui.painter().with_clip_rect(photo);
-        paint_dark_glass_pill(&painter, Pos2::new(photo.min.x + 12.0, compare_pill_y), Align2::LEFT_TOP, &f.tr.t("viewer-before"));
+        paint_compare_glass_badge(ui, &painter, Pos2::new(photo.min.x + 12.0, compare_pill_y), Align2::LEFT_TOP, &f.tr.t("viewer-before"), f.surround_bg, out);
     }
 
     blocked
@@ -1868,11 +2042,12 @@ fn paint_floating_top_chrome(
     out: &mut Output,
 ) -> bool {
     let mut blocked = false;
-    let glass_p = hud_glass_palette(p);
+    let is_light = f.surround_bg.is_light();
+    let glass_p = hud_glass_palette(p, f.surround_bg);
     let center_y = photo.min.y + 18.0;
     let touches_top = f.tabs.len() <= 1 && !f.split_active;
 
-    // Back-to-grid button (`←`) on top-left (clearing floating corner buttons if needed).
+    // Back-to-grid button (`←`) on top-left (single-button GlassPill with `interactive_press`!).
     let back_left = if touches_top && !st.sidebar && !left_fs_docked {
         photo.min.x + f.leading_inset.max(10.0) + 68.0
     } else {
@@ -1898,21 +2073,13 @@ fn paint_floating_top_chrome(
                 out.actions.push(Action::ViewerClose);
             }
             let hover_t = ui.ctx().animate_bool_with_time(back_resp.id.with("back-hov"), back_resp.hovered(), 0.12);
+            let press_t = ui
+                .ctx()
+                .animate_bool_with_time(back_resp.id.with("back-press"), back_resp.is_pointer_button_down_on(), 0.08);
+            paint_floating_capsule_shell(ui, back_rect, is_light, chrome_alpha, press_t, out);
             let painter = ui.painter();
-            let glass_fill = lerp_color(
-                Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, 188),
-                Color32::from_rgba_unmultiplied(0x28, 0x28, 0x2f, 218),
-                hover_t,
-            );
-            painter.rect_filled(back_rect, CornerRadius::same(12), glass_fill);
-            painter.rect_stroke(
-                back_rect,
-                CornerRadius::same(12),
-                Stroke::new(1.0, Color32::from_white_alpha((38.0 + 22.0 * hover_t) as u8)),
-                StrokeKind::Inside,
-            );
             let c = back_rect.center();
-            let fg = lerp_color(Color32::from_rgb(0xd8, 0xd8, 0xe0), Color32::WHITE, hover_t);
+            let fg = lerp_color(glass_p.secondary, glass_p.text, hover_t);
             let sw = Stroke::new(1.5, fg);
             painter.line_segment([Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 5.0, c.y)], sw);
             painter.add(Shape::line(
@@ -1926,7 +2093,7 @@ fn paint_floating_top_chrome(
         });
     }
 
-    // Centered floating StatusStrip capsule (`filename · 5-star quick bar · video LOG badge · i / N`).
+    // Centered floating StatusStrip capsule (`filename · color dot · 5-star quick bar · RAW+JPG ↓ · LOG · i / N`).
     let Some(item) = f.selected_item else {
         return blocked;
     };
@@ -1939,36 +2106,45 @@ fn paint_floating_top_chrome(
 
     let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let is_video = f.video_playing.is_some();
+    let label_rgb = item.label.as_deref().and_then(color_label_rgb);
+    let is_raw_jpg_pair = st.extra.raw_jpg_paired_keys.contains(&item.key);
     let counter_str = f.selected_index.map(|i| format!("{} / {}", i + 1, f.total_items));
 
     let show_name = avail_w >= 250.0 && !name.is_empty();
     let show_stars = avail_w >= 180.0;
     let name_max_w = if show_name {
-        (avail_w - 200.0).clamp(72.0, 210.0)
+        (avail_w - 220.0).clamp(64.0, 200.0)
     } else {
         0.0
     };
     let name_w = if show_name {
-        let g = ui.painter().layout_no_wrap(name.clone(), FontId::new(12.0, semibold()), Color32::WHITE);
+        let g = ui.painter().layout_no_wrap(name.clone(), FontId::new(12.0, semibold()), glass_p.text);
         g.size().x.min(name_max_w) + 6.0
     } else {
         0.0
     };
+    let dot_w = if label_rgb.is_some() { 14.0 } else { 0.0 };
     let stars_w = if show_stars { 5.0 * 14.0 + 4.0 * 2.0 + 6.0 } else { 0.0 };
+    let raw_jpg_label = if st.extra.showing_jpeg_companion { "JPG ↓" } else { "RAW+JPG ↓" };
+    let raw_jpg_w = if is_raw_jpg_pair {
+        ui.painter().layout_no_wrap(raw_jpg_label.to_owned(), FontId::new(10.5, semibold()), glass_p.text).size().x + 18.0
+    } else {
+        0.0
+    };
     let log_w = if is_video {
         let txt = match f.log_label {
             Some(l) => format!("LOG · {l}"),
             None => "LOG".to_owned(),
         };
-        ui.painter().layout_no_wrap(txt, FontId::new(10.5, semibold()), Color32::WHITE).size().x + 18.0
+        ui.painter().layout_no_wrap(txt, FontId::new(10.5, semibold()), glass_p.text).size().x + 18.0
     } else {
         0.0
     };
     let counter_w = counter_str.as_deref().map_or(0.0, |c| {
-        ui.painter().layout_no_wrap(c.to_owned(), FontId::new(11.0, FontFamily::Monospace), Color32::WHITE).size().x + 8.0
+        ui.painter().layout_no_wrap(c.to_owned(), FontId::new(11.0, FontFamily::Monospace), glass_p.secondary).size().x + 8.0
     });
 
-    let pill_w = (22.0 + name_w + stars_w + log_w + counter_w).min(avail_w);
+    let pill_w = (22.0 + name_w + dot_w + stars_w + raw_jpg_w + log_w + counter_w).min(avail_w);
     let pill_h = 26.0;
     let ideal_left = (photo.center().x - pill_w * 0.5).clamp(left_bound, (right_bound - pill_w).max(left_bound));
     let pill_rect = Rect::from_min_size(Pos2::new(ideal_left, center_y - pill_h * 0.5), Vec2::new(pill_w, pill_h));
@@ -1987,7 +2163,7 @@ fn paint_floating_top_chrome(
             blocked = true;
         }
 
-        paint_floating_capsule_shell(ui.painter(), pill_rect, CornerRadius::same(13));
+        paint_floating_capsule_shell(ui, pill_rect, is_light, chrome_alpha, 0.0, out);
 
         let inner = pill_rect.shrink2(Vec2::new(10.0, 2.0));
         ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
@@ -2003,11 +2179,25 @@ fn paint_floating_top_chrome(
                 );
             }
 
+            if let Some(rgb) = label_rgb {
+                let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 4.2, rgb);
+                ui.painter().circle_stroke(dr.center(), 4.2, Stroke::new(0.8, glass_p.pill_stroke));
+            }
+
             if show_stars {
                 let cur_rating = item.rating.unwrap_or(0);
                 if let Some(next_rating) = widgets::star_rating_bar(ui, &glass_p, cur_rating, 12.5) {
                     out.actions.push(Action::SetRating(next_rating));
                 }
+            }
+
+            if is_raw_jpg_pair
+                && paint_glass_micro_pill(ui, &glass_p, raw_jpg_label, st.extra.showing_jpeg_companion)
+                    .on_hover_text("Toggle RAW / paired JPEG companion")
+                    .clicked()
+            {
+                out.actions.push(Action::ToggleRawJpegCompanion);
             }
 
             if is_video {
@@ -2038,7 +2228,7 @@ fn paint_floating_top_chrome(
 
 fn paint_glass_micro_pill(ui: &mut Ui, p: &Palette, text: &str, active: bool) -> Response {
     let font = FontId::new(10.5, semibold());
-    let fg = if active { p.accent } else { Color32::from_rgb(0xd8, 0xd8, 0xde) };
+    let fg = if active { p.accent } else { p.secondary };
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
     let size = Vec2::new(galley.size().x + 12.0, 18.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -2046,36 +2236,57 @@ fn paint_glass_micro_pill(ui: &mut Ui, p: &Palette, text: &str, active: bool) ->
         let hover_t = ui.ctx().animate_bool_with_time(resp.id.with("mpill-hov"), resp.hovered(), 0.11);
         let radius = CornerRadius::same(9);
         let fill = if active {
-            p.accent.gamma_multiply(0.26 + 0.08 * hover_t)
+            p.accent.gamma_multiply(if p.dark { 0.26 + 0.08 * hover_t } else { 0.18 + 0.08 * hover_t })
         } else {
-            lerp_color(Color32::from_white_alpha(16), Color32::from_white_alpha(30), hover_t)
+            lerp_color(p.pill_bg, p.hover, hover_t)
         };
         ui.painter().rect_filled(rect, radius, fill);
         if active {
             ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.accent.gamma_multiply(0.55)), StrokeKind::Inside);
         }
-        let draw_fg = if active { p.accent } else { lerp_color(fg, Color32::WHITE, hover_t) };
+        let draw_fg = if active { p.accent } else { lerp_color(p.secondary, p.text, hover_t) };
         let pos = Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(pos, galley, draw_fg);
     }
     resp
 }
 
-fn paint_dark_glass_pill(painter: &egui::Painter, anchor: Pos2, align: Align2, text: &str) {
+fn paint_compare_glass_badge(
+    ui: &Ui,
+    painter: &egui::Painter,
+    anchor: Pos2,
+    align: Align2,
+    text: &str,
+    surround_bg: SurroundBg,
+    out: &mut Output,
+) {
+    let is_light = surround_bg.is_light();
+    let fg = if is_light { Color32::from_rgb(0x16, 0x16, 0x1a) } else { Color32::WHITE };
     let font = FontId::new(11.5, semibold());
-    let galley = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    let galley = painter.layout_no_wrap(text.to_owned(), font, fg);
     let size = Vec2::new(galley.size().x + 18.0, 22.0);
     let rect = align.anchor_size(anchor, size);
     let radius = CornerRadius::same(11);
-    painter.rect_filled(rect, radius, Color32::from_rgba_unmultiplied(0x14, 0x14, 0x17, 188));
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, Color32::from_white_alpha(44)), StrokeKind::Inside);
+    widgets::emit_glass_pill(out, rect, ui.ctx().pixels_per_point(), is_light, 0.0, 0.0, 1.0);
+    let fill = if is_light {
+        Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, 200)
+    } else {
+        Color32::from_rgba_unmultiplied(0x14, 0x14, 0x17, 188)
+    };
+    let stroke = if is_light {
+        Stroke::new(1.0, Color32::from_black_alpha(32))
+    } else {
+        Stroke::new(1.0, Color32::from_white_alpha(44))
+    };
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
     let pos = Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
-    painter.galley(pos, galley, Color32::WHITE);
+    painter.galley(pos, galley, fg);
 }
 
 // ---- Viewer Keyboard Shortcuts ----------------------------------------------
 
-fn handle_viewer_shortcuts(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &mut Output) {
+fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     if ui.ctx().egui_wants_keyboard_input()
         || st.export_sheet.open
         || st.paste_sheet.open
@@ -2096,9 +2307,24 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &mut 
             return;
         }
 
-        // Esc -> close viewer.
+        // Esc -> exit active canvas tool first, or close viewer.
         if input.consume_key(Modifiers::NONE, Key::Escape) {
-            out.actions.push(Action::ViewerClose);
+            if st.overlay_tool != crate::state::OverlayTool::None {
+                st.overlay_tool = crate::state::OverlayTool::None;
+                out.actions.push(Action::SetOverlayTool(crate::state::OverlayTool::None));
+            } else {
+                out.actions.push(Action::ViewerClose);
+            }
+        }
+
+        // Diagnostics shortcuts: `P` Focus Peaking, `W` Clipping Warnings.
+        if input.consume_key(Modifiers::NONE, Key::P) {
+            st.diagnostics.focus_peaking = !st.diagnostics.focus_peaking;
+            out.actions.push(Action::SetDiagnostics(st.diagnostics));
+        }
+        if input.consume_key(Modifiers::NONE, Key::W) {
+            st.diagnostics.clipping_warnings = !st.diagnostics.clipping_warnings;
+            out.actions.push(Action::SetDiagnostics(st.diagnostics));
         }
 
         // Space -> toggle play/pause for video, or next photo for stills.
@@ -2162,27 +2388,36 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &mut 
             out.actions.push(Action::ToggleBin);
         }
 
-        // Video shuttle & step: J (-5s), K (play/pause), L (+5s), M (mute), `,`/`.` (-1s/+1s).
+        // Video J/K/L shuttle (`-8×..+8×`) & `,`/`.` single-frame step; M mute on video / Red Mask on stills.
         if is_video {
             if input.consume_key(Modifiers::NONE, Key::J) {
-                out.actions.push(Action::VideoStepSecs(-5.0));
+                let next = next_shuttle_reverse(st.extra.video_shuttle_rate);
+                st.extra.video_shuttle_rate = next;
+                out.actions.push(Action::VideoShuttle(next));
             }
             if input.consume_key(Modifiers::NONE, Key::K) {
+                st.extra.video_shuttle_rate = 0.0;
+                out.actions.push(Action::VideoShuttle(0.0));
                 out.actions.push(Action::VideoTogglePlay);
             }
             if input.consume_key(Modifiers::NONE, Key::L) {
-                out.actions.push(Action::VideoStepSecs(5.0));
+                let next = next_shuttle_forward(st.extra.video_shuttle_rate);
+                st.extra.video_shuttle_rate = next;
+                out.actions.push(Action::VideoShuttle(next));
             }
             if input.consume_key(Modifiers::NONE, Key::M) {
                 out.actions.push(Action::VideoToggleMute);
             }
             if input.consume_key(Modifiers::NONE, Key::Comma) {
-                out.actions.push(Action::VideoStepSecs(-1.0));
+                out.actions.push(Action::VideoStepFrames(-1));
             }
             if input.consume_key(Modifiers::NONE, Key::Period) {
-                out.actions.push(Action::VideoStepSecs(1.0));
+                out.actions.push(Action::VideoStepFrames(1));
             }
         } else {
+            if input.consume_key(Modifiers::NONE, Key::M) {
+                st.show_mask_overlay = !st.show_mask_overlay;
+            }
             // `,` / `.` step previous / next photo in stills.
             if input.consume_key(Modifiers::NONE, Key::Comma) {
                 out.actions.push(cmd(catalog::SELECT_PREVIOUS));

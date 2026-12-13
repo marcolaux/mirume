@@ -1,6 +1,9 @@
-//! Authentic macOS Mirume Grid Header Bar, Scope Chip Row, Left-Edge Date
-//! Timeline Scrubber, Swift `AssetCell`-style Tile Overlays, Contextual Empty
-//! States, and Grid Input / Context Menu.
+//! Authentic macOS Mirume Grid Header Bar (6-tier responsive `GridToolbarLayout`),
+//! Edge-to-Edge Liquid Glass Chrome, Stacked Animated Sub-Bars (`ScopeChipRow`,
+//! `ForeignSettingsNotice`, `TeamClaimBar`), Floating 5 pt Squircle
+//! `DateTimelineScroller`, 120 Hz Rubber-Band Marquee Selection, Internal Drag
+//! & Drop, Swift `AssetCell` Overlays (`RAW+JPG`, Virtual-Copy Rails, `\`
+//! Original badge), Contextual Empty States, and Grid Input / Context Menu.
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Popup, PopupCloseBehavior, Pos2, Rect,
@@ -12,13 +15,15 @@ use mirume_session::Item as SessionItem;
 use crate::i18n::Language;
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, Frame, GridKey, KindFilter, Output, RatingFilter, SidebarScope, SortMode, WindowUi,
+    Action, CopyRailRole, Frame, GridFilter, GridKey, KindFilter, Output, RatingFilter, SidebarScope, SortMode,
+    WindowUi,
 };
-use crate::theme::{Palette, color_label_rgb, semibold};
+use crate::theme::{self, ChromeTiming, Palette, color_label_rgb, semibold};
 use crate::widgets;
 
 pub const GRID_HEADER_HEIGHT: f32 = 34.0;
 const SCOPE_CHIP_HEIGHT: f32 = 26.0;
+const NOTICE_BAR_HEIGHT: f32 = 28.0;
 pub const SCRUBBER_WIDTH: f32 = 52.0;
 
 const COLOR_LABEL_KEYS: [&str; 6] = ["red", "orange", "yellow", "green", "blue", "purple"];
@@ -30,9 +35,125 @@ struct NewAlbumSelectionModal {
     just_opened: bool,
 }
 
-/// Returns the width reserved on the LEFT edge of the grid for the Swift-style
-/// `DateTimelineScroller` (`52 pt`), or `0.0` when hidden (non-date sort, fewer
-/// than 2 day bands, or narrow pane).
+#[derive(Clone, Copy, Debug, Default)]
+struct ActiveTileDrag {
+    started_on_tile: bool,
+    drag_out_emitted: bool,
+}
+
+// ============================================================================
+// 1. 6-Tier Responsive GridToolbarLayout (Swift GridToolbarLayout.swift parity)
+// ============================================================================
+
+/// Exact 6-tier responsive breakpoints for `GridHeaderBar`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GridToolbarTier {
+    /// `>= 760 pt`: full inline controls + item count.
+    FullWithCount,
+    /// `>= 650 pt`: full inline controls without item count.
+    Full,
+    /// `>= 500 pt`: search collapses to popover button; tile-size slider stays inline.
+    CompactSearch,
+    /// `>= 390 pt`: both tile-size slider and search collapse to popovers.
+    CompactSizeAndSearch,
+    /// `>= 290 pt`: Rating/Kind/Color/Tags collapse into one Filter popover.
+    CollapsedFilters,
+    /// `< 290 pt`: compact Filter & View popover + Search icon (safe down to 280 pt).
+    Minimal,
+}
+
+/// Pure responsive layout descriptor for `GridHeaderBar`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridToolbarLayout {
+    pub tier: GridToolbarTier,
+    pub shows_item_count: bool,
+    pub shows_inline_search: bool,
+    pub shows_inline_thumbnail_size: bool,
+    pub shows_separate_filter_menus: bool,
+    pub shows_separate_sort_menu: bool,
+    pub shows_separate_size_popover: bool,
+}
+
+impl GridToolbarLayout {
+    pub const THRESHOLD_ITEM_COUNT: f32 = 760.0;
+    pub const THRESHOLD_FULL: f32 = 650.0;
+    pub const THRESHOLD_COMPACT_SEARCH: f32 = 500.0;
+    pub const THRESHOLD_COMPACT_SIZE_AND_SEARCH: f32 = 390.0;
+    pub const THRESHOLD_COLLAPSED_FILTERS: f32 = 290.0;
+
+    pub fn resolve(available_width: f32) -> Self {
+        let w = available_width.max(0.0);
+        if w >= Self::THRESHOLD_ITEM_COUNT {
+            Self {
+                tier: GridToolbarTier::FullWithCount,
+                shows_item_count: true,
+                shows_inline_search: true,
+                shows_inline_thumbnail_size: true,
+                shows_separate_filter_menus: true,
+                shows_separate_sort_menu: true,
+                shows_separate_size_popover: false,
+            }
+        } else if w >= Self::THRESHOLD_FULL {
+            Self {
+                tier: GridToolbarTier::Full,
+                shows_item_count: false,
+                shows_inline_search: true,
+                shows_inline_thumbnail_size: true,
+                shows_separate_filter_menus: true,
+                shows_separate_sort_menu: true,
+                shows_separate_size_popover: false,
+            }
+        } else if w >= Self::THRESHOLD_COMPACT_SEARCH {
+            Self {
+                tier: GridToolbarTier::CompactSearch,
+                shows_item_count: false,
+                shows_inline_search: false,
+                shows_inline_thumbnail_size: true,
+                shows_separate_filter_menus: true,
+                shows_separate_sort_menu: true,
+                shows_separate_size_popover: false,
+            }
+        } else if w >= Self::THRESHOLD_COMPACT_SIZE_AND_SEARCH {
+            Self {
+                tier: GridToolbarTier::CompactSizeAndSearch,
+                shows_item_count: false,
+                shows_inline_search: false,
+                shows_inline_thumbnail_size: false,
+                shows_separate_filter_menus: true,
+                shows_separate_sort_menu: true,
+                shows_separate_size_popover: true,
+            }
+        } else if w >= Self::THRESHOLD_COLLAPSED_FILTERS {
+            Self {
+                tier: GridToolbarTier::CollapsedFilters,
+                shows_item_count: false,
+                shows_inline_search: false,
+                shows_inline_thumbnail_size: false,
+                shows_separate_filter_menus: false,
+                shows_separate_sort_menu: true,
+                shows_separate_size_popover: true,
+            }
+        } else {
+            Self {
+                tier: GridToolbarTier::Minimal,
+                shows_item_count: false,
+                shows_inline_search: false,
+                shows_inline_thumbnail_size: false,
+                shows_separate_filter_menus: false,
+                shows_separate_sort_menu: false,
+                shows_separate_size_popover: false,
+            }
+        }
+    }
+
+    pub fn resolve_with_insets(pane_width: f32, leading_inset: f32, trailing_inset: f32) -> Self {
+        let usable = (pane_width - leading_inset.max(0.0) - trailing_inset.max(0.0)).max(0.0);
+        Self::resolve(usable)
+    }
+}
+
+/// Returns the width reserved for the Swift-style `DateTimelineScroller` (`52 pt`),
+/// or `0.0` when hidden (non-date sort, fewer than 2 day bands, or narrow pane).
 pub fn scrubber_inset(f: &Frame<'_>, width: f32) -> f32 {
     if matches!(f.filter.sort, SortMode::DateOldest | SortMode::DateNewest)
         && f.day_bands.len() >= 2
@@ -44,21 +165,148 @@ pub fn scrubber_inset(f: &Frame<'_>, width: f32) -> f32 {
     }
 }
 
-/// Minimalist Swift-exact 34 pt `GridHeaderBar` with borderless Filter/Sort
-/// icon triggers on the left, Tile Size popover + expandable Search on the
-/// right, and native window drag/double-click-zoom on empty space.
+// ============================================================================
+// 2. Edge-to-Edge Liquid Glass Grid Pane Entry Point
+// ============================================================================
+
+/// Renders a complete Wave-3 edge-to-edge Grid pane inside `area`:
+/// GPU thumbnails span the full `area` underneath the floating frosted glass
+/// `GridHeaderBar`, stacked animated sub-bars (`ScopeChipRow`,
+/// `ForeignSettingsNotice`, `TeamClaimBar`), and right-edge `5 pt` squircle
+/// `DateTimelineScroller`.
+pub fn show_grid_pane(
+    ui: &mut Ui,
+    area: Rect,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+) -> Rect {
+    if !area.is_positive() {
+        return area;
+    }
+
+    let reduce_motion = st.extra.reduce_motion;
+    let mut top = area.min.y;
+
+    // 1. Floating Glass GridHeaderBar (thumbnails scroll underneath edge-to-edge)
+    let header_rect = Rect::from_min_max(
+        Pos2::new(area.min.x, top),
+        Pos2::new(area.max.x, (top + GRID_HEADER_HEIGHT).min(area.max.y)),
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
+        header_bar(ui, st, f, out);
+    });
+    top = header_rect.max.y;
+
+    // 2. Stacked animated sub-bars (`ChromeTiming::PANEL_SLIDE = 0.22s`)
+    let want_chips = *f.scope != SidebarScope::AllMedia || f.filter.has_active_filters();
+    let chips_t = theme::anim_bool(
+        ui.ctx(),
+        ui.make_persistent_id("grid-subbar-chips"),
+        want_chips,
+        ChromeTiming::PANEL_SLIDE,
+        reduce_motion,
+    );
+    if chips_t > 0.01 && top < area.max.y {
+        let h = (SCOPE_CHIP_HEIGHT * chips_t).min(area.max.y - top);
+        let r = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + h));
+        ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+            ui.set_clip_rect(r.intersect(ui.clip_rect()));
+            ui.multiply_opacity(chips_t);
+            scope_chip_row(ui, f, out);
+        });
+        top = r.max.y;
+    }
+
+    let want_xmp = st.extra.foreign_xmp.is_some();
+    let xmp_t = theme::anim_bool(
+        ui.ctx(),
+        ui.make_persistent_id("grid-subbar-xmp"),
+        want_xmp,
+        ChromeTiming::PANEL_SLIDE,
+        reduce_motion,
+    );
+    if xmp_t > 0.01 && top < area.max.y {
+        let h = (NOTICE_BAR_HEIGHT * xmp_t).min(area.max.y - top);
+        let r = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + h));
+        ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+            ui.set_clip_rect(r.intersect(ui.clip_rect()));
+            ui.multiply_opacity(xmp_t);
+            foreign_settings_notice(ui, st, f, out);
+        });
+        top = r.max.y;
+    }
+
+    let want_claim = st.extra.team_claim.is_some();
+    let claim_t = theme::anim_bool(
+        ui.ctx(),
+        ui.make_persistent_id("grid-subbar-claim"),
+        want_claim,
+        ChromeTiming::PANEL_SLIDE,
+        reduce_motion,
+    );
+    if claim_t > 0.01 && top < area.max.y {
+        let h = (NOTICE_BAR_HEIGHT * claim_t).min(area.max.y - top);
+        let r = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + h));
+        ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+            ui.set_clip_rect(r.intersect(ui.clip_rect()));
+            ui.multiply_opacity(claim_t);
+            team_claim_bar(ui, st, f, out);
+        });
+        top = r.max.y;
+    }
+
+    let below_rect = Rect::from_min_max(Pos2::new(area.min.x, top), area.max);
+    if f.items.is_empty() && !f.roots.is_empty() {
+        empty_collection_state(ui, below_rect, f, out);
+        return area;
+    }
+
+    // 3. Interactive overlay & badges over the grid
+    let scrub_w = scrubber_inset(f, area.width());
+    let interactive_rect = if scrub_w > 0.0 && scrub_w < below_rect.width() - 40.0 {
+        Rect::from_min_max(below_rect.min, Pos2::new(below_rect.max.x - scrub_w - 6.0, below_rect.max.y))
+    } else {
+        below_rect
+    };
+    grid_overlay_with_state(ui, interactive_rect, st, f, out);
+
+    // 4. Right-edge floating `5 pt` squircle GlassCard `DateTimelineScroller`
+    if scrub_w > 0.0 && below_rect.height() > 48.0 {
+        let scrubber_rect = Rect::from_min_max(
+            Pos2::new(below_rect.max.x - scrub_w - 4.0, below_rect.min.y + 6.0),
+            Pos2::new(below_rect.max.x - 4.0, below_rect.max.y - 6.0),
+        );
+        paint_date_timeline(ui, scrubber_rect, f, out);
+    }
+
+    // Edge-to-edge GPU grid viewport reaches cleanly under the floating glass header.
+    area
+}
+
+// ============================================================================
+// 3. 6-Tier Responsive Floating Glass `GridHeaderBar`
+// ============================================================================
+
+/// 6-tier responsive 34 pt `GridHeaderBar` (`GridToolbarLayout.swift` parity)
+/// emitting a floating Liquid Glass backdrop (`out.glass_primitives`).
 pub fn header_bar(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
     let width = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, GRID_HEADER_HEIGHT), Sense::hover());
 
-    if ui.is_rect_visible(rect) {
+    // Emit floating Liquid Glass backdrop for the header bar so GPU thumbnails
+    // can scroll edge-to-edge underneath with frosted clarity.
+    let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
+    if glass_active {
+        let glass_rect = rect.shrink2(Vec2::new(4.0, 2.0));
+        theme::emit_glass_card(ui, out, glass_rect, 12.0, !p.dark, 0.0, 0.96);
+    } else if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, p.toolbar);
         ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, p.hairline));
     }
 
     // Empty space acts as a native macOS titlebar drag/zoom region.
-    // Interacted first so controls painted inside sit on top.
     let drag_resp = ui.interact(rect, ui.make_persistent_id("grid-header-drag"), Sense::click_and_drag());
     if drag_resp.drag_started() {
         out.actions.push(Action::StartWindowDrag);
@@ -68,9 +316,6 @@ pub fn header_bar(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
     }
 
     let mut next_filter = f.filter.clone();
-    // Reserve leading/trailing window-chrome clearance when GridHeaderBar sits
-    // directly along the window's top edge (single-tab mode) and Sidebar or
-    // Inspector is collapsed, so floating corner chrome never overlaps controls.
     let at_top_edge = rect.min.y <= 4.0;
     let at_left_edge = rect.min.x <= 4.0;
     let at_right_edge = (rect.max.x - ui.ctx().content_rect().max.x).abs() <= 4.0;
@@ -88,13 +333,8 @@ pub fn header_bar(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
         Pos2::new((rect.min.x + leading_pad).min(rect.max.x), rect.min.y),
         Pos2::new((rect.max.x - trailing_pad).max(rect.min.x), rect.max.y),
     );
+    let layout = GridToolbarLayout::resolve(inner.width());
     let lang = f.tr.language();
-
-    let search_expanded_id = ui.make_persistent_id("grid-header-search-expanded");
-    let mut search_expanded = ui.ctx().data(|d| d.get_temp::<bool>(search_expanded_id)).unwrap_or(false);
-    if st.search_focus_requested || !next_filter.search.is_empty() {
-        search_expanded = true;
-    }
 
     let non_search_filters_active = next_filter.rating != RatingFilter::Any
         || next_filter.kind != KindFilter::All
@@ -108,199 +348,315 @@ pub fn header_bar(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
             .max_rect(inner)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
+            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             ui.spacing_mut().item_spacing.x = 4.0;
 
-            // ── Combined Filter icon button (Rating + Type + Labels + Tags) ────
-            let filter_btn = header_icon_button(
-                ui,
-                p,
-                Icon::Filter,
-                non_search_filters_active,
-                non_search_filters_active,
-                &f.tr.t("filter-type"),
-            );
-            Popup::menu(&filter_btn)
-                .id(ui.make_persistent_id("grid-header-filter-popover"))
-                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| {
-                    ui.set_min_width(236.0);
-                    ui.spacing_mut().item_spacing.y = 4.0;
-
-                    // Rating section
-                    popover_section_label(ui, p, &f.tr.t("filter-rating"));
-                    if menu_check_row(ui, p, &f.tr.t("filter-rating-any"), next_filter.rating == RatingFilter::Any) {
-                        next_filter.rating = RatingFilter::Any;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for n in 1u8..=5 {
-                            let active = next_filter.rating == RatingFilter::AtLeast(n);
-                            if compact_pill_toggle(ui, p, &format!("≥{n}★"), active) {
-                                next_filter.rating = if active { RatingFilter::Any } else { RatingFilter::AtLeast(n) };
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let unrated = next_filter.rating == RatingFilter::Unrated;
-                        if compact_pill_toggle(ui, p, &f.tr.t("filter-rating-unrated"), unrated) {
-                            next_filter.rating = if unrated { RatingFilter::Any } else { RatingFilter::Unrated };
-                        }
-                        let rejected = next_filter.rating == RatingFilter::RejectedOnly;
-                        if compact_pill_toggle(ui, p, &f.tr.t("filter-rejected"), rejected) {
-                            next_filter.rating = if rejected { RatingFilter::Any } else { RatingFilter::RejectedOnly };
-                        }
-                    });
-                    if menu_check_row(ui, p, &f.tr.t("filter-hide-rejected"), next_filter.hide_rejected) {
-                        next_filter.hide_rejected = !next_filter.hide_rejected;
-                    }
-
-                    ui.separator();
-
-                    // Type section
-                    popover_section_label(ui, p, &f.tr.t("filter-type"));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        for (choice, key) in [
-                            (KindFilter::All, "filter-type-all"),
-                            (KindFilter::PhotosOnly, "filter-type-photos"),
-                            (KindFilter::RawOnly, "filter-type-raw"),
-                            (KindFilter::VideosOnly, "filter-type-video"),
-                        ] {
-                            let active = next_filter.kind == choice;
-                            if compact_pill_toggle(ui, p, &f.tr.t(key), active) {
-                                next_filter.kind = choice;
-                            }
-                        }
-                    });
-                    if menu_check_row(ui, p, &f.tr.t("filter-edited-only"), next_filter.edited_only) {
-                        next_filter.edited_only = !next_filter.edited_only;
-                    }
-
-                    ui.separator();
-
-                    // Color Labels section (multi-select)
-                    popover_section_label(ui, p, &f.tr.t("inspector-label"));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for key in COLOR_LABEL_KEYS {
-                            let active = next_filter.labels.iter().any(|l| l.eq_ignore_ascii_case(key));
-                            if multi_color_dot(ui, p, key, display_color_label(key, lang), active) {
-                                next_filter.toggle_label(key);
-                            }
-                        }
+            if layout.shows_separate_filter_menus {
+                // Separate Rating, Type, Color, Tags popovers (Tiers >= 390 pt)
+                let rating_active = next_filter.rating != RatingFilter::Any || next_filter.hide_rejected;
+                let rating_btn = header_icon_button(ui, p, Icon::StarFilled, rating_active, rating_active, &f.tr.t("filter-rating"));
+                Popup::menu(&rating_btn)
+                    .id(ui.make_persistent_id("grid-header-rating-popover"))
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(204.0);
+                        render_rating_filter_controls(ui, p, f, &mut next_filter);
                     });
 
-                    // Tags section (multi-select)
-                    if !f.sidebar_data.tags.is_empty() || !next_filter.tags.is_empty() {
-                        ui.separator();
-                        popover_section_label(ui, p, &f.tr.t("filter-tags"));
-                        egui::ScrollArea::vertical()
-                            .id_salt("grid-filter-tags-scroll")
-                            .max_height(132.0)
-                            .show(ui, |ui| {
-                                for (tag, count) in &f.sidebar_data.tags {
-                                    let active = next_filter.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
-                                    let row_text = format!("#{tag}  ({count})");
-                                    if menu_check_row(ui, p, &row_text, active) {
-                                        next_filter.toggle_tag(tag);
-                                    }
-                                }
-                            });
-                    }
-
-                    if non_search_filters_active {
-                        ui.separator();
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button(f.tr.t("filter-clear-all")).clicked() {
-                                let saved_search = next_filter.search.clone();
-                                next_filter.clear_filters();
-                                next_filter.search = saved_search;
-                            }
-                        });
-                    }
-                });
-
-            // ── Sort icon button ───────────────────────────────────────────────
-            let sort_active = next_filter.sort != SortMode::DateOldest;
-            let sort_btn = header_icon_button(ui, p, Icon::Sort, sort_active, false, &f.tr.t("filter-sort"));
-            Popup::menu(&sort_btn)
-                .id(ui.make_persistent_id("grid-header-sort-popover"))
-                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| {
-                    ui.set_min_width(152.0);
-                    for (mode, key) in [
-                        (SortMode::DateOldest, "filter-sort-oldest"),
-                        (SortMode::DateNewest, "filter-sort-newest"),
-                        (SortMode::Filename, "filter-sort-name"),
-                        (SortMode::Rating, "filter-sort-rating"),
-                    ] {
-                        if menu_check_row(ui, p, &f.tr.t(key), next_filter.sort == mode) {
-                            next_filter.sort = mode;
-                            ui.close();
-                        }
-                    }
-                });
-
-            // ── Right cluster: Search (expandable) + Tile Size popover ─────────
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-
-                // Search trigger or expandable inline search input
-                if search_expanded {
-                    let search_w = (inner.width() * 0.40).clamp(112.0, 176.0);
-                    let request_focus = st.search_focus_requested;
-                    let dismissed = header_search_field(
-                        ui,
-                        p,
-                        &mut next_filter.search,
-                        &f.tr.t("toolbar-search"),
-                        search_w,
-                        request_focus,
-                    );
-                    if request_focus {
-                        st.search_focus_requested = false;
-                    }
-                    if dismissed && next_filter.search.is_empty() {
-                        search_expanded = false;
-                    }
-                } else {
-                    let search_btn = header_icon_button(ui, p, Icon::Search, false, false, &f.tr.t("toolbar-search"));
-                    if search_btn.clicked() {
-                        search_expanded = true;
-                        st.search_focus_requested = true;
-                    }
-                }
-                st.search.clone_from(&next_filter.search);
-
-                // Tile Size popover button
-                let size_btn = header_icon_button(ui, p, Icon::Grid, false, false, &f.tr.t("toolbar-browse"));
-                Popup::menu(&size_btn)
-                    .id(ui.make_persistent_id("grid-header-size-popover"))
+                let kind_active = next_filter.kind != KindFilter::All || next_filter.edited_only;
+                let kind_btn = header_icon_button(ui, p, Icon::Camera, kind_active, kind_active, &f.tr.t("filter-type"));
+                Popup::menu(&kind_btn)
+                    .id(ui.make_persistent_id("grid-header-kind-popover"))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(188.0);
-                        ui.horizontal_centered(|ui| {
-                            let (sm_r, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-                            icons::paint(ui.painter(), sm_r, Icon::Grid, p.secondary);
-                            let mut tile = f.grid_tile.clamp(64.0, 320.0);
-                            if mini_tile_slider(ui, p, &mut tile, 64.0..=320.0, 140.0) {
-                                out.actions.push(Action::GridTileSize(tile));
-                            }
-                            let (lg_r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                            icons::paint(ui.painter(), lg_r, Icon::Grid, p.secondary);
-                        });
+                        render_kind_filter_controls(ui, p, f, &mut next_filter);
                     });
+
+                let color_active = !next_filter.labels.is_empty();
+                let color_btn = header_icon_button(ui, p, Icon::Palette, color_active, color_active, &f.tr.t("inspector-label"));
+                Popup::menu(&color_btn)
+                    .id(ui.make_persistent_id("grid-header-color-popover"))
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(172.0);
+                        render_color_filter_controls(ui, p, f, lang, &mut next_filter);
+                    });
+
+                let tags_active = !next_filter.tags.is_empty();
+                let tags_btn = header_icon_button(ui, p, Icon::Filter, tags_active, tags_active, &f.tr.t("filter-tags"));
+                Popup::menu(&tags_btn)
+                    .id(ui.make_persistent_id("grid-header-tags-popover"))
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(196.0);
+                        render_tags_filter_controls(ui, p, f, &mut next_filter);
+                    });
+            } else if layout.shows_separate_sort_menu {
+                // Tier 5 (290..390 pt): combined Filter popover
+                let filter_btn = header_icon_button(
+                    ui,
+                    p,
+                    Icon::Filter,
+                    non_search_filters_active,
+                    non_search_filters_active,
+                    &f.tr.t("filter-type"),
+                );
+                Popup::menu(&filter_btn)
+                    .id(ui.make_persistent_id("grid-header-filter-popover"))
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(236.0);
+                        render_combined_filter_popover(ui, p, f, lang, &mut next_filter, non_search_filters_active);
+                    });
+            } else {
+                // Tier 6 (< 290 pt): ultra-compact Filter & View popover
+                let any_active = non_search_filters_active || next_filter.sort != SortMode::DateOldest;
+                let fv_btn = header_icon_button(ui, p, Icon::Filter, any_active, non_search_filters_active, "Filter & View");
+                Popup::menu(&fv_btn)
+                    .id(ui.make_persistent_id("grid-header-filter-view-popover"))
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(244.0);
+                        render_combined_filter_popover(ui, p, f, lang, &mut next_filter, non_search_filters_active);
+                        ui.separator();
+                        popover_section_label(ui, p, &f.tr.t("filter-sort"));
+                        render_sort_menu_rows(ui, p, f, &mut next_filter);
+                        ui.separator();
+                        popover_section_label(ui, p, "Tile Size");
+                        render_tile_size_row(ui, p, f, out, 150.0);
+                    });
+            }
+
+            if layout.shows_separate_sort_menu {
+                let sort_active = next_filter.sort != SortMode::DateOldest;
+                let sort_btn = header_icon_button(ui, p, Icon::Sort, sort_active, false, &f.tr.t("filter-sort"));
+                Popup::menu(&sort_btn)
+                    .id(ui.make_persistent_id("grid-header-sort-popover"))
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(152.0);
+                        render_sort_menu_rows(ui, p, f, &mut next_filter);
+                    });
+            }
+
+            // Right-aligned cluster: Search + Tile Size + optional item count
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                if layout.shows_inline_search {
+                    let search_w = (inner.width() * 0.24).clamp(112.0, 176.0);
+                    let req = st.search_focus_requested;
+                    let _ = header_search_field(ui, p, &mut next_filter.search, &f.tr.t("toolbar-search"), search_w, req);
+                    if req {
+                        st.search_focus_requested = false;
+                    }
+                } else {
+                    let search_active = !next_filter.search.is_empty();
+                    let search_btn = header_icon_button(ui, p, Icon::Search, search_active, search_active, &f.tr.t("toolbar-search"));
+                    if st.search_focus_requested {
+                        Popup::open_id(ui.ctx(), ui.make_persistent_id("grid-header-search-popover"));
+                    }
+                    Popup::menu(&search_btn)
+                        .id(ui.make_persistent_id("grid-header-search-popover"))
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            let req = st.search_focus_requested;
+                            let _ = header_search_field(
+                                ui,
+                                p,
+                                &mut next_filter.search,
+                                &f.tr.t("toolbar-search"),
+                                180.0,
+                                req,
+                            );
+                            if req {
+                                st.search_focus_requested = false;
+                            }
+                        });
+                }
+                st.search.clone_from(&next_filter.search);
+
+                if layout.shows_inline_thumbnail_size {
+                    render_tile_size_row(ui, p, f, out, 86.0);
+                } else if layout.shows_separate_size_popover {
+                    let size_btn = header_icon_button(ui, p, Icon::Grid, false, false, &f.tr.t("toolbar-browse"));
+                    Popup::menu(&size_btn)
+                        .id(ui.make_persistent_id("grid-header-size-popover"))
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(188.0);
+                            render_tile_size_row(ui, p, f, out, 140.0);
+                        });
+                }
+
+                if layout.shows_item_count {
+                    ui.label(
+                        RichText::new(f.tr.count("status-items", f.total_items))
+                            .size(11.5)
+                            .color(p.secondary),
+                    );
+                }
             });
         },
     );
-
-    ui.ctx().data_mut(|d| d.insert_temp(search_expanded_id, search_expanded));
 
     if next_filter != *f.filter {
         out.actions.push(Action::SetFilter(next_filter));
     }
 }
+
+fn render_rating_filter_controls(ui: &mut Ui, p: &Palette, f: &Frame<'_>, next_filter: &mut GridFilter) {
+    popover_section_label(ui, p, &f.tr.t("filter-rating"));
+    if menu_check_row(ui, p, &f.tr.t("filter-rating-any"), next_filter.rating == RatingFilter::Any) {
+        next_filter.rating = RatingFilter::Any;
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for n in 1u8..=5 {
+            let active = next_filter.rating == RatingFilter::AtLeast(n);
+            if compact_pill_toggle(ui, p, &format!("≥{n}★"), active) {
+                next_filter.rating = if active { RatingFilter::Any } else { RatingFilter::AtLeast(n) };
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let unrated = next_filter.rating == RatingFilter::Unrated;
+        if compact_pill_toggle(ui, p, &f.tr.t("filter-rating-unrated"), unrated) {
+            next_filter.rating = if unrated { RatingFilter::Any } else { RatingFilter::Unrated };
+        }
+        let rejected = next_filter.rating == RatingFilter::RejectedOnly;
+        if compact_pill_toggle(ui, p, &f.tr.t("filter-rejected"), rejected) {
+            next_filter.rating = if rejected { RatingFilter::Any } else { RatingFilter::RejectedOnly };
+        }
+    });
+    if menu_check_row(ui, p, &f.tr.t("filter-hide-rejected"), next_filter.hide_rejected) {
+        next_filter.hide_rejected = !next_filter.hide_rejected;
+    }
+}
+
+fn render_kind_filter_controls(ui: &mut Ui, p: &Palette, f: &Frame<'_>, next_filter: &mut GridFilter) {
+    popover_section_label(ui, p, &f.tr.t("filter-type"));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for (choice, key) in [
+            (KindFilter::All, "filter-type-all"),
+            (KindFilter::PhotosOnly, "filter-type-photos"),
+            (KindFilter::RawOnly, "filter-type-raw"),
+            (KindFilter::VideosOnly, "filter-type-video"),
+        ] {
+            let active = next_filter.kind == choice;
+            if compact_pill_toggle(ui, p, &f.tr.t(key), active) {
+                next_filter.kind = choice;
+            }
+        }
+    });
+    if menu_check_row(ui, p, &f.tr.t("filter-edited-only"), next_filter.edited_only) {
+        next_filter.edited_only = !next_filter.edited_only;
+    }
+}
+
+fn render_color_filter_controls(
+    ui: &mut Ui,
+    p: &Palette,
+    f: &Frame<'_>,
+    lang: Language,
+    next_filter: &mut GridFilter,
+) {
+    popover_section_label(ui, p, &f.tr.t("inspector-label"));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for key in COLOR_LABEL_KEYS {
+            let active = next_filter.labels.iter().any(|l| l.eq_ignore_ascii_case(key));
+            if multi_color_dot(ui, p, key, display_color_label(key, lang), active) {
+                next_filter.toggle_label(key);
+            }
+        }
+    });
+}
+
+fn render_tags_filter_controls(ui: &mut Ui, p: &Palette, f: &Frame<'_>, next_filter: &mut GridFilter) {
+    popover_section_label(ui, p, &f.tr.t("filter-tags"));
+    if f.sidebar_data.tags.is_empty() && next_filter.tags.is_empty() {
+        ui.label(RichText::new(f.tr.t("filter-none")).size(11.5).color(p.tertiary));
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("grid-filter-tags-scroll")
+        .max_height(132.0)
+        .show(ui, |ui| {
+            for (tag, count) in &f.sidebar_data.tags {
+                let active = next_filter.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
+                let row_text = format!("#{tag}  ({count})");
+                if menu_check_row(ui, p, &row_text, active) {
+                    next_filter.toggle_tag(tag);
+                }
+            }
+        });
+}
+
+fn render_combined_filter_popover(
+    ui: &mut Ui,
+    p: &Palette,
+    f: &Frame<'_>,
+    lang: Language,
+    next_filter: &mut GridFilter,
+    non_search_filters_active: bool,
+) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    render_rating_filter_controls(ui, p, f, next_filter);
+    ui.separator();
+    render_kind_filter_controls(ui, p, f, next_filter);
+    ui.separator();
+    render_color_filter_controls(ui, p, f, lang, next_filter);
+    if !f.sidebar_data.tags.is_empty() || !next_filter.tags.is_empty() {
+        ui.separator();
+        render_tags_filter_controls(ui, p, f, next_filter);
+    }
+    if non_search_filters_active {
+        ui.separator();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button(f.tr.t("filter-clear-all")).clicked() {
+                let saved_search = next_filter.search.clone();
+                next_filter.clear_filters();
+                next_filter.search = saved_search;
+            }
+        });
+    }
+}
+
+fn render_sort_menu_rows(ui: &mut Ui, p: &Palette, f: &Frame<'_>, next_filter: &mut GridFilter) {
+    for (mode, key) in [
+        (SortMode::DateOldest, "filter-sort-oldest"),
+        (SortMode::DateNewest, "filter-sort-newest"),
+        (SortMode::Filename, "filter-sort-name"),
+        (SortMode::Rating, "filter-sort-rating"),
+    ] {
+        if menu_check_row(ui, p, &f.tr.t(key), next_filter.sort == mode) {
+            next_filter.sort = mode;
+            ui.close();
+        }
+    }
+}
+
+fn render_tile_size_row(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output, slider_w: f32) {
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (sm_r, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+        icons::paint(ui.painter(), sm_r, Icon::Grid, p.secondary);
+        let mut tile = f.grid_tile.clamp(64.0, 320.0);
+        if mini_tile_slider(ui, p, &mut tile, 64.0..=320.0, slider_w) {
+            out.actions.push(Action::GridTileSize(tile));
+        }
+        let (lg_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+        icons::paint(ui.painter(), lg_r, Icon::Grid, p.secondary);
+    });
+}
+
+// ============================================================================
+// 4. Stacked Sub-Bars: ScopeChipRow, ForeignSettingsNotice, TeamClaimBar
+// ============================================================================
 
 /// Compact 26 pt active scope & filter chip row; hidden when viewing All Media
 /// with no active filters.
@@ -351,7 +707,6 @@ pub fn scope_chip_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Active scope chip
                     if has_scope {
                         let scope_lbl = scope_chip_label(f);
                         if widgets::filter_chip(ui, p, &scope_lbl) {
@@ -359,7 +714,6 @@ pub fn scope_chip_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
                         }
                     }
 
-                    // Active rating chip
                     match f.filter.rating {
                         RatingFilter::Any => {}
                         RatingFilter::AtLeast(n) => {
@@ -382,7 +736,6 @@ pub fn scope_chip_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
                         }
                     }
 
-                    // Active media kind chip
                     match f.filter.kind {
                         KindFilter::All => {}
                         KindFilter::PhotosOnly => {
@@ -405,7 +758,6 @@ pub fn scope_chip_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
                         }
                     }
 
-                    // Active multi-select color label chips
                     for lbl in &f.filter.labels {
                         let chip = format!("{}: {}", f.tr.t("filter-label"), display_color_label(lbl, lang));
                         if widgets::filter_chip(ui, p, &chip) {
@@ -414,7 +766,6 @@ pub fn scope_chip_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
                         }
                     }
 
-                    // Active multi-select tag chips
                     for tag in &f.filter.tags {
                         if widgets::filter_chip(ui, p, &format!("#{tag}")) {
                             next_filter.toggle_tag(tag);
@@ -422,19 +773,16 @@ pub fn scope_chip_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
                         }
                     }
 
-                    // Edited-only chip
                     if f.filter.edited_only && widgets::filter_chip(ui, p, &f.tr.t("filter-edited-only")) {
                         next_filter.edited_only = false;
                         filter_changed = true;
                     }
 
-                    // Hide-rejected chip
                     if f.filter.hide_rejected && widgets::filter_chip(ui, p, &f.tr.t("filter-hide-rejected")) {
                         next_filter.hide_rejected = false;
                         filter_changed = true;
                     }
 
-                    // Search query chip
                     let trimmed = f.filter.search.trim();
                     if !trimmed.is_empty() && widgets::filter_chip(ui, p, &format!("“{trimmed}”")) {
                         next_filter.search.clear();
@@ -448,7 +796,6 @@ pub fn scope_chip_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
         out.actions.push(Action::SetFilter(next_filter));
     }
 
-    // Subtle right-pinned "Clear All" button
     let clear_resp = ui.interact(clear_rect, ui.make_persistent_id("scope-clear-all"), Sense::click());
     if ui.is_rect_visible(clear_rect) {
         if clear_resp.hovered() {
@@ -476,10 +823,127 @@ pub fn scope_chip_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
     }
 }
 
-/// Renders the 52 pt LEFT-EDGE Swift `DateTimelineScroller` inside `scrubber_rect`:
-/// proportional day-density bands, horizontal month-turn rules with abbreviated
-/// month & year (`Oct\n2025` / `Okt\n2025`), accent-stroked translucent viewport
-/// span thumb, click/drag scrubbing, and floating glass date readout pill.
+/// Foreign XMP sidecar notice banner (`st.extra.foreign_xmp`):
+/// *"Lightroom XMP sidecar detected"* with **Import Settings** & **Keep Mine**.
+pub fn foreign_settings_notice(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let Some(banner) = st.extra.foreign_xmp.as_ref() else {
+        return;
+    };
+    let p = f.palette;
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, NOTICE_BAR_HEIGHT), Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, p.warning.gamma_multiply(if p.dark { 0.14 } else { 0.10 }));
+        ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, p.hairline));
+    }
+
+    let inner = rect.shrink2(Vec2::new(10.0, 0.0));
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+            icons::paint(ui.painter(), ic_r, Icon::Sparkles, p.warning);
+            let app = if banner.source_app.trim().is_empty() { "Lightroom" } else { banner.source_app.as_str() };
+            ui.label(
+                RichText::new(format!("{app} XMP sidecar detected"))
+                    .size(11.5)
+                    .color(p.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui.small_button("Keep Mine").clicked() {
+                    out.actions.push(Action::ResolveForeignXmp {
+                        item_key: banner.item_key,
+                        import_theirs: false,
+                    });
+                }
+                let import_btn = egui::Button::new(
+                    RichText::new("Import Settings")
+                        .size(11.5)
+                        .color(p.on_accent),
+                )
+                .fill(p.accent);
+                if ui.add(import_btn).clicked() {
+                    out.actions.push(Action::ResolveForeignXmp {
+                        item_key: banner.item_key,
+                        import_theirs: true,
+                    });
+                }
+            });
+        },
+    );
+}
+
+/// Team claim bar (`st.extra.team_claim`): shows active team peers &
+/// **Claim for Editing / Release Claim** button (`Action::TeamToggleClaim`).
+pub fn team_claim_bar(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let Some(claim) = st.extra.team_claim.as_ref() else {
+        return;
+    };
+    let p = f.palette;
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, NOTICE_BAR_HEIGHT), Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let tint = if claim.claimed_by_self {
+            p.accent.gamma_multiply(if p.dark { 0.16 } else { 0.11 })
+        } else if claim.claimed_by.is_some() {
+            p.warning.gamma_multiply(if p.dark { 0.14 } else { 0.10 })
+        } else {
+            p.surface_elevated
+        };
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, tint);
+        ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, p.hairline));
+    }
+
+    let inner = rect.shrink2(Vec2::new(10.0, 0.0));
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+            icons::paint(ui.painter(), ic_r, Icon::Person, p.accent);
+
+            let status = if claim.claimed_by_self {
+                format!("Claimed by you ({})", claim.scope_label)
+            } else if let Some(ref who) = claim.claimed_by {
+                format!("Claimed by {who} ({})", claim.scope_label)
+            } else {
+                format!("Team scope: {}", claim.scope_label)
+            };
+            ui.label(RichText::new(status).size(11.5).color(p.text));
+
+            if !claim.active_peers.is_empty() {
+                ui.label(
+                    RichText::new(format!("· Active: {}", claim.active_peers.join(", ")))
+                        .size(11.0)
+                        .color(p.secondary),
+                );
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let btn_label = if claim.claimed_by_self { "Release Claim" } else { "Claim for Editing" };
+                if ui.small_button(btn_label).clicked() {
+                    out.actions.push(Action::TeamToggleClaim);
+                }
+            });
+        },
+    );
+}
+
+// ============================================================================
+// 5. Floating 5 pt Squircle GlassCard `DateTimelineScroller`
+// ============================================================================
+
+/// Renders the 52 pt `DateTimelineScroller` floated inside a `5 pt` squircle
+/// Liquid Glass `GlassCard` (`out.glass_primitives`), with proportional
+/// day-density bands, horizontal month-turn rules, accent viewport-span thumb,
+/// click/drag scrubbing, and floating glass date readout pill.
 pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out: &mut Output) {
     if scrubber_rect.width() < 8.0 || scrubber_rect.height() < 24.0 || f.day_bands.is_empty() {
         return;
@@ -493,6 +957,12 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
         Sense::click_and_drag(),
     );
     let active = resp.hovered() || resp.dragged();
+    let hov_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("glass_hov"), active, ChromeTiming::QUICK_FADE);
+
+    // Emit floating `5 pt` squircle `GlassCard` into `out.glass_primitives`
+    theme::emit_glass_card(ui, out, scrubber_rect, 5.0, !p.dark, hov_t, 0.95);
 
     let track_h = scrubber_rect.height().max(1.0);
     let vis = f.grid_visible_fraction.clamp(0.0, 1.0);
@@ -514,15 +984,10 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
 
     let painter = ui.painter().with_clip_rect(scrubber_rect);
 
-    // Subtle column backdrop + crisp trailing hairline separating axis from grid
-    let bg = if p.dark { Color32::from_rgb(0x1c, 0x1c, 0x1f) } else { Color32::from_rgb(0xf2, 0xf2, 0xf5) };
-    painter.rect_filled(scrubber_rect, CornerRadius::ZERO, bg);
-    painter.vline(scrubber_rect.right() - 0.5, scrubber_rect.y_range(), Stroke::new(1.0, p.hairline));
-
-    // Proportional day-density bands
+    // Proportional day-density bands (subtle translucent stripes over the frosted glass)
     let total_weight: f32 = f.day_bands.iter().map(|b| b.count.max(1) as f32).sum::<f32>().max(1.0);
-    let even_fill = if p.dark { Color32::from_white_alpha(24) } else { Color32::from_black_alpha(20) };
-    let odd_fill = if p.dark { Color32::from_white_alpha(10) } else { Color32::from_black_alpha(8) };
+    let even_fill = if p.dark { Color32::from_white_alpha(20) } else { Color32::from_black_alpha(16) };
+    let odd_fill = if p.dark { Color32::from_white_alpha(8) } else { Color32::from_black_alpha(6) };
 
     let mut band_spans: Vec<(f32, f32, i32)> = Vec::with_capacity(f.day_bands.len());
     let mut acc = 0.0f32;
@@ -534,7 +999,7 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
         let y1 = (scrubber_rect.top() + end_f * track_h).max(y0 + 1.0);
         let fill = if idx % 2 == 0 { even_fill } else { odd_fill };
         painter.rect_filled(
-            Rect::from_min_max(Pos2::new(scrubber_rect.left(), y0), Pos2::new(scrubber_rect.right() - 1.0, y1)),
+            Rect::from_min_max(Pos2::new(scrubber_rect.left() + 1.0, y0), Pos2::new(scrubber_rect.right() - 1.0, y1)),
             CornerRadius::ZERO,
             fill,
         );
@@ -561,13 +1026,11 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
         }
         last_drawn_y = Some(y);
 
-        // Rule across the column
         painter.hline(
-            (scrubber_rect.left() + LABEL_INSET)..=(scrubber_rect.right() - 1.0),
+            (scrubber_rect.left() + LABEL_INSET)..=(scrubber_rect.right() - 2.0),
             y + 0.5,
             Stroke::new(1.0, p.secondary.gamma_multiply(0.55)),
         );
-        // Abbreviated month
         painter.text(
             Pos2::new(scrubber_rect.left() + LABEL_INSET, y + 2.0),
             Align2::LEFT_TOP,
@@ -575,7 +1038,6 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
             FontId::new(10.0, semibold()),
             p.secondary,
         );
-        // Year stacked below when first mark or year turns over
         if last_shown_year != Some(year) {
             last_shown_year = Some(year);
             painter.text(
@@ -592,7 +1054,7 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
     let thumb_y = scrubber_rect.top() + frac * travel;
     let thumb_rect = Rect::from_min_size(
         Pos2::new(scrubber_rect.left() + 2.0, thumb_y),
-        Vec2::new((scrubber_rect.width() - 5.0).max(8.0), thumb_h),
+        Vec2::new((scrubber_rect.width() - 4.0).max(8.0), thumb_h),
     );
     let drag_t = ui.ctx().animate_bool_with_time(resp.id.with("drag"), resp.dragged(), 0.10);
     painter.rect_filled(
@@ -608,7 +1070,9 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
     );
 
     // Floating frosted glass date pill smoothly fading in/out on hover or drag
-    let pill_alpha = ui.ctx().animate_bool_with_time(resp.id.with("date_pill"), active, 0.14);
+    let pill_alpha = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("date_pill"), active, ChromeTiming::QUICK_FADE);
     let last_y_id = resp.id.with("date_pill_y");
     if let Some(pos) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
         ui.ctx().data_mut(|d| d.insert_temp(last_y_id, pos.y));
@@ -629,17 +1093,11 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
         if let Some(day) = hovered_day {
             let (_year, month, dom) = civil_from_days(day);
             let pill_h = 30.0;
-            let pill_w = (scrubber_rect.width() - 5.0).max(36.0);
+            let pill_w = (scrubber_rect.width() - 4.0).max(36.0);
             let py = (pointer_y - pill_h * 0.5)
                 .clamp(scrubber_rect.top() + 2.0, (scrubber_rect.bottom() - pill_h - 2.0).max(scrubber_rect.top()));
             let pill_rect = Rect::from_min_size(Pos2::new(scrubber_rect.left() + 2.0, py), Vec2::new(pill_w, pill_h));
-            painter.rect_filled(pill_rect, CornerRadius::same(5), p.hud.gamma_multiply(pill_alpha));
-            painter.rect_stroke(
-                pill_rect,
-                CornerRadius::same(5),
-                Stroke::new(1.0, p.pill_stroke.gamma_multiply(pill_alpha)),
-                StrokeKind::Inside,
-            );
+            theme::emit_glass_card(ui, out, pill_rect, 5.0, false, 1.0, pill_alpha);
             painter.text(
                 Pos2::new(pill_rect.center().x, pill_rect.top() + 9.0),
                 Align2::CENTER_CENTER,
@@ -658,14 +1116,30 @@ pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out:
     }
 }
 
-/// Transparent overlay over `GridLayer`: draws crisp Swift-style localized day
-/// headers, clean `AssetCell` tile captions & corner pills, and handles all grid
-/// pointer, scroll, keyboard culling, and right-click context menu interactions.
+// ============================================================================
+// 6. Grid Overlay, 120 Hz Rubber-Band Marquee, Internal Drag & Badges
+// ============================================================================
+
+/// Backwards-compatible grid overlay entry point (used by `chrome.rs`).
 pub fn grid_overlay(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
+    let mut ephemeral = WindowUi::default();
+    let marquee_id = ui.make_persistent_id("gpu-grid-compat-marquee");
+    ephemeral.grid_marquee_origin = ui.ctx().data(|d| d.get_temp::<Option<Pos2>>(marquee_id)).flatten();
+    grid_overlay_with_state(ui, rect, &mut ephemeral, f, out);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(marquee_id, ephemeral.grid_marquee_origin));
+}
+
+/// Full Wave-3 transparent overlay over `GridLayer`: draws localized day headers,
+/// `AssetCell` tile overlays (`RAW+JPG`, connected Virtual-Copy rails, `\`
+/// original indicator), 120 Hz rubber-band marquee selection with edge
+/// autoscroll, internal drag & drop (triggering `Action::DragOut` only when
+/// leaving window bounds), keyboard culling, and right-click context menu.
+pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
     let lang = f.tr.language();
 
-    // 1. Clean Swift Day Headers (no gray pill box, no horizontal hairline)
+    // 1. Clean Swift Day Headers
     {
         let painter = ui.painter().with_clip_rect(rect);
         let head_font = FontId::new(13.0, semibold());
@@ -687,7 +1161,7 @@ pub fn grid_overlay(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
         }
     }
 
-    // 2. Pointer-pass-through Swift `AssetCell` tile overlays
+    // 2. Pointer-pass-through Swift `AssetCell` tile overlays + Wave-3 badges
     for vt in f.visible_tiles {
         let Some(item) = f.items.get(vt.index) else {
             continue;
@@ -700,10 +1174,23 @@ pub fn grid_overlay(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
         if clipped_cell.width() < 16.0 || clipped_cell.height() < 16.0 {
             continue;
         }
-        paint_tile_overlay(ui, p, cell, clipped_cell, item, vt.aspect);
+        paint_tile_overlay(ui, p, st, cell, clipped_cell, item, vt.aspect);
     }
 
-    // 3. Grid pointer, drag, scroll/zoom, keyboard nav/culling, and context menu
+    // `\` Original Grid Mode floating pill badge at top-right of grid when active
+    if st.diagnostics.grid_show_original && rect.width() > 120.0 && rect.height() > 48.0 {
+        let badge_rect = Rect::from_min_size(Pos2::new(rect.right() - 88.0, rect.top() + 8.0), Vec2::new(78.0, 22.0));
+        theme::emit_glass_pill(ui, out, badge_rect, false, 0.0, 0.0, 1.0);
+        ui.painter().text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            "ORIGINAL",
+            FontId::new(10.0, semibold()),
+            Color32::WHITE,
+        );
+    }
+
+    // 3. Grid pointer, 120 Hz rubber-band marquee, internal drag, scroll/zoom, keyboard nav
     let grid_id = ui.make_persistent_id("gpu-grid");
     let resp = ui.interact(rect, grid_id, Sense::click_and_drag());
     let modifiers = ui.ctx().input(|i| i.modifiers);
@@ -729,14 +1216,90 @@ pub fn grid_overlay(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
         });
     }
 
+    let tile_drag_id = grid_id.with("active_tile_drag");
+    let mut tile_drag = ui.ctx().data(|d| d.get_temp::<ActiveTileDrag>(tile_drag_id)).unwrap_or_default();
+
     if resp.drag_started()
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        out.actions.push(Action::GridDragStart { pos: to_local(pos) });
+        let local = to_local(pos);
+        let hit_tile = tile_hit_at(f, local).is_some();
+        if !hit_tile || modifiers.alt {
+            // Start 120 Hz rubber-band marquee from empty gutter space or with ⌥ held.
+            st.grid_marquee_origin = Some(pos);
+            tile_drag = ActiveTileDrag::default();
+        } else {
+            // Start internal tile drag (external DragOut only when leaving window bounds).
+            st.grid_marquee_origin = None;
+            tile_drag = ActiveTileDrag { started_on_tile: true, drag_out_emitted: false };
+            out.actions.push(Action::GridDragStart { pos: local });
+        }
     }
 
-    // Fix right-click context menu targeting: if right-clicking an unselected tile,
-    // immediately select that tile so every menu action targets it cleanly.
+    if let Some(origin) = st.grid_marquee_origin {
+        let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
+        if let Some(cur_pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().input(|i| i.pointer.latest_pos())) {
+            let min_pt = Pos2::new(origin.x.min(cur_pos.x), origin.y.min(cur_pos.y));
+            let max_pt = Pos2::new(origin.x.max(cur_pos.x), origin.y.max(cur_pos.y));
+            let marquee_rect = Rect::from_min_max(min_pt, max_pt).intersect(rect);
+
+            if marquee_rect.is_positive() {
+                let painter = ui.painter().with_clip_rect(rect);
+                painter.rect_filled(marquee_rect, CornerRadius::same(2), p.accent.gamma_multiply(0.20));
+                painter.rect_stroke(marquee_rect, CornerRadius::same(2), Stroke::new(1.0, p.accent), StrokeKind::Inside);
+            }
+
+            let local_min = to_local(min_pt);
+            let local_max = to_local(max_pt);
+            out.actions.push(Action::GridMarqueeSelect {
+                min: local_min,
+                max: local_max,
+                additive: modifiers.shift || modifiers.command,
+            });
+
+            // Smooth autoscroll within 24 pt of top/bottom edge: `(depth / 24)^2 * 1600 pt/s`
+            const EDGE_ZONE: f32 = 24.0;
+            let dt = ui.ctx().input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.05);
+            if cur_pos.y < rect.top() + EDGE_ZONE {
+                let depth = (rect.top() + EDGE_ZONE - cur_pos.y).clamp(0.0, EDGE_ZONE);
+                let speed = (depth / EDGE_ZONE).powi(2) * 1600.0;
+                out.actions.push(Action::GridScroll { delta_y: speed * dt, zoom: false });
+                ui.ctx().request_repaint();
+            } else if cur_pos.y > rect.bottom() - EDGE_ZONE {
+                let depth = (cur_pos.y - (rect.bottom() - EDGE_ZONE)).clamp(0.0, EDGE_ZONE);
+                let speed = (depth / EDGE_ZONE).powi(2) * 1600.0;
+                out.actions.push(Action::GridScroll { delta_y: -speed * dt, zoom: false });
+                ui.ctx().request_repaint();
+            }
+        }
+        if !pointer_down || resp.drag_stopped() {
+            st.grid_marquee_origin = None;
+        }
+    } else if tile_drag.started_on_tile {
+        let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
+        if pointer_down && !tile_drag.drag_out_emitted {
+            let win_rect = ui.ctx().content_rect();
+            if let Some(pos) = ui.ctx().input(|i| i.pointer.latest_pos())
+                && !win_rect.contains(pos)
+            {
+                let paths: Vec<_> = if !f.selected_items.is_empty() {
+                    f.selected_items.iter().map(|it| it.path.clone()).collect()
+                } else {
+                    f.selected_item.iter().map(|it| it.path.clone()).collect()
+                };
+                if !paths.is_empty() {
+                    out.actions.push(Action::DragOut(paths));
+                    tile_drag.drag_out_emitted = true;
+                }
+            }
+        }
+        if !pointer_down || resp.drag_stopped() {
+            tile_drag = ActiveTileDrag::default();
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(tile_drag_id, tile_drag));
+
+    // Right-click context menu targeting
     let ctx_pos_id = grid_id.with("ctx_local_pos");
     if resp.secondary_clicked()
         && let Some(pos) = resp.interact_pointer_pos()
@@ -759,7 +1322,6 @@ pub fn grid_overlay(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
         grid_context_menu(ui, f, target_item, stored_ctx_pos, new_album_modal_id, out);
     });
 
-    // Optional modal prompt for "New Album with Selection…"
     new_album_with_selection_modal(ui.ctx(), new_album_modal_id, f, out);
 
     // Scroll wheel / trackpad scroll & pinch / Cmd+scroll zoom
@@ -817,6 +1379,9 @@ pub fn grid_overlay(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
                 }
                 if input.consume_key(egui::Modifiers::NONE, Key::X) {
                     out.actions.push(Action::ToggleReject);
+                }
+                if input.consume_key(egui::Modifiers::NONE, Key::Backslash) {
+                    out.actions.push(Action::ToggleGridShowOriginal);
                 }
                 if input.consume_key(egui::Modifiers::NONE, Key::Backspace)
                     || input.consume_key(egui::Modifiers::NONE, Key::Delete)
@@ -898,17 +1463,18 @@ pub fn empty_collection_state(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut 
     );
 }
 
-// ---- Tile overlays (Swift AssetCell parity) -------------------------------------
+// ---- Tile overlays (Swift AssetCell parity + RAW+JPG, Copy Rails, Original) -----
 
 fn paint_tile_overlay(
     ui: &Ui,
     p: &Palette,
+    st: &WindowUi,
     cell: Rect,
     clipped_cell: Rect,
     item: &SessionItem,
     thumb_aspect: Option<f32>,
 ) {
-    // 1. Filename caption cleanly BELOW the image (never a dark scrim over the photo).
+    // 1. Filename caption cleanly BELOW the image
     if cell.width() >= 84.0 {
         let caption_strip = Rect::from_min_max(
             Pos2::new(cell.left() + 3.0, (cell.bottom() - 20.0).max(cell.top())),
@@ -934,7 +1500,26 @@ fn paint_tile_overlay(
         }
     }
 
-    // 2. Image-hugging badges matching `crates/grid/src/render.rs`'s exact geometry.
+    // 2. Connected Virtual-Copy Rail bar along the top of the cell when part of a copy group
+    if let Some(&role) = st.extra.copy_group_positions.get(&item.key)
+        && role != CopyRailRole::Solo
+    {
+        let rail_painter = ui.painter().with_clip_rect(clipped_cell);
+        let rail_y = cell.top() + 1.5;
+        let x0 = match role {
+            CopyRailRole::Leading => cell.left() + 6.0,
+            CopyRailRole::Middle | CopyRailRole::Trailing => cell.left(),
+            CopyRailRole::Solo => cell.left(),
+        };
+        let x1 = match role {
+            CopyRailRole::Trailing => cell.right() - 6.0,
+            CopyRailRole::Leading | CopyRailRole::Middle => cell.right(),
+            CopyRailRole::Solo => cell.right(),
+        };
+        rail_painter.hline(x0..=x1, rail_y, Stroke::new(2.5, p.accent.gamma_multiply(0.85)));
+    }
+
+    // 3. Image-hugging badges matching `crates/grid/src/render.rs`'s exact geometry.
     let img = fitted_image_rect(cell, item, thumb_aspect);
     let clipped_img = img.intersect(clipped_cell);
     if clipped_img.width() < 24.0 || clipped_img.height() < 24.0 {
@@ -942,15 +1527,13 @@ fn paint_tile_overlay(
     }
     let painter = ui.painter().with_clip_rect(clipped_img);
 
-    // Rejected dim scrim over the photograph only
     if item.is_rejected {
         painter.rect_filled(img, CornerRadius::same(3), Color32::from_black_alpha(115));
     }
 
-    // Crisp 120 Hz macOS hover ring around the photograph (never fogs the image's blacks)
     let tile_hov_id = ui.make_persistent_id(("grid-tile-hov", item.key));
     let tile_hovered = ui.rect_contains_pointer(clipped_img);
-    let tile_hov_t = ui.ctx().animate_bool_with_time(tile_hov_id, tile_hovered, 0.10);
+    let tile_hov_t = theme::anim_bool(ui.ctx(), tile_hov_id, tile_hovered, 0.10, st.extra.reduce_motion);
     if tile_hov_t > 0.01 {
         let stroke_alpha = (tile_hov_t * if p.dark { 110.0 } else { 130.0 }).round().clamp(0.0, 255.0) as u8;
         let stroke_col = if p.dark {
@@ -967,10 +1550,55 @@ fn paint_tile_overlay(
 
     let badge_bg = Color32::from_black_alpha(152);
     let badge_h = 15.0;
+
+    // Top-right `RAW+JPG` companion pill badge (`↓` toggle)
+    let mut top_right_x = img.right() - 5.0;
+    if st.extra.raw_jpg_paired_keys.contains(&item.key) {
+        let lbl = if st.extra.showing_jpeg_companion { "JPG (↓)" } else { "RAW+JPG" };
+        let g = painter.layout_no_wrap(lbl.to_owned(), FontId::new(8.5, semibold()), Color32::WHITE);
+        let bw = g.size().x + 8.0;
+        let r = Rect::from_min_size(Pos2::new(top_right_x - bw, img.top() + 5.0), Vec2::new(bw, badge_h));
+        painter.rect_filled(r, CornerRadius::same(3), badge_bg);
+        painter.galley(Pos2::new(r.center().x - g.size().x * 0.5, r.center().y - g.size().y * 0.5), g, Color32::WHITE);
+        top_right_x = r.left() - 4.0;
+    }
+
+    // Top-right Virtual-Copy group pill badge
+    if let Some(&role) = st.extra.copy_group_positions.get(&item.key)
+        && role != CopyRailRole::Solo
+    {
+        let label = match role {
+            CopyRailRole::Leading => "1",
+            CopyRailRole::Middle => "2",
+            CopyRailRole::Trailing => "C",
+            CopyRailRole::Solo => "",
+        };
+        let g = painter.layout_no_wrap(label.to_owned(), FontId::new(8.5, semibold()), Color32::WHITE);
+        let bw = 11.0 + g.size().x + 6.0;
+        let r = Rect::from_min_size(Pos2::new(top_right_x - bw, img.top() + 5.0), Vec2::new(bw, badge_h));
+        painter.rect_filled(r, CornerRadius::same(3), p.accent.gamma_multiply(0.82));
+        icons::paint(
+            &painter,
+            Rect::from_center_size(Pos2::new(r.left() + 7.0, r.center().y), Vec2::splat(9.0)),
+            Icon::VirtualCopy,
+            Color32::WHITE,
+        );
+        painter.galley(Pos2::new(r.left() + 13.0, r.center().y - g.size().y * 0.5), g, Color32::WHITE);
+    }
+
+    // Top-left `\` original badge on edited tiles when `grid_show_original` is active
+    if st.diagnostics.grid_show_original && item.has_edit {
+        let g = painter.layout_no_wrap("ORIG".to_owned(), FontId::new(8.5, semibold()), Color32::WHITE);
+        let bw = g.size().x + 8.0;
+        let r = Rect::from_min_size(Pos2::new(img.left() + 5.0, img.top() + 5.0), Vec2::new(bw, badge_h));
+        painter.rect_filled(r, CornerRadius::same(3), p.warning.gamma_multiply(0.88));
+        painter.galley(Pos2::new(r.center().x - g.size().x * 0.5, r.center().y - g.size().y * 0.5), g, Color32::WHITE);
+    }
+
     let badge_bottom = img.bottom() - 5.0;
     let badge_top = badge_bottom - badge_h;
 
-    // Bottom-right format badge (`JPG`, `PNG`, `HEIC`, `RAW`, `MOV 0:12` / `VID`)
+    // Bottom-right format badge
     let mut format_left = img.right() - 5.0;
     if let Some(fmt_label) = format_badge_label(item) {
         let galley = painter.layout_no_wrap(fmt_label, FontId::new(9.0, semibold()), Color32::WHITE);
@@ -1150,7 +1778,6 @@ fn grid_context_menu(
 
     ui.set_min_width(196.0);
 
-    // Rating 0..=5 submenu
     ui.menu_button(f.tr.t("filter-rating"), |ui| {
         ui.set_min_width(136.0);
         if menu_check_row(ui, p, &f.tr.t("filter-none"), cur_rating == 0) {
@@ -1166,7 +1793,6 @@ fn grid_context_menu(
         }
     });
 
-    // Color Label submenu
     ui.menu_button(f.tr.t("inspector-label"), |ui| {
         ui.set_min_width(148.0);
         if menu_check_row(ui, p, &f.tr.t("filter-none"), cur_label.is_none()) {
@@ -1182,13 +1808,11 @@ fn grid_context_menu(
         }
     });
 
-    // Reject / Unreject
     if ui.button(f.tr.t("ctx-reject")).clicked() {
         out.actions.push(Action::ToggleReject);
         ui.close();
     }
 
-    // Write Note… (T)
     if ui.button(f.tr.t("ctx-write-note")).clicked() {
         out.actions.push(Action::Command(catalog::ITEM_NOTE_POPOVER, Vec::new()));
         ui.close();
@@ -1196,7 +1820,6 @@ fn grid_context_menu(
 
     ui.separator();
 
-    // Add to Album submenu + New Album with Selection…
     ui.menu_button(f.tr.t("ctx-add-to-album"), |ui| {
         ui.set_min_width(172.0);
         if f.sidebar_data.albums.is_empty() {
@@ -1221,7 +1844,6 @@ fn grid_context_menu(
         }
     });
 
-    // Remove from Album (only when browsing an Album)
     if let SidebarScope::Album(album_key) = f.scope
         && ui.button(f.tr.t("ctx-remove-from-album")).clicked()
     {
@@ -1231,7 +1853,6 @@ fn grid_context_menu(
 
     ui.separator();
 
-    // Create Virtual Copy / Copy Adjustments / Paste Adjustments… / Export…
     if ui.button(f.tr.t("ctx-create-copy")).clicked() {
         out.actions.push(Action::CreateVirtualCopy);
         ui.close();
@@ -1254,7 +1875,6 @@ fn grid_context_menu(
 
     ui.separator();
 
-    // Put Back (when in Bin) / Move to Bin
     let bin_label = if is_binned {
         f.tr.t("ctx-put-back")
     } else {
@@ -1265,7 +1885,6 @@ fn grid_context_menu(
         ui.close();
     }
 
-    // Show in Finder
     if ui.button(f.tr.t("sidebar-reveal")).clicked() {
         if let Some(pos) = local_pos {
             out.actions.push(Action::GridContextReveal { pos });
@@ -1354,8 +1973,6 @@ fn new_album_with_selection_modal(
 
 // ---- Reusable header bar sub-controls --------------------------------------------
 
-/// Clean borderless Swift-style icon trigger for the minimalist 34 pt GridHeaderBar,
-/// with an optional 5 pt accent badge dot at the top-right corner when active.
 fn header_icon_button(
     ui: &mut Ui,
     p: &Palette,
@@ -1498,7 +2115,6 @@ fn menu_color_label_row(ui: &mut Ui, p: &Palette, color_key: &str, display: &str
     resp.clicked()
 }
 
-/// Sleek inline macOS thumbnail size slider (3 px track groove + circular thumb).
 fn mini_tile_slider(
     ui: &mut Ui,
     p: &Palette,
@@ -1564,8 +2180,6 @@ fn mini_tile_slider(
     changed
 }
 
-/// Sleek expandable rounded search input for the grid header bar.
-/// Returns `true` when Escape or Clear was triggered.
 fn header_search_field(
     ui: &mut Ui,
     p: &Palette,
@@ -1647,7 +2261,6 @@ fn header_search_field(
 
 // ---- Geometry & Formatting helpers -----------------------------------------------
 
-/// Item aspect ratio matching `to_grid_item` in the app (orientation-aware, `1.5` when unknown).
 fn item_aspect(item: &SessionItem) -> f32 {
     match item.pixel_size {
         Some((w, h)) if w > 0 && h > 0 => {
@@ -1657,9 +2270,6 @@ fn item_aspect(item: &SessionItem) -> f32 {
     }
 }
 
-/// The exact image rectangle the GPU grid draws inside `cell` (matching
-/// `crates/grid/src/render.rs`: reserves a clean 22 pt caption strip below
-/// when `cell.width() >= 84.0`, aspect-fits inside `(width, height - caption_h)`).
 fn fitted_image_rect(cell: Rect, item: &SessionItem, thumb_aspect: Option<f32>) -> Rect {
     let aspect = thumb_aspect
         .filter(|a| a.is_finite() && *a > 0.05 && *a < 20.0)
@@ -1734,7 +2344,6 @@ fn display_color_label(raw: &str, lang: Language) -> &str {
     }
 }
 
-/// Converts days since 1970-01-01 to `(year, month 1..=12, day 1..=31)`.
 fn civil_from_days(days: i32) -> (i64, u32, u32) {
     let z = i64::from(days) + 719_468;
     let era = z.div_euclid(146_097);
@@ -1775,7 +2384,6 @@ fn full_month(month: u32, lang: Language) -> &'static str {
 }
 
 fn weekday_name(days: i32, lang: Language) -> &'static str {
-    // 1970-01-01 (day 0) was Thursday (index 4 when Sunday = 0).
     const EN: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const DE: [&str; 7] = ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"];
     let idx = (i64::from(days) + 4).rem_euclid(7) as usize;
@@ -1785,8 +2393,6 @@ fn weekday_name(days: i32, lang: Language) -> &'static str {
     }
 }
 
-/// Formats a day number as a localized human-readable date matching Swift
-/// Mirume's day headers (`Thursday, October 9, 2025` / `Donnerstag, 9. Oktober 2025`).
 pub(crate) fn format_day_localized(days: i32, lang: Language) -> String {
     let (y, m, d) = civil_from_days(days);
     let wd = weekday_name(days, lang);
@@ -1797,14 +2403,12 @@ pub(crate) fn format_day_localized(days: i32, lang: Language) -> String {
     }
 }
 
-/// Formats a day number (days since 1970-01-01) as `YYYY-MM-DD`.
 #[cfg(test)]
 pub(crate) fn format_day(days: i32) -> String {
     let (y, m, d) = civil_from_days(days);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Formats a duration in seconds as `M:SS` or `H:MM:SS`.
 pub(crate) fn format_duration(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
     let h = total / 3600;
@@ -1813,7 +2417,6 @@ pub(crate) fn format_duration(secs: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
-/// UTF-8-safe middle truncation so filenames keep both prefix and extension.
 fn middle_truncate_to_width(painter: &egui::Painter, text: &str, font: &FontId, max_width: f32) -> String {
     if painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x <= max_width {
         return text.to_owned();

@@ -8,9 +8,11 @@
 
 use std::path::{Path, PathBuf};
 
+use mirume_develop::export_plan::ExportPresetLibrary;
 use mirume_fsio::write::WriteGate;
 use mirume_ui::chrome::{
-    EditMode, EditTab, FilmstripEdge, InspectorFace, Settings, SidebarScope, SortMode, SurroundBg, WindowUi,
+    AdvancedEditTab, EditMode, EditTab, FilmstripEdge, InspectorFace, Settings, SidebarScope, SortMode, SurroundBg,
+    WindowUi, WorkspaceTreeUi,
 };
 use mirume_ui::i18n::Language;
 use serde::{Deserialize, Serialize};
@@ -43,7 +45,15 @@ pub struct UiPrefs {
     pub language: Option<String>,
     pub cap_60: bool,
     pub write_xmp_ratings: bool,
+    pub write_xmp_edits: bool,
+    pub read_foreign_xmp: bool,
+    pub liquid_glass_transparency: bool,
+    pub rating_chime: bool,
     pub default_surround_bg: String,
+    pub advanced_tab: String,
+    pub workspace_tree: Option<WorkspaceTreeUi>,
+    pub export_presets: Option<ExportPresetLibrary>,
+    pub recent_projects: Vec<PathBuf>,
 }
 
 impl Default for UiPrefs {
@@ -74,7 +84,15 @@ impl Default for UiPrefs {
             language: None,
             cap_60: false,
             write_xmp_ratings: true,
+            write_xmp_edits: false,
+            read_foreign_xmp: true,
+            liquid_glass_transparency: true,
+            rating_chime: true,
             default_surround_bg: "dark".into(),
+            advanced_tab: "tone".into(),
+            workspace_tree: None,
+            export_presets: None,
+            recent_projects: Vec::new(),
         }
     }
 }
@@ -120,6 +138,18 @@ impl UiPrefs {
             "monochrome" => EditTab::Monochrome,
             _ => EditTab::Adjust,
         };
+        ui.advanced_tab = match self.advanced_tab.as_str() {
+            "base" => AdvancedEditTab::Base,
+            "crop_optics" => AdvancedEditTab::CropOptics,
+            "color" => AdvancedEditTab::Color,
+            "looks" => AdvancedEditTab::Looks,
+            "portrait" => AdvancedEditTab::Portrait,
+            "detail" => AdvancedEditTab::Detail,
+            _ => AdvancedEditTab::Tone,
+        };
+        if let Some(lib) = &self.export_presets {
+            ui.multi_export_sheet.library = lib.clone();
+        }
         ui.histogram_open = self.histogram_open;
         ui.navigator_open = self.navigator_open;
         ui.layers_open = self.layers_open;
@@ -211,6 +241,10 @@ impl UiPrefs {
             }),
             cap_60: settings.cap_60,
             write_xmp_ratings: settings.write_xmp_ratings,
+            write_xmp_edits: settings.write_xmp_edits,
+            read_foreign_xmp: settings.read_foreign_xmp,
+            liquid_glass_transparency: settings.liquid_glass_transparency,
+            rating_chime: settings.rating_chime,
             default_surround_bg: match settings.default_surround_bg {
                 SurroundBg::Black => "black",
                 SurroundBg::Dark => "dark",
@@ -219,6 +253,19 @@ impl UiPrefs {
                 SurroundBg::White => "white",
             }
             .into(),
+            advanced_tab: match ui.advanced_tab {
+                AdvancedEditTab::Base => "base",
+                AdvancedEditTab::CropOptics => "crop_optics",
+                AdvancedEditTab::Tone => "tone",
+                AdvancedEditTab::Color => "color",
+                AdvancedEditTab::Looks => "looks",
+                AdvancedEditTab::Portrait => "portrait",
+                AdvancedEditTab::Detail => "detail",
+            }
+            .into(),
+            workspace_tree: Some(ui.extra.workspace_tree.clone()),
+            export_presets: Some(ui.multi_export_sheet.library.clone()),
+            recent_projects: ui.extra.recent_projects.clone(),
         }
     }
 
@@ -262,6 +309,10 @@ impl UiPrefs {
             animate: false,
             auto_check_updates,
             write_xmp_ratings: self.write_xmp_ratings,
+            write_xmp_edits: self.write_xmp_edits,
+            read_foreign_xmp: self.read_foreign_xmp,
+            liquid_glass_transparency: self.liquid_glass_transparency,
+            rating_chime: self.rating_chime,
             default_surround_bg: match self.default_surround_bg.as_str() {
                 "black" => SurroundBg::Black,
                 "mid_grey" => SurroundBg::MidGrey,
@@ -269,7 +320,6 @@ impl UiPrefs {
                 "white" => SurroundBg::White,
                 _ => SurroundBg::Dark,
             },
-            ..Settings::default()
         }
     }
 }

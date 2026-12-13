@@ -13,8 +13,10 @@ pub use loader::{
 };
 pub use model::{
     CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MAX_ZOOM, MIN_COMPARE_SPLIT, MIN_ZOOM,
-    ViewSlot, ViewerBackground, ViewerItem, ViewerModel, ViewerView, ZoomMode, clamp_pan,
-    fit_scale, image_rect,
+    PointerSample, PointerSampleSlot, ViewSlot, ViewerBackground, ViewerDiagnostics, ViewerItem,
+    ViewerModel, ViewerView, ZoomMode, clamp_pan, fit_scale, image_rect, loupe_rect, loupe_zoom,
 };
 pub use raw_loader::{RawLoader, RawProvider, SandboxedRawProvider};
-pub use render::{ViewerColors, ViewerFrameStats, ViewerLayer, ViewerOptions, ViewerRenderer};
+pub use render::{
+    ViewerColors, ViewerFrameStats, ViewerLayer, ViewerOptions, ViewerRenderer, ViewerViewportId,
+};

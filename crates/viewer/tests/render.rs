@@ -647,3 +647,396 @@ fn histogram_slot_populates_updates_and_caches_at_idle() {
     let mean2 = mean_luma_bin(&h2);
     assert!(mean2 > mean1 + 30.0, "expected brighter histogram mean: {mean1} -> {mean2}");
 }
+
+fn read_px(off: &Offscreen, buf: &[u8], x: u32, y: u32) -> [f32; 4] {
+    let base = (y * off.row_bytes + x * 8) as usize;
+    [
+        f16_to_f32(u16::from_le_bytes([buf[base], buf[base + 1]])),
+        f16_to_f32(u16::from_le_bytes([buf[base + 2], buf[base + 3]])),
+        f16_to_f32(u16::from_le_bytes([buf[base + 4], buf[base + 5]])),
+        f16_to_f32(u16::from_le_bytes([buf[base + 6], buf[base + 7]])),
+    ]
+}
+
+#[test]
+fn multi_pane_viewer_viewports_fit_and_200pct_share_develop_without_overwrite() {
+    use mirume_develop::{EditRecipe, Exposure};
+    use mirume_viewer::{MemoryPreviews, ZoomMode};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU, skipped: {e}");
+            return;
+        }
+    };
+
+    // 128×128 image: outer border dark blue (30, 50, 140), inner 32×32 centre bright orange (220, 140, 40).
+    let (iw, ih) = (128u32, 128u32);
+    let mut rgba = Vec::with_capacity((iw * ih * 4) as usize);
+    for y in 0..ih {
+        for x in 0..iw {
+            let in_center = (48..80).contains(&x) && (48..80).contains(&y);
+            let c = if in_center { [220, 140, 40, 255] } else { [30, 50, 140, 255] };
+            rgba.extend_from_slice(&c);
+        }
+    }
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::from([(
+        11,
+        DecodedImage { width: iw, height: ih, rgba },
+    )]))));
+
+    let (full_w, full_h) = (512u32, 256u32);
+    let off = make_offscreen(&gpu, full_w, full_h);
+    let mut renderer = ViewerRenderer::new(&gpu.device, &gpu.queue, off.format, previews, ViewerOptions::default());
+
+    let items = Arc::new(vec![ViewerItem {
+        id: 11,
+        path: std::path::PathBuf::from("dual.jpg"),
+        kind: MediaKind::Image,
+        orientation: Some(1),
+    }]);
+    let recipe = EditRecipe {
+        exposure: Some(Exposure { exposure: 0.5, ..Exposure::default() }),
+        ..EditRecipe::default()
+    };
+
+    let mut fit_model = ViewerModel::new();
+    fit_model.set_items(Arc::clone(&items));
+    fit_model.set_current(Some(0));
+    fit_model.set_recipe(recipe.clone(), false);
+    fit_model.publish();
+    let fit_view = fit_model.view_slot().latest().unwrap();
+
+    let mut zoom_model = ViewerModel::new();
+    zoom_model.set_items(items);
+    zoom_model.set_current(Some(0));
+    zoom_model.set_recipe(recipe, false);
+    zoom_model.set_actual(2.0); // 200% zoom -> 256×256 fills pane; centre 32×32 becomes 64×64 (covers x=96..160 in pane)
+    zoom_model.publish();
+    let zoom_view = zoom_model.view_slot().latest().unwrap();
+
+    let left_rect = [0.0, 0.0, 256.0, 256.0];
+    let right_rect = [256.0, 0.0, 256.0, 256.0];
+
+    let started = Instant::now();
+    loop {
+        renderer.prepare_rect(&fit_view, left_rect);
+        renderer.prepare_secondary_viewport(2, &zoom_view, right_rect);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &off.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            renderer.draw_viewport(&mut pass, 0, (full_w, full_h));
+            renderer.draw_viewport(&mut pass, 2, (full_w, full_h));
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &off.target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &off.readback,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(off.row_bytes), rows_per_image: Some(off.h) },
+            },
+            wgpu::Extent3d { width: off.w, height: off.h, depth_or_array_layers: 1 },
+        );
+        gpu.queue.submit([enc.finish()]);
+        if !renderer.needs_frame() && renderer.last_stats().ready {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "multi-pane viewer never settled: needs_frame={}, stats={:?}, loader={:?}",
+            renderer.needs_frame(),
+            renderer.last_stats(),
+            renderer.loader_stats()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Both panes shared the same (item_id, recipe_hash) developed Rgba16Float output:
+    // DevelopEngine ran ONCE, not twice!
+    assert_eq!(renderer.develop_renders(), 1, "DevelopEngine should run only once across panes");
+
+    off.readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("poll");
+    let buf = off.readback.slice(..).get_mapped_range().expect("mapped").to_vec();
+    off.readback.unmap();
+
+    // Left pane (Fit -> 256×256 from 128×128 = 2×): corner (20, 20) is blue border; centre (128, 128) is orange.
+    let left_corner = read_px(&off, &buf, 20, 20);
+    let left_center = read_px(&off, &buf, 128, 128);
+    assert!(left_corner[2] > left_corner[0] * 3.0, "left pane corner should be blue, got {left_corner:?}");
+    assert!(left_center[0] > left_center[2] * 3.0, "left pane centre should be orange, got {left_center:?}");
+
+    // Verify with a 4× zoom on right pane so (256+40, 128) is STILL inside the orange centre
+    // while left pane (40, 128) is in the blue border — proving independent pane uniforms!
+    zoom_model.set_actual(4.0);
+    assert_eq!(zoom_model.zoom(), ZoomMode::Custom { scale: 4.0, pan: [0.0, 0.0] });
+    zoom_model.publish();
+    let zoom4_view = zoom_model.view_slot().latest().unwrap();
+
+    renderer.prepare_rect(&fit_view, left_rect);
+    renderer.prepare_secondary_viewport(2, &zoom4_view, right_rect);
+    assert_eq!(renderer.develop_renders(), 1, "changing zoom must reuse cached developed texture");
+
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &off.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        renderer.draw_viewport(&mut pass, 0, (full_w, full_h));
+        renderer.draw_viewport(&mut pass, 2, (full_w, full_h));
+    }
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: &off.target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &off.readback,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(off.row_bytes), rows_per_image: Some(off.h) },
+        },
+        wgpu::Extent3d { width: off.w, height: off.h, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit([enc.finish()]);
+    off.readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("poll");
+    let buf2 = off.readback.slice(..).get_mapped_range().expect("mapped").to_vec();
+    off.readback.unmap();
+
+    // At x=40 in left pane (Fit, 2×): u = 40/256 = 0.156 -> image x = 20 -> BLUE border!
+    // At x=256+70 in right pane (4× zoom, 512 px wide): u = (128+70)/512 = 0.387 -> image x = 49.5 -> ORANGE centre!
+    let p_left = read_px(&off, &buf2, 40, 128);
+    let p_right = read_px(&off, &buf2, 256 + 70, 128);
+    assert!(p_left[2] > p_left[0] * 3.0, "left pane must stay Fit (blue at x=40), got {p_left:?}");
+    assert!(p_right[0] > p_right[2] * 3.0, "right pane must be 400% zoom (orange at x=256+70), got {p_right:?}");
+}
+
+#[test]
+fn diagnostics_focus_peaking_clipping_zones_pointer_and_side_by_side() {
+    use mirume_develop::{EditRecipe, Exposure};
+    use mirume_viewer::{CompareMode, MemoryPreviews};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU, skipped: {e}");
+            return;
+        }
+    };
+
+    let (w, h) = (256u32, 256u32);
+    let off = make_offscreen(&gpu, w, h);
+
+    // Build a 256×256 synthetic test image:
+    // - Top half (y < 128):
+    //   - Left quarter (x < 64): pure black (0, 0, 0) -> shadow clip (Zone 0)
+    //   - Second quarter (64..128): pure white (255, 255, 255) -> highlight clip (Zone X)
+    //   - Sharp vertical edge at x = 64!
+    //   - Right half (x >= 128): smooth horizontal linear gradient 40..200 (zero high-frequency edges!)
+    // - Bottom half (y >= 128):
+    //   - Left half (x < 128): Zone V mid-grey (sRGB 128 -> display luma ~0.502 -> floor(0.502 * 11) = 5!)
+    //   - Right half (x >= 128): dark Zone I (sRGB 30 -> display luma ~0.118 -> floor(0.118 * 11) = 1!)
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let v = if y < 128 {
+                if x < 64 {
+                    0u8
+                } else if x < 128 {
+                    255u8
+                } else {
+                    (40 + ((x - 128) * 160 / 128)) as u8
+                }
+            } else if x < 128 {
+                128u8
+            } else {
+                30u8
+            };
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::from([(
+        99,
+        DecodedImage { width: w, height: h, rgba },
+    )]))));
+    let renderer = ViewerRenderer::new(&gpu.device, &gpu.queue, off.format, previews, ViewerOptions::default());
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 99,
+        path: std::path::PathBuf::from("diag.jpg"),
+        kind: MediaKind::Image,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+
+    // 1) Focus Peaking (P): lights up the sharp vertical edge at x=64 in neon green, ignores smooth gradient at x=192.
+    model.set_focus_peaking(true, 0.5);
+    let (_, buf_fp) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let edge_px = read_px(&off, &buf_fp, 64, 64);
+    let grad_px = read_px(&off, &buf_fp, 192, 64);
+    assert!(
+        edge_px[1] > 0.7 && edge_px[1] > edge_px[0] * 2.5 && edge_px[1] > edge_px[2] * 2.0,
+        "focus peaking should mark sharp edge at x=64 in neon green, got {edge_px:?}"
+    );
+    assert!(
+        (grad_px[0] - grad_px[1]).abs() < 0.02 && (grad_px[1] - grad_px[2]).abs() < 0.02,
+        "focus peaking must ignore smooth gradient at x=192, got {grad_px:?}"
+    );
+    model.set_focus_peaking(false, 0.5);
+
+    // 2) Clipping Warning (W): >= 0.998 red (x=96, y=64), <= 0.002 blue (x=32, y=64), mid-grey untouched (x=64, y=192).
+    model.set_clipping_warning(true);
+    let (_, buf_clip) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let hi_px = read_px(&off, &buf_clip, 96, 64);
+    let lo_px = read_px(&off, &buf_clip, 32, 64);
+    let mid_px = read_px(&off, &buf_clip, 64, 192);
+    assert!(hi_px[0] > 0.95 && hi_px[1] < 0.05 && hi_px[2] < 0.05, "highlight clip must be red, got {hi_px:?}");
+    assert!(lo_px[2] > 0.95 && lo_px[0] < 0.05 && lo_px[1] < 0.05, "shadow clip must be blue, got {lo_px:?}");
+    assert!(
+        (mid_px[0] - mid_px[1]).abs() < 0.02 && mid_px[0] > 0.15 && mid_px[0] < 0.30,
+        "mid-grey must remain neutral under clipping warning, got {mid_px:?}"
+    );
+    model.set_clipping_warning(false);
+
+    // 3) 11-Zone Ansel Adams Hatching: Zone V (bit 5) hatches mid-grey (bottom-left) ONLY, not dark Zone I (bottom-right).
+    model.set_active_zones_mask(1u16 << 5);
+    let (_, buf_z5) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let mut mid_hatched = 0u32;
+    let mut mid_unhatched = 0u32;
+    for dx in 0..12 {
+        let p = read_px(&off, &buf_z5, 40 + dx, 192);
+        let chroma = (p[0] - p[1]).abs().max((p[1] - p[2]).abs()).max((p[0] - p[2]).abs());
+        if chroma > 0.05 {
+            mid_hatched += 1;
+        } else {
+            mid_unhatched += 1;
+        }
+    }
+    assert!(
+        mid_hatched >= 4 && mid_unhatched >= 4,
+        "Zone V should produce 6 px diagonal hatching on mid-grey (hatched={mid_hatched}, unhatched={mid_unhatched})"
+    );
+    for dx in 0..12 {
+        let p = read_px(&off, &buf_z5, 180 + dx, 192);
+        let chroma = (p[0] - p[1]).abs().max((p[1] - p[2]).abs()).max((p[0] - p[2]).abs());
+        assert!(chroma < 0.02, "Zone I pixels must NOT be hatched when only Zone V is active, got {p:?}");
+    }
+    model.set_active_zones_mask(0);
+
+    // 4) Non-blocking 3×3 pointer sample readback over Zone V mid-grey (u=0.25, v=0.75).
+    model.set_pointer_uv(Some([0.25, 0.75]));
+    let _ = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let sample = layer.renderer_mut().flush_pointer_sample().expect("pointer sample populated");
+    assert_eq!(sample.zone, 5, "pointer over sRGB 128 should report Zone 5, got {sample:?}");
+    assert!((sample.display_luma - 0.502).abs() < 0.04, "unexpected display_luma: {sample:?}");
+    model.set_pointer_uv(None);
+
+    // 5) CompareMode::SideBySide: left half = untouched Before, right half = +1.5 EV After.
+    let boosted = EditRecipe {
+        exposure: Some(Exposure { exposure: 1.5, ..Exposure::default() }),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(boosted, false);
+    model.set_compare(CompareMode::SideBySide);
+    let (_, buf_sbs) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    // Viewport 256×256 -> left sub-viewport [0..127], right sub-viewport [129..256].
+    // Square 256×256 image fits inside 127×256 -> y in [64.5, 191.5]; bottom-left of image (mid-grey 128)
+    // sits at x = 32, y = 160 in left half and x = 129 + 32 = 161, y = 160 in right half!
+    let before_px = read_px(&off, &buf_sbs, 32, 160);
+    let after_px = read_px(&off, &buf_sbs, 161, 160);
+    let expected_before = srgb_to_linear(128);
+    assert!(
+        (before_px[0] - expected_before).abs() < 0.04,
+        "SideBySide left half should be untouched Before (~{expected_before:.3}), got {before_px:?}"
+    );
+    assert!(
+        after_px[0] > before_px[0] * 2.0,
+        "SideBySide right half should be +1.5 EV After (> 2x Before {:.3}), got {after_px:?}",
+        before_px[0]
+    );
+}
+
+#[test]
+fn live_graded_video_applies_develop_recipe_on_rgba16f() {
+    use mirume_develop::{EditRecipe, Exposure};
+    use mirume_viewer::MemoryPreviews;
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU, skipped: {e}");
+            return;
+        }
+    };
+
+    let (w, h) = (128u32, 128u32);
+    let off = make_offscreen(&gpu, w, h);
+
+    // Build a synthetic NV12 mid-grey video frame (Y = 126, UV = 128 -> BT.709 neutral mid-grey).
+    let y_plane = vec![126u8; (w * h) as usize];
+    let uv_plane = vec![128u8; ((w / 2) * (h / 2) * 2) as usize];
+    let desc = mirume_video::ColorDesc {
+        width: w,
+        height: h,
+        layout: mirume_video::PlaneLayout::SemiPlanar2,
+        alignment: mirume_video::BitAlignment::Unorm8,
+        ..Default::default()
+    };
+    let cpu_frame = mirume_video::CpuVideoFrame {
+        color: desc,
+        plane_y: y_plane,
+        stride_y: w,
+        plane_u: Some(uv_plane),
+        stride_u: w,
+        chroma_size: (w / 2, h / 2),
+        plane_v: None,
+        stride_v: 0,
+    };
+    let gpu_frame = cpu_frame.upload(&gpu.device, &gpu.queue).expect("upload video frame");
+
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::new())));
+    let mut renderer = ViewerRenderer::new(&gpu.device, &gpu.queue, off.format, previews, ViewerOptions::default());
+    renderer.inject_video_frame(500, gpu_frame);
+
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 500,
+        path: std::path::PathBuf::from("clip.mov"),
+        kind: MediaKind::Video,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+
+    // 1) Neutral video frame.
+    let (_, buf_neutral) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert!(layer.renderer().last_stats().video_active);
+    let neutral_px = read_px(&off, &buf_neutral, 64, 64);
+
+    // 2) Live graded video with +1.5 EV exposure through Rgba16Float -> DevelopEngine.
+    let boosted = EditRecipe {
+        exposure: Some(Exposure { exposure: 1.5, ..Exposure::default() }),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(boosted, false);
+    let (_, buf_graded) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let graded_px = read_px(&off, &buf_graded, 64, 64);
+    assert!(
+        graded_px[0] > neutral_px[0] * 2.0,
+        "graded video should apply +1.5 EV live (neutral={neutral_px:?}, graded={graded_px:?})"
+    );
+}

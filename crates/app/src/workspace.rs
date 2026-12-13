@@ -14,11 +14,12 @@ use mirume_fsio::write::WriteGate;
 use mirume_gpu::GpuContext;
 use mirume_grid::SortOrder;
 use mirume_media::{DecoderScratch, PreviewPurpose, ThumbnailStore};
-use mirume_session::{Item as SessionItem, ScanStats};
+use mirume_session::{Item as SessionItem, ScanStats, smart_album_matching_keys};
 use mirume_ui::chrome::{
-    AlbumEntry, AlbumGroupEntry, CompareChoice, ExportFormatChoice, ExportResizeChoice, FolderNode, GridFilter,
-    KindFilter, PasteEditsState, RatingFilter, RootEntry, SidebarData, SidebarScope, SmartAlbumEntry, SortMode,
-    StyleEntry, SurroundBg, TabHeader, TabKind, TeamStatusUi,
+    AlbumEntry, AlbumGroupEntry, CompareChoice, CopyRailRole, ExportFormatChoice, ExportResizeChoice, FocusDirection,
+    FolderNode, GridFilter, ImmichAlbumUi, KindFilter, PaneContentKind, PasteEditsState, RatingFilter, RootEntry,
+    SidebarData, SidebarScope, SmartAlbumEntry, SortMode, StyleEntry, SurroundBg, TabHeader, TabKind, TeamStatusUi,
+    WorkspaceLeafTab, WorkspaceNodeUi, WorkspaceSplitAxis, WorkspaceTreeUi,
 };
 use mirume_ui::i18n::Tr;
 use mirume_viewer::{CompareMode, ViewerBackground};
@@ -28,7 +29,16 @@ use mirume_viewer::{CompareMode, ViewerBackground};
 pub struct LibrarySnapshot {
     pub roots: Vec<PathBuf>,
     pub items: Vec<SessionItem>,
+    pub missing_items: Vec<SessionItem>,
     pub album_memberships: HashMap<i64, HashSet<i64>>,
+    pub smart_album_memberships: HashMap<i64, HashSet<i64>>,
+    pub raw_jpg_paired_keys: HashSet<i64>,
+    pub raw_to_jpeg_companion: HashMap<i64, PathBuf>,
+    pub copy_group_positions: HashMap<i64, CopyRailRole>,
+    pub immich_connected: bool,
+    pub immich_all_count: usize,
+    pub immich_bin_count: usize,
+    pub immich_albums: Vec<ImmichAlbumUi>,
     pub file_tags: HashMap<i64, Vec<String>>,
     pub styles: Vec<EditStyleRecord>,
     pub style_entries: Vec<StyleEntry>,
@@ -73,10 +83,49 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
         })
         .collect();
 
+    let missing_items: Vec<SessionItem> = library
+        .missing_rows()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            let root = root_paths.get(&r.root_key)?;
+            Some(SessionItem {
+                key: r.key,
+                root_key: r.root_key,
+                path: root.join(&r.rel),
+                rel_path: r.rel,
+                kind: r.kind,
+                size: r.size,
+                modified: r.modified.and_then(to_system_time),
+                modified_secs: r.modified,
+                pixel_size: r.pixel_width.zip(r.pixel_height),
+                orientation: r.orientation,
+                rating: r.rating,
+                is_rejected: r.is_rejected,
+                label: r.label,
+                camera_make: r.camera_make,
+                camera_model: r.camera_model,
+                has_edit: r.has_edit,
+                has_note: r.has_note,
+                is_binned: r.is_binned,
+                duration_seconds: r.duration_seconds,
+            })
+        })
+        .collect();
+
     let album_groups = library.album_groups().unwrap_or_default();
     let albums = library.albums().unwrap_or_default();
     let smart_albums = library.smart_albums().unwrap_or_default();
-    let missing_count = library.counts().map_or(0, |c| c.missing.max(0) as usize);
+    let mut smart_album_memberships: HashMap<i64, HashSet<i64>> = HashMap::with_capacity(smart_albums.len());
+    for sa in &smart_albums {
+        smart_album_memberships.insert(sa.key, smart_album_matching_keys(library, sa.key));
+    }
+    let missing_count = missing_items.len();
+    let (raw_jpg_paired_keys, raw_to_jpeg_companion) = compute_raw_jpg_pairs(&items);
+    let copy_group_positions = compute_copy_rail_roles(library, &items);
+
+    let (immich_connected, immich_all_count, immich_bin_count, immich_albums) = read_immich_snapshot(library);
+
     let album_memberships: HashMap<i64, HashSet<i64>> = library
         .all_album_memberships()
         .unwrap_or_default()
@@ -112,7 +161,16 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
     LibrarySnapshot {
         roots,
         items,
+        missing_items,
         album_memberships,
+        smart_album_memberships,
+        raw_jpg_paired_keys,
+        raw_to_jpeg_companion,
+        copy_group_positions,
+        immich_connected,
+        immich_all_count,
+        immich_bin_count,
+        immich_albums,
         file_tags,
         styles,
         style_entries,
@@ -122,6 +180,98 @@ pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Opti
         cache_bytes,
         last_scan,
     }
+}
+
+fn compute_raw_jpg_pairs(items: &[SessionItem]) -> (HashSet<i64>, HashMap<i64, PathBuf>) {
+    let mut jpegs_by_stem: HashMap<(i64, String, String), PathBuf> = HashMap::new();
+    for it in items {
+        if it.kind == MediaKind::Image
+            && let Some(ext) = it.path.extension().and_then(|e| e.to_str())
+            && (ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+            && let Some(stem) = it.path.file_stem().and_then(|s| s.to_str())
+        {
+            let dir = it.rel_path.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_lowercase());
+            jpegs_by_stem.insert((it.root_key, dir, stem.to_lowercase()), it.path.clone());
+        }
+    }
+    let mut paired = HashSet::new();
+    let mut map = HashMap::new();
+    for it in items {
+        if it.kind == MediaKind::Raw
+            && let Some(stem) = it.path.file_stem().and_then(|s| s.to_str())
+        {
+            let dir = it.rel_path.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_lowercase());
+            if let Some(jpg) = jpegs_by_stem.get(&(it.root_key, dir, stem.to_lowercase())) {
+                paired.insert(it.key);
+                map.insert(it.key, jpg.clone());
+            }
+        }
+    }
+    (paired, map)
+}
+
+fn compute_copy_rail_roles(library: &Library, items: &[SessionItem]) -> HashMap<i64, CopyRailRole> {
+    let mut out = HashMap::new();
+    let copy_counts: HashMap<i64, i64> = library
+        .read(|c| {
+            let mut st = c.prepare_cached("SELECT file_key, COUNT(*) FROM virtual_copy GROUP BY file_key")?;
+            let mut m = HashMap::new();
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                m.insert(r.get::<_, i64>(0)?, r.get::<_, i64>(1)?);
+            }
+            Ok(m)
+        })
+        .unwrap_or_default();
+    for it in items {
+        if copy_counts.get(&it.key).copied().unwrap_or(0) > 0 {
+            out.insert(it.key, CopyRailRole::Leading);
+        }
+    }
+    out
+}
+
+fn read_immich_snapshot(library: &Library) -> (bool, usize, usize, Vec<ImmichAlbumUi>) {
+    let accounts = library.immich_accounts().unwrap_or_default();
+    let Some(acct) = accounts.first() else {
+        return (false, 0, 0, Vec::new());
+    };
+    let (all_count, bin_count) = library
+        .read(|c| {
+            let all: i64 = c.query_row(
+                "SELECT COUNT(*) FROM immich_asset WHERE account_id = ?1 AND is_trashed = 0",
+                [&acct.id],
+                |r| r.get(0),
+            )?;
+            let bin: i64 = c.query_row(
+                "SELECT COUNT(*) FROM immich_asset WHERE account_id = ?1 AND is_trashed = 1",
+                [&acct.id],
+                |r| r.get(0),
+            )?;
+            Ok((all.max(0) as usize, bin.max(0) as usize))
+        })
+        .unwrap_or((0, 0));
+    let albums = library
+        .read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, name, asset_count, is_shared, role FROM immich_album WHERE account_id = ?1 ORDER BY name COLLATE NOCASE",
+            )?;
+            let rows = st
+                .query_map([&acct.id], |r| {
+                    let role: String = r.get(4)?;
+                    Ok(ImmichAlbumUi {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        count: r.get::<_, i64>(2)?.max(0) as usize,
+                        shared: r.get(3)?,
+                        read_only_viewer: role.eq_ignore_ascii_case("viewer"),
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    (true, all_count, bin_count, albums)
 }
 
 pub fn to_system_time(secs: f64) -> Option<SystemTime> {
@@ -263,11 +413,12 @@ pub fn build_sidebar_data(
     }
 }
 
-/// One browser/viewer workspace tab inside a window.
+/// One browser/viewer workspace tab inside a window pane.
 #[derive(Clone, Debug)]
 pub struct WorkspaceTab {
     pub id: u64,
     pub scope: SidebarScope,
+    pub multi_scopes: Vec<SidebarScope>,
     pub filter: GridFilter,
     pub viewing: bool,
     pub split: bool,
@@ -276,7 +427,19 @@ pub struct WorkspaceTab {
 
 impl WorkspaceTab {
     pub fn new(id: u64, scope: SidebarScope) -> Self {
-        Self { id, scope, filter: GridFilter::default(), viewing: false, split: false, selected_key: None }
+        Self {
+            id,
+            scope,
+            multi_scopes: Vec::new(),
+            filter: GridFilter::default(),
+            viewing: false,
+            split: false,
+            selected_key: None,
+        }
+    }
+
+    pub fn pane_kind(&self) -> PaneContentKind {
+        if self.viewing { PaneContentKind::Viewer } else { PaneContentKind::Grid }
     }
 
     pub fn kind(&self) -> TabKind {
@@ -339,45 +502,69 @@ impl WorkspaceTab {
 
 /// Filters and sorts `snap.items` for the given `scope` and `filter`, returning
 /// `(items, grid_sort_order)`.
+#[allow(dead_code)]
 pub fn filter_and_sort_items(
     snap: &LibrarySnapshot,
     scope: &SidebarScope,
     filter: &GridFilter,
 ) -> (Vec<SessionItem>, SortOrder) {
-    let q = filter.search.trim().to_ascii_lowercase();
-    let folder_prefix = match scope {
-        SidebarScope::Folder { rel_prefix, .. } => Some(format!("{}/", rel_prefix.trim_end_matches('/'))),
-        _ => None,
-    };
-    let album_set = match scope {
-        SidebarScope::Album(ak) => snap.album_memberships.get(ak),
-        _ => None,
-    };
+    filter_and_sort_items_multi(snap, scope, &[], filter)
+}
 
-    let mut out: Vec<SessionItem> = snap
+fn item_matches_scope(snap: &LibrarySnapshot, it: &SessionItem, scope: &SidebarScope) -> bool {
+    match scope {
+        SidebarScope::Bin => it.is_binned,
+        SidebarScope::MissingFiles => false,
+        SidebarScope::AllMedia => !it.is_binned,
+        SidebarScope::Root(rk) => !it.is_binned && it.root_key == *rk,
+        SidebarScope::Folder { root_key, rel_prefix } => {
+            if it.is_binned || it.root_key != *root_key {
+                false
+            } else {
+                let norm = it.rel_path.replace('\\', "/");
+                let prefix = format!("{}/", rel_prefix.trim_end_matches('/'));
+                norm == *rel_prefix || norm.starts_with(&prefix)
+            }
+        }
+        SidebarScope::Album(ak) => {
+            !it.is_binned && snap.album_memberships.get(ak).is_some_and(|s| s.contains(&it.key))
+        }
+        SidebarScope::SmartAlbum(sk) => {
+            !it.is_binned && snap.smart_album_memberships.get(sk).is_some_and(|s| s.contains(&it.key))
+        }
+        SidebarScope::Camera(cam) => !it.is_binned && item_camera_label(it).as_deref() == Some(cam.as_str()),
+        SidebarScope::UnknownCamera => !it.is_binned && item_camera_label(it).is_none(),
+        SidebarScope::CameraCard(_) | SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) => !it.is_binned,
+        SidebarScope::ImmichBin => it.is_binned,
+    }
+}
+
+/// Filters and sorts `snap.items` (and `snap.missing_items` when `MissingFiles` is selected)
+/// for `primary_scope` unioned with any `multi_scopes`.
+pub fn filter_and_sort_items_multi(
+    snap: &LibrarySnapshot,
+    primary_scope: &SidebarScope,
+    multi_scopes: &[SidebarScope],
+    filter: &GridFilter,
+) -> (Vec<SessionItem>, SortOrder) {
+    let q = filter.search.trim().to_ascii_lowercase();
+    let scopes: Vec<&SidebarScope> = if multi_scopes.is_empty() {
+        vec![primary_scope]
+    } else {
+        multi_scopes.iter().collect()
+    };
+    let include_missing = scopes.iter().any(|s| matches!(s, SidebarScope::MissingFiles));
+
+    let source_iter = snap
         .items
         .iter()
+        .filter(|it| scopes.iter().any(|s| item_matches_scope(snap, it, s)))
+        .chain(if include_missing { snap.missing_items.iter() } else { [].iter() });
+
+    let mut seen_keys = HashSet::new();
+    let mut out: Vec<SessionItem> = source_iter
         .filter(|it| {
-            let in_scope = match scope {
-                SidebarScope::Bin => it.is_binned,
-                SidebarScope::MissingFiles => false,
-                SidebarScope::AllMedia | SidebarScope::SmartAlbum(_) => !it.is_binned,
-                SidebarScope::Root(rk) => !it.is_binned && it.root_key == *rk,
-                SidebarScope::Folder { root_key, rel_prefix } => {
-                    if it.is_binned || it.root_key != *root_key {
-                        false
-                    } else {
-                        let norm = it.rel_path.replace('\\', "/");
-                        norm == *rel_prefix || folder_prefix.as_deref().is_some_and(|p| norm.starts_with(p))
-                    }
-                }
-                SidebarScope::Album(_) => !it.is_binned && album_set.is_some_and(|s| s.contains(&it.key)),
-                SidebarScope::Camera(cam) => !it.is_binned && item_camera_label(it).as_deref() == Some(cam.as_str()),
-                SidebarScope::UnknownCamera => !it.is_binned && item_camera_label(it).is_none(),
-                SidebarScope::CameraCard(_) | SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) => !it.is_binned,
-                SidebarScope::ImmichBin => it.is_binned,
-            };
-            if !in_scope {
+            if !seen_keys.insert(it.key) {
                 return false;
             }
 
@@ -682,6 +869,719 @@ pub fn run_export_job(
     }
 }
 
+// ---- Recursive Multi-Pane Workspace Tree (`WorkspaceManager`) --------------------
+
+const MAX_CLOSED_TABS: usize = 10;
+
+/// Internal recursive pane node owning live [`WorkspaceTab`] state.
+#[derive(Clone, Debug)]
+pub enum PaneNode {
+    Leaf {
+        pane_id: u64,
+        tabs: Vec<WorkspaceTab>,
+        active_tab_id: u64,
+        linked_peer: Option<u64>,
+    },
+    Split {
+        split_id: u64,
+        axis: WorkspaceSplitAxis,
+        ratio: f32,
+        first: Box<PaneNode>,
+        second: Box<PaneNode>,
+    },
+}
+
+impl PaneNode {
+    fn leaf_ids(&self, out: &mut Vec<u64>) {
+        match self {
+            Self::Leaf { pane_id, .. } => out.push(*pane_id),
+            Self::Split { first, second, .. } => {
+                first.leaf_ids(out);
+                second.leaf_ids(out);
+            }
+        }
+    }
+
+    fn find_leaf(&self, target: u64) -> Option<&Self> {
+        match self {
+            Self::Leaf { pane_id, .. } if *pane_id == target => Some(self),
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first.find_leaf(target).or_else(|| second.find_leaf(target)),
+        }
+    }
+
+    fn find_leaf_mut(&mut self, target: u64) -> Option<&mut Self> {
+        match self {
+            Self::Leaf { pane_id, .. } if *pane_id == target => Some(self),
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first.find_leaf_mut(target).or_else(|| second.find_leaf_mut(target)),
+        }
+    }
+
+    fn contains_leaf(&self, target: u64) -> bool {
+        self.find_leaf(target).is_some()
+    }
+
+    fn first_leaf_id(&self) -> u64 {
+        match self {
+            Self::Leaf { pane_id, .. } => *pane_id,
+            Self::Split { first, .. } => first.first_leaf_id(),
+        }
+    }
+
+    fn last_leaf_id(&self) -> u64 {
+        match self {
+            Self::Leaf { pane_id, .. } => *pane_id,
+            Self::Split { second, .. } => second.last_leaf_id(),
+        }
+    }
+
+    fn to_ui(&self, sidebar: &SidebarData, tr: &Tr) -> WorkspaceNodeUi {
+        match self {
+            Self::Leaf { pane_id, tabs, active_tab_id, linked_peer } => WorkspaceNodeUi::Leaf {
+                pane_id: *pane_id,
+                tabs: tabs
+                    .iter()
+                    .map(|t| WorkspaceLeafTab {
+                        id: t.id,
+                        title: t.title(sidebar, tr),
+                        kind: t.pane_kind(),
+                        scope: t.scope.clone(),
+                        filtered: t.filter.has_active_filters(),
+                    })
+                    .collect(),
+                active_tab_id: *active_tab_id,
+                linked_peer: *linked_peer,
+            },
+            Self::Split { split_id, axis, ratio, first, second } => WorkspaceNodeUi::Split {
+                split_id: *split_id,
+                axis: *axis,
+                ratio: *ratio,
+                first: Box::new(first.to_ui(sidebar, tr)),
+                second: Box::new(second.to_ui(sidebar, tr)),
+            },
+        }
+    }
+
+    fn set_split_ratio(&mut self, target_split_id: u64, new_ratio: f32) -> bool {
+        match self {
+            Self::Leaf { .. } => false,
+            Self::Split { split_id, ratio, first, second, .. } => {
+                if *split_id == target_split_id {
+                    *ratio = new_ratio.clamp(0.15, 0.85);
+                    true
+                } else {
+                    first.set_split_ratio(target_split_id, new_ratio)
+                        || second.set_split_ratio(target_split_id, new_ratio)
+                }
+            }
+        }
+    }
+
+    fn split_leaf(
+        &mut self,
+        target_pane_id: u64,
+        split_id: u64,
+        axis: WorkspaceSplitAxis,
+        new_leaf: PaneNode,
+    ) -> bool {
+        match self {
+            Self::Leaf { pane_id, .. } if *pane_id == target_pane_id => {
+                let placeholder = Self::Leaf {
+                    pane_id: 0,
+                    tabs: Vec::new(),
+                    active_tab_id: 0,
+                    linked_peer: None,
+                };
+                let current = std::mem::replace(self, placeholder);
+                *self = Self::Split {
+                    split_id,
+                    axis,
+                    ratio: 0.5,
+                    first: Box::new(current),
+                    second: Box::new(new_leaf),
+                };
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                first.split_leaf(target_pane_id, split_id, axis, new_leaf.clone())
+                    || second.split_leaf(target_pane_id, split_id, axis, new_leaf)
+            }
+        }
+    }
+
+    fn remove_empty_leaves(&mut self) -> bool {
+        match self {
+            Self::Leaf { tabs, .. } => tabs.is_empty(),
+            Self::Split { first, second, .. } => {
+                let f_empty = first.remove_empty_leaves();
+                let s_empty = second.remove_empty_leaves();
+                if f_empty && s_empty {
+                    return true;
+                }
+                if f_empty {
+                    let keep = std::mem::replace(
+                        second.as_mut(),
+                        Self::Leaf { pane_id: 0, tabs: Vec::new(), active_tab_id: 0, linked_peer: None },
+                    );
+                    *self = keep;
+                } else if s_empty {
+                    let keep = std::mem::replace(
+                        first.as_mut(),
+                        Self::Leaf { pane_id: 0, tabs: Vec::new(), active_tab_id: 0, linked_peer: None },
+                    );
+                    *self = keep;
+                }
+                false
+            }
+        }
+    }
+
+    fn clear_links_to(&mut self, dead_pane_id: u64) {
+        match self {
+            Self::Leaf { linked_peer, .. } => {
+                if *linked_peer == Some(dead_pane_id) {
+                    *linked_peer = None;
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.clear_links_to(dead_pane_id);
+                second.clear_links_to(dead_pane_id);
+            }
+        }
+    }
+
+    fn for_each_tab_mut(&mut self, f: &mut impl FnMut(&mut WorkspaceTab)) {
+        match self {
+            Self::Leaf { tabs, .. } => {
+                for t in tabs {
+                    f(t);
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.for_each_tab_mut(f);
+                second.for_each_tab_mut(f);
+            }
+        }
+    }
+
+    fn focus_neighbor(&self, focused: u64, dir: FocusDirection) -> Option<u64> {
+        match self {
+            Self::Leaf { .. } => None,
+            Self::Split { axis, first, second, .. } => {
+                let in_first = first.contains_leaf(focused);
+                let in_second = second.contains_leaf(focused);
+                if in_first {
+                    if let Some(inner) = first.focus_neighbor(focused, dir) {
+                        return Some(inner);
+                    }
+                    let crosses = matches!(
+                        (axis, dir),
+                        (WorkspaceSplitAxis::Horizontal, FocusDirection::Right)
+                            | (WorkspaceSplitAxis::Vertical, FocusDirection::Down)
+                    );
+                    if crosses {
+                        return Some(second.first_leaf_id());
+                    }
+                } else if in_second {
+                    if let Some(inner) = second.focus_neighbor(focused, dir) {
+                        return Some(inner);
+                    }
+                    let crosses = matches!(
+                        (axis, dir),
+                        (WorkspaceSplitAxis::Horizontal, FocusDirection::Left)
+                            | (WorkspaceSplitAxis::Vertical, FocusDirection::Up)
+                    );
+                    if crosses {
+                        return Some(first.last_leaf_id());
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Per-window recursive multi-pane workspace manager with 10-deep closed-tab stack
+/// (`⇧⌘T`), Linked Grid↔Viewer (`⌥⌘L`), and Tear-Off Tab support.
+#[derive(Clone, Debug)]
+pub struct WorkspaceManager {
+    pub root: PaneNode,
+    pub focused_pane_id: u64,
+    pub closed_tabs: Vec<WorkspaceTab>,
+    next_pane_id: u64,
+    next_split_id: u64,
+    next_tab_id: u64,
+}
+
+impl WorkspaceManager {
+    pub fn new(initial_tab: WorkspaceTab) -> Self {
+        let tid = initial_tab.id.max(1);
+        let mut tab = initial_tab;
+        tab.id = tid;
+        Self {
+            root: PaneNode::Leaf {
+                pane_id: 1,
+                tabs: vec![tab],
+                active_tab_id: tid,
+                linked_peer: None,
+            },
+            focused_pane_id: 1,
+            closed_tabs: Vec::new(),
+            next_pane_id: 2,
+            next_split_id: 1,
+            next_tab_id: tid + 1,
+        }
+    }
+
+    pub fn leaf_ids(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.root.leaf_ids(&mut out);
+        out
+    }
+
+    pub fn pane_count(&self) -> usize {
+        self.leaf_ids().len()
+    }
+
+    pub fn has_split(&self) -> bool {
+        self.pane_count() > 1
+    }
+
+    pub fn active_tab(&self) -> &WorkspaceTab {
+        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf(self.focused_pane_id) {
+            if let Some(t) = tabs.iter().find(|t| t.id == *active_tab_id) {
+                return t;
+            }
+            if let Some(first) = tabs.first() {
+                return first;
+            }
+        }
+        let first_id = self.root.first_leaf_id();
+        if let Some(PaneNode::Leaf { tabs, .. }) = self.root.find_leaf(first_id)
+            && let Some(t) = tabs.first()
+        {
+            return t;
+        }
+        unreachable!("workspace always keeps at least one tab")
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut WorkspaceTab {
+        let pid = if self.root.contains_leaf(self.focused_pane_id) {
+            self.focused_pane_id
+        } else {
+            let first_id = self.root.first_leaf_id();
+            self.focused_pane_id = first_id;
+            first_id
+        };
+        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pid) {
+            let aid = *active_tab_id;
+            let pos = tabs.iter().position(|t| t.id == aid).unwrap_or(0);
+            return &mut tabs[pos];
+        }
+        unreachable!("workspace always keeps at least one tab")
+    }
+
+    pub fn focused_pane_tabs(&self) -> &[WorkspaceTab] {
+        if let Some(PaneNode::Leaf { tabs, .. }) = self.root.find_leaf(self.focused_pane_id) {
+            tabs
+        } else {
+            &[]
+        }
+    }
+
+    pub fn focused_pane_active_tab_id(&self) -> u64 {
+        self.active_tab().id
+    }
+
+    pub fn total_tab_count(&self) -> usize {
+        fn count(node: &PaneNode) -> usize {
+            match node {
+                PaneNode::Leaf { tabs, .. } => tabs.len(),
+                PaneNode::Split { first, second, .. } => count(first) + count(second),
+            }
+        }
+        count(&self.root)
+    }
+
+    pub fn to_tree_ui(&self, sidebar: &SidebarData, tr: &Tr) -> WorkspaceTreeUi {
+        WorkspaceTreeUi {
+            root: self.root.to_ui(sidebar, tr),
+            focused_pane_id: self.focused_pane_id,
+            closed_tabs_count: self.closed_tabs.len(),
+        }
+    }
+
+    pub fn tab_headers_for_focused_pane(&self, sidebar: &SidebarData, tr: &Tr) -> Vec<TabHeader> {
+        let active_id = self.focused_pane_active_tab_id();
+        self.focused_pane_tabs()
+            .iter()
+            .map(|t| t.header(t.id == active_id, sidebar, tr))
+            .collect()
+    }
+
+    pub fn for_each_tab_mut(&mut self, mut f: impl FnMut(&mut WorkspaceTab)) {
+        self.root.for_each_tab_mut(&mut f);
+    }
+
+    pub fn push_closed_tab(&mut self, tab: WorkspaceTab) {
+        self.closed_tabs.push(tab);
+        if self.closed_tabs.len() > MAX_CLOSED_TABS {
+            let overflow = self.closed_tabs.len() - MAX_CLOSED_TABS;
+            self.closed_tabs.drain(..overflow);
+        }
+    }
+
+    pub fn new_tab(&mut self, scope: SidebarScope) -> u64 {
+        let tid = self.next_tab_id;
+        self.next_tab_id += 1;
+        let pid = self.focused_pane_id;
+        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pid) {
+            tabs.push(WorkspaceTab::new(tid, scope));
+            *active_tab_id = tid;
+        }
+        tid
+    }
+
+    pub fn duplicate_tab(&mut self, tab_id: u64) -> Option<u64> {
+        let found = self.find_tab_cloned(tab_id)?;
+        let tid = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut dup = found;
+        dup.id = tid;
+        let pid = self.focused_pane_id;
+        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pid) {
+            tabs.push(dup);
+            *active_tab_id = tid;
+            return Some(tid);
+        }
+        None
+    }
+
+    fn find_tab_cloned(&self, tab_id: u64) -> Option<WorkspaceTab> {
+        fn walk(node: &PaneNode, tab_id: u64) -> Option<WorkspaceTab> {
+            match node {
+                PaneNode::Leaf { tabs, .. } => tabs.iter().find(|t| t.id == tab_id).cloned(),
+                PaneNode::Split { first, second, .. } => walk(first, tab_id).or_else(|| walk(second, tab_id)),
+            }
+        }
+        walk(&self.root, tab_id)
+    }
+
+    pub fn select_tab(&mut self, tab_id: u64) -> bool {
+        fn walk(node: &mut PaneNode, tab_id: u64) -> Option<u64> {
+            match node {
+                PaneNode::Leaf { pane_id, tabs, active_tab_id, .. } => {
+                    if tabs.iter().any(|t| t.id == tab_id) {
+                        *active_tab_id = tab_id;
+                        return Some(*pane_id);
+                    }
+                    None
+                }
+                PaneNode::Split { first, second, .. } => walk(first, tab_id).or_else(|| walk(second, tab_id)),
+            }
+        }
+        if let Some(pid) = walk(&mut self.root, tab_id) {
+            self.focused_pane_id = pid;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn select_relative_tab(&mut self, delta: isize) -> bool {
+        let pid = self.focused_pane_id;
+        let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pid) else {
+            return false;
+        };
+        if tabs.len() <= 1 {
+            return false;
+        }
+        let cur = tabs.iter().position(|t| t.id == *active_tab_id).unwrap_or(0) as isize;
+        let len = tabs.len() as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        *active_tab_id = tabs[next].id;
+        true
+    }
+
+    /// Removes `tab_id` from its pane (pushing onto the 10-deep `closed_tabs` stack) and prunes
+    /// any emptied split leaf. Returns `false` if this is the last remaining tab in the window.
+    pub fn close_tab(&mut self, tab_id: u64) -> bool {
+        if self.total_tab_count() <= 1 {
+            return false;
+        }
+        if let Some((removed, emptied_pane)) = self.extract_tab(tab_id) {
+            self.push_closed_tab(removed);
+            if let Some(dead) = emptied_pane {
+                self.root.clear_links_to(dead);
+            }
+            if !self.root.contains_leaf(self.focused_pane_id) {
+                self.focused_pane_id = self.root.first_leaf_id();
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn close_other_tabs(&mut self, keep_id: u64) -> bool {
+        let pid = self.focused_pane_id;
+        let mut removed = Vec::new();
+        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pid) {
+            if tabs.len() <= 1 {
+                return false;
+            }
+            let mut kept = Vec::new();
+            for tab in std::mem::take(tabs) {
+                if tab.id == keep_id {
+                    kept.push(tab);
+                } else {
+                    removed.push(tab);
+                }
+            }
+            if kept.is_empty()
+                && let Some(first) = removed.pop()
+            {
+                kept.push(first);
+            }
+            *active_tab_id = kept[0].id;
+            *tabs = kept;
+        }
+        for t in removed {
+            self.push_closed_tab(t);
+        }
+        true
+    }
+
+    pub fn reopen_closed_tab(&mut self) -> Option<u64> {
+        let mut tab = self.closed_tabs.pop()?;
+        let tid = self.next_tab_id;
+        self.next_tab_id += 1;
+        tab.id = tid;
+        let pid = self.focused_pane_id;
+        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pid) {
+            tabs.push(tab);
+            *active_tab_id = tid;
+            return Some(tid);
+        }
+        None
+    }
+
+    /// Removes `tab_id` from this window so the caller can spawn a secondary `winit` window with it.
+    /// Returns `None` if it is the only remaining tab in this window.
+    pub fn tear_off_tab(&mut self, tab_id: u64) -> Option<WorkspaceTab> {
+        if self.total_tab_count() <= 1 {
+            return None;
+        }
+        let (tab, emptied_pane) = self.extract_tab(tab_id)?;
+        if let Some(dead) = emptied_pane {
+            self.root.clear_links_to(dead);
+        }
+        if !self.root.contains_leaf(self.focused_pane_id) {
+            self.focused_pane_id = self.root.first_leaf_id();
+        }
+        Some(tab)
+    }
+
+    fn extract_tab(&mut self, tab_id: u64) -> Option<(WorkspaceTab, Option<u64>)> {
+        fn walk(node: &mut PaneNode, tab_id: u64) -> Option<(WorkspaceTab, Option<u64>)> {
+            match node {
+                PaneNode::Leaf { pane_id, tabs, active_tab_id, .. } => {
+                    let pos = tabs.iter().position(|t| t.id == tab_id)?;
+                    let removed = tabs.remove(pos);
+                    if tabs.is_empty() {
+                        return Some((removed, Some(*pane_id)));
+                    }
+                    if *active_tab_id == tab_id {
+                        let next_idx = pos.min(tabs.len() - 1);
+                        *active_tab_id = tabs[next_idx].id;
+                    }
+                    Some((removed, None))
+                }
+                PaneNode::Split { first, second, .. } => walk(first, tab_id).or_else(|| walk(second, tab_id)),
+            }
+        }
+        let (tab, emptied) = walk(&mut self.root, tab_id)?;
+        if emptied.is_some() {
+            let _ = self.root.remove_empty_leaves();
+        }
+        Some((tab, emptied))
+    }
+
+    /// Splits the focused pane along `axis` (`⌘\` Horizontal / `⇧⌘\` Vertical), spawning a
+    /// sibling pane (linked to the focused pane when `link_to_focused` is true).
+    pub fn split_focused_pane(
+        &mut self,
+        axis: WorkspaceSplitAxis,
+        new_viewing: bool,
+        link_to_focused: bool,
+    ) -> u64 {
+        let src = self.active_tab().clone();
+        let src_pane_id = self.focused_pane_id;
+        let new_pane_id = self.next_pane_id;
+        self.next_pane_id += 1;
+        let split_id = self.next_split_id;
+        self.next_split_id += 1;
+        let new_tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        let mut new_tab = src;
+        new_tab.id = new_tab_id;
+        new_tab.viewing = new_viewing;
+        new_tab.split = false;
+
+        let linked_peer = link_to_focused.then_some(src_pane_id);
+        let new_leaf = PaneNode::Leaf {
+            pane_id: new_pane_id,
+            tabs: vec![new_tab],
+            active_tab_id: new_tab_id,
+            linked_peer,
+        };
+        if self.root.split_leaf(src_pane_id, split_id, axis, new_leaf) {
+            if link_to_focused
+                && let Some(PaneNode::Leaf { linked_peer: src_link, .. }) = self.root.find_leaf_mut(src_pane_id)
+            {
+                *src_link = Some(new_pane_id);
+            }
+            self.focused_pane_id = new_pane_id;
+        }
+        new_pane_id
+    }
+
+    pub fn set_split_ratio(&mut self, split_id: u64, ratio: f32) -> bool {
+        self.root.set_split_ratio(split_id, ratio)
+    }
+
+    pub fn focus_pane(&mut self, pane_id: u64) -> bool {
+        if self.root.contains_leaf(pane_id) {
+            self.focused_pane_id = pane_id;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn focus_pane_in_direction(&mut self, dir: FocusDirection) -> bool {
+        if let Some(target) = self.root.focus_neighbor(self.focused_pane_id, dir) {
+            self.focused_pane_id = target;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn focus_next_pane(&mut self, backwards: bool) -> bool {
+        let ids = self.leaf_ids();
+        if ids.len() <= 1 {
+            return false;
+        }
+        let pos = ids.iter().position(|&id| id == self.focused_pane_id).unwrap_or(0) as isize;
+        let delta = if backwards { -1 } else { 1 };
+        let next = (pos + delta).rem_euclid(ids.len() as isize) as usize;
+        self.focused_pane_id = ids[next];
+        true
+    }
+
+    /// Toggles Linked Grid↔Viewer (`⌥⌘L`) on `pane_id`: links it to another pane if unlinked,
+    /// or clears the link symmetrically if already linked.
+    pub fn toggle_link_pane(&mut self, pane_id: u64) -> bool {
+        let existing_peer = match self.root.find_leaf(pane_id) {
+            Some(PaneNode::Leaf { linked_peer, .. }) => *linked_peer,
+            _ => return false,
+        };
+        if let Some(peer) = existing_peer {
+            if let Some(PaneNode::Leaf { linked_peer, .. }) = self.root.find_leaf_mut(pane_id) {
+                *linked_peer = None;
+            }
+            if let Some(PaneNode::Leaf { linked_peer, .. }) = self.root.find_leaf_mut(peer)
+                && *linked_peer == Some(pane_id)
+            {
+                *linked_peer = None;
+            }
+            return true;
+        }
+        let other = self.leaf_ids().into_iter().find(|&id| id != pane_id);
+        let Some(peer_id) = other else {
+            return false;
+        };
+        if let Some(PaneNode::Leaf { linked_peer, .. }) = self.root.find_leaf_mut(pane_id) {
+            *linked_peer = Some(peer_id);
+        }
+        if let Some(PaneNode::Leaf { linked_peer, .. }) = self.root.find_leaf_mut(peer_id) {
+            *linked_peer = Some(pane_id);
+        }
+        true
+    }
+
+    /// Propagates the active selection `file_key` from the focused pane to its linked peer (if any).
+    pub fn sync_linked_selection(&mut self, file_key: Option<i64>) -> bool {
+        let peer = match self.root.find_leaf(self.focused_pane_id) {
+            Some(PaneNode::Leaf { linked_peer, .. }) => *linked_peer,
+            _ => None,
+        };
+        let Some(peer_id) = peer else { return false };
+        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(peer_id)
+            && let Some(tab) = tabs.iter_mut().find(|t| t.id == *active_tab_id)
+        {
+            tab.selected_key = file_key;
+            return true;
+        }
+        false
+    }
+
+    /// Moves `tab_id` into `target_pane_id` (or splits `target_pane_id` if `split` is `Some`).
+    pub fn move_tab_to_pane(
+        &mut self,
+        tab_id: u64,
+        target_pane_id: u64,
+        split: Option<WorkspaceSplitAxis>,
+    ) -> bool {
+        if self.total_tab_count() <= 1 {
+            return false;
+        }
+        let Some((tab, emptied)) = self.extract_tab(tab_id) else {
+            return false;
+        };
+        if let Some(dead) = emptied {
+            self.root.clear_links_to(dead);
+        }
+        let target = if self.root.contains_leaf(target_pane_id) {
+            target_pane_id
+        } else {
+            self.root.first_leaf_id()
+        };
+        match split {
+            Some(axis) => {
+                let new_pane_id = self.next_pane_id;
+                self.next_pane_id += 1;
+                let split_id = self.next_split_id;
+                self.next_split_id += 1;
+                let tid = tab.id;
+                let leaf = PaneNode::Leaf {
+                    pane_id: new_pane_id,
+                    tabs: vec![tab],
+                    active_tab_id: tid,
+                    linked_peer: None,
+                };
+                self.root.split_leaf(target, split_id, axis, leaf);
+                self.focused_pane_id = new_pane_id;
+                true
+            }
+            None => {
+                if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(target) {
+                    let tid = tab.id;
+                    tabs.push(tab);
+                    *active_tab_id = tid;
+                    self.focused_pane_id = target;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,5 +1686,77 @@ mod tests {
         let (binned, _) = filter_and_sort_items(&snap, &SidebarScope::Bin, &GridFilter::default());
         assert_eq!(binned.len(), 1);
         assert_eq!(binned[0].key, 3);
+    }
+
+    #[test]
+    fn workspace_manager_splits_links_focuses_and_tears_off_tabs() {
+        let mut ws = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        assert_eq!(ws.pane_count(), 1);
+        assert!(!ws.has_split());
+
+        // Split Right (`⌘\`) with linked viewer pane
+        let p2 = ws.split_focused_pane(WorkspaceSplitAxis::Horizontal, true, true);
+        assert_eq!(ws.pane_count(), 2);
+        assert_eq!(ws.focused_pane_id, p2);
+        assert!(ws.active_tab().viewing);
+
+        // Focus Left (`⌥⌘←`) back to pane 1 (Grid)
+        assert!(ws.focus_pane_in_direction(FocusDirection::Left));
+        assert_eq!(ws.focused_pane_id, 1);
+
+        // Linked selection syncs to pane 2
+        assert!(ws.sync_linked_selection(Some(42)));
+        assert!(ws.focus_pane(p2));
+        assert_eq!(ws.active_tab().selected_key, Some(42));
+
+        // Toggle unlink (`⌥⌘L`)
+        assert!(ws.toggle_link_pane(p2));
+        assert!(!ws.sync_linked_selection(Some(99)));
+
+        // Open 12 tabs and close them -> 10-deep closed_tabs stack (`⇧⌘T`)
+        for _ in 0..12 {
+            let tid = ws.new_tab(SidebarScope::AllMedia);
+            assert!(ws.close_tab(tid));
+        }
+        assert_eq!(ws.closed_tabs.len(), 10);
+        assert!(ws.reopen_closed_tab().is_some());
+        assert_eq!(ws.closed_tabs.len(), 9);
+
+        // Tear-off tab extracts cleanly for a secondary winit window (p2 had 2 tabs after reopen)
+        let tear_id = ws.active_tab().id;
+        let torn = ws.tear_off_tab(tear_id).expect("tear off reopened tab");
+        assert_eq!(torn.id, tear_id);
+        assert_eq!(ws.pane_count(), 2);
+
+        // Tearing off the last tab in p2 collapses the split back to 1 pane
+        let last_p2_tab = ws.active_tab().id;
+        let torn2 = ws.tear_off_tab(last_p2_tab).expect("tear off last tab in p2");
+        assert_eq!(torn2.id, last_p2_tab);
+        assert_eq!(ws.pane_count(), 1);
+    }
+
+    #[test]
+    fn raw_jpg_pairing_and_multi_scope_union() {
+        let raw = SessionItem {
+            kind: MediaKind::Raw,
+            ..make_item(1, 1, "Day1/DSC0001.ARW", Some(5), false)
+        };
+        let jpg = make_item(2, 1, "Day1/DSC0001.JPG", Some(3), false);
+        let other = make_item(3, 2, "Other/IMG_2.JPG", Some(4), false);
+        let (paired, map) = compute_raw_jpg_pairs(&[raw.clone(), jpg.clone(), other.clone()]);
+        assert!(paired.contains(&1));
+        assert_eq!(map.get(&1), Some(&jpg.path));
+
+        let snap = LibrarySnapshot {
+            items: vec![raw, jpg, other],
+            ..Default::default()
+        };
+        let (union, _) = filter_and_sort_items_multi(
+            &snap,
+            &SidebarScope::Root(1),
+            &[SidebarScope::Root(1), SidebarScope::Root(2)],
+            &GridFilter::default(),
+        );
+        assert_eq!(union.len(), 3);
     }
 }

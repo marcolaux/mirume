@@ -2,6 +2,7 @@
 //! the wanted list, and implements `mirume_gpu::Layer` so a window's render
 //! thread can draw the grid under the chrome.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -11,8 +12,12 @@ use bytemuck::{Pod, Zeroable};
 use crate::cache::{CLASS_PX, Cache, Class, PAGE, cells_per_page, class_for};
 use crate::layout::{Mode, Placed};
 use crate::loader::{Decoder, Loader, LoaderStats, Request, UploadTarget, lock};
-use crate::model::{View, ViewSlot};
+use crate::model::{CopyGroupRole, View, ViewSlot};
 use crate::source::{SourceError, ThumbnailSource};
+
+/// Identifies an independent grid pane inside a multi-pane [`GridRenderer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GridViewportId(pub u64);
 
 /// Colours in linear light, premultiplied alpha.
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +110,24 @@ struct Instance {
 const IMAGE: u32 = 0;
 const SOLID: u32 = 1;
 const RING: u32 = 2;
+const SOLID_MASKED: u32 = 3;
+
+const CORNER_TL: u32 = 1;
+const CORNER_TR: u32 = 2;
+const CORNER_BR: u32 = 4;
+const CORNER_BL: u32 = 8;
+
+struct ViewportState {
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
+    drawn: u32,
+    rect: mirume_gpu::PxRect,
+    last_scroll: f64,
+    direction: f64,
+    cache_generation: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -143,6 +166,7 @@ pub struct GridRenderer {
     visible: Vec<Placed>,
     region: Vec<(u32, u8)>,
     wants: Vec<Request>,
+    viewports: HashMap<u64, ViewportState>,
 }
 
 impl GridRenderer {
@@ -237,6 +261,7 @@ impl GridRenderer {
             visible: Vec::new(),
             region: Vec::new(),
             wants: Vec::new(),
+            viewports: HashMap::new(),
         })
     }
 
@@ -253,6 +278,22 @@ impl GridRenderer {
     pub fn refresh_thumbnails(&mut self) {
         self.loader.clear_failed();
         self.pending = true;
+    }
+
+    /// Evicts `ids` from the GPU thumbnail texture-array cache and forgets
+    /// previous load failures so updated edited thumbnails (or virtual copies)
+    /// reload cleanly on the next frame.
+    pub fn invalidate_ids(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        {
+            let mut cache = lock(&self.cache);
+            for &id in ids {
+                cache.pool.evict_id(id);
+            }
+        }
+        self.loader.invalidate_ids(ids);
     }
 
     /// Cell edge of the current class, cells it could hold, thumbnails held,
@@ -357,111 +398,32 @@ impl GridRenderer {
 
         let mut cache = lock(&self.cache);
         let pool = &mut cache.pool;
+        let show_original = view.show_original;
         // Never want more than the cache holds.
         let capacity = (pool.page_count() * cells_per_page(class)) as usize;
         let limit = (capacity * 9 / 10).max(visible_tiles);
         self.region.truncate(limit);
         for &(index, priority) in &self.region {
             if let Some(it) = items.get(index as usize) {
-                pool.touch(it.id, class, base + priority as u64);
+                pool.touch_variant(it.id, class, show_original, base + priority as u64);
             }
         }
 
         // Instances.
         let instances_started = Instant::now();
-        let colors = self.options.colors;
-        let scale = view.scale as f32;
-        let (ox, oy) = match layout.params.mode {
-            Mode::Grid => (0.0, view.scroll),
-            Mode::Strip => (view.scroll, 0.0),
-        };
         self.instances.clear();
-        self.instances.push(solid([0.0, 0.0, viewport_px.0, viewport_px.1], colors.background, 0.0));
-        let page = PAGE as f32;
-        let focus = view.selection.focus();
-        for p in &self.visible {
-            match *p {
-                Placed::Header { .. } => {
-                    // Swift-parity day headers render cleanly as crisp typography directly
-                    // on the canvas in `grid_ui`, without a heavy dark pill background.
-                }
-                Placed::Tile { index, rect } => {
-                    stats.visible += 1;
-                    let Some(item) = items.get(index as usize) else { continue };
-                    let best = pool.best(item.id, class);
-                    if let Some((_, c, false)) = best {
-                        // Keep a stand-in alive while drawn, but let anything
-                        // on screen or ahead take its cell.
-                        pool.touch(item.id, c, base + 1);
-                    }
-                    let aspect = best.map(|(r, _, _)| r.w as f32 / r.h.max(1) as f32).unwrap_or_else(|| item.aspect());
-                    let tile = rect.w as f32;
-                    // Reserve a clean 22 pt caption strip below each tile (matching Swift
-                    // `AssetCell`) when tiles are large enough for filenames, so captions
-                    // never cover the photograph on either landscape or portrait frames.
-                    let caption_h = if tile >= 84.0 { 22.0 } else { 0.0 };
-                    let img_h_box = (tile - caption_h).max(16.0);
-                    let (w, h) = if tile / img_h_box <= aspect {
-                        (tile, tile / aspect)
-                    } else {
-                        (img_h_box * aspect, img_h_box)
-                    };
-                    let x = (rect.x - ox) as f32 + (tile - w) / 2.0;
-                    let y = (rect.y - oy) as f32 + (img_h_box - h) / 2.0;
-                    let px = [x * scale, y * scale, w * scale, h * scale];
-                    match best {
-                        Some((r, c, exact)) => {
-                            if !exact {
-                                stats.stale += 1;
-                            }
-                            let (cx, cy) = r.origin(c);
-                            let (cx, cy) = (cx as f32, cy as f32);
-                            self.instances.push(Instance {
-                                rect: px,
-                                uv: [
-                                    (cx + 0.5) / page,
-                                    (cy + 0.5) / page,
-                                    (cx + r.w as f32 - 0.5) / page,
-                                    (cy + r.h as f32 - 0.5) / page,
-                                ],
-                                color: [0.0; 4],
-                                layer: r.page(),
-                                kind: IMAGE,
-                                radius: 3.0 * scale,
-                                param: 0.0,
-                            });
-                        }
-                        None => {
-                            // A hole with no thumbnail is final, not missing.
-                            if !self.loader.is_failed(item.id) {
-                                stats.missing += 1;
-                            }
-                            self.instances.push(solid(px, colors.placeholder, 3.0 * scale));
-                        }
-                    }
-                    let selected = view.selection.contains(index);
-                    let focused = focus == Some(index);
-                    if selected || focused {
-                        let grow = 3.0 * scale;
-                        let ring = [px[0] - grow, px[1] - grow, px[2] + 2.0 * grow, px[3] + 2.0 * grow];
-                        let (color, width) = match (selected, focused) {
-                            (true, true) => (colors.accent, 3.5 * scale),
-                            (true, false) => (colors.accent, 2.5 * scale),
-                            _ => (colors.focus, 1.5 * scale),
-                        };
-                        self.instances.push(Instance {
-                            rect: ring,
-                            uv: [0.0; 4],
-                            color,
-                            layer: 0,
-                            kind: RING,
-                            radius: 6.0 * scale,
-                            param: width,
-                        });
-                    }
-                }
-            }
-        }
+        build_view_instances(
+            view,
+            viewport_px,
+            &self.visible,
+            class,
+            base,
+            self.options.colors,
+            pool,
+            &self.loader,
+            &mut self.instances,
+            &mut stats,
+        );
         stats.instances_ms = ms(instances_started);
 
         // The next wanted list.
@@ -469,9 +431,9 @@ impl GridRenderer {
         self.wants.clear();
         for &(index, priority) in &self.region {
             if let Some(it) = items.get(index as usize)
-                && !pool.has(it.id, class)
+                && !pool.has_variant(it.id, class, show_original)
             {
-                self.wants.push(Request { id: it.id, class, priority });
+                self.wants.push(Request { id: it.id, class, priority, original: show_original });
             }
         }
         drop(cache);
@@ -499,6 +461,224 @@ impl GridRenderer {
         stats
     }
 
+    /// Prepares multiple independent grid panes in one frame, giving each pane
+    /// its own uniform + instance GPU buffers while sharing the single GPU
+    /// thumbnail texture-array cache and loader worker pool.
+    ///
+    /// Visible and prefetch windows across all panes are unioned when feeding
+    /// the loader, with the first (focused) pane given the highest priority.
+    pub fn prepare_viewports(&mut self, viewports: &[(u64, &View, mirume_gpu::PxRect)]) -> FrameStats {
+        let started = Instant::now();
+        let mut stats = FrameStats::default();
+        self.settled_seen = self.loader.settled_count();
+        let uploads = self.loader.upload_count();
+        self.frame += 1;
+        self.clock.store(self.frame, Ordering::Release);
+        let base = self.frame * 4;
+
+        if viewports.is_empty() {
+            self.loader.set_wanted(&[]);
+            self.pending = false;
+            stats.prepare_ms = ms(started);
+            self.stats = stats;
+            return stats;
+        }
+
+        // Choose the sharpest size class needed by any active pane.
+        let current = lock(&self.cache).class;
+        let mut class = 2u8;
+        for (_, view, rect) in viewports {
+            if !rect.is_empty() {
+                let c = class_for(view.layout.params.tile * view.scale, Some(current));
+                class = class.min(c);
+            }
+        }
+        if class != current {
+            self.set_class(class);
+        }
+
+        // Collect per-pane visible lists and unioned wanted priorities.
+        let mut per_pane_visible: Vec<Vec<Placed>> = Vec::with_capacity(viewports.len());
+        let mut union_wants: Vec<(i64, bool, u8)> = Vec::new();
+        let mut seen_want: HashMap<(i64, bool), usize> = HashMap::new();
+
+        for (pane_idx, (vp_id, view, rect)) in viewports.iter().enumerate() {
+            if rect.is_empty() {
+                per_pane_visible.push(Vec::new());
+                continue;
+            }
+            if pane_idx == 0 && !self.items_seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, &view.items)) {
+                self.loader.clear_failed();
+                self.items_seen = Some(view.items.clone());
+            }
+            let layout = &*view.layout;
+            let items = &*view.items;
+            let len = layout.viewport_len();
+            let (from, to) = (view.scroll, view.scroll + len);
+            let direction = {
+                let st = self.viewports.get_mut(vp_id);
+                if let Some(vp) = st {
+                    let delta = view.scroll - vp.last_scroll;
+                    if delta.abs() > 0.5 {
+                        vp.direction = delta.signum();
+                    }
+                    vp.last_scroll = view.scroll;
+                    vp.direction
+                } else {
+                    1.0
+                }
+            };
+
+            let mut vis = Vec::new();
+            layout.visit(from, to, |p| vis.push(p));
+
+            let vis_prio = if pane_idx == 0 { 3u8 } else { 2u8 };
+            let ahead_prio = if pane_idx == 0 { 2u8 } else { 1u8 };
+            let behind_prio = 1u8;
+            let orig = view.show_original;
+
+            let mut add_want = |index: u32, prio: u8| {
+                if let Some(it) = items.get(index as usize) {
+                    let key = (it.id, orig);
+                    if let Some(&pos) = seen_want.get(&key) {
+                        if prio > union_wants[pos].2 {
+                            union_wants[pos].2 = prio;
+                        }
+                    } else {
+                        seen_want.insert(key, union_wants.len());
+                        union_wants.push((it.id, orig, prio));
+                    }
+                }
+            };
+
+            for p in &vis {
+                if let Placed::Tile { index, .. } = *p {
+                    add_want(index, vis_prio);
+                }
+            }
+            let ahead = self.options.ahead * len;
+            let behind = self.options.behind * len;
+            let (ahead_range, behind_range) =
+                if direction >= 0.0 { ((to, to + ahead), (from - behind, from)) } else { ((from - ahead, from), (to, to + behind)) };
+            let mut tmp = Vec::new();
+            layout.visit(ahead_range.0, ahead_range.1, |p| {
+                if let Placed::Tile { index, .. } = p {
+                    tmp.push(index);
+                }
+            });
+            if direction < 0.0 {
+                tmp.reverse();
+            }
+            for index in tmp.drain(..) {
+                add_want(index, ahead_prio);
+            }
+            layout.visit(behind_range.0, behind_range.1, |p| {
+                if let Placed::Tile { index, .. } = p {
+                    tmp.push(index);
+                }
+            });
+            if direction >= 0.0 {
+                tmp.reverse();
+            }
+            for index in tmp {
+                add_want(index, behind_prio);
+            }
+            per_pane_visible.push(vis);
+        }
+        // Highest priority first, preserving insertion order within each tier.
+        union_wants.sort_by_key(|a| std::cmp::Reverse(a.2));
+        stats.region_ms = ms(started);
+
+        let mut cache = lock(&self.cache);
+        let cache_gen = cache.pool.generation;
+        let capacity = (cache.pool.page_count() * cells_per_page(class)) as usize;
+        let min_visible: usize = per_pane_visible.iter().map(Vec::len).sum();
+        union_wants.truncate((capacity * 9 / 10).max(min_visible));
+        for &(id, orig, prio) in &union_wants {
+            cache.pool.touch_variant(id, class, orig, base + prio as u64);
+        }
+
+        // Build and upload each pane's own uniform & instance buffers.
+        let instances_started = Instant::now();
+        for (pane_idx, (vp_id, view, rect)) in viewports.iter().enumerate() {
+            let vp = self.viewports.entry(*vp_id).or_insert_with(|| {
+                let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("grid viewport uniforms"),
+                    size: std::mem::size_of::<Uniforms>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind_group =
+                    make_bind_group(&self.device, &self.pipeline, &uniforms, &self.sampler, &cache.texture);
+                let instance_capacity = 1024;
+                let instance_buffer = make_instance_buffer(&self.device, instance_capacity);
+                ViewportState {
+                    uniforms,
+                    bind_group,
+                    instance_buffer,
+                    instance_capacity,
+                    drawn: 0,
+                    rect: *rect,
+                    last_scroll: view.scroll,
+                    direction: 1.0,
+                    cache_generation: cache_gen,
+                }
+            });
+            if vp.cache_generation != cache_gen {
+                vp.bind_group =
+                    make_bind_group(&self.device, &self.pipeline, &vp.uniforms, &self.sampler, &cache.texture);
+                vp.cache_generation = cache_gen;
+            }
+            vp.rect = *rect;
+            if rect.is_empty() {
+                vp.drawn = 0;
+                continue;
+            }
+            self.instances.clear();
+            build_view_instances(
+                view,
+                (rect.w, rect.h),
+                &per_pane_visible[pane_idx],
+                class,
+                base,
+                self.options.colors,
+                &mut cache.pool,
+                &self.loader,
+                &mut self.instances,
+                &mut stats,
+            );
+            let u = Uniforms { size: [rect.w.max(1.0), rect.h.max(1.0)], _pad: [0.0; 2] };
+            self.queue.write_buffer(&vp.uniforms, 0, bytemuck::bytes_of(&u));
+            if self.instances.len() > vp.instance_capacity {
+                vp.instance_capacity = self.instances.len().next_power_of_two();
+                vp.instance_buffer = make_instance_buffer(&self.device, vp.instance_capacity);
+            }
+            self.queue.write_buffer(&vp.instance_buffer, 0, bytemuck::cast_slice(&self.instances));
+            vp.drawn = self.instances.len() as u32;
+        }
+        stats.instances_ms = ms(instances_started);
+
+        let wants_started = Instant::now();
+        self.wants.clear();
+        for &(id, orig, priority) in &union_wants {
+            if !cache.pool.has_variant(id, class, orig) {
+                self.wants.push(Request { id, class, priority, original: orig });
+            }
+        }
+        drop(cache);
+        stats.wanted = self.wants.len() as u32;
+        self.loader.set_wanted(&self.wants);
+        stats.wants_ms = ms(wants_started);
+
+        stats.uploads = (uploads - self.uploads_seen) as u32;
+        self.uploads_seen = uploads;
+        stats.class = class;
+        self.pending = (stats.missing > 0 || stats.stale > 0) && self.loader.busy();
+        stats.prepare_ms = ms(started);
+        self.stats = stats;
+        stats
+    }
+
     /// Draws the prepared frame into a pass whose viewport is the grid's area.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.drawn == 0 {
@@ -509,6 +689,210 @@ impl GridRenderer {
         pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
         pass.draw(0..4, 0..self.drawn);
     }
+
+    /// Draws a single pane prepared via [`Self::prepare_viewports`] into `pass`,
+    /// setting and then restoring viewport and scissor rectangles against `full_size`.
+    pub fn draw_viewport(&self, pass: &mut wgpu::RenderPass<'_>, id: u64, full_size: (u32, u32)) {
+        let Some(vp) = self.viewports.get(&id) else { return };
+        if vp.drawn == 0 || vp.rect.is_empty() || full_size.0 == 0 || full_size.1 == 0 {
+            return;
+        }
+        let fw = full_size.0 as f32;
+        let fh = full_size.1 as f32;
+        let x0 = vp.rect.x.clamp(0.0, fw).floor();
+        let y0 = vp.rect.y.clamp(0.0, fh).floor();
+        let x1 = (vp.rect.x + vp.rect.w).clamp(x0, fw).floor();
+        let y1 = (vp.rect.y + vp.rect.h).clamp(y0, fh).floor();
+        let w = (x1 - x0).max(0.0);
+        let h = (y1 - y0).max(0.0);
+        if w < 1.0 || h < 1.0 {
+            return;
+        }
+        pass.set_viewport(x0, y0, w, h, 0.0, 1.0);
+        pass.set_scissor_rect(x0 as u32, y0 as u32, w as u32, h as u32);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &vp.bind_group, &[]);
+        pass.set_vertex_buffer(0, vp.instance_buffer.slice(..));
+        pass.draw(0..4, 0..vp.drawn);
+        pass.set_viewport(0.0, 0.0, fw, fh, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, full_size.0, full_size.1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_view_instances(
+    view: &View,
+    viewport_px: (f32, f32),
+    visible: &[Placed],
+    class: Class,
+    base: u64,
+    colors: Colors,
+    pool: &mut crate::cache::Pool,
+    loader: &Loader,
+    instances: &mut Vec<Instance>,
+    stats: &mut FrameStats,
+) {
+    let layout = &*view.layout;
+    let items = &*view.items;
+    let scale = view.scale as f32;
+    let (ox, oy) = match layout.params.mode {
+        Mode::Grid => (0.0, view.scroll),
+        Mode::Strip => (view.scroll, 0.0),
+    };
+    instances.push(solid([0.0, 0.0, viewport_px.0, viewport_px.1], colors.background, 0.0));
+    let page = PAGE as f32;
+    let focus = view.selection.focus();
+    let show_original = view.show_original;
+    let gutter = (layout.params.gap as f32) * 0.5;
+
+    for p in visible {
+        match *p {
+            Placed::Header { .. } => {
+                // Swift-parity day headers render cleanly as crisp typography directly
+                // on the canvas in `grid_ui`, without a heavy dark pill background.
+            }
+            Placed::Tile { index, rect } => {
+                stats.visible += 1;
+                let Some(item) = items.get(index as usize) else { continue };
+                let tile = rect.w as f32;
+                let role = view.copy_rails.get(&item.id).copied().unwrap_or(CopyGroupRole::Solo);
+
+                // Connected Virtual-Copy backdrop extending half a gutter toward
+                // connected neighbors (matching Swift `AssetCell.swift`).
+                let group_rect_pt = if role != CopyGroupRole::Solo {
+                    let extend_left = match role {
+                        CopyGroupRole::Middle | CopyGroupRole::Trailing => gutter,
+                        CopyGroupRole::Leading => 2.0,
+                        CopyGroupRole::Solo => 0.0,
+                    };
+                    let extend_right = match role {
+                        CopyGroupRole::Leading | CopyGroupRole::Middle => gutter,
+                        CopyGroupRole::Trailing => 2.0,
+                        CopyGroupRole::Solo => 0.0,
+                    };
+                    let gr = [
+                        (rect.x - ox) as f32 - extend_left,
+                        (rect.y - oy) as f32 - 2.0,
+                        tile + extend_left + extend_right,
+                        tile + 3.0,
+                    ];
+                    let backdrop_mask = match role {
+                        CopyGroupRole::Leading => CORNER_TL | CORNER_BL,
+                        CopyGroupRole::Middle => 0,
+                        CopyGroupRole::Trailing => CORNER_TR | CORNER_BR,
+                        CopyGroupRole::Solo => 0,
+                    };
+                    instances.push(solid_masked(
+                        [gr[0] * scale, gr[1] * scale, gr[2] * scale, gr[3] * scale],
+                        premul_alpha(colors.accent, 0.08),
+                        6.0 * scale,
+                        backdrop_mask,
+                    ));
+                    Some(gr)
+                } else {
+                    None
+                };
+
+                let best = pool.best_variant(item.id, class, show_original);
+                if let Some((_, c, false)) = best {
+                    // Keep a stand-in alive while drawn, but let anything
+                    // on screen or ahead take its cell.
+                    pool.touch_variant(item.id, c, show_original, base + 1);
+                }
+                let aspect = best.map(|(r, _, _)| r.w as f32 / r.h.max(1) as f32).unwrap_or_else(|| item.aspect());
+                // Reserve a clean 22 pt caption strip below each tile (matching Swift
+                // `AssetCell`) when tiles are large enough for filenames, so captions
+                // never cover the photograph on either landscape or portrait frames.
+                let caption_h = if tile >= 84.0 { 22.0 } else { 0.0 };
+                let img_h_box = (tile - caption_h).max(16.0);
+                let (w, h) = if tile / img_h_box <= aspect {
+                    (tile, tile / aspect)
+                } else {
+                    (img_h_box * aspect, img_h_box)
+                };
+                let x = (rect.x - ox) as f32 + (tile - w) / 2.0;
+                let y = (rect.y - oy) as f32 + (img_h_box - h) / 2.0;
+                let px = [x * scale, y * scale, w * scale, h * scale];
+                match best {
+                    Some((r, c, exact)) => {
+                        if !exact {
+                            stats.stale += 1;
+                        }
+                        let (cx, cy) = r.origin(c);
+                        let (cx, cy) = (cx as f32, cy as f32);
+                        instances.push(Instance {
+                            rect: px,
+                            uv: [
+                                (cx + 0.5) / page,
+                                (cy + 0.5) / page,
+                                (cx + r.w as f32 - 0.5) / page,
+                                (cy + r.h as f32 - 0.5) / page,
+                            ],
+                            color: [0.0; 4],
+                            layer: r.page(),
+                            kind: IMAGE,
+                            radius: 3.0 * scale,
+                            param: 0.0,
+                        });
+                    }
+                    None => {
+                        // A hole with no thumbnail is final, not missing.
+                        if !loader.is_failed(item.id, show_original) {
+                            stats.missing += 1;
+                        }
+                        instances.push(solid(px, colors.placeholder, 3.0 * scale));
+                    }
+                }
+
+                // Connected Virtual-Copy top accent rail (2.5 pt tall, 0.65 alpha, 1.5 pt radius).
+                if let Some(gr) = group_rect_pt {
+                    let rail_mask = match role {
+                        CopyGroupRole::Leading => CORNER_TL,
+                        CopyGroupRole::Middle => 0,
+                        CopyGroupRole::Trailing => CORNER_TR,
+                        CopyGroupRole::Solo => 0,
+                    };
+                    instances.push(solid_masked(
+                        [gr[0] * scale, gr[1] * scale, gr[2] * scale, 2.5 * scale],
+                        premul_alpha(colors.accent, 0.65),
+                        1.5 * scale,
+                        rail_mask,
+                    ));
+                }
+
+                let selected = view.selection.contains(index);
+                let focused = focus == Some(index);
+                if selected || focused {
+                    let grow = 3.0 * scale;
+                    let ring = [px[0] - grow, px[1] - grow, px[2] + 2.0 * grow, px[3] + 2.0 * grow];
+                    let (color, width) = match (selected, focused) {
+                        (true, true) => (colors.accent, 3.5 * scale),
+                        (true, false) => (colors.accent, 2.5 * scale),
+                        _ => (colors.focus, 1.5 * scale),
+                    };
+                    instances.push(Instance {
+                        rect: ring,
+                        uv: [0.0; 4],
+                        color,
+                        layer: 0,
+                        kind: RING,
+                        radius: 6.0 * scale,
+                        param: width,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn premul_alpha(color: [f32; 4], alpha: f32) -> [f32; 4] {
+    let a = alpha.clamp(0.0, 1.0);
+    let src_a = color[3].max(1e-5);
+    [color[0] / src_a * a, color[1] / src_a * a, color[2] / src_a * a, a]
+}
+
+fn solid_masked(rect: [f32; 4], color: [f32; 4], radius: f32, corner_mask: u32) -> Instance {
+    Instance { rect, uv: [0.0; 4], color, layer: corner_mask, kind: SOLID_MASKED, radius, param: 0.0 }
 }
 
 fn ms(since: Instant) -> f64 {
@@ -575,6 +959,10 @@ impl GridLayer {
 
     pub fn renderer_mut(&mut self) -> &mut GridRenderer {
         &mut self.renderer
+    }
+
+    pub fn slot(&self) -> &ViewSlot {
+        &self.slot
     }
 }
 

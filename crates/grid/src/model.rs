@@ -6,6 +6,7 @@
 //! may run on the window's render thread; the hand-over is one `Arc` behind a
 //! mutex held for nanoseconds.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,21 @@ use crate::item::{Item, Run, SortOrder, day_runs, find, locate};
 use crate::layout::{Hit, Layout, Mode, Params, Placed, Rect};
 use crate::nav::{self, Nav};
 use crate::selection::{Modifiers, Selection};
+
+/// Position of an item within a connected Virtual-Copy family rail (matching
+/// Swift `AssetCell.swift` `CopyGroupPosition`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CopyGroupRole {
+    /// Not part of a multi-version virtual-copy family.
+    #[default]
+    Solo,
+    /// First tile (original) of a connected copy family; connects right.
+    Leading,
+    /// Interior virtual copy; connects left and right.
+    Middle,
+    /// Last virtual copy in the family; connects left.
+    Trailing,
+}
 
 /// Which item stays put through a relayout, and where on screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,6 +49,13 @@ pub struct View {
     /// Pixels per point.
     pub scale: f64,
     pub selection: Arc<Selection>,
+    /// Optional Virtual-Copy connected rail roles keyed by item id.
+    pub copy_rails: Arc<HashMap<i64, CopyGroupRole>>,
+    /// Optional set of paired RAW+JPG item ids.
+    pub paired_items: Arc<HashSet<i64>>,
+    /// When `true` (`\` key held), the grid renders untouched original thumbnails
+    /// instead of edited thumbnails.
+    pub show_original: bool,
     /// Bumped on every publish.
     pub serial: u64,
 }
@@ -79,6 +102,9 @@ pub struct GridModel {
     /// away (the Swift grid's `placeAnchor` rule).
     sticky: Option<Anchor>,
     selection: Arc<Selection>,
+    copy_rails: Arc<HashMap<i64, CopyGroupRole>>,
+    paired_items: Arc<HashSet<i64>>,
+    show_original: bool,
     serial: u64,
     dirty: bool,
     slot: ViewSlot,
@@ -99,6 +125,9 @@ impl GridModel {
             scroll: 0.0,
             sticky: None,
             selection,
+            copy_rails: Arc::new(HashMap::new()),
+            paired_items: Arc::new(HashSet::new()),
+            show_original: false,
             serial: 0,
             dirty: true,
             slot: ViewSlot::default(),
@@ -147,6 +176,45 @@ impl GridModel {
     /// The renderer's end of the hand-over.
     pub fn view_slot(&self) -> ViewSlot {
         self.slot.clone()
+    }
+
+    /// Sets the Virtual-Copy connected rail roles keyed by item id.
+    pub fn set_copy_rail_roles(&mut self, roles: HashMap<i64, CopyGroupRole>) {
+        if *self.copy_rails != roles {
+            self.copy_rails = Arc::new(roles);
+            self.dirty = true;
+        }
+    }
+
+    /// Returns the Virtual-Copy rail role for `id` (`Solo` when absent).
+    pub fn copy_rail_role(&self, id: i64) -> CopyGroupRole {
+        self.copy_rails.get(&id).copied().unwrap_or(CopyGroupRole::Solo)
+    }
+
+    /// Sets the set of paired RAW+JPG item ids.
+    pub fn set_paired_items(&mut self, paired: HashSet<i64>) {
+        if *self.paired_items != paired {
+            self.paired_items = Arc::new(paired);
+            self.dirty = true;
+        }
+    }
+
+    /// True if `id` is a paired RAW+JPG item.
+    pub fn is_paired(&self, id: i64) -> bool {
+        self.paired_items.contains(&id)
+    }
+
+    /// Toggles showing untouched original embedded thumbnails (`\` key).
+    pub fn set_show_original(&mut self, show_original: bool) {
+        if self.show_original != show_original {
+            self.show_original = show_original;
+            self.dirty = true;
+        }
+    }
+
+    /// True when showing untouched original thumbnails (`\` key).
+    pub fn show_original(&self) -> bool {
+        self.show_original
     }
 
     /// The anchor the next relayout keeps in place: the sticky one, or the
@@ -457,6 +525,9 @@ impl GridModel {
             scroll: self.scroll,
             scale: self.scale,
             selection: self.selection.clone(),
+            copy_rails: self.copy_rails.clone(),
+            paired_items: self.paired_items.clone(),
+            show_original: self.show_original,
             serial: self.serial,
         }
     }

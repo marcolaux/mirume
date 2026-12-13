@@ -20,6 +20,7 @@
 //! grid tier's) `thumbs.sqlite`.
 
 pub mod cache;
+pub mod edited_thumb;
 mod item;
 pub mod layout;
 mod loader;
@@ -29,11 +30,18 @@ mod render;
 pub mod selection;
 mod source;
 
+pub use edited_thumb::{
+    EDITED_THUMB_JPEG_QUALITY, EDITED_THUMB_MAX_EDGE, EditedThumbJob, EditedThumbWorker,
+    render_edited_thumbnail_jpeg,
+};
 pub use item::{Item, MediaKind, Run, SortOrder, day_number, day_runs, find, locate};
 pub use layout::{Hit, Layout, Mode, Params, Placed, Rect, Section};
 pub use loader::{Decoder, LoaderStats};
-pub use model::{Anchor, GridModel, View, ViewSlot};
+pub use model::{Anchor, CopyGroupRole, GridModel, View, ViewSlot};
 pub use nav::Nav;
-pub use render::{Colors, FrameStats, GridLayer, GridRenderer, RenderOptions};
+pub use render::{Colors, FrameStats, GridLayer, GridRenderer, GridViewportId, RenderOptions};
 pub use selection::{Modifiers, Selection};
-pub use source::{MemoryThumbnails, SourceError, SqliteThumbnails, ThumbnailReader, ThumbnailSource};
+pub use source::{
+    DualThumbnailSource, EditedThumbStore, MemoryThumbnails, SourceError, SqliteThumbnails,
+    ThumbnailReader, ThumbnailSource,
+};

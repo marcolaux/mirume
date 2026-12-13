@@ -827,8 +827,11 @@ fn history_and_tone_curve_endpoint_checks() {
     assert!(ToneCurve::default().is_identity());
     let crushed = ToneCurve { points: vec![CurvePoint::new(0.2, 0.0), CurvePoint::new(1.0, 1.0)] };
     assert!(!crushed.is_identity());
-    let clamped = ToneCurve { points: vec![CurvePoint::new(0.2, 0.2), CurvePoint::new(1.0, 1.0)] };
-    assert!(!clamped.is_identity());
+    // Swift EditRecipe.swift:293 drops a curve channel as identity iff every point satisfies |x - y| < 1e-9.
+    let on_diag = ToneCurve { points: vec![CurvePoint::new(0.2, 0.2), CurvePoint::new(1.0, 1.0)] };
+    assert!(on_diag.is_identity());
+    let off_diag = ToneCurve { points: vec![CurvePoint::new(0.2, 0.2 + 1e-6), CurvePoint::new(1.0, 1.0)] };
+    assert!(!off_diag.is_identity());
 }
 
 #[test]
@@ -889,4 +892,144 @@ fn crs_import_handles_hostile_garbage_without_panicking_or_out_of_range() {
     assert!(recipe.sharpening.map_or(1.0, |s| s.radius) >= Sharpening::RADIUS_MIN);
     assert!(recipe.grain.map_or(0.0, |g| g.amount) <= 100.0);
     assert!(recipe.to_canonical_json_bytes().is_ok());
+}
+
+#[test]
+fn swift_wire_escaping_f32_scientific_brush_curve_identity_and_lenient_process_version() {
+    // 1. Forward-slash escaping in layer names, LUT names, and write_canonical_json (matching Swift JSONEncoder([.sortedKeys])).
+    let mut slash_recipe = EditRecipe::default();
+    slash_recipe.luts = Some(vec![LutEntry {
+        digest: "abcd1234".into(),
+        name: "Film / Kodak / Portra".into(),
+        input_domain: LutDomain::DisplaySrgb,
+        intensity: 80.0,
+        is_enabled: true,
+    }]);
+    let mut layer = MaskLayer::new("Sky / Foreground", SwiftMask::default(), EditRecipe::default());
+    layer.id = "11111111-1111-4111-8111-111111111111".into();
+    slash_recipe.mask_layers = Some(vec![layer]);
+
+    let bytes = slash_recipe.to_canonical_json_bytes().unwrap();
+    let json = std::str::from_utf8(&bytes).unwrap();
+    let expected_slash_json = r#"{"layers":[{"adjustments":{"schema":1},"id":"11111111-1111-4111-8111-111111111111","isEnabled":true,"mask":{"components":[],"feather":0},"name":"Sky \/ Foreground","opacity":100}],"luts":[{"digest":"abcd1234","inputDomain":"displaySRGB","intensity":80,"isEnabled":true,"name":"Film \/ Kodak \/ Portra"}],"schema":1}"#;
+    assert_eq!(json, expected_slash_json, "canonical JSON must escape '/' as '\\/' matching Swift");
+    let expected_hash = mirume_core::team::hex_lower(&Sha256::digest(expected_slash_json.as_bytes()));
+    assert_eq!(slash_recipe.content_hash(), expected_hash);
+
+    // Deserialization reads both escaped "\/" and unescaped "/" identically.
+    let back_escaped = EditRecipe::from_json_bytes(json.as_bytes()).unwrap();
+    let unescaped_json = json.replace(r#"\/"#, "/");
+    let back_unescaped = EditRecipe::from_json_bytes(unescaped_json.as_bytes()).unwrap();
+    assert_eq!(back_escaped.mask_layers.as_ref().unwrap()[0].name, "Sky / Foreground");
+    assert_eq!(back_escaped.luts.as_ref().unwrap()[0].name, "Film / Kodak / Portra");
+    assert_eq!(back_escaped, back_unescaped);
+    assert_eq!(back_escaped.content_hash(), back_unescaped.content_hash());
+
+    // write_canonical_json helper also escapes '/' as '\/' and formats small exponents as 1e-05.
+    let val = serde_json::json!({"b/c": "Sky / Clouds", "a": 1e-5_f64});
+    let mut canon_buf = Vec::new();
+    mirume_develop::recipe::write_canonical_json(&val, &mut canon_buf);
+    assert_eq!(
+        std::str::from_utf8(&canon_buf).unwrap(),
+        r#"{"a":1e-05,"b\/c":"Sky \/ Clouds"}"#
+    );
+
+    // 2. LookMatch f32 single-precision shortest formatting & 2-digit scientific exponents (1e-05, -1e-05, 1.5e-05).
+    let mut coeffs = vec![0.0f32; LookMatch::COEFFICIENT_COUNT];
+    coeffs[0] = 0.12345679_f32;
+    coeffs[1] = 0.01_f32;
+    coeffs[2] = 1e-5_f32;
+    coeffs[3] = -1.5e-5_f32;
+    coeffs[4] = 0.0001_f32;
+    coeffs[5] = 1e-6_f32;
+    let lm_recipe = EditRecipe {
+        look_match: Some(LookMatch {
+            name: "Ref / A".into(),
+            take: "balanced_lut".into(),
+            strength: 90.0,
+            is_enabled: true,
+            coefficients: coeffs.clone(),
+        }),
+        ..Default::default()
+    };
+    let lm_json = String::from_utf8(lm_recipe.to_canonical_json_bytes().unwrap()).unwrap();
+    assert!(
+        lm_json.contains("[0.12345679,0.01,1e-05,-1.5e-05,0.0001,1e-06,0,"),
+        "f32 LookMatch coefficients must use shortest f32 & Swift e-05 exponent: {lm_json}"
+    );
+    assert!(!lm_json.contains("0.123456791"), "must not emit f64-widened garbage digits: {lm_json}");
+    assert!(!lm_json.contains("0.009999999"), "must not emit f64-widened 0.01f32: {lm_json}");
+    assert!(lm_json.contains(r#""name":"Ref \/ A""#), "slash escaped in LookMatch name: {lm_json}");
+    let lm_back = EditRecipe::from_json_bytes(lm_json.as_bytes()).unwrap();
+    assert_eq!(lm_back.look_match.as_ref().unwrap().coefficients, coeffs);
+
+    // 3. BrushStroke omits pressures/pressureSizes/pressureFlows when pressures is None, emits all 3 when Some.
+    let no_pressure = BrushStroke::new(vec![NormalizedPoint::new(0.25, 0.5)], 0.05);
+    let mut with_pressure = no_pressure.clone();
+    with_pressure.pressures = Some(vec![0.75]);
+    with_pressure.pressure_sizes = true;
+    with_pressure.pressure_flows = false;
+
+    let mut comp = MaskComponent::new(MaskShape::Brush(BrushStrokes {
+        strokes: vec![no_pressure, with_pressure],
+    }));
+    comp.id = "22222222-2222-4222-8222-222222222222".into();
+    let mut brush_layer = MaskLayer::new(
+        "Brush",
+        SwiftMask { components: vec![comp], feather: 0.0 },
+        EditRecipe::default(),
+    );
+    brush_layer.id = "33333333-3333-4333-8333-333333333333".into();
+    let brush_recipe = EditRecipe { mask_layers: Some(vec![brush_layer]), ..Default::default() };
+    let brush_json = String::from_utf8(brush_recipe.to_canonical_json_bytes().unwrap()).unwrap();
+    assert!(
+        brush_json.contains(
+            r#"{"flow":100,"hardness":50,"isEraser":false,"points":[{"x":0.25,"y":0.5}],"radius":0.05},{"flow":100,"hardness":50,"isEraser":false,"points":[{"x":0.25,"y":0.5}],"pressureFlows":false,"pressureSizes":true,"pressures":[0.75],"radius":0.05}"#
+        ),
+        "BrushStroke pressure fields mismatch: {brush_json}"
+    );
+    let brush_back = EditRecipe::from_json_bytes(brush_json.as_bytes()).unwrap();
+    assert_eq!(brush_back, brush_recipe);
+
+    // 4. Curve identity rule (EditRecipe.swift:293): |x - y| < 1e-9 without requiring (0,0)/(1,1) endpoints.
+    let mut diag_curve_recipe = EditRecipe::default();
+    diag_curve_recipe.set_curves(Some(Curves {
+        rgb: vec![CurvePoint::new(0.15, 0.15), CurvePoint::new(0.5, 0.5 + 1e-10), CurvePoint::new(0.85, 0.85)],
+        luma: vec![CurvePoint::new(0.2, 0.2), CurvePoint::new(0.8, 0.8)],
+        ..Default::default()
+    }));
+    assert!(diag_curve_recipe.is_identity(), "diagonal curve with |x - y| < 1e-9 must normalize to identity");
+    assert!(diag_curve_recipe.normalized().curves_all().is_none());
+
+    let mut non_diag_curve = EditRecipe::default();
+    non_diag_curve.set_curves(Some(Curves {
+        rgb: vec![CurvePoint::new(0.2, 0.25), CurvePoint::new(0.8, 0.8)],
+        ..Default::default()
+    }));
+    assert!(!non_diag_curve.is_identity());
+    assert!(non_diag_curve.normalized().curves_all().is_some());
+
+    // 5. Lenient ProcessVersion deserialization (Design Rule 6): "v2" / "v99" load without error,
+    //    default process_version to ProcessVersion::V1 (keeping ProcessVersion Copy), and preserve unknown version.
+    fn assert_copy<T: Copy>(_: T) {}
+    assert_copy(ProcessVersion::V1);
+
+    let pv_v2: ProcessVersion = serde_json::from_str(r#""v2""#).expect("ProcessVersion lenient decode");
+    assert_eq!(pv_v2, ProcessVersion::V1);
+
+    let future_v2 = br#"{"schema":1,"processVersion":"v2","exposure":{"exposure":0.75}}"#;
+    let decoded_v2 = EditRecipe::from_json_bytes(future_v2).expect("v2 recipe must load leniently");
+    assert_eq!(decoded_v2.process_version, ProcessVersion::V1);
+    assert_eq!(decoded_v2.unknown_process_version.as_deref(), Some("v2"));
+    assert!((decoded_v2.exposure.unwrap().exposure - 0.75).abs() < 1e-9);
+    let roundtrip_v2 = String::from_utf8(decoded_v2.to_canonical_json_bytes().unwrap()).unwrap();
+    assert!(
+        roundtrip_v2.contains(r#""processVersion":"v2""#),
+        "unknown future processVersion must survive round-trip: {roundtrip_v2}"
+    );
+
+    let future_v99 = br#"{"schema":1,"processVersion":"v99","exposure":{"contrast":10}}"#;
+    let decoded_v99 = EditRecipe::from_json_bytes(future_v99).expect("v99 recipe must load leniently");
+    assert_eq!(decoded_v99.process_version, ProcessVersion::V1);
+    assert_eq!(decoded_v99.unknown_process_version.as_deref(), Some("v99"));
 }

@@ -18,7 +18,7 @@
 //! ready. The least recently needed cell is evicted first, never one stamped
 //! for the current frame, and never one being written.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Edge of a page, in pixels.
 pub const PAGE: u32 = 512;
@@ -104,14 +104,16 @@ pub struct Pool {
     /// that rebuilds it on a class change).
     pub generation: u64,
     pages: Vec<Page>,
-    owner: Vec<i64>,
+    owner: Vec<(i64, bool)>,
     /// `frame * 4 + priority` when last needed; the smallest is evicted first.
     stamp: Vec<u64>,
     /// Free cells per class. Checked when taken, since a page may have been
     /// handed to another class meanwhile.
     free: [Vec<u32>; 3],
     empty: Vec<u32>,
-    map: HashMap<(i64, Class), Resident>,
+    map: HashMap<(i64, bool, Class), Resident>,
+    /// Pending cells whose owner was invalidated mid-upload; freed on `finish`.
+    discard_pending: HashSet<u32>,
 }
 
 impl Pool {
@@ -120,11 +122,12 @@ impl Pool {
         Pool {
             generation,
             pages: vec![Page { class: None, used: 0 }; pages as usize],
-            owner: vec![NONE; cells],
+            owner: vec![(NONE, false); cells],
             stamp: vec![0; cells],
             free: [Vec::new(), Vec::new(), Vec::new()],
             empty: (0..pages).rev().collect(),
             map: HashMap::with_capacity(cells),
+            discard_pending: HashSet::new(),
         }
     }
 
@@ -155,19 +158,33 @@ impl Pool {
     }
 
     pub fn get(&self, id: i64, class: Class) -> Option<Resident> {
-        self.map.get(&(id, class)).copied()
+        self.get_variant(id, class, false)
+    }
+
+    pub fn get_variant(&self, id: i64, class: Class, original: bool) -> Option<Resident> {
+        self.map.get(&(id, original, class)).copied()
     }
 
     /// Whether `id` has a cell of `class`, ready or not.
     pub fn has(&self, id: i64, class: Class) -> bool {
-        self.map.contains_key(&(id, class))
+        self.has_variant(id, class, false)
+    }
+
+    pub fn has_variant(&self, id: i64, class: Class, original: bool) -> bool {
+        self.map.contains_key(&(id, original, class))
     }
 
     /// The best ready thumbnail of `id` for `class`: that class if present,
     /// else the nearest other class, larger first. The flag says whether it
     /// is the wanted class.
     pub fn best(&self, id: i64, class: Class) -> Option<(Resident, Class, bool)> {
-        let ready = |c: Class| self.map.get(&(id, c)).filter(|r| r.ready).copied();
+        self.best_variant(id, class, false)
+    }
+
+    /// Like [`Self::best`], selecting either the current (`original == false`)
+    /// or untouched original (`original == true`) variant.
+    pub fn best_variant(&self, id: i64, class: Class, original: bool) -> Option<(Resident, Class, bool)> {
+        let ready = |c: Class| self.map.get(&(id, original, c)).filter(|r| r.ready).copied();
         if let Some(r) = ready(class) {
             return Some((r, class, true));
         }
@@ -181,7 +198,11 @@ impl Pool {
 
     /// Marks a ready thumbnail as needed at `stamp`.
     pub fn touch(&mut self, id: i64, class: Class, stamp: u64) {
-        if let Some(r) = self.map.get(&(id, class))
+        self.touch_variant(id, class, false, stamp);
+    }
+
+    pub fn touch_variant(&mut self, id: i64, class: Class, original: bool, stamp: u64) {
+        if let Some(r) = self.map.get(&(id, original, class))
             && r.ready
         {
             let s = &mut self.stamp[r.cell as usize];
@@ -193,7 +214,11 @@ impl Pool {
     /// cell (or a whole page of another class), but never one needed at
     /// `stamp` or later, and never one being written.
     pub fn claim(&mut self, id: i64, class: Class, stamp: u64) -> Option<u32> {
-        if self.map.contains_key(&(id, class)) {
+        self.claim_variant(id, class, false, stamp)
+    }
+
+    pub fn claim_variant(&mut self, id: i64, class: Class, original: bool, stamp: u64) -> Option<u32> {
+        if self.map.contains_key(&(id, original, class)) {
             return None;
         }
         let cell = match self.take_free(class) {
@@ -204,32 +229,75 @@ impl Pool {
             },
         };
         let page = (cell / MAX_CELLS) as usize;
-        self.owner[cell as usize] = id;
+        self.owner[cell as usize] = (id, original);
         self.stamp[cell as usize] = PENDING;
         self.pages[page].used += 1;
-        self.map.insert((id, class), Resident { cell, w: 0, h: 0, ready: false });
+        self.map.insert((id, original, class), Resident { cell, w: 0, h: 0, ready: false });
         Some(cell)
     }
 
     /// Marks a claimed cell drawable. False if the cell was lost meanwhile
-    /// (the cache was rebuilt).
+    /// (the cache was rebuilt or the id was invalidated mid-upload).
     #[allow(clippy::too_many_arguments)]
     pub fn finish(&mut self, id: i64, class: Class, cell: u32, w: u32, h: u32, generation: u64, stamp: u64) -> bool {
+        self.finish_variant(id, class, false, cell, w, h, generation, stamp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_variant(
+        &mut self,
+        id: i64,
+        class: Class,
+        original: bool,
+        cell: u32,
+        w: u32,
+        h: u32,
+        generation: u64,
+        stamp: u64,
+    ) -> bool {
         let page = (cell / MAX_CELLS) as usize;
         if generation != self.generation
-            || self.owner.get(cell as usize) != Some(&id)
+            || self.owner.get(cell as usize) != Some(&(id, original))
             || self.pages.get(page).and_then(|p| p.class) != Some(class)
         {
             return false;
         }
+        if self.discard_pending.remove(&cell) {
+            self.owner[cell as usize] = (NONE, false);
+            self.stamp[cell as usize] = 0;
+            self.pages[page].used -= 1;
+            self.free[class as usize].push(cell);
+            return false;
+        }
         self.stamp[cell as usize] = stamp;
-        self.map.insert((id, class), Resident { cell, w: w as u16, h: h as u16, ready: true });
+        self.map.insert((id, original, class), Resident { cell, w: w as u16, h: h as u16, ready: true });
         true
+    }
+
+    /// Evicts all cached size classes for `id` (both edited and original variants)
+    /// so freshly rendered thumbnails reload cleanly.
+    pub fn evict_id(&mut self, id: i64) {
+        for original in [false, true] {
+            for class in 0..3u8 {
+                if let Some(r) = self.map.remove(&(id, original, class)) {
+                    let cell = r.cell;
+                    if self.stamp[cell as usize] == PENDING {
+                        self.discard_pending.insert(cell);
+                    } else {
+                        let page = (cell / MAX_CELLS) as usize;
+                        self.owner[cell as usize] = (NONE, false);
+                        self.stamp[cell as usize] = 0;
+                        self.pages[page].used -= 1;
+                        self.free[class as usize].push(cell);
+                    }
+                }
+            }
+        }
     }
 
     fn take_free(&mut self, class: Class) -> Option<u32> {
         while let Some(c) = self.free[class as usize].pop() {
-            if self.pages[(c / MAX_CELLS) as usize].class == Some(class) && self.owner[c as usize] == NONE {
+            if self.pages[(c / MAX_CELLS) as usize].class == Some(class) && self.owner[c as usize].0 == NONE {
                 return Some(c);
             }
         }
@@ -248,14 +316,14 @@ impl Pool {
 
     fn evict_cell(&mut self, cell: u32) {
         let page = (cell / MAX_CELLS) as usize;
-        let owner = self.owner[cell as usize];
+        let (owner, original) = self.owner[cell as usize];
         if owner == NONE {
             return;
         }
         if let Some(class) = self.pages[page].class {
-            self.map.remove(&(owner, class));
+            self.map.remove(&(owner, original, class));
         }
-        self.owner[cell as usize] = NONE;
+        self.owner[cell as usize] = (NONE, false);
         self.stamp[cell as usize] = 0;
         self.pages[page].used -= 1;
     }
@@ -269,7 +337,7 @@ impl Pool {
                 Some(c) if c == class => {
                     for i in 0..cells_per_page(c) as usize {
                         let s = self.stamp[base + i];
-                        if self.owner[base + i] != NONE && s != PENDING && best.as_ref().is_none_or(|(b, _)| s < *b) {
+                        if self.owner[base + i].0 != NONE && s != PENDING && best.as_ref().is_none_or(|(b, _)| s < *b) {
                             best = Some((s, Victim::Cell((base + i) as u32)));
                         }
                     }
@@ -278,7 +346,7 @@ impl Pool {
                     let n = other.map(cells_per_page).unwrap_or(0) as usize;
                     let mut newest = 0u64;
                     for i in 0..n {
-                        if self.owner[base + i] != NONE {
+                        if self.owner[base + i].0 != NONE {
                             newest = newest.max(self.stamp[base + i]);
                         }
                     }

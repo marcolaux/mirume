@@ -8,9 +8,10 @@
 //!   [`ProcessVersion`] (`V1` is omitted on the wire so empty recipes serialize
 //!   to `{"schema":1}` byte-for-byte identically to Swift).
 //! - **Canonical encoding:** recursively sorted keys, exact integer-valued
-//!   floats formatted without `.0`, unescaped `/`, and SHA-256 hex digest
-//!   (`content_hash`, excluding `lookMatchProvenance`), matching Swift
-//!   `EditRecipe.contentHash` byte-for-byte.
+//!   floats formatted without `.0`, single-precision `f32` shortest formatting,
+//!   Swift 2-digit scientific exponents (`1e-05`), `/` escaped as `\/`, and
+//!   SHA-256 hex digest (`content_hash`, excluding `lookMatchProvenance`),
+//!   matching Swift `EditRecipe.contentHash` byte-for-byte.
 
 pub mod color;
 pub mod detail;
@@ -20,8 +21,12 @@ pub mod monochrome;
 pub mod tools;
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 
-use serde::ser::SerializeMap;
+use serde::ser::{
+    SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple, SerializeTupleStruct,
+    SerializeTupleVariant,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
@@ -60,12 +65,26 @@ fn default_true() -> bool {
 
 /// Frozen processing engine version. Every saved recipe records which version
 /// rendered it so old edits keep their exact look.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+///
+/// Deserializes leniently (Design Rule 6): unknown future versions (e.g. `"v2"`,
+/// `"v99"`) fall back to [`ProcessVersion::CURRENT`] rather than failing to load,
+/// while [`EditRecipe::unknown_process_version`] preserves the raw version string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[repr(u32)]
 pub enum ProcessVersion {
     #[default]
     #[serde(rename = "v1")]
     V1 = 1,
+}
+
+impl<'de> Deserialize<'de> for ProcessVersion {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("v1" | "V1") => Self::V1,
+            _ => Self::CURRENT,
+        })
+    }
 }
 
 impl ProcessVersion {
@@ -437,18 +456,11 @@ impl CurvePoint {
 }
 
 /// Checks whether a single point curve is the identity diagonal.
+///
+/// Matches Swift `EditRecipe.Curves.isIdentity` (`EditRecipe.swift:293`):
+/// every point satisfies `|pt.x - pt.y| < 1e-9` (without requiring endpoints at `0` and `1`).
 pub fn curve_points_are_identity(points: &[CurvePoint]) -> bool {
-    if points.is_empty() {
-        return true;
-    }
-    if points.len() == 1 {
-        return (points[0].x - points[0].y).abs() < 1e-9;
-    }
-    let first = points[0];
-    let last = points[points.len() - 1];
-    first.x.abs() < 1e-5
-        && (last.x - 1.0).abs() < 1e-5
-        && points.iter().all(|p| (p.x - p.y).abs() < 1e-9)
+    points.iter().all(|p| (p.x - p.y).abs() < 1e-9)
 }
 
 /// Returns the canonical 2-point identity curve `[(0, 0), (1, 1)]`.
@@ -622,6 +634,9 @@ impl Geometry {
 pub struct EditRecipe {
     pub schema: u32,
     pub process_version: ProcessVersion,
+    /// Unknown future `"processVersion"` string (e.g. `"v2"`) preserved verbatim
+    /// across round-trips when loaded leniently by an older engine (Design Rule 6).
+    pub unknown_process_version: Option<String>,
     pub base: Option<BaseCharacteristics>,
     pub white_balance: Option<WhiteBalance>,
     pub exposure: Option<Exposure>,
@@ -670,6 +685,7 @@ impl Default for EditRecipe {
         Self {
             schema: Self::CURRENT_SCHEMA,
             process_version: ProcessVersion::CURRENT,
+            unknown_process_version: None,
             base: None,
             white_balance: None,
             exposure: None,
@@ -1025,12 +1041,15 @@ impl EditRecipe {
     }
 
     /// Canonical UTF-8 JSON bytes with recursively sorted keys, integer-valued
-    /// floats without `.0`, and unescaped `/` (matches Swift `EditRecipe.encoded()`).
+    /// floats without `.0`, single-precision `f32` shortest formatting, 2-digit
+    /// scientific exponents (`1e-05`), and `/` escaped as `\/` (matches Swift
+    /// `EditRecipe.encoded()` byte-for-byte).
     pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         let norm = self.normalized();
-        let val = serde_json::to_value(&norm)?;
-        let canon = canonicalize_recipe_value(&val);
-        serde_json::to_vec(&canon)
+        let canon = norm.serialize(CanonJsonSerializer)?;
+        let mut out = Vec::with_capacity(256);
+        write_canon_json(&canon, &mut out);
+        Ok(out)
     }
 
     /// Alias for [`Self::to_canonical_json_bytes`].
@@ -1089,13 +1108,443 @@ pub fn canonicalize_recipe_value(val: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Writes a [`serde_json::Value`] in Swift `JSONEncoder([.sortedKeys])` canonical
+/// wire format: recursively sorted keys, exact integer-valued floats without `.0`,
+/// 2-digit scientific exponents (`1e-05`), and `/` escaped as `\/`.
+pub fn write_canonical_json(val: &serde_json::Value, out: &mut Vec<u8>) {
+    if let Ok(canon) = val.serialize(CanonJsonSerializer) {
+        write_canon_json(&canon, out);
+    }
+}
+
+/// Internal canonical JSON tree that preserves `f32` vs `f64` distinctness so
+/// `LookMatch.coefficients` (`Vec<f32>`) formats at single-precision shortest
+/// representation matching Swift `JSONEncoder`.
+enum CanonJson {
+    Null,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    Str(String),
+    Array(Vec<CanonJson>),
+    Object(BTreeMap<String, CanonJson>),
+}
+
+fn write_canonical_json_string(s: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.extend_from_slice(br#"\""#),
+            '\\' => out.extend_from_slice(br#"\\"#),
+            '/' => out.extend_from_slice(br#"\/"#),
+            '\x08' => out.extend_from_slice(br#"\b"#),
+            '\x0c' => out.extend_from_slice(br#"\f"#),
+            '\n' => out.extend_from_slice(br#"\n"#),
+            '\r' => out.extend_from_slice(br#"\r"#),
+            '\t' => out.extend_from_slice(br#"\t"#),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+fn write_swift_scientific(s: &str, out: &mut Vec<u8>) {
+    if let Some((mantissa, exp_str)) = s.split_once('e')
+        && let Ok(exp) = exp_str.parse::<i32>()
+    {
+        out.extend_from_slice(mantissa.as_bytes());
+        if exp < 0 {
+            let _ = write!(out, "e-{:02}", exp.unsigned_abs());
+        } else {
+            let _ = write!(out, "e+{exp:02}");
+        }
+    } else {
+        out.extend_from_slice(s.as_bytes());
+    }
+}
+
+fn write_swift_f32(v: f32, out: &mut Vec<u8>) {
+    if !v.is_finite() {
+        out.extend_from_slice(b"null");
+        return;
+    }
+    if v == 0.0 {
+        out.push(b'0');
+        return;
+    }
+    let abs = v.abs();
+    if !(1e-4_f32..1e8_f32).contains(&abs) {
+        write_swift_scientific(&format!("{v:e}"), out);
+    } else {
+        let _ = write!(out, "{v}");
+    }
+}
+
+fn write_swift_f64(v: f64, out: &mut Vec<u8>) {
+    if !v.is_finite() {
+        out.extend_from_slice(b"null");
+        return;
+    }
+    if v == 0.0 {
+        out.push(b'0');
+        return;
+    }
+    let abs = v.abs();
+    if !(1e-4_f64..1e16_f64).contains(&abs) {
+        write_swift_scientific(&format!("{v:e}"), out);
+    } else {
+        let _ = write!(out, "{v}");
+    }
+}
+
+fn write_canon_json(val: &CanonJson, out: &mut Vec<u8>) {
+    match val {
+        CanonJson::Null => out.extend_from_slice(b"null"),
+        CanonJson::Bool(true) => out.extend_from_slice(b"true"),
+        CanonJson::Bool(false) => out.extend_from_slice(b"false"),
+        CanonJson::I64(n) => {
+            let _ = write!(out, "{n}");
+        }
+        CanonJson::U64(n) => {
+            let _ = write!(out, "{n}");
+        }
+        CanonJson::F32(v) => write_swift_f32(*v, out),
+        CanonJson::F64(v) => write_swift_f64(*v, out),
+        CanonJson::Str(s) => write_canonical_json_string(s, out),
+        CanonJson::Array(arr) => {
+            out.push(b'[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canon_json(item, out);
+            }
+            out.push(b']');
+        }
+        CanonJson::Object(map) => {
+            out.push(b'{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_string(k, out);
+                out.push(b':');
+                write_canon_json(v, out);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+struct CanonJsonSerializer;
+
+struct CanonSeqSer {
+    items: Vec<CanonJson>,
+}
+
+struct CanonTupleVariantSer {
+    variant: String,
+    items: Vec<CanonJson>,
+}
+
+struct CanonMapSer {
+    map: BTreeMap<String, CanonJson>,
+    next_key: Option<String>,
+}
+
+struct CanonStructVariantSer {
+    variant: String,
+    map: BTreeMap<String, CanonJson>,
+}
+
+impl SerializeSeq for CanonSeqSer {
+    type Ok = CanonJson;
+    type Error = serde_json::Error;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.items.push(value.serialize(CanonJsonSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Array(self.items))
+    }
+}
+
+impl SerializeTuple for CanonSeqSer {
+    type Ok = CanonJson;
+    type Error = serde_json::Error;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.items.push(value.serialize(CanonJsonSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Array(self.items))
+    }
+}
+
+impl SerializeTupleStruct for CanonSeqSer {
+    type Ok = CanonJson;
+    type Error = serde_json::Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.items.push(value.serialize(CanonJsonSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Array(self.items))
+    }
+}
+
+impl SerializeTupleVariant for CanonTupleVariantSer {
+    type Ok = CanonJson;
+    type Error = serde_json::Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.items.push(value.serialize(CanonJsonSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        let mut map = BTreeMap::new();
+        map.insert(self.variant, CanonJson::Array(self.items));
+        Ok(CanonJson::Object(map))
+    }
+}
+
+impl SerializeMap for CanonMapSer {
+    type Ok = CanonJson;
+    type Error = serde_json::Error;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
+        let k = match key.serialize(CanonJsonSerializer)? {
+            CanonJson::Str(s) => s,
+            CanonJson::I64(n) => n.to_string(),
+            CanonJson::U64(n) => n.to_string(),
+            _ => return Err(serde::ser::Error::custom("JSON object key must be a string")),
+        };
+        self.next_key = Some(k);
+        Ok(())
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        let key = self
+            .next_key
+            .take()
+            .ok_or_else(|| serde::ser::Error::custom("serialize_value called before serialize_key"))?;
+        self.map.insert(key, value.serialize(CanonJsonSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Object(self.map))
+    }
+}
+
+impl SerializeStruct for CanonMapSer {
+    type Ok = CanonJson;
+    type Error = serde_json::Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error> {
+        self.map.insert(key.to_owned(), value.serialize(CanonJsonSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Object(self.map))
+    }
+}
+
+impl SerializeStructVariant for CanonStructVariantSer {
+    type Ok = CanonJson;
+    type Error = serde_json::Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error> {
+        self.map.insert(key.to_owned(), value.serialize(CanonJsonSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        let mut outer = BTreeMap::new();
+        outer.insert(self.variant, CanonJson::Object(self.map));
+        Ok(CanonJson::Object(outer))
+    }
+}
+
+impl Serializer for CanonJsonSerializer {
+    type Ok = CanonJson;
+    type Error = serde_json::Error;
+
+    type SerializeSeq = CanonSeqSer;
+    type SerializeTuple = CanonSeqSer;
+    type SerializeTupleStruct = CanonSeqSer;
+    type SerializeTupleVariant = CanonTupleVariantSer;
+    type SerializeMap = CanonMapSer;
+    type SerializeStruct = CanonMapSer;
+    type SerializeStructVariant = CanonStructVariantSer;
+
+    fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Bool(v))
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::I64(i64::from(v)))
+    }
+
+    fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::I64(i64::from(v)))
+    }
+
+    fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::I64(i64::from(v)))
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::I64(v))
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::U64(u64::from(v)))
+    }
+
+    fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::U64(u64::from(v)))
+    }
+
+    fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::U64(u64::from(v)))
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::U64(v))
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::F32(v))
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::F64(v))
+    }
+
+    fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Str(v.to_string()))
+    }
+
+    fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Str(v.to_owned()))
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Array(v.iter().map(|&b| CanonJson::U64(u64::from(b))).collect()))
+    }
+
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Null)
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Null)
+    }
+
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Null)
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+    ) -> Result<Self::Ok, Self::Error> {
+        Ok(CanonJson::Str(variant.to_owned()))
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        let mut map = BTreeMap::new();
+        map.insert(variant.to_owned(), value.serialize(self)?);
+        Ok(CanonJson::Object(map))
+    }
+
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Ok(CanonSeqSer { items: Vec::with_capacity(len.unwrap_or(0)) })
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Ok(CanonSeqSer { items: Vec::with_capacity(len) })
+    }
+
+    fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Ok(CanonSeqSer { items: Vec::with_capacity(len) })
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Ok(CanonTupleVariantSer { variant: variant.to_owned(), items: Vec::with_capacity(len) })
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Ok(CanonMapSer { map: BTreeMap::new(), next_key: None })
+    }
+
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct, Self::Error> {
+        Ok(CanonMapSer { map: BTreeMap::new(), next_key: None })
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Ok(CanonStructVariantSer { variant: variant.to_owned(), map: BTreeMap::new() })
+    }
+}
+
 // ---- EditRecipe Serde (Swift wire format + legacy M4 upgrade) --------------------
 
 impl Serialize for EditRecipe {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("schema", &self.schema)?;
-        if !self.process_version.is_v1() {
+        if let Some(ref unk) = self.unknown_process_version {
+            map.serialize_entry("processVersion", unk)?;
+        } else if !self.process_version.is_v1() {
             map.serialize_entry("processVersion", &self.process_version)?;
         }
         if let Some(ref v) = self.base {
@@ -1223,8 +1672,30 @@ impl<'de> Deserialize<'de> for EditRecipe {
         if let Some(schema) = take_val::<u32, D::Error>(&mut raw, "schema")? {
             r.schema = schema;
         }
-        if let Some(pv) = take_val::<ProcessVersion, D::Error>(&mut raw, "processVersion")? {
-            r.process_version = pv;
+        if let Some(pv_val) = raw.remove("processVersion")
+            && !pv_val.is_null()
+        {
+            match pv_val {
+                serde_json::Value::String(s) if s.eq_ignore_ascii_case("v1") => {
+                    r.process_version = ProcessVersion::V1;
+                    r.unknown_process_version = None;
+                }
+                serde_json::Value::String(s) => {
+                    r.process_version = ProcessVersion::CURRENT;
+                    r.unknown_process_version = Some(s);
+                }
+                serde_json::Value::Number(n) if n.as_u64() == Some(1) => {
+                    r.process_version = ProcessVersion::V1;
+                    r.unknown_process_version = None;
+                }
+                serde_json::Value::Number(n) => {
+                    r.process_version = ProcessVersion::CURRENT;
+                    r.unknown_process_version = Some(format!("v{n}"));
+                }
+                _ => {
+                    r.process_version = ProcessVersion::CURRENT;
+                }
+            }
         }
         r.base = take_val(&mut raw, "base")?;
         r.white_balance = take_val(&mut raw, "whiteBalance")?;

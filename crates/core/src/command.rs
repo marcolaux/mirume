@@ -347,8 +347,64 @@ pub mod catalog {
         EDIT_REDO = "edit.redo", "cmd-edit-redo", Window, "", Some(Shortcut::primary(Key::Char('z')).with_shift());
         EDIT_CUT = "edit.cut", "cmd-edit-cut", Window, "", Some(Shortcut::primary(Key::Char('x')));
         EDIT_COPY = "edit.copy", "cmd-edit-copy", Window, "", Some(Shortcut::primary(Key::Char('c')));
+        EDIT_COPY_FILENAME = "edit.copy-filename", "cmd-edit-copy-filename", Window, "",
+            Some(Shortcut::primary(Key::Char('c')).with_alt().with_ctrl());
+        EDIT_COPY_PATH = "edit.copy-path", "cmd-edit-copy-path", Window, "",
+            Some(Shortcut::primary(Key::Char('c')).with_alt());
         EDIT_PASTE = "edit.paste", "cmd-edit-paste", Window, "", Some(Shortcut::primary(Key::Char('v')));
         EDIT_SELECT_ALL = "edit.select-all", "cmd-edit-select-all", Window, "", Some(Shortcut::primary(Key::Char('a')));
+        PROJECT_NEW = "project.new", "cmd-project-new", Window, "", None;
+        PROJECT_OPEN = "project.open", "cmd-project-open", Window, "",
+            Some(Shortcut::primary(Key::Char('o')).with_shift());
+        PROJECT_SAVE_AS = "project.save-as", "cmd-project-save-as", Window, "",
+            Some(Shortcut::primary(Key::Char('s')).with_shift());
+        LIBRARY_IMPORT_MEDIA = "library.import-media", "cmd-library-import-media", Window, "",
+            Some(Shortcut::primary(Key::Char('i')).with_shift());
+        LIBRARY_RELINK = "library.relink", "cmd-library-relink", Window, "", None;
+        LIBRARY_DUPLICATES = "library.duplicates", "cmd-library-duplicates", Window, "", None;
+        LIBRARY_IMPORT_CAPTURE_ONE = "library.import-capture-one", "cmd-library-import-capture-one", Window, "", None;
+        PANE_SPLIT_RIGHT = "pane.split-right", "cmd-pane-split-right", Window, "",
+            Some(Shortcut::primary(Key::Char('\\')));
+        PANE_SPLIT_DOWN = "pane.split-down", "cmd-pane-split-down", Window, "",
+            Some(Shortcut::primary(Key::Char('\\')).with_shift());
+        PANE_FOCUS_LEFT = "pane.focus-left", "cmd-pane-focus-left", Window, "",
+            Some(Shortcut::primary(Key::Left).with_alt());
+        PANE_FOCUS_RIGHT = "pane.focus-right", "cmd-pane-focus-right", Window, "",
+            Some(Shortcut::primary(Key::Right).with_alt());
+        PANE_FOCUS_UP = "pane.focus-up", "cmd-pane-focus-up", Window, "",
+            Some(Shortcut::primary(Key::Up).with_alt());
+        PANE_FOCUS_DOWN = "pane.focus-down", "cmd-pane-focus-down", Window, "",
+            Some(Shortcut::primary(Key::Down).with_alt());
+        PANE_FOCUS_NEXT = "pane.focus-next", "cmd-pane-focus-next", Window, "", None;
+        PANE_FOCUS_PREV = "pane.focus-prev", "cmd-pane-focus-prev", Window, "", None;
+        TAB_NEXT = "tab.next", "cmd-tab-next", Window, "",
+            Some(Shortcut::primary(Key::Char(']')).with_shift());
+        TAB_PREVIOUS = "tab.previous", "cmd-tab-previous", Window, "",
+            Some(Shortcut::primary(Key::Char('[')).with_shift());
+        VIEWER_LINK_TOGGLE = "viewer.link-toggle", "cmd-viewer-link-toggle", Window, "",
+            Some(Shortcut::primary(Key::Char('l')).with_alt());
+        VIEW_FOCUS_PEAKING = "view.focus-peaking", "cmd-view-focus-peaking", Window, "", None;
+        VIEW_CLIPPING_WARNING = "view.clipping-warning", "cmd-view-clipping-warning", Window, "", None;
+        VIEW_BEFORE_TOGGLE = "view.before-toggle", "cmd-view-before-toggle", Window, "", None;
+        VIEW_MASK_OVERLAY = "view.mask-overlay", "cmd-view-mask-overlay", Window, "", None;
+        VIEW_SURROUND_CYCLE = "view.surround-cycle", "cmd-view-surround-cycle", Window, "", None;
+        VIEW_TOGGLE_RAW_JPEG = "view.toggle-raw-jpeg", "cmd-view-toggle-raw-jpeg", Window, "", None;
+        VIEW_ACTIVITY = "view.activity", "cmd-view-activity", Window, "",
+            Some(Shortcut::primary(Key::Char('0')).with_alt());
+        DEVELOP_AUTO_LIGHT = "develop.auto-light", "cmd-develop-auto-light", Window, "", None;
+        DEVELOP_AUTO_WB = "develop.auto-wb", "cmd-develop-auto-wb", Window, "", None;
+        DEVELOP_AUTO_STRAIGHTEN = "develop.auto-straighten", "cmd-develop-auto-straighten", Window, "", None;
+        DEVELOP_EXPORT_LUT = "develop.export-lut", "cmd-develop-export-lut", Window, "", None;
+        TOOL_CROP = "tool.crop", "cmd-tool-crop", Window, "", None;
+        TOOL_BRUSH = "tool.brush", "cmd-tool-brush", Window, "", None;
+        TOOL_HEAL = "tool.heal", "cmd-tool-heal", Window, "", None;
+        TOOL_BRUSH_SIZE_DEC = "tool.brush-size-dec", "cmd-tool-brush-size-dec", Window, "", None;
+        TOOL_BRUSH_SIZE_INC = "tool.brush-size-inc", "cmd-tool-brush-size-inc", Window, "", None;
+        VIDEO_SHUTTLE_REVERSE = "video.shuttle-reverse", "cmd-video-shuttle-reverse", Window, "", None;
+        VIDEO_SHUTTLE_PAUSE = "video.shuttle-pause", "cmd-video-shuttle-pause", Window, "", None;
+        VIDEO_SHUTTLE_FORWARD = "video.shuttle-forward", "cmd-video-shuttle-forward", Window, "", None;
+        VIDEO_STEP_BACK = "video.step-back", "cmd-video-step-back", Window, "", None;
+        VIDEO_STEP_FORWARD = "video.step-forward", "cmd-video-step-forward", Window, "", None;
     }
 }
 

@@ -1,30 +1,38 @@
 //! Authentic macOS Mirume Sidebar (`SidebarView.swift` parity).
 //!
-//! Renders the resizable left scope list: top 34 pt macOS header band aligned
-//! with the traffic lights (`+` Add Folder & Sidebar toggle), compact rounded
-//! library filter, **All Media**, **Sources** (recursive folder tree opening
-//! one level at a time + conditional Missing Files), **Albums** (collapsible
-//! album groups, smart albums, local albums with inline creation, inline
-//! rename, and safe delete confirmation), **Cameras**, and **Bin** standing
-//! cleanly at the foot.
+//! Renders the resizable left scope list with Liquid Glass vibrancy fill
+//! (`sidebar_surface_fill`), Project switcher, live library filter +
+//! `BlankSpaceGuard`, `⌘`/`⇧` multi-scope selection, **Import / Camera Cards**,
+//! **All Media**, **Sources** (recursive folder tree + Missing Files badge &
+//! Relink trigger), **Albums** (hierarchical album groups with animated
+//! chevrons & drag-to-group, Smart Albums with editor trigger, inline album
+//! creation/rename, safe delete confirmation), **Immich** (Library, owned &
+//! shared albums with `viewer` badge, Bin), **Cameras**, and **Bin** (with
+//! Put Back).
 
 use std::collections::HashSet;
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Popup, PopupCloseBehavior, Pos2,
+    Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use mirume_core::catalog;
 
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, AlbumEntry, AlbumGroupEntry, FolderNode, Frame, Output, SidebarScope, SmartAlbumEntry, WindowUi,
+    Action, AlbumEntry, AlbumGroupEntry, CameraCardUi, FolderNode, Frame, ImmichAlbumUi, Output, SidebarScope,
+    SmartAlbumEntry, WindowUi,
 };
-use crate::theme::{Palette, semibold};
+use crate::theme::{self, Palette, semibold};
 use crate::widgets;
 
 const HEADER_BAND_HEIGHT: f32 = 34.0;
 const FOLDER_INDENT_STEP: f32 = 14.0;
+
+#[derive(Clone, Copy, Debug)]
+struct DraggedAlbumPayload {
+    album_key: i64,
+}
 
 /// Renders the resizable macOS sidebar panel on the left edge of the window.
 pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
@@ -36,6 +44,7 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
 /// to the animated width while keeping the inner layout at full `st.sidebar_width` (zero reflow).
 pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, open_t: f32) {
     let p = f.palette;
+    let fill = theme::sidebar_surface_fill(p, &f.settings, st.extra.reduce_transparency);
     let target_w = st.sidebar_width.clamp(180.0, 340.0);
     let t = open_t.clamp(0.0, 1.0);
     if t <= 0.001 {
@@ -50,7 +59,7 @@ pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
             .min_size(180.0)
             .max_size(340.0)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(p.sidebar))
+            .frame(egui::Frame::new().fill(fill))
             .show(ui, |ui| {
                 let panel_rect = ui.max_rect();
                 st.sidebar_width = panel_rect.width().clamp(180.0, 340.0);
@@ -63,7 +72,7 @@ pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
             .resizable(false)
             .exact_size(anim_w)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(p.sidebar))
+            .frame(egui::Frame::new().fill(fill))
             .show(ui, |ui| {
                 let vis_rect = ui.max_rect();
                 let full_rect = Rect::from_min_max(
@@ -82,6 +91,19 @@ pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
     delete_album_confirmation_dialog(ui.ctx(), st, f, out);
 }
 
+fn is_scope_selected(f: &Frame<'_>, st: &WindowUi, scope: &SidebarScope) -> bool {
+    *f.scope == *scope || st.extra.multi_scopes.contains(scope)
+}
+
+fn emit_scope_activation(ui: &Ui, scope: SidebarScope, out: &mut Output) {
+    let (cmd, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+    if cmd || shift {
+        out.actions.push(Action::ToggleMultiScope { scope, range: shift });
+    } else {
+        out.actions.push(Action::SetScope(scope));
+    }
+}
+
 fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, panel_rect: Rect) {
     let p = f.palette;
     // Delicate 1 px right hairline matching macOS split view divider.
@@ -91,301 +113,818 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
     // ── Top 34 pt macOS header band aligned with traffic lights (centerY = 17 pt) ──
     sidebar_top_header_band(ui, p, f, out);
 
-            egui::Frame::NONE
-                .inner_margin(Margin { left: 8, right: 9, top: 2, bottom: 8 })
+    egui::Frame::NONE
+        .inner_margin(Margin { left: 8, right: 9, top: 2, bottom: 8 })
+        .show(ui, |ui| {
+            // ── Project Switcher Row ───────────────────────────────────────────
+            project_switcher_row(ui, p, st, out);
+            ui.add_space(4.0);
+
+            // Compact rounded filter field
+            sidebar_search_field(ui, p, &mut st.sidebar_search, &f.tr.t("sidebar-filter-hint"));
+            ui.add_space(6.0);
+
+            let query = st.sidebar_search.trim().to_ascii_lowercase();
+
+            egui::ScrollArea::vertical()
+                .id_salt("sidebar-scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // Compact rounded filter field
-                    sidebar_search_field(ui, p, &mut st.sidebar_search, &f.tr.t("sidebar-filter-hint"));
-                    ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
 
-                    let query = st.sidebar_search.trim().to_ascii_lowercase();
+                    // ── All Media ──────────────────────────────────────────────
+                    let all_row = widgets::sidebar_row(
+                        ui,
+                        p,
+                        Icon::Grid,
+                        &f.tr.t("sidebar-all-media"),
+                        Some(f.sidebar_data.all_count),
+                        is_scope_selected(f, st, &SidebarScope::AllMedia),
+                        0.0,
+                        None,
+                    );
+                    if all_row.clicked {
+                        emit_scope_activation(ui, SidebarScope::AllMedia, out);
+                    }
+                    if all_row.middle_clicked {
+                        out.actions.push(Action::OpenInNewTab(SidebarScope::AllMedia));
+                    }
+                    all_row.response.context_menu(|ui| {
+                        open_elsewhere_menu(ui, f, SidebarScope::AllMedia, out);
+                    });
 
-                    egui::ScrollArea::vertical()
-                        .id_salt("sidebar-scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-
-                            // ── All Media ──────────────────────────────────────────
-                            let all_row = widgets::sidebar_row(
-                                ui,
-                                p,
-                                Icon::Grid,
-                                &f.tr.t("sidebar-all-media"),
-                                Some(f.sidebar_data.all_count),
-                                *f.scope == SidebarScope::AllMedia,
-                                0.0,
-                                None,
-                            );
-                            if all_row.clicked {
-                                out.actions.push(Action::SetScope(SidebarScope::AllMedia));
-                            }
-                            if all_row.middle_clicked {
-                                out.actions.push(Action::OpenInNewTab(SidebarScope::AllMedia));
-                            }
-                            all_row.response.context_menu(|ui| {
-                                open_elsewhere_menu(ui, f, SidebarScope::AllMedia, out);
-                            });
-
-                            // ── Sources ────────────────────────────────────────────
+                    // ── Import / Camera Cards (shown when cards are mounted) ───
+                    if !st.extra.camera_cards.is_empty() {
+                        let cards: Vec<CameraCardUi> = st
+                            .extra
+                            .camera_cards
+                            .iter()
+                            .filter(|c| query.is_empty() || matches_query(&c.name, &query))
+                            .cloned()
+                            .collect();
+                        if !cards.is_empty() {
                             ui.add_space(10.0);
-                            section_header(ui, p, &f.tr.t("sidebar-sources"));
+                            section_header(ui, p, "Import");
                             ui.add_space(2.0);
-
-                            if f.sidebar_data.roots.is_empty() {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new(f.tr.t("sidebar-no-folders"))
-                                            .size(12.0)
-                                            .color(p.tertiary),
-                                    );
-                                });
-                            } else {
-                                for root in &f.sidebar_data.roots {
-                                    let root_matches = query.is_empty() || matches_query(&root.name, &query);
-                                    let any_child_matches =
-                                        !query.is_empty() && root.folders.iter().any(|n| folder_matches(n, &query));
-                                    if !root_matches && !any_child_matches {
-                                        continue;
-                                    }
-
-                                    let key = (root.key, String::new());
-                                    let has_children = !root.folders.is_empty();
-                                    let is_expanded = if !query.is_empty() && any_child_matches {
-                                        true
-                                    } else {
-                                        st.expanded_folders.contains(&key)
-                                    };
-                                    let icon = if has_children && is_expanded {
-                                        Icon::FolderOpen
-                                    } else {
-                                        Icon::Folder
-                                    };
-                                    let scope = SidebarScope::Root(root.key);
-                                    let selected = *f.scope == scope;
-                                    let row = widgets::sidebar_row(
-                                        ui,
-                                        p,
-                                        icon,
-                                        &root.name,
-                                        Some(root.count),
-                                        selected,
-                                        0.0,
-                                        has_children.then_some(is_expanded),
-                                    );
-                                    if row.toggle_expanded {
-                                        toggle_expanded(&mut st.expanded_folders, key);
-                                    }
-                                    if row.clicked {
-                                        out.actions.push(Action::SetScope(scope.clone()));
-                                    }
-                                    if row.middle_clicked {
-                                        out.actions.push(Action::OpenInNewTab(scope.clone()));
-                                    }
-                                    let resp = row.response.on_hover_text(root.path.display().to_string());
-                                    resp.context_menu(|ui| {
-                                        open_elsewhere_menu(ui, f, scope.clone(), out);
-                                        ui.separator();
-                                        if ui.button(f.tr.t("sidebar-reveal")).clicked() {
-                                            out.actions.push(Action::Reveal(root.path.clone()));
-                                            ui.close();
-                                        }
-                                        if ui.button(f.tr.t("sidebar-remove")).clicked() {
-                                            out.actions.push(Action::Command(
-                                                catalog::LIBRARY_REMOVE_FOLDER,
-                                                vec![root.path.to_string_lossy().into_owned()],
-                                            ));
-                                            ui.close();
-                                        }
-                                    });
-
-                                    if has_children && is_expanded {
-                                        for child in &root.folders {
-                                            render_folder_node(
-                                                ui,
-                                                st,
-                                                f,
-                                                out,
-                                                child,
-                                                FOLDER_INDENT_STEP,
-                                                &query,
-                                                root_matches,
-                                            );
-                                        }
-                                    }
-                                }
+                            for card in &cards {
+                                render_camera_card_row(ui, p, st, f, out, card);
                             }
+                        }
+                    }
 
-                            // Conditional Missing Files row (hidden at zero)
-                            if f.sidebar_data.missing_count > 0 {
-                                let missing_label = f.tr.t("sidebar-missing");
-                                if query.is_empty() || matches_query(&missing_label, &query) {
-                                    let row = widgets::sidebar_row(
-                                        ui,
-                                        p,
-                                        Icon::Reject,
-                                        &missing_label,
-                                        Some(f.sidebar_data.missing_count),
-                                        *f.scope == SidebarScope::MissingFiles,
-                                        0.0,
-                                        None,
-                                    );
-                                    if row.clicked {
-                                        out.actions.push(Action::SetScope(SidebarScope::MissingFiles));
-                                    }
-                                    if row.middle_clicked {
-                                        out.actions.push(Action::OpenInNewTab(SidebarScope::MissingFiles));
-                                    }
-                                    row.response.context_menu(|ui| {
-                                        open_elsewhere_menu(ui, f, SidebarScope::MissingFiles, out);
-                                    });
-                                }
-                            }
+                    // ── Sources ────────────────────────────────────────────────
+                    ui.add_space(10.0);
+                    section_header(ui, p, &f.tr.t("sidebar-sources"));
+                    ui.add_space(2.0);
 
-                            // ── Albums ─────────────────────────────────────────────
-                            ui.add_space(10.0);
-                            let mut just_opened_album = false;
-                            section_header_with_action(
-                                ui,
-                                p,
-                                &f.tr.t("sidebar-albums"),
-                                Icon::Plus,
-                                st.new_album_open,
-                                &f.tr.t("sidebar-new-album"),
-                                || {
-                                    st.new_album_open = !st.new_album_open;
-                                    if st.new_album_open {
-                                        st.new_album_name.clear();
-                                        just_opened_album = true;
-                                    }
-                                },
+                    if f.sidebar_data.roots.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(f.tr.t("sidebar-no-folders"))
+                                    .size(12.0)
+                                    .color(p.tertiary),
                             );
-                            ui.add_space(2.0);
-
-                            if st.new_album_open {
-                                inline_new_album_row(ui, st, f, out, just_opened_album);
-                                ui.add_space(2.0);
-                            }
-
-                            let group_keys: HashSet<i64> =
-                                f.sidebar_data.album_groups.iter().map(|g| g.key).collect();
-
-                            // Top-level smart albums
-                            for smart in &f.sidebar_data.smart_albums {
-                                let is_top = smart.parent_key.is_none_or(|pk| !group_keys.contains(&pk));
-                                if is_top && (query.is_empty() || matches_query(&smart.name, &query)) {
-                                    render_smart_album_row(ui, f, out, smart, 0.0);
-                                }
-                            }
-
-                            // Top-level album groups (collapsible)
-                            for group in &f.sidebar_data.album_groups {
-                                let is_top = group.parent_key.is_none_or(|pk| !group_keys.contains(&pk));
-                                if is_top {
-                                    render_album_group(ui, st, f, out, group, 0.0, &query, false);
-                                }
-                            }
-
-                            // Top-level albums
-                            for album in &f.sidebar_data.albums {
-                                let is_top = album.parent_key.is_none_or(|pk| !group_keys.contains(&pk));
-                                if is_top && (query.is_empty() || matches_query(&album.name, &query)) {
-                                    render_album_row(ui, st, f, out, album, 0.0);
-                                }
-                            }
-
-                            // ── Cameras ────────────────────────────────────────────
-                            if !f.sidebar_data.cameras.is_empty() || f.sidebar_data.unknown_camera_count > 0 {
-                                let unknown_label = f.tr.t("sidebar-unknown-camera");
-                                let show_unknown = f.sidebar_data.unknown_camera_count > 0
-                                    && (query.is_empty() || matches_query(&unknown_label, &query));
-                                let any_camera = f
-                                    .sidebar_data
-                                    .cameras
-                                    .iter()
-                                    .any(|(m, _)| query.is_empty() || matches_query(m, &query));
-
-                                if any_camera || show_unknown {
-                                    ui.add_space(10.0);
-                                    section_header(ui, p, &f.tr.t("sidebar-cameras"));
-                                    ui.add_space(2.0);
-
-                                    for (model, count) in &f.sidebar_data.cameras {
-                                        if !query.is_empty() && !matches_query(model, &query) {
-                                            continue;
-                                        }
-                                        let scope = SidebarScope::Camera(model.clone());
-                                        let selected = matches!(f.scope, SidebarScope::Camera(m) if m == model);
-                                        let row = widgets::sidebar_row(
-                                            ui,
-                                            p,
-                                            Icon::Camera,
-                                            model,
-                                            Some(*count),
-                                            selected,
-                                            0.0,
-                                            None,
-                                        );
-                                        if row.clicked {
-                                            out.actions.push(Action::SetScope(scope.clone()));
-                                        }
-                                        if row.middle_clicked {
-                                            out.actions.push(Action::OpenInNewTab(scope.clone()));
-                                        }
-                                        row.response.context_menu(|ui| {
-                                            open_elsewhere_menu(ui, f, scope.clone(), out);
-                                        });
-                                    }
-
-                                    if show_unknown {
-                                        let row = widgets::sidebar_row(
-                                            ui,
-                                            p,
-                                            Icon::Camera,
-                                            &unknown_label,
-                                            Some(f.sidebar_data.unknown_camera_count),
-                                            *f.scope == SidebarScope::UnknownCamera,
-                                            0.0,
-                                            None,
-                                        );
-                                        if row.clicked {
-                                            out.actions.push(Action::SetScope(SidebarScope::UnknownCamera));
-                                        }
-                                        if row.middle_clicked {
-                                            out.actions.push(Action::OpenInNewTab(SidebarScope::UnknownCamera));
-                                        }
-                                        row.response.context_menu(|ui| {
-                                            open_elsewhere_menu(ui, f, SidebarScope::UnknownCamera, out);
-                                        });
-                                    }
-                                }
-                            }
-
-                            // ── Bin (calm airy foot spacing without noisy divider) ──
-                            ui.add_space(14.0);
-
-                            let bin_row = widgets::sidebar_row(
-                                ui,
-                                p,
-                                Icon::Trash,
-                                &f.tr.t("sidebar-bin"),
-                                Some(f.sidebar_data.binned_count),
-                                *f.scope == SidebarScope::Bin,
-                                0.0,
-                                None,
-                            );
-                            if bin_row.clicked {
-                                out.actions.push(Action::SetScope(SidebarScope::Bin));
-                            }
-                            if bin_row.middle_clicked {
-                                out.actions.push(Action::OpenInNewTab(SidebarScope::Bin));
-                            }
-                            bin_row.response.context_menu(|ui| {
-                                open_elsewhere_menu(ui, f, SidebarScope::Bin, out);
-                            });
                         });
+                    } else {
+                        for root in &f.sidebar_data.roots {
+                            let root_matches = query.is_empty() || matches_query(&root.name, &query);
+                            let any_child_matches =
+                                !query.is_empty() && root.folders.iter().any(|n| folder_matches(n, &query));
+                            if !root_matches && !any_child_matches {
+                                continue;
+                            }
+
+                            let key = (root.key, String::new());
+                            let has_children = !root.folders.is_empty();
+                            let is_expanded = if !query.is_empty() && any_child_matches {
+                                true
+                            } else {
+                                st.expanded_folders.contains(&key)
+                            };
+                            let icon = if has_children && is_expanded { Icon::FolderOpen } else { Icon::Folder };
+                            let scope = SidebarScope::Root(root.key);
+                            let selected = is_scope_selected(f, st, &scope);
+                            let row = widgets::sidebar_row(
+                                ui,
+                                p,
+                                icon,
+                                &root.name,
+                                Some(root.count),
+                                selected,
+                                0.0,
+                                has_children.then_some(is_expanded),
+                            );
+                            if row.toggle_expanded {
+                                toggle_expanded(&mut st.expanded_folders, key);
+                            }
+                            if row.clicked {
+                                emit_scope_activation(ui, scope.clone(), out);
+                            }
+                            if row.middle_clicked {
+                                out.actions.push(Action::OpenInNewTab(scope.clone()));
+                            }
+                            let resp = row.response.on_hover_text(root.path.display().to_string());
+                            resp.context_menu(|ui| {
+                                open_elsewhere_menu(ui, f, scope.clone(), out);
+                                ui.separator();
+                                if ui.button(f.tr.t("sidebar-reveal")).clicked() {
+                                    out.actions.push(Action::Reveal(root.path.clone()));
+                                    ui.close();
+                                }
+                                if ui.button(f.tr.t("sidebar-remove")).clicked() {
+                                    out.actions.push(Action::Command(
+                                        catalog::LIBRARY_REMOVE_FOLDER,
+                                        vec![root.path.to_string_lossy().into_owned()],
+                                    ));
+                                    ui.close();
+                                }
+                            });
+
+                            if has_children && is_expanded {
+                                for child in &root.folders {
+                                    render_folder_node(
+                                        ui,
+                                        st,
+                                        f,
+                                        out,
+                                        child,
+                                        FOLDER_INDENT_STEP,
+                                        &query,
+                                        root_matches,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Conditional Missing Files badge row (hidden at zero)
+                    if f.sidebar_data.missing_count > 0 {
+                        let missing_label = f.tr.t("sidebar-missing");
+                        if query.is_empty() || matches_query(&missing_label, &query) {
+                            render_missing_files_row(ui, p, st, f, out, &missing_label);
+                        }
+                    }
+
+                    // ── Albums (Groups, Smart Albums & Local Albums) ───────────
+                    ui.add_space(10.0);
+                    let mut just_opened_album = false;
+                    let mut just_opened_group = false;
+                    albums_section_header(
+                        ui,
+                        p,
+                        st,
+                        f,
+                        out,
+                        &mut just_opened_album,
+                        &mut just_opened_group,
+                    );
+                    ui.add_space(2.0);
+
+                    if st.new_album_open {
+                        inline_new_album_row(ui, st, f, out, just_opened_album);
+                        ui.add_space(2.0);
+                    }
+                    if st.new_album_group_open {
+                        inline_new_album_group_row(ui, st, out, just_opened_group);
+                        ui.add_space(2.0);
+                    }
+
+                    let group_keys: HashSet<i64> = f.sidebar_data.album_groups.iter().map(|g| g.key).collect();
+
+                    // Top-level smart albums
+                    for smart in &f.sidebar_data.smart_albums {
+                        let is_top = smart.parent_key.is_none_or(|pk| !group_keys.contains(&pk));
+                        if is_top && (query.is_empty() || matches_query(&smart.name, &query)) {
+                            render_smart_album_row(ui, st, f, out, smart, 0.0);
+                        }
+                    }
+
+                    // Top-level album groups (collapsible with animated chevrons + drop target)
+                    for group in &f.sidebar_data.album_groups {
+                        let is_top = group.parent_key.is_none_or(|pk| !group_keys.contains(&pk));
+                        if is_top {
+                            render_album_group(ui, st, f, out, group, 0.0, &query, false);
+                        }
+                    }
+
+                    // Top-level albums
+                    for album in &f.sidebar_data.albums {
+                        let is_top = album.parent_key.is_none_or(|pk| !group_keys.contains(&pk));
+                        if is_top && (query.is_empty() || matches_query(&album.name, &query)) {
+                            render_album_row(ui, st, f, out, album, 0.0);
+                        }
+                    }
+
+                    // ── Immich Section (shown when connected or configured) ────
+                    let show_immich = st.extra.immich_connected
+                        || !st.extra.immich_albums.is_empty()
+                        || st.extra.immich_all_count > 0
+                        || st.extra.immich_bin_count > 0;
+                    if show_immich {
+                        render_immich_section(ui, p, st, f, out, &query);
+                    }
+
+                    // ── Cameras ────────────────────────────────────────────────
+                    if !f.sidebar_data.cameras.is_empty() || f.sidebar_data.unknown_camera_count > 0 {
+                        let unknown_label = f.tr.t("sidebar-unknown-camera");
+                        let show_unknown = f.sidebar_data.unknown_camera_count > 0
+                            && (query.is_empty() || matches_query(&unknown_label, &query));
+                        let any_camera = f
+                            .sidebar_data
+                            .cameras
+                            .iter()
+                            .any(|(m, _)| query.is_empty() || matches_query(m, &query));
+
+                        if any_camera || show_unknown {
+                            ui.add_space(10.0);
+                            section_header(ui, p, &f.tr.t("sidebar-cameras"));
+                            ui.add_space(2.0);
+
+                            for (model, count) in &f.sidebar_data.cameras {
+                                if !query.is_empty() && !matches_query(model, &query) {
+                                    continue;
+                                }
+                                let scope = SidebarScope::Camera(model.clone());
+                                let selected = is_scope_selected(f, st, &scope);
+                                let row = widgets::sidebar_row(
+                                    ui,
+                                    p,
+                                    Icon::Camera,
+                                    model,
+                                    Some(*count),
+                                    selected,
+                                    0.0,
+                                    None,
+                                );
+                                if row.clicked {
+                                    emit_scope_activation(ui, scope.clone(), out);
+                                }
+                                if row.middle_clicked {
+                                    out.actions.push(Action::OpenInNewTab(scope.clone()));
+                                }
+                                row.response.context_menu(|ui| {
+                                    open_elsewhere_menu(ui, f, scope.clone(), out);
+                                });
+                            }
+
+                            if show_unknown {
+                                let row = widgets::sidebar_row(
+                                    ui,
+                                    p,
+                                    Icon::Camera,
+                                    &unknown_label,
+                                    Some(f.sidebar_data.unknown_camera_count),
+                                    is_scope_selected(f, st, &SidebarScope::UnknownCamera),
+                                    0.0,
+                                    None,
+                                );
+                                if row.clicked {
+                                    emit_scope_activation(ui, SidebarScope::UnknownCamera, out);
+                                }
+                                if row.middle_clicked {
+                                    out.actions.push(Action::OpenInNewTab(SidebarScope::UnknownCamera));
+                                }
+                                row.response.context_menu(|ui| {
+                                    open_elsewhere_menu(ui, f, SidebarScope::UnknownCamera, out);
+                                });
+                            }
+                        }
+                    }
+
+                    // ── Bin (calm airy foot spacing + Put Back support) ────────
+                    ui.add_space(14.0);
+                    render_bin_row(ui, p, st, f, out);
+
+                    // ── BlankSpaceGuard: absorbs clicks in empty sidebar space ─
+                    // Clicking below the last row never clears the active scope.
+                    let remaining_h = ui.available_height().max(24.0);
+                    let remaining_w = ui.available_width().max(40.0);
+                    let (blank_rect, _blank_resp) =
+                        ui.allocate_exact_size(Vec2::new(remaining_w, remaining_h), Sense::click());
+                    let _ = blank_rect;
                 });
+        });
+}
+
+/// Top project switcher menu (`st.extra.project_name`, New/Open/Recent/Save As).
+fn project_switcher_row(ui: &mut Ui, p: &Palette, st: &WindowUi, out: &mut Output) {
+    let w = ui.available_width().max(60.0);
+    let h = 24.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hov_t = theme::anim_bool(
+            ui.ctx(),
+            resp.id.with("hov"),
+            resp.hovered(),
+            theme::ChromeTiming::QUICK_FADE,
+            st.extra.reduce_motion,
+        );
+        if hov_t > 0.01 {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), p.hover.gamma_multiply(hov_t));
+        }
+        let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 12.0, rect.center().y), Vec2::splat(13.0));
+        icons::paint(ui.painter(), icon_rect, Icon::Layers, p.accent);
+
+        let name = st.extra.project_name.as_deref().unwrap_or("Mirume Library");
+        let chevron_x = rect.right() - 10.0;
+        let chev_rect = Rect::from_center_size(Pos2::new(chevron_x, rect.center().y), Vec2::splat(10.0));
+        icons::paint(ui.painter(), chev_rect, Icon::ChevronDown, p.secondary);
+
+        let label_clip = Rect::from_min_max(
+            Pos2::new(rect.left() + 24.0, rect.top()),
+            Pos2::new((chevron_x - 8.0).max(rect.left() + 30.0), rect.bottom()),
+        );
+        ui.painter().with_clip_rect(label_clip).text(
+            Pos2::new(label_clip.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::new(12.0, semibold()),
+            p.text,
+        );
+    }
+
+    Popup::menu(&resp)
+        .id(ui.make_persistent_id("sidebar-project-switcher-menu"))
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(188.0);
+            if ui.button("New Project").clicked() {
+                out.actions.push(Action::NewProject);
+                ui.close();
+            }
+            if ui.button("Open Project…").clicked() {
+                out.actions.push(Action::OpenProject(None));
+                ui.close();
+            }
+            ui.menu_button("Recent Projects", |ui| {
+                if st.extra.recent_projects.is_empty() {
+                    ui.add_enabled(false, egui::Button::new("No Recent Projects"));
+                } else {
+                    for path in &st.extra.recent_projects {
+                        let label = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        if ui.button(label).on_hover_text(path.display().to_string()).clicked() {
+                            out.actions.push(Action::OpenProject(Some(path.clone())));
+                            ui.close();
+                        }
+                    }
+                }
+            });
+            ui.separator();
+            if ui.button("Save Project As…").clicked() {
+                out.actions.push(Action::SaveProjectAs);
+                ui.close();
+            }
+        });
+}
+
+/// Camera Card row with `Icon::Camera`, media count, click -> Import Sheet,
+/// and trailing `Icon::Eject` button when removable.
+fn render_camera_card_row(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    card: &CameraCardUi,
+) {
+    let scope = SidebarScope::CameraCard(card.mount_path.clone());
+    let selected = is_scope_selected(f, st, &scope);
+    let w = ui.available_width().max(60.0);
+    let h = 26.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    let eject_rect = card.removable.then(|| {
+        Rect::from_center_size(Pos2::new(rect.right() - 12.0, rect.center().y), Vec2::splat(18.0))
+    });
+    let eject_hit = eject_rect.is_some_and(|er| resp.interact_pointer_pos().is_some_and(|pos| er.contains(pos)));
+
+    if resp.clicked() {
+        if eject_hit {
+            out.actions.push(Action::EjectVolume(card.mount_path.clone()));
+        } else if ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+            emit_scope_activation(ui, scope.clone(), out);
+        } else {
+            out.actions.push(Action::OpenImportSheet(Some(card.mount_path.clone())));
+        }
+    }
+    if resp.middle_clicked() {
+        out.actions.push(Action::OpenInNewTab(scope.clone()));
+    }
+
+    if ui.is_rect_visible(rect) {
+        let bg = if selected {
+            p.sidebar_selected
+        } else if resp.hovered() {
+            p.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg.a() > 0 {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+        }
+
+        let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(14.0));
+        icons::paint(ui.painter(), icon_rect, Icon::Camera, p.accent);
+
+        let mut right_limit = rect.right() - 8.0;
+        if let Some(er) = eject_rect {
+            let e_hov = ui.rect_contains_pointer(er);
+            if e_hov {
+                ui.painter().rect_filled(er, CornerRadius::same(4), p.hover);
+            }
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(er.center(), Vec2::splat(11.0)),
+                Icon::Eject,
+                if e_hov { p.text } else { p.secondary },
+            );
+            right_limit = er.left() - 5.0;
+        }
+
+        let count_galley = ui.painter().layout_no_wrap(
+            card.media_count.to_string(),
+            FontId::new(11.0, FontFamily::Monospace),
+            p.tertiary,
+        );
+        let count_pos = Pos2::new(right_limit - count_galley.size().x, rect.center().y - count_galley.size().y * 0.5);
+        ui.painter().galley(count_pos, count_galley, p.tertiary);
+        right_limit = count_pos.x - 6.0;
+
+        let text_clip = Rect::from_min_max(
+            Pos2::new(rect.left() + 28.0, rect.top()),
+            Pos2::new(right_limit.max(rect.left() + 32.0), rect.bottom()),
+        );
+        ui.painter().with_clip_rect(text_clip).text(
+            Pos2::new(text_clip.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            &card.name,
+            FontId::new(12.5, if selected { semibold() } else { FontFamily::Proportional }),
+            p.text,
+        );
+    }
+
+    resp.on_hover_text(card.mount_path.display().to_string()).context_menu(|ui| {
+        if ui.button("Import from Card…").clicked() {
+            out.actions.push(Action::OpenImportSheet(Some(card.mount_path.clone())));
+            ui.close();
+        }
+        open_elsewhere_menu(ui, f, scope, out);
+        if card.removable {
+            ui.separator();
+            if ui.button("Eject").clicked() {
+                out.actions.push(Action::EjectVolume(card.mount_path.clone()));
+                ui.close();
+            }
+        }
+    });
+}
+
+/// Missing files row with amber warning badge + click/context *Locate Missing Files…*.
+fn render_missing_files_row(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    label: &str,
+) {
+    let scope = SidebarScope::MissingFiles;
+    let selected = is_scope_selected(f, st, &scope);
+    let w = ui.available_width().max(60.0);
+    let h = 26.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    if resp.clicked() {
+        if ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+            emit_scope_activation(ui, scope.clone(), out);
+        } else {
+            out.actions.push(Action::SetScope(scope.clone()));
+            out.actions.push(Action::OpenRelinkSheet);
+        }
+    }
+    if resp.middle_clicked() {
+        out.actions.push(Action::OpenInNewTab(scope.clone()));
+    }
+
+    if ui.is_rect_visible(rect) {
+        let bg = if selected {
+            p.sidebar_selected
+        } else if resp.hovered() {
+            p.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg.a() > 0 {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+        }
+
+        let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(13.5));
+        icons::paint(ui.painter(), icon_rect, Icon::Warning, p.warning);
+
+        let count_text = f.sidebar_data.missing_count.to_string();
+        let count_galley = ui.painter().layout_no_wrap(count_text, FontId::new(10.5, semibold()), p.warning);
+        let badge_w = count_galley.size().x + 10.0;
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 6.0 - badge_w, rect.center().y - 8.0),
+            Vec2::new(badge_w, 16.0),
+        );
+        ui.painter()
+            .rect_filled(badge_rect, CornerRadius::same(8), p.warning.gamma_multiply(0.18));
+        ui.painter().galley(
+            Pos2::new(
+                badge_rect.center().x - count_galley.size().x * 0.5,
+                badge_rect.center().y - count_galley.size().y * 0.5,
+            ),
+            count_galley,
+            p.warning,
+        );
+
+        ui.painter().text(
+            Pos2::new(rect.left() + 28.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::new(12.5, if selected { semibold() } else { FontFamily::Proportional }),
+            p.text,
+        );
+    }
+
+    resp.on_hover_text("Click to locate missing files").context_menu(|ui| {
+        if ui.button("Locate Missing Files…").clicked() {
+            out.actions.push(Action::OpenRelinkSheet);
+            ui.close();
+        }
+        ui.separator();
+        open_elsewhere_menu(ui, f, scope, out);
+    });
+}
+
+/// Albums section header with `+` dropdown menu (New Album, New Group, New Smart Album…).
+fn albums_section_header(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    just_opened_album: &mut bool,
+    just_opened_group: &mut bool,
+) {
+    let w = ui.available_width().max(60.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().text(
+            Pos2::new(rect.left() + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            f.tr.t("sidebar-albums"),
+            FontId::new(11.0, semibold()),
+            p.secondary.gamma_multiply(0.88),
+        );
+    }
+
+    let plus_rect = Rect::from_min_size(Pos2::new(rect.right() - 28.0, rect.top()), Vec2::new(28.0, 22.0));
+    let plus_resp = ui
+        .scope_builder(UiBuilder::new().max_rect(plus_rect), |ui| {
+            widgets::chrome_icon_button(
+                ui,
+                p,
+                Icon::Plus,
+                st.new_album_open || st.new_album_group_open,
+                &f.tr.t("sidebar-new-album"),
+            )
+        })
+        .inner;
+
+    Popup::menu(&plus_resp)
+        .id(ui.make_persistent_id("sidebar-albums-add-menu"))
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(164.0);
+            if ui.button(f.tr.t("sidebar-new-album")).clicked() {
+                st.new_album_open = true;
+                st.new_album_group_open = false;
+                st.new_album_name.clear();
+                *just_opened_album = true;
+                ui.close();
+            }
+            if ui.button("New Album Group…").clicked() {
+                st.new_album_group_open = true;
+                st.new_album_open = false;
+                st.new_album_group_name.clear();
+                *just_opened_group = true;
+                ui.close();
+            }
+            if ui.button("New Smart Album…").clicked() {
+                out.actions.push(Action::OpenSmartAlbumEditor(None));
+                ui.close();
+            }
+        });
+}
+
+/// Immich Library, Owned & Shared Albums (`viewer` read-only pill badge), and Immich Bin.
+fn render_immich_section(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    query: &str,
+) {
+    let show_all = query.is_empty() || matches_query("Immich Library", query);
+    let show_bin = query.is_empty() || matches_query("Immich Bin", query);
+    let matching_albums: Vec<&ImmichAlbumUi> = st
+        .extra
+        .immich_albums
+        .iter()
+        .filter(|a| query.is_empty() || matches_query(&a.name, query))
+        .collect();
+    if !show_all && !show_bin && matching_albums.is_empty() {
+        return;
+    }
+
+    ui.add_space(10.0);
+    section_header(ui, p, "Immich");
+    ui.add_space(2.0);
+
+    if show_all {
+        let scope = SidebarScope::ImmichAll;
+        let row = widgets::sidebar_row(
+            ui,
+            p,
+            Icon::Cloud,
+            "Immich Library",
+            Some(st.extra.immich_all_count),
+            is_scope_selected(f, st, &scope),
+            0.0,
+            None,
+        );
+        if row.clicked {
+            emit_scope_activation(ui, scope.clone(), out);
+        }
+        if row.middle_clicked {
+            out.actions.push(Action::OpenInNewTab(scope.clone()));
+        }
+        row.response.context_menu(|ui| {
+            open_elsewhere_menu(ui, f, scope, out);
+            ui.separator();
+            if ui.button("Sync Immich Now").clicked() {
+                out.actions.push(Action::ImmichSyncNow);
+                ui.close();
+            }
+        });
+    }
+
+    for album in matching_albums {
+        render_immich_album_row(ui, p, st, f, out, album);
+    }
+
+    if show_bin {
+        let scope = SidebarScope::ImmichBin;
+        let row = widgets::sidebar_row(
+            ui,
+            p,
+            Icon::Trash,
+            "Immich Bin",
+            Some(st.extra.immich_bin_count),
+            is_scope_selected(f, st, &scope),
+            0.0,
+            None,
+        );
+        if row.clicked {
+            emit_scope_activation(ui, scope.clone(), out);
+        }
+        if row.middle_clicked {
+            out.actions.push(Action::OpenInNewTab(scope.clone()));
+        }
+        row.response.context_menu(|ui| {
+            open_elsewhere_menu(ui, f, scope, out);
+        });
+    }
+}
+
+fn render_immich_album_row(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    album: &ImmichAlbumUi,
+) {
+    let scope = SidebarScope::ImmichAlbum(album.id.clone());
+    let selected = is_scope_selected(f, st, &scope);
+    let w = ui.available_width().max(60.0);
+    let h = 26.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    if resp.clicked() {
+        emit_scope_activation(ui, scope.clone(), out);
+    }
+    if resp.middle_clicked() {
+        out.actions.push(Action::OpenInNewTab(scope.clone()));
+    }
+
+    if ui.is_rect_visible(rect) {
+        let bg = if selected {
+            p.sidebar_selected
+        } else if resp.hovered() {
+            p.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg.a() > 0 {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+        }
+
+        let icon = if album.shared { Icon::Person } else { Icon::Album };
+        let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(13.5));
+        icons::paint(ui.painter(), icon_rect, icon, p.accent);
+
+        let mut right_limit = rect.right() - 8.0;
+        let count_galley = ui.painter().layout_no_wrap(
+            album.count.to_string(),
+            FontId::new(11.0, FontFamily::Monospace),
+            p.tertiary,
+        );
+        let count_pos = Pos2::new(right_limit - count_galley.size().x, rect.center().y - count_galley.size().y * 0.5);
+        ui.painter().galley(count_pos, count_galley, p.tertiary);
+        right_limit = count_pos.x - 5.0;
+
+        // Read-only `viewer` pill badge when shared album is view-only
+        if album.read_only_viewer {
+            let v_galley = ui.painter().layout_no_wrap("viewer".to_owned(), FontId::new(9.5, semibold()), p.secondary);
+            let vw = v_galley.size().x + 8.0;
+            let v_rect = Rect::from_min_size(
+                Pos2::new(right_limit - vw, rect.center().y - 7.5),
+                Vec2::new(vw, 15.0),
+            );
+            let pill_fill = if p.dark { Color32::from_white_alpha(16) } else { Color32::from_black_alpha(12) };
+            ui.painter().rect_filled(v_rect, CornerRadius::same(7), pill_fill);
+            ui.painter().galley(
+                Pos2::new(v_rect.center().x - v_galley.size().x * 0.5, v_rect.center().y - v_galley.size().y * 0.5),
+                v_galley,
+                p.secondary,
+            );
+            right_limit = v_rect.left() - 5.0;
+        }
+
+        let text_clip = Rect::from_min_max(
+            Pos2::new(rect.left() + 28.0, rect.top()),
+            Pos2::new(right_limit.max(rect.left() + 30.0), rect.bottom()),
+        );
+        ui.painter().with_clip_rect(text_clip).text(
+            Pos2::new(text_clip.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            &album.name,
+            FontId::new(12.5, if selected { semibold() } else { FontFamily::Proportional }),
+            p.text,
+        );
+    }
+
+    resp.on_hover_text(&album.name).context_menu(|ui| {
+        open_elsewhere_menu(ui, f, scope, out);
+    });
+}
+
+fn render_bin_row(ui: &mut Ui, p: &Palette, st: &WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let bin_row = widgets::sidebar_row(
+        ui,
+        p,
+        Icon::Trash,
+        &f.tr.t("sidebar-bin"),
+        Some(f.sidebar_data.binned_count),
+        is_scope_selected(f, st, &SidebarScope::Bin),
+        0.0,
+        None,
+    );
+    if bin_row.clicked {
+        emit_scope_activation(ui, SidebarScope::Bin, out);
+    }
+    if bin_row.middle_clicked {
+        out.actions.push(Action::OpenInNewTab(SidebarScope::Bin));
+    }
+    bin_row.response.context_menu(|ui| {
+        open_elsewhere_menu(ui, f, SidebarScope::Bin, out);
+        if st.extra.can_put_back_trash {
+            ui.separator();
+            if ui.button(f.tr.t("ctx-put-back")).clicked() {
+                out.actions.push(Action::PutBackFromTrash);
+                ui.close();
+            }
+        }
+    });
+
+    if st.extra.can_put_back_trash && *f.scope == SidebarScope::Bin {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            if ui.small_button(f.tr.t("ctx-put-back")).clicked() {
+                out.actions.push(Action::PutBackFromTrash);
+            }
+        });
+    }
 }
 
 /// Top 34 pt header band inside the sidebar aligned with macOS traffic lights
@@ -465,7 +1004,7 @@ fn render_folder_node(
     };
     let icon = if has_children && is_expanded { Icon::FolderOpen } else { Icon::Folder };
     let scope = SidebarScope::Folder { root_key: node.root_key, rel_prefix: node.rel_prefix.clone() };
-    let selected = *f.scope == scope;
+    let selected = is_scope_selected(f, st, &scope);
 
     let row = widgets::sidebar_row(
         ui,
@@ -481,7 +1020,7 @@ fn render_folder_node(
         toggle_expanded(&mut st.expanded_folders, key);
     }
     if row.clicked {
-        out.actions.push(Action::SetScope(scope.clone()));
+        emit_scope_activation(ui, scope.clone(), out);
     }
     if row.middle_clicked {
         out.actions.push(Action::OpenInNewTab(scope.clone()));
@@ -507,7 +1046,14 @@ fn render_folder_node(
     }
 }
 
-fn render_smart_album_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output, smart: &SmartAlbumEntry, indent: f32) {
+fn render_smart_album_row(
+    ui: &mut Ui,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    smart: &SmartAlbumEntry,
+    indent: f32,
+) {
     let scope = SidebarScope::SmartAlbum(smart.key);
     let row = widgets::sidebar_row(
         ui,
@@ -515,19 +1061,31 @@ fn render_smart_album_row(ui: &mut Ui, f: &Frame<'_>, out: &mut Output, smart: &
         Icon::SmartAlbum,
         &smart.name,
         None,
-        *f.scope == scope,
+        is_scope_selected(f, st, &scope),
         indent,
         None,
     );
-    if row.clicked {
-        out.actions.push(Action::SetScope(scope.clone()));
+    if row.response.double_clicked() {
+        out.actions.push(Action::OpenSmartAlbumEditor(Some(smart.key)));
+    } else if row.clicked {
+        emit_scope_activation(ui, scope.clone(), out);
     }
     if row.middle_clicked {
         out.actions.push(Action::OpenInNewTab(scope.clone()));
     }
     let resp = row.response.on_hover_text(&smart.name);
     resp.context_menu(|ui| {
+        if ui.button("Edit Smart Album…").clicked() {
+            out.actions.push(Action::OpenSmartAlbumEditor(Some(smart.key)));
+            ui.close();
+        }
+        ui.separator();
         open_elsewhere_menu(ui, f, scope.clone(), out);
+        ui.separator();
+        if ui.button("Delete Smart Album").clicked() {
+            out.actions.push(Action::DeleteSmartAlbum(smart.key));
+            ui.close();
+        }
     });
 }
 
@@ -571,11 +1129,17 @@ fn render_album_group(
         return;
     }
 
-    let open_id = ui.make_persistent_id(("sidebar-album-group-open", group.key));
-    let mut is_open = if !query.is_empty() && any_child_matches {
+    let init_id = ui.make_persistent_id(("sidebar-album-group-init", group.key));
+    let initialized = ui.ctx().data(|d| d.get_temp::<bool>(init_id)).unwrap_or(false);
+    if !initialized {
+        st.expanded_album_groups.insert(group.key);
+        ui.ctx().data_mut(|d| d.insert_temp(init_id, true));
+    }
+
+    let is_open = if !query.is_empty() && any_child_matches {
         true
     } else {
-        ui.ctx().data_mut(|d| *d.get_persisted_mut_or(open_id, true))
+        st.expanded_album_groups.contains(&group.key)
     };
 
     let has_children = !child_smarts.is_empty() || !child_groups.is_empty() || !child_albums.is_empty();
@@ -588,19 +1152,40 @@ fn render_album_group(
         None,
         false,
         indent,
-        has_children.then_some(is_open),
+        Some(is_open),
     );
-    if row.toggle_expanded || row.clicked {
-        is_open = !is_open;
-        ui.ctx().data_mut(|d| d.insert_persisted(open_id, is_open));
+    if (row.toggle_expanded || row.clicked) && !st.expanded_album_groups.remove(&group.key) {
+        st.expanded_album_groups.insert(group.key);
     }
+
+    // Accept dragged album dropped onto this album group
+    if let Some(payload) = row.response.dnd_release_payload::<DraggedAlbumPayload>() {
+        out.actions.push(Action::MoveAlbumToGroup {
+            album_key: payload.album_key,
+            group_key: Some(group.key),
+        });
+    } else if row.response.dnd_hover_payload::<DraggedAlbumPayload>().is_some() {
+        ui.painter().rect_stroke(
+            row.response.rect,
+            CornerRadius::same(6),
+            Stroke::new(1.5, f.palette.accent),
+            StrokeKind::Inside,
+        );
+    }
+
+    row.response.context_menu(|ui| {
+        if ui.button("Delete Group").clicked() {
+            out.actions.push(Action::DeleteAlbumGroup(group.key));
+            ui.close();
+        }
+    });
 
     if has_children && is_open {
         let next_indent = indent + FOLDER_INDENT_STEP;
         let matched = ancestor_matched || self_matches;
         for smart in child_smarts {
             if query.is_empty() || matched || matches_query(&smart.name, query) {
-                render_smart_album_row(ui, f, out, smart, next_indent);
+                render_smart_album_row(ui, st, f, out, smart, next_indent);
             }
         }
         for sub in child_groups {
@@ -653,19 +1238,46 @@ fn render_album_row(
         Icon::Album,
         &album.name,
         Some(album.count),
-        *f.scope == scope,
+        is_scope_selected(f, st, &scope),
         indent,
         None,
     );
     if row.clicked {
-        out.actions.push(Action::SetScope(scope.clone()));
+        emit_scope_activation(ui, scope.clone(), out);
     }
     if row.middle_clicked {
         out.actions.push(Action::OpenInNewTab(scope.clone()));
     }
+    // Enable dragging an album into an AlbumGroup
+    let drag_resp = ui.interact(
+        row.response.rect,
+        ui.make_persistent_id(("sidebar-album-dnd", album.key)),
+        Sense::drag(),
+    );
+    if drag_resp.dragged() {
+        egui::DragAndDrop::set_payload(ui.ctx(), DraggedAlbumPayload { album_key: album.key });
+    }
+
     let resp = row.response.on_hover_text(&album.name);
     resp.context_menu(|ui| {
         open_elsewhere_menu(ui, f, scope.clone(), out);
+        if !f.sidebar_data.album_groups.is_empty() || album.parent_key.is_some() {
+            ui.menu_button("Move to Group", |ui| {
+                if album.parent_key.is_some() && ui.button("Top Level").clicked() {
+                    out.actions.push(Action::MoveAlbumToGroup { album_key: album.key, group_key: None });
+                    ui.close();
+                }
+                for grp in &f.sidebar_data.album_groups {
+                    if ui.button(&grp.name).clicked() {
+                        out.actions.push(Action::MoveAlbumToGroup {
+                            album_key: album.key,
+                            group_key: Some(grp.key),
+                        });
+                        ui.close();
+                    }
+                }
+            });
+        }
         ui.separator();
         if ui.button(f.tr.t("sidebar-rename-album")).clicked() {
             st.renaming_album = Some((album.key, album.name.clone()));
@@ -696,7 +1308,10 @@ fn inline_rename_album_row(
     let w = ui.available_width().max(80.0);
     let h = 26.0;
     let (full_rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    let rect = Rect::from_min_max(Pos2::new((full_rect.left() + indent).min(full_rect.right() - 40.0), full_rect.top()), full_rect.max);
+    let rect = Rect::from_min_max(
+        Pos2::new((full_rect.left() + indent).min(full_rect.right() - 40.0), full_rect.top()),
+        full_rect.max,
+    );
     let radius = CornerRadius::same(6);
     let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
 
@@ -854,39 +1469,6 @@ fn section_header(ui: &mut Ui, p: &Palette, title: &str) {
     }
 }
 
-/// Mixed-case sidebar section heading paired with a subtle right-aligned chrome icon action button.
-fn section_header_with_action(
-    ui: &mut Ui,
-    p: &Palette,
-    title: &str,
-    icon: Icon,
-    active: bool,
-    tooltip: &str,
-    on_click: impl FnOnce(),
-) {
-    let w = ui.available_width().max(60.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().text(
-            Pos2::new(rect.left() + 8.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::new(11.0, semibold()),
-            p.secondary.gamma_multiply(0.88),
-        );
-    }
-    let btn_rect = Rect::from_min_size(Pos2::new(rect.right() - 28.0, rect.top()), Vec2::new(28.0, 22.0));
-    let mut clicked = false;
-    ui.scope_builder(UiBuilder::new().max_rect(btn_rect), |ui| {
-        if widgets::chrome_icon_button(ui, p, icon, active, tooltip).clicked() {
-            clicked = true;
-        }
-    });
-    if clicked {
-        on_click();
-    }
-}
-
 /// Sleek rounded macOS search input with leading magnifying glass and trailing clear `×`.
 fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) {
     let w = ui.available_width().max(60.0);
@@ -902,7 +1484,6 @@ fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str)
         Pos2::new((rect.right() - clear_w).max(rect.left() + 30.0), rect.bottom() - 2.0),
     );
 
-    // Reserve paint layer behind the TextEdit so we can frame it after reading focus.
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let stroke_idx = ui.painter().add(egui::Shape::Noop);
 
@@ -935,12 +1516,10 @@ fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str)
             .set(stroke_idx, egui::Shape::rect_stroke(rect, radius, stroke, StrokeKind::Inside));
     }
 
-    // Leading magnifying glass icon
     let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 13.0, rect.center().y), Vec2::splat(12.0));
     let icon_color = if focused { p.accent } else { p.secondary.gamma_multiply(0.90) };
     icons::paint(ui.painter(), icon_rect, Icon::Search, icon_color);
 
-    // Trailing clear × button when non-empty
     if has_text {
         let clear_rect = Rect::from_center_size(Pos2::new(rect.right() - 11.0, rect.center().y), Vec2::splat(16.0));
         let clear_resp = ui.interact(clear_rect, ui.make_persistent_id("sidebar-search-clear"), Sense::click());
@@ -1034,6 +1613,75 @@ fn inline_new_album_row(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut
     } else if escape_pressed {
         st.new_album_name.clear();
         st.new_album_open = false;
+    }
+}
+
+/// Compact inline album group creator.
+fn inline_new_album_group_row(ui: &mut Ui, st: &mut WindowUi, out: &mut Output, just_opened: bool) {
+    let w = ui.available_width().max(80.0);
+    let h = 26.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let radius = CornerRadius::same(6);
+    let dark = ui.visuals().dark_mode;
+    let fill = if dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
+    let accent = ui.visuals().selection.stroke.color;
+
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter()
+        .rect_stroke(rect, radius, Stroke::new(1.0, accent.gamma_multiply(0.65)), StrokeKind::Inside);
+
+    let confirm_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, rect.top() + 2.0), Vec2::new(22.0, 22.0));
+    let input_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 8.0, rect.top() + 2.0),
+        Pos2::new((confirm_rect.left() - 2.0).max(rect.left() + 24.0), rect.bottom() - 2.0),
+    );
+
+    let edit_resp = ui
+        .scope_builder(
+            UiBuilder::new()
+                .max_rect(input_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.new_album_group_name)
+                        .id_salt("sidebar-new-album-group-input")
+                        .frame(egui::Frame::NONE)
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .hint_text("Group name…")
+                        .desired_width(input_rect.width()),
+                )
+            },
+        )
+        .inner;
+
+    if just_opened {
+        edit_resp.request_focus();
+    }
+
+    let can_create = !st.new_album_group_name.trim().is_empty();
+    let confirm_resp = ui.interact(
+        confirm_rect,
+        ui.make_persistent_id("sidebar-new-album-group-ok"),
+        Sense::click(),
+    );
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(confirm_rect.center(), Vec2::splat(11.0)),
+        Icon::Check,
+        if can_create { accent } else { Color32::GRAY },
+    );
+
+    let enter_pressed = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let escape_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+
+    if (enter_pressed || confirm_resp.clicked()) && can_create {
+        let name = st.new_album_group_name.trim().to_owned();
+        out.actions.push(Action::CreateAlbumGroup { name, parent_key: None });
+        st.new_album_group_name.clear();
+        st.new_album_group_open = false;
+    } else if escape_pressed {
+        st.new_album_group_name.clear();
+        st.new_album_group_open = false;
     }
 }
 
@@ -1176,7 +1824,6 @@ mod tests {
             full.textures_delta.clear();
             assert!((180.0..=340.0).contains(&st.sidebar_width));
 
-            // Also verify search narrowing expands matching nested child
             st.sidebar_search = "kyoto".into();
             st.confirm_delete_album = None;
             st.renaming_album = None;
