@@ -496,23 +496,33 @@ pub fn parse_slider_input(raw: &str, suffix: &str) -> Option<f32> {
     normalized.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
-fn hsv_hue_rgb(hue_deg: f32) -> Color32 {
-    let h = hue_deg.rem_euclid(360.0) / 60.0;
-    let x = 1.0 - (h % 2.0 - 1.0).abs();
-    let (r, g, b) = if h < 1.0 {
-        (1.0, x, 0.0)
-    } else if h < 2.0 {
-        (x, 1.0, 0.0)
-    } else if h < 3.0 {
-        (0.0, 1.0, x)
-    } else if h < 4.0 {
-        (0.0, x, 1.0)
-    } else if h < 5.0 {
-        (x, 0.0, 1.0)
-    } else {
-        (1.0, 0.0, x)
+/// Perceptual OKLCh hue ramp (`lightness = 0.72, chroma = 0.14`) matching Swift `hueGradient`
+/// (`EditColorTools.swift:40`) so every `0..=360°` Hue slider matches the OKLCh color wheels and shader.
+fn oklch_hue_rgb(hue_deg: f32) -> Color32 {
+    let rad = hue_deg.rem_euclid(360.0).to_radians();
+    let lightness = 0.72_f32;
+    let chroma = 0.14_f32;
+    let a = chroma * rad.cos();
+    let b = chroma * rad.sin();
+    let l_ = lightness + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = lightness - 0.105_561_35 * a - 0.063_854_17 * b;
+    let s_ = lightness - 0.089_484_18 * a - 1.291_485_5 * b;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let r_lin = 4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_93 * s;
+    let g_lin = -1.268_438 * l + 2.609_757_4 * m - 0.341_319_4 * s;
+    let b_lin = -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s;
+    let encode = |v: f32| -> u8 {
+        let c = v.clamp(0.0, 1.0);
+        let srgb = if c <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0).round().clamp(0.0, 255.0) as u8
     };
-    Color32::from_rgb((r * 230.0 + 18.0) as u8, (g * 230.0 + 18.0) as u8, (b * 230.0 + 18.0) as u8)
+    Color32::from_rgb(encode(r_lin), encode(g_lin), encode(b_lin))
 }
 
 fn paint_gradient_groove(painter: &egui::Painter, groove: Rect, gradient: SliderGradient, dark: bool) {
@@ -547,7 +557,7 @@ fn paint_gradient_groove(painter: &egui::Painter, groove: Rect, gradient: Slider
                     lerp_color(c_mid, c_right, (t - 0.5) * 2.0)
                 }
             }
-            SliderGradient::Hue => hsv_hue_rgb(t * 360.0),
+            SliderGradient::Hue => oklch_hue_rgb(t * 360.0),
         }
     };
 
@@ -555,7 +565,7 @@ fn paint_gradient_groove(painter: &egui::Painter, groove: Rect, gradient: Slider
     painter.circle_filled(Pos2::new(inner_left, groove.center().y), cap_r, color_at(0.0));
     painter.circle_filled(Pos2::new(inner_right, groove.center().y), cap_r, color_at(1.0));
 
-    let segments = if gradient == SliderGradient::Hue { 24usize } else { 16usize };
+    let segments = if gradient == SliderGradient::Hue { 36usize } else { 16usize };
     let mut mesh = Mesh::default();
     let span_w = (inner_right - inner_left).max(0.5);
     for i in 0..=segments {

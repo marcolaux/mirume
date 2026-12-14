@@ -5,12 +5,13 @@
 //! labels, shared/partial batch tag chips, EXIF min-max ranges, Sync & Paste).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, TAU};
 
 use egui::epaint::{Mesh, PathShape, Vertex};
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Popup, PopupCloseBehavior, Pos2, Rect,
-    Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Margin, Popup, PopupCloseBehavior,
+    Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 use mirume_core::{FileMetadata, MediaKind};
 use mirume_develop::look_match::LookMatchTake;
@@ -193,7 +194,8 @@ pub fn recipe_highlights_from_ui(ui_val: f32) -> f64 {
     if v.abs() < 1e-6 { 0.0 } else { v }
 }
 
-/// Equal-width compact segmented control that always fits `ui.available_width()` on one row without clipping.
+/// Equal-width macOS capsule segmented control (`CompactSegments` in `EditControls.swift:500`)
+/// that always fits `ui.available_width()` on one row by shrinking slightly and truncating cleanly.
 fn compact_segmented_row<T: Copy + PartialEq>(
     ui: &mut Ui,
     p: &Palette,
@@ -201,11 +203,23 @@ fn compact_segmented_row<T: Copy + PartialEq>(
     current: &mut T,
     options: &[(T, &str, &str)],
 ) -> bool {
+    let marked: Vec<(T, &str, &str, bool)> = options.iter().map(|&(v, l, t)| (v, l, t, false)).collect();
+    compact_segmented_row_marked(ui, p, id_salt, current, &marked)
+}
+
+/// Equal-width macOS capsule segmented control with an optional active-modification dot per segment.
+fn compact_segmented_row_marked<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    current: &mut T,
+    options: &[(T, &str, &str, bool)],
+) -> bool {
     if options.is_empty() {
         return false;
     }
     let avail_w = ui.available_width().max(100.0);
-    let h = 22.0;
+    let h = 24.0;
     let (outer, _) = ui.allocate_exact_size(Vec2::new(avail_w, h), Sense::hover());
     let id = ui.make_persistent_id(id_salt);
     let pad = 2.0;
@@ -214,19 +228,25 @@ fn compact_segmented_row<T: Copy + PartialEq>(
     let mut changed = false;
 
     if ui.is_rect_visible(outer) {
-        ui.painter().rect_filled(outer, CornerRadius::same(6), p.surface_elevated);
+        let track_bg = if p.dark {
+            Color32::from_white_alpha(15)
+        } else {
+            Color32::from_black_alpha(13)
+        };
+        ui.painter().rect_filled(outer, CornerRadius::same(12), track_bg);
         ui.painter()
-            .rect_stroke(outer, CornerRadius::same(6), Stroke::new(1.0, p.hairline), StrokeKind::Inside);
+            .rect_stroke(outer, CornerRadius::same(12), Stroke::new(1.0, p.hairline), StrokeKind::Inside);
     }
 
-    for (idx, &(val, short_lbl, tip)) in options.iter().enumerate() {
+    for (idx, &(val, lbl, tip, is_modified)) in options.iter().enumerate() {
         let cell = Rect::from_min_size(
             Pos2::new(outer.left() + pad + (idx as f32) * cell_w, outer.top() + pad),
             Vec2::new(cell_w, h - pad * 2.0),
         );
         let mut resp = ui.interact(cell, id.with(idx), Sense::click());
-        if !tip.is_empty() {
-            resp = resp.on_hover_text(tip);
+        let hover_tip = if tip.is_empty() { lbl } else { tip };
+        if !hover_tip.is_empty() {
+            resp = resp.on_hover_text(hover_tip);
         }
         if resp.clicked() && *current != val {
             *current = val;
@@ -235,29 +255,59 @@ fn compact_segmented_row<T: Copy + PartialEq>(
         if ui.is_rect_visible(cell) {
             let active = *current == val;
             if active {
-                ui.painter().rect_filled(
-                    cell,
-                    CornerRadius::same(4),
-                    p.accent.gamma_multiply(if p.dark { 0.26 } else { 0.16 }),
-                );
-                ui.painter().rect_stroke(
-                    cell,
-                    CornerRadius::same(4),
-                    Stroke::new(1.0, p.accent.gamma_multiply(0.55)),
-                    StrokeKind::Inside,
-                );
+                ui.painter().rect_filled(cell, CornerRadius::same(10), p.accent);
             } else if resp.hovered() {
-                ui.painter().rect_filled(cell, CornerRadius::same(4), p.hover);
+                ui.painter().rect_filled(cell, CornerRadius::same(10), p.hover);
             }
             let fg = if active {
-                p.accent
+                Color32::WHITE
             } else if resp.hovered() {
                 p.text
             } else {
-                p.secondary
+                p.text.gamma_multiply(0.80)
             };
-            let font = FontId::new(10.5, if active { semibold() } else { FontFamily::Proportional });
-            ui.painter().text(cell.center(), Align2::CENTER_CENTER, short_lbl, font, fg);
+            let family = if active { semibold() } else { FontFamily::Proportional };
+            let max_lbl_w = (cell_w - 6.0).max(8.0);
+
+            // Shrink font size smoothly down to 8.8 pt (`minimumScaleFactor(0.7)` parity) before eliding.
+            let mut chosen_size = 11.0_f32;
+            for candidate in [11.0_f32, 10.2, 9.4, 8.8] {
+                chosen_size = candidate;
+                let probe = ui
+                    .painter()
+                    .layout_no_wrap(lbl.to_owned(), FontId::new(candidate, family.clone()), fg);
+                if probe.size().x <= max_lbl_w {
+                    break;
+                }
+            }
+            let mut job = LayoutJob::single_section(
+                lbl.to_owned(),
+                TextFormat {
+                    font_id: FontId::new(chosen_size, family),
+                    color: fg,
+                    ..Default::default()
+                },
+            );
+            job.wrap = TextWrapping {
+                max_width: max_lbl_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let galley = ui.painter().layout_job(job);
+            let text_pos = Pos2::new(
+                cell.center().x - galley.size().x * 0.5,
+                cell.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, fg);
+
+            if is_modified && !active {
+                ui.painter().circle_filled(
+                    Pos2::new(cell.center().x, cell.bottom() - 2.0),
+                    1.6,
+                    p.accent,
+                );
+            }
         }
     }
     changed
@@ -1903,6 +1953,9 @@ fn color_filter_swatch(f: ColorFilter) -> Color32 {
     }
 }
 
+/// Sub-pixel anti-aliased perceptual OKLCh annulus (`1.0 / ppp` premultiplied transparent feathering
+/// on both inner and outer circular edges so `epaint` renders zero jagged staircases at any DPI).
+#[allow(clippy::too_many_arguments)]
 fn paint_oklch_ring(
     painter: &egui::Painter,
     center: Pos2,
@@ -1911,27 +1964,165 @@ fn paint_oklch_ring(
     lightness: f32,
     chroma: f32,
     alpha: u8,
+    aa: f32,
 ) {
-    let segs = 72usize;
+    if r_outer <= r_inner + 0.2 {
+        return;
+    }
+    let segs = 120usize;
+    let aa = aa.clamp(0.45, 1.5);
+    let mid_r = (r_inner + r_outer) * 0.5;
+    let r0 = (r_inner - aa * 0.5).max(0.0);
+    let r1 = (r_inner + aa * 0.5).min(mid_r);
+    let r2 = (r_outer - aa * 0.5).max(r1);
+    let r3 = r_outer + aa * 0.5;
+
     let mut mesh = Mesh::default();
+    mesh.vertices.reserve((segs + 1) * 4);
+    mesh.indices.reserve(segs * 18);
+
     for i in 0..=segs {
         let deg = (i as f32 / segs as f32) * 360.0;
         let col = oklch_to_srgb_alpha(lightness, chroma, deg, alpha);
         mesh.vertices.push(Vertex {
-            pos: polar_point(center, r_inner, deg),
+            pos: polar_point(center, r0, deg),
+            uv: egui::epaint::WHITE_UV,
+            color: Color32::TRANSPARENT,
+        });
+        mesh.vertices.push(Vertex {
+            pos: polar_point(center, r1, deg),
             uv: egui::epaint::WHITE_UV,
             color: col,
         });
         mesh.vertices.push(Vertex {
-            pos: polar_point(center, r_outer, deg),
+            pos: polar_point(center, r2, deg),
             uv: egui::epaint::WHITE_UV,
             color: col,
         });
+        mesh.vertices.push(Vertex {
+            pos: polar_point(center, r3, deg),
+            uv: egui::epaint::WHITE_UV,
+            color: Color32::TRANSPARENT,
+        });
     }
     for i in 0..segs as u32 {
-        let a = i * 2;
-        mesh.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+        let a = i * 4;
+        let b = (i + 1) * 4;
+        for k in 0..3u32 {
+            mesh.indices
+                .extend_from_slice(&[a + k, a + k + 1, b + k, a + k + 1, b + k + 1, b + k]);
+        }
     }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Sub-pixel anti-aliased round-capped curved gradient arc (`StrokeStyle(lineWidth: 5, lineCap: .round)`
+/// parity with Swift `ColorWheel.drawArc` in `ColorControls.swift:271`).
+///
+/// Builds a seamless curved strip plus two outward-facing orthonormal semicircular endcaps with
+/// `1.0 / ppp` premultiplied transparent feathering — zero butt-cap cracks and zero overdraw seams.
+#[allow(clippy::too_many_arguments)]
+fn paint_aa_value_arc(
+    painter: &egui::Painter,
+    center: Pos2,
+    arc_r: f32,
+    from_deg: f32,
+    to_deg: f32,
+    stroke_w: f32,
+    col_from: Color32,
+    col_to: Color32,
+    aa: f32,
+) {
+    if (to_deg - from_deg).abs() < 0.1 || arc_r <= 1.0 {
+        return;
+    }
+    let aa = aa.clamp(0.45, 1.5);
+    let half_w = (stroke_w * 0.5).max(1.2);
+    let r0 = (arc_r - half_w - aa * 0.5).max(0.0);
+    let r1 = (arc_r - half_w + aa * 0.5).min(arc_r);
+    let r2 = (arc_r + half_w - aa * 0.5).max(r1);
+    let r3 = arc_r + half_w + aa * 0.5;
+
+    let steps = 48usize;
+    let cap_steps = 14usize;
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve((steps + 1) * 4 + 2 * (1 + (cap_steps + 1) * 2));
+    mesh.indices.reserve(steps * 18 + 2 * cap_steps * 9);
+
+    for s in 0..=steps {
+        let t = s as f32 / steps as f32;
+        let deg = from_deg + (to_deg - from_deg) * t;
+        let col = lerp_color(col_from, col_to, t);
+        mesh.vertices.push(Vertex {
+            pos: polar_point(center, r0, deg),
+            uv: egui::epaint::WHITE_UV,
+            color: Color32::TRANSPARENT,
+        });
+        mesh.vertices.push(Vertex {
+            pos: polar_point(center, r1, deg),
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        });
+        mesh.vertices.push(Vertex {
+            pos: polar_point(center, r2, deg),
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        });
+        mesh.vertices.push(Vertex {
+            pos: polar_point(center, r3, deg),
+            uv: egui::epaint::WHITE_UV,
+            color: Color32::TRANSPARENT,
+        });
+    }
+    for s in 0..steps as u32 {
+        let a = s * 4;
+        let b = (s + 1) * 4;
+        for k in 0..3u32 {
+            mesh.indices
+                .extend_from_slice(&[a + k, a + k + 1, b + k, a + k + 1, b + k + 1, b + k]);
+        }
+    }
+
+    // Outward-facing semicircular round endcaps at `from_deg` and `to_deg`.
+    let s_dir = (to_deg - from_deg).signum();
+    let r_solid = (half_w - aa * 0.5).max(0.2);
+    let r_feath = half_w + aa * 0.5;
+    let add_cap = |mesh: &mut Mesh, deg: f32, outward_sign: f32, col: Color32| {
+        let rad = deg.to_radians();
+        let u_rad = Vec2::new(rad.cos(), -rad.sin());
+        let u_out = Vec2::new(outward_sign * rad.sin(), outward_sign * rad.cos());
+        let cap_c = polar_point(center, arc_r, deg);
+        let c_idx = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex {
+            pos: cap_c,
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        });
+        for k in 0..=cap_steps {
+            let phi = -FRAC_PI_2 + std::f32::consts::PI * (k as f32 / cap_steps as f32);
+            let dir = u_rad * phi.sin() + u_out * phi.cos();
+            mesh.vertices.push(Vertex {
+                pos: cap_c + dir * r_solid,
+                uv: egui::epaint::WHITE_UV,
+                color: col,
+            });
+            mesh.vertices.push(Vertex {
+                pos: cap_c + dir * r_feath,
+                uv: egui::epaint::WHITE_UV,
+                color: Color32::TRANSPARENT,
+            });
+        }
+        for k in 0..cap_steps as u32 {
+            let s0 = c_idx + 1 + k * 2;
+            let f0 = s0 + 1;
+            let s1 = s0 + 2;
+            let f1 = s0 + 3;
+            mesh.indices.extend_from_slice(&[c_idx, s0, s1, s0, f0, s1, f0, f1, s1]);
+        }
+    };
+    add_cap(&mut mesh, from_deg, s_dir, col_from);
+    add_cap(&mut mesh, to_deg, -s_dir, col_to);
+
     painter.add(Shape::mesh(mesh));
 }
 
@@ -1947,7 +2138,7 @@ fn paint_oklch_pie_wedge(
     if span < 0.05 || radius <= 0.5 {
         return;
     }
-    let steps = ((span / 3.0).ceil() as usize).clamp(1, 120);
+    let steps = ((span / 2.0).ceil() as usize).clamp(1, 180);
     let mut mesh = Mesh::default();
     let mid_deg = from_deg + (to_deg - from_deg) * 0.5;
     let center_col = fill_at_deg(mid_deg);
@@ -1978,22 +2169,38 @@ enum WheelDragZone {
 #[derive(Clone, Copy, Debug, Default)]
 struct WheelDragState {
     zone: WheelDragZone,
-    start_pos: Pos2,
+    origin_pos: Pos2,
     last_pos: Pos2,
     last_angle: f32,
     puck_vec: [f32; 2],
+    puck_offset: [f32; 2],
+    use_puck_offset: bool,
+    arc_val_offset: f32,
+    use_arc_offset: bool,
+    was_fine: bool,
     has_moved: bool,
 }
 
 const WHEEL_SAT_CENTRE: f32 = 180.0;
 const WHEEL_LIT_CENTRE: f32 = 0.0;
-const WHEEL_ARC_HALF_SPAN: f32 = 58.0;
+const WHEEL_ARC_HALF_SPAN: f32 = 60.0;
+const WHEEL_NUDGE_IDLE_SECS: f64 = 0.40;
 
-/// Interactive Capture One–style perceptual OKLCh Color Balance wheel with:
-/// - Math-standard `+Y = UP` polar coordinate mapping (`dy = center.y - pos.y`)
-/// - Outer OKLCh hue ring + perceptual OKLCh radial tint disc (`L = 0.72`)
-/// - Peripheral Saturation (left) & Lightness (right) interactive arcs with draggable handles
-/// - `2 pt` click-movement deadzone, `⌥` (`alt`) `0.1×` fine-drag, and double-click puck/arc reset.
+/// Returns the last painted square `Rect` of a `color_balance_wheel` identified by `id_salt`
+/// (stored per-frame in `egui::Context` temp data for exact layout & hit-test verification).
+pub fn last_color_wheel_rect(ctx: &egui::Context, id_salt: &str) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique(("cb_wheel_rect", id_salt))))
+}
+
+/// Interactive Capture One / macOS Mirume perceptual OKLCh Color Balance wheel (`ColorControls.swift:150` parity):
+/// - Direct self-contained `(diameter, title_h + diameter)` allocation so `3-Way` pyramid centering and
+///   single-zone centering align dead-center at every inspector width (`264..=400 pt`).
+/// - Math-standard `+Y = UP` polar coordinate mapping (`dy = center.y - pos.y`).
+/// - Sub-pixel anti-aliased OKLCh outer hue ring (`L = 0.75, C = 0.15`, `0.70..0.80 * h`) + crisp dark
+///   neutral grading disc (`white: 0.11`, `0.67 * h`) with subtle crosshair guides and translucent-at-rest puck.
+/// - Sub-pixel anti-aliased round-capped Saturation (left) & Lightness (right) gradient arcs (`±60°` at `0.92 * h`).
+/// - Priority handle hit-testing at `press_origin()`, zero-jump puck grab & mid-drag `⌥` (`0.1×` trackball)
+///   re-anchoring, `⌥`-scroll wheel fine nudging, and double-click zone reset.
 pub fn color_balance_wheel(
     ui: &mut Ui,
     p: &Palette,
@@ -2005,240 +2212,431 @@ pub fn color_balance_wheel(
     let mut changed = false;
     let mut committed = false;
 
-    ui.vertical_centered(|ui| {
-        ui.set_width(diameter);
-        if let Some(t) = title {
-            ui.label(RichText::new(t).size(10.5).color(p.secondary));
+    let title_h = if title.is_some() { 16.0 } else { 0.0 };
+    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(diameter, title_h + diameter), Sense::hover());
+    let rect = Rect::from_min_size(
+        Pos2::new(outer_rect.left(), outer_rect.top() + title_h),
+        Vec2::splat(diameter),
+    );
+    let wheel_id = ui.make_persistent_id(id_salt);
+    let drag_key = wheel_id.with("wheel_drag");
+    let nudge_key = wheel_id.with("wheel_nudge_at");
+    let resp = ui.interact(rect, wheel_id, Sense::click_and_drag());
+
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::unique(("cb_wheel_rect", id_salt)), rect));
+
+    let center = rect.center();
+    let h = diameter * 0.5;
+    let ring_outer = h * 0.80;
+    let ring_inner = h * 0.70;
+    let disc = (h * 0.67).max(12.0);
+    let arc_r = h * 0.92;
+    let arc_w = (diameter * 0.038).clamp(3.6, 5.0);
+    let handle_r = (diameter * 0.034).clamp(3.6, 4.5);
+    let puck_r = (diameter * 0.045).clamp(4.8, 6.0);
+    let scale = 100.0 / WHEEL_ARC_HALF_SPAN;
+
+    let cur_sat_deg = WHEEL_SAT_CENTRE - ((zone.saturation as f32).clamp(-100.0, 100.0) / 100.0) * WHEEL_ARC_HALF_SPAN;
+    let cur_lit_deg = WHEEL_LIT_CENTRE + ((zone.lightness as f32).clamp(-100.0, 100.0) / 100.0) * WHEEL_ARC_HALF_SPAN;
+    let sat_handle_pos = polar_point(center, arc_r, cur_sat_deg);
+    let lit_handle_pos = polar_point(center, arc_r, cur_lit_deg);
+    let cur_puck_px = ((zone.amount as f32) / 100.0).clamp(0.0, 1.0) * disc;
+    let cur_puck_pos = polar_point(center, cur_puck_px, zone.hue as f32);
+
+    let classify_zone = |pos: Pos2| -> WheelDragZone {
+        // Direct arc-handle hit priority so grabbing the inner edge of a Saturation or Lightness handle
+        // on compact 3-Way wheels never misclassifies as a Puck drag.
+        let handle_hit = handle_r + 5.0;
+        if pos.distance(sat_handle_pos) <= handle_hit {
+            return WheelDragZone::Saturation;
         }
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click_and_drag());
-        let wheel_id = ui.make_persistent_id(id_salt);
-        let drag_key = wheel_id.with("wheel_drag");
-
-        let center = rect.center();
-        let h = diameter * 0.5;
-        let ring_outer = h * 0.80;
-        let ring_inner = h * 0.70;
-        let disc = (h * 0.66).max(12.0);
-        let arc_r = h * 0.92;
-
-        let classify_zone = |pos: Pos2| -> WheelDragZone {
-            let (r, deg) = polar_of(pos, center);
-            if r <= ring_outer * 1.03 {
-                WheelDragZone::Puck
-            } else if polar_difference(deg, WHEEL_SAT_CENTRE).abs() <= WHEEL_ARC_HALF_SPAN + 14.0 {
+        if pos.distance(lit_handle_pos) <= handle_hit {
+            return WheelDragZone::Lightness;
+        }
+        let (r, deg) = polar_of(pos, center);
+        let split_r = (ring_outer + (arc_r - arc_w * 0.5)) * 0.5;
+        if r <= split_r {
+            WheelDragZone::Puck
+        } else if r <= h * 1.12 {
+            let margin = WHEEL_ARC_HALF_SPAN + 12.0;
+            if polar_difference(deg, WHEEL_SAT_CENTRE).abs() <= margin {
                 WheelDragZone::Saturation
-            } else if polar_difference(deg, WHEEL_LIT_CENTRE).abs() <= WHEEL_ARC_HALF_SPAN + 14.0 {
+            } else if polar_difference(deg, WHEEL_LIT_CENTRE).abs() <= margin {
                 WheelDragZone::Lightness
             } else {
                 WheelDragZone::Ignored
             }
+        } else {
+            WheelDragZone::Ignored
+        }
+    };
+
+    let mut active: Option<WheelDragState> = ui.ctx().data(|d| d.get_temp(drag_key));
+
+    // Coalesced `⌥`-scroll wheel nudge commit check (400 ms idle, matching `edit_slider_v2`).
+    let now_secs = ui.input(|i| i.time);
+    if let Some(last_nudge_t) = ui.ctx().data(|d| d.get_temp::<f64>(nudge_key)) {
+        if now_secs - last_nudge_t >= WHEEL_NUDGE_IDLE_SECS {
+            committed = true;
+            ui.ctx().data_mut(|d| d.remove_temp::<f64>(nudge_key));
+        } else {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+
+    if resp.double_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        ui.ctx().data_mut(|d| d.remove_temp::<f64>(nudge_key));
+        match classify_zone(pos) {
+            WheelDragZone::Puck => {
+                zone.amount = 0.0;
+                changed = true;
+                committed = true;
+            }
+            WheelDragZone::Saturation => {
+                zone.saturation = 0.0;
+                changed = true;
+                committed = true;
+            }
+            WheelDragZone::Lightness => {
+                zone.lightness = 0.0;
+                changed = true;
+                committed = true;
+            }
+            WheelDragZone::Ignored => {}
+        }
+        active = None;
+        ui.ctx().data_mut(|d| d.remove_temp::<WheelDragState>(drag_key));
+    } else if resp.drag_started()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        ui.ctx().data_mut(|d| d.remove_temp::<f64>(nudge_key));
+        // Classify at the true mouse-down `press_origin()` (before egui's drag threshold movement)
+        // so dragging inward from a peripheral arc never hijacks the color puck.
+        let origin = ui
+            .input(|i| i.pointer.press_origin())
+            .filter(|o| rect.expand(12.0).contains(*o))
+            .unwrap_or(pos);
+        let wz = classify_zone(origin);
+        let (_, origin_deg) = polar_of(origin, center);
+        let rad = (zone.hue as f32).to_radians();
+        let mag = ((zone.amount as f32) / 100.0).clamp(0.0, 1.0);
+        let puck_vec = [mag * rad.cos(), mag * rad.sin()];
+        let origin_unit = [(origin.x - center.x) / disc, (center.y - origin.y) / disc];
+        let grabbed_puck = origin.distance(cur_puck_pos) <= puck_r + 2.5;
+        let puck_offset = if grabbed_puck {
+            [puck_vec[0] - origin_unit[0], puck_vec[1] - origin_unit[1]]
+        } else {
+            [0.0, 0.0]
         };
+        let grabbed_handle = match wz {
+            WheelDragZone::Saturation => origin.distance(sat_handle_pos) <= handle_r + 6.0,
+            WheelDragZone::Lightness => origin.distance(lit_handle_pos) <= handle_r + 6.0,
+            _ => false,
+        };
+        let raw_arc_val = match wz {
+            WheelDragZone::Saturation => -polar_difference(origin_deg, WHEEL_SAT_CENTRE) * scale,
+            WheelDragZone::Lightness => polar_difference(origin_deg, WHEEL_LIT_CENTRE) * scale,
+            _ => 0.0,
+        };
+        let cur_arc_val = match wz {
+            WheelDragZone::Saturation => zone.saturation as f32,
+            WheelDragZone::Lightness => zone.lightness as f32,
+            _ => 0.0,
+        };
+        let fine = ui.input(|i| i.modifiers.alt);
+        let st_drag = WheelDragState {
+            zone: wz,
+            origin_pos: origin,
+            last_pos: origin,
+            last_angle: origin_deg,
+            puck_vec,
+            puck_offset,
+            use_puck_offset: grabbed_puck,
+            arc_val_offset: if grabbed_handle { cur_arc_val - raw_arc_val } else { 0.0 },
+            use_arc_offset: grabbed_handle,
+            was_fine: fine,
+            has_moved: false,
+        };
+        active = Some(st_drag);
+        ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+    }
 
-        let mut active: Option<WheelDragState> = ui.ctx().data(|d| d.get_temp(drag_key));
+    if (resp.dragged() || resp.drag_stopped())
+        && let Some(mut st_drag) = active
+        && st_drag.zone != WheelDragZone::Ignored
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        if !st_drag.has_moved && pos.distance(st_drag.origin_pos) > 1.5 {
+            st_drag.has_moved = true;
+        }
+        if st_drag.has_moved {
+            let fine = ui.input(|i| i.modifiers.alt);
+            let (_, angle) = polar_of(pos, center);
+            let step = polar_difference(angle, st_drag.last_angle);
 
-        if resp.double_clicked()
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            match classify_zone(pos) {
+            // Smooth mid-drag re-anchoring if `⌥` is released before the mouse button, so the puck or arc
+            // never snaps violently to the drifted cursor location.
+            if st_drag.was_fine && !fine {
+                let cursor_unit = [(pos.x - center.x) / disc, (center.y - pos.y) / disc];
+                st_drag.puck_offset = [
+                    st_drag.puck_vec[0] - cursor_unit[0],
+                    st_drag.puck_vec[1] - cursor_unit[1],
+                ];
+                st_drag.use_puck_offset = true;
+                let raw_arc = match st_drag.zone {
+                    WheelDragZone::Saturation => -polar_difference(angle, WHEEL_SAT_CENTRE) * scale,
+                    WheelDragZone::Lightness => polar_difference(angle, WHEEL_LIT_CENTRE) * scale,
+                    _ => 0.0,
+                };
+                let cur_arc = match st_drag.zone {
+                    WheelDragZone::Saturation => zone.saturation as f32,
+                    WheelDragZone::Lightness => zone.lightness as f32,
+                    _ => 0.0,
+                };
+                st_drag.arc_val_offset = cur_arc - raw_arc;
+                st_drag.use_arc_offset = true;
+            }
+
+            match st_drag.zone {
                 WheelDragZone::Puck => {
-                    zone.amount = 0.0;
+                    if fine {
+                        st_drag.puck_vec[0] += ((pos.x - st_drag.last_pos.x) / disc) * 0.1;
+                        st_drag.puck_vec[1] += ((st_drag.last_pos.y - pos.y) / disc) * 0.1;
+                    } else if st_drag.use_puck_offset {
+                        st_drag.puck_vec[0] = (pos.x - center.x) / disc + st_drag.puck_offset[0];
+                        st_drag.puck_vec[1] = (center.y - pos.y) / disc + st_drag.puck_offset[1];
+                    } else {
+                        st_drag.puck_vec[0] = (pos.x - center.x) / disc;
+                        st_drag.puck_vec[1] = (center.y - pos.y) / disc;
+                    }
+                    let len = st_drag.puck_vec[0].hypot(st_drag.puck_vec[1]);
+                    if len > 1.0 {
+                        st_drag.puck_vec[0] /= len;
+                        st_drag.puck_vec[1] /= len;
+                    }
+                    let clamped = len.min(1.0);
+                    // Passing straight through neutral keeps the last hue angle (`ColorControls.swift:340`).
+                    if clamped > 1e-4 {
+                        let mut deg = st_drag.puck_vec[1].atan2(st_drag.puck_vec[0]).to_degrees().rem_euclid(360.0);
+                        if deg >= 360.0 {
+                            deg = 0.0;
+                        }
+                        zone.hue = f64::from(deg);
+                    }
+                    zone.amount = f64::from(clamped * 100.0);
                     changed = true;
-                    committed = true;
                 }
                 WheelDragZone::Saturation => {
-                    zone.saturation = 0.0;
+                    let raw = -polar_difference(angle, WHEEL_SAT_CENTRE) * scale;
+                    let next_sat = if fine {
+                        (zone.saturation as f32) - step * scale * 0.1
+                    } else if st_drag.use_arc_offset {
+                        raw + st_drag.arc_val_offset
+                    } else {
+                        raw
+                    };
+                    zone.saturation = f64::from(next_sat.clamp(-100.0, 100.0));
                     changed = true;
-                    committed = true;
                 }
                 WheelDragZone::Lightness => {
-                    zone.lightness = 0.0;
+                    let raw = polar_difference(angle, WHEEL_LIT_CENTRE) * scale;
+                    let next_lit = if fine {
+                        (zone.lightness as f32) + step * scale * 0.1
+                    } else if st_drag.use_arc_offset {
+                        raw + st_drag.arc_val_offset
+                    } else {
+                        raw
+                    };
+                    zone.lightness = f64::from(next_lit.clamp(-100.0, 100.0));
                     changed = true;
-                    committed = true;
                 }
                 WheelDragZone::Ignored => {}
             }
-            active = None;
-            ui.ctx().data_mut(|d| d.remove_temp::<WheelDragState>(drag_key));
-        } else if resp.drag_started()
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            let wz = classify_zone(pos);
-            let (_, deg) = polar_of(pos, center);
-            let rad = (zone.hue as f32).to_radians();
-            let mag = ((zone.amount as f32) / 100.0).clamp(0.0, 1.0);
-            let st_drag = WheelDragState {
-                zone: wz,
-                start_pos: pos,
-                last_pos: pos,
-                last_angle: deg,
-                puck_vec: [mag * rad.cos(), mag * rad.sin()],
-                has_moved: false,
-            };
-            active = Some(st_drag);
-            ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+            st_drag.last_pos = pos;
+            st_drag.last_angle = angle;
+            st_drag.was_fine = fine;
         }
+        active = Some(st_drag);
+        ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+    }
 
-        if resp.dragged()
-            && let Some(mut st_drag) = active
-            && st_drag.zone != WheelDragZone::Ignored
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            // 2 pt click-movement deadzone so clicking to focus or starting a double-click never jumps tint!
-            if !st_drag.has_moved && pos.distance(st_drag.start_pos) > 2.0 {
-                st_drag.has_moved = true;
-            }
-            if st_drag.has_moved {
-                let fine = ui.input(|i| i.modifiers.alt);
-                let (_, angle) = polar_of(pos, center);
-                let step = polar_difference(angle, st_drag.last_angle);
-                match st_drag.zone {
-                    WheelDragZone::Puck => {
-                        if fine {
-                            st_drag.puck_vec[0] += ((pos.x - st_drag.last_pos.x) / disc) * 0.1;
-                            st_drag.puck_vec[1] += ((st_drag.last_pos.y - pos.y) / disc) * 0.1;
-                        } else {
-                            st_drag.puck_vec[0] = (pos.x - center.x) / disc;
-                            st_drag.puck_vec[1] = (center.y - pos.y) / disc;
-                        }
-                        let len = st_drag.puck_vec[0].hypot(st_drag.puck_vec[1]);
-                        if len > 1.0 {
-                            st_drag.puck_vec[0] /= len;
-                            st_drag.puck_vec[1] /= len;
-                        }
-                        let clamped = len.min(1.0);
-                        if clamped > 1e-4 {
-                            let mut deg = st_drag.puck_vec[1].atan2(st_drag.puck_vec[0]).to_degrees().rem_euclid(360.0);
-                            if deg >= 360.0 {
-                                deg = 0.0;
-                            }
-                            zone.hue = f64::from(deg);
-                        }
-                        zone.amount = f64::from(clamped * 100.0);
-                        changed = true;
-                    }
-                    WheelDragZone::Saturation => {
-                        let scale = 100.0 / WHEEL_ARC_HALF_SPAN;
-                        let next_sat = if fine {
-                            (zone.saturation as f32) - step * scale * 0.1
-                        } else {
-                            -polar_difference(angle, WHEEL_SAT_CENTRE) * scale
-                        };
-                        zone.saturation = f64::from(next_sat.clamp(-100.0, 100.0));
-                        changed = true;
-                    }
-                    WheelDragZone::Lightness => {
-                        let scale = 100.0 / WHEEL_ARC_HALF_SPAN;
-                        let next_lit = if fine {
-                            (zone.lightness as f32) + step * scale * 0.1
-                        } else {
-                            polar_difference(angle, WHEEL_LIT_CENTRE) * scale
-                        };
-                        zone.lightness = f64::from(next_lit.clamp(-100.0, 100.0));
-                        changed = true;
-                    }
-                    WheelDragZone::Ignored => {}
-                }
-                st_drag.last_pos = pos;
-                st_drag.last_angle = angle;
-            }
-            active = Some(st_drag);
-            ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+    if resp.drag_stopped() {
+        if active.is_some_and(|s| s.has_moved && s.zone != WheelDragZone::Ignored) {
+            committed = true;
         }
+        active = None;
+        ui.ctx().data_mut(|d| d.remove_temp::<WheelDragState>(drag_key));
+    }
 
-        if resp.drag_stopped() {
-            if active.is_some_and(|s| s.has_moved && s.zone != WheelDragZone::Ignored) {
-                committed = true;
+    // `⌥`-scroll wheel fine nudging on whichever wheel zone is hovered (`0.5` per notch).
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let hovered_zone = if resp.hovered() {
+        hover_pos.map_or(WheelDragZone::Ignored, classify_zone)
+    } else {
+        WheelDragZone::Ignored
+    };
+
+    if active.is_none() && hovered_zone != WheelDragZone::Ignored && ui.input(|i| i.modifiers.alt) {
+        let mut scroll_y = 0.0_f32;
+        ui.ctx().input_mut(|i| {
+            let dy = i.smooth_scroll_delta.y;
+            if dy.abs() > 0.01 {
+                scroll_y = dy;
+                i.smooth_scroll_delta.y = 0.0;
             }
-            ui.ctx().data_mut(|d| d.remove_temp::<WheelDragState>(drag_key));
-        }
-
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter();
-
-            // 1. Perceptual OKLCh outer hue ring (L = 0.75, C = 0.15)
-            paint_oklch_ring(painter, center, ring_inner, ring_outer, 0.75, 0.15, 255);
-
-            // 2. Perceptual OKLCh inner disc (neutral dark center -> subtle OKLCh L=0.72 tint toward rim)
-            let disc_segs = 48usize;
-            let mut disc_mesh = Mesh::default();
-            let c_center = Color32::from_rgb(0x1f, 0x1f, 0x23);
-            disc_mesh.vertices.push(Vertex { pos: center, uv: egui::epaint::WHITE_UV, color: c_center });
-            for i in 0..=disc_segs {
-                let deg = (i as f32 / disc_segs as f32) * 360.0;
-                let rim_tint = lerp_color(c_center, oklch_to_srgb(0.72, 0.14, deg), 0.34);
-                disc_mesh.vertices.push(Vertex {
-                    pos: polar_point(center, disc, deg),
-                    uv: egui::epaint::WHITE_UV,
-                    color: rim_tint,
-                });
-            }
-            for i in 0..disc_segs as u32 {
-                disc_mesh.indices.extend_from_slice(&[0, 1 + i, 2 + i]);
-            }
-            painter.add(Shape::mesh(disc_mesh));
-            painter.circle_stroke(center, disc, Stroke::new(1.0, Color32::from_white_alpha(24)));
-
-            // Crosshair guides
-            let guide_s = Stroke::new(0.8, Color32::from_white_alpha(26));
-            painter.line_segment([Pos2::new(center.x - disc, center.y), Pos2::new(center.x + disc, center.y)], guide_s);
-            painter.line_segment([Pos2::new(center.x, center.y - disc), Pos2::new(center.x, center.y + disc)], guide_s);
-
-            // 3. Peripheral Saturation (left) & Lightness (right) arcs
-            let paint_arc = |centre_deg: f32, reversed: bool, val: f64, col_lo: Color32, col_hi: Color32| {
-                let neg_deg = if reversed { centre_deg + WHEEL_ARC_HALF_SPAN } else { centre_deg - WHEEL_ARC_HALF_SPAN };
-                let pos_deg = if reversed { centre_deg - WHEEL_ARC_HALF_SPAN } else { centre_deg + WHEEL_ARC_HALF_SPAN };
-                let steps = 20usize;
-                let arc_w = (diameter * 0.038).clamp(2.8, 4.6);
-                for s in 0..steps {
-                    let t0 = s as f32 / steps as f32;
-                    let t1 = (s + 1) as f32 / steps as f32;
-                    let d0 = neg_deg + (pos_deg - neg_deg) * t0;
-                    let d1 = neg_deg + (pos_deg - neg_deg) * t1;
-                    let seg_col = lerp_color(col_lo, col_hi, (t0 + t1) * 0.5);
-                    painter.line_segment(
-                        [polar_point(center, arc_r, d0), polar_point(center, arc_r, d1)],
-                        Stroke::new(arc_w, seg_col),
-                    );
-                }
-                // Zero centre tick
-                painter.line_segment(
-                    [polar_point(center, arc_r - 3.5, centre_deg), polar_point(center, arc_r + 3.5, centre_deg)],
-                    Stroke::new(1.0, Color32::from_white_alpha(110)),
-                );
-                // Draggable arc handle
-                let sign = if reversed { -1.0 } else { 1.0 };
-                let h_deg = centre_deg + sign * ((val as f32).clamp(-100.0, 100.0) / 100.0) * WHEEL_ARC_HALF_SPAN;
-                let hp = polar_point(center, arc_r, h_deg);
-                let hr = (diameter * 0.036).clamp(3.0, 4.5);
-                painter.circle_filled(hp, hr, Color32::WHITE);
-                painter.circle_stroke(hp, hr, Stroke::new(1.0, Color32::from_black_alpha(165)));
-            };
-
-            let sat_hi = if zone.amount > 1.0 {
-                oklch_to_srgb(0.70, 0.18, zone.hue as f32)
+        });
+        if scroll_y.abs() > 0.01 {
+            let notches = (scroll_y / 12.0).clamp(-4.0, 4.0);
+            let step_val = f64::from(if notches.abs() < 0.35 {
+                scroll_y.signum() * 0.5
             } else {
-                oklch_to_srgb(0.66, 0.20, 28.0)
-            };
-            paint_arc(WHEEL_SAT_CENTRE, true, zone.saturation, Color32::from_gray(110), sat_hi);
-            paint_arc(WHEEL_LIT_CENTRE, false, zone.lightness, Color32::from_gray(38), Color32::from_gray(242));
-
-            // 4. Active Puck (`+Y = UP` via `polar_point`)
-            let r_px = ((zone.amount as f32) / 100.0).clamp(0.0, 1.0) * disc;
-            let puck = polar_point(center, r_px, zone.hue as f32);
-            if r_px > 1.0 {
-                painter.line_segment([center, puck], Stroke::new(1.0, Color32::from_white_alpha(72)));
+                notches * 1.0
+            });
+            match hovered_zone {
+                WheelDragZone::Puck => {
+                    zone.amount = (zone.amount + step_val).clamp(0.0, 100.0);
+                }
+                WheelDragZone::Saturation => {
+                    zone.saturation = (zone.saturation + step_val).clamp(-100.0, 100.0);
+                }
+                WheelDragZone::Lightness => {
+                    zone.lightness = (zone.lightness + step_val).clamp(-100.0, 100.0);
+                }
+                WheelDragZone::Ignored => {}
             }
-            let puck_r = (diameter * 0.048).clamp(4.2, 6.0);
-            let puck_fill = if r_px > 1.0 {
-                oklch_to_srgb(0.75, 0.15, zone.hue as f32)
-            } else {
-                Color32::from_gray(150)
-            };
-            painter.circle_filled(puck, puck_r, puck_fill);
-            painter.circle_stroke(puck, puck_r + 0.8, Stroke::new(1.0, Color32::from_black_alpha(175)));
-            painter.circle_stroke(puck, puck_r, Stroke::new(1.4, Color32::WHITE));
+            changed = true;
+            ui.ctx().data_mut(|d| d.insert_temp(nudge_key, now_secs));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
         }
-    });
+    }
+
+    if active.is_some_and(|s| s.zone != WheelDragZone::Ignored) {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if hovered_zone != WheelDragZone::Ignored {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+
+    if active.is_none() && hovered_zone != WheelDragZone::Ignored {
+        let tip = format!(
+            "Hue {:.0}° · Amount {:.0}%\nSaturation {:+.0} · Lightness {:+.0}\nDouble-click to reset · Hold ⌥ for fine control",
+            zone.hue, zone.amount, zone.saturation, zone.lightness
+        );
+        let _ = resp.clone().on_hover_text(tip);
+    }
+
+    if ui.is_rect_visible(outer_rect) {
+        let painter = ui.painter();
+        let aa = 1.0 / ui.ctx().pixels_per_point().max(1.0);
+
+        if let Some(t) = title {
+            painter.text(
+                Pos2::new(outer_rect.center().x, outer_rect.top() + title_h * 0.5 - 0.5),
+                Align2::CENTER_CENTER,
+                t,
+                FontId::new(11.0, FontFamily::Proportional),
+                p.secondary,
+            );
+        }
+
+        // 1. Sub-pixel anti-aliased OKLCh outer hue ring (`L = 0.75, C = 0.15`, `ColorControls.swift:230-235`)
+        paint_oklch_ring(painter, center, ring_inner, ring_outer, 0.75, 0.15, 255, aa);
+
+        // 2. Crisp dark neutral disc (`Color(white: 0.11)` = gray 28) + subtle rim & crosshairs (`ColorControls.swift:237-246`)
+        painter.circle_filled(center, disc, Color32::from_gray(28));
+        let guide_s = Stroke::new(1.0, Color32::from_white_alpha(18));
+        let g_len = (disc - 0.5).max(1.0);
+        painter.line_segment(
+            [Pos2::new(center.x - g_len, center.y), Pos2::new(center.x + g_len, center.y)],
+            guide_s,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x, center.y - g_len), Pos2::new(center.x, center.y + g_len)],
+            guide_s,
+        );
+        painter.circle_stroke(center, disc, Stroke::new(1.0, Color32::from_white_alpha(21)));
+
+        // 3. Sub-pixel anti-aliased round-capped Saturation (left) & Lightness (right) gradient arcs (`ColorControls.swift:259-293`)
+        let draw_value_arc = |centre_deg: f32, reversed: bool, val: f64, col_lo: Color32, col_hi: Color32, is_hot: bool| {
+            let neg_deg = if reversed {
+                centre_deg + WHEEL_ARC_HALF_SPAN
+            } else {
+                centre_deg - WHEEL_ARC_HALF_SPAN
+            };
+            let pos_deg = if reversed {
+                centre_deg - WHEEL_ARC_HALF_SPAN
+            } else {
+                centre_deg + WHEEL_ARC_HALF_SPAN
+            };
+            paint_aa_value_arc(painter, center, arc_r, neg_deg, pos_deg, arc_w, col_lo, col_hi, aa);
+
+            // Zero centre tick (`r - 5.5` to `r + 5.5`, `white.opacity(0.4)`)
+            let tick_half = (arc_w * 0.5 + 2.8).min(6.0);
+            painter.line_segment(
+                [
+                    polar_point(center, arc_r - tick_half, centre_deg),
+                    polar_point(center, arc_r + tick_half, centre_deg),
+                ],
+                Stroke::new(1.0, Color32::from_white_alpha(104)),
+            );
+
+            // Draggable circular arc handle
+            let sign = if reversed { -1.0 } else { 1.0 };
+            let h_deg = centre_deg + sign * ((val as f32).clamp(-100.0, 100.0) / 100.0) * WHEEL_ARC_HALF_SPAN;
+            let hp = polar_point(center, arc_r, h_deg);
+            let hr = if is_hot { handle_r + 0.45 } else { handle_r };
+            painter.circle_filled(hp, hr, Color32::WHITE);
+            painter.circle_stroke(hp, hr, Stroke::new(1.0, Color32::from_black_alpha(158)));
+        };
+
+        let sat_active = active.is_some_and(|s| s.zone == WheelDragZone::Saturation)
+            || hovered_zone == WheelDragZone::Saturation;
+        let lit_active = active.is_some_and(|s| s.zone == WheelDragZone::Lightness)
+            || hovered_zone == WheelDragZone::Lightness;
+        let sat_hi = if zone.amount > 1.0 {
+            oklch_to_srgb(0.68, 0.20, zone.hue as f32)
+        } else {
+            oklch_to_srgb(0.65, 0.22, 25.0)
+        };
+        draw_value_arc(
+            WHEEL_SAT_CENTRE,
+            true,
+            zone.saturation,
+            Color32::from_gray(128),
+            sat_hi,
+            sat_active,
+        );
+        draw_value_arc(
+            WHEEL_LIT_CENTRE,
+            false,
+            zone.lightness,
+            Color32::from_gray(31),
+            Color32::from_gray(242),
+            lit_active,
+        );
+
+        // 4. Radial tether + Active OKLCh Puck (`ColorControls.swift:247-258`)
+        let r_px = ((zone.amount as f32) / 100.0).clamp(0.0, 1.0) * disc;
+        let puck = polar_point(center, r_px, zone.hue as f32);
+        if r_px > 1.0 {
+            painter.line_segment([center, puck], Stroke::new(1.0, Color32::from_white_alpha(64)));
+        }
+        let puck_hot = active.is_some_and(|s| s.zone == WheelDragZone::Puck) || hovered_zone == WheelDragZone::Puck;
+        let pr = if puck_hot { puck_r + 0.4 } else { puck_r };
+        let puck_tint = oklch_to_srgb(0.75, 0.15, zone.hue as f32);
+        let puck_fill = if r_px > 1.0 {
+            puck_tint
+        } else {
+            lerp_color(Color32::from_gray(28), puck_tint, 0.40)
+        };
+        painter.circle_filled(puck, pr, puck_fill);
+        painter.circle_stroke(puck, pr + 0.9, Stroke::new(1.0, Color32::from_black_alpha(180)));
+        painter.circle_stroke(puck, pr, Stroke::new(1.5, Color32::WHITE));
+    }
 
     (changed, committed)
 }
@@ -2263,7 +2661,7 @@ struct HueRangeDragState {
 }
 
 /// Interactive `HueRangeEditor` pie-wedge OKLCh wheel matching Swift `HueRangeEditor` (`ColorControls.swift:385`):
-/// - Visualizes center hue wedge + 10-step feather falloff arcs on the OKLCh ring + faint sibling range outlines
+/// - Visualizes center hue wedge + 10-step feather falloff arcs on the OKLCh ring + sibling range outlines
 /// - Drag center dot or wedge interior to rotate `hue`, radial boundary lines to widen/narrow `width` (`4..=180°`),
 ///   or outer ring feather ticks to adjust `smoothness` (`0..=100`), with `⌥` `0.1×` fine drag and double-click reset.
 #[allow(clippy::too_many_arguments)]
@@ -2282,219 +2680,231 @@ fn show_hue_range_wheel(
     let mut changed = false;
     let mut committed = false;
 
-    ui.vertical_centered(|ui| {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click_and_drag());
-        let id = ui.make_persistent_id(id_salt);
-        let drag_key = id.with("hue_range_drag");
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
+    let id = ui.make_persistent_id(id_salt);
+    let drag_key = id.with("hue_range_drag");
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
 
-        let center = rect.center();
-        let h = diameter * 0.5;
-        let ring_outer = h * 0.96;
-        let ring_inner = h * 0.80;
-        let inner = (ring_inner - 2.0).max(12.0);
-        let handle_inner = ring_outer * 0.35;
+    let center = rect.center();
+    let h = diameter * 0.5;
+    let ring_outer = h * 0.96;
+    let ring_inner = h * 0.80;
+    let inner = (ring_inner - 2.0).max(12.0);
+    let handle_inner = ring_outer * 0.35;
 
-        let feather_deg = |w_val: f64, s_val: f64| -> f32 {
-            let w = (w_val as f32).clamp(4.0, 180.0);
-            let s = (s_val as f32).clamp(0.0, 100.0);
-            (w * s / 100.0).min((360.0 - w) * 0.5)
+    let feather_deg = |w_val: f64, s_val: f64| -> f32 {
+        let w = (w_val as f32).clamp(4.0, 180.0);
+        let s = (s_val as f32).clamp(0.0, 100.0);
+        (w * s / 100.0).min((360.0 - w) * 0.5)
+    };
+
+    let classify = |pos: Pos2, cur_h: f64, cur_w: f64, cur_s: f64| -> (HueRangeZone, f32, f32) {
+        let (r, a) = polar_of(pos, center);
+        let h_f = (cur_h as f32).rem_euclid(360.0);
+        let dist = polar_difference(a, h_f).abs();
+        let half = (cur_w as f32).clamp(4.0, 180.0) * 0.5;
+        let fth = feather_deg(cur_w, cur_s);
+        let dot = polar_point(center, inner * 0.82, h_f);
+        if pos.distance(dot) < 9.5 {
+            return (HueRangeZone::Rotate, a, dist);
+        }
+        if r >= ring_inner * 0.94 && r <= ring_outer * 1.06 && (dist - (half + fth)).abs() < 6.5 {
+            return (HueRangeZone::Smoothness, a, dist);
+        }
+        if r >= handle_inner && r < ring_inner * 0.96 && (dist - half).abs() < 7.0 {
+            return (HueRangeZone::Width, a, dist);
+        }
+        if r <= ring_outer * 1.03 {
+            return (HueRangeZone::Rotate, a, dist);
+        }
+        (HueRangeZone::Ignored, a, dist)
+    };
+
+    let mut active: Option<HueRangeDragState> = ui.ctx().data(|d| d.get_temp(drag_key));
+
+    if resp.double_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let (z, _, _) = classify(pos, *hue, *width, *smoothness);
+        if z != HueRangeZone::Ignored {
+            *width = default_width;
+            *smoothness = default_smoothness;
+            changed = true;
+            committed = true;
+        }
+        active = None;
+        ui.ctx().data_mut(|d| d.remove_temp::<HueRangeDragState>(drag_key));
+    } else if resp.drag_started()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let origin = ui
+            .input(|i| i.pointer.press_origin())
+            .filter(|o| rect.expand(12.0).contains(*o))
+            .unwrap_or(pos);
+        let (z, a, dist) = classify(origin, *hue, *width, *smoothness);
+        let half = (*width as f32).clamp(4.0, 180.0) * 0.5;
+        let inside = dist <= half;
+        let offset = if inside { polar_difference(*hue as f32, a) } else { 0.0 };
+        let st_drag = HueRangeDragState {
+            zone: z,
+            start_pos: origin,
+            last_angle: a,
+            last_distance: dist,
+            offset,
+            has_moved: false,
         };
+        active = Some(st_drag);
+        ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+    }
 
-        let classify = |pos: Pos2, cur_h: f64, cur_w: f64, cur_s: f64| -> (HueRangeZone, f32, f32) {
-            let (r, a) = polar_of(pos, center);
-            let h_f = (cur_h as f32).rem_euclid(360.0);
-            let dist = polar_difference(a, h_f).abs();
-            let half = (cur_w as f32).clamp(4.0, 180.0) * 0.5;
-            let fth = feather_deg(cur_w, cur_s);
-            let dot = polar_point(center, inner * 0.82, h_f);
-            if pos.distance(dot) < 9.5 {
-                return (HueRangeZone::Rotate, a, dist);
+    if (resp.dragged() || resp.drag_stopped())
+        && let Some(mut st_drag) = active
+        && st_drag.zone != HueRangeZone::Ignored
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        if !st_drag.has_moved && pos.distance(st_drag.start_pos) > 1.5 {
+            st_drag.has_moved = true;
+        }
+        if st_drag.has_moved {
+            let fine = ui.input(|i| i.modifiers.alt);
+            let (_, angle) = polar_of(pos, center);
+            let dist = polar_difference(angle, *hue as f32).abs();
+            match st_drag.zone {
+                HueRangeZone::Rotate => {
+                    let next_h = if fine {
+                        (*hue as f32) + polar_difference(angle, st_drag.last_angle) * 0.1
+                    } else {
+                        angle + st_drag.offset
+                    };
+                    *hue = f64::from(next_h.rem_euclid(360.0));
+                    changed = true;
+                }
+                HueRangeZone::Width => {
+                    let next_w = if fine {
+                        (*width as f32) + (dist - st_drag.last_distance) * 2.0 * 0.1
+                    } else {
+                        dist * 2.0
+                    };
+                    *width = f64::from(next_w.clamp(4.0, 180.0));
+                    changed = true;
+                }
+                HueRangeZone::Smoothness => {
+                    let w = (*width as f32).clamp(4.0, 180.0);
+                    let delta_s = ((dist - st_drag.last_distance) / w) * 100.0;
+                    let next_s = if fine {
+                        (*smoothness as f32) + delta_s * 0.1
+                    } else {
+                        ((dist - w * 0.5) / w) * 100.0
+                    };
+                    *smoothness = f64::from(next_s.clamp(0.0, 100.0));
+                    changed = true;
+                }
+                HueRangeZone::Ignored => {}
             }
-            if r >= ring_inner * 0.94 && r <= ring_outer * 1.06 && (dist - (half + fth)).abs() < 6.5 {
-                return (HueRangeZone::Smoothness, a, dist);
-            }
-            if r >= handle_inner && r < ring_inner * 0.96 && (dist - half).abs() < 7.0 {
-                return (HueRangeZone::Width, a, dist);
-            }
-            if r <= ring_outer * 1.03 {
-                return (HueRangeZone::Rotate, a, dist);
-            }
-            (HueRangeZone::Ignored, a, dist)
-        };
+            st_drag.last_angle = angle;
+            st_drag.last_distance = polar_difference(angle, *hue as f32).abs();
+        }
+        active = Some(st_drag);
+        ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+    }
 
-        let mut active: Option<HueRangeDragState> = ui.ctx().data(|d| d.get_temp(drag_key));
+    if resp.drag_stopped() {
+        if active.is_some_and(|s| s.has_moved && s.zone != HueRangeZone::Ignored) {
+            committed = true;
+        }
+        ui.ctx().data_mut(|d| d.remove_temp::<HueRangeDragState>(drag_key));
+    }
 
-        if resp.double_clicked()
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            let (z, _, _) = classify(pos, *hue, *width, *smoothness);
-            if z != HueRangeZone::Ignored {
-                *width = default_width;
-                *smoothness = default_smoothness;
-                changed = true;
-                committed = true;
-            }
-            active = None;
-            ui.ctx().data_mut(|d| d.remove_temp::<HueRangeDragState>(drag_key));
-        } else if resp.drag_started()
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            let (z, a, dist) = classify(pos, *hue, *width, *smoothness);
-            let half = (*width as f32).clamp(4.0, 180.0) * 0.5;
-            let inside = dist <= half;
-            let offset = if inside { polar_difference(*hue as f32, a) } else { 0.0 };
-            let st_drag = HueRangeDragState {
-                zone: z,
-                start_pos: pos,
-                last_angle: a,
-                last_distance: dist,
-                offset,
-                has_moved: false,
-            };
-            active = Some(st_drag);
-            ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let aa = 1.0 / ui.ctx().pixels_per_point().max(1.0);
+        let centre = (*hue as f32).rem_euclid(360.0);
+        let w = (*width as f32).clamp(4.0, 180.0);
+        let half = w * 0.5;
+        let fth = feather_deg(*width, *smoothness);
+
+        // 1. Sub-pixel anti-aliased outer OKLCh hue ring
+        paint_oklch_ring(painter, center, ring_inner, ring_outer, 0.75, 0.15, 255, aa);
+
+        // 2. Dark inner backdrop disc (`Color(white: 0.11)` = gray 28)
+        painter.circle_filled(center, inner, Color32::from_gray(28));
+        painter.circle_stroke(center, inner, Stroke::new(1.0, Color32::from_white_alpha(21)));
+
+        // 3. Faint outlines for other ranges (radial edges + outer arc, `ColorControls.swift:479-482`)
+        let ghost_stroke = Stroke::new(1.0, Color32::from_white_alpha(56));
+        for &(oh, ow) in others {
+            let oc = (oh as f32).rem_euclid(360.0);
+            let ohalf = (ow as f32).clamp(4.0, 180.0) * 0.5;
+            let from_deg = oc - ohalf;
+            let to_deg = oc + ohalf;
+            painter.line_segment(
+                [polar_point(center, handle_inner, from_deg), polar_point(center, inner, from_deg)],
+                ghost_stroke,
+            );
+            painter.line_segment(
+                [polar_point(center, handle_inner, to_deg), polar_point(center, inner, to_deg)],
+                ghost_stroke,
+            );
+            let arc_steps = (((to_deg - from_deg).abs() / 3.0).ceil() as usize).clamp(2, 120);
+            let arc_pts: Vec<Pos2> = (0..=arc_steps)
+                .map(|k| polar_point(center, inner, from_deg + (to_deg - from_deg) * (k as f32 / arc_steps as f32)))
+                .collect();
+            painter.add(Shape::Path(PathShape::line(arc_pts, ghost_stroke)));
         }
 
-        if resp.dragged()
-            && let Some(mut st_drag) = active
-            && st_drag.zone != HueRangeZone::Ignored
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            if !st_drag.has_moved && pos.distance(st_drag.start_pos) > 2.0 {
-                st_drag.has_moved = true;
-            }
-            if st_drag.has_moved {
-                let fine = ui.input(|i| i.modifiers.alt);
-                let (_, angle) = polar_of(pos, center);
-                let dist = polar_difference(angle, *hue as f32).abs();
-                match st_drag.zone {
-                    HueRangeZone::Rotate => {
-                        let next_h = if fine {
-                            (*hue as f32) + polar_difference(angle, st_drag.last_angle) * 0.1
-                        } else {
-                            angle + st_drag.offset
-                        };
-                        *hue = f64::from(next_h.rem_euclid(360.0));
-                        changed = true;
-                    }
-                    HueRangeZone::Width => {
-                        let next_w = if fine {
-                            (*width as f32) + (dist - st_drag.last_distance) * 2.0 * 0.1
-                        } else {
-                            dist * 2.0
-                        };
-                        *width = f64::from(next_w.clamp(4.0, 180.0));
-                        changed = true;
-                    }
-                    HueRangeZone::Smoothness => {
-                        let w = (*width as f32).clamp(4.0, 180.0);
-                        let delta_s = ((dist - st_drag.last_distance) / w) * 100.0;
-                        let next_s = if fine {
-                            (*smoothness as f32) + delta_s * 0.1
-                        } else {
-                            ((dist - w * 0.5) / w) * 100.0
-                        };
-                        *smoothness = f64::from(next_s.clamp(0.0, 100.0));
-                        changed = true;
-                    }
-                    HueRangeZone::Ignored => {}
-                }
-                st_drag.last_angle = angle;
-                st_drag.last_distance = polar_difference(angle, *hue as f32).abs();
-            }
-            active = Some(st_drag);
-            ui.ctx().data_mut(|d| d.insert_temp(drag_key, st_drag));
-        }
-
-        if resp.drag_stopped() {
-            if active.is_some_and(|s| s.has_moved && s.zone != HueRangeZone::Ignored) {
-                committed = true;
-            }
-            ui.ctx().data_mut(|d| d.remove_temp::<HueRangeDragState>(drag_key));
-        }
-
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter();
-            let centre = (*hue as f32).rem_euclid(360.0);
-            let w = (*width as f32).clamp(4.0, 180.0);
-            let half = w * 0.5;
-            let fth = feather_deg(*width, *smoothness);
-
-            // 1. Outer OKLCh hue ring
-            paint_oklch_ring(painter, center, ring_inner, ring_outer, 0.75, 0.15, 255);
-
-            // 2. Dark inner backdrop disc
-            painter.circle_filled(center, inner, Color32::from_rgb(0x1c, 0x1c, 0x20));
-            painter.circle_stroke(center, inner, Stroke::new(1.0, Color32::from_white_alpha(22)));
-
-            // 3. Faint outlines for other ranges
-            let ghost_stroke = Stroke::new(1.0, Color32::from_white_alpha(56));
-            for &(oh, ow) in others {
-                let oc = (oh as f32).rem_euclid(360.0);
-                let ohalf = (ow as f32).clamp(4.0, 180.0) * 0.5;
-                for sign in [-1.0f32, 1.0] {
-                    let edge = oc + sign * ohalf;
-                    painter.line_segment(
-                        [polar_point(center, handle_inner, edge), polar_point(center, inner, edge)],
-                        ghost_stroke,
-                    );
-                }
-            }
-
-            // 4. Feathered falloff wedges (10 slices per side)
-            if fth > 0.2 {
-                let slices = 10usize;
-                let each = fth / slices as f32;
-                for i in 0..slices {
-                    let alpha = ((1.0 - (i as f32 + 0.5) / slices as f32) * 96.0).round().clamp(4.0, 120.0) as u8;
-                    let near = i as f32 * each;
-                    paint_oklch_pie_wedge(
-                        painter,
-                        center,
-                        inner,
-                        centre + half + near,
-                        centre + half + near + each,
-                        |deg| oklch_to_srgb_alpha(0.72, 0.14, deg, alpha),
-                    );
-                    paint_oklch_pie_wedge(
-                        painter,
-                        center,
-                        inner,
-                        centre - half - near - each,
-                        centre - half - near,
-                        |deg| oklch_to_srgb_alpha(0.72, 0.14, deg, alpha),
-                    );
-                }
-            }
-
-            // 5. Core hue pie wedge
-            paint_oklch_pie_wedge(painter, center, inner, centre - half, centre + half, |deg| {
-                oklch_to_srgb_alpha(0.75, 0.15, deg, 132)
-            });
-
-            // 6. Core boundary lines, outer ring feather ticks, and center rotation dot
-            for sign in [-1.0f32, 1.0] {
-                let edge = centre + sign * half;
-                painter.line_segment(
-                    [polar_point(center, handle_inner, edge), polar_point(center, inner, edge)],
-                    Stroke::new(1.6, Color32::from_white_alpha(230)),
+        // 4. Feathered falloff wedges (10 slices per side)
+        if fth > 0.2 {
+            let slices = 10usize;
+            let each = fth / slices as f32;
+            for i in 0..slices {
+                let alpha = ((1.0 - (i as f32 + 0.5) / slices as f32) * 96.0).round().clamp(4.0, 120.0) as u8;
+                let near = i as f32 * each;
+                paint_oklch_pie_wedge(
+                    painter,
+                    center,
+                    inner,
+                    centre + half + near,
+                    centre + half + near + each,
+                    |deg| oklch_to_srgb_alpha(0.72, 0.14, deg, alpha),
                 );
-                let tick = centre + sign * (half + fth);
-                painter.line_segment(
-                    [polar_point(center, ring_inner, tick), polar_point(center, ring_outer, tick)],
-                    Stroke::new(3.6, Color32::from_black_alpha(180)),
-                );
-                painter.line_segment(
-                    [polar_point(center, ring_inner, tick), polar_point(center, ring_outer, tick)],
-                    Stroke::new(1.8, Color32::WHITE),
+                paint_oklch_pie_wedge(
+                    painter,
+                    center,
+                    inner,
+                    centre - half - near - each,
+                    centre - half - near,
+                    |deg| oklch_to_srgb_alpha(0.72, 0.14, deg, alpha),
                 );
             }
-
-            let dot = polar_point(center, inner * 0.82, centre);
-            painter.circle_filled(dot, 4.2, Color32::WHITE);
-            painter.circle_stroke(dot, 4.2, Stroke::new(1.1, Color32::from_black_alpha(170)));
         }
-    });
+
+        // 5. Core hue pie wedge
+        paint_oklch_pie_wedge(painter, center, inner, centre - half, centre + half, |deg| {
+            oklch_to_srgb_alpha(0.75, 0.15, deg, 132)
+        });
+
+        // 6. Core boundary lines, outer ring feather ticks, and center rotation dot
+        for sign in [-1.0f32, 1.0] {
+            let edge = centre + sign * half;
+            painter.line_segment(
+                [polar_point(center, handle_inner, edge), polar_point(center, inner, edge)],
+                Stroke::new(1.6, Color32::from_white_alpha(230)),
+            );
+            let tick = centre + sign * (half + fth);
+            painter.line_segment(
+                [polar_point(center, ring_inner, tick), polar_point(center, ring_outer, tick)],
+                Stroke::new(3.6, Color32::from_black_alpha(180)),
+            );
+            painter.line_segment(
+                [polar_point(center, ring_inner, tick), polar_point(center, ring_outer, tick)],
+                Stroke::new(1.8, Color32::WHITE),
+            );
+        }
+
+        let dot = polar_point(center, inner * 0.82, centre);
+        painter.circle_filled(dot, 4.2, Color32::WHITE);
+        painter.circle_stroke(dot, 4.2, Stroke::new(1.1, Color32::from_black_alpha(170)));
+    }
 
     (changed, committed)
 }
@@ -2525,87 +2935,61 @@ fn show_tab_color(
     let cb_mod = recipe.color_balance.is_some_and(|c| !c.is_identity());
     if widgets::collapsible_section_reset(ui, p, "adv-color-balance", "Color Balance", true, cb_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
-        compact_segmented_row(
+        let mut cb = recipe.color_balance.unwrap_or_default();
+        let three_way_mod =
+            !cb.shadows.is_identity() || !cb.midtones.is_identity() || !cb.highlights.is_identity();
+        compact_segmented_row_marked(
             ui,
             p,
             "adv-cb-mode-seg",
             &mut st.color_balance_tab,
             &[
-                (ColorBalanceTab::Master, "Master", "Master Grade"),
-                (ColorBalanceTab::ThreeWay, "3-Way", "Capture One 3-Way Grade"),
-                (ColorBalanceTab::Shadows, "Shad", "Shadows"),
-                (ColorBalanceTab::Midtones, "Mid", "Midtones"),
-                (ColorBalanceTab::Highlights, "High", "Highlights"),
+                (ColorBalanceTab::Master, "Master", "Master", !cb.master.is_identity()),
+                (ColorBalanceTab::ThreeWay, "3-Way", "3-Way", three_way_mod),
+                (ColorBalanceTab::Shadows, "Shadows", "Shadows", !cb.shadows.is_identity()),
+                (ColorBalanceTab::Midtones, "Midtones", "Midtones", !cb.midtones.is_identity()),
+                (ColorBalanceTab::Highlights, "Highlights", "Highlights", !cb.highlights.is_identity()),
             ],
         );
 
-        let mut cb = recipe.color_balance.unwrap_or_default();
         let mut changed = false;
         let mut committed = false;
 
         match st.color_balance_tab {
             ColorBalanceTab::ThreeWay => {
-                // Capture One 3-Way Grade pyramid: Midtones top-center, Shadows bottom-left, Highlights bottom-right
+                // Capture One / macOS Mirume 3-Way Grade pyramid (`EditColorTools.swift:88-95`):
+                // Midtones centered above, Shadows bottom-left and Highlights bottom-right sharing the column.
                 let avail_w = ui.available_width().max(180.0);
-                let triad_d = ((avail_w - 10.0) * 0.48).clamp(86.0, 106.0);
+                let gap = 8.0;
+                let triad_d = ((avail_w - gap) * 0.5).clamp(96.0, 168.0);
 
-                ui.vertical_centered(|ui| {
-                    let (cm, km) = color_balance_wheel(ui, p, "cb-3w-midtones", Some("Midtones"), &mut cb.midtones, triad_d);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let pad = ((ui.available_width() - triad_d) * 0.5).max(0.0);
+                    if pad > 0.0 {
+                        ui.add_space(pad);
+                    }
+                    let (cm, km) =
+                        color_balance_wheel(ui, p, "cb-3w-midtones", Some("Midtones"), &mut cb.midtones, triad_d);
                     changed |= cm;
                     committed |= km;
                 });
                 ui.horizontal(|ui| {
-                    let pair_w = triad_d * 2.0 + 8.0;
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let pair_w = triad_d * 2.0 + gap;
                     let pad = ((ui.available_width() - pair_w) * 0.5).max(0.0);
-                    if pad > 0.5 {
+                    if pad > 0.0 {
                         ui.add_space(pad);
                     }
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (cs, ks) = color_balance_wheel(ui, p, "cb-3w-shadows", Some("Shadows"), &mut cb.shadows, triad_d);
-                    let (ch, kh) = color_balance_wheel(ui, p, "cb-3w-highlights", Some("Highlights"), &mut cb.highlights, triad_d);
+                    let (cs, ks) =
+                        color_balance_wheel(ui, p, "cb-3w-shadows", Some("Shadows"), &mut cb.shadows, triad_d);
+                    ui.add_space(gap);
+                    let (ch, kh) =
+                        color_balance_wheel(ui, p, "cb-3w-highlights", Some("Highlights"), &mut cb.highlights, triad_d);
                     changed |= cs || ch;
                     committed |= ks || kh;
                 });
-
-                // Compact Luma / Master controls underneath 3-Way triad
-                ui.add_space(2.0);
-                let mut m_amt = cb.master.amount as f32;
-                let r_ma = widgets::precision_slider(ui, p, "cb-3w-m-amt", "Master Tint", &mut m_amt, 0.0..=100.0, 0.0, 0, "");
-                if r_ma.changed {
-                    cb.master.amount = f64::from(m_amt);
-                    changed = true;
-                }
-                delta.record(r_ma, false);
-
-                if cb.master.amount > 0.01 {
-                    let mut m_hue = cb.master.hue as f32;
-                    let r_mh = widgets::edit_slider_v2(
-                        ui,
-                        p,
-                        "cb-3w-m-hue",
-                        "Master Hue",
-                        &mut m_hue,
-                        0.0..=360.0,
-                        0.0,
-                        0,
-                        "°",
-                        SliderGradient::Hue,
-                        SliderScale::Linear,
-                    );
-                    if r_mh.changed {
-                        cb.master.hue = f64::from(m_hue);
-                        changed = true;
-                    }
-                    delta.record(r_mh, false);
-                }
-
-                let mut m_lit = cb.master.lightness as f32;
-                let r_ml = widgets::precision_slider(ui, p, "cb-3w-m-lit", "Master Luma", &mut m_lit, -100.0..=100.0, 0.0, 0, "");
-                if r_ml.changed {
-                    cb.master.lightness = f64::from(m_lit);
-                    changed = true;
-                }
-                delta.record(r_ml, false);
             }
             single_tab => {
                 let (zone_id, zone) = match single_tab {
@@ -2615,10 +2999,18 @@ fn show_tab_color(
                     ColorBalanceTab::Highlights => ("cb-single-highlights", &mut cb.highlights),
                     ColorBalanceTab::ThreeWay => unreachable!(),
                 };
-                let large_d = ui.available_width().clamp(184.0, 212.0);
-                let (cw, kw) = color_balance_wheel(ui, p, zone_id, None, zone, large_d);
-                changed |= cw;
-                committed |= kw;
+                let avail_w = ui.available_width().max(160.0);
+                let large_d = avail_w.clamp(148.0, 220.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let pad = ((ui.available_width() - large_d) * 0.5).max(0.0);
+                    if pad > 0.0 {
+                        ui.add_space(pad);
+                    }
+                    let (cw, kw) = color_balance_wheel(ui, p, zone_id, None, zone, large_d);
+                    changed |= cw;
+                    committed |= kw;
+                });
 
                 let mut z_hue = zone.hue as f32;
                 let r_h = widgets::edit_slider_v2(
@@ -2869,20 +3261,29 @@ fn show_tab_color(
                         .map(|(_, r)| (r.hue, r.width))
                         .collect();
 
-                    let wheel_d = ui.available_width().clamp(168.0, 204.0);
+                    let wheel_d = ui.available_width().clamp(168.0, 220.0);
                     if let Some(active_rng) = editor.ranges.get_mut(sel_idx) {
-                        let (wc, wk) = show_hue_range_wheel(
-                            ui,
-                            p,
-                            "adv-ce-hue-range-wheel",
-                            &mut active_rng.hue,
-                            &mut active_rng.width,
-                            &mut active_rng.smoothness,
-                            30.0,
-                            20.0,
-                            &others,
-                            wheel_d,
-                        );
+                        let mut wc = false;
+                        let mut wk = false;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let pad = ((ui.available_width() - wheel_d) * 0.5).max(0.0);
+                            if pad > 0.0 {
+                                ui.add_space(pad);
+                            }
+                            (wc, wk) = show_hue_range_wheel(
+                                ui,
+                                p,
+                                "adv-ce-hue-range-wheel",
+                                &mut active_rng.hue,
+                                &mut active_rng.width,
+                                &mut active_rng.smoothness,
+                                30.0,
+                                20.0,
+                                &others,
+                                wheel_d,
+                            );
+                        });
                         if wk {
                             delta.commit = true;
                         } else if wc {
@@ -3025,19 +3426,28 @@ fn show_tab_color(
                     });
                 });
 
-                let wheel_d = ui.available_width().clamp(158.0, 196.0);
-                let (wc, wk) = show_hue_range_wheel(
-                    ui,
-                    p,
-                    "adv-ce-skin-tone-wheel",
-                    &mut skin.range.hue,
-                    &mut skin.range.width,
-                    &mut skin.range.smoothness,
-                    40.0,
-                    25.0,
-                    &[],
-                    wheel_d,
-                );
+                let wheel_d = ui.available_width().clamp(158.0, 220.0);
+                let mut wc = false;
+                let mut wk = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let pad = ((ui.available_width() - wheel_d) * 0.5).max(0.0);
+                    if pad > 0.0 {
+                        ui.add_space(pad);
+                    }
+                    (wc, wk) = show_hue_range_wheel(
+                        ui,
+                        p,
+                        "adv-ce-skin-tone-wheel",
+                        &mut skin.range.hue,
+                        &mut skin.range.width,
+                        &mut skin.range.smoothness,
+                        40.0,
+                        25.0,
+                        &[],
+                        wheel_d,
+                    );
+                });
                 if wk {
                     delta.commit = true;
                 } else if wc {
@@ -4664,6 +5074,15 @@ pub(crate) fn show_easy_mode_6(
                 );
                 ui.add_space(4.0);
                 if compact_pill(ui, p, Some(Icon::Sliders), "Show in Advanced", true).clicked() {
+                    if let Some(&first_tool) = adv_tools.first() {
+                        st.advanced_tab = match first_tool {
+                            "Color Balance" | "Color Editor" => AdvancedEditTab::Color,
+                            "Multi-LUT Stack" => AdvancedEditTab::Looks,
+                            "Keystone" | "Lens Correction" => AdvancedEditTab::CropOptics,
+                            "Sharpening" | "Noise Reduction" => AdvancedEditTab::Detail,
+                            _ => AdvancedEditTab::Tone,
+                        };
+                    }
                     st.edit_mode = EditMode::Advanced;
                 }
             });

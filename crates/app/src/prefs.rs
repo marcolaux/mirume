@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use mirume_develop::export_plan::ExportPresetLibrary;
 use mirume_fsio::write::WriteGate;
 use mirume_ui::chrome::{
-    AdvancedEditTab, EditMode, EditTab, FilmstripEdge, InspectorFace, Settings, SidebarScope, SortMode, SurroundBg,
-    WindowUi, WorkspaceTreeUi,
+    AdvancedEditTab, ColorBalanceTab, ColorEditorTab, EditMode, EditTab, FilmstripEdge, InspectorFace, Settings,
+    SidebarScope, SortMode, SurroundBg, WindowUi, WorkspaceTreeUi,
 };
 use mirume_ui::i18n::Language;
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,8 @@ pub struct UiPrefs {
     pub rating_chime: bool,
     pub default_surround_bg: String,
     pub advanced_tab: String,
+    pub color_balance_tab: String,
+    pub color_editor_tab: String,
     pub workspace_tree: Option<WorkspaceTreeUi>,
     pub export_presets: Option<ExportPresetLibrary>,
     pub recent_projects: Vec<PathBuf>,
@@ -95,6 +97,8 @@ impl Default for UiPrefs {
             rating_chime: true,
             default_surround_bg: "dark".into(),
             advanced_tab: "tone".into(),
+            color_balance_tab: "three_way".into(),
+            color_editor_tab: "basic".into(),
             workspace_tree: None,
             export_presets: None,
             recent_projects: Vec::new(),
@@ -152,6 +156,18 @@ impl UiPrefs {
             "portrait" => AdvancedEditTab::Portrait,
             "detail" => AdvancedEditTab::Detail,
             _ => AdvancedEditTab::Tone,
+        };
+        ui.color_balance_tab = match self.color_balance_tab.as_str() {
+            "master" => ColorBalanceTab::Master,
+            "shadows" => ColorBalanceTab::Shadows,
+            "midtones" => ColorBalanceTab::Midtones,
+            "highlights" => ColorBalanceTab::Highlights,
+            _ => ColorBalanceTab::ThreeWay,
+        };
+        ui.color_editor_tab = match self.color_editor_tab.as_str() {
+            "advanced" => ColorEditorTab::Advanced,
+            "skin_tone" => ColorEditorTab::SkinTone,
+            _ => ColorEditorTab::Basic,
         };
         if let Some(lib) = &self.export_presets {
             ui.multi_export_sheet.library = lib.clone();
@@ -275,6 +291,20 @@ impl UiPrefs {
                 AdvancedEditTab::Looks => "looks",
                 AdvancedEditTab::Portrait => "portrait",
                 AdvancedEditTab::Detail => "detail",
+            }
+            .into(),
+            color_balance_tab: match ui.color_balance_tab {
+                ColorBalanceTab::Master => "master",
+                ColorBalanceTab::ThreeWay => "three_way",
+                ColorBalanceTab::Shadows => "shadows",
+                ColorBalanceTab::Midtones => "midtones",
+                ColorBalanceTab::Highlights => "highlights",
+            }
+            .into(),
+            color_editor_tab: match ui.color_editor_tab {
+                ColorEditorTab::Basic => "basic",
+                ColorEditorTab::Advanced => "advanced",
+                ColorEditorTab::SkinTone => "skin_tone",
             }
             .into(),
             workspace_tree: Some(ui.extra.workspace_tree.clone()),

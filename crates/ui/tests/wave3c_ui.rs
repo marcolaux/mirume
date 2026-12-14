@@ -1023,6 +1023,308 @@ fn wave_b2_color_wheels_oklch_up_axis_color_editor_tabs_and_highlights_sign() {
 }
 
 #[test]
+fn three_way_color_balance_pyramid_symmetry_sizing_and_wheel_interactions() {
+    use mirume_ui::state::ColorBalanceTab;
+
+    let tr = Tr::new(Language::English);
+    let palette = Palette::new(SystemLook { dark: true, accent: None });
+    let roots = vec![PathBuf::from("/photos")];
+    let sidebar_data = SidebarData::default();
+    let scope = SidebarScope::default();
+    let filter = GridFilter::default();
+    let tabs = vec![TabHeader { id: 1, title: "All".into(), kind: TabKind::Viewer, active: true, filtered: false }];
+    let items = vec![sample_item(1, "DSCF0001.RAF", None, Some(4))];
+    let thumbs = HashMap::new();
+    let thumb_sizes = HashMap::new();
+    let recipe = EditRecipe::default();
+
+    // 1. Verify symmetric 3-Way pyramid centering & responsive wheel sizing across 264..=400 pt widths.
+    for (insp_w, min_expected_d) in [(264.0_f32, 96.0_f32), (292.0, 118.0), (400.0, 158.0)] {
+        let ctx = egui::Context::default();
+        let mut st = WindowUi {
+            inspector: true,
+            inspector_width: insp_w,
+            inspector_face: InspectorFace::Edit,
+            edit_mode: EditMode::Advanced,
+            advanced_tab: AdvancedEditTab::Color,
+            color_balance_tab: ColorBalanceTab::ThreeWay,
+            ..WindowUi::default()
+        };
+        let f = make_frame(
+            &tr,
+            &palette,
+            &roots,
+            &sidebar_data,
+            &scope,
+            &filter,
+            &tabs,
+            &items,
+            &items,
+            None,
+            &thumbs,
+            &thumb_sizes,
+            None,
+            Some(&recipe),
+            SurroundBg::Dark,
+            CompareChoice::Off,
+            None,
+        );
+        for _ in 0..2 {
+            let mut out = Output::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 960.0))),
+                ..egui::RawInput::default()
+            };
+            run_frame(&ctx, raw, |ui| {
+                inspector::show(ui, &mut st, &f, &mut out);
+            });
+        }
+
+        let mid = inspector_tabs::last_color_wheel_rect(&ctx, "cb-3w-midtones")
+            .expect("Midtones wheel rect must be recorded");
+        let sh = inspector_tabs::last_color_wheel_rect(&ctx, "cb-3w-shadows")
+            .expect("Shadows wheel rect must be recorded");
+        let hi = inspector_tabs::last_color_wheel_rect(&ctx, "cb-3w-highlights")
+            .expect("Highlights wheel rect must be recorded");
+
+        assert!(
+            mid.width() >= min_expected_d,
+            "at inspector_width={insp_w}, wheel diameter {:.1} must be >= {min_expected_d}",
+            mid.width()
+        );
+        assert!((mid.width() - sh.width()).abs() < 0.5 && (sh.width() - hi.width()).abs() < 0.5);
+        let pair_mid_x = 0.5 * (sh.center().x + hi.center().x);
+        assert!(
+            (mid.center().x - pair_mid_x).abs() < 1.0,
+            "Midtones wheel center.x ({:.1}) must sit centered over Shadows..Highlights midpoint ({:.1}) at width {insp_w}",
+            mid.center().x,
+            pair_mid_x
+        );
+        assert!(mid.bottom() <= sh.top() + 0.5, "Midtones must sit above Shadows/Highlights");
+        assert!((sh.top() - hi.top()).abs() < 0.5, "Shadows and Highlights must align horizontally");
+        assert!(
+            (hi.left() - sh.right() - 8.0).abs() < 1.0,
+            "Shadows and Highlights must have an 8 pt horizontal gap, got {:.1}",
+            hi.left() - sh.right()
+        );
+        assert!(hi.right() <= 1280.0 && sh.left() >= 1280.0 - insp_w);
+    }
+
+    // 2. Verify Puck drag, ⌥-fine trackball + mid-drag ⌥-release (zero snap!), and peripheral arc drags.
+    let ctx = egui::Context::default();
+    let mut zone = ColorBalanceZone::default();
+    let d = 140.0_f32;
+
+    // Initial layout pass to capture wheel rect.
+    run_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            let _ = inspector_tabs::color_balance_wheel(ui, &palette, "test-cb-wheel", Some("Midtones"), &mut zone, d);
+        },
+    );
+    let wr = inspector_tabs::last_color_wheel_rect(&ctx, "test-cb-wheel").unwrap();
+    let c = wr.center();
+    let disc = d * 0.5 * 0.67;
+    let arc_r = d * 0.5 * 0.92;
+
+    // Drag puck straight up (`+90°` warm yellow, 50% radius => amount ~50).
+    let p_target = Pos2::new(c.x, c.y - disc * 0.5);
+    let p_start = Pos2::new(c.x, c.y - disc * 0.25);
+    run_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+            events: vec![
+                egui::Event::PointerMoved(p_start),
+                egui::Event::PointerButton {
+                    pos: p_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            let _ = inspector_tabs::color_balance_wheel(ui, &palette, "test-cb-wheel", Some("Midtones"), &mut zone, d);
+        },
+    );
+    let mut committed = false;
+    run_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+            events: vec![egui::Event::PointerMoved(p_target)],
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            let (_ch, cm) =
+                inspector_tabs::color_balance_wheel(ui, &palette, "test-cb-wheel", Some("Midtones"), &mut zone, d);
+            committed |= cm;
+        },
+    );
+    // Now engage ⌥ (`alt`) mid-drag for a 10 px rightward nudge (0.1x fine gearing => tiny shift),
+    // then release ⌥ mid-drag and move 1 px: must NOT snap violently to the drifted cursor!
+    let p_fine = Pos2::new(p_target.x + 20.0, p_target.y);
+    run_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+            events: vec![egui::Event::PointerMoved(p_fine)],
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            ui.ctx().input_mut(|i| i.modifiers.alt = true);
+            let _ = inspector_tabs::color_balance_wheel(ui, &palette, "test-cb-wheel", Some("Midtones"), &mut zone, d);
+        },
+    );
+    let amt_after_fine = zone.amount;
+    let hue_after_fine = zone.hue;
+    let p_after_alt_release = Pos2::new(p_fine.x + 0.5, p_fine.y);
+    run_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+            events: vec![
+                egui::Event::PointerMoved(p_after_alt_release),
+                egui::Event::PointerButton {
+                    pos: p_after_alt_release,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            ui.ctx().input_mut(|i| i.modifiers.alt = false);
+            let (_ch, cm) =
+                inspector_tabs::color_balance_wheel(ui, &palette, "test-cb-wheel", Some("Midtones"), &mut zone, d);
+            committed |= cm;
+        },
+    );
+    assert!(committed, "releasing puck drag must emit commit");
+    assert!(
+        (zone.amount - amt_after_fine).abs() < 2.0 && (zone.hue - hue_after_fine).abs() < 3.0,
+        "releasing ⌥ mid-drag must re-anchor smoothly without snapping ({amt_after_fine:.1}% -> {:.1}%)",
+        zone.amount
+    );
+    assert!(zone.amount > 45.0 && zone.amount < 58.0, "expected ~50% amount, got {:.1}", zone.amount);
+
+    // Drag Lightness right arc upward (+30° => +50 lightness) without disturbing Puck amount!
+    let puck_amt_before_arc = zone.amount;
+    let lit_start = inspector_tabs::polar_point(c, arc_r, 0.0);
+    let lit_up = inspector_tabs::polar_point(c, arc_r * 0.90, 30.0); // slightly inward during drag!
+    run_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+            events: vec![
+                egui::Event::PointerMoved(lit_start),
+                egui::Event::PointerButton {
+                    pos: lit_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            let _ = inspector_tabs::color_balance_wheel(ui, &palette, "test-cb-wheel", Some("Midtones"), &mut zone, d);
+        },
+    );
+    run_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+            events: vec![egui::Event::PointerMoved(lit_up)],
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            let _ = inspector_tabs::color_balance_wheel(ui, &palette, "test-cb-wheel", Some("Midtones"), &mut zone, d);
+        },
+    );
+    run_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+            events: vec![egui::Event::PointerButton {
+                pos: lit_up,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            let _ = inspector_tabs::color_balance_wheel(ui, &palette, "test-cb-wheel", Some("Midtones"), &mut zone, d);
+        },
+    );
+    assert!(
+        (zone.amount - puck_amt_before_arc).abs() < 1e-4,
+        "dragging inward from Lightness arc handle must never hijack the color puck"
+    );
+    assert!(
+        (zone.lightness - 50.0).abs() < 2.0,
+        "30° upward on 60° half-span Lightness arc must yield ~+50 lightness, got {:.1}",
+        zone.lightness
+    );
+
+    // Double-click inside the disc resets `amount` to 0 while preserving `hue`.
+    let saved_hue = zone.hue;
+    for click_i in 0..2 {
+        let t = 2.0 + (click_i as f64) * 0.08;
+        run_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+                time: Some(t),
+                events: vec![
+                    egui::Event::PointerMoved(c),
+                    egui::Event::PointerButton {
+                        pos: c,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                let _ =
+                    inspector_tabs::color_balance_wheel(ui, &palette, "test-cb-wheel", Some("Midtones"), &mut zone, d);
+            },
+        );
+        run_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+                time: Some(t + 0.02),
+                events: vec![egui::Event::PointerButton {
+                    pos: c,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                let _ =
+                    inspector_tabs::color_balance_wheel(ui, &palette, "test-cb-wheel", Some("Midtones"), &mut zone, d);
+            },
+        );
+    }
+    assert!(zone.amount.abs() < 1e-5, "double-click on disc must reset amount to 0");
+    assert!((zone.hue - saved_hue).abs() < 1e-5, "double-click reset must preserve hue direction");
+    assert!((zone.lightness - 50.0).abs() < 2.0, "disc reset must leave Lightness arc untouched");
+}
+
+#[test]
 fn wave_b2_crop_pixel_aspect_math_levels_editor_histogram_sqrt_and_multi_zones() {
     use mirume_ui::state::{
         BurnEdgesTab, DiagnosticsState, FilmLutNotesUi, LevelsChannelChoice, MaskPreviewMode, MultiExifSummaryUi,
