@@ -27,8 +27,8 @@ use mirume_develop::portrait::rasterize_face_external_mask;
 use mirume_develop::tiles::srgb_to_linear;
 use mirume_develop::{
     AiSelection, BrushStroke, BrushStrokes, ColorRange, EditRecipe, ExportDevelopContext, FacePart, FaceRegion,
-    LogInterpretation, LutDomain, LutEntry, MaskComponent, MaskLayer, MaskShape, NormalizedPoint,
-    SwiftMask, TileImage,
+    LogInterpretation, LutDomain, LutEntry, MaskComponent, MaskLayer, MaskShape, NormalizedPoint, Retouch,
+    RetouchMode, SwiftMask, TileImage,
 };
 use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
@@ -149,6 +149,45 @@ pub fn pick_skin_tone_at(
     ce.skin_tone = Some(skin);
 }
 
+fn ensure_mask_layers_in_recipe(recipe: &mut EditRecipe) -> &mut Vec<MaskLayer> {
+    if recipe.mask_layers.is_none() {
+        let converted = recipe.effective_mask_layers();
+        recipe.layers = None;
+        return recipe.mask_layers.get_or_insert(converted);
+    }
+    recipe.mask_layers.get_or_insert_with(Vec::new)
+}
+
+/// Finds an existing retouch layer matching `is_clone` or appends a new `"Heal N"` / `"Clone N"`
+/// [`MaskLayer`] with `retouch: Some(...)` and a [`MaskShape::Brush`] component, returning its index.
+pub fn ensure_retouch_layer_in_recipe(recipe: &mut EditRecipe, is_clone: bool) -> usize {
+    let want_mode = if is_clone { RetouchMode::Clone } else { RetouchMode::Heal };
+    let layers = ensure_mask_layers_in_recipe(recipe);
+    if let Some(idx) = layers.iter().rposition(|l| l.retouch.is_some_and(|r| r.mode == want_mode)) {
+        let layer = &mut layers[idx];
+        if !layer.mask.components.iter().any(|c| matches!(c.shape, MaskShape::Brush(_))) {
+            layer.mask.components.push(MaskComponent::new(MaskShape::Brush(BrushStrokes::default())));
+        }
+        return idx;
+    }
+    let num = layers.len() + 1;
+    let name = if is_clone { format!("Clone {num}") } else { format!("Heal {num}") };
+    let mut layer = MaskLayer::new(
+        name,
+        SwiftMask {
+            components: vec![MaskComponent::new(MaskShape::Brush(BrushStrokes::default()))],
+            feather: 0.0,
+        },
+        EditRecipe::default(),
+    );
+    layer.retouch = Some(Retouch {
+        mode: want_mode,
+        offset: NormalizedPoint::new(0.08, -0.04),
+    });
+    layers.push(layer);
+    layers.len() - 1
+}
+
 /// Appends one pressure-sensitive brush dab onto `(layer_idx, component_idx)` in `recipe.mask_layers`.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_brush_dab_to_recipe(
@@ -163,27 +202,123 @@ pub fn apply_brush_dab_to_recipe(
     erase: bool,
     start_new_stroke: bool,
 ) {
-    let layers = recipe.mask_layers.get_or_insert_with(Vec::new);
-    while layers.len() <= layer_idx {
-        let num = layers.len() + 1;
-        layers.push(MaskLayer::new(
-            format!("Brush {num}"),
-            SwiftMask {
-                components: vec![MaskComponent::new(MaskShape::Brush(BrushStrokes::default()))],
-                feather: 0.0,
-            },
-            EditRecipe::default(),
-        ));
-    }
-    let layer = &mut layers[layer_idx];
-    while layer.mask.components.len() <= component_idx {
+    let _ = apply_dab_to_recipe_inner(
+        recipe,
+        layer_idx,
+        component_idx,
+        point,
+        radius,
+        hardness,
+        flow,
+        pressure,
+        erase,
+        start_new_stroke,
+        None,
+    );
+}
+
+/// Appends one retouch (`Heal`/`Clone`) dab onto a real retouch layer (`layer.retouch.is_some()`),
+/// creating `"Heal N"` / `"Clone N"` via [`ensure_retouch_layer_in_recipe`] instead of a plain
+/// adjustment `"Brush N"` layer when needed. Returns the resolved retouch layer index.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_retouch_dab_to_recipe(
+    recipe: &mut EditRecipe,
+    layer_idx: usize,
+    component_idx: usize,
+    point: NormalizedPoint,
+    radius: f32,
+    hardness: f32,
+    flow: f32,
+    pressure: f32,
+    erase: bool,
+    start_new_stroke: bool,
+    is_clone: bool,
+) -> usize {
+    apply_dab_to_recipe_inner(
+        recipe,
+        layer_idx,
+        component_idx,
+        point,
+        radius,
+        hardness,
+        flow,
+        pressure,
+        erase,
+        start_new_stroke,
+        Some(is_clone),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_dab_to_recipe_inner(
+    recipe: &mut EditRecipe,
+    layer_idx: usize,
+    component_idx: usize,
+    point: NormalizedPoint,
+    radius: f32,
+    hardness: f32,
+    flow: f32,
+    pressure: f32,
+    erase: bool,
+    start_new_stroke: bool,
+    retouch_is_clone: Option<bool>,
+) -> usize {
+    let (resolved_layer_idx, resolved_comp_idx) = if let Some(is_clone) = retouch_is_clone {
+        let has_target_retouch = recipe
+            .mask_layers
+            .as_ref()
+            .and_then(|ls| ls.get(layer_idx))
+            .is_some_and(|l| l.retouch.is_some());
+        let l_idx = if has_target_retouch {
+            layer_idx
+        } else {
+            ensure_retouch_layer_in_recipe(recipe, is_clone)
+        };
+        let layers = ensure_mask_layers_in_recipe(recipe);
+        let c_idx = if layers[l_idx]
+            .mask
+            .components
+            .get(component_idx)
+            .is_some_and(|c| matches!(c.shape, MaskShape::Brush(_)))
+        {
+            component_idx
+        } else {
+            layers[l_idx]
+                .mask
+                .components
+                .iter()
+                .position(|c| matches!(c.shape, MaskShape::Brush(_)))
+                .unwrap_or(0)
+        };
+        (l_idx, c_idx)
+    } else {
+        let layers = ensure_mask_layers_in_recipe(recipe);
+        while layers.len() <= layer_idx {
+            let num = layers.len() + 1;
+            layers.push(MaskLayer::new(
+                format!("Brush {num}"),
+                SwiftMask {
+                    components: vec![MaskComponent::new(MaskShape::Brush(BrushStrokes::default()))],
+                    feather: 0.0,
+                },
+                EditRecipe::default(),
+            ));
+        }
+        (layer_idx, component_idx)
+    };
+
+    let layers = ensure_mask_layers_in_recipe(recipe);
+    let layer = &mut layers[resolved_layer_idx];
+    while layer.mask.components.len() <= resolved_comp_idx {
         layer.mask.components.push(MaskComponent::new(MaskShape::Brush(BrushStrokes::default())));
     }
-    let comp = &mut layer.mask.components[component_idx];
+    let comp = &mut layer.mask.components[resolved_comp_idx];
     if !matches!(comp.shape, MaskShape::Brush(_)) {
         comp.shape = MaskShape::Brush(BrushStrokes::default());
     }
-    let MaskShape::Brush(strokes) = &mut comp.shape else { return };
+    let MaskShape::Brush(strokes) = &mut comp.shape else {
+        return resolved_layer_idx;
+    };
     let pressure_f64 = f64::from(pressure.clamp(0.05, 1.0));
     let need_new = start_new_stroke
         || strokes.strokes.is_empty()
@@ -203,6 +338,7 @@ pub fn apply_brush_dab_to_recipe(
         last.points.push(point);
         last.pressures.get_or_insert_with(Vec::new).push(pressure_f64);
     }
+    resolved_layer_idx
 }
 
 /// Inserts or replaces an AI / Face mask component on `layer_idx` in `recipe.mask_layers`.
@@ -1143,4 +1279,56 @@ pub fn run_multi_recipe_export_job(
 /// Builds a quick `Arc<AtomicBool>` cancellation token helper.
 pub fn cancel_token() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retouch_dab_always_creates_real_retouch_layer_never_plain_brush() {
+        let mut recipe = EditRecipe::default();
+        // Plain adjustment layer at index 0 must NOT be overwritten by Heal dab
+        let adj = MaskLayer::new(
+            "Exposure 1",
+            SwiftMask {
+                components: vec![MaskComponent::new(MaskShape::Subject)],
+                feather: 0.0,
+            },
+            EditRecipe::default(),
+        );
+        recipe.mask_layers = Some(vec![adj]);
+
+        // Heal dab targeting index 0 (non-retouch) or out-of-bounds creates "Heal 2" with retouch: Some(Heal)
+        let heal_idx = apply_retouch_dab_to_recipe(
+            &mut recipe,
+            0,
+            0,
+            NormalizedPoint::new(0.4, 0.5),
+            0.04,
+            0.5,
+            0.8,
+            1.0,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(heal_idx, 1);
+        let layers = recipe.mask_layers.as_ref().unwrap();
+        assert_eq!(layers.len(), 2);
+        assert!(layers[0].retouch.is_none());
+        assert_eq!(layers[1].name, "Heal 2");
+        assert_eq!(layers[1].retouch.unwrap().mode, RetouchMode::Heal);
+        assert!(matches!(layers[1].mask.components[0].shape, MaskShape::Brush(ref bs) if bs.strokes.len() == 1));
+
+        // Clone ensure appends "Clone 3" with retouch: Some(Clone)
+        let clone_idx = ensure_retouch_layer_in_recipe(&mut recipe, true);
+        assert_eq!(clone_idx, 2);
+        let layers = recipe.mask_layers.as_ref().unwrap();
+        assert_eq!(layers[2].name, "Clone 3");
+        assert_eq!(layers[2].retouch.unwrap().mode, RetouchMode::Clone);
+
+        // Second Heal ensure reuses existing "Heal 2" layer at index 1
+        assert_eq!(ensure_retouch_layer_in_recipe(&mut recipe, false), 1);
+    }
 }

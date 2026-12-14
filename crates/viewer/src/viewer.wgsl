@@ -17,10 +17,14 @@ struct Uniforms {
     background: vec4<f32>,
     // Placeholder colour in linear light.
     placeholder: vec4<f32>,
-    // [zoom_scale, focus_peaking_strength (0..=1), pixel_grid_enabled (0/1), 0.0]
+    // [zoom_scale, focus_peaking_strength (0..=1), pixel_grid_enabled (0/1), backdrop_alpha (0..=1)]
     diag_params: vec4<f32>,
-    // [flags (bit 0 = focus_peaking, bit 1 = clipping), active_zones_mask (bits 0..=10), 0, 0]
+    // [flags (bit 0 = focus_peaking, bit 1 = clipping), active_zones_mask (bits 0..=10), loupe_mode (0..=3), 0]
     diag_flags: vec4<u32>,
+    // [mag_center_x, mag_center_y, mag_radius_px, mag_block_px]
+    mag_circle: vec4<f32>,
+    // [mag_norm_u, mag_norm_v, mag_uv_step_x, mag_uv_step_y]
+    mag_sample: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -117,18 +121,80 @@ fn focus_band_energy(uv: vec2<f32>, step_uv: vec2<f32>, orient: u32) -> vec2<f32
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let backdrop_alpha = clamp(u.diag_params.w, 0.0, 1.0);
     let mode = u.viewport_mode.z;
+    let loupe_mode = u.diag_flags.z;
+    if (loupe_mode >= 2u) {
+        let dist = length(in.px - u.mag_circle.xy);
+        let r = max(u.mag_circle.z, 1.0);
+        let edge_alpha = 1.0 - smoothstep(r - 0.5, r + 0.5, dist);
+        if (edge_alpha <= 0.0) {
+            discard;
+        }
+        if (mode < 1.5) {
+            let fallback_rgb = select(u.background.rgb, u.placeholder.rgb, mode >= 0.5);
+            return vec4<f32>(fallback_rgb * edge_alpha, edge_alpha);
+        }
+
+        let orient = u32(round(u.viewport_mode.w));
+        let tex_dims_i = vec2<i32>(textureDimensions(preview_tex));
+        let tex_dims = max(vec2<f32>(tex_dims_i), vec2<f32>(1.0));
+        let oriented_dims = select(tex_dims, tex_dims.yx, orient >= 5u && orient <= 8u);
+
+        var out_rgb: vec3<f32>;
+        if (loupe_mode == 3u) {
+            // Eyedropper: crisp nearest-neighbor pixel blocks with texel-center snapping
+            // around `mag_sample.xy` and a subtle 1 px hairline pixel grid.
+            let block_px = max(u.mag_circle.w, 1.0);
+            let center_texel = clamp(
+                floor(u.mag_sample.xy * oriented_dims),
+                vec2<f32>(0.0),
+                max(oriented_dims - vec2<f32>(1.0), vec2<f32>(0.0)),
+            ) + vec2<f32>(0.5);
+            let texel_coord_oriented = center_texel + (in.px - u.mag_circle.xy) / block_px;
+            if (texel_coord_oriented.x < 0.0 || texel_coord_oriented.x >= oriented_dims.x
+                || texel_coord_oriented.y < 0.0 || texel_coord_oriented.y >= oriented_dims.y) {
+                return vec4<f32>(u.background.rgb * edge_alpha, edge_alpha);
+            }
+            let uv = texel_coord_oriented / oriented_dims;
+            let sample_uv = orient_uv(uv, orient);
+            let tc = clamp(
+                vec2<i32>(floor(sample_uv * tex_dims)),
+                vec2<i32>(0),
+                max(tex_dims_i - vec2<i32>(1), vec2<i32>(0)),
+            );
+            out_rgb = textureLoad(preview_tex, tc, 0).rgb;
+
+            let frac_t = fract(texel_coord_oriented);
+            if (frac_t.x * block_px < 1.0 || frac_t.y * block_px < 1.0) {
+                let grid_alpha = 0.28 * smoothstep(3.5, 5.0, block_px);
+                let luma = display_luma(out_rgb);
+                let grid_col = select(vec3<f32>(0.65), vec3<f32>(0.08), luma > 0.5);
+                out_rgb = mix(out_rgb, grid_col, grid_alpha);
+            }
+        } else {
+            // Keystone: smooth high-zoom bilinear sampling centered on `mag_sample.xy`.
+            let uv = u.mag_sample.xy + (in.px - u.mag_circle.xy) * u.mag_sample.zw;
+            if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+                return vec4<f32>(u.background.rgb * edge_alpha, edge_alpha);
+            }
+            let sample_uv = orient_uv(uv, orient);
+            out_rgb = textureSampleLevel(preview_tex, preview_samp, sample_uv, 0.0).rgb;
+        }
+        return vec4<f32>(out_rgb * edge_alpha, edge_alpha);
+    }
+
     if (mode < 0.5) {
-        return u.background;
+        return vec4<f32>(u.background.rgb * backdrop_alpha, u.background.a * backdrop_alpha);
     }
     let rel = in.px - u.rect.xy;
     let size = max(u.rect.zw, vec2<f32>(1.0));
     let uv = rel / size;
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return u.background;
+        return vec4<f32>(u.background.rgb * backdrop_alpha, u.background.a * backdrop_alpha);
     }
     if (mode < 1.5) {
-        return u.placeholder;
+        return vec4<f32>(u.placeholder.rgb * backdrop_alpha, u.placeholder.a * backdrop_alpha);
     }
 
     let orient = u32(round(u.viewport_mode.w));
@@ -219,8 +285,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Crisp 1 px hairline frame on picture-in-picture 100% Loupe inset (`diag_flags.z == 1`).
-    if (u.diag_flags.z != 0u) {
+    // Crisp 1 px hairline frame on picture-in-picture 100% Loupe inset (`diag_flags.z == 1u`).
+    if (u.diag_flags.z == 1u) {
         let edge_x = min(in.px.x, u.viewport_mode.x - in.px.x);
         let edge_y = min(in.px.y, u.viewport_mode.y - in.px.y);
         let edge = min(edge_x, edge_y);

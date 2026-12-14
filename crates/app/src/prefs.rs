@@ -56,9 +56,15 @@ pub struct UiPrefs {
     pub color_balance_tab: String,
     pub color_editor_tab: String,
     pub workspace_tree: Option<WorkspaceTreeUi>,
+    #[serde(default)]
+    pub persisted_workspace: Option<crate::workspace::PersistedWorkspace>,
     pub export_presets: Option<ExportPresetLibrary>,
     pub recent_projects: Vec<PathBuf>,
     pub pinned_luts: Vec<String>,
+    #[serde(default)]
+    pub preferred_jpeg_companion: bool,
+    #[serde(default)]
+    pub last_scroll_anchor: Option<crate::workspace::SerializedPlaceAnchor>,
 }
 
 impl Default for UiPrefs {
@@ -100,9 +106,12 @@ impl Default for UiPrefs {
             color_balance_tab: "three_way".into(),
             color_editor_tab: "basic".into(),
             workspace_tree: None,
+            persisted_workspace: None,
             export_presets: None,
             recent_projects: Vec::new(),
             pinned_luts: Vec::new(),
+            preferred_jpeg_companion: false,
+            last_scroll_anchor: None,
         }
     }
 }
@@ -177,6 +186,7 @@ impl UiPrefs {
         }
         ui.extra.recent_projects = self.recent_projects.clone();
         ui.extra.pinned_luts = self.pinned_luts.iter().cloned().collect();
+        ui.extra.showing_jpeg_companion = self.preferred_jpeg_companion;
         ui.histogram_open = self.histogram_open;
         ui.navigator_open = self.navigator_open;
         ui.layers_open = self.layers_open;
@@ -308,6 +318,7 @@ impl UiPrefs {
             }
             .into(),
             workspace_tree: Some(ui.extra.workspace_tree.clone()),
+            persisted_workspace: None,
             export_presets: Some(ui.multi_export_sheet.library.clone()),
             recent_projects: ui.extra.recent_projects.clone(),
             pinned_luts: {
@@ -315,7 +326,15 @@ impl UiPrefs {
                 v.sort();
                 v
             },
+            preferred_jpeg_companion: ui.extra.showing_jpeg_companion,
+            last_scroll_anchor: None,
         }
+    }
+
+    pub fn with_workspace(mut self, workspace: &crate::workspace::WorkspaceManager) -> Self {
+        self.persisted_workspace = Some(workspace.to_persisted());
+        self.last_scroll_anchor = workspace.active_tab().scroll_anchor;
+        self
     }
 
     pub fn sort_mode(&self) -> SortMode {
@@ -434,5 +453,66 @@ mod tests {
         assert_eq!(restored.filmstrip_edge, FilmstripEdge::Bottom);
         assert_eq!(restored.filmstrip_bottom_height, 110.0);
         assert!(!restored.navigator_open);
+    }
+
+    #[test]
+    fn ui_prefs_persists_jpeg_companion_scroll_anchor_and_full_workspace_and_loads_legacy_json() {
+        use crate::workspace::{SerializedPlaceAnchor, WorkspaceManager, WorkspaceTab};
+        use mirume_grid::PlaceAnchor;
+        use mirume_ui::chrome::GridFilter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gate = WriteGate::new();
+        gate.allow(dir.path()).unwrap();
+        let path = dir.path().join("ui_state.json");
+
+        // 1. Legacy JSON missing all new fields deserializes cleanly with defaults.
+        std::fs::write(&path, br#"{"sidebar_open":false,"grid_tile":196.0}"#).unwrap();
+        let legacy = UiPrefs::load(Some(&path));
+        assert!(!legacy.sidebar_open);
+        assert_eq!(legacy.grid_tile, 196.0);
+        assert!(!legacy.preferred_jpeg_companion);
+        assert_eq!(legacy.last_scroll_anchor, None);
+        assert_eq!(legacy.persisted_workspace, None);
+
+        // 2. Full round-trip including `preferred_jpeg_companion`, `last_scroll_anchor`, and `persisted_workspace`.
+        let mut ws = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        ws.active_tab_mut().selected_key = Some(77);
+        ws.active_tab_mut().viewing = true;
+        ws.active_tab_mut().filter = GridFilter {
+            search: "sunset".into(),
+            ..Default::default()
+        };
+        ws.active_tab_mut().save_scroll_anchor(PlaceAnchor::Item { id: 77, fraction: 0.25 });
+
+        let mut ui = WindowUi::default();
+        ui.extra.showing_jpeg_companion = true;
+
+        let prefs = UiPrefs::capture_from(
+            &ui,
+            180.0,
+            SortMode::DateOldest,
+            &SidebarScope::AllMedia,
+            (1280.0, 800.0),
+            Settings::default(),
+        )
+        .with_workspace(&ws);
+        prefs.save(Some(&path), &gate);
+
+        let loaded = UiPrefs::load(Some(&path));
+        assert_eq!(loaded, prefs);
+        assert!(loaded.preferred_jpeg_companion);
+        assert_eq!(
+            loaded.last_scroll_anchor,
+            Some(SerializedPlaceAnchor::Item { id: 77, fraction: 0.25 })
+        );
+        let restored_ws = WorkspaceManager::from_persisted(loaded.persisted_workspace.as_ref().unwrap());
+        assert_eq!(restored_ws.active_tab().selected_key, Some(77));
+        assert!(restored_ws.active_tab().viewing);
+        assert_eq!(restored_ws.active_tab().filter.search, "sunset");
+
+        let mut restored_ui = WindowUi::default();
+        loaded.apply_to_ui(&mut restored_ui);
+        assert!(restored_ui.extra.showing_jpeg_companion);
     }
 }

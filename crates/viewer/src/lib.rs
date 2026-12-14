@@ -13,11 +13,13 @@ pub use loader::{
 };
 pub use model::{
     AsShotWbSlot, CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MAX_ZOOM,
-    MIN_COMPARE_SPLIT, MIN_ZOOM, PointerSample, PointerSampleSlot, ViewSlot, ViewerBackground,
-    ViewerDiagnostics, ViewerItem, ViewerModel, ViewerView, ZoomMode, clamp_pan, fit_scale,
-    image_rect, loupe_rect, loupe_zoom,
+    MIN_COMPARE_SPLIT, MIN_ZOOM, MagnifierRequest, PointerSample, PointerSampleSlot,
+    RenditionKey, ViewSlot, ViewerBackground, ViewerDiagnostics, ViewerItem, ViewerModel,
+    ViewerView, ZoomMode, clamp_pan, ease_out_cubic, fit_scale, image_rect,
+    interpolate_hero_transition, lerp_rect, loupe_rect, loupe_zoom,
 };
 pub use raw_loader::{RawLoader, RawProvider, SandboxedRawProvider};
 pub use render::{
-    ViewerColors, ViewerFrameStats, ViewerLayer, ViewerOptions, ViewerRenderer, ViewerViewportId,
+    HeroTransitionParams, ThumbStandInProvider, TransitionOverride, ViewerColors, ViewerFrameStats,
+    ViewerLayer, ViewerOptions, ViewerRenderer, ViewerViewportId,
 };

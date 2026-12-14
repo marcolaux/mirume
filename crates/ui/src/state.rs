@@ -1224,12 +1224,82 @@ pub enum CopyRailRole {
     Trailing,
 }
 
+/// Per-pane snapshot so multi-pane Split View renders each unfocused pane's own
+/// header, filter, visible tiles, day headers, and viewer HUD rather than
+/// mirroring the focused pane's chrome.
+#[derive(Clone, Debug, Default)]
+pub struct PaneSnapshotUi {
+    pub pane_id: u64,
+    pub scope: SidebarScope,
+    pub filter: GridFilter,
+    pub items: Vec<SessionItem>,
+    pub total_items: usize,
+    pub selected_index: Option<usize>,
+    pub selected_count: usize,
+    pub grid_headers: Vec<GridHeader>,
+    pub visible_tiles: Vec<VisibleTile>,
+    pub day_bands: Vec<DayBand>,
+    pub grid_tile: f32,
+    pub grid_scroll_fraction: f32,
+    pub grid_visible_fraction: f32,
+    pub grid_date_range: Option<(i32, i32)>,
+    pub day_spans: Vec<(i32, f32, f32)>,
+    pub viewer_zoom_pct: Option<u32>,
+    pub compare: CompareChoice,
+    pub log_label: Option<String>,
+    pub video_playing: Option<bool>,
+    pub video_time: Option<(f64, f64)>,
+    pub showing_jpeg_companion: bool,
+}
+
+/// Active cross-window tab or asset drag hovering over this window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExternalWorkspaceDragKind {
+    Tab { title: String },
+    Asset { keys: Vec<i64>, label: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalWorkspaceDragUi {
+    pub kind: ExternalWorkspaceDragKind,
+    /// Cursor position in this window's local logical points (top-left origin).
+    pub pointer_pos: egui::Pos2,
+}
+
+/// Live GPU-sampled circular pixel magnifier for Keystone corners and WB/Color Eyedropper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MagnifierKind {
+    KeystoneCorner,
+    Eyedropper,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveMagnifierUi {
+    pub kind: MagnifierKind,
+    /// Sample center in normalized image coordinates (`0..=1`).
+    pub norm_pos: [f32; 2],
+    /// Center of the rendered circular magnifier in window-local logical points.
+    pub center_pts: [f32; 2],
+    /// Radius of the circular magnifier in logical points.
+    pub radius_pts: f32,
+    /// Magnification factor (`4.0` for Keystone, `6.0` for Eyedropper).
+    pub zoom: f32,
+}
+
 /// Wave-3 extended snapshot populated onto [`WindowUi::extra`] each frame so all
 /// panels, dialogs, and overlays receive full typed view-model data without
 /// breaking any existing [`Frame`] unit-test struct literals.
 #[derive(Clone, Debug, Default)]
 pub struct WindowSnapshotExtra {
     pub workspace_tree: WorkspaceTreeUi,
+    /// Independent snapshots for unfocused split panes keyed by `pane_id`.
+    pub pane_snapshots: HashMap<u64, PaneSnapshotUi>,
+    /// Active drag originating from another Mirume window currently hovering over this window.
+    pub external_workspace_drag: Option<ExternalWorkspaceDragUi>,
+    /// True when the latest scroll event came from a precise trackpad/Magic Mouse rather than discrete mouse wheel detents.
+    pub scroll_event_is_precise: bool,
+    /// Last grid scroll offset in logical points (used to keep rubber-band marquee visuals aligned during autoscroll).
+    pub grid_scroll_pts: f32,
     pub multi_scopes: Vec<SidebarScope>,
     pub camera_cards: Vec<CameraCardUi>,
     pub immich_connected: bool,
@@ -1483,9 +1553,22 @@ pub struct WindowUi {
     pub paste_sheet: PasteEditsState,
     /// Active rubber-band marquee start point in Grid content space.
     pub grid_marquee_origin: Option<egui::Pos2>,
-    /// Active internal Grid drag payload (for dropping onto Sidebar Albums or dragging outside window to Finder).
+    /// Grid scroll offset (points) captured when the rubber-band marquee started.
+    pub grid_marquee_origin_scroll: f32,
+    /// Active internal Grid drag payload (for dropping onto Sidebar Albums, Workspace split/tab zones, or Finder).
     pub grid_drag_paths: Vec<PathBuf>,
     pub grid_drag_keys: Vec<i64>,
+    /// Active Filmstrip asset drag payload (for dropping onto Workspace split/tab zones or tearing off).
+    pub filmstrip_drag_keys: Vec<i64>,
+    /// True when Color Editor Advanced "View Selected Color Range" preview is active.
+    pub color_range_preview: bool,
+    /// True while AI Select overlay tool is in `- Exclude` pin placement mode.
+    pub ai_select_exclude: bool,
+    /// Set by `chrome.rs` while rendering each workspace leaf pane so `grid_ui` and `viewer_ui`
+    /// only consume keyboard shortcuts when the pane is focused.
+    pub rendering_pane_focused: bool,
+    /// Pane ID currently being rendered by `chrome.rs` (`None` outside multi-pane loop).
+    pub rendering_pane_id: Option<u64>,
     /// Whether the filmstrip is pinned open as docked furniture (false = edge-peek on hover).
     pub filmstrip_pinned: bool,
     pub filmstrip_edge: FilmstripEdge,
@@ -1594,8 +1677,14 @@ impl Default for WindowUi {
             activity_sheet: ActivitySheetState::default(),
             paste_sheet: PasteEditsState::default(),
             grid_marquee_origin: None,
+            grid_marquee_origin_scroll: 0.0,
             grid_drag_paths: Vec::new(),
             grid_drag_keys: Vec::new(),
+            filmstrip_drag_keys: Vec::new(),
+            color_range_preview: false,
+            ai_select_exclude: false,
+            rendering_pane_focused: true,
+            rendering_pane_id: None,
             filmstrip_pinned: false,
             filmstrip_edge: FilmstripEdge::Left,
             filmstrip_left_width: 116.0,
@@ -1615,6 +1704,33 @@ impl Default for WindowUi {
             epoch: None,
             extra: WindowSnapshotExtra::default(),
         }
+    }
+}
+
+impl WindowUi {
+    /// Returns true when any modal sheet, dialog, confirmation prompt, or floating
+    /// popover is open and should own `Escape` ahead of global shortcuts.
+    pub fn has_open_modal(&self) -> bool {
+        self.settings_open
+            || self.shortcuts_open
+            || self.about_open
+            || self.export_sheet.open
+            || self.multi_export_sheet.open
+            || self.smart_album_sheet.open
+            || self.import_sheet.open
+            || self.duplicates_sheet.open
+            || self.capture_one_sheet.open
+            || self.relink_sheet.open
+            || self.export_lut_sheet.open
+            || self.activity_sheet.open
+            || self.paste_sheet.open
+            || self.note_popover_open
+            || self.confirm_delete_album.is_some()
+            || self.confirm_remove_root.is_some()
+            || self.confirm_clear_cache
+            || self.confirm_empty_bin
+            || self.easy_customize_open
+            || self.focus_peaking_popover_open
     }
 }
 
@@ -1957,6 +2073,42 @@ pub enum Action {
     TeamSetAuthor(String),
     TeamStartReview(String),
     TeamEndReview(String),
+    // ---- Extended Multi-Pane, Cross-Window DnD, Shortcuts & Retouch Parity ----
+    NewTabInPane(u64),
+    DuplicateTabInPane { pane_id: u64, tab_id: u64 },
+    SplitPane { pane_id: u64, axis: WorkspaceSplitAxis },
+    CloseOtherTabsInPane { pane_id: u64, keep_tab_id: u64 },
+    /// Select tab by 0-based index (`⌘1`–`⌘8`), or `usize::MAX` for last tab (`⌘9`).
+    SelectTabByIndex(usize),
+    /// Tear off a tab into a new window at window-local drop point (or drop into another Mirume window).
+    TearOffTabAt { tab_id: u64, local_pos: [f32; 2] },
+    /// Drop dragged Grid or Filmstrip asset(s) onto a pane's split zone, center, or tab bar.
+    DropAssetsOnPaneAt {
+        item_keys: Vec<i64>,
+        target_pane_id: u64,
+        split: Option<(WorkspaceSplitAxis, bool)>,
+        index: Option<usize>,
+    },
+    /// Dragged Grid or Filmstrip asset(s) released outside the source window -> transfer to hovered window or open new window at drop point.
+    TearOffAssetsAt { item_keys: Vec<i64>, local_pos: [f32; 2] },
+    /// Live pointer update while dragging a tab (allows cross-window hover highlight).
+    CrossWindowTabDragUpdate { tab_id: u64, title: String, local_pos: [f32; 2] },
+    /// Live pointer update while dragging Grid/Filmstrip assets (allows cross-window hover highlight).
+    CrossWindowAssetDragUpdate { item_keys: Vec<i64>, label: String, local_pos: [f32; 2] },
+    /// Clears any active cross-window drag hover state.
+    CrossWindowDragEnd,
+    /// Step backward (`-1`, `⌥↑`) or forward (`+1`, `⌥↓`) by capture day.
+    NavigateDay(i32),
+    /// Portrait sliders scoped to `face_idx` (`None` = All Faces, `Some(i)` = Face `i`).
+    SetPortraitSlidersForFace { sliders: PortraitSliders, face_idx: Option<usize>, commit: bool },
+    /// Request AI face-part mask scoped to a specific detected face (`None` = all faces).
+    RequestAiFaceMaskForFace { layer_idx: usize, part: FacePart, face_idx: Option<usize> },
+    /// Ensure an active retouch layer exists when painting/clicking with `Heal`/`Clone` (`H`).
+    EnsureRetouchLayer { is_clone: bool },
+    /// Toggle Color Editor Advanced "View Selected Color Range" preview.
+    SetColorRangePreview(bool),
+    /// Request opening the sidebar's inline New Album input (`⇧⌘N` or menu).
+    OpenNewAlbumPrompt,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1978,5 +2130,7 @@ pub struct Output {
     /// Floating Liquid Glass capsules & squircle cards to render via `LiquidGlassPass`
     /// over the offscreen scene buffer right before `Compose::draw`.
     pub glass_primitives: Vec<GlassPrimitive>,
+    /// Optional live GPU-sampled circular pixel magnifier requested by Keystone or Eyedropper overlays.
+    pub gpu_magnifier: Option<ActiveMagnifierUi>,
     pub actions: Vec<Action>,
 }

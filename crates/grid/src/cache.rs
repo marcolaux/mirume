@@ -64,6 +64,8 @@ pub struct Resident {
     pub h: u16,
     /// False while the pixels are being written.
     pub ready: bool,
+    /// True when invalidated while waiting for a fresh upload to replace it.
+    pub stale: bool,
 }
 
 impl Resident {
@@ -112,6 +114,11 @@ pub struct Pool {
     free: [Vec<u32>; 3],
     empty: Vec<u32>,
     map: HashMap<(i64, bool, Class), Resident>,
+    /// Replacement cells currently being uploaded for stale entries while the
+    /// old stale entry remains drawable in `map`.
+    revalidating: HashMap<(i64, bool, Class), u32>,
+    /// Per-id invalidation counter to reject obsolete in-flight uploads.
+    id_gen: HashMap<i64, u64>,
     /// Pending cells whose owner was invalidated mid-upload; freed on `finish`.
     discard_pending: HashSet<u32>,
 }
@@ -127,6 +134,8 @@ impl Pool {
             free: [Vec::new(), Vec::new(), Vec::new()],
             empty: (0..pages).rev().collect(),
             map: HashMap::with_capacity(cells),
+            revalidating: HashMap::new(),
+            id_gen: HashMap::new(),
             discard_pending: HashSet::new(),
         }
     }
@@ -137,11 +146,16 @@ impl Pool {
 
     /// Thumbnails held (ready or being written).
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.len() + self.revalidating.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.revalidating.is_empty()
+    }
+
+    /// Current per-id invalidation generation.
+    pub fn id_generation(&self, id: i64) -> u64 {
+        self.id_gen.get(&id).copied().unwrap_or(0)
     }
 
     /// Pages given to each class, and empty pages.
@@ -165,13 +179,21 @@ impl Pool {
         self.map.get(&(id, original, class)).copied()
     }
 
-    /// Whether `id` has a cell of `class`, ready or not.
+    /// Whether `id` has a non-stale cell of `class` (ready or uploading).
+    /// Stale slots remain drawable via `best` / `best_variant`, but return
+    /// `false` here so the renderer queues a fresh fetch.
     pub fn has(&self, id: i64, class: Class) -> bool {
         self.has_variant(id, class, false)
     }
 
     pub fn has_variant(&self, id: i64, class: Class, original: bool) -> bool {
-        self.map.contains_key(&(id, original, class))
+        let key = (id, original, class);
+        self.revalidating.contains_key(&key) || self.map.get(&key).is_some_and(|r| !r.stale)
+    }
+
+    /// Whether `(id, original, class)` is currently marked stale in the cache.
+    pub fn is_stale_variant(&self, id: i64, class: Class, original: bool) -> bool {
+        self.map.get(&(id, original, class)).is_some_and(|r| r.stale)
     }
 
     /// The best ready thumbnail of `id` for `class`: that class if present,
@@ -218,22 +240,63 @@ impl Pool {
     }
 
     pub fn claim_variant(&mut self, id: i64, class: Class, original: bool, stamp: u64) -> Option<u32> {
-        if self.map.contains_key(&(id, original, class)) {
+        let key = (id, original, class);
+        if self.revalidating.contains_key(&key) {
             return None;
         }
-        let cell = match self.take_free(class) {
-            Some(c) => c,
+        let existing_stale = match self.map.get(&key).copied() {
+            Some(r) if !r.stale => return None,
+            Some(r) => Some(r),
+            None => None,
+        };
+        let alloc = match self.take_free(class) {
+            Some(c) => Some(c),
             None => match self.empty.pop() {
-                Some(p) => self.assign(p, class),
-                None => self.evict_for(class, stamp)?,
+                Some(p) => Some(self.assign(p, class)),
+                None => self.evict_for(class, stamp),
             },
         };
+        if let Some(old) = existing_stale {
+            if let Some(new_cell) = alloc {
+                let page = (new_cell / MAX_CELLS) as usize;
+                self.owner[new_cell as usize] = (id, original);
+                self.stamp[new_cell as usize] = PENDING;
+                self.pages[page].used += 1;
+                self.revalidating.insert(key, new_cell);
+                return Some(new_cell);
+            }
+            // Cache is 100% pinned at `stamp`: fall back to updating the stale
+            // cell in place so revalidation cannot stall indefinitely.
+            if old.ready && self.pages[(old.cell / MAX_CELLS) as usize].class == Some(class) {
+                self.stamp[old.cell as usize] = PENDING;
+                self.map.insert(key, Resident { cell: old.cell, w: 0, h: 0, ready: false, stale: false });
+                return Some(old.cell);
+            }
+            return None;
+        }
+        let cell = alloc?;
         let page = (cell / MAX_CELLS) as usize;
         self.owner[cell as usize] = (id, original);
         self.stamp[cell as usize] = PENDING;
         self.pages[page].used += 1;
-        self.map.insert((id, original, class), Resident { cell, w: 0, h: 0, ready: false });
+        self.map.insert(key, Resident { cell, w: 0, h: 0, ready: false, stale: false });
         Some(cell)
+    }
+
+    /// Like [`Self::claim_variant`], refusing if `id` was invalidated again
+    /// since `expected_id_gen` was observed.
+    pub fn claim_variant_checked(
+        &mut self,
+        id: i64,
+        class: Class,
+        original: bool,
+        stamp: u64,
+        expected_id_gen: u64,
+    ) -> Option<u32> {
+        if self.id_generation(id) != expected_id_gen {
+            return None;
+        }
+        self.claim_variant(id, class, original, stamp)
     }
 
     /// Marks a claimed cell drawable. False if the cell was lost meanwhile
@@ -262,33 +325,114 @@ impl Pool {
         {
             return false;
         }
+        let key = (id, original, class);
         if self.discard_pending.remove(&cell) {
-            self.owner[cell as usize] = (NONE, false);
-            self.stamp[cell as usize] = 0;
-            self.pages[page].used -= 1;
-            self.free[class as usize].push(cell);
+            if self.revalidating.get(&key) == Some(&cell) {
+                self.revalidating.remove(&key);
+            }
+            self.release_cell(cell, class);
             return false;
         }
+        if self.revalidating.get(&key) == Some(&cell) {
+            self.revalidating.remove(&key);
+        }
         self.stamp[cell as usize] = stamp;
-        self.map.insert((id, original, class), Resident { cell, w: w as u16, h: h as u16, ready: true });
+        if let Some(prev) = self.map.insert(
+            key,
+            Resident { cell, w: w as u16, h: h as u16, ready: true, stale: false },
+        ) && prev.cell != cell
+        {
+            self.release_cell(prev.cell, class);
+        }
+        // Evict any remaining stale size classes for `(id, original)` now that
+        // the fresh thumbnail is ready so stale resolutions never linger.
+        for other_class in 0..3u8 {
+            if other_class == class {
+                continue;
+            }
+            if self.map.get(&(id, original, other_class)).is_some_and(|r| r.stale)
+                && let Some(r) = self.map.remove(&(id, original, other_class))
+            {
+                if self.stamp[r.cell as usize] == PENDING {
+                    self.discard_pending.insert(r.cell);
+                } else {
+                    self.release_cell(r.cell, other_class);
+                }
+            }
+        }
         true
+    }
+
+    fn release_cell(&mut self, cell: u32, class: Class) {
+        let page = (cell / MAX_CELLS) as usize;
+        self.owner[cell as usize] = (NONE, false);
+        self.stamp[cell as usize] = 0;
+        self.pages[page].used -= 1;
+        self.free[class as usize].push(cell);
+    }
+
+    /// Marks all cached variants for `id` as stale so the previous GPU
+    /// thumbnails stay drawable while fresh uploads are fetched in the
+    /// background (stale-while-revalidate). Any in-flight upload not yet ready
+    /// is discarded so stale pixels never overwrite newer edits.
+    pub fn mark_stale(&mut self, id: i64) {
+        let g = self.id_gen.entry(id).or_insert(0);
+        *g = g.wrapping_add(1);
+        for original in [false, true] {
+            for class in 0..3u8 {
+                let key = (id, original, class);
+                if let Some(pending_cell) = self.revalidating.remove(&key) {
+                    self.discard_pending.insert(pending_cell);
+                }
+                if let Some(r) = self.map.get_mut(&key) {
+                    if r.ready {
+                        r.stale = true;
+                    } else if let Some(unready) = self.map.remove(&key) {
+                        if self.stamp[unready.cell as usize] == PENDING {
+                            self.discard_pending.insert(unready.cell);
+                        } else {
+                            self.release_cell(unready.cell, class);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes any stale cached slots for `(id, original)` (e.g., when a
+    /// fresh fetch finds no thumbnail after an edited thumb was removed).
+    pub fn clear_stale_variant(&mut self, id: i64, original: bool) {
+        for class in 0..3u8 {
+            let key = (id, original, class);
+            if self.map.get(&key).is_some_and(|r| r.stale)
+                && let Some(r) = self.map.remove(&key)
+            {
+                if self.stamp[r.cell as usize] == PENDING {
+                    self.discard_pending.insert(r.cell);
+                } else {
+                    self.release_cell(r.cell, class);
+                }
+            }
+        }
     }
 
     /// Evicts all cached size classes for `id` (both edited and original variants)
     /// so freshly rendered thumbnails reload cleanly.
     pub fn evict_id(&mut self, id: i64) {
+        let g = self.id_gen.entry(id).or_insert(0);
+        *g = g.wrapping_add(1);
         for original in [false, true] {
             for class in 0..3u8 {
-                if let Some(r) = self.map.remove(&(id, original, class)) {
+                let key = (id, original, class);
+                if let Some(pending_cell) = self.revalidating.remove(&key) {
+                    self.discard_pending.insert(pending_cell);
+                }
+                if let Some(r) = self.map.remove(&key) {
                     let cell = r.cell;
                     if self.stamp[cell as usize] == PENDING {
                         self.discard_pending.insert(cell);
                     } else {
-                        let page = (cell / MAX_CELLS) as usize;
-                        self.owner[cell as usize] = (NONE, false);
-                        self.stamp[cell as usize] = 0;
-                        self.pages[page].used -= 1;
-                        self.free[class as usize].push(cell);
+                        self.release_cell(cell, class);
                     }
                 }
             }
@@ -567,5 +711,97 @@ mod tests {
             let capacity: usize = (0..3).map(|c| by[c] as usize * cells_per_page(c as u8) as usize).sum();
             assert!(pool.len() <= capacity);
         }
+    }
+
+    #[test]
+    fn mark_stale_keeps_best_drawable_until_fresh_revalidation_swaps() {
+        let mut pool = Pool::new(2, 0);
+        // Upload id 1 in class 2 and class 1.
+        let c2 = pool.claim(1, 2, 10).expect("claim class 2");
+        assert!(pool.finish(1, 2, c2, 100, 75, 0, 10));
+        let c1 = pool.claim(1, 1, 11).expect("claim class 1");
+        assert!(pool.finish(1, 1, c1, 200, 150, 0, 11));
+        assert!(pool.has(1, 1));
+        assert_eq!(pool.id_generation(1), 0);
+
+        // Invalidate: stale slots remain drawable via `best`, but `has` returns false.
+        pool.mark_stale(1);
+        assert_eq!(pool.id_generation(1), 1);
+        assert!(!pool.has(1, 1));
+        assert!(!pool.has(1, 2));
+        assert!(pool.is_stale_variant(1, 1, false));
+        let (best_before, best_cls, exact) = pool.best(1, 1).expect("stale slot stays drawable");
+        assert_eq!((best_before.cell, best_cls, exact, best_before.ready, best_before.stale), (c1, 1, true, true, true));
+
+        // Outdated generation claim is rejected.
+        assert_eq!(pool.claim_variant_checked(1, 1, false, 20, 0), None);
+
+        // Current generation claims a separate cell so old stale pixels remain
+        // drawable during texture upload.
+        let c_fresh = pool.claim_variant_checked(1, 1, false, 20, 1).expect("claim fresh");
+        assert_ne!(c_fresh, c1);
+        assert!(pool.has(1, 1));
+        assert_eq!(pool.claim_variant_checked(1, 1, false, 20, 1), None);
+        assert_eq!(pool.best(1, 1).map(|(r, _, _)| r.cell), Some(c1));
+
+        // Finishing swaps atomically, clears `stale`, frees old c1 and stale class 2.
+        assert!(pool.finish(1, 1, c_fresh, 180, 180, 0, 20));
+        let (best_after, _, _) = pool.best(1, 1).expect("fresh slot");
+        assert_eq!(
+            (best_after.cell, best_after.w, best_after.h, best_after.ready, best_after.stale),
+            (c_fresh, 180, 180, true, false)
+        );
+        assert!(!pool.is_stale_variant(1, 1, false));
+        assert_eq!(pool.get(1, 2), None);
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn reinvalidated_mid_upload_discards_older_upload_and_preserves_stale_slot() {
+        let mut pool = Pool::new(2, 0);
+        let c0 = pool.claim(1, 1, 5).expect("claim v0");
+        assert!(pool.finish(1, 1, c0, 120, 90, 0, 5));
+
+        pool.mark_stale(1);
+        let c1 = pool.claim_variant_checked(1, 1, false, 10, 1).expect("claim v1");
+
+        // Second invalidation arrives before v1 finishes uploading.
+        pool.mark_stale(1);
+        assert_eq!(pool.id_generation(1), 2);
+        assert_eq!(pool.best(1, 1).map(|(r, _, _)| (r.cell, r.stale)), Some((c0, true)));
+
+        let c2 = pool.claim_variant_checked(1, 1, false, 11, 2).expect("claim v2");
+        assert_ne!(c2, c1);
+        assert_ne!(c2, c0);
+
+        // v1 finishing late is discarded cleanly without disturbing c0 or c2.
+        assert!(!pool.finish(1, 1, c1, 100, 100, 0, 10));
+        assert_eq!(pool.best(1, 1).map(|(r, _, _)| r.cell), Some(c0));
+
+        // v2 commits cleanly.
+        assert!(pool.finish(1, 1, c2, 160, 160, 0, 11));
+        assert_eq!(pool.best(1, 1).map(|(r, _, _)| (r.cell, r.w, r.h, r.stale)), Some((c2, 160, 160, false)));
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn full_cache_revalidation_falls_back_in_place_and_clear_stale_removes_missing() {
+        let mut pool = Pool::new(1, 0);
+        // Class 0 has 1 cell per page; fill 100% of the pool at stamp 10.
+        let c0 = pool.claim(1, 0, 10).expect("claim");
+        assert!(pool.finish(1, 0, c0, 400, 300, 0, 10));
+
+        pool.mark_stale(1);
+        // No spare cell at stamp 10 -> reuses c0 in place rather than stalling.
+        let c_reuse = pool.claim_variant_checked(1, 0, false, 10, 1).expect("in-place reuse");
+        assert_eq!(c_reuse, c0);
+        assert!(pool.finish(1, 0, c_reuse, 400, 400, 0, 10));
+        assert_eq!(pool.best(1, 0).map(|(r, _, _)| (r.w, r.h, r.stale)), Some((400, 400, false)));
+
+        // When source disappears after mark_stale, clear_stale_variant removes it cleanly.
+        pool.mark_stale(1);
+        pool.clear_stale_variant(1, false);
+        assert_eq!(pool.best(1, 0), None);
+        assert!(pool.is_empty());
     }
 }

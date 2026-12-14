@@ -690,7 +690,7 @@ fn workspace_tree_renders_panes_tab_bars_link_pill_only_on_viewer_and_move_tab_a
         bar_drop_out.actions
     );
 
-    // Drag tab 3 outside the window (`x = -40, y = 100`) -> emits `Action::TearOffTabToNewWindow(3)`
+    // Drag tab 3 outside the window (`x = -40, y = 100`) -> emits `Action::TearOffTabAt`
     let outside_pos = Pos2::new(-40.0, 100.0);
     for events in [
         vec![
@@ -735,8 +735,11 @@ fn workspace_tree_renders_panes_tab_bars_link_pill_only_on_viewer_and_move_tab_a
     );
     f_tear.textures_delta.clear();
     assert!(
-        tear_out.actions.contains(&Action::TearOffTabToNewWindow(3)),
-        "expected TearOffTabToNewWindow(3), got {:?}",
+        tear_out.actions.contains(&Action::TearOffTabAt {
+            tab_id: 3,
+            local_pos: [-40.0, 100.0],
+        }),
+        "expected TearOffTabAt {{ tab_id: 3, local_pos: [-40.0, 100.0] }}, got {:?}",
         tear_out.actions
     );
 }

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
-use mirume_core::{FileMetadata, MediaKind};
+use mirume_core::{FileMetadata, MediaKind, catalog};
 use mirume_develop::portrait::PortraitSliders;
 use mirume_develop::{
     AiSelection, ColorBalance, ColorBalanceZone, ColorEditor, CurvePoint, EditRecipe, Exposure, Geometry,
@@ -25,6 +25,7 @@ use mirume_ui::i18n::{Language, Tr};
 use mirume_ui::inspector;
 use mirume_ui::inspector_tabs;
 use mirume_ui::overlays;
+use mirume_ui::shortcuts::{self, ShortcutContext};
 use mirume_ui::state::{
     Action, AdvancedEditTab, CompareChoice, EasySection, EditMode, FilmLutUi, Frame, GridFilter,
     InspectorFace, Output, OverlayTool, ReferenceLookUi, Settings, SidebarData, SidebarScope, SurroundBg,
@@ -811,35 +812,65 @@ fn viewer_and_chrome_emit_liquid_glass_primitives_and_switch_ink_on_light_surrou
     });
     assert!(!st_focus.inspector_peeked, "Edge-Peek Inspector should close after 180 ms PEEK_GRACE elapses");
 
-    // 4. Video J/K/L shuttle and `,`/`.` single-frame step shortcuts emit VideoShuttle & VideoStepFrames.
+    // 4. Video J/K/L shuttle & `<`/`>` single-frame step go through `shortcuts::collect_with_context`,
+    //    while bare `,`/`.` in focused `viewer_area` emit `Action::VideoStepSecs(±5.0)` (Swift parity).
+    let vid_sc = ShortcutContext { viewer: true, is_video: true, ..ShortcutContext::default() };
+    let ctx_sc = egui::Context::default();
+    let mut raw_sc = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+        ..egui::RawInput::default()
+    };
+    for (key, modifiers) in [
+        (Key::J, Modifiers::NONE),
+        (Key::K, Modifiers::NONE),
+        (Key::L, Modifiers::NONE),
+        (Key::Comma, Modifiers::SHIFT),
+        (Key::Period, Modifiers::SHIFT),
+    ] {
+        raw_sc.events.push(Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+    }
+    let mut cmds = Vec::new();
+    run_frame(&ctx_sc, raw_sc, |ui| {
+        cmds = shortcuts::collect_with_context(ui.ctx(), true, vid_sc);
+    });
+    assert!(cmds.contains(&catalog::VIDEO_SHUTTLE_REVERSE), "J should emit VIDEO_SHUTTLE_REVERSE");
+    assert!(cmds.contains(&catalog::VIDEO_SHUTTLE_PAUSE), "K should emit VIDEO_SHUTTLE_PAUSE");
+    assert!(cmds.contains(&catalog::VIDEO_SHUTTLE_FORWARD), "L should emit VIDEO_SHUTTLE_FORWARD");
+    assert!(cmds.contains(&catalog::VIDEO_STEP_BACK), "`<` should emit VIDEO_STEP_BACK");
+    assert!(cmds.contains(&catalog::VIDEO_STEP_FORWARD), "`>` should emit VIDEO_STEP_FORWARD");
+
     let ctx_vid = egui::Context::default();
-    let mut st_vid = WindowUi::default();
+    let mut st_vid = WindowUi {
+        rendering_pane_focused: true,
+        ..WindowUi::default()
+    };
     let mut out_vid = Output::default();
     let mut raw_vid = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
         ..egui::RawInput::default()
     };
-    raw_vid.events.push(Event::Key {
-        key: Key::L,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: Modifiers::NONE,
-    });
-    raw_vid.events.push(Event::Key {
-        key: Key::Period,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: Modifiers::NONE,
-    });
+    for key in [Key::Comma, Key::Period] {
+        raw_vid.events.push(Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+    }
     run_frame(&ctx_vid, raw_vid, |ui| {
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let _ = viewer_ui::viewer_area(ui, ui.max_rect(), &mut st_vid, &f, &mut out_vid);
         });
     });
-    assert!(out_vid.actions.contains(&Action::VideoShuttle(1.0)), "L should emit VideoShuttle(1.0)");
-    assert!(out_vid.actions.contains(&Action::VideoStepFrames(1)), "`.` should emit VideoStepFrames(1)");
+    assert!(out_vid.actions.contains(&Action::VideoStepSecs(-5.0)), "bare `,` should emit VideoStepSecs(-5.0)");
+    assert!(out_vid.actions.contains(&Action::VideoStepSecs(5.0)), "bare `.` should emit VideoStepSecs(5.0)");
 }
 
 #[test]

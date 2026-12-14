@@ -17,7 +17,7 @@ use mirume_develop::{
 use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
 use mirume_gpu::GpuContext;
-use mirume_grid::SortOrder;
+use mirume_grid::{PlaceAnchor, SortOrder};
 use mirume_media::{DecoderScratch, PreviewPurpose, ThumbnailStore};
 use mirume_session::{Item as SessionItem, ScanStats, smart_album_matching_keys};
 use mirume_ui::chrome::{
@@ -29,6 +29,7 @@ use mirume_ui::chrome::{
 };
 use mirume_ui::i18n::Tr;
 use mirume_viewer::{CompareMode, ViewerBackground};
+use serde::{Deserialize, Serialize};
 
 /// Read-only snapshot of the library pulled off WAL readers for non-blocking UI frames.
 #[derive(Default)]
@@ -676,8 +677,45 @@ pub fn build_sidebar_data(
     }
 }
 
+/// Serializable representation of [`mirume_grid::PlaceAnchor`] for per-tab and per-scope scroll restoration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SerializedPlaceAnchor {
+    Top,
+    Bottom,
+    Item { id: i64, fraction: f32 },
+    ItemAtTop { id: i64 },
+}
+
+impl From<PlaceAnchor> for SerializedPlaceAnchor {
+    fn from(anchor: PlaceAnchor) -> Self {
+        match anchor {
+            PlaceAnchor::Top => Self::Top,
+            PlaceAnchor::Bottom => Self::Bottom,
+            PlaceAnchor::Item { id, fraction } => Self::Item { id, fraction },
+            PlaceAnchor::ItemAtTop { id } => Self::ItemAtTop { id },
+        }
+    }
+}
+
+impl From<SerializedPlaceAnchor> for PlaceAnchor {
+    fn from(anchor: SerializedPlaceAnchor) -> Self {
+        match anchor {
+            SerializedPlaceAnchor::Top => Self::Top,
+            SerializedPlaceAnchor::Bottom => Self::Bottom,
+            SerializedPlaceAnchor::Item { id, fraction } => Self::Item { id, fraction },
+            SerializedPlaceAnchor::ItemAtTop { id } => Self::ItemAtTop { id },
+        }
+    }
+}
+
+/// Canonical string key for storing per-scope scroll anchors in [`WorkspaceTab::scope_anchors`].
+pub fn scope_anchor_key(scope: &SidebarScope) -> String {
+    serde_json::to_string(scope).unwrap_or_else(|_| format!("{scope:?}"))
+}
+
 /// One browser/viewer workspace tab inside a window pane.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkspaceTab {
     pub id: u64,
     pub scope: SidebarScope,
@@ -686,6 +724,20 @@ pub struct WorkspaceTab {
     pub viewing: bool,
     pub split: bool,
     pub selected_key: Option<i64>,
+    #[serde(default)]
+    pub scroll_anchor: Option<SerializedPlaceAnchor>,
+    #[serde(default)]
+    pub scope_anchors: HashMap<String, SerializedPlaceAnchor>,
+    #[serde(default)]
+    pub custom_title: Option<String>,
+    #[serde(default)]
+    custom_title_scope: Option<SidebarScope>,
+}
+
+impl Default for WorkspaceTab {
+    fn default() -> Self {
+        Self::new(0, SidebarScope::AllMedia)
+    }
 }
 
 impl WorkspaceTab {
@@ -698,7 +750,23 @@ impl WorkspaceTab {
             viewing: false,
             split: false,
             selected_key: None,
+            scroll_anchor: None,
+            scope_anchors: HashMap::new(),
+            custom_title: None,
+            custom_title_scope: None,
         }
+    }
+
+    pub fn save_scroll_anchor(&mut self, anchor: PlaceAnchor) {
+        let ser: SerializedPlaceAnchor = anchor.into();
+        self.scroll_anchor = Some(ser);
+        self.scope_anchors.insert(scope_anchor_key(&self.scope), ser);
+    }
+
+    pub fn restore_scope_anchor(&mut self) -> Option<PlaceAnchor> {
+        let ser = self.scope_anchors.get(&scope_anchor_key(&self.scope)).copied();
+        self.scroll_anchor = ser;
+        ser.map(Into::into)
     }
 
     pub fn pane_kind(&self) -> PaneContentKind {
@@ -721,6 +789,11 @@ impl WorkspaceTab {
     }
 
     pub fn title_with_immich(&self, sidebar: &SidebarData, immich_albums: &[ImmichAlbumUi], tr: &Tr) -> String {
+        if let Some(custom) = self.custom_title.as_deref().filter(|s| !s.is_empty())
+            && (self.viewing || self.custom_title_scope.as_ref() == Some(&self.scope))
+        {
+            return custom.to_owned();
+        }
         match &self.scope {
             SidebarScope::AllMedia => tr.t("sidebar-all-media"),
             SidebarScope::Bin => tr.t("sidebar-bin"),
@@ -1521,12 +1594,13 @@ pub fn run_export_job(
 const MAX_CLOSED_TABS: usize = 10;
 
 /// Internal recursive pane node owning live [`WorkspaceTab`] state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PaneNode {
     Leaf {
         pane_id: u64,
         tabs: Vec<WorkspaceTab>,
         active_tab_id: u64,
+        #[serde(default)]
         linked_peer: Option<u64>,
     },
     Split {
@@ -1536,6 +1610,17 @@ pub enum PaneNode {
         first: Box<PaneNode>,
         second: Box<PaneNode>,
     },
+}
+
+impl Default for PaneNode {
+    fn default() -> Self {
+        Self::Leaf {
+            pane_id: 1,
+            tabs: vec![WorkspaceTab::new(1, SidebarScope::AllMedia)],
+            active_tab_id: 1,
+            linked_peer: None,
+        }
+    }
 }
 
 impl PaneNode {
@@ -1747,6 +1832,73 @@ impl PaneNode {
         }
     }
 
+    #[allow(clippy::wrong_self_convention)]
+    fn from_persisted_node(
+        &self,
+        max_pane: &mut u64,
+        max_split: &mut u64,
+        max_tab: &mut u64,
+    ) -> Option<Self> {
+        match self {
+            Self::Leaf { pane_id, tabs, active_tab_id, linked_peer } => {
+                if tabs.is_empty() {
+                    return None;
+                }
+                let pid = if *pane_id == 0 {
+                    *max_pane += 1;
+                    *max_pane
+                } else {
+                    *max_pane = (*max_pane).max(*pane_id);
+                    *pane_id
+                };
+                let mut restored_tabs = Vec::with_capacity(tabs.len());
+                for t in tabs {
+                    let mut wt = t.clone();
+                    if wt.id == 0 {
+                        *max_tab += 1;
+                        wt.id = *max_tab;
+                    } else {
+                        *max_tab = (*max_tab).max(wt.id);
+                    }
+                    restored_tabs.push(wt);
+                }
+                let active = if restored_tabs.iter().any(|t| t.id == *active_tab_id) {
+                    *active_tab_id
+                } else {
+                    restored_tabs[0].id
+                };
+                Some(Self::Leaf {
+                    pane_id: pid,
+                    tabs: restored_tabs,
+                    active_tab_id: active,
+                    linked_peer: *linked_peer,
+                })
+            }
+            Self::Split { split_id, axis, ratio, first, second } => {
+                let sid = if *split_id == 0 {
+                    *max_split += 1;
+                    *max_split
+                } else {
+                    *max_split = (*max_split).max(*split_id);
+                    *split_id
+                };
+                let f = first.from_persisted_node(max_pane, max_split, max_tab);
+                let s = second.from_persisted_node(max_pane, max_split, max_tab);
+                match (f, s) {
+                    (Some(fn_), Some(sn)) => Some(Self::Split {
+                        split_id: sid,
+                        axis: *axis,
+                        ratio: if ratio.is_finite() { ratio.clamp(0.15, 0.85) } else { 0.5 },
+                        first: Box::new(fn_),
+                        second: Box::new(sn),
+                    }),
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
     fn sanitize_links(&mut self, valid_panes: &HashSet<u64>) {
         match self {
             Self::Leaf { pane_id, linked_peer, .. } => {
@@ -1855,9 +2007,27 @@ impl PaneNode {
     }
 }
 
+/// Full serializable workspace layout preserving every tab's `selected_key`, `filter`,
+/// `viewing`, `multi_scopes`, `scroll_anchor`, and `scope_anchors` across relaunches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedWorkspace {
+    pub root: PaneNode,
+    pub focused_pane_id: u64,
+}
+
+impl Default for PersistedWorkspace {
+    fn default() -> Self {
+        Self {
+            root: PaneNode::default(),
+            focused_pane_id: 1,
+        }
+    }
+}
+
 /// Per-window recursive multi-pane workspace manager with 10-deep closed-tab stack
 /// (`⇧⌘T`), Linked Grid↔Viewer (`⌥⌘L`), and Tear-Off Tab support.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WorkspaceManager {
     pub root: PaneNode,
     pub focused_pane_id: u64,
@@ -1865,6 +2035,19 @@ pub struct WorkspaceManager {
     next_pane_id: u64,
     next_split_id: u64,
     next_tab_id: u64,
+}
+
+impl Serialize for WorkspaceManager {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_persisted().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkspaceManager {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let persisted = PersistedWorkspace::deserialize(deserializer)?;
+        Ok(Self::from_persisted(&persisted))
+    }
 }
 
 impl WorkspaceManager {
@@ -1884,6 +2067,41 @@ impl WorkspaceManager {
             next_pane_id: 2,
             next_split_id: 1,
             next_tab_id: tid + 1,
+        }
+    }
+
+    pub fn to_persisted(&self) -> PersistedWorkspace {
+        PersistedWorkspace {
+            root: self.root.clone(),
+            focused_pane_id: self.focused_pane_id,
+        }
+    }
+
+    /// Reconstructs a live [`WorkspaceManager`] from a [`PersistedWorkspace`], preserving
+    /// every tab's `selected_key`, `filter`, `viewing`, `scroll_anchor`, and `scope_anchors`.
+    pub fn from_persisted(persisted: &PersistedWorkspace) -> Self {
+        let mut max_pane = 0u64;
+        let mut max_split = 0u64;
+        let mut max_tab = 0u64;
+        let Some(mut root) = persisted.root.from_persisted_node(&mut max_pane, &mut max_split, &mut max_tab) else {
+            return Self::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        };
+        let mut ids = Vec::new();
+        root.leaf_ids(&mut ids);
+        let valid_set: HashSet<u64> = ids.iter().copied().collect();
+        root.sanitize_links(&valid_set);
+        let focused_pane_id = if root.contains_leaf(persisted.focused_pane_id) {
+            persisted.focused_pane_id
+        } else {
+            root.first_leaf_id()
+        };
+        Self {
+            root,
+            focused_pane_id,
+            closed_tabs: Vec::new(),
+            next_pane_id: max_pane.saturating_add(1).max(2),
+            next_split_id: max_split.saturating_add(1).max(1),
+            next_tab_id: max_tab.saturating_add(1).max(2),
         }
     }
 
@@ -2046,40 +2264,63 @@ impl WorkspaceManager {
         }
     }
 
-    pub fn new_tab(&mut self, scope: SidebarScope) -> u64 {
-        let tid = self.next_tab_id;
-        self.next_tab_id += 1;
-        let pid = self.focused_pane_id;
-        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pid) {
-            tabs.push(WorkspaceTab::new(tid, scope));
-            *active_tab_id = tid;
+    pub fn pane_id_of_tab(&self, tab_id: u64) -> Option<u64> {
+        fn walk(node: &PaneNode, tab_id: u64) -> Option<u64> {
+            match node {
+                PaneNode::Leaf { pane_id, tabs, .. } => tabs.iter().any(|t| t.id == tab_id).then_some(*pane_id),
+                PaneNode::Split { first, second, .. } => walk(first, tab_id).or_else(|| walk(second, tab_id)),
+            }
         }
-        tid
+        walk(&self.root, tab_id)
     }
 
-    pub fn duplicate_tab(&mut self, tab_id: u64) -> Option<u64> {
-        let found = self.find_tab_cloned(tab_id)?;
+    pub fn new_tab_in_pane(&mut self, pane_id: u64, scope: SidebarScope, title: String) -> Option<u64> {
+        if !self.root.contains_leaf(pane_id) {
+            return None;
+        }
         let tid = self.next_tab_id;
         self.next_tab_id += 1;
-        let mut dup = found;
-        dup.id = tid;
-        let pid = self.focused_pane_id;
-        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pid) {
-            tabs.push(dup);
+        let mut tab = WorkspaceTab::new(tid, scope.clone());
+        if !title.is_empty() {
+            tab.custom_title = Some(title);
+            tab.custom_title_scope = Some(scope);
+        }
+        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pane_id) {
+            tabs.push(tab);
             *active_tab_id = tid;
+            self.focused_pane_id = pane_id;
             return Some(tid);
         }
         None
     }
 
-    fn find_tab_cloned(&self, tab_id: u64) -> Option<WorkspaceTab> {
-        fn walk(node: &PaneNode, tab_id: u64) -> Option<WorkspaceTab> {
-            match node {
-                PaneNode::Leaf { tabs, .. } => tabs.iter().find(|t| t.id == tab_id).cloned(),
-                PaneNode::Split { first, second, .. } => walk(first, tab_id).or_else(|| walk(second, tab_id)),
-            }
-        }
-        walk(&self.root, tab_id)
+    pub fn new_tab(&mut self, scope: SidebarScope) -> u64 {
+        let pid = if self.root.contains_leaf(self.focused_pane_id) {
+            self.focused_pane_id
+        } else {
+            self.root.first_leaf_id()
+        };
+        self.new_tab_in_pane(pid, scope, String::new())
+            .unwrap_or_else(|| self.focused_pane_active_tab_id())
+    }
+
+    pub fn duplicate_tab_in_pane(&mut self, pane_id: u64, tab_id: u64) -> Option<u64> {
+        let PaneNode::Leaf { tabs, active_tab_id, .. } = self.root.find_leaf_mut(pane_id)? else {
+            return None;
+        };
+        let mut dup = tabs.iter().find(|t| t.id == tab_id)?.clone();
+        let tid = self.next_tab_id;
+        self.next_tab_id += 1;
+        dup.id = tid;
+        tabs.push(dup);
+        *active_tab_id = tid;
+        self.focused_pane_id = pane_id;
+        Some(tid)
+    }
+
+    pub fn duplicate_tab(&mut self, tab_id: u64) -> Option<u64> {
+        let pane_id = self.pane_id_of_tab(tab_id)?;
+        self.duplicate_tab_in_pane(pane_id, tab_id)
     }
 
     pub fn select_tab(&mut self, tab_id: u64) -> bool {
@@ -2101,6 +2342,22 @@ impl WorkspaceManager {
         } else {
             false
         }
+    }
+
+    /// Selects the `index`-th tab in `focused_pane_id`, or the last tab when `index >= tabs.len()`
+    /// (including `usize::MAX` for `⌘9`).
+    pub fn select_tab_by_index(&mut self, index: usize) -> Option<u64> {
+        let pid = self.focused_pane_id;
+        let PaneNode::Leaf { tabs, active_tab_id, .. } = self.root.find_leaf_mut(pid)? else {
+            return None;
+        };
+        if tabs.is_empty() {
+            return None;
+        }
+        let target_idx = index.min(tabs.len() - 1);
+        let tid = tabs[target_idx].id;
+        *active_tab_id = tid;
+        Some(tid)
     }
 
     pub fn select_relative_tab(&mut self, delta: isize) -> bool {
@@ -2137,33 +2394,39 @@ impl WorkspaceManager {
         false
     }
 
-    pub fn close_other_tabs(&mut self, keep_id: u64) -> bool {
-        let pid = self.focused_pane_id;
-        let mut removed = Vec::new();
-        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pid) {
-            if tabs.len() <= 1 {
-                return false;
-            }
-            let mut kept = Vec::new();
-            for tab in std::mem::take(tabs) {
-                if tab.id == keep_id {
-                    kept.push(tab);
-                } else {
-                    removed.push(tab);
-                }
-            }
-            if kept.is_empty()
-                && let Some(first) = removed.pop()
-            {
-                kept.push(first);
-            }
-            *active_tab_id = kept[0].id;
-            *tabs = kept;
+    /// Closes every tab in `pane_id` except `keep_tab_id`, returning how many tabs were closed.
+    /// If `pane_id` does not exist or `keep_tab_id` is NOT found inside `pane_id`, does nothing
+    /// and returns `0` (never destroying tabs in another pane).
+    pub fn close_other_tabs_in_pane(&mut self, pane_id: u64, keep_tab_id: u64) -> usize {
+        let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pane_id) else {
+            return 0;
+        };
+        if !tabs.iter().any(|t| t.id == keep_tab_id) || tabs.len() <= 1 {
+            return 0;
         }
+        let mut kept = Vec::with_capacity(1);
+        let mut removed = Vec::with_capacity(tabs.len().saturating_sub(1));
+        for tab in std::mem::take(tabs) {
+            if tab.id == keep_tab_id {
+                kept.push(tab);
+            } else {
+                removed.push(tab);
+            }
+        }
+        *active_tab_id = kept[0].id;
+        *tabs = kept;
+        let closed_count = removed.len();
         for t in removed {
             self.push_closed_tab(t);
         }
-        true
+        closed_count
+    }
+
+    pub fn close_other_tabs(&mut self, keep_tab_id: u64) -> bool {
+        let Some(pane_id) = self.pane_id_of_tab(keep_tab_id) else {
+            return false;
+        };
+        self.close_other_tabs_in_pane(pane_id, keep_tab_id) > 0
     }
 
     pub fn reopen_closed_tab(&mut self) -> Option<u64> {
@@ -2196,6 +2459,12 @@ impl WorkspaceManager {
         Some(tab)
     }
 
+    /// Extracts `tab_id` from whichever pane owns it for cross-window transfer, collapsing empty
+    /// splits cleanly. Matches [`Self::tear_off_tab`], returning `None` for the last tab in a window.
+    pub fn take_tab_for_transfer(&mut self, tab_id: u64) -> Option<WorkspaceTab> {
+        self.tear_off_tab(tab_id)
+    }
+
     fn extract_tab(&mut self, tab_id: u64) -> Option<(WorkspaceTab, Option<u64>)> {
         fn walk(node: &mut PaneNode, tab_id: u64) -> Option<(WorkspaceTab, Option<u64>)> {
             match node {
@@ -2221,6 +2490,57 @@ impl WorkspaceManager {
         Some((tab, emptied))
     }
 
+    /// Splits `pane_id` along `axis`, creating a new sibling leaf with a copy of `pane_id`'s
+    /// active tab and focusing the new pane.
+    pub fn split_pane(&mut self, pane_id: u64, axis: WorkspaceSplitAxis) -> Option<u64> {
+        let (active, _) = self.pane_active_tab(pane_id)?;
+        let mut new_tab = active.clone();
+        new_tab.split = false;
+        self.split_pane_with_tab(pane_id, axis, new_tab, false)
+    }
+
+    /// Splits `pane_id` along `axis`, placing `new_tab` in the newly created sibling pane and
+    /// focusing it (optionally linking `pane_id` and the new pane).
+    pub fn split_pane_with_tab(
+        &mut self,
+        pane_id: u64,
+        axis: WorkspaceSplitAxis,
+        mut new_tab: WorkspaceTab,
+        link_to_source: bool,
+    ) -> Option<u64> {
+        if !self.root.contains_leaf(pane_id) {
+            return None;
+        }
+        let new_pane_id = self.next_pane_id;
+        self.next_pane_id += 1;
+        let split_id = self.next_split_id;
+        self.next_split_id += 1;
+        let new_tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        new_tab.id = new_tab_id;
+        new_tab.split = false;
+
+        let linked_peer = link_to_source.then_some(pane_id);
+        let new_leaf = PaneNode::Leaf {
+            pane_id: new_pane_id,
+            tabs: vec![new_tab],
+            active_tab_id: new_tab_id,
+            linked_peer,
+        };
+        if self.root.split_leaf(pane_id, split_id, axis, new_leaf) {
+            if link_to_source
+                && let Some(PaneNode::Leaf { linked_peer: src_link, .. }) = self.root.find_leaf_mut(pane_id)
+            {
+                *src_link = Some(new_pane_id);
+            }
+            self.focused_pane_id = new_pane_id;
+            Some(new_pane_id)
+        } else {
+            None
+        }
+    }
+
     /// Splits the focused pane along `axis` (`⌘\` Horizontal / `⇧⌘\` Vertical), spawning a
     /// sibling pane (linked to the focused pane when `link_to_focused` is true).
     pub fn split_focused_pane(
@@ -2240,36 +2560,16 @@ impl WorkspaceManager {
     pub fn split_focused_pane_with_tab(
         &mut self,
         axis: WorkspaceSplitAxis,
-        mut new_tab: WorkspaceTab,
+        new_tab: WorkspaceTab,
         link_to_focused: bool,
     ) -> u64 {
-        let src_pane_id = self.focused_pane_id;
-        let new_pane_id = self.next_pane_id;
-        self.next_pane_id += 1;
-        let split_id = self.next_split_id;
-        self.next_split_id += 1;
-        let new_tab_id = self.next_tab_id;
-        self.next_tab_id += 1;
-
-        new_tab.id = new_tab_id;
-        new_tab.split = false;
-
-        let linked_peer = link_to_focused.then_some(src_pane_id);
-        let new_leaf = PaneNode::Leaf {
-            pane_id: new_pane_id,
-            tabs: vec![new_tab],
-            active_tab_id: new_tab_id,
-            linked_peer,
+        let src_pane_id = if self.root.contains_leaf(self.focused_pane_id) {
+            self.focused_pane_id
+        } else {
+            self.root.first_leaf_id()
         };
-        if self.root.split_leaf(src_pane_id, split_id, axis, new_leaf) {
-            if link_to_focused
-                && let Some(PaneNode::Leaf { linked_peer: src_link, .. }) = self.root.find_leaf_mut(src_pane_id)
-            {
-                *src_link = Some(new_pane_id);
-            }
-            self.focused_pane_id = new_pane_id;
-        }
-        new_pane_id
+        self.split_pane_with_tab(src_pane_id, axis, new_tab, link_to_focused)
+            .unwrap_or(src_pane_id)
     }
 
     /// Collapses any active split tree down to the focused leaf pane (`⌘D` toggle-off),
@@ -2455,13 +2755,23 @@ impl WorkspaceManager {
         } else {
             self.root.first_leaf_id()
         };
+        self.insert_tab_into_target_at(tab, target, split, index)
+    }
+
+    fn insert_tab_into_target_at(
+        &mut self,
+        tab: WorkspaceTab,
+        target: u64,
+        split: Option<(WorkspaceSplitAxis, bool)>,
+        index: Option<usize>,
+    ) -> bool {
+        let tid = tab.id;
         match split {
             Some((axis, insert_first)) => {
                 let new_pane_id = self.next_pane_id;
                 self.next_pane_id += 1;
                 let split_id = self.next_split_id;
                 self.next_split_id += 1;
-                let tid = tab.id;
                 let leaf = PaneNode::Leaf {
                     pane_id: new_pane_id,
                     tabs: vec![tab],
@@ -2474,7 +2784,6 @@ impl WorkspaceManager {
             }
             None => {
                 if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(target) {
-                    let tid = tab.id;
                     let ins = index.map_or(tabs.len(), |i| i.min(tabs.len()));
                     tabs.insert(ins, tab);
                     *active_tab_id = tid;
@@ -2485,6 +2794,80 @@ impl WorkspaceManager {
                 }
             }
         }
+    }
+
+    /// Inserts an external/cross-window `tab` into `target_pane_id`, allocating a fresh unique
+    /// `tab.id` in this [`WorkspaceManager`], either splitting along `(axis, insert_first)` or
+    /// inserting at `index` inside `target_pane_id`'s tab bar. Focuses the destination pane and
+    /// activates the transferred tab, returning its new `tab_id`.
+    pub fn insert_external_tab_at(
+        &mut self,
+        mut tab: WorkspaceTab,
+        target_pane_id: u64,
+        split: Option<(WorkspaceSplitAxis, bool)>,
+        index: Option<usize>,
+    ) -> u64 {
+        let tid = self.next_tab_id;
+        self.next_tab_id += 1;
+        tab.id = tid;
+        tab.split = false;
+
+        let target = if self.root.contains_leaf(target_pane_id) {
+            target_pane_id
+        } else if self.root.contains_leaf(self.focused_pane_id) {
+            self.focused_pane_id
+        } else {
+            self.root.first_leaf_id()
+        };
+
+        let _ = self.insert_tab_into_target_at(tab, target, split, index);
+        tid
+    }
+
+    /// Opens dropped `item_keys` in `target_pane_id`:
+    /// - When `split.is_some()`, splits `target_pane_id` along `(axis, insert_first)` into a new Viewer pane.
+    /// - When `index.is_some()`, inserts a new Viewer tab at `index` in `target_pane_id`'s tab bar.
+    /// - When `split.is_none() && index.is_none()` (Center drop), switches `target_pane_id`'s active Viewer
+    ///   tab to `item_keys.first().copied()`, or opens a new Viewer tab inside `target_pane_id` if its
+    ///   active tab is currently a Grid tab.
+    pub fn open_assets_in_pane_at(
+        &mut self,
+        item_keys: &[i64],
+        scope: SidebarScope,
+        title: String,
+        target_pane_id: u64,
+        split: Option<(WorkspaceSplitAxis, bool)>,
+        index: Option<usize>,
+    ) -> Option<u64> {
+        if item_keys.is_empty() || !self.root.contains_leaf(target_pane_id) {
+            return None;
+        }
+        let selected_key = item_keys.first().copied();
+        if split.is_none()
+            && index.is_none()
+            && let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(target_pane_id)
+        {
+            let aid = *active_tab_id;
+            if let Some(active) = tabs.iter_mut().find(|t| t.id == aid)
+                && active.viewing
+            {
+                active.selected_key = selected_key;
+                active.scope = scope;
+                if !title.is_empty() {
+                    active.custom_title = Some(title);
+                    active.custom_title_scope = None;
+                }
+                self.focused_pane_id = target_pane_id;
+                return Some(aid);
+            }
+        }
+        let mut tab = WorkspaceTab::new(0, scope);
+        tab.viewing = true;
+        tab.selected_key = selected_key;
+        if !title.is_empty() {
+            tab.custom_title = Some(title);
+        }
+        Some(self.insert_external_tab_at(tab, target_pane_id, split, index))
     }
 }
 
@@ -2938,5 +3321,187 @@ mod tests {
         assert_eq!(collapsed.pane_count(), 1);
         assert_eq!(collapsed.focused_pane_id, new_left_pane);
         assert_eq!(collapsed.closed_tabs.len(), 2);
+    }
+
+    #[test]
+    fn unfocused_pane_tab_bar_actions_never_corrupt_focused_pane() {
+        let mut ws = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        let t2 = ws.new_tab_in_pane(1, SidebarScope::Root(1), "Root 1".into()).unwrap();
+        let t3 = ws.new_tab_in_pane(1, SidebarScope::Album(2), "Album 2".into()).unwrap();
+        assert_eq!(ws.focused_pane_id, 1);
+
+        // Split pane 1 -> creates pane 2 and focuses it
+        let p2 = ws.split_pane(1, WorkspaceSplitAxis::Horizontal).unwrap();
+        assert_ne!(p2, 1);
+        assert_eq!(ws.focused_pane_id, p2);
+        let p2_t1 = ws.focused_pane_active_tab_id();
+        let p2_t2 = ws.new_tab_in_pane(p2, SidebarScope::Bin, "Bin".into()).unwrap();
+        let p2_dup = ws.duplicate_tab_in_pane(p2, p2_t1).unwrap();
+        assert_ne!(p2_dup, p2_t1);
+
+        // Focus pane 1 again and verify pane 2 stays untouched until targeted
+        assert!(ws.focus_pane(1));
+        assert_eq!(ws.focused_pane_tabs().len(), 3);
+
+        // Bug #3 guard: wrong `keep_tab_id` in pane 2 must do NOTHING (returns 0, never touches pane 1!)
+        assert_eq!(ws.close_other_tabs_in_pane(p2, t3), 0);
+        assert_eq!(ws.focused_pane_tabs().len(), 3);
+        assert_eq!(ws.total_tab_count(), 6);
+
+        // Now close other tabs in unfocused pane 2 keeping `p2_t2` -> closes `p2_t1` & `p2_dup` ONLY
+        assert_eq!(ws.close_other_tabs_in_pane(p2, p2_t2), 2);
+        assert_eq!(ws.pane_active_tab(p2).unwrap().0.id, p2_t2);
+        assert_eq!(ws.focused_pane_tabs().len(), 3);
+
+        // Legacy `close_other_tabs` locates whichever pane owns `keep_id` cleanly
+        assert!(ws.focus_pane(p2));
+        assert!(ws.close_other_tabs(t2));
+        assert_eq!(ws.pane_active_tab(1).unwrap().0.id, t2);
+        assert_eq!(ws.total_tab_count(), 2);
+
+        // `select_tab_by_index` (`⌘1`–`⌘9` where `usize::MAX` selects last tab)
+        let _ta = ws.new_tab_in_pane(p2, SidebarScope::AllMedia, String::new()).unwrap();
+        let _tb = ws.new_tab_in_pane(p2, SidebarScope::AllMedia, String::new()).unwrap();
+        assert_eq!(ws.select_tab_by_index(0), Some(p2_t2));
+        assert_eq!(ws.select_tab_by_index(usize::MAX), Some(_tb));
+        assert_ne!(t3, t2);
+    }
+
+    #[test]
+    fn same_pane_move_tab_to_pane_at_handles_rightward_and_leftward_reorders() {
+        let mut ws = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        let a = 1;
+        let b = ws.new_tab(SidebarScope::Root(1));
+        let c = ws.new_tab(SidebarScope::Album(2));
+        let ids = |w: &WorkspaceManager| -> Vec<u64> { w.focused_pane_tabs().iter().map(|t| t.id).collect() };
+        assert_eq!(ids(&ws), vec![a, b, c]);
+
+        // Rightward move: `[A, B, C]` with `tab = A`, normalized `index = 1` -> `[B, A, C]`
+        assert!(ws.move_tab_to_pane_at(a, 1, None, Some(1)));
+        assert_eq!(ids(&ws), vec![b, a, c]);
+
+        // Rightward move to end: `B` to `index = 2` -> `[A, C, B]`
+        assert!(ws.move_tab_to_pane_at(b, 1, None, Some(2)));
+        assert_eq!(ids(&ws), vec![a, c, b]);
+
+        // Leftward move: `B` from index 2 to `index = 0` -> `[B, A, C]`
+        assert!(ws.move_tab_to_pane_at(b, 1, None, Some(0)));
+        assert_eq!(ids(&ws), vec![b, a, c]);
+
+        // Leftward move to middle: `C` from index 2 to `index = 1` -> `[B, C, A]`
+        assert!(ws.move_tab_to_pane_at(c, 1, None, Some(1)));
+        assert_eq!(ids(&ws), vec![b, c, a]);
+    }
+
+    #[test]
+    fn open_assets_and_cross_window_tab_transfer_preserve_state_and_allocate_fresh_ids() {
+        let mut src = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        let t_transfer = src.new_tab(SidebarScope::Album(77));
+        src.active_tab_mut().selected_key = Some(999);
+
+        // Single-tab window cannot transfer its sole tab; multi-tab window extracts cleanly
+        let extracted = src.take_tab_for_transfer(t_transfer).expect("extract tab");
+        assert_eq!(src.total_tab_count(), 1);
+        assert!(src.take_tab_for_transfer(1).is_none());
+
+        // Destination already has tabs `[1, 2]` -> colliding `extracted.id == 2` must get fresh ID!
+        let mut dst = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        let dst_t2 = dst.new_tab(SidebarScope::Bin);
+        assert_eq!(extracted.id, dst_t2);
+        let new_id = dst.insert_external_tab_at(extracted, 1, None, Some(1));
+        assert_ne!(new_id, dst_t2);
+        let tab_ids: Vec<u64> = dst.focused_pane_tabs().iter().map(|t| t.id).collect();
+        assert_eq!(tab_ids, vec![1, new_id, dst_t2]);
+        assert_eq!(dst.active_tab().selected_key, Some(999));
+
+        // `open_assets_in_pane_at`: split right creates Viewer pane
+        let v_tab_id = dst
+            .open_assets_in_pane_at(
+                &[42, 43],
+                SidebarScope::Album(77),
+                "DSCF0042.RAF".into(),
+                1,
+                Some((WorkspaceSplitAxis::Horizontal, false)),
+                None,
+            )
+            .expect("split viewer pane");
+        assert_eq!(dst.pane_count(), 2);
+        let viewer_pane = dst.focused_pane_id;
+        assert!(dst.active_tab().viewing);
+        assert_eq!(dst.active_tab().selected_key, Some(42));
+        assert_eq!(dst.active_tab().id, v_tab_id);
+
+        // Center drop onto Viewer pane switches its active Viewer tab's `selected_key`
+        let switched_id = dst
+            .open_assets_in_pane_at(&[55], SidebarScope::Album(77), "DSCF0055.RAF".into(), viewer_pane, None, None)
+            .expect("center drop updates viewer");
+        assert_eq!(switched_id, v_tab_id);
+        assert_eq!(dst.active_tab().selected_key, Some(55));
+
+        // Tab-bar drop inserts a new Viewer tab at `index` in target pane
+        let inserted_v_id = dst
+            .open_assets_in_pane_at(&[66], SidebarScope::AllMedia, "DSCF0066.RAF".into(), 1, None, Some(0))
+            .expect("tab bar drop inserts viewer tab");
+        assert_eq!(dst.focused_pane_id, 1);
+        assert_eq!(dst.focused_pane_tabs()[0].id, inserted_v_id);
+        assert!(dst.focused_pane_tabs()[0].viewing);
+        assert_eq!(dst.focused_pane_tabs()[0].selected_key, Some(66));
+    }
+
+    #[test]
+    fn persisted_workspace_round_trips_selected_key_filter_viewing_and_scroll_anchors() {
+        let mut ws = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        {
+            let tab = ws.active_tab_mut();
+            tab.selected_key = Some(123);
+            tab.filter = GridFilter {
+                rating: RatingFilter::AtLeast(4),
+                labels: vec!["pink".into()],
+                sort: SortMode::DateNewest,
+                search: "kyoto".into(),
+                ..Default::default()
+            };
+            tab.save_scroll_anchor(PlaceAnchor::Item { id: 123, fraction: 0.42 });
+        }
+        let p2 = ws.split_pane(1, WorkspaceSplitAxis::Horizontal).unwrap();
+        ws.active_tab_mut().viewing = true;
+        ws.active_tab_mut().selected_key = Some(456);
+        ws.active_tab_mut().save_scroll_anchor(PlaceAnchor::ItemAtTop { id: 456 });
+
+        let persisted = ws.to_persisted();
+        let json = serde_json::to_string(&persisted).expect("serialize persisted workspace");
+        let decoded: PersistedWorkspace = serde_json::from_str(&json).expect("deserialize persisted workspace");
+        let restored = WorkspaceManager::from_persisted(&decoded);
+
+        assert_eq!(restored.pane_count(), 2);
+        assert_eq!(restored.focused_pane_id, p2);
+        let (p1_tab, _) = restored.pane_active_tab(1).unwrap();
+        assert_eq!(p1_tab.selected_key, Some(123));
+        assert_eq!(p1_tab.filter.rating, RatingFilter::AtLeast(4));
+        assert_eq!(p1_tab.filter.labels, vec!["pink".to_owned()]);
+        assert_eq!(p1_tab.filter.sort, SortMode::DateNewest);
+        assert_eq!(p1_tab.filter.search, "kyoto");
+        assert!(!p1_tab.viewing);
+        assert_eq!(
+            p1_tab.scroll_anchor,
+            Some(SerializedPlaceAnchor::Item { id: 123, fraction: 0.42 })
+        );
+        let mut p1_copy = p1_tab.clone();
+        assert_eq!(
+            p1_copy.restore_scope_anchor(),
+            Some(PlaceAnchor::Item { id: 123, fraction: 0.42 })
+        );
+
+        let (p2_tab, _) = restored.pane_active_tab(p2).unwrap();
+        assert!(p2_tab.viewing);
+        assert_eq!(p2_tab.selected_key, Some(456));
+        assert_eq!(p2_tab.scroll_anchor, Some(SerializedPlaceAnchor::ItemAtTop { id: 456 }));
+
+        // Backwards compatibility: older partial JSON without new fields deserializes cleanly
+        let legacy_json = r#"{"root":{"Leaf":{"pane_id":1,"tabs":[{"id":1,"scope":"AllMedia"}],"active_tab_id":1}},"focused_pane_id":1}"#;
+        let legacy: PersistedWorkspace = serde_json::from_str(legacy_json).expect("deserialize legacy workspace");
+        let legacy_ws = WorkspaceManager::from_persisted(&legacy);
+        assert_eq!(legacy_ws.active_tab().scroll_anchor, None);
+        assert!(legacy_ws.active_tab().scope_anchors.is_empty());
     }
 }

@@ -4,9 +4,11 @@
 //! A bit set rather than a set of ids: select-all at 300,000 items is a
 //! 37 KB fill, a range is a word-wise fill, and drawing asks for one bit per
 //! visible tile. Ids matter only when the items are re-delivered, and
-//! [`Selection::remap`] carries the bits over by `(key, id)`.
+//! [`Selection::remap`] carries the bits over by item `id`.
 
-use crate::item::{Item, SortOrder, locate};
+use std::collections::HashMap;
+
+use crate::item::{Item, SortOrder};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Selection {
@@ -213,56 +215,79 @@ impl Selection {
     }
 
     /// The same selection over a re-delivered item list. Items are matched by
-    /// `(key, id)`, so an item whose modification date changed drops out.
-    /// O(selected × log n) when few are selected, O(n) merge otherwise.
-    pub fn remap(&self, old: &[Item], new: &[Item], order: SortOrder) -> Selection {
-        let mut out = Selection::new(new.len() as u32);
+    /// exact `id` lookup (never assuming `(key, id)` sort order, so Filename /
+    /// Size / Rating sorts, duplicate timestamps, and negative virtual-copy ids
+    /// all preserve selection cleanly).
+    pub fn remap(&self, old: &[Item], new: &[Item], _order: SortOrder) -> Selection {
+        if self.is_empty() && self.focus.is_none() && self.anchor.is_none() {
+            return Selection::new(new.len() as u32);
+        }
+        let mut new_index = HashMap::with_capacity(new.len());
+        for (i, it) in new.iter().enumerate() {
+            new_index.entry(it.id).or_insert(i);
+        }
+        self.remap_with_index(old, &new_index, new.len())
+    }
+
+    pub(crate) fn remap_with_index(
+        &self,
+        old: &[Item],
+        new_index: &HashMap<i64, usize>,
+        new_len: usize,
+    ) -> Selection {
+        let mut out = Selection::new(new_len as u32);
+        if self.is_empty() && self.focus.is_none() && self.anchor.is_none() {
+            return out;
+        }
         let map = |i: u32| -> Option<u32> {
             let it = old.get(i as usize)?;
-            locate(new, order, it.key, it.id).ok()
+            new_index.get(&it.id).map(|&j| j as u32)
         };
-        let log_n = (usize::BITS - new.len().leading_zeros()) as usize;
-        if (self.count as usize) * log_n.max(1) < new.len() {
-            for i in self.iter() {
-                if let Some(j) = map(i) {
-                    out.set(j, true);
-                }
-            }
-        } else {
-            // Both lists are in the same order: one merge pass.
-            let mut j = 0usize;
-            for i in self.iter() {
-                let Some(it) = old.get(i as usize) else { break };
-                let rest = &new[j..];
-                let step = rest.iter().position(|n| !before(order, n, it)).unwrap_or(rest.len());
-                j += step;
-                if new.get(j).is_some_and(|n| n.key == it.key && n.id == it.id) {
-                    out.set(j as u32, true);
-                }
+        for i in self.iter() {
+            if let Some(j) = map(i) {
+                out.set(j, true);
             }
         }
         out.anchor = self.anchor.and_then(map);
-        out.focus = self.focus.and_then(|f| {
-            let it = old.get(f as usize)?;
-            // A focus whose item went keeps the place of its neighbour.
-            Some(match locate(new, order, it.key, it.id) {
-                Ok(j) => j,
-                Err(j) => j.min((new.len() as u32).saturating_sub(1)),
+        out.focus = if new_len == 0 {
+            None
+        } else {
+            self.focus.map(|f| {
+                map(f)
+                    .or_else(|| nearest_surviving_index(old, f as usize, new_index))
+                    .unwrap_or_else(|| f.min(new_len as u32 - 1))
             })
-        });
-        if new.is_empty() {
-            out.focus = None;
-        }
+        };
         out
     }
 }
 
-/// Whether `a` comes before `b` in display order.
-fn before(order: SortOrder, a: &Item, b: &Item) -> bool {
-    match order {
-        SortOrder::NewestFirst => (a.key, a.id) > (b.key, b.id),
-        SortOrder::OldestFirst => (a.key, a.id) < (b.key, b.id),
+/// Finds the closest surviving item in `old` around `pivot` that still exists in `new_index`.
+pub(crate) fn nearest_surviving_index(
+    old: &[Item],
+    pivot: usize,
+    new_index: &HashMap<i64, usize>,
+) -> Option<u32> {
+    if old.is_empty() || new_index.is_empty() || pivot >= old.len() {
+        return None;
     }
+    if let Some(&idx) = new_index.get(&old[pivot].id) {
+        return Some(idx as u32);
+    }
+    let max_delta = old.len().min(4096);
+    for d in 1..max_delta {
+        if let Some(it) = old.get(pivot + d)
+            && let Some(&idx) = new_index.get(&it.id)
+        {
+            return Some(idx as u32);
+        }
+        if d <= pivot
+            && let Some(&idx) = new_index.get(&old[pivot - d].id)
+        {
+            return Some(idx as u32);
+        }
+    }
+    None
 }
 
 fn words(len: u32) -> usize {
@@ -360,5 +385,43 @@ mod tests {
         assert_eq!(r.focus(), Some(4));
         let r = s.remap(&old, &[], SortOrder::NewestFirst);
         assert_eq!(r.focus(), None);
+    }
+
+    #[test]
+    fn remap_preserves_selection_under_unsorted_bursts_and_negative_vc_ids() {
+        use crate::item::MediaKind;
+        let mk = |id: i64, key: i64| Item { id, key, day: 20_000, aspect: 1.5, kind: MediaKind::Image };
+        // Non-monotonic keys (Filename/Size/Rating sort), duplicate burst keys,
+        // undated key=0, and negative virtual-copy IDs.
+        let old = vec![
+            mk(-101, 500),
+            mk(42, 100),
+            mk(43, 100),
+            mk(7, 0),
+            mk(-102, 999),
+            mk(15, 250),
+        ];
+        let mut s = Selection::new(old.len() as u32);
+        s.toggle(0); // id -101
+        s.toggle(2); // id 43 (burst duplicate key)
+        s.toggle(3); // id 7 (undated)
+        s.toggle(4); // id -102 (will be removed)
+        s.set_focus(Some(4)); // id -102
+
+        // Re-deliver in a totally different sort order with a new item prepended and -102 deleted.
+        let new = vec![
+            mk(999, 0),
+            mk(43, 100),
+            mk(15, 250),
+            mk(-101, 500),
+            mk(7, 0),
+            mk(42, 100),
+        ];
+        let r = s.remap(&old, &new, SortOrder::NewestFirst);
+        let mapped_ids: Vec<i64> = r.iter().map(|idx| new[idx as usize].id).collect();
+        assert_eq!(mapped_ids, vec![43, -101, 7]);
+        assert_eq!(r.anchor(), None);
+        // Removed focus (-102 at index 4) falls back to its surviving neighbour (id 15 at new index 2).
+        assert_eq!(r.focus().map(|idx| new[idx as usize].id), Some(15));
     }
 }

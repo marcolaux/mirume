@@ -35,7 +35,7 @@ use crate::state::{
 use crate::theme::{Palette, color_label_rgb, semibold};
 use crate::widgets::{self, PrecisionSliderOut, SliderGradient, SliderScale};
 
-const COLOR_LABELS: [&str; 6] = ["red", "orange", "yellow", "green", "blue", "purple"];
+const COLOR_LABELS: [&str; 7] = ["red", "orange", "yellow", "green", "blue", "purple", "pink"];
 
 /// Shared edit delta accumulator passed through Develop tabs and Easy sections.
 #[derive(Default)]
@@ -3350,11 +3350,8 @@ fn show_tab_color(
                     }
 
                     // View Selected Color Range toggle + Smoothness & HSL sliders
-                    let view_range_id = ui.make_persistent_id("adv-ce-view-selected-range");
-                    let mut view_range = ui.ctx().data(|d| d.get_temp::<bool>(view_range_id)).unwrap_or(false);
-                    if ui.checkbox(&mut view_range, "View Selected Color Range").changed() {
-                        ui.ctx().data_mut(|d| d.insert_temp(view_range_id, view_range));
-                        st.show_mask_overlay = view_range;
+                    if ui.checkbox(&mut st.color_range_preview, "View Selected Color Range").changed() {
+                        out.actions.push(Action::SetColorRangePreview(st.color_range_preview));
                     }
 
                     if let Some(rng) = editor.ranges.get_mut(sel_idx) {
@@ -4531,6 +4528,7 @@ fn show_tab_portrait(
 
         ui.add_space(6.0);
 
+        let face_idx = st.selected_face_idx;
         let ps = &mut st.extra.portrait_sliders;
         let ps_mod = *ps != PortraitSliders::default();
         if widgets::collapsible_section_reset(ui, p, "adv-portrait-retouch", "Portrait Retouch", true, ps_mod, |ui| {
@@ -4563,11 +4561,19 @@ fn show_tab_portrait(
             run("prt-lip-vib", "Lip Vibrance", &mut ps.lip_saturation, -100.0..=100.0, 0.0);
 
             if any_changed || any_commit {
-                out.actions.push(Action::SetPortraitSliders { sliders: *ps, commit: any_commit });
+                out.actions.push(Action::SetPortraitSlidersForFace {
+                    sliders: *ps,
+                    face_idx,
+                    commit: any_commit,
+                });
             }
         }) {
             *ps = PortraitSliders::default();
-            out.actions.push(Action::SetPortraitSliders { sliders: *ps, commit: true });
+            out.actions.push(Action::SetPortraitSlidersForFace {
+                sliders: *ps,
+                face_idx,
+                commit: true,
+            });
         }
     }
 
@@ -5245,24 +5251,37 @@ pub(crate) fn show_easy_mode_6(
                         }
                     }
                     EasySection::Portrait => {
+                        let face_idx = st.selected_face_idx;
                         let ps = &mut st.extra.portrait_sliders;
                         let mut sm = ps.skin_smoothing as f32;
                         let r = widgets::precision_slider(ui, p, "e6-prt-sm", "Skin Smoothing", &mut sm, 0.0..=100.0, 0.0, 0, "");
                         if r.changed || r.stopped {
                             ps.skin_smoothing = f64::from(sm);
-                            out.actions.push(Action::SetPortraitSliders { sliders: *ps, commit: r.stopped });
+                            out.actions.push(Action::SetPortraitSlidersForFace {
+                                sliders: *ps,
+                                face_idx,
+                                commit: r.stopped,
+                            });
                         }
                         let mut ev = ps.skin_evenness as f32;
                         let r = widgets::precision_slider(ui, p, "e6-prt-ev", "Skin Evenness", &mut ev, 0.0..=100.0, 0.0, 0, "");
                         if r.changed || r.stopped {
                             ps.skin_evenness = f64::from(ev);
-                            out.actions.push(Action::SetPortraitSliders { sliders: *ps, commit: r.stopped });
+                            out.actions.push(Action::SetPortraitSlidersForFace {
+                                sliders: *ps,
+                                face_idx,
+                                commit: r.stopped,
+                            });
                         }
                         let mut eb = ps.eye_brightness as f32;
                         let r = widgets::precision_slider(ui, p, "e6-prt-eb", "Eye Brilliance", &mut eb, 0.0..=100.0, 0.0, 0, "");
                         if r.changed || r.stopped {
                             ps.eye_brightness = f64::from(eb);
-                            out.actions.push(Action::SetPortraitSliders { sliders: *ps, commit: r.stopped });
+                            out.actions.push(Action::SetPortraitSlidersForFace {
+                                sliders: *ps,
+                                face_idx,
+                                commit: r.stopped,
+                            });
                         }
                     }
                     EasySection::Effects => {
@@ -5355,8 +5374,9 @@ pub(crate) fn show_easy_mode_6(
                 EasySection::Portrait => {
                     st.extra.portrait_sliders = PortraitSliders::default();
                     recipe.smoothing = None;
-                    out.actions.push(Action::SetPortraitSliders {
+                    out.actions.push(Action::SetPortraitSlidersForFace {
                         sliders: PortraitSliders::default(),
+                        face_idx: st.selected_face_idx,
                         commit: true,
                     });
                 }

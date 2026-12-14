@@ -191,6 +191,7 @@ pub struct FrameUpdate {
 }
 
 type LayerMessage = Box<dyn FnOnce(&mut Box<dyn Layer>) + Send>;
+type FrameSyncHook = Box<dyn FnOnce() + Send>;
 
 struct State {
     running: bool,
@@ -203,10 +204,35 @@ struct State {
     presented_ticket: u64,
     dirty: bool,
     messages: Vec<LayerMessage>,
+    sync_hooks: Vec<FrameSyncHook>,
     /// Minimum time between presents (a frame-rate cap); zero for none.
     min_interval: Duration,
     glass_config: LiquidGlassConfig,
     glass_primitives: Vec<GlassPrimitive>,
+}
+
+impl State {
+    fn apply(&mut self, update: FrameUpdate, sync: Option<FrameSyncHook>) -> u64 {
+        if let Some((w, h)) = update.size {
+            let size = (w.max(1), h.max(1));
+            if size != self.size {
+                self.size = size;
+                self.size_dirty = true;
+            }
+        }
+        if let Some(chrome) = update.chrome {
+            self.chrome = Some(chrome);
+        }
+        if let Some(content) = update.content {
+            self.content = content;
+        }
+        if let Some(hook) = sync {
+            self.sync_hooks.push(hook);
+        }
+        self.ticket += 1;
+        self.dirty = true;
+        self.ticket
+    }
 }
 
 struct Shared {
@@ -301,6 +327,7 @@ impl WindowRenderer {
                 presented_ticket: 0,
                 dirty: true,
                 messages: Vec::new(),
+                sync_hooks: Vec::new(),
                 min_interval: Duration::ZERO,
                 glass_config: LiquidGlassConfig::default(),
                 glass_primitives: Vec::new(),
@@ -345,23 +372,24 @@ impl WindowRenderer {
     /// Hands over a change and asks for a frame. Returns a ticket for
     /// [`Self::wait_presented`].
     pub fn update(&self, update: FrameUpdate) -> u64 {
+        self.update_inner(update, None)
+    }
+
+    /// Hands over a [`FrameUpdate`] atomically alongside a render-thread commit
+    /// callback (`sync`) that runs right before the matching frame's
+    /// [`Layer::prepare`], guaranteeing chrome, content rect, and layer/model
+    /// state swap on the exact same presented frame.
+    pub fn update_with_sync(
+        &self,
+        update: FrameUpdate,
+        sync: impl FnOnce() + Send + 'static,
+    ) -> u64 {
+        self.update_inner(update, Some(Box::new(sync)))
+    }
+
+    fn update_inner(&self, update: FrameUpdate, sync: Option<FrameSyncHook>) -> u64 {
         let mut st = lock(&self.shared.state);
-        if let Some((w, h)) = update.size {
-            let size = (w.max(1), h.max(1));
-            if size != st.size {
-                st.size = size;
-                st.size_dirty = true;
-            }
-        }
-        if let Some(chrome) = update.chrome {
-            st.chrome = Some(chrome);
-        }
-        if let Some(content) = update.content {
-            st.content = content;
-        }
-        st.ticket += 1;
-        st.dirty = true;
-        let ticket = st.ticket;
+        let ticket = st.apply(update, sync);
         drop(st);
         self.shared.wake.notify_one();
         ticket
@@ -499,7 +527,7 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
 
     loop {
         // Wait for work: a change from the main thread, or a moving layer.
-        let (size_dirty, size, chrome, content, ticket, min_interval, glass_config, glass_primitives) = {
+        let (size_dirty, size, chrome, content, ticket, min_interval, glass_config, glass_primitives, sync_hooks) = {
             let mut st = lock(&shared.state);
             loop {
                 if !st.running {
@@ -523,6 +551,7 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
             }
             st.dirty = false;
             let size_dirty = std::mem::take(&mut st.size_dirty);
+            let sync_hooks = std::mem::take(&mut st.sync_hooks);
             (
                 size_dirty,
                 st.size,
@@ -532,8 +561,13 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
                 st.min_interval,
                 st.glass_config,
                 st.glass_primitives.clone(),
+                sync_hooks,
             )
         };
+
+        for hook in sync_hooks {
+            hook();
+        }
 
         // A frame-rate cap: wait out the rest of the interval (a few hundred
         // microseconds early, so the present still lands on the vsync).
@@ -696,6 +730,8 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn shaders_validate() {
         for (name, src) in [
@@ -708,5 +744,42 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         }
+    }
+
+    #[test]
+    fn frame_update_sync_hooks_queue_atomically_in_fifo_order() {
+        let mut st = State {
+            running: true,
+            size: (800, 600),
+            size_dirty: false,
+            chrome: None,
+            content: PxRect::default(),
+            ticket: 0,
+            presented_ticket: 0,
+            dirty: false,
+            messages: Vec::new(),
+            sync_hooks: Vec::new(),
+            min_interval: Duration::ZERO,
+            glass_config: LiquidGlassConfig::default(),
+            glass_primitives: Vec::new(),
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l1 = Arc::clone(&log);
+        let l2 = Arc::clone(&log);
+
+        let r1 = PxRect { x: 10.0, y: 20.0, w: 300.0, h: 400.0 };
+        let t1 = st.apply(FrameUpdate { size: Some((1000, 800)), chrome: None, content: Some(r1) }, Some(Box::new(move || l1.lock().unwrap().push(1))));
+        let t2 = st.apply(FrameUpdate::default(), Some(Box::new(move || l2.lock().unwrap().push(2))));
+        assert_eq!((t1, t2), (1, 2));
+        assert!(st.dirty);
+        assert!(st.size_dirty);
+        assert_eq!(st.size, (1000, 800));
+        assert_eq!(st.content, r1);
+
+        let hooks = std::mem::take(&mut st.sync_hooks);
+        for h in hooks {
+            h();
+        }
+        assert_eq!(*log.lock().unwrap(), vec![1, 2]);
     }
 }

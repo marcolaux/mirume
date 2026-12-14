@@ -138,14 +138,10 @@ pub fn workspace_tab_strip(ui: &mut Ui, rect: Rect, st: &WindowUi, f: &Frame<'_>
     ui.painter().rect_filled(rect, CornerRadius::ZERO, p.toolbar);
     ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, p.separator));
 
-    // Empty-space titlebar drag / double-click zoom (interacted first so tab pills sit above).
+    // Empty-space titlebar drag / double-click zoom, evaluated AFTER child widgets
+    // so tab pills, close buttons, `+`, and `Split` never hijack into window drag.
     let bg = ui.interact(rect, ui.make_persistent_id("tab-strip-drag"), Sense::click_and_drag());
-    if bg.drag_started() {
-        out.actions.push(Action::StartWindowDrag);
-    }
-    if bg.double_clicked() {
-        out.actions.push(Action::ZoomWindow);
-    }
+    let mut interactive_rects: Vec<Rect> = Vec::new();
 
     // Reserve clearance for top-left / top-right corner chrome when collapsed.
     let leading_pad = if !st.sidebar { f.leading_inset.max(10.0) + 68.0 } else { 8.0 };
@@ -172,10 +168,13 @@ pub fn workspace_tab_strip(ui: &mut Ui, rect: Rect, st: &WindowUi, f: &Frame<'_>
         Pos2::new((inner.min.x + strip_w).min((inner.max.x - controls_w).max(inner.min.x)), inner.max.y),
     );
 
-    // Horizontally scrollable pill strip when tabs overflow.
+    // Horizontally scrollable pill strip when tabs overflow (drag-to-scroll disabled).
     ui.scope_builder(UiBuilder::new().max_rect(strip_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
         egui::ScrollArea::horizontal()
             .id_salt("workspace-tab-strip")
+            .scroll_source(
+                egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+            )
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -183,7 +182,8 @@ pub fn workspace_tab_strip(ui: &mut Ui, rect: Rect, st: &WindowUi, f: &Frame<'_>
                     ui.spacing_mut().item_spacing.x = tab_gap;
                     let can_close = f.tabs.len() > 1;
                     for tab in f.tabs {
-                        paint_tab_pill(ui, p, tab, tab_w, can_close, f, out);
+                        let pill_rect = paint_tab_pill(ui, p, tab, tab_w, can_close, f, out);
+                        interactive_rects.push(pill_rect);
                     }
                 });
             });
@@ -197,13 +197,35 @@ pub fn workspace_tab_strip(ui: &mut Ui, rect: Rect, st: &WindowUi, f: &Frame<'_>
     );
     ui.scope_builder(UiBuilder::new().max_rect(buttons_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if widgets::chrome_icon_button(ui, p, Icon::TabPlus, false, &f.tr.t("tab-new")).clicked() {
+        let new_tab_btn = widgets::chrome_icon_button(ui, p, Icon::TabPlus, false, &f.tr.t("tab-new"));
+        interactive_rects.push(new_tab_btn.rect);
+        if new_tab_btn.clicked() {
             out.actions.push(Action::NewTab);
         }
-        if widgets::chrome_icon_button(ui, p, Icon::Split, f.split_active, &f.tr.t("cmd-tab-split")).clicked() {
+        let split_btn = widgets::chrome_icon_button(ui, p, Icon::Split, f.split_active, &f.tr.t("cmd-tab-split"));
+        interactive_rects.push(split_btn.rect);
+        if split_btn.clicked() {
             out.actions.push(Action::ToggleSplit);
         }
     });
+
+    let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+    let interact_pos = bg.interact_pointer_pos();
+    let other_pointer_active = ui.ctx().dragged_id().is_some_and(|id| id != bg.id)
+        || (ui.ctx().egui_is_using_pointer() && !bg.dragged() && !bg.is_pointer_button_down_on());
+    let pointer_on_child = interactive_rects.iter().any(|r| {
+        let expanded = r.expand(2.0);
+        press_origin.is_some_and(|pt| expanded.contains(pt))
+            || interact_pos.is_some_and(|pt| expanded.contains(pt))
+    });
+    if !pointer_on_child && !other_pointer_active {
+        if bg.drag_started() {
+            out.actions.push(Action::StartWindowDrag);
+        }
+        if bg.double_clicked() {
+            out.actions.push(Action::ZoomWindow);
+        }
+    }
 }
 
 fn paint_tab_pill(
@@ -214,9 +236,9 @@ fn paint_tab_pill(
     can_close: bool,
     f: &Frame<'_>,
     out: &mut Output,
-) {
+) -> Rect {
     let height = 22.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let hovered = resp.hovered();
 
     let close_rect = if can_close {
@@ -225,7 +247,7 @@ fn paint_tab_pill(
         None
     };
 
-    let close_resp = close_rect.map(|cr| ui.interact(cr, resp.id.with(("tab-close", tab.id)), Sense::click()));
+    let close_resp = close_rect.map(|cr| ui.interact(cr, resp.id.with(("tab-close", tab.id)), Sense::click_and_drag()));
     let close_hovered = close_resp.as_ref().is_some_and(Response::hovered);
     let close_clicked = close_resp.as_ref().is_some_and(Response::clicked);
 
@@ -257,7 +279,7 @@ fn paint_tab_pill(
     });
 
     if !ui.is_rect_visible(rect) {
-        return;
+        return rect;
     }
 
     let painter = ui.painter();
@@ -325,6 +347,7 @@ fn paint_tab_pill(
         };
         paint_truncated_text(painter, Pos2::new(text_left, rect.center().y), text_w, &tab.title, font, text_color);
     }
+    rect
 }
 
 // ============================================================================
@@ -337,6 +360,10 @@ fn paint_tab_pill(
 /// 4:3 thumbnails, split/before compare overlay, pointer gestures, and viewer
 /// keyboard shortcuts) and returns the exact GPU photo `Rect`.
 pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) -> Rect {
+    // Swallow bare `Tab` / `Shift+Tab` BEFORE creating any interactive canvas/controls
+    // so egui's focus system never moves keyboard focus onto hidden/floating widgets.
+    swallow_viewer_tab(ui, st);
+
     let p = f.palette;
     let now = Instant::now();
     let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
@@ -521,9 +548,8 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
             paint_floating_top_chrome(ui, photo_rect, st, left_fs_docked, chrome_alpha, p, f, out);
     }
 
-    // 4. Calm Still Canvas & Video Transport HUD:
-    // Only render the floating bottom transport pill on Video items (or minimal Focus pill in Focus Mode) —
-    // never float a big redundant bottom pill over still photos!
+    // 4. Auto-hiding Floating Viewer Bottom Pill (both Still Photos and Video Transport)
+    // and minimal Focus Pill in Focus Mode.
     let bottom_overlay_lift =
         if is_overlay && eligible && st.filmstrip_edge == FilmstripEdge::Bottom && slide_t > 0.01 {
             bottom_h * slide_t
@@ -533,7 +559,7 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
     if chrome_alpha > 0.01 && photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
         if st.focus_mode {
             overlay_blocked |= paint_floating_focus_pill(ui, photo_rect, st, chrome_alpha, p, f, out);
-        } else if f.video_playing.is_some() {
+        } else {
             overlay_blocked |=
                 paint_floating_bottom_pill(ui, photo_rect, bottom_overlay_lift, st, chrome_alpha, p, f, out);
         }
@@ -542,6 +568,19 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
     // 5. Filmstrip (docked beside/below photo, or translucent edge-peek overlay ON TOP).
     if let Some(fs_rect) = filmstrip_rect {
         overlay_blocked |= paint_filmstrip(ui, fs_rect, rect, is_overlay, slide_t, st, f, out);
+    }
+
+    // 5b. Maintain Filmstrip drag badge while pointer is down and clear on release
+    // (after `sidebar` & `workspace_ui` have consumed drops earlier in the frame).
+    if !st.filmstrip_drag_keys.is_empty() {
+        let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
+        if pointer_down {
+            if let Some(ptr) = ui.ctx().input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos())) {
+                paint_filmstrip_drag_badge(ui.ctx(), p, ptr, st.filmstrip_drag_keys.len());
+            }
+        } else {
+            st.filmstrip_drag_keys.clear();
+        }
     }
 
     // 6. Photo zoom / pan / single-click video play / double-click zoom gestures ONLY when not hitting HUD or filmstrip.
@@ -658,9 +697,11 @@ fn paint_filmstrip(
         // Virtualized 4:3 filmstrip cards (preferring `edited_preview_tex` for the active edited item).
         let edited_preview = st.extra.edited_preview_tex;
         match edge {
-            FilmstripEdge::Left => paint_filmstrip_vertical(ui, scroll_rect, p, f, edited_preview, selection_changed, out),
+            FilmstripEdge::Left => {
+                paint_filmstrip_vertical(ui, scroll_rect, p, st, f, edited_preview, selection_changed, out);
+            }
             FilmstripEdge::Bottom => {
-                paint_filmstrip_horizontal(ui, scroll_rect, p, f, edited_preview, selection_changed, out)
+                paint_filmstrip_horizontal(ui, scroll_rect, p, st, f, edited_preview, selection_changed, out);
             }
         }
 
@@ -775,10 +816,12 @@ fn paint_filmstrip(
     blocked
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_filmstrip_vertical(
     ui: &mut Ui,
     rect: Rect,
     p: &Palette,
+    st: &mut WindowUi,
     f: &Frame<'_>,
     edited_preview_tex: Option<(i64, egui::TextureId, [u32; 2])>,
     selection_changed: bool,
@@ -795,6 +838,9 @@ fn paint_filmstrip_vertical(
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         egui::ScrollArea::vertical()
             .id_salt("filmstrip-vertical-scroll")
+            .scroll_source(
+                egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+            )
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 let (content_rect, _) =
@@ -814,16 +860,29 @@ fn paint_filmstrip_vertical(
                     let Some(item) = f.items.get(idx) else { break };
                     let y = content_rect.min.y + v_pad + (idx as f32) * stride;
                     let card_rect = Rect::from_min_size(Pos2::new(content_rect.min.x + h_pad, y), Vec2::new(card_w, card_h));
-                    paint_filmstrip_card(ui, p, card_rect, idx, item, f.selected_index == Some(idx), edited_preview_tex, f, out);
+                    paint_filmstrip_card(
+                        ui,
+                        p,
+                        card_rect,
+                        idx,
+                        item,
+                        f.selected_index == Some(idx),
+                        edited_preview_tex,
+                        &mut st.filmstrip_drag_keys,
+                        f,
+                        out,
+                    );
                 }
             });
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_filmstrip_horizontal(
     ui: &mut Ui,
     rect: Rect,
     p: &Palette,
+    st: &mut WindowUi,
     f: &Frame<'_>,
     edited_preview_tex: Option<(i64, egui::TextureId, [u32; 2])>,
     selection_changed: bool,
@@ -852,6 +911,9 @@ fn paint_filmstrip_horizontal(
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         egui::ScrollArea::horizontal()
             .id_salt("filmstrip-horizontal-scroll")
+            .scroll_source(
+                egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+            )
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 let (content_rect, _) =
@@ -875,7 +937,18 @@ fn paint_filmstrip_horizontal(
                     let Some(item) = f.items.get(idx) else { break };
                     let x = content_rect.min.x + h_pad + (idx as f32) * stride;
                     let card_rect = Rect::from_min_size(Pos2::new(x, content_rect.min.y + v_pad), Vec2::new(card_w, card_h));
-                    paint_filmstrip_card(ui, p, card_rect, idx, item, f.selected_index == Some(idx), edited_preview_tex, f, out);
+                    paint_filmstrip_card(
+                        ui,
+                        p,
+                        card_rect,
+                        idx,
+                        item,
+                        f.selected_index == Some(idx),
+                        edited_preview_tex,
+                        &mut st.filmstrip_drag_keys,
+                        f,
+                        out,
+                    );
                 }
             });
     });
@@ -890,31 +963,58 @@ fn paint_filmstrip_card(
     item: &SessionItem,
     active: bool,
     edited_preview_tex: Option<(i64, egui::TextureId, [u32; 2])>,
+    filmstrip_drag_keys: &mut Vec<i64>,
     f: &Frame<'_>,
     out: &mut Output,
 ) {
     let id = ui.make_persistent_id(("filmstrip-card", item.key, idx));
-    let mut resp = ui.interact(rect, id, Sense::click());
+    let mut resp = ui.interact(rect, id, Sense::click_and_drag());
     let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
     if resp.clicked() {
         out.actions.push(Action::SelectFilmstripIndex(idx));
     }
 
+    // Filmstrip tile drag initiation (> 6 pt threshold) for Workspace drop zones & tear-off.
+    let drag_origin_id = id.with("drag-origin");
+    if resp.drag_started() {
+        let origin = ui
+            .ctx()
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| resp.interact_pointer_pos());
+        if let Some(pos) = origin {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_origin_id, pos));
+        }
+    }
+    if resp.dragged() {
+        let origin = ui
+            .ctx()
+            .data(|d| d.get_temp::<Pos2>(drag_origin_id))
+            .or_else(|| ui.ctx().input(|i| i.pointer.press_origin()));
+        let cur = resp
+            .interact_pointer_pos()
+            .or_else(|| ui.ctx().input(|i| i.pointer.latest_pos()));
+        if let (Some(start), Some(cur_pos)) = (origin, cur)
+            && cur_pos.distance(start) > 6.0
+        {
+            *filmstrip_drag_keys = vec![item.key];
+        }
+    } else if !ui.ctx().input(|i| i.pointer.any_down()) {
+        ui.ctx().data_mut(|d| d.remove_temp::<Pos2>(drag_origin_id));
+    }
+
     // Full filmstrip card context menu.
     resp.context_menu(|ui| {
         if ui.button(f.tr.t("sidebar-open-new-tab")).clicked() {
-            if !active {
-                out.actions.push(Action::SelectFilmstripIndex(idx));
-            }
-            out.actions.push(Action::OpenInNewTab(f.scope.clone()));
+            out.actions.push(Action::OpenItemInNewTab(item.key));
             ui.close();
         }
         if ui.button(f.tr.t("sidebar-open-split")).clicked() {
-            if !active {
-                out.actions.push(Action::SelectFilmstripIndex(idx));
-            }
-            out.actions.push(Action::OpenInSplit(f.scope.clone()));
+            out.actions.push(Action::OpenItemInSplit(item.key));
+            ui.close();
+        }
+        if ui.button("Open in New Window").clicked() {
+            out.actions.push(Action::OpenItemInNewWindow(item.key));
             ui.close();
         }
         ui.separator();
@@ -1382,7 +1482,7 @@ fn paint_floating_bottom_pill(
     let is_video = f.video_playing.is_some();
     let has_edit = f.selected_item.is_some_and(|it| it.has_edit)
         || f.recipe.is_some_and(|r| !r.is_visually_neutral());
-    let show_filmstrip_pin = !f.split_active && !f.items.is_empty();
+    let show_filmstrip_pin = !is_viewer_linked_to_grid(photo, st, f, out) && !f.items.is_empty();
 
     let zoom_text = match f.viewer_zoom_pct {
         Some(100) => f.tr.t("viewer-zoom-actual"),
@@ -1446,9 +1546,9 @@ fn paint_floating_bottom_pill(
         0.0
     };
 
-    let show_compare = (has_edit || f.compare != CompareChoice::Off) && max_pill_w >= 420.0;
+    let show_compare = (has_edit || f.compare != CompareChoice::Off) && max_pill_w >= 380.0;
     let compare_w = if show_compare { measure_compare_pill_width(ui, &glass_p, f) } else { 0.0 };
-    let show_diag = !is_video && max_pill_w >= 360.0;
+    let show_diag = !is_video && max_pill_w >= 460.0;
     let diag_w = if show_diag { 24.0 + 4.0 + 24.0 + 4.0 + 44.0 } else { 0.0 };
 
     let gap = 6.0;
@@ -1526,7 +1626,7 @@ fn paint_floating_bottom_pill(
             if let Some(playing) = f.video_playing {
                 if show_video_step_shuttle
                     && paint_glass_micro_pill(ui, &glass_p, "<", false)
-                        .on_hover_text("Previous frame (,)")
+                        .on_hover_text("Previous frame (<)")
                         .clicked()
                 {
                     out.actions.push(Action::VideoStepFrames(-1));
@@ -1541,7 +1641,7 @@ fn paint_floating_bottom_pill(
 
                 if show_video_step_shuttle {
                     if paint_glass_micro_pill(ui, &glass_p, ">", false)
-                        .on_hover_text("Next frame (.)")
+                        .on_hover_text("Next frame (>)")
                         .clicked()
                     {
                         out.actions.push(Action::VideoStepFrames(1));
@@ -1636,12 +1736,22 @@ fn paint_floating_bottom_pill(
                 paint_vertical_hairline(ui, &glass_p, 14.0);
             }
 
-            // Surround Background micro-swatch (`Dark -> Black -> MidGrey -> White`).
+            // Surround Background 5-step neutral picker (`Black / Dark / MidGrey / LightGrey / White`).
             let next_bg = next_surround_bg(f.surround_bg);
             let bg_tip = format!("{}: {}", f.tr.t("viewer-bg"), surround_bg_label(f, f.surround_bg));
-            if paint_surround_bg_button(ui, &glass_p, f.surround_bg, &bg_tip).clicked() {
+            let bg_btn = paint_surround_bg_button(ui, &glass_p, f.surround_bg, &bg_tip);
+            if bg_btn.clicked() {
                 out.actions.push(Action::SetSurroundBg(next_bg));
             }
+            bg_btn.context_menu(|ui| {
+                for choice in SurroundBg::ALL {
+                    let lbl = surround_bg_label(f, choice);
+                    if ui.selectable_label(f.surround_bg == choice, lbl).clicked() {
+                        out.actions.push(Action::SetSurroundBg(choice));
+                        ui.close();
+                    }
+                }
+            });
 
             // Filmstrip Pin toggle (shows active when `st.filmstrip_pinned`).
             if show_filmstrip_pin {
@@ -1792,18 +1902,6 @@ fn next_shuttle_forward(cur: f32) -> f32 {
         4.0
     } else {
         8.0
-    }
-}
-
-fn next_shuttle_reverse(cur: f32) -> f32 {
-    if cur >= 0.0 {
-        -1.0
-    } else if cur > -2.0 {
-        -2.0
-    } else if cur > -4.0 {
-        -4.0
-    } else {
-        -8.0
     }
 }
 
@@ -2120,33 +2218,42 @@ fn handle_photo_gestures(
     }
 
     if resp.hovered() || ui.rect_contains_pointer(photo) {
-        let (zoom_delta, raw_scroll, smooth_scroll, cmd_held, alt_held, pointer) = ui.ctx().input(|i| {
-            let mut raw_wheel = Vec2::ZERO;
-            let mut wheel_cmd = false;
-            let mut wheel_alt = false;
-            for ev in &i.raw.events {
-                if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = ev {
-                    let scale = match unit {
-                        egui::MouseWheelUnit::Point => 1.0,
-                        egui::MouseWheelUnit::Line => 24.0,
-                        egui::MouseWheelUnit::Page => 200.0,
-                    };
-                    raw_wheel += *delta * scale;
-                    wheel_cmd |= modifiers.command || modifiers.mac_cmd;
-                    wheel_alt |= modifiers.alt;
+        let (zoom_delta, raw_scroll, smooth_scroll, wheel_is_trackpad, cmd_held, alt_held, pointer, now_s) =
+            ui.ctx().input(|i| {
+                let mut raw_wheel = Vec2::ZERO;
+                let mut wheel_cmd = false;
+                let mut wheel_alt = false;
+                let mut trackpad = false;
+                for ev in &i.raw.events {
+                    if let egui::Event::MouseWheel { unit, delta, source, modifiers, .. } = ev {
+                        let scale = match unit {
+                            egui::MouseWheelUnit::Point => 1.0,
+                            egui::MouseWheelUnit::Line => 24.0,
+                            egui::MouseWheelUnit::Page => 200.0,
+                        };
+                        raw_wheel += *delta * scale;
+                        wheel_cmd |= modifiers.command || modifiers.mac_cmd;
+                        wheel_alt |= modifiers.alt;
+                        trackpad |= matches!(
+                            source,
+                            egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum
+                        );
+                    }
                 }
-            }
-            (
-                i.zoom_delta(),
-                raw_wheel,
-                i.smooth_scroll_delta,
-                i.modifiers.command || i.modifiers.mac_cmd || wheel_cmd,
-                i.modifiers.alt || wheel_alt,
-                i.pointer.hover_pos(),
-            )
-        });
+                (
+                    i.zoom_delta(),
+                    raw_wheel,
+                    i.smooth_scroll_delta,
+                    trackpad,
+                    i.modifiers.command || i.modifiers.mac_cmd || wheel_cmd,
+                    i.modifiers.alt || wheel_alt,
+                    i.pointer.hover_pos(),
+                    i.time,
+                )
+            });
         let scroll = if raw_scroll != Vec2::ZERO { raw_scroll } else { smooth_scroll };
         let anchor = pointer.map(to_local).unwrap_or([photo.width() * 0.5, photo.height() * 0.5]);
+        let is_precise = st.extra.scroll_event_is_precise || wheel_is_trackpad;
 
         if (zoom_delta - 1.0).abs() > 0.001 {
             out.actions.push(Action::ViewerZoom { factor: zoom_delta, pos: anchor });
@@ -2159,13 +2266,30 @@ fn handle_photo_gestures(
                 if scroll.x.abs() > 0.1 || scroll.y.abs() > 0.1 {
                     out.actions.push(Action::ViewerPan { delta: [scroll.x, scroll.y] });
                 }
-            } else if f.video_playing.is_none() && scroll.y.abs() >= 12.0 && scroll.x.abs() < 2.0 {
-                // At Fit on a still photo: discrete vertical mouse-wheel detents step prev/next photo.
-                if scroll.y > 0.0 {
-                    out.actions.push(cmd(catalog::SELECT_PREVIOUS));
-                } else {
-                    out.actions.push(cmd(catalog::SELECT_NEXT));
+            } else if f.video_playing.is_none() && !is_precise && scroll.y.abs() > 0.1 && scroll.x.abs() < 2.0 {
+                // At Fit on a still photo: ONLY discrete mouse-wheel detents step prev/next photo
+                // (`scroll_event_is_precise` / trackpad inertia NEVER blasts through photos).
+                const WHEEL_DETENT: f32 = 24.0;
+                const WHEEL_IDLE_RESET_SECS: f64 = 0.25;
+                let accum_id = resp.id.with("wheel-step-accum");
+                let (last_t, mut travel) = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(f64, f32)>(accum_id))
+                    .unwrap_or((0.0, 0.0));
+                if (now_s - last_t) > WHEEL_IDLE_RESET_SECS
+                    || (travel != 0.0 && travel.signum() != scroll.y.signum())
+                {
+                    travel = 0.0;
                 }
+                travel += scroll.y;
+                if travel >= WHEEL_DETENT {
+                    out.actions.push(cmd(catalog::SELECT_PREVIOUS));
+                    travel = 0.0;
+                } else if travel <= -WHEEL_DETENT {
+                    out.actions.push(cmd(catalog::SELECT_NEXT));
+                    travel = 0.0;
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(accum_id, (now_s, travel)));
             }
         }
     }
@@ -2492,14 +2616,27 @@ fn paint_compare_glass_badge(
 
 // ---- Viewer Keyboard Shortcuts ----------------------------------------------
 
+fn swallow_viewer_tab(ui: &Ui, st: &WindowUi) {
+    if !st.rendering_pane_focused || st.has_open_modal() || ui.ctx().text_edit_focused() {
+        return;
+    }
+    let swallowed = ui.ctx().input_mut(|input| {
+        let m = input.modifiers;
+        if m.command || m.ctrl || m.alt {
+            return false;
+        }
+        input.consume_key(Modifiers::NONE, Key::Tab)
+    });
+    if swallowed {
+        ui.ctx().memory_mut(|mem| mem.move_focus(egui::FocusDirection::None));
+    }
+}
+
 fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
-    if ui.ctx().egui_wants_keyboard_input()
-        || st.export_sheet.open
-        || st.paste_sheet.open
-        || st.note_popover_open
-        || st.shortcuts_open
-        || st.settings_open
-        || st.about_open
+    if !st.rendering_pane_focused
+        || st.has_open_modal()
+        || egui::Popup::is_any_open(ui.ctx())
+        || ui.ctx().text_edit_focused()
     {
         return;
     }
@@ -2508,12 +2645,49 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
     let is_video = f.video_playing.is_some();
 
     ui.ctx().input_mut(|input| {
+        // `⌥↑` / `⌥↓` step backward / forward by capture day.
+        let alt_only = Modifiers { alt: true, ..Default::default() };
+        if input.consume_key(alt_only, Key::ArrowUp) {
+            out.actions.push(Action::NavigateDay(-1));
+        }
+        if input.consume_key(alt_only, Key::ArrowDown) {
+            out.actions.push(Action::NavigateDay(1));
+        }
+
+        // `⌘1`–`⌘9` switch tabs in focused pane (`⌘9` selects last tab).
+        let cmd_only = Modifiers { command: true, ..Default::default() };
+        for (key, idx) in [
+            (Key::Num1, 0usize),
+            (Key::Num2, 1),
+            (Key::Num3, 2),
+            (Key::Num4, 3),
+            (Key::Num5, 4),
+            (Key::Num6, 5),
+            (Key::Num7, 6),
+            (Key::Num8, 7),
+            (Key::Num9, usize::MAX),
+        ] {
+            if input.consume_key(cmd_only, key) {
+                out.actions.push(Action::SelectTabByIndex(idx));
+            }
+        }
+
+        // `⌘←` / `⌘→` on video skip ±5s (leaving `⌥⌘←/→` pane navigation untouched).
+        if is_video {
+            if input.consume_key(cmd_only, Key::ArrowLeft) {
+                out.actions.push(Action::VideoStepSecs(-5.0));
+            }
+            if input.consume_key(cmd_only, Key::ArrowRight) {
+                out.actions.push(Action::VideoStepSecs(5.0));
+            }
+        }
+
         let m = input.modifiers;
         if m.command || m.ctrl || m.alt {
             return;
         }
 
-        // Esc -> exit active canvas tool first, else exit Focus Mode, else close viewer.
+        // Esc fallback -> exit active canvas tool first, else exit Focus Mode, else close viewer.
         if input.consume_key(Modifiers::NONE, Key::Escape) {
             if st.overlay_tool != OverlayTool::None {
                 let was_crop = st.overlay_tool == OverlayTool::Crop;
@@ -2527,16 +2701,6 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
             } else {
                 out.actions.push(Action::ViewerClose);
             }
-        }
-
-        // Diagnostics shortcuts: `P` Focus Peaking, `W` Clipping Warnings.
-        if input.consume_key(Modifiers::NONE, Key::P) {
-            st.diagnostics.focus_peaking = !st.diagnostics.focus_peaking;
-            out.actions.push(Action::SetDiagnostics(st.diagnostics));
-        }
-        if input.consume_key(Modifiers::NONE, Key::W) {
-            st.diagnostics.clipping_warnings = !st.diagnostics.clipping_warnings;
-            out.actions.push(Action::SetDiagnostics(st.diagnostics));
         }
 
         // Space -> toggle play/pause for video, or next photo for stills.
@@ -2565,12 +2729,9 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
             out.actions.push(Action::SetRating(0));
         }
 
-        // Up arrow -> raise rating; Down arrow -> cycle LOG profile on video.
+        // Up arrow -> raise rating. (`Down` on video/still is handled canonically by `shortcuts.rs`.)
         if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
             out.actions.push(Action::RaiseRating);
-        }
-        if is_video && input.consume_key(Modifiers::NONE, Key::ArrowDown) {
-            out.actions.push(Action::CycleLogProfile);
         }
 
         // 6..=9 -> color labels (red, orange, yellow, green).
@@ -2595,69 +2756,55 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
             out.actions.push(Action::ToggleReject);
         }
 
-        // Backspace -> toggle bin.
-        if input.consume_key(Modifiers::NONE, Key::Backspace) {
+        // Backspace / Delete -> toggle bin.
+        if input.consume_key(Modifiers::NONE, Key::Backspace) || input.consume_key(Modifiers::NONE, Key::Delete) {
             out.actions.push(Action::ToggleBin);
         }
 
-        // Video J/K/L shuttle (`-8×..+8×`) & `,`/`.` single-frame step; M mute on video / Red Mask on stills.
+        // Video: `M` toggles mute, bare `,`/`.` skip ±5s (`<`/`>` single-frame step & J/K/L live in `shortcuts.rs`).
         if is_video {
-            if input.consume_key(Modifiers::NONE, Key::J) {
-                let next = next_shuttle_reverse(st.extra.video_shuttle_rate);
-                st.extra.video_shuttle_rate = next;
-                out.actions.push(Action::VideoShuttle(next));
-            }
-            if input.consume_key(Modifiers::NONE, Key::K) {
-                st.extra.video_shuttle_rate = 0.0;
-                out.actions.push(Action::VideoShuttle(0.0));
-                out.actions.push(Action::VideoTogglePlay);
-            }
-            if input.consume_key(Modifiers::NONE, Key::L) {
-                let next = next_shuttle_forward(st.extra.video_shuttle_rate);
-                st.extra.video_shuttle_rate = next;
-                out.actions.push(Action::VideoShuttle(next));
-            }
             if input.consume_key(Modifiers::NONE, Key::M) {
                 out.actions.push(Action::VideoToggleMute);
             }
-            if input.consume_key(Modifiers::SHIFT, Key::Comma) {
-                out.actions.push(Action::VideoStepSecs(-5.0));
-            } else if input.consume_key(Modifiers::NONE, Key::Comma) {
-                out.actions.push(Action::VideoStepFrames(-1));
-            }
-            if input.consume_key(Modifiers::SHIFT, Key::Period) {
-                out.actions.push(Action::VideoStepSecs(5.0));
-            } else if input.consume_key(Modifiers::NONE, Key::Period) {
-                out.actions.push(Action::VideoStepFrames(1));
-            }
-        } else {
-            if input.consume_key(Modifiers::NONE, Key::M) {
-                st.show_mask_overlay = !st.show_mask_overlay;
-            }
-            // `,` / `.` step previous / next photo in stills.
             if input.consume_key(Modifiers::NONE, Key::Comma) {
-                out.actions.push(cmd(catalog::SELECT_PREVIOUS));
+                out.actions.push(Action::VideoStepSecs(-5.0));
             }
             if input.consume_key(Modifiers::NONE, Key::Period) {
-                out.actions.push(cmd(catalog::SELECT_NEXT));
+                out.actions.push(Action::VideoStepSecs(5.0));
             }
         }
 
-        // Shift+\ -> toggle Split(0.5); bare \ -> toggle Before / Off.
+        // `Shift+\` -> toggle Split(0.5); bare `\` lives in `shortcuts.rs`.
         if input.consume_key(Modifiers::SHIFT, Key::Backslash) {
             let next = match f.compare {
                 CompareChoice::Split(_) => CompareChoice::Off,
                 _ => CompareChoice::Split(0.5),
             };
             out.actions.push(Action::SetCompare(next));
-        } else if input.consume_key(Modifiers::NONE, Key::Backslash) {
-            let next = match f.compare {
-                CompareChoice::Off => CompareChoice::Before,
-                CompareChoice::Before | CompareChoice::Split(_) | CompareChoice::SideBySide => CompareChoice::Off,
-            };
-            out.actions.push(Action::SetCompare(next));
         }
     });
+}
+
+fn paint_filmstrip_drag_badge(ctx: &egui::Context, p: &Palette, ptr: Pos2, count: usize) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("filmstrip-drag-cursor-badge"),
+    ));
+    let label = if count == 1 { "1 item".to_owned() } else { format!("{count} items") };
+    let galley = painter.layout_no_wrap(label, FontId::new(11.0, semibold()), p.on_accent);
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(ptr.x + 14.0, ptr.y + 10.0),
+        Vec2::new(galley.size().x + 14.0, 20.0),
+    );
+    painter.rect_filled(badge_rect, CornerRadius::same(10), p.accent);
+    painter.galley(
+        Pos2::new(
+            badge_rect.center().x - galley.size().x * 0.5,
+            badge_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        p.on_accent,
+    );
 }
 
 // ============================================================================
@@ -3754,9 +3901,10 @@ mod tests {
             "zoomed two-finger scroll should pan, got {:?}",
             out_pan.actions
         );
-        // Calm Still Canvas & Two-Home Rule: on a still photo with `st.inspector = true` and `compare = Off`,
-        // only Back pill + StatusStrip emit glass primitives (no redundant bottom pill, no duplicate top-right inspector buttons).
-        assert_eq!(out_pan.glass_primitives.len(), 2);
+        // Still-photo Viewer HUD & Two-Home Rule: on a still photo with `st.inspector = true`
+        // and `compare = Off`, Back pill + StatusStrip + floating bottom pill emit 3 glass primitives
+        // (no duplicate top-right inspector buttons).
+        assert_eq!(out_pan.glass_primitives.len(), 3);
 
         // Cmd+scroll zooms even when zoomed in.
         let mut raw_cmd_zoom = egui::RawInput {
@@ -3970,5 +4118,430 @@ mod tests {
             "split wipe within ±0.015 of center should snap to 0.5, got {:?}",
             out2.actions
         );
+    }
+
+    #[test]
+    fn trackpad_precise_scroll_ignored_at_fit_and_discrete_wheel_accumulates_detent() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::default();
+        let filter = GridFilter::default();
+        let items = vec![sample_item(1, "DSCF0001.RAF"), sample_item(2, "DSCF0002.RAF")];
+        let thumbs = HashMap::new();
+        let tabs = [TabHeader { id: 1, title: "All Media".into(), kind: TabKind::Viewer, active: true, filtered: false }];
+        let mut f = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &items, &thumbs);
+        f.video_playing = None;
+        f.viewer_zoom_pct = None;
+        f.compare = CompareChoice::Off;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // 1. Trackpad / precise scroll at Fit NEVER triggers SELECT_NEXT / SELECT_PREVIOUS.
+        let ctx = egui::Context::default();
+        let mut st_precise = WindowUi::default();
+        st_precise.extra.scroll_event_is_precise = true;
+        let mut raw_t = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.1),
+            ..Default::default()
+        };
+        raw_t.events.push(egui::Event::PointerMoved(Pos2::new(640.0, 400.0)));
+        raw_t.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -80.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_t = Output::default();
+        let mut full_t = ctx.run_ui(raw_t, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st_precise, &f, &mut out_t);
+            });
+        });
+        full_t.textures_delta.clear();
+        assert!(
+            !out_t.actions.contains(&Action::Command(catalog::SELECT_NEXT, Vec::new()))
+                && !out_t.actions.contains(&Action::Command(catalog::SELECT_PREVIOUS, Vec::new())),
+            "precise trackpad scroll at Fit must not change photos: {:?}",
+            out_t.actions
+        );
+
+        // 2. Discrete wheel (`scroll_event_is_precise = false`, `MouseWheelSource::Wheel`) accumulates to 24.0 detent.
+        let mut st_disc = WindowUi::default();
+        st_disc.extra.scroll_event_is_precise = false;
+        let mut raw_1 = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.2),
+            ..Default::default()
+        };
+        raw_1.events.push(egui::Event::PointerMoved(Pos2::new(640.0, 400.0)));
+        raw_1.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -14.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_1 = Output::default();
+        let mut full_1 = ctx.run_ui(raw_1, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st_disc, &f, &mut out_1);
+            });
+        });
+        full_1.textures_delta.clear();
+        assert!(
+            !out_1.actions.contains(&Action::Command(catalog::SELECT_NEXT, Vec::new())),
+            "sub-detent -14 pt discrete wheel should accumulate first"
+        );
+
+        let mut raw_2 = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.25),
+            ..Default::default()
+        };
+        raw_2.events.push(egui::Event::PointerMoved(Pos2::new(640.0, 400.0)));
+        raw_2.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -14.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_2 = Output::default();
+        let mut full_2 = ctx.run_ui(raw_2, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st_disc, &f, &mut out_2);
+            });
+        });
+        full_2.textures_delta.clear();
+        assert_eq!(
+            out_2
+                .actions
+                .iter()
+                .filter(|a| **a == Action::Command(catalog::SELECT_NEXT, Vec::new()))
+                .count(),
+            1,
+            "accumulated 28 pt discrete wheel should emit exactly 1 SELECT_NEXT"
+        );
+    }
+
+    #[test]
+    fn viewer_shortcuts_swallow_tab_support_delete_video_skip_day_nav_and_tabs() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::default();
+        let filter = GridFilter::default();
+        let items = vec![sample_item(1, "CLIP_0001.MOV")];
+        let thumbs = HashMap::new();
+        let tabs = [TabHeader { id: 1, title: "All Media".into(), kind: TabKind::Viewer, active: true, filtered: false }];
+        let f = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &items, &thumbs);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // 1. Unfocused viewer pane suppresses all shortcuts.
+        let ctx = egui::Context::default();
+        let mut st_unfocused = WindowUi {
+            rendering_pane_focused: false,
+            ..WindowUi::default()
+        };
+        let mut raw_u = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_u.events.push(egui::Event::Key {
+            key: Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_u = Output::default();
+        let mut full_u = ctx.run_ui(raw_u, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st_unfocused, &f, &mut out_u);
+            });
+        });
+        full_u.textures_delta.clear();
+        assert!(out_u.actions.is_empty());
+
+        // 2. Focused video viewer: bare `,`/`.` and `⌘←`/`⌘→` emit ±5s VideoStepSecs,
+        //    `Delete` emits ToggleBin, `⌥↑/↓` emits NavigateDay, `⌘2` emits SelectTabByIndex(1),
+        //    and `Tab` is swallowed cleanly.
+        let mut st = WindowUi {
+            rendering_pane_focused: true,
+            ..WindowUi::default()
+        };
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        for (key, modifiers) in [
+            (Key::Comma, Modifiers::NONE),
+            (Key::Period, Modifiers::NONE),
+            (Key::ArrowLeft, Modifiers { command: true, ..Modifiers::NONE }),
+            (Key::ArrowRight, Modifiers { command: true, ..Modifiers::NONE }),
+            (Key::Delete, Modifiers::NONE),
+            (Key::ArrowUp, Modifiers { alt: true, ..Modifiers::NONE }),
+            (Key::ArrowDown, Modifiers { alt: true, ..Modifiers::NONE }),
+            (Key::Num2, Modifiers { command: true, ..Modifiers::NONE }),
+            (Key::Tab, Modifiers::NONE),
+        ] {
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+        }
+        let mut out = Output::default();
+        let mut tab_still_unconsumed = true;
+        let mut full = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut out);
+                tab_still_unconsumed = ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
+            });
+        });
+        full.textures_delta.clear();
+
+        assert!(!tab_still_unconsumed, "Viewer must swallow Key::Tab so focus cycling does not steal keys");
+        assert_eq!(
+            out.actions.iter().filter(|a| **a == Action::VideoStepSecs(-5.0)).count(),
+            2
+        );
+        assert_eq!(
+            out.actions.iter().filter(|a| **a == Action::VideoStepSecs(5.0)).count(),
+            2
+        );
+        assert!(out.actions.contains(&Action::ToggleBin));
+        assert!(out.actions.contains(&Action::NavigateDay(-1)));
+        assert!(out.actions.contains(&Action::NavigateDay(1)));
+        assert!(out.actions.contains(&Action::SelectTabByIndex(1)));
+    }
+
+    #[test]
+    fn filmstrip_card_drag_populates_keys_and_tab_strip_never_hijacks_tab_drag() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::default();
+        let filter = GridFilter::default();
+        let items = vec![sample_item(42, "DSCF0042.RAF"), sample_item(43, "DSCF0043.RAF")];
+        let thumbs = HashMap::new();
+        let tabs = [
+            TabHeader { id: 1, title: "All Media".into(), kind: TabKind::Grid, active: false, filtered: false },
+            TabHeader { id: 2, title: "DSCF0042.RAF".into(), kind: TabKind::Viewer, active: true, filtered: false },
+        ];
+        let mut f = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &items, &thumbs);
+        f.video_playing = None;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // 1. Dragging a filmstrip card > 6 pt populates `st.filmstrip_drag_keys` with `item.key`.
+        let ctx = egui::Context::default();
+        let mut st = WindowUi {
+            filmstrip_pinned: true,
+            filmstrip_edge: FilmstripEdge::Left,
+            filmstrip_left_width: 120.0,
+            ..WindowUi::default()
+        };
+        let card_center = Pos2::new(60.0, 48.0);
+        let drag_to = Pos2::new(180.0, 120.0);
+        // Warm-up layout pass
+        let mut dw = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                let mut o = Output::default();
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut o);
+                });
+            },
+        );
+        dw.textures_delta.clear();
+
+        let mut d0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(card_center),
+                    egui::Event::PointerButton {
+                        pos: card_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let mut o = Output::default();
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut o);
+                });
+            },
+        );
+        d0.textures_delta.clear();
+
+        let mut d1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(drag_to)],
+                ..Default::default()
+            },
+            |ui| {
+                let mut o = Output::default();
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut o);
+                });
+            },
+        );
+        d1.textures_delta.clear();
+        assert_eq!(st.filmstrip_drag_keys, vec![42]);
+
+        // 2. Dragging across a tab pill in `workspace_tab_strip` must NEVER trigger `StartWindowDrag`.
+        let ctx_tab = egui::Context::default();
+        let tab_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, TAB_STRIP_HEIGHT));
+        let st_tab = WindowUi { sidebar: true, ..WindowUi::default() };
+        let tab_pt = Pos2::new(60.0, 14.0);
+        let tab_drag = Pos2::new(90.0, 14.0);
+        let mut out_tab = Output::default();
+        for events in [
+            vec![],
+            vec![
+                egui::Event::PointerMoved(tab_pt),
+                egui::Event::PointerButton {
+                    pos: tab_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(tab_drag)],
+        ] {
+            let mut full = ctx_tab.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ui| {
+                    workspace_tab_strip(ui, tab_rect, &st_tab, &f, &mut out_tab);
+                },
+            );
+            full.textures_delta.clear();
+        }
+        assert!(
+            !out_tab.actions.contains(&Action::StartWindowDrag),
+            "dragging a tab pill must never hijack into StartWindowDrag: {:?}",
+            out_tab.actions
+        );
+
+        // 3. Filmstrip card context menu emits `OpenItemInNewTab(item.key)` and `OpenItemInSplit(item.key)`.
+        let mut st_ctx = WindowUi {
+            filmstrip_pinned: true,
+            filmstrip_edge: FilmstripEdge::Left,
+            filmstrip_left_width: 120.0,
+            ..WindowUi::default()
+        };
+        let ctx_menu = egui::Context::default();
+        let mut out_menu = Output::default();
+        for (t, events) in [
+            (0.0, vec![]),
+            (
+                0.05,
+                vec![
+                    egui::Event::PointerMoved(card_center),
+                    egui::Event::PointerButton {
+                        pos: card_center,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            ),
+            (
+                0.08,
+                vec![egui::Event::PointerButton {
+                    pos: card_center,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            ),
+        ] {
+            let mut full_cm = ctx_menu.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut o = Output::default();
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        let _ = viewer_area(ui, ui.max_rect(), &mut st_ctx, &f, &mut o);
+                    });
+                },
+            );
+            full_cm.textures_delta.clear();
+        }
+        // Render one frame to capture context menu shapes & locate "Open in New Tab".
+        let mut full_open = ctx_menu.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.10),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st_ctx, &f, &mut out_menu);
+                });
+            },
+        );
+        full_open.textures_delta.clear();
+        let mut menu_btn_pos = None;
+        fn find_text_center(shape: &Shape, needle: &str, out: &mut Option<Pos2>) {
+            match shape {
+                Shape::Vec(v) => v.iter().for_each(|s| find_text_center(s, needle, out)),
+                Shape::Text(ts) if ts.galley.text() == needle => {
+                    *out = Some(Pos2::new(ts.pos.x + ts.galley.size().x * 0.5, ts.pos.y + ts.galley.size().y * 0.5));
+                }
+                _ => {}
+            }
+        }
+        let target_label = tr.t("sidebar-open-new-tab");
+        for cs in &full_open.shapes {
+            find_text_center(&cs.shape, &target_label, &mut menu_btn_pos);
+        }
+        if let Some(btn_pos) = menu_btn_pos {
+            let mut click_out = Output::default();
+            for (t, pressed) in [(0.12, true), (0.14, false)] {
+                let mut f_click = ctx_menu.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        events: vec![
+                            egui::Event::PointerMoved(btn_pos),
+                            egui::Event::PointerButton {
+                                pos: btn_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::no_frame().show(ui, |ui| {
+                            let _ = viewer_area(ui, ui.max_rect(), &mut st_ctx, &f, &mut click_out);
+                        });
+                    },
+                );
+                f_click.textures_delta.clear();
+            }
+            assert!(
+                click_out.actions.contains(&Action::OpenItemInNewTab(42)),
+                "filmstrip context menu should emit OpenItemInNewTab(42), got {:?}",
+                click_out.actions
+            );
+        } else {
+            panic!("expected filmstrip context menu item {target_label:?}");
+        }
     }
 }

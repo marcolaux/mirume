@@ -9,18 +9,18 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
 use mirume_ui::theme::{SystemFonts, SystemLook};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, ProtocolObject, Sel};
+use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, Message, define_class, ffi, msg_send, sel};
 use objc2_app_kit::{
     NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSColor, NSColorSpace,
-    NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSPasteboard,
+    NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEventType, NSPasteboard,
     NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
-    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
-    NSWindowButton, NSWindowOrderingMode, NSWorkspace,
+    NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowButton, NSWindowOrderingMode, NSWorkspace,
 };
 use objc2_avf_audio::AVAudioPlayer;
 use objc2_foundation::{
@@ -108,6 +108,41 @@ pub fn window_mouse_position_pts(window: &Window) -> Option<[f32; 2]> {
     Some([pt.x as f32, y as f32])
 }
 
+/// Converts a window-local top-left logical point `[x, y]` (as reported by
+/// egui / winit) into global screen top-left logical coordinates `(x, y)`
+/// suitable for `winit::dpi::LogicalPosition` (accounting for macOS primary
+/// display height flipping `y_top = primary_h - screen_y`).
+#[allow(dead_code)] // Wired by Wave 2 (torn-off tab / external drag placement).
+pub fn screen_position_for_window_point(window: &Window, local_pt_top_left: [f32; 2]) -> Option<(i32, i32)> {
+    if !local_pt_top_left[0].is_finite() || !local_pt_top_left[1].is_finite() {
+        return None;
+    }
+    let (mtm, view, w) = (mtm()?, ns_view(window)?, ns_window(window)?);
+    let bounds = view.bounds();
+    let local_y = if view.isFlipped() {
+        f64::from(local_pt_top_left[1])
+    } else {
+        bounds.size.height - f64::from(local_pt_top_left[1])
+    };
+    let pt_in_view = NSPoint::new(f64::from(local_pt_top_left[0]), local_y);
+    let pt_in_window = view.convertPoint_toView(pt_in_view, None);
+    let screen_pt = w.convertPointToScreen(pt_in_window);
+    // `NSScreen.screens[0]` is always the primary display whose bottom-left
+    // defines Cocoa's global screen coordinate origin (matching winit's flip).
+    let primary_h = NSScreen::screens(mtm)
+        .firstObject()
+        .or_else(|| w.screen())
+        .or_else(|| NSScreen::mainScreen(mtm))?
+        .frame()
+        .size
+        .height;
+    let y_top = primary_h - screen_pt.y;
+    if !screen_pt.x.is_finite() || !y_top.is_finite() {
+        return None;
+    }
+    Some((screen_pt.x.round() as i32, y_top.round() as i32))
+}
+
 define_class!(
     // A drag source that offers Copy only, so a drop on Finder copies the
     // file and never moves it (invariant 1), and the Trash refuses it.
@@ -183,14 +218,98 @@ pub fn probe_hit_test(window: &Window) {
     eprintln!("content layout height {h}, frame height {}", full.height);
 }
 
+static PATCH_WINIT_VIEW: Once = Once::new();
+
+unsafe extern "C-unwind" fn winit_view_mouse_down_can_move_window(_this: *mut AnyObject, _cmd: Sel) -> Bool {
+    Bool::NO
+}
+
+unsafe extern "C-unwind" fn winit_view_opaque_rect_in_titlebar(this: *mut AnyObject, _cmd: Sel) -> NSRect {
+    if this.is_null() {
+        return NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+    }
+    // SAFETY: `this` is a valid `WinitView` (`NSView` subclass) receiver on the main thread.
+    let view: &NSView = unsafe { &*this.cast::<NSView>() };
+    view.bounds()
+}
+
+fn install_no_titlebar_drag_methods(cls: &AnyClass) {
+    if std::ptr::eq(cls, NSView::class()) {
+        return;
+    }
+    let cls_ptr = (cls as *const AnyClass).cast_mut();
+
+    // 1. Override `-[WinitView mouseDownCanMoveWindow]` -> `NO` (winit leaves it
+    //    inherited from `NSView`, which returns `![self isOpaque]` = `YES`).
+    let can_move_sel = sel!(mouseDownCanMoveWindow);
+    let fallback_bool_types = if cfg!(target_arch = "aarch64") { c"B@:" } else { c"c@:" };
+    let can_move_types = cls
+        .instance_method(can_move_sel)
+        .map(|m| unsafe { ffi::method_getTypeEncoding(m) })
+        .filter(|p| !p.is_null())
+        .unwrap_or(fallback_bool_types.as_ptr());
+    // SAFETY: `winit_view_mouse_down_can_move_window` matches ObjC `-(BOOL)mouseDownCanMoveWindow`
+    // (`Bool` matches Apple's `BOOL` ABI on both aarch64 and x86_64), and `cls_ptr` is `WinitView`
+    // (never `NSView`).
+    unsafe {
+        let imp = std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool, Imp>(
+            winit_view_mouse_down_can_move_window,
+        );
+        ffi::class_replaceMethod(cls_ptr, can_move_sel, imp, can_move_types);
+    }
+
+    // 2. For `FullSizeContentView` windows without an `NSToolbar`, AppKit's
+    //    `NSThemeFrame._opaqueFullSizeContentViewRegionWithClipRect:` queries
+    //    `-[NSView _opaqueRectForWindowMoveWhenInTitlebar]` (not `mouseDownCanMoveWindow`)
+    //    to build WindowServer's drag region (`_lastDragRegionData`) and double-click zoom
+    //    hit-testing across the top ~28-32 pt titlebar band. Plain `NSView` returns
+    //    `NSZeroRect` whereas `NSControl` returns `self.bounds`. Returning `self.bounds`
+    //    on `WinitView` stops WindowServer from hijacking drags on sliders, tabs, and
+    //    header buttons; empty-titlebar dragging and double-click zoom remain handled
+    //    explicitly by egui via `Action::StartWindowDrag` (`drag_window()`) and
+    //    `Action::ZoomWindow` (`mac::zoom()`).
+    let opaque_sel = sel!(_opaqueRectForWindowMoveWhenInTitlebar);
+    if cls.verify_sel::<(), NSRect>(opaque_sel).is_ok()
+        && let Some(m) = cls.instance_method(opaque_sel)
+    {
+        // SAFETY: `verify_sel::<(), NSRect>` confirmed `() -> NSRect`; `m` is a valid
+        // ObjC method on `NSView`/`WinitView`; `cls_ptr` is `WinitView` (never `NSView`).
+        unsafe {
+            let enc = ffi::method_getTypeEncoding(m);
+            let types = if enc.is_null() { c"{CGRect={CGPoint=dd}{CGSize=dd}}@:".as_ptr() } else { enc };
+            let imp = std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> NSRect, Imp>(
+                winit_view_opaque_rect_in_titlebar,
+            );
+            ffi::class_replaceMethod(cls_ptr, opaque_sel, imp, types);
+        }
+    }
+}
+
 /// Configures the borderless full-size titlebar to match Swift's
 /// `LibraryWindowController`: no 52 pt `NSToolbar`, so traffic lights sit
 /// cleanly centered in the 34 pt top sidebar band (`centerY ≈ 14.5 pt`) and
 /// grid headers / viewer panes run edge-to-edge to the top of the window.
+///
+/// Also disables AppKit / WindowServer passive titlebar drag hijacking across
+/// the top band so egui sliders, tab pills, and header controls receive drags
+/// directly while empty-titlebar dragging still works via `drag_window()`.
 pub fn install_unified_toolbar(window: &Window) {
-    let Some(w) = ns_window(window) else { return };
+    let (Some(w), Some(view)) = (ns_window(window), ns_view(window)) else { return };
     w.setToolbar(None);
     w.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None);
+    w.setMovableByWindowBackground(false);
+
+    let cls = view.class();
+    if !std::ptr::eq(cls, NSView::class()) {
+        PATCH_WINIT_VIEW.call_once(|| install_no_titlebar_drag_methods(cls));
+    }
+    // `install_unified_toolbar` runs after `window.set_visible(true)`, so AppKit has
+    // already cached WindowServer's drag region for the first window. Toggling `movable`
+    // invalidates drag margins so AppKit recomputes them with the patched view class.
+    if w.isMovable() {
+        w.setMovable(false);
+        w.setMovable(true);
+    }
 }
 
 /// Where the window buttons end, in points from the left edge, plus a gap;
@@ -390,6 +509,19 @@ pub fn current_event_pressure() -> f32 {
     };
     let p = event.pressure();
     if p.is_finite() && p > 0.001 { p.clamp(0.0, 1.0) } else { 1.0 }
+}
+
+/// Returns `true` when AppKit's current event is a continuous / precise scroll
+/// wheel event (`NSEventType::ScrollWheel` with `hasPreciseScrollingDeltas == true`,
+/// e.g. MacBook trackpad or Magic Mouse), and `false` for discrete mouse wheels
+/// or non-scroll events.
+#[allow(dead_code)] // Wired by Wave 2 (Viewer trackpad vs discrete mouse-wheel scrolling).
+pub fn current_scroll_event_is_precise() -> bool {
+    let Some(mtm) = mtm() else { return false };
+    let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
+        return false;
+    };
+    event.r#type() == NSEventType::ScrollWheel && event.hasPreciseScrollingDeltas()
 }
 
 // ---- Rich NSPasteboard (File URLs & Text) ----------------------------------------
@@ -639,6 +771,8 @@ pub fn install_open_files_handler(callback: impl Fn(Vec<PathBuf>) + Send + 'stat
 
 #[cfg(test)]
 mod tests {
+    use objc2::runtime::ClassBuilder;
+
     use super::*;
 
     #[test]
@@ -650,5 +784,76 @@ mod tests {
             assert_eq!(&wav[8..12], b"WAVE");
             assert_eq!(&wav[36..40], b"data");
         }
+    }
+
+    #[test]
+    fn nsview_drag_selectors_match_expected_encodings() {
+        let view_cls = NSView::class();
+        assert!(view_cls.verify_sel::<(), Bool>(sel!(mouseDownCanMoveWindow)).is_ok());
+        assert!(view_cls.verify_sel::<(), NSRect>(sel!(_opaqueRectForWindowMoveWhenInTitlebar)).is_ok());
+    }
+
+    #[test]
+    fn patching_view_subclass_does_not_mutate_nsview() {
+        let orig_can_move_imp = NSView::class()
+            .instance_method(sel!(mouseDownCanMoveWindow))
+            .expect("NSView implements mouseDownCanMoveWindow")
+            .implementation();
+        let orig_opaque_imp = NSView::class()
+            .instance_method(sel!(_opaqueRectForWindowMoveWhenInTitlebar))
+            .expect("NSView implements _opaqueRectForWindowMoveWhenInTitlebar")
+            .implementation();
+
+        let test_cls = if let Some(existing) = AnyClass::get(c"MirumeTestNoTitlebarDragView") {
+            existing
+        } else {
+            let builder = ClassBuilder::new(c"MirumeTestNoTitlebarDragView", NSView::class())
+                .expect("create test NSView subclass");
+            builder.register()
+        };
+
+        install_no_titlebar_drag_methods(test_cls);
+
+        let sub_can_move_imp = test_cls
+            .instance_method(sel!(mouseDownCanMoveWindow))
+            .expect("subclass has mouseDownCanMoveWindow")
+            .implementation();
+        let sub_opaque_imp = test_cls
+            .instance_method(sel!(_opaqueRectForWindowMoveWhenInTitlebar))
+            .expect("subclass has _opaqueRectForWindowMoveWhenInTitlebar")
+            .implementation();
+
+        assert!(!std::ptr::fn_addr_eq(sub_can_move_imp, orig_can_move_imp));
+        assert!(!std::ptr::fn_addr_eq(sub_opaque_imp, orig_opaque_imp));
+        assert!(std::ptr::fn_addr_eq(
+            NSView::class()
+                .instance_method(sel!(mouseDownCanMoveWindow))
+                .expect("NSView still has mouseDownCanMoveWindow")
+                .implementation(),
+            orig_can_move_imp
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            NSView::class()
+                .instance_method(sel!(_opaqueRectForWindowMoveWhenInTitlebar))
+                .expect("NSView still has _opaqueRectForWindowMoveWhenInTitlebar")
+                .implementation(),
+            orig_opaque_imp
+        ));
+
+        // Verify the installed IMP returns `Bool::NO`.
+        // SAFETY: `sub_can_move_imp` is `winit_view_mouse_down_can_move_window`, which
+        // ignores its receiver and returns `Bool::NO`.
+        let can_move = unsafe {
+            let f = std::mem::transmute::<Imp, unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool>(
+                sub_can_move_imp,
+            );
+            f(std::ptr::null_mut(), sel!(mouseDownCanMoveWindow))
+        };
+        assert_eq!(can_move, Bool::NO);
+    }
+
+    #[test]
+    fn current_scroll_event_is_precise_false_without_event() {
+        assert!(!current_scroll_event_is_precise());
     }
 }

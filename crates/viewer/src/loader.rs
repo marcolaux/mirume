@@ -17,7 +17,7 @@ use std::time::Instant;
 use mirume_fsio::SourceFs;
 use mirume_media::{DecodedImage, DecoderScratch, PreviewPurpose, VIEWER_MAX_EDGE};
 
-use crate::model::ViewerItem;
+use crate::model::{RenditionKey, ViewerItem};
 
 /// Supplies an oriented RGBA8 preview for one [`ViewerItem`].
 pub trait PreviewProvider: Send + Sync {
@@ -60,6 +60,7 @@ impl PreviewProvider for MemoryPreviews {
 #[derive(Clone, Debug)]
 pub struct LoadedPreview {
     pub id: i64,
+    pub rendition: RenditionKey,
     pub image: Arc<DecodedImage>,
     pub decode_ms: f64,
 }
@@ -108,9 +109,9 @@ struct Entry {
 
 struct State {
     queue: VecDeque<ViewerItem>,
-    in_flight: HashSet<i64>,
-    failed: HashSet<i64>,
-    cache: HashMap<i64, Entry>,
+    in_flight: HashSet<RenditionKey>,
+    failed: HashSet<RenditionKey>,
+    cache: HashMap<RenditionKey, Entry>,
     cached_bytes: usize,
     clock: u64,
     decoded: u64,
@@ -176,12 +177,13 @@ impl PreviewLoader {
 
     /// Replaces the wanted list (ordered highest priority first: active item,
     /// then neighbours ahead, then neighbours behind). Items already cached,
-    /// in flight, or known to have failed are skipped.
+    /// in flight, or known to have failed for the same [`RenditionKey`] are skipped.
     pub fn set_wanted(&self, wanted: &[ViewerItem]) {
         let mut st = lock(&self.shared.state);
         st.queue.clear();
         for item in wanted {
-            if !st.cache.contains_key(&item.id) && !st.in_flight.contains(&item.id) && !st.failed.contains(&item.id) {
+            let key = item.rendition_key();
+            if !st.cache.contains_key(&key) && !st.in_flight.contains(&key) && !st.failed.contains(&key) {
                 st.queue.push_back(item.clone());
             }
         }
@@ -192,33 +194,58 @@ impl PreviewLoader {
         }
     }
 
-    /// Places `item` at the front of the decode queue if it is not already
-    /// cached, in flight, or known to have failed (used to recover immediately
+    /// Places `item` at the front of the decode queue if its [`RenditionKey`] is not
+    /// already cached, in flight, or known to have failed (used to recover immediately
     /// when `DevelopEngine` needs an active item whose RAM preview was evicted).
     pub fn request_priority(&self, item: ViewerItem) {
+        let key = item.rendition_key();
         let mut st = lock(&self.shared.state);
-        if st.cache.contains_key(&item.id) || st.in_flight.contains(&item.id) || st.failed.contains(&item.id) {
+        if st.cache.contains_key(&key) || st.in_flight.contains(&key) || st.failed.contains(&key) {
             return;
         }
-        st.queue.retain(|q| q.id != item.id);
+        st.queue.retain(|q| q.rendition_key() != key);
         st.queue.push_front(item);
         drop(st);
         self.shared.ready.notify_one();
     }
 
-    /// Returns a cached preview (and marks it most-recently used).
-    pub fn get(&self, id: i64) -> Option<LoadedPreview> {
+    /// Returns a cached preview for an exact [`RenditionKey`] (and marks it
+    /// most-recently used).
+    pub fn get_rendition(&self, key: RenditionKey) -> Option<LoadedPreview> {
         let mut st = lock(&self.shared.state);
         st.clock += 1;
         let now = st.clock;
-        st.cache.get_mut(&id).map(|e| {
+        st.cache.get_mut(&key).map(|e| {
             e.touch = now;
             e.preview.clone()
         })
     }
 
+    /// Returns the most recently used cached preview matching `id` (and marks it
+    /// most-recently used). Prefer [`Self::get_rendition`] when RAW/companion
+    /// JPEG renditions share the same `id`.
+    pub fn get(&self, id: i64) -> Option<LoadedPreview> {
+        let mut st = lock(&self.shared.state);
+        st.clock += 1;
+        let now = st.clock;
+        let best_key = st
+            .cache
+            .iter()
+            .filter(|(k, _)| k.id == id)
+            .max_by_key(|(_, e)| e.touch)
+            .map(|(&k, _)| k)?;
+        st.cache.get_mut(&best_key).map(|e| {
+            e.touch = now;
+            e.preview.clone()
+        })
+    }
+
+    pub fn is_failed_rendition(&self, key: RenditionKey) -> bool {
+        lock(&self.shared.state).failed.contains(&key)
+    }
+
     pub fn is_failed(&self, id: i64) -> bool {
-        lock(&self.shared.state).failed.contains(&id)
+        lock(&self.shared.state).failed.iter().any(|k| k.id == id)
     }
 
     pub fn clear_failed(&self) {
@@ -254,18 +281,19 @@ impl Drop for PreviewLoader {
 fn worker(shared: Arc<Shared>, provider: Arc<dyn PreviewProvider>) {
     let mut scratch = DecoderScratch::new();
     loop {
-        let item = {
+        let (item, rkey) = {
             let mut st = lock(&shared.state);
             loop {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
                 if let Some(next) = st.queue.pop_front() {
-                    if st.cache.contains_key(&next.id) || st.in_flight.contains(&next.id) || st.failed.contains(&next.id) {
+                    let key = next.rendition_key();
+                    if st.cache.contains_key(&key) || st.in_flight.contains(&key) || st.failed.contains(&key) {
                         continue;
                     }
-                    st.in_flight.insert(next.id);
-                    break next;
+                    st.in_flight.insert(key);
+                    break (next, key);
                 }
                 st = shared.ready.wait(st).unwrap_or_else(|e| e.into_inner());
             }
@@ -276,7 +304,7 @@ fn worker(shared: Arc<Shared>, provider: Arc<dyn PreviewProvider>) {
         let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let mut st = lock(&shared.state);
-        st.in_flight.remove(&item.id);
+        st.in_flight.remove(&rkey);
         match loaded {
             Some(img) => {
                 let bytes = img.rgba.len();
@@ -285,18 +313,18 @@ fn worker(shared: Arc<Shared>, provider: Arc<dyn PreviewProvider>) {
                 st.decoded += 1;
                 st.last_decode_ms = decode_ms;
                 let entry = Entry {
-                    preview: LoadedPreview { id: item.id, image: Arc::new(img), decode_ms },
+                    preview: LoadedPreview { id: item.id, rendition: rkey, image: Arc::new(img), decode_ms },
                     bytes,
                     touch,
                 };
-                if let Some(old) = st.cache.insert(item.id, entry) {
+                if let Some(old) = st.cache.insert(rkey, entry) {
                     st.cached_bytes = st.cached_bytes.saturating_sub(old.bytes);
                 }
                 st.cached_bytes += bytes;
-                evict_lru(&mut st, item.id, shared.max_cached, shared.max_bytes);
+                evict_lru(&mut st, rkey, shared.max_cached, shared.max_bytes);
             }
             None => {
-                st.failed.insert(item.id);
+                st.failed.insert(rkey);
                 st.failed_count += 1;
             }
         }
@@ -305,16 +333,16 @@ fn worker(shared: Arc<Shared>, provider: Arc<dyn PreviewProvider>) {
     }
 }
 
-fn evict_lru(st: &mut State, keep_id: i64, max_cached: usize, max_bytes: usize) {
+fn evict_lru(st: &mut State, keep_key: RenditionKey, max_cached: usize, max_bytes: usize) {
     while st.cache.len() > max_cached || (st.cache.len() > 1 && st.cached_bytes > max_bytes) {
         let victim = st
             .cache
             .iter()
-            .filter(|&(&id, _)| id != keep_id)
+            .filter(|&(&k, _)| k != keep_key)
             .min_by_key(|(_, e)| e.touch)
-            .map(|(&id, _)| id);
-        let Some(id) = victim else { break };
-        if let Some(old) = st.cache.remove(&id) {
+            .map(|(&k, _)| k);
+        let Some(k) = victim else { break };
+        if let Some(old) = st.cache.remove(&k) {
             st.cached_bytes = st.cached_bytes.saturating_sub(old.bytes);
         }
     }
@@ -406,5 +434,65 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(loader.get(0).is_some());
+    }
+
+    #[test]
+    fn loader_keeps_raw_and_companion_jpeg_with_same_id_separate() {
+        struct PathPreviewProvider;
+        impl PreviewProvider for PathPreviewProvider {
+            fn load(&self, item: &ViewerItem, _max_edge: u32, _scratch: &mut DecoderScratch) -> Option<DecodedImage> {
+                let tag = match item.kind {
+                    MediaKind::Raw => 10,
+                    MediaKind::Image => 220,
+                    _ => 99,
+                };
+                Some(DecodedImage { width: 8, height: 8, rgba: vec![tag; 8 * 8 * 4] })
+            }
+        }
+
+        let loader = PreviewLoader::new(
+            Arc::new(PathPreviewProvider),
+            LoaderOptions { threads: 1, max_cached: 4, ..Default::default() },
+        );
+        let raw_item = ViewerItem {
+            id: 77,
+            path: PathBuf::from("/shot/DSC00077.ARW"),
+            kind: MediaKind::Raw,
+            orientation: Some(1),
+        };
+        let jpg_item = ViewerItem {
+            id: 77,
+            path: PathBuf::from("/shot/DSC00077.JPG"),
+            kind: MediaKind::Image,
+            orientation: Some(1),
+        };
+        let rkey_raw = raw_item.rendition_key();
+        let rkey_jpg = jpg_item.rendition_key();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loader.set_wanted(std::slice::from_ref(&raw_item));
+        while loader.settled_count() < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(loader.get_rendition(rkey_raw).unwrap().image.rgba[0], 10);
+        assert!(loader.get_rendition(rkey_jpg).is_none());
+
+        // Toggle to companion JPEG sharing id == 77: immediately decodes companion
+        // without colliding with cached RAW entry.
+        loader.set_wanted(std::slice::from_ref(&jpg_item));
+        while loader.settled_count() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(loader.get_rendition(rkey_jpg).unwrap().image.rgba[0], 220);
+        // Both renditions remain cached simultaneously for instant toggling.
+        assert_eq!(loader.get_rendition(rkey_raw).unwrap().image.rgba[0], 10);
+        assert_eq!(loader.stats().cached, 2);
+        assert_eq!(loader.stats().decoded, 2);
+
+        // Toggling back and forth hits cache with zero extra decodes.
+        loader.set_wanted(std::slice::from_ref(&raw_item));
+        loader.set_wanted(std::slice::from_ref(&jpg_item));
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(loader.stats().decoded, 2);
     }
 }

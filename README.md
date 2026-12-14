@@ -2,7 +2,7 @@
 
 **Mirume** is a fast, non-destructive RAW/video viewer, culler, and developer for photographers and videographers.
 
-> **Branch note (`rust-rewrite`):** This branch hosts the 17-crate **Rust + `wgpu 30` + `egui 0.38`** rewrite (`crates/*`), with **100% macOS Swift v0.1.4 feature & UX parity (`M0–M7` + Waves A–E deep parity polish), 120 Hz Liquid Glass + behind-window vibrancy, and self-contained `.app` bundling** complete and verified (**342 passing workspace tests** + **18 `libraw` RAW pipeline tests**, 546/546 EN/DE Fluent keys). See [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md), [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md), and [`docs/RUST-REWRITE-PLAN.md`](docs/RUST-REWRITE-PLAN.md).
+> **Branch note (`rust-rewrite`):** This branch hosts the 17-crate **Rust + `wgpu 30` + `egui 0.38`** rewrite (`crates/*`), with **100% macOS Swift v0.1.4 feature & UX parity (`M0–M7` + Waves A–E deep parity polish + interactive polish & atomic 120 Hz sync), 120 Hz Liquid Glass + behind-window vibrancy, and self-contained `.app` bundling** complete and verified (**390 passing workspace tests** + **18 `libraw` RAW pipeline tests**, 546/546 EN/DE Fluent keys). See [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md), [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md), and [`docs/RUST-REWRITE-PLAN.md`](docs/RUST-REWRITE-PLAN.md).
 
 Website: [mirume.miniml.net](https://mirume.miniml.net)
 

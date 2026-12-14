@@ -52,6 +52,47 @@ impl CompareMode {
     }
 }
 
+/// Specification for a circular GPU-sampled pixel magnifier lens rendered
+/// over the viewer canvas (used by Keystone corner dragging and Eyedropper
+/// reticles).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MagnifierRequest {
+    /// Sample center in normalized oriented image coordinates `[0..1, 0..1]`.
+    pub norm_pos: [f32; 2],
+    /// Center of the rendered circular magnifier in physical pixels `[x, y]`
+    /// relative to the swapchain / render-target origin `(0, 0)`.
+    ///
+    /// When rendering into the full target via `ViewerRenderer::prepare`, this
+    /// coincides with viewport-local coordinates; when rendering into an offset
+    /// pane via `ViewerRenderer::prepare_rect`, `ViewerRenderer` subtracts the
+    /// pane's `viewport_rect[0..2]` origin automatically.
+    pub center_px: [f32; 2],
+    /// Radius of the circular magnifier in physical pixels.
+    pub radius_px: f32,
+    /// Magnification factor (`4.0` for Keystone, `6.0` for Eyedropper;
+    /// nearest-neighbor pixel blocks when `pixelated = true`).
+    pub zoom: f32,
+    /// When `true` (Eyedropper), render crisp nearest-neighbor pixel grid blocks;
+    /// when `false` (Keystone), smooth high-zoom sampling.
+    pub pixelated: bool,
+}
+
+impl MagnifierRequest {
+    /// Returns `true` when all coordinate/geometry fields are finite and the
+    /// radius and zoom factor are strictly positive.
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        self.norm_pos[0].is_finite()
+            && self.norm_pos[1].is_finite()
+            && self.center_px[0].is_finite()
+            && self.center_px[1].is_finite()
+            && self.radius_px.is_finite()
+            && self.radius_px >= 1.0
+            && self.zoom.is_finite()
+            && self.zoom > 0.0
+    }
+}
+
 /// Display-only inspection and diagnostic overlays rendered in `viewer.wgsl`
 /// (never baked into exports or thumbnails).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -221,6 +262,51 @@ impl HistogramSlot {
     }
 }
 
+const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+const fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+const fn media_kind_tag(kind: MediaKind) -> u8 {
+    match kind {
+        MediaKind::Image => 1,
+        MediaKind::Raw => 2,
+        MediaKind::Video => 3,
+        MediaKind::Sidecar => 4,
+    }
+}
+
+/// Deterministic cache identity for one concrete rendition of a [`ViewerItem`].
+///
+/// Distinguishes a RAW file from its companion JPEG (or a rotated variant)
+/// even when both share the same library `ViewerItem::id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RenditionKey {
+    pub id: i64,
+    pub path_hash: u64,
+    pub kind: MediaKind,
+    pub orientation: u8,
+}
+
+impl RenditionKey {
+    /// Deterministic 64-bit hash combining all fields of this rendition key.
+    pub const fn hash64(self) -> u64 {
+        let mut h = FNV1A_OFFSET;
+        h = fnv1a_bytes(h, &self.id.to_le_bytes());
+        h = fnv1a_bytes(h, &self.path_hash.to_le_bytes());
+        h = fnv1a_bytes(h, &[media_kind_tag(self.kind), self.orientation]);
+        h
+    }
+}
+
 /// One item the viewer can display.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewerItem {
@@ -229,6 +315,23 @@ pub struct ViewerItem {
     pub path: PathBuf,
     pub kind: MediaKind,
     pub orientation: Option<u16>,
+}
+
+impl ViewerItem {
+    /// Returns the deterministic cache identity for this item's concrete
+    /// path, media kind, and orientation.
+    pub fn rendition_key(&self) -> RenditionKey {
+        let orientation = self.orientation.map_or(0, |o| o.min(255) as u8);
+        let mut path_hash = FNV1A_OFFSET;
+        path_hash = fnv1a_bytes(path_hash, self.path.as_os_str().as_encoded_bytes());
+        path_hash = fnv1a_bytes(path_hash, &[0xFF, media_kind_tag(self.kind), orientation]);
+        RenditionKey {
+            id: self.id,
+            path_hash,
+            kind: self.kind,
+            orientation,
+        }
+    }
 }
 
 /// How the image is positioned inside the viewer viewport.
@@ -276,6 +379,48 @@ pub fn image_rect(img_w: f32, img_h: f32, vp_w: f32, vp_h: f32, zoom: ZoomMode) 
     [x, y, w, h]
 }
 
+/// Cubic ease-out curve `1.0 - (1.0 - t)^3` for `t` clamped to `0.0..=1.0`.
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
+    let inv = 1.0 - t;
+    1.0 - inv * inv * inv
+}
+
+/// Linearly interpolates two `[x, y, w, h]` rectangles by `t` (`0.0..=1.0`).
+#[inline]
+pub fn lerp_rect(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+/// Computes `(hero_rect_px, backdrop_alpha)` at normalized linear progress `t`
+/// (`0.0..=1.0`) between `from_rect_px` (Grid thumbnail rect) and `to_rect_px`
+/// (Viewer resting image rect) using cubic ease-out.
+///
+/// - `entering_viewer == true` (`GridToViewer`): `hero_rect_px` animates
+///   `from_rect_px -> to_rect_px`, and `backdrop_alpha` fades `0.0 -> 1.0`.
+/// - `entering_viewer == false` (`ViewerToGrid`): `hero_rect_px` animates
+///   `to_rect_px -> from_rect_px`, and `backdrop_alpha` fades `1.0 -> 0.0`.
+pub fn interpolate_hero_transition(
+    from_rect_px: [f32; 4],
+    to_rect_px: [f32; 4],
+    t: f32,
+    entering_viewer: bool,
+) -> ([f32; 4], f32) {
+    let e = ease_out_cubic(t);
+    if entering_viewer {
+        (lerp_rect(from_rect_px, to_rect_px, e), e)
+    } else {
+        (lerp_rect(to_rect_px, from_rect_px, e), 1.0 - e)
+    }
+}
+
 /// Immutable snapshot handed from the UI thread to the render thread.
 #[derive(Clone)]
 pub struct ViewerView {
@@ -306,6 +451,9 @@ pub struct ViewerView {
     /// Optional normalized image UV `(0..=1, 0..=1)` under the pointer for
     /// non-blocking 3×3 RGB & zone readout.
     pub pointer_uv: Option<[f32; 2]>,
+    /// Optional circular GPU-sampled pixel magnifier (Keystone corner or Eyedropper).
+    /// When `Some`, takes priority over `diagnostics.loupe_enabled`.
+    pub magnifier: Option<MagnifierRequest>,
     /// Currently selected layer index in the Inspector (drives O(1) `below_active_cache`).
     pub active_layer_index: Option<usize>,
     /// Layer index visualized in ruby-red when Red Mask Overlay (`M`) is active.
@@ -441,6 +589,7 @@ pub struct ViewerModel {
     want_histogram: bool,
     diagnostics: ViewerDiagnostics,
     pointer_uv: Option<[f32; 2]>,
+    magnifier: Option<MagnifierRequest>,
     active_layer_index: Option<usize>,
     mask_overlay_layer: Option<usize>,
     lut_resolver: Option<Arc<dyn LutResolver>>,
@@ -475,6 +624,7 @@ impl ViewerModel {
             want_histogram: false,
             diagnostics: ViewerDiagnostics::default(),
             pointer_uv: None,
+            magnifier: None,
             active_layer_index: None,
             mask_overlay_layer: None,
             lut_resolver: None,
@@ -631,6 +781,18 @@ impl ViewerModel {
         let clamped = uv.map(|[u, v]| [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]);
         if self.pointer_uv != clamped {
             self.pointer_uv = clamped;
+            self.dirty = true;
+        }
+    }
+
+    pub fn magnifier(&self) -> Option<MagnifierRequest> {
+        self.magnifier
+    }
+
+    /// Sets or clears the live circular GPU-sampled pixel magnifier (Keystone or Eyedropper).
+    pub fn set_magnifier(&mut self, req: Option<MagnifierRequest>) {
+        if self.magnifier != req {
+            self.magnifier = req;
             self.dirty = true;
         }
     }
@@ -845,14 +1007,9 @@ impl ViewerModel {
         }
     }
 
-    /// Publishes the latest snapshot to the render thread if anything changed.
-    pub fn publish(&mut self) -> bool {
-        if !self.dirty {
-            return false;
-        }
-        self.dirty = false;
-        self.serial += 1;
-        self.slot.publish(Arc::new(ViewerView {
+    /// Builds a snapshot of the current state without marking clean or publishing.
+    pub fn view(&self) -> ViewerView {
+        ViewerView {
             items: Arc::clone(&self.items),
             current: self.current,
             zoom: self.zoom,
@@ -867,6 +1024,7 @@ impl ViewerModel {
             want_histogram: self.want_histogram,
             diagnostics: self.diagnostics,
             pointer_uv: self.pointer_uv,
+            magnifier: self.magnifier,
             active_layer_index: self.active_layer_index,
             mask_overlay_layer: self.mask_overlay_layer,
             lut_resolver: self.lut_resolver.clone(),
@@ -874,7 +1032,26 @@ impl ViewerModel {
             external_masks: self.external_masks.clone(),
             external_masks_serial: self.external_masks_serial,
             serial: self.serial,
-        }));
+        }
+    }
+
+    /// Builds a new [`ViewerView`] if dirty, clearing `dirty` and bumping `serial`
+    /// without writing into [`ViewSlot`] yet so the caller can commit atomically.
+    pub fn stage_view(&mut self) -> Option<Arc<ViewerView>> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        self.serial += 1;
+        Some(Arc::new(self.view()))
+    }
+
+    /// Publishes the latest snapshot to the render thread if anything changed.
+    pub fn publish(&mut self) -> bool {
+        let Some(view) = self.stage_view() else {
+            return false;
+        };
+        self.slot.publish(view);
         true
     }
 }
@@ -1037,5 +1214,139 @@ mod tests {
         wb_slot.set(Some((5400.0, -6.5)));
         assert_eq!(wb_slot.get(), Some((5400.0, -6.5)));
         assert_eq!(wb_slot.latest(), Some((5400.0, -6.5)));
+    }
+
+    #[test]
+    fn rendition_key_separates_raw_and_companion_jpeg_with_same_id() {
+        let raw = ViewerItem {
+            id: 42,
+            path: PathBuf::from("/photos/IMG_0042.CR3"),
+            kind: MediaKind::Raw,
+            orientation: Some(1),
+        };
+        let companion_jpg = ViewerItem {
+            id: 42,
+            path: PathBuf::from("/photos/IMG_0042.JPG"),
+            kind: MediaKind::Image,
+            orientation: Some(1),
+        };
+        let rotated_jpg = ViewerItem {
+            id: 42,
+            path: PathBuf::from("/photos/IMG_0042.JPG"),
+            kind: MediaKind::Image,
+            orientation: Some(6),
+        };
+        let same_path_diff_kind = ViewerItem {
+            id: 42,
+            path: PathBuf::from("/photos/IMG_0042.CR3"),
+            kind: MediaKind::Image,
+            orientation: Some(1),
+        };
+
+        let k_raw = raw.rendition_key();
+        let k_jpg = companion_jpg.rendition_key();
+        let k_rot = rotated_jpg.rendition_key();
+        let k_kind = same_path_diff_kind.rendition_key();
+
+        assert_eq!(k_raw, raw.clone().rendition_key());
+        assert_ne!(k_raw, k_jpg);
+        assert_ne!(k_jpg, k_rot);
+        assert_ne!(k_raw, k_kind);
+        assert_ne!(k_raw.hash64(), k_jpg.hash64());
+        assert_ne!(k_jpg.hash64(), k_rot.hash64());
+        assert_ne!(k_raw.hash64(), k_kind.hash64());
+    }
+
+    #[test]
+    fn hero_transition_interpolates_rect_and_alpha_with_cubic_ease_out() {
+        let from = [100.0, 200.0, 180.0, 120.0];
+        let to = [0.0, 100.0, 1200.0, 800.0];
+
+        // GridToViewer endpoints and midpoint (cubic ease-out at t = 0.5 -> e = 0.875).
+        let (r0, a0) = interpolate_hero_transition(from, to, 0.0, true);
+        assert_eq!(r0, from);
+        assert!((a0 - 0.0).abs() < 1e-6);
+
+        let (rmid, amid) = interpolate_hero_transition(from, to, 0.5, true);
+        let e = 0.875_f32;
+        assert!((amid - e).abs() < 1e-6);
+        assert!((rmid[0] - (from[0] + (to[0] - from[0]) * e)).abs() < 1e-4);
+        assert!((rmid[1] - (from[1] + (to[1] - from[1]) * e)).abs() < 1e-4);
+        assert!((rmid[2] - (from[2] + (to[2] - from[2]) * e)).abs() < 1e-4);
+        assert!((rmid[3] - (from[3] + (to[3] - from[3]) * e)).abs() < 1e-4);
+
+        let (r1, a1) = interpolate_hero_transition(from, to, 1.0, true);
+        assert_eq!(r1, to);
+        assert!((a1 - 1.0).abs() < 1e-6);
+
+        // ViewerToGrid reverses direction and fades backdrop 1.0 -> 0.0.
+        let (v0, va0) = interpolate_hero_transition(from, to, 0.0, false);
+        assert_eq!(v0, to);
+        assert!((va0 - 1.0).abs() < 1e-6);
+
+        let (vmid, vamid) = interpolate_hero_transition(from, to, 0.5, false);
+        assert!((vamid - (1.0 - e)).abs() < 1e-6);
+        assert!((vmid[2] - (to[2] + (from[2] - to[2]) * e)).abs() < 1e-4);
+
+        let (v1, va1) = interpolate_hero_transition(from, to, 1.0, false);
+        assert_eq!(v1, from);
+        assert!((va1 - 0.0).abs() < 1e-6);
+
+        // Clamps out-of-range / NaN inputs cleanly.
+        let (rc, ac) = interpolate_hero_transition(from, to, 2.5, true);
+        assert_eq!(rc, to);
+        assert!((ac - 1.0).abs() < 1e-6);
+        let (rnan, anan) = interpolate_hero_transition(from, to, f32::NAN, true);
+        assert_eq!(rnan, to);
+        assert!((anan - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn magnifier_request_state_publishes_and_validates() {
+        let mut m = ViewerModel::new();
+        assert_eq!(m.magnifier(), None);
+        assert!(m.publish(), "initial ViewerModel starts dirty");
+        assert!(!m.publish());
+
+        let keystone = MagnifierRequest {
+            norm_pos: [0.25, 0.75],
+            center_px: [240.0, 180.0],
+            radius_px: 64.0,
+            zoom: 4.0,
+            pixelated: false,
+        };
+        assert!(keystone.is_valid());
+        m.set_magnifier(Some(keystone));
+        assert_eq!(m.magnifier(), Some(keystone));
+        assert!(m.publish());
+        assert_eq!(m.view_slot().latest().unwrap().magnifier, Some(keystone));
+        assert!(!m.publish(), "duplicate publish without changes must return false");
+
+        // Re-setting identical value does not mark dirty.
+        m.set_magnifier(Some(keystone));
+        assert!(!m.publish());
+
+        let eyedropper = MagnifierRequest {
+            norm_pos: [0.5, 0.5],
+            center_px: [300.0, 200.0],
+            radius_px: 48.0,
+            zoom: 6.0,
+            pixelated: true,
+        };
+        assert!(eyedropper.is_valid());
+        m.set_magnifier(Some(eyedropper));
+        assert!(m.publish());
+        assert_eq!(m.view_slot().latest().unwrap().magnifier, Some(eyedropper));
+
+        m.set_magnifier(None);
+        assert_eq!(m.magnifier(), None);
+        assert!(m.publish());
+        assert_eq!(m.view_slot().latest().unwrap().magnifier, None);
+
+        // Invalid geometries are rejected by is_valid().
+        assert!(!MagnifierRequest { radius_px: 0.5, ..keystone }.is_valid());
+        assert!(!MagnifierRequest { zoom: 0.0, ..keystone }.is_valid());
+        assert!(!MagnifierRequest { norm_pos: [f32::NAN, 0.5], ..keystone }.is_valid());
+        assert!(!MagnifierRequest { center_px: [100.0, f32::INFINITY], ..keystone }.is_valid());
     }
 }

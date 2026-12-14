@@ -182,14 +182,9 @@ fn show_inspector_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
 
 fn show_inspector_header(ui: &mut Ui, header_rect: Rect, st: &WindowUi, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
-    // Empty area acts as native window drag & double-click zoom (interacted first so buttons sit on top).
+    // Empty area acts as native window drag & double-click zoom (interacted first so buttons sit on top,
+    // then checked after buttons so press origins inside header buttons never hijack clicks).
     let bg = ui.interact(header_rect, ui.make_persistent_id("inspector-header-drag"), Sense::click_and_drag());
-    if bg.drag_started() {
-        out.actions.push(Action::StartWindowDrag);
-    }
-    if bg.double_clicked() {
-        out.actions.push(Action::ZoomWindow);
-    }
 
     let trailing_rect = Rect::from_min_max(
         Pos2::new(header_rect.min.x + 8.0, header_rect.min.y),
@@ -197,31 +192,58 @@ fn show_inspector_header(ui: &mut Ui, header_rect: Rect, st: &WindowUi, f: &Fram
     );
     let has_selection = f.selected_item.is_some() || f.selected_count > 0;
 
+    let mut btn_rects: [Rect; 2] = [Rect::NOTHING; 2];
+    let mut any_btn_active = false;
+
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(trailing_rect)
             .layout(Layout::right_to_left(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if widgets::chrome_icon_button(ui, p, Icon::Inspector, st.inspector, &f.tr.t("toolbar-inspector-tip"))
-                .clicked()
-            {
+            let insp_btn = widgets::chrome_icon_button(
+                ui,
+                p,
+                Icon::Inspector,
+                st.inspector,
+                &f.tr.t("toolbar-inspector-tip"),
+            );
+            btn_rects[0] = insp_btn.rect;
+            any_btn_active |= insp_btn.clicked() || insp_btn.is_pointer_button_down_on();
+            if insp_btn.clicked() {
                 out.actions.push(Action::Command(catalog::VIEW_TOGGLE_INSPECTOR, Vec::new()));
             }
-            if has_selection
-                && widgets::chrome_icon_button(
+            if has_selection {
+                let exp_btn = widgets::chrome_icon_button(
                     ui,
                     p,
                     Icon::Export,
                     false,
                     &f.tr.t("cmd-develop-export-sheet"),
-                )
-                .clicked()
-            {
-                out.actions.push(Action::Command(catalog::DEVELOP_EXPORT_SHEET, Vec::new()));
+                );
+                btn_rects[1] = exp_btn.rect;
+                any_btn_active |= exp_btn.clicked() || exp_btn.is_pointer_button_down_on();
+                if exp_btn.clicked() {
+                    out.actions.push(Action::Command(catalog::DEVELOP_EXPORT_SHEET, Vec::new()));
+                }
             }
         },
     );
+
+    let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+    let interact_pos = bg.interact_pointer_pos();
+    let in_button = |pos: Pos2| btn_rects.iter().any(|r| r.contains(pos));
+    let drag_in_button = press_origin.or(interact_pos).is_some_and(in_button);
+    let click_in_button = press_origin.is_some_and(in_button) || interact_pos.is_some_and(in_button);
+
+    if !any_btn_active {
+        if bg.drag_started() && !drag_in_button {
+            out.actions.push(Action::StartWindowDrag);
+        }
+        if bg.double_clicked() && !click_in_button {
+            out.actions.push(Action::ZoomWindow);
+        }
+    }
 }
 
 // ============================================================================
@@ -2482,7 +2504,11 @@ fn add_new_mask_layer(
             out.actions.push(Action::RequestAiMask { layer_idx: idx, kind: AiMaskRequestKind::People });
         }
         NewLayerPreset::FacePart(part) => {
-            out.actions.push(Action::RequestAiMask { layer_idx: idx, kind: AiMaskRequestKind::Face(part) });
+            out.actions.push(Action::RequestAiFaceMaskForFace {
+                layer_idx: idx,
+                part,
+                face_idx: st.selected_face_idx,
+            });
         }
         _ => {}
     }
@@ -2606,14 +2632,13 @@ fn show_pinned_layers_panel(
 }
 
 fn show_mask_preview_mode_row(ui: &mut Ui, p: &Palette, st: &mut WindowUi) {
-    let effective = if st.mask_preview_mode != MaskPreviewMode::Off {
-        st.mask_preview_mode
-    } else if st.show_mask_overlay {
-        MaskPreviewMode::Red
-    } else {
+    let effective = if !st.show_mask_overlay {
         MaskPreviewMode::Off
+    } else if st.mask_preview_mode != MaskPreviewMode::Off {
+        st.mask_preview_mode
+    } else {
+        MaskPreviewMode::Red
     };
-    let mut mode = effective;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new("Overlay").size(10.5).color(p.secondary));
@@ -2623,8 +2648,7 @@ fn show_mask_preview_mode_row(ui: &mut Ui, p: &Palette, st: &mut WindowUi) {
             (MaskPreviewMode::Green, "Green"),
             (MaskPreviewMode::BlackAndWhite, "B&W"),
         ] {
-            if diag_micro_pill(ui, p, lbl, mode == m).clicked() {
-                mode = m;
+            if diag_micro_pill(ui, p, lbl, effective == m).clicked() {
                 st.mask_preview_mode = m;
                 st.show_mask_overlay = m != MaskPreviewMode::Off;
             }
@@ -2678,24 +2702,24 @@ fn show_layer_quick_tools(
         }
     }
 
-    // Show Mask Overlay toggle (`M`, synced with `st.mask_preview_mode`)
+    // Show Mask Overlay toggle (`M`, preserves preferred `st.mask_preview_mode`)
     let mx = row_rect.left() + (tools.len() as f32) * (btn_w + gap);
     let mr = Rect::from_min_size(Pos2::new(mx, row_rect.top()), Vec2::new((row_rect.right() - mx).max(22.0), h));
     let m_resp = ui
         .interact(mr, ui.make_persistent_id("u-layer-show-mask"), Sense::click())
         .on_hover_text("Toggle Mask Overlay (M)");
-    let mask_visible = st.show_mask_overlay || st.mask_preview_mode != MaskPreviewMode::Off;
     if m_resp.clicked() {
-        if mask_visible {
-            st.mask_preview_mode = MaskPreviewMode::Off;
+        if st.show_mask_overlay {
             st.show_mask_overlay = false;
         } else {
-            st.mask_preview_mode = MaskPreviewMode::Red;
+            if st.mask_preview_mode == MaskPreviewMode::Off {
+                st.mask_preview_mode = MaskPreviewMode::Red;
+            }
             st.show_mask_overlay = true;
         }
     }
     if ui.is_rect_visible(mr) {
-        let now_visible = st.show_mask_overlay || st.mask_preview_mode != MaskPreviewMode::Off;
+        let now_visible = st.show_mask_overlay;
         let icon = if now_visible { Icon::Eye } else { Icon::EyeOff };
         paint_flat_tool_button(ui.painter(), p, mr, icon, now_visible, m_resp.hovered(), true);
     }
@@ -3507,29 +3531,23 @@ fn show_active_layer_controls(
                 st.brush_flow = (flow / 100.0).clamp(0.05, 1.0);
             }
             MaskShape::Select(sel) => {
-                let ai_mode_id = ui.make_persistent_id(("ai-select-exclude-mode", idx, active_ci));
-                let mut exclude_mode: bool = ui.ctx().data(|d| d.get_temp(ai_mode_id)).unwrap_or(false);
                 let tool_on = st.overlay_tool == OverlayTool::MaskAiSelect;
 
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    if diag_micro_pill(ui, p, "+ Include", tool_on && !exclude_mode)
+                    if diag_micro_pill(ui, p, "+ Include", tool_on && !st.ai_select_exclude)
                         .on_hover_text("Click subject points on the photo to include in AI mask")
                         .clicked()
                     {
-                        exclude_mode = false;
-                        st.brush_erase = false;
-                        ui.ctx().data_mut(|d| d.insert_temp(ai_mode_id, false));
+                        st.ai_select_exclude = false;
                         st.overlay_tool = OverlayTool::MaskAiSelect;
                         out.actions.push(Action::SetOverlayTool(OverlayTool::MaskAiSelect));
                     }
-                    if diag_micro_pill(ui, p, "- Exclude", tool_on && exclude_mode)
-                        .on_hover_text("⌥-Click or Right-click points on the photo to exclude from AI mask")
+                    if diag_micro_pill(ui, p, "- Exclude", tool_on && st.ai_select_exclude)
+                        .on_hover_text("Click points on the photo to exclude from AI mask (or ⌥-Click / Right-click)")
                         .clicked()
                     {
-                        exclude_mode = true;
-                        st.brush_erase = true;
-                        ui.ctx().data_mut(|d| d.insert_temp(ai_mode_id, true));
+                        st.ai_select_exclude = true;
                         st.overlay_tool = OverlayTool::MaskAiSelect;
                         out.actions.push(Action::SetOverlayTool(OverlayTool::MaskAiSelect));
                     }
@@ -5797,5 +5815,144 @@ mod tests {
             (h_idle - h_dragging).abs() < 0.01,
             "tone curve height jumped from {h_idle} to {h_dragging}"
         );
+    }
+
+    #[test]
+    fn inspector_header_buttons_do_not_hijack_into_window_drag() {
+        let ctx = egui::Context::default();
+        let tr = Tr::new(Language::English);
+        let p = Palette::new(SystemLook { dark: true, accent: None });
+        let sd = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let item = sample_item();
+        let items = [item];
+        let filmstrip_thumbs = HashMap::new();
+        let frame = Frame {
+            tr: &tr,
+            palette: &p,
+            roots: &[],
+            sidebar_data: &sd,
+            scope: &scope,
+            filter: &filter,
+            tabs: &[],
+            items: &items,
+            total_items: 1,
+            selected_index: Some(0),
+            selected_count: 1,
+            selected_total_bytes: items[0].size,
+            selected_items: &items,
+            selected_item: Some(&items[0]),
+            selected_exif: None,
+            selected_note: None,
+            selected_tags: &[],
+            selected_snapshots: &[],
+            selected_copies: &[],
+            active_copy_id: None,
+            styles: &[],
+            has_copied_recipe: false,
+            history_entries: &[],
+            history_cursor: 0,
+            viewing: true,
+            split_active: false,
+            last_scan: None,
+            progress: None,
+            grid_headers: &[],
+            visible_tiles: &[],
+            day_bands: &[],
+            grid_visible_fraction: 1.0,
+            grid_tile: 160.0,
+            grid_scroll_fraction: 0.0,
+            grid_date_range: None,
+            filmstrip_thumbs: &filmstrip_thumbs,
+            filmstrip_thumb_sizes: &HashMap::new(),
+            viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+            compare: CompareChoice::Off,
+            surround_bg: SurroundBg::Dark,
+            histogram: None,
+            video_playing: None,
+            video_time: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_label: None,
+            recipe: None,
+            can_undo_edit: false,
+            can_redo_edit: false,
+            full_screen: false,
+            mac: true,
+            leading_inset: 0.0,
+            surface: "Rgba16Float",
+            headroom: None,
+            fps: None,
+            cache_bytes: 0,
+            team_status: None,
+            updates_available: false,
+            app_version: "0.4.0",
+            settings: Settings::default(),
+        };
+
+        let header = Rect::from_min_size(Pos2::ZERO, Vec2::new(292.0, HEADER_HEIGHT));
+        let st = WindowUi { inspector: true, ..WindowUi::default() };
+
+        let run = |raw: egui::RawInput| -> Output {
+            let mut out = Output::default();
+            let mut full = ctx.run_ui(raw, |ui| {
+                show_inspector_header(ui, header, &st, &frame, &mut out);
+            });
+            full.textures_delta.clear();
+            out
+        };
+
+        // Warm-up layout pass.
+        let _ = run(egui::RawInput { screen_rect: Some(header), time: Some(0.05), ..Default::default() });
+
+        // 1. Press inside the trailing [Inspector] button (292 - 8 - 14 = 270, y = 17) and drift 8 px.
+        let btn_pt = Pos2::new(270.0, 17.0);
+        let drift_pt = Pos2::new(262.0, 19.0);
+        let mut saw_drag_from_btn = false;
+        for (t, pos, btn) in [(0.10, btn_pt, Some(true)), (0.12, drift_pt, None), (0.14, drift_pt, Some(false))] {
+            let mut raw = egui::RawInput { screen_rect: Some(header), time: Some(t), ..Default::default() };
+            raw.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = btn {
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let out = run(raw);
+            if out.actions.contains(&Action::StartWindowDrag) {
+                saw_drag_from_btn = true;
+            }
+        }
+        assert!(!saw_drag_from_btn, "drifting while clicking Inspector button must not start window drag");
+
+        // 2. Press & drag on empty header space (x = 40, y = 17) DOES start window drag.
+        let empty_start = Pos2::new(40.0, 17.0);
+        let empty_end = Pos2::new(60.0, 17.0);
+        let mut saw_drag_from_empty = false;
+        for (t, pos, btn) in [
+            (0.20, empty_start, Some(true)),
+            (0.22, empty_end, None),
+            (0.24, empty_end, Some(false)),
+        ] {
+            let mut raw = egui::RawInput { screen_rect: Some(header), time: Some(t), ..Default::default() };
+            raw.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = btn {
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let out = run(raw);
+            if out.actions.contains(&Action::StartWindowDrag) {
+                saw_drag_from_empty = true;
+            }
+        }
+        assert!(saw_drag_from_empty, "dragging empty inspector header space must emit StartWindowDrag");
     }
 }

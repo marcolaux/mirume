@@ -6,7 +6,7 @@
 //! The renderer replaces the wanted list every frame, in priority order. Work
 //! that has not started when the user scrolls on is dropped, not done late.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -86,12 +86,20 @@ impl LoaderStats {
 
 struct Want {
     queue: VecDeque<Request>,
-    in_flight: HashSet<(i64, bool)>,
+    /// Active requests keyed by `(id, original)`, storing `(generation, request)`.
+    in_flight: HashMap<(i64, bool), (u64, Request)>,
     /// Ids that have no thumbnail or failed to decode: not asked for again
-    /// until the item list changes, so a hole never keeps the grid busy.
+    /// until the item list changes or the id is invalidated.
     failed: HashSet<(i64, bool)>,
-    /// In-flight keys invalidated mid-decode; their stale pixels are dropped.
-    stale_in_flight: HashSet<(i64, bool)>,
+    /// Per-id invalidation counter; bumped on `invalidate_ids` so stale
+    /// in-flight completions are discarded and new fetches can queue at once.
+    generation: HashMap<i64, u64>,
+}
+
+impl Want {
+    fn generation_of(&self, id: i64) -> u64 {
+        self.generation.get(&id).copied().unwrap_or(0)
+    }
 }
 
 struct Shared {
@@ -133,9 +141,9 @@ impl Loader {
         let shared = Arc::new(Shared {
             want: Mutex::new(Want {
                 queue: VecDeque::new(),
-                in_flight: HashSet::new(),
+                in_flight: HashMap::new(),
                 failed: HashSet::new(),
-                stale_in_flight: HashSet::new(),
+                generation: HashMap::new(),
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -157,14 +165,16 @@ impl Loader {
         Ok(Loader { shared, threads: handles })
     }
 
-    /// Replaces the wanted list. Items being worked on, or known to have no
-    /// thumbnail, are skipped.
+    /// Replaces the wanted list. Items being worked on at the current
+    /// invalidation generation, or known to have no thumbnail, are skipped.
     pub fn set_wanted(&self, wanted: &[Request]) {
         let mut want = lock(&self.shared.want);
         want.queue.clear();
         for r in wanted {
             let key = (r.id, r.original);
-            if !want.in_flight.contains(&key) && !want.failed.contains(&key) {
+            let cur_gen = want.generation_of(r.id);
+            let current_in_flight = want.in_flight.get(&key).is_some_and(|(g, _)| *g == cur_gen);
+            if !current_in_flight && !want.failed.contains(&key) {
                 want.queue.push_back(*r);
             }
         }
@@ -185,24 +195,36 @@ impl Loader {
         lock(&self.shared.want).failed.clear();
     }
 
-    /// Invalidates queued, failed, and in-flight requests for `ids` and bumps
-    /// `settled` so the renderer knows to draw another frame and reload them.
+    /// Invalidates queued, failed, and in-flight requests for `ids`, bumping each
+    /// id's generation counter, re-queuing in-flight requests for immediate reload,
+    /// and bumping `settled` so the renderer knows to draw another frame.
     pub fn invalidate_ids(&self, ids: &[i64]) {
         if ids.is_empty() {
             return;
         }
         let mut want = lock(&self.shared.want);
+        let mut requeue = Vec::new();
         for &id in ids {
+            let g = want.generation.entry(id).or_insert(0);
+            *g = g.wrapping_add(1);
             for orig in [false, true] {
                 let key = (id, orig);
                 want.failed.remove(&key);
-                if want.in_flight.contains(&key) {
-                    want.stale_in_flight.insert(key);
+                if let Some((_, req)) = want.in_flight.get(&key) {
+                    requeue.push(*req);
                 }
             }
         }
-        want.queue.retain(|r| !ids.contains(&r.id));
+        for req in requeue {
+            if !want.queue.iter().any(|r| r.id == req.id && r.original == req.original) {
+                want.queue.push_back(req);
+            }
+        }
+        let notify = !want.queue.is_empty();
         drop(want);
+        if notify {
+            self.shared.ready.notify_all();
+        }
         self.shared.settled.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -257,20 +279,22 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
     let mut scaler = Scaler::new(decoder);
     let c = &shared.counters;
     loop {
-        let request = {
+        let (request, req_gen) = {
             let mut want = lock(&shared.want);
             loop {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
                 if let Some(r) = want.queue.pop_front() {
-                    want.in_flight.insert((r.id, r.original));
-                    break r;
+                    let g = want.generation_of(r.id);
+                    want.in_flight.insert((r.id, r.original), (g, r));
+                    break (r, g);
                 }
                 want = shared.ready.wait(want).unwrap_or_else(|e| e.into_inner());
             }
         };
 
+        let pool_gen = lock(&target.cache).pool.id_generation(request.id);
         let edge = CLASS_PX[request.class as usize];
         let key = (request.id, request.original);
         let t0 = Instant::now();
@@ -292,12 +316,18 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
             }
             Err(_) => None,
         };
-        let stale = {
+        let still_current = {
             let mut want = lock(&shared.want);
-            want.stale_in_flight.remove(&key)
+            if want.generation_of(request.id) != req_gen {
+                if want.in_flight.get(&key).is_some_and(|(g, _)| *g == req_gen) {
+                    want.in_flight.remove(&key);
+                }
+                false
+            } else {
+                true
+            }
         };
-        if stale {
-            lock(&shared.want).in_flight.remove(&key);
+        if !still_current {
             shared.settled.fetch_add(1, Ordering::AcqRel);
             continue;
         }
@@ -305,9 +335,19 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
             if !matches!(found, Ok(false)) {
                 c.errors.fetch_add(1, Ordering::Relaxed);
             }
+            {
+                let mut cache = lock(&target.cache);
+                if cache.pool.id_generation(request.id) == pool_gen {
+                    cache.pool.clear_stale_variant(request.id, request.original);
+                }
+            }
             let mut want = lock(&shared.want);
-            want.in_flight.remove(&key);
-            want.failed.insert(key);
+            if want.in_flight.get(&key).is_some_and(|(g, _)| *g == req_gen) {
+                want.in_flight.remove(&key);
+            }
+            if want.generation_of(request.id) == req_gen {
+                want.failed.insert(key);
+            }
             drop(want);
             shared.settled.fetch_add(1, Ordering::AcqRel);
             continue;
@@ -316,24 +356,35 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
 
         let started = Instant::now();
         let stamp = target.clock.load(Ordering::Acquire) * 4 + request.priority as u64;
+        enum ClaimResult {
+            Claimed(u32, wgpu::Texture, u64),
+            StaleId,
+            ClassMismatch,
+            Refused,
+        }
         let claimed = {
             let mut cache = lock(&target.cache);
-            if cache.class != request.class {
-                None
+            if cache.pool.id_generation(request.id) != pool_gen {
+                ClaimResult::StaleId
+            } else if cache.class != request.class {
+                ClaimResult::ClassMismatch
             } else {
                 let generation = cache.pool.generation;
-                cache
+                match cache
                     .pool
-                    .claim_variant(request.id, request.class, request.original, stamp)
-                    .map(|cell| (cell, cache.texture.clone(), generation))
+                    .claim_variant_checked(request.id, request.class, request.original, stamp, pool_gen)
+                {
+                    Some(cell) => ClaimResult::Claimed(cell, cache.texture.clone(), generation),
+                    None => ClaimResult::Refused,
+                }
             }
         };
         match claimed {
-            Some((cell, texture, generation)) => {
-                let r = cache::Resident { cell, w: 0, h: 0, ready: false };
+            ClaimResult::Claimed(cell, texture, generation) => {
+                let r = cache::Resident { cell, w: 0, h: 0, ready: false, stale: false };
                 cache::write(&target.queue, &texture, r.page(), r.origin(request.class), width, height, &rgba);
                 let stamp = target.clock.load(Ordering::Acquire) * 4 + request.priority as u64;
-                lock(&target.cache).pool.finish_variant(
+                let committed = lock(&target.cache).pool.finish_variant(
                     request.id,
                     request.class,
                     request.original,
@@ -343,15 +394,45 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
                     generation,
                     stamp,
                 );
-                c.uploaded.fetch_add(1, Ordering::AcqRel);
+                if committed {
+                    c.uploaded.fetch_add(1, Ordering::AcqRel);
+                }
+                {
+                    let mut want = lock(&shared.want);
+                    if want.in_flight.get(&key).is_some_and(|(g, _)| *g == req_gen) {
+                        want.in_flight.remove(&key);
+                    }
+                }
                 shared.settled.fetch_add(1, Ordering::AcqRel);
             }
-            None => {
+            ClaimResult::StaleId => {
+                {
+                    let mut want = lock(&shared.want);
+                    if want.in_flight.get(&key).is_some_and(|(g, _)| *g == req_gen) {
+                        want.in_flight.remove(&key);
+                    }
+                }
+                shared.settled.fetch_add(1, Ordering::AcqRel);
+            }
+            ClaimResult::ClassMismatch => {
                 c.refused.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut want = lock(&shared.want);
+                    if want.in_flight.get(&key).is_some_and(|(g, _)| *g == req_gen) {
+                        want.in_flight.remove(&key);
+                    }
+                }
+                shared.settled.fetch_add(1, Ordering::AcqRel);
+            }
+            ClaimResult::Refused => {
+                c.refused.fetch_add(1, Ordering::Relaxed);
+                let mut want = lock(&shared.want);
+                if want.in_flight.get(&key).is_some_and(|(g, _)| *g == req_gen) {
+                    want.in_flight.remove(&key);
+                }
             }
         }
         c.upload_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        lock(&shared.want).in_flight.remove(&key);
     }
 }
 

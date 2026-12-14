@@ -12,8 +12,8 @@ use egui::{
 
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, FocusDirection, Frame, Output, PaneContentKind, PaneGpuViewport, RatingFilter, SidebarData, SidebarScope,
-    WindowUi, WorkspaceLeafTab, WorkspaceNodeUi, WorkspaceSplitAxis, WorkspaceTreeUi,
+    Action, ExternalWorkspaceDragKind, FocusDirection, Frame, Output, PaneContentKind, PaneGpuViewport, RatingFilter,
+    SidebarData, SidebarScope, WindowUi, WorkspaceLeafTab, WorkspaceNodeUi, WorkspaceSplitAxis, WorkspaceTreeUi,
 };
 use crate::theme::{self, Palette, SurroundScheme, semibold};
 
@@ -661,11 +661,255 @@ impl SplitDropGeometry {
 // 4. Interactive Workspace Tree & LeafTabBar Renderer
 // ============================================================================
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Resolved target for an in-window or cross-window workspace drag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WorkspaceDropTarget {
+    /// Hovering or dropping over a pane's `LeafTabBar` strip (`split: None, index: Some(insert_index)`).
+    TabBar {
+        pane_id: u64,
+        bar_rect: Rect,
+        insert_index: usize,
+        marker_x: f32,
+    },
+    /// Hovering or dropping over a pane's `SplitDropGeometry` zone (`Left/Right/Top/Bottom` split or `Center`).
+    Pane {
+        pane_id: u64,
+        zone: DropZone,
+        preview_rect: Rect,
+    },
+}
+
+impl WorkspaceDropTarget {
+    pub const fn target_pane_id(self) -> u64 {
+        match self {
+            Self::TabBar { pane_id, .. } | Self::Pane { pane_id, .. } => pane_id,
+        }
+    }
+
+    pub const fn split(self) -> Option<(WorkspaceSplitAxis, bool)> {
+        match self {
+            Self::TabBar { .. } => None,
+            Self::Pane { zone, .. } => match zone.split_axis() {
+                Some(axis) => Some((axis, zone.inserts_first())),
+                None => None,
+            },
+        }
+    }
+
+    pub const fn tab_index(self) -> Option<usize> {
+        match self {
+            Self::TabBar { insert_index, .. } => Some(insert_index),
+            Self::Pane { .. } => None,
+        }
+    }
+}
+
+/// Normalizes a raw `SplitDropGeometry::tab_insertion_index` for same-pane reordering
+/// (`tabs.remove(source_index)` precedes `tabs.insert(target_index)`), fixing the
+/// rightward off-by-one bug where dragging `[A, B, C]`'s `A` between `B` and `C`
+/// would otherwise produce `[B, C, A]` instead of `[B, A, C]`.
+#[inline]
+pub const fn normalize_tab_insertion_index(raw_index: usize, source_index: Option<usize>) -> usize {
+    match source_index {
+        Some(src) if raw_index > src => raw_index - 1,
+        _ => raw_index,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedWorkspaceLayout {
+    bounds: Rect,
+    tab_pill_rects: HashMap<u64, Vec<Rect>>,
+}
+
+impl Default for CachedWorkspaceLayout {
+    fn default() -> Self {
+        Self {
+            bounds: Rect::NOTHING,
+            tab_pill_rects: HashMap::new(),
+        }
+    }
+}
+
+fn last_layout_id() -> egui::Id {
+    egui::Id::unique("workspace-last-layout-snapshot")
+}
+
+/// Returns the most recent workspace bounds recorded on `ctx`, if any.
+pub fn last_workspace_bounds(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<CachedWorkspaceLayout>(last_layout_id()))
+        .map(|s| s.bounds)
+}
+
+fn synthetic_tab_pill_rects(bar_rect: Rect, tab_count: usize) -> Vec<Rect> {
+    let inner_min_x = bar_rect.min.x + 6.0;
+    let inner_max_x = (bar_rect.max.x - 6.0).max(inner_min_x);
+    let inner_w = inner_max_x - inner_min_x;
+    let count = tab_count.max(1) as f32;
+    let min_needed = count * MIN_TAB_PILL_WIDTH + TAB_PILL_GAP * (count - 1.0);
+    let overflows = min_needed > (inner_w - 26.0).max(0.0) + 0.5;
+    let strip_avail_w = (inner_w - if overflows { 52.0 } else { 26.0 }).max(40.0);
+    let share = (strip_avail_w - TAB_PILL_GAP * (count - 1.0)) / count;
+    let pill_w = share.floor().clamp(MIN_TAB_PILL_WIDTH, MAX_TAB_PILL_WIDTH);
+    let top = bar_rect.min.y + 3.0;
+    let bottom = (bar_rect.max.y - 4.0).max(top + 1.0);
+    (0..tab_count)
+        .map(|i| {
+            let x = inner_min_x + (i as f32) * (pill_w + TAB_PILL_GAP);
+            Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + pill_w, bottom))
+        })
+        .collect()
+}
+
+fn tab_insertion_marker_x(bar_rect: Rect, pills: &[Rect], insert_idx: usize) -> f32 {
+    let raw_x = if pills.is_empty() {
+        bar_rect.min.x + 8.0
+    } else if insert_idx == 0 {
+        pills[0].min.x - 1.0
+    } else if let Some(prev) = pills.get(insert_idx - 1) {
+        prev.max.x + 1.0
+    } else {
+        pills.last().map_or(bar_rect.min.x + 8.0, |r| r.max.x + 1.0)
+    };
+    raw_x.clamp(bar_rect.min.x + 2.0, (bar_rect.max.x - 2.0).max(bar_rect.min.x + 2.0))
+}
+
+/// Pure drop target resolver for both in-window and cross-window workspace drags.
+///
+/// Checks shown `LeafTabBar` strips first (returning [`WorkspaceDropTarget::TabBar`]),
+/// then evaluates [`SplitDropGeometry::resolve_target`] over pane content rectangles
+/// (automatically resolving `target_shows_viewer` per hovered leaf for [`DragKind::Asset`]).
+pub fn resolve_drop_target_for_tree(
+    point: Pos2,
+    tree: &WorkspaceTreeUi,
+    bounds: Rect,
+    drag: DragKind,
+    tab_pill_rects: Option<&HashMap<u64, Vec<Rect>>>,
+) -> Option<WorkspaceDropTarget> {
+    if !bounds.is_positive() || !bounds.contains(point) {
+        return None;
+    }
+
+    let leaves = collect_leaves(&tree.root);
+    let shown_strips = leaves_showing_tab_strip(&tree.root, bounds);
+    let rects_by_pane = leaf_rects(&tree.root, bounds);
+
+    let mut content_rects = HashMap::with_capacity(leaves.len());
+    for leaf in &leaves {
+        let Some(&pane_rect) = rects_by_pane.get(&leaf.pane_id) else {
+            continue;
+        };
+        let show_strip = shown_strips.contains(&leaf.pane_id) && pane_rect.height() > LEAF_TAB_BAR_HEIGHT + 16.0;
+        let content_top = if show_strip {
+            let bar_rect = Rect::from_min_max(
+                pane_rect.min,
+                Pos2::new(pane_rect.max.x, pane_rect.min.y + LEAF_TAB_BAR_HEIGHT),
+            );
+            if bar_rect.contains(point) {
+                if let DragKind::Tab { source_pane_id, source_pane_tab_count } = drag
+                    && leaf.pane_id == source_pane_id
+                    && source_pane_tab_count <= 1
+                {
+                    return None;
+                }
+                let fallback;
+                let pills = match tab_pill_rects.and_then(|m| m.get(&leaf.pane_id)) {
+                    Some(recorded) => recorded.as_slice(),
+                    None => {
+                        fallback = synthetic_tab_pill_rects(bar_rect, leaf.tabs.len());
+                        &fallback
+                    }
+                };
+                let insert_index = SplitDropGeometry::tab_insertion_index(point.x, pills);
+                let marker_x = tab_insertion_marker_x(bar_rect, pills, insert_index);
+                return Some(WorkspaceDropTarget::TabBar {
+                    pane_id: leaf.pane_id,
+                    bar_rect,
+                    insert_index,
+                    marker_x,
+                });
+            }
+            bar_rect.max.y
+        } else {
+            pane_rect.min.y
+        };
+        content_rects.insert(leaf.pane_id, Rect::from_min_max(Pos2::new(pane_rect.min.x, content_top), pane_rect.max));
+    }
+
+    let effective_drag = match drag {
+        DragKind::Asset { source_pane_id, .. } => {
+            let hovered_shows_viewer = content_rects
+                .iter()
+                .find(|(_, r)| r.contains(point))
+                .and_then(|(&pid, _)| leaves.iter().find(|l| l.pane_id == pid))
+                .is_some_and(|l| {
+                    l.tabs
+                        .iter()
+                        .find(|t| t.id == l.active_tab_id)
+                        .or_else(|| l.tabs.first())
+                        .is_some_and(|t| t.kind == PaneContentKind::Viewer)
+                });
+            DragKind::Asset {
+                source_pane_id,
+                target_shows_viewer: hovered_shows_viewer,
+            }
+        }
+        other => other,
+    };
+
+    SplitDropGeometry::resolve_target(point, &content_rects, effective_drag, DropSizeLimits::default(), 6.0)
+        .map(|t| WorkspaceDropTarget::Pane {
+            pane_id: t.pane_id,
+            zone: t.zone,
+            preview_rect: t.preview_rect,
+        })
+}
+
+/// Resolves an external cross-window drag target at `point` using the most recent
+/// workspace bounds and pill rectangles cached on `ctx` (falling back to `ctx.content_rect()`).
+pub fn resolve_external_drop_target(
+    ctx: &egui::Context,
+    tree: &WorkspaceTreeUi,
+    point: Pos2,
+    kind: &ExternalWorkspaceDragKind,
+) -> Option<WorkspaceDropTarget> {
+    let cached = ctx.data(|d| d.get_temp::<CachedWorkspaceLayout>(last_layout_id()));
+    let bounds = cached
+        .as_ref()
+        .map(|c| c.bounds)
+        .filter(|r| r.is_positive())
+        .unwrap_or_else(|| ctx.content_rect());
+    let drag = external_drag_kind_to_drag(kind);
+    resolve_drop_target_for_tree(
+        point,
+        tree,
+        bounds,
+        drag,
+        cached.as_ref().map(|c| &c.tab_pill_rects),
+    )
+}
+
+fn external_drag_kind_to_drag(kind: &ExternalWorkspaceDragKind) -> DragKind {
+    match kind {
+        ExternalWorkspaceDragKind::Tab { .. } => DragKind::Tab {
+            source_pane_id: u64::MAX,
+            source_pane_tab_count: 2,
+        },
+        ExternalWorkspaceDragKind::Asset { .. } => DragKind::Asset {
+            source_pane_id: None,
+            target_shows_viewer: false,
+        },
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct ActiveTabDrag {
     tab_id: u64,
     source_pane_id: u64,
     source_pane_tab_count: usize,
+    source_index: usize,
+    title: String,
+    last_emitted_pos: Option<Pos2>,
 }
 
 /// Renders the active `st.extra.workspace_tree` inside `bounds`, emitting
@@ -697,7 +941,6 @@ pub fn show_workspace_tree_with(
     let leaves = collect_leaves(&tree.root);
     let total_leaves = leaves.len();
     let shown_strips = leaves_showing_tab_strip(&tree.root, bounds);
-    let rects_by_pane = leaf_rects(&tree.root, bounds);
 
     let all_tabs: Vec<&WorkspaceLeafTab> = leaves.iter().flat_map(|l| l.tabs.iter()).collect();
     let active_tab_id = leaves
@@ -724,77 +967,238 @@ pub fn show_workspace_tree_with(
     };
 
     render_node(ui, &tree.root, bounds, &mut render_ctx);
-    let tab_bar_rects = render_ctx.tab_bar_rects;
+    let content_rects = render_ctx.content_rects;
     let tab_pill_rects = render_ctx.tab_pill_rects;
 
-    // Drag-to-split, tab bar reorder insertion & tear-off handling while dragging a tab pill.
-    if let Some(drag) = active_drag {
-        let pointer_pos = ui.ctx().input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
-        let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
-        let window_rect = ui.ctx().content_rect();
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            last_layout_id(),
+            CachedWorkspaceLayout {
+                bounds,
+                tab_pill_rects: tab_pill_rects.clone(),
+            },
+        );
+    });
 
-        let tear_off = pointer_pos.is_some_and(|pos| SplitDropGeometry::is_tear_off(pos, window_rect, 12.0));
-        let hovered_bar = if tear_off {
-            None
-        } else {
-            pointer_pos.and_then(|pos| {
-                tab_bar_rects
-                    .iter()
-                    .find(|(_, r)| r.contains(pos))
-                    .map(|(&bar_pane_id, &bar_rect)| {
-                        let pills = tab_pill_rects.get(&bar_pane_id).map_or(&[][..], Vec::as_slice);
-                        let insert_idx = SplitDropGeometry::tab_insertion_index(pos.x, pills);
-                        (bar_pane_id, bar_rect, pills, insert_idx)
-                    })
-            })
-        };
+    let pointer_pos = ui.ctx().input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
+    let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
+    let esc_cancel = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+    let window_rect = ui.ctx().content_rect();
+    let asset_pos_id = ui.make_persistent_id("workspace-active-asset-drag-pos");
 
-        let target = if tear_off || hovered_bar.is_some() {
-            None
+    // 1. In-window Tab Drag (reorder, cross-pane move/split, tear-off & cross-window streaming).
+    if let Some(mut drag) = active_drag {
+        let tab_still_exists = leaves.iter().any(|l| l.tabs.iter().any(|t| t.id == drag.tab_id));
+        if !tab_still_exists || esc_cancel {
+            ui.ctx().data_mut(|d| d.remove_temp::<ActiveTabDrag>(drag_state_id));
+            out.actions.push(Action::CrossWindowDragEnd);
         } else {
-            pointer_pos.and_then(|pos| {
-                SplitDropGeometry::resolve_target(
-                    pos,
-                    &rects_by_pane,
-                    DragKind::Tab {
-                        source_pane_id: drag.source_pane_id,
-                        source_pane_tab_count: drag.source_pane_tab_count,
-                    },
-                    DropSizeLimits::default(),
-                    6.0,
-                )
-            })
-        };
+            let tear_off = pointer_pos.is_some_and(|pos| SplitDropGeometry::is_tear_off(pos, window_rect, 12.0));
+            let target = if tear_off {
+                None
+            } else {
+                pointer_pos.and_then(|pos| {
+                    resolve_drop_target_for_tree(
+                        pos,
+                        tree,
+                        bounds,
+                        DragKind::Tab {
+                            source_pane_id: drag.source_pane_id,
+                            source_pane_tab_count: drag.source_pane_tab_count,
+                        },
+                        Some(&tab_pill_rects),
+                    )
+                })
+            };
 
-        if pointer_down {
-            if let Some((_, bar_rect, pills, insert_idx)) = hovered_bar {
-                paint_tab_insertion_marker(ui.ctx(), f.palette, bar_rect, pills, insert_idx);
-            } else if let Some(t) = target {
-                paint_drop_preview(ui.ctx(), f.palette, t.preview_rect);
-            }
-            ui.ctx().data_mut(|d| d.insert_temp(drag_state_id, drag));
-        } else {
-            if tear_off {
-                out.actions.push(Action::TearOffTabToNewWindow(drag.tab_id));
-            } else if let Some((bar_pane_id, _, _, insert_idx)) = hovered_bar {
-                if bar_pane_id != drag.source_pane_id || drag.source_pane_tab_count > 1 {
-                    out.actions.push(Action::MoveTabToPaneAt {
+            if pointer_down {
+                match target {
+                    Some(WorkspaceDropTarget::TabBar { pane_id: bar_pane_id, bar_rect, insert_index: raw_idx, marker_x }) => {
+                        let same_pane = bar_pane_id == drag.source_pane_id;
+                        let norm_idx = if same_pane {
+                            normalize_tab_insertion_index(raw_idx, Some(drag.source_index))
+                        } else {
+                            raw_idx
+                        };
+                        if !same_pane || (drag.source_pane_tab_count > 1 && norm_idx != drag.source_index) {
+                            paint_tab_insertion_marker_at(ui.ctx(), f.palette, bar_rect, marker_x);
+                        }
+                    }
+                    Some(WorkspaceDropTarget::Pane { preview_rect, .. }) => {
+                        paint_drop_preview(ui.ctx(), f.palette, preview_rect);
+                    }
+                    None => {}
+                }
+                if let Some(pos) = pointer_pos {
+                    paint_drag_ghost_badge(ui.ctx(), f.palette, pos, &drag.title, Icon::Grid);
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    if drag.last_emitted_pos != Some(pos) {
+                        out.actions.push(Action::CrossWindowTabDragUpdate {
+                            tab_id: drag.tab_id,
+                            title: drag.title.clone(),
+                            local_pos: [pos.x, pos.y],
+                        });
+                        drag.last_emitted_pos = Some(pos);
+                    }
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(drag_state_id, drag));
+            } else {
+                if tear_off {
+                    let pos = pointer_pos.unwrap_or(Pos2::ZERO);
+                    out.actions.push(Action::TearOffTabAt {
                         tab_id: drag.tab_id,
-                        target_pane_id: bar_pane_id,
-                        split: None,
-                        index: Some(insert_idx),
+                        local_pos: [pos.x, pos.y],
+                    });
+                } else if let Some(t) = target {
+                    match t {
+                        WorkspaceDropTarget::TabBar { pane_id: bar_pane_id, insert_index: raw_idx, .. } => {
+                            if bar_pane_id == drag.source_pane_id {
+                                let norm_idx = normalize_tab_insertion_index(raw_idx, Some(drag.source_index));
+                                if drag.source_pane_tab_count > 1 && norm_idx != drag.source_index {
+                                    out.actions.push(Action::MoveTabToPaneAt {
+                                        tab_id: drag.tab_id,
+                                        target_pane_id: bar_pane_id,
+                                        split: None,
+                                        index: Some(norm_idx),
+                                    });
+                                }
+                            } else {
+                                out.actions.push(Action::MoveTabToPaneAt {
+                                    tab_id: drag.tab_id,
+                                    target_pane_id: bar_pane_id,
+                                    split: None,
+                                    index: Some(raw_idx),
+                                });
+                            }
+                        }
+                        WorkspaceDropTarget::Pane { pane_id, zone, .. } => {
+                            let split = zone.split_axis().map(|axis| (axis, zone.inserts_first()));
+                            out.actions.push(Action::MoveTabToPaneAt {
+                                tab_id: drag.tab_id,
+                                target_pane_id: pane_id,
+                                split,
+                                index: None,
+                            });
+                        }
+                    }
+                }
+                out.actions.push(Action::CrossWindowDragEnd);
+                ui.ctx().data_mut(|d| d.remove_temp::<ActiveTabDrag>(drag_state_id));
+            }
+        }
+        ui.ctx().data_mut(|d| d.remove_temp::<Pos2>(asset_pos_id));
+    } else if !st.grid_drag_keys.is_empty() || !st.filmstrip_drag_keys.is_empty() {
+        // 2. In-window Asset Drag (Grid thumbnails & Filmstrip tiles) — never interfere over Sidebar.
+        let prev_asset_pos: Option<Pos2> = ui.ctx().data(|d| d.get_temp(asset_pos_id));
+        let in_sidebar = pointer_pos.is_some_and(|pos| pos.x < bounds.min.x && window_rect.contains(pos));
+        let in_inspector = pointer_pos.is_some_and(|pos| pos.x > bounds.max.x && window_rect.contains(pos));
+
+        if esc_cancel {
+            st.grid_drag_keys.clear();
+            st.grid_drag_paths.clear();
+            st.filmstrip_drag_keys.clear();
+            ui.ctx().data_mut(|d| d.remove_temp::<Pos2>(asset_pos_id));
+            out.actions.push(Action::CrossWindowDragEnd);
+        } else if in_sidebar {
+            if prev_asset_pos.is_some() {
+                ui.ctx().data_mut(|d| d.remove_temp::<Pos2>(asset_pos_id));
+                out.actions.push(Action::CrossWindowDragEnd);
+            }
+            if !pointer_down && !st.filmstrip_drag_keys.is_empty() {
+                st.filmstrip_drag_keys.clear();
+            }
+        } else {
+            let source_is_grid = !st.grid_drag_keys.is_empty();
+            let item_keys = if source_is_grid {
+                st.grid_drag_keys.clone()
+            } else {
+                st.filmstrip_drag_keys.clone()
+            };
+            let label = if item_keys.len() == 1 {
+                "1 photo".to_owned()
+            } else {
+                format!("{} photos", item_keys.len())
+            };
+            let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+            let source_pane_id = find_asset_source_pane_id(
+                &leaves,
+                &content_rects,
+                tree.focused_pane_id,
+                press_origin,
+                source_is_grid,
+            );
+            let tear_off = pointer_pos.is_some_and(|pos| {
+                SplitDropGeometry::is_tear_off(pos, window_rect, 12.0) || !window_rect.contains(pos)
+            });
+            let target = if tear_off || in_inspector {
+                None
+            } else {
+                pointer_pos.and_then(|pos| {
+                    resolve_drop_target_for_tree(
+                        pos,
+                        tree,
+                        bounds,
+                        DragKind::Asset {
+                            source_pane_id,
+                            target_shows_viewer: false,
+                        },
+                        Some(&tab_pill_rects),
+                    )
+                })
+            };
+
+            if pointer_down {
+                paint_drop_target(ui.ctx(), f.palette, target);
+                if let Some(pos) = pointer_pos {
+                    paint_drag_ghost_badge(ui.ctx(), f.palette, pos, &label, Icon::Camera);
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    if prev_asset_pos != Some(pos) {
+                        out.actions.push(Action::CrossWindowAssetDragUpdate {
+                            item_keys,
+                            label,
+                            local_pos: [pos.x, pos.y],
+                        });
+                        ui.ctx().data_mut(|d| d.insert_temp(asset_pos_id, pos));
+                    }
+                }
+            } else {
+                if tear_off {
+                    let pos = pointer_pos.unwrap_or(Pos2::ZERO);
+                    out.actions.push(Action::TearOffAssetsAt {
+                        item_keys,
+                        local_pos: [pos.x, pos.y],
+                    });
+                } else if let Some(t) = target {
+                    out.actions.push(Action::DropAssetsOnPaneAt {
+                        item_keys,
+                        target_pane_id: t.target_pane_id(),
+                        split: t.split(),
+                        index: t.tab_index(),
                     });
                 }
-            } else if let Some(t) = target {
-                let split = t.zone.split_axis().map(|axis| (axis, t.zone.inserts_first()));
-                out.actions.push(Action::MoveTabToPaneAt {
-                    tab_id: drag.tab_id,
-                    target_pane_id: t.pane_id,
-                    split,
-                    index: None,
-                });
+                if tear_off || target.is_some() || prev_asset_pos.is_some() {
+                    out.actions.push(Action::CrossWindowDragEnd);
+                }
+                st.grid_drag_keys.clear();
+                st.grid_drag_paths.clear();
+                st.filmstrip_drag_keys.clear();
+                ui.ctx().data_mut(|d| d.remove_temp::<Pos2>(asset_pos_id));
             }
-            ui.ctx().data_mut(|d| d.remove_temp::<ActiveTabDrag>(drag_state_id));
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove_temp::<Pos2>(asset_pos_id));
+        // 3. Cross-window external drag hover preview when another Mirume window drags over this window.
+        if let Some(ext) = st.extra.external_workspace_drag.as_ref() {
+            let drag = external_drag_kind_to_drag(&ext.kind);
+            let target = resolve_drop_target_for_tree(ext.pointer_pos, tree, bounds, drag, Some(&tab_pill_rects));
+            paint_drop_target(ui.ctx(), f.palette, target);
+            if window_rect.contains(ext.pointer_pos) {
+                let (label, icon) = match &ext.kind {
+                    ExternalWorkspaceDragKind::Tab { title } => (title.as_str(), Icon::Grid),
+                    ExternalWorkspaceDragKind::Asset { label, .. } => (label.as_str(), Icon::Camera),
+                };
+                paint_drag_ghost_badge(ui.ctx(), f.palette, ext.pointer_pos, label, icon);
+            }
         }
     }
 
@@ -805,6 +1209,34 @@ pub fn show_workspace_tree_with(
     if let Some(second_pane) = out.panes.get(1) {
         out.split_secondary = Some(second_pane.rect);
     }
+}
+
+fn find_asset_source_pane_id(
+    leaves: &[LeafView<'_>],
+    content_rects: &HashMap<u64, Rect>,
+    focused_pane_id: u64,
+    press_origin: Option<Pos2>,
+    source_is_grid: bool,
+) -> Option<u64> {
+    let want_kind = if source_is_grid { PaneContentKind::Grid } else { PaneContentKind::Viewer };
+    let is_kind = |leaf: &LeafView<'_>| {
+        leaf.tabs
+            .iter()
+            .find(|t| t.id == leaf.active_tab_id)
+            .or_else(|| leaf.tabs.first())
+            .is_some_and(|t| t.kind == want_kind)
+    };
+    if let Some(origin) = press_origin
+        && let Some((&pid, _)) = content_rects.iter().find(|(_, r)| r.contains(origin))
+        && leaves.iter().find(|l| l.pane_id == pid).is_some_and(is_kind)
+    {
+        return Some(pid);
+    }
+    leaves
+        .iter()
+        .find(|l| l.pane_id == focused_pane_id && is_kind(l))
+        .or_else(|| leaves.iter().find(|l| is_kind(l)))
+        .map(|l| l.pane_id)
 }
 
 struct RenderCtx<'a, 'f> {
@@ -952,7 +1384,7 @@ fn render_leaf(
             ui.make_persistent_id(("workspace-pane-focus", pane_id)),
             Sense::click(),
         );
-        if focus_resp.clicked() {
+        if focus_resp.clicked() && !ctx.out.actions.contains(&Action::FocusPane(pane_id)) {
             ctx.out.actions.push(Action::FocusPane(pane_id));
         }
     }
@@ -1004,28 +1436,43 @@ fn render_leaf_tab_bar(
     ui.painter()
         .hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, hairline_color));
 
-    // AccessKit label for the strip ("Active Pane Tabs" when focused in multi-pane).
-    let strip_id = ui.make_persistent_id(("leaf-tab-bar", pane_id));
-    let bar_resp = ui.interact(rect, strip_id, Sense::click_and_drag());
-    bar_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::Role::TabList,
-            true,
-            if marks_focus { "Active Pane Tabs" } else { "Tabs" },
-        )
-    });
-    if rect.min.y <= 2.0 {
-        if bar_resp.drag_started() {
-            ctx.out.actions.push(Action::StartWindowDrag);
-        }
-        if bar_resp.double_clicked() {
-            ctx.out.actions.push(Action::ZoomWindow);
-        }
-    }
+    // Continuous smooth clearance for macOS traffic lights & floating `[Sidebar][+]` / `[Inspector]` chrome.
+    let window_rect = ui.ctx().content_rect();
+    let touches_top = rect.min.y <= window_rect.min.y + 1.0 && !ctx.st.focus_mode;
+    let touches_left = rect.min.x <= window_rect.min.x + 1.0;
+    let touches_right = (rect.max.x - window_rect.max.x).abs() <= 2.0;
+    let sidebar_t = ui.ctx().animate_bool_with_time(
+        egui::Id::unique("sidebar-panel-slide"),
+        !ctx.st.focus_mode && ctx.st.sidebar,
+        0.20,
+    );
+    let inspector_t = ui.ctx().animate_bool_with_time(
+        egui::Id::unique("inspector-panel-slide"),
+        ctx.st.inspector,
+        0.20,
+    );
+    let floating_lead_right = window_rect.min.x + ctx.f.leading_inset.max(10.0) + 64.0;
+    let lead_inset = if touches_top
+        && ((sidebar_t < 0.98 && rect.min.x < floating_lead_right) || (touches_left && !ctx.st.sidebar))
+    {
+        (floating_lead_right - rect.min.x).max(6.0)
+    } else {
+        6.0
+    };
+    let floating_trail_left = window_rect.max.x - 42.0;
+    let trail_inset = if touches_top
+        && ((inspector_t < 0.98 && rect.max.x > floating_trail_left) || (touches_right && !ctx.st.inspector))
+    {
+        (rect.max.x - floating_trail_left).max(6.0)
+    } else {
+        6.0
+    };
 
+    let inner_min_x = rect.min.x + lead_inset;
+    let inner_max_x = (rect.max.x - trail_inset).max(inner_min_x);
     let inner = Rect::from_min_max(
-        Pos2::new(rect.min.x + 6.0, rect.min.y + 3.0),
-        Pos2::new((rect.max.x - 6.0).max(rect.min.x + 6.0), rect.max.y - 4.0),
+        Pos2::new(inner_min_x, rect.min.y + 3.0),
+        Pos2::new(inner_max_x, (rect.max.y - 4.0).max(rect.min.y + 3.0)),
     );
     let count = tabs.len().max(1) as f32;
     let min_needed = count * MIN_TAB_PILL_WIDTH + TAB_PILL_GAP * (count - 1.0);
@@ -1033,6 +1480,10 @@ fn render_leaf_tab_bar(
     let strip_avail_w = (inner.width() - if overflows { 52.0 } else { 26.0 }).max(40.0);
     let share = (strip_avail_w - TAB_PILL_GAP * (count - 1.0)) / count;
     let pill_w = share.floor().clamp(MIN_TAB_PILL_WIDTH, MAX_TAB_PILL_WIDTH);
+
+    // Lay out all interactive child widgets FIRST so window drag never hijacks them.
+    let mut interactive_rects: Vec<Rect> = Vec::with_capacity(tabs.len() + 3);
+    let mut trailing_empty_start = inner.min.x;
 
     ui.scope_builder(
         UiBuilder::new()
@@ -1048,19 +1499,22 @@ fn render_leaf_tab_bar(
             };
 
             let (strip_box, _) = ui.allocate_exact_size(Vec2::new(used_w, TAB_PILL_HEIGHT), Sense::hover());
+            interactive_rects.push(strip_box);
             ui.scope_builder(UiBuilder::new().max_rect(strip_box), |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt(("leaf-tab-scroll", pane_id))
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = TAB_PILL_GAP;
-                            for tab in tabs {
+                            for (tab_index, tab) in tabs.iter().enumerate() {
                                 let formatted = ctx.titles.get(&tab.id);
-                                render_tab_pill(
+                                let pill_rect = render_tab_pill(
                                     ui,
                                     pane_id,
+                                    tab_index,
                                     tabs.len(),
                                     tab,
                                     formatted,
@@ -1070,6 +1524,7 @@ fn render_leaf_tab_bar(
                                     pill_w,
                                     ctx,
                                 );
+                                interactive_rects.push(pill_rect);
                             }
                         });
                     });
@@ -1078,6 +1533,7 @@ fn render_leaf_tab_bar(
             // Overflow chevron dropdown menu
             if overflows {
                 let (ov_rect, ov_resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                interactive_rects.push(ov_rect);
                 if ov_resp.hovered() {
                     ui.painter().rect_filled(ov_rect, CornerRadius::same(5), p.hover);
                 }
@@ -1103,6 +1559,8 @@ fn render_leaf_tab_bar(
 
             // Trailing `+` new tab button (⌥-click duplicates active tab)
             let (plus_rect, plus_resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+            interactive_rects.push(plus_rect);
+            trailing_empty_start = plus_rect.max.x + 2.0;
             if plus_resp.hovered() {
                 ui.painter().rect_filled(plus_rect, CornerRadius::same(5), p.hover);
             }
@@ -1115,19 +1573,60 @@ fn render_leaf_tab_bar(
             let plus_resp = plus_resp.on_hover_text("New Tab (⌥-click to duplicate)");
             if plus_resp.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
-                    ctx.out.actions.push(Action::DuplicateTab(active_tab_id));
+                    ctx.out.actions.push(Action::DuplicateTabInPane {
+                        pane_id,
+                        tab_id: active_tab_id,
+                    });
                 } else {
-                    ctx.out.actions.push(Action::NewTab);
+                    ctx.out.actions.push(Action::NewTabInPane(pane_id));
                 }
             }
         },
     );
+
+    // AccessKit label for the strip (`Sense::hover()` never intercepts pointer clicks/drags).
+    let strip_id = ui.make_persistent_id(("leaf-tab-bar", pane_id));
+    let a11y_resp = ui.interact(rect, strip_id, Sense::hover());
+    a11y_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::TabList,
+            true,
+            if marks_focus { "Active Pane Tabs" } else { "Tabs" },
+        )
+    });
+
+    // Empty trailing drag band registered strictly AFTER & OUTSIDE all child interactive rects.
+    let drag_band = Rect::from_min_max(
+        Pos2::new(trailing_empty_start.min(inner.max.x), rect.min.y),
+        Pos2::new(inner.max.x, rect.max.y),
+    );
+    if drag_band.width() >= 4.0 && drag_band.height() >= 4.0 {
+        let bg_resp = ui.interact(drag_band, strip_id.with("empty-drag"), Sense::click_and_drag());
+        let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+        let pointer_in_child = press_origin.is_some_and(|pt| interactive_rects.iter().any(|r| r.contains(pt)));
+        let drag_active = ctx.active_drag.is_some()
+            || !ctx.st.grid_drag_keys.is_empty()
+            || !ctx.st.filmstrip_drag_keys.is_empty();
+
+        if !is_focused && bg_resp.clicked() && !ctx.out.actions.contains(&Action::FocusPane(pane_id)) {
+            ctx.out.actions.push(Action::FocusPane(pane_id));
+        }
+        if touches_top && !pointer_in_child && !drag_active && !ctx.st.has_open_modal() {
+            if bg_resp.drag_started() {
+                ctx.out.actions.push(Action::StartWindowDrag);
+            }
+            if bg_resp.double_clicked() {
+                ctx.out.actions.push(Action::ZoomWindow);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_tab_pill(
     ui: &mut Ui,
     pane_id: u64,
+    tab_index: usize,
     pane_tab_count: usize,
     tab: &WorkspaceLeafTab,
     formatted: Option<&FormattedTabTitle>,
@@ -1136,7 +1635,7 @@ fn render_tab_pill(
     is_linked: bool,
     width: f32,
     ctx: &mut RenderCtx<'_, '_>,
-) {
+) -> Rect {
     let p = ctx.f.palette;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, TAB_PILL_HEIGHT), Sense::click_and_drag());
     ctx.tab_pill_rects.entry(pane_id).or_default().push(rect);
@@ -1145,6 +1644,8 @@ fn render_tab_pill(
 
     let close_rect = Rect::from_min_size(Pos2::new(rect.left() + 3.0, rect.center().y - 8.0), Vec2::splat(16.0));
     let close_hit = shows_close && resp.interact_pointer_pos().is_some_and(|pos| close_rect.contains(pos));
+    let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+    let started_on_close = shows_close && press_origin.is_some_and(|pos| close_rect.contains(pos));
 
     if resp.middle_clicked() {
         ctx.out.actions.push(Action::CloseTab(tab.id));
@@ -1156,11 +1657,15 @@ fn render_tab_pill(
         }
     }
 
-    if resp.drag_started() {
+    let title_str = formatted.map_or(tab.title.as_str(), |ft| ft.title.as_str());
+    if resp.drag_started() && !started_on_close {
         *ctx.active_drag = Some(ActiveTabDrag {
             tab_id: tab.id,
             source_pane_id: pane_id,
             source_pane_tab_count: pane_tab_count,
+            source_index: tab_index,
+            title: title_str.to_owned(),
+            last_emitted_pos: None,
         });
     }
 
@@ -1284,20 +1789,29 @@ fn render_tab_pill(
     let resp = resp.on_hover_text(tooltip);
     resp.context_menu(|ui| {
         if ui.button("New Tab").clicked() {
-            ctx.out.actions.push(Action::NewTab);
+            ctx.out.actions.push(Action::NewTabInPane(pane_id));
             ui.close();
         }
         if ui.button("Duplicate Tab").clicked() {
-            ctx.out.actions.push(Action::DuplicateTab(tab.id));
+            ctx.out.actions.push(Action::DuplicateTabInPane {
+                pane_id,
+                tab_id: tab.id,
+            });
             ui.close();
         }
         ui.separator();
         if ui.button("Split Right").clicked() {
-            ctx.out.actions.push(Action::SplitFocusedPane(WorkspaceSplitAxis::Horizontal));
+            ctx.out.actions.push(Action::SplitPane {
+                pane_id,
+                axis: WorkspaceSplitAxis::Horizontal,
+            });
             ui.close();
         }
         if ui.button("Split Down").clicked() {
-            ctx.out.actions.push(Action::SplitFocusedPane(WorkspaceSplitAxis::Vertical));
+            ctx.out.actions.push(Action::SplitPane {
+                pane_id,
+                axis: WorkspaceSplitAxis::Vertical,
+            });
             ui.close();
         }
         if ui.button("Move Tab to New Window").clicked() {
@@ -1310,10 +1824,14 @@ fn render_tab_pill(
             ui.close();
         }
         if ui.add_enabled(pane_tab_count > 1, egui::Button::new("Close Other Tabs")).clicked() {
-            ctx.out.actions.push(Action::CloseOtherTabs(tab.id));
+            ctx.out.actions.push(Action::CloseOtherTabsInPane {
+                pane_id,
+                keep_tab_id: tab.id,
+            });
             ui.close();
         }
     });
+    rect
 }
 
 fn paint_link_pane_pill(
@@ -1366,13 +1884,20 @@ fn paint_link_pane_pill(
         return;
     }
 
-    let touches_top_left = photo_rect.min.y <= 2.0
-        && photo_rect.min.x <= 2.0
-        && !ctx.st.sidebar
+    let window_rect = ui.ctx().content_rect();
+    let sidebar_t = ui.ctx().animate_bool_with_time(
+        egui::Id::unique("sidebar-panel-slide"),
+        !ctx.st.focus_mode && ctx.st.sidebar,
+        0.20,
+    );
+    let lead_limit = window_rect.min.x + ctx.f.leading_inset.max(10.0) + 74.0;
+    let touches_top_left = photo_rect.min.y <= window_rect.min.y + 2.0
         && !ctx.st.focus_mode
-        && !left_fs_docked;
+        && !left_fs_docked
+        && ((sidebar_t < 0.98 && photo_rect.min.x < lead_limit)
+            || (photo_rect.min.x <= window_rect.min.x + 2.0 && !ctx.st.sidebar));
     let pill_x = if touches_top_left {
-        photo_rect.min.x + ctx.f.leading_inset.max(10.0) + 74.0
+        lead_limit.max(photo_rect.min.x + 10.0)
     } else {
         photo_rect.min.x + 10.0
     };
@@ -1421,28 +1946,83 @@ fn paint_link_pane_pill(
         });
 }
 
-fn paint_drop_preview(ctx: &egui::Context, p: &Palette, preview_rect: Rect) {
-    let painter = ctx.layer_painter(egui::LayerId::new(Order::Foreground, egui::Id::unique("workspace-drop-preview")));
-    let radius = CornerRadius::same(8);
-    painter.rect_filled(preview_rect, radius, p.accent.gamma_multiply(0.12));
-    painter.rect_stroke(preview_rect, radius, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+fn paint_drop_target(ctx: &egui::Context, p: &Palette, target: Option<WorkspaceDropTarget>) {
+    match target {
+        Some(WorkspaceDropTarget::TabBar { bar_rect, marker_x, .. }) => {
+            paint_tab_insertion_marker_at(ctx, p, bar_rect, marker_x);
+        }
+        Some(WorkspaceDropTarget::Pane { preview_rect, .. }) => {
+            paint_drop_preview(ctx, p, preview_rect);
+        }
+        None => {}
+    }
 }
 
-fn paint_tab_insertion_marker(ctx: &egui::Context, p: &Palette, bar_rect: Rect, pills: &[Rect], insert_idx: usize) {
+fn paint_drop_preview(ctx: &egui::Context, p: &Palette, preview_rect: Rect) {
+    let painter = ctx.layer_painter(egui::LayerId::new(Order::Foreground, egui::Id::unique("workspace-drop-preview")));
+    let radius = CornerRadius::same(10);
+    painter.rect_filled(preview_rect, radius, p.accent.gamma_multiply(0.16));
+    painter.rect_stroke(
+        preview_rect,
+        radius,
+        Stroke::new(2.0, p.accent.gamma_multiply(0.85)),
+        StrokeKind::Inside,
+    );
+}
+
+fn paint_tab_insertion_marker_at(ctx: &egui::Context, p: &Palette, bar_rect: Rect, x: f32) {
     let painter = ctx.layer_painter(egui::LayerId::new(Order::Foreground, egui::Id::unique("workspace-tab-insert")));
-    let x = if pills.is_empty() {
-        bar_rect.min.x + 8.0
-    } else if insert_idx == 0 {
-        pills[0].min.x - 1.0
-    } else if let Some(prev) = pills.get(insert_idx - 1) {
-        prev.max.x + 1.0
-    } else {
-        pills.last().map_or(bar_rect.min.x + 8.0, |r| r.max.x + 1.0)
-    };
+    let clamped_x = x.clamp(bar_rect.min.x + 2.0, (bar_rect.max.x - 2.0).max(bar_rect.min.x + 2.0));
     painter.vline(
-        x,
+        clamped_x,
         (bar_rect.min.y + 4.0)..=(bar_rect.max.y - 5.0),
         Stroke::new(2.0, p.accent),
+    );
+}
+
+fn paint_drag_ghost_badge(ctx: &egui::Context, p: &Palette, ptr: Pos2, label: &str, icon: Icon) {
+    let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, egui::Id::unique("workspace-drag-ghost")));
+    let mut job = LayoutJob::single_section(
+        label.to_owned(),
+        TextFormat {
+            font_id: FontId::new(11.5, semibold()),
+            color: p.text,
+            ..Default::default()
+        },
+    );
+    job.wrap = TextWrapping {
+        max_width: 180.0,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    let pad_x = 8.0;
+    let icon_w = 12.0;
+    let gap = 5.0;
+    let w = (pad_x + icon_w + gap + galley.size().x + pad_x).max(48.0);
+    let h = 24.0;
+    let badge_rect = Rect::from_min_size(Pos2::new(ptr.x + 14.0, ptr.y + 12.0), Vec2::new(w, h));
+    let radius = CornerRadius::same(7);
+    painter.rect_filled(badge_rect, radius, p.surface_elevated.gamma_multiply(0.95));
+    painter.rect_stroke(
+        badge_rect,
+        radius,
+        Stroke::new(1.0, p.accent.gamma_multiply(0.70)),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(badge_rect.min.x + pad_x + icon_w * 0.5, badge_rect.center().y),
+        Vec2::splat(icon_w),
+    );
+    icons::paint(&painter, icon_rect, icon, p.accent);
+    painter.galley(
+        Pos2::new(
+            badge_rect.min.x + pad_x + icon_w + gap,
+            badge_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        p.text,
     );
 }
 
@@ -1456,5 +2036,767 @@ fn scope_icon(scope: &SidebarScope) -> Icon {
         SidebarScope::MissingFiles => Icon::Warning,
         SidebarScope::Bin | SidebarScope::ImmichBin => Icon::Trash,
         SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) => Icon::Cloud,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::i18n::{Language, Tr};
+    use crate::state::{CompareChoice, GridFilter, Settings, SurroundBg};
+    use crate::theme::{Palette, SystemLook};
+
+    fn sample_tab(id: u64, title: &str, kind: PaneContentKind) -> WorkspaceLeafTab {
+        WorkspaceLeafTab {
+            id,
+            title: title.to_owned(),
+            kind,
+            scope: SidebarScope::AllMedia,
+            filtered: false,
+        }
+    }
+
+    #[test]
+    fn tab_reorder_index_normalization_covers_rightward_and_leftward_moves() {
+        // Pure normalization math on [A, B, C] (indices 0, 1, 2):
+        // Dragging A (source 0) between B and C -> raw_index = 2 -> normalized = 1 -> [B, A, C].
+        assert_eq!(normalize_tab_insertion_index(2, Some(0)), 1);
+        // Dragging A (source 0) after C -> raw_index = 3 -> normalized = 2 -> [B, C, A].
+        assert_eq!(normalize_tab_insertion_index(3, Some(0)), 2);
+        // Dragging C (source 2) between A and B -> raw_index = 1 -> normalized = 1 -> [A, C, B].
+        assert_eq!(normalize_tab_insertion_index(1, Some(2)), 1);
+        // Dragging C (source 2) before A -> raw_index = 0 -> normalized = 0 -> [C, A, B].
+        assert_eq!(normalize_tab_insertion_index(0, Some(2)), 0);
+        // Cross-pane drop (source_index = None) keeps raw_index untouched.
+        assert_eq!(normalize_tab_insertion_index(2, None), 2);
+
+        // End-to-end UI test: 3-tab single-pane LeafTabBar (`[A, B, C]`)
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sd = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let roots = [PathBuf::from("/photos")];
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &palette);
+
+        let mut st = WindowUi::default();
+        st.extra.workspace_tree = WorkspaceTreeUi {
+            root: WorkspaceNodeUi::Leaf {
+                pane_id: 1,
+                tabs: vec![
+                    sample_tab(10, "Alpha", PaneContentKind::Grid),
+                    sample_tab(20, "Beta", PaneContentKind::Grid),
+                    sample_tab(30, "Gamma", PaneContentKind::Grid),
+                ],
+                active_tab_id: 10,
+                linked_peer: None,
+            },
+            focused_pane_id: 1,
+            closed_tabs_count: 0,
+        };
+
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let frame = Frame {
+            tr: &tr,
+            palette: &palette,
+            roots: &roots,
+            sidebar_data: &sd,
+            scope: &scope,
+            filter: &filter,
+            tabs: &[],
+            items: &[],
+            total_items: 0,
+            selected_index: None,
+            selected_count: 0,
+            selected_total_bytes: 0,
+            selected_items: &[],
+            selected_item: None,
+            selected_exif: None,
+            selected_note: None,
+            selected_tags: &[],
+            selected_snapshots: &[],
+            selected_copies: &[],
+            active_copy_id: None,
+            styles: &[],
+            has_copied_recipe: false,
+            history_entries: &[],
+            history_cursor: 0,
+            viewing: false,
+            split_active: false,
+            last_scan: None,
+            progress: None,
+            grid_headers: &[],
+            visible_tiles: &[],
+            day_bands: &[],
+            grid_visible_fraction: 1.0,
+            grid_tile: 160.0,
+            grid_scroll_fraction: 0.0,
+            grid_date_range: None,
+            filmstrip_thumbs: &thumbs,
+            filmstrip_thumb_sizes: &thumb_sizes,
+            viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+            compare: CompareChoice::Off,
+            surround_bg: SurroundBg::Dark,
+            histogram: None,
+            video_playing: None,
+            video_time: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_label: None,
+            recipe: None,
+            can_undo_edit: false,
+            can_redo_edit: false,
+            full_screen: false,
+            mac: true,
+            leading_inset: 84.0,
+            surface: "EDR",
+            headroom: None,
+            fps: Some(120.0),
+            cache_bytes: 0,
+            team_status: None,
+            updates_available: false,
+            app_version: "0.1.0",
+            settings: Settings::default(),
+        };
+
+        // Warm up layout to record pill positions.
+        let mut f0 = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+            let mut out = Output::default();
+            show_workspace_tree(ui, bounds, &mut st, &frame, &mut out);
+        });
+        f0.textures_delta.clear();
+
+        let pills = ctx
+            .data(|d| d.get_temp::<CachedWorkspaceLayout>(last_layout_id()))
+            .and_then(|l| l.tab_pill_rects.get(&1).cloned())
+            .expect("3 tab pill rects");
+        assert_eq!(pills.len(), 3);
+
+        // Rightward: drag Tab A (index 0) past B's center, between B and C -> index = 1 ([B, A, C]).
+        let start_a = pills[0].center();
+        let between_b_c = Pos2::new((pills[1].center().x + pills[2].center().x) * 0.5, pills[0].center().y);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(start_a),
+                egui::Event::PointerButton {
+                    pos: start_a,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(between_b_c)],
+        ] {
+            let mut step = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut out = Output::default();
+                    show_workspace_tree(ui, bounds, &mut st, &frame, &mut out);
+                },
+            );
+            step.textures_delta.clear();
+        }
+        let mut right_out = Output::default();
+        let mut f_right = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                events: vec![egui::Event::PointerButton {
+                    pos: between_b_c,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                show_workspace_tree(ui, bounds, &mut st, &frame, &mut right_out);
+            },
+        );
+        f_right.textures_delta.clear();
+        assert!(
+            right_out.actions.contains(&Action::MoveTabToPaneAt {
+                tab_id: 10,
+                target_pane_id: 1,
+                split: None,
+                index: Some(1),
+            }),
+            "expected rightward reorder to index 1 ([B, A, C]), got {:?}",
+            right_out.actions
+        );
+        assert!(!right_out.actions.contains(&Action::StartWindowDrag));
+
+        // Leftward: drag Tab C (index 2) between A and B -> index = 1 ([A, C, B]).
+        let start_c = pills[2].center();
+        let between_a_b = Pos2::new((pills[0].center().x + pills[1].center().x) * 0.5, pills[2].center().y);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(start_c),
+                egui::Event::PointerButton {
+                    pos: start_c,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(between_a_b)],
+        ] {
+            let mut step = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut out = Output::default();
+                    show_workspace_tree(ui, bounds, &mut st, &frame, &mut out);
+                },
+            );
+            step.textures_delta.clear();
+        }
+        let mut left_out = Output::default();
+        let mut f_left = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                events: vec![egui::Event::PointerButton {
+                    pos: between_a_b,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                show_workspace_tree(ui, bounds, &mut st, &frame, &mut left_out);
+            },
+        );
+        f_left.textures_delta.clear();
+        assert!(
+            left_out.actions.contains(&Action::MoveTabToPaneAt {
+                tab_id: 30,
+                target_pane_id: 1,
+                split: None,
+                index: Some(1),
+            }),
+            "expected leftward reorder to index 1 ([A, C, B]), got {:?}",
+            left_out.actions
+        );
+        assert!(!left_out.actions.contains(&Action::StartWindowDrag));
+    }
+
+    #[test]
+    fn single_pane_split_drop_geometry_handles_asset_and_tab_drags_and_external_helper() {
+        let single_tree = WorkspaceTreeUi::default();
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let asset_drag = DragKind::Asset {
+            source_pane_id: Some(1),
+            target_shows_viewer: false,
+        };
+
+        // Single-pane Grid splits cleanly into Left, Right, Top, Bottom; Center self-drop is None.
+        let left = resolve_drop_target_for_tree(Pos2::new(60.0, 360.0), &single_tree, bounds, asset_drag, None)
+            .expect("left split");
+        assert_eq!(left.target_pane_id(), 1);
+        assert_eq!(left.split(), Some((WorkspaceSplitAxis::Horizontal, true)));
+
+        let right = resolve_drop_target_for_tree(Pos2::new(1220.0, 360.0), &single_tree, bounds, asset_drag, None)
+            .expect("right split");
+        assert_eq!(right.split(), Some((WorkspaceSplitAxis::Horizontal, false)));
+
+        let top = resolve_drop_target_for_tree(Pos2::new(640.0, 40.0), &single_tree, bounds, asset_drag, None)
+            .expect("top split");
+        assert_eq!(top.split(), Some((WorkspaceSplitAxis::Vertical, true)));
+
+        let bottom = resolve_drop_target_for_tree(Pos2::new(640.0, 680.0), &single_tree, bounds, asset_drag, None)
+            .expect("bottom split");
+        assert_eq!(bottom.split(), Some((WorkspaceSplitAxis::Vertical, false)));
+
+        assert!(
+            resolve_drop_target_for_tree(Pos2::new(640.0, 360.0), &single_tree, bounds, asset_drag, None).is_none(),
+            "dropping dragged grid asset onto its own grid center must be a no-op"
+        );
+
+        // Multi-tab single-pane allows splitting itself via DragKind::Tab onto any edge.
+        let multi_tab_single = WorkspaceTreeUi {
+            root: WorkspaceNodeUi::Leaf {
+                pane_id: 1,
+                tabs: vec![
+                    sample_tab(1, "All Media", PaneContentKind::Grid),
+                    sample_tab(2, "Selects", PaneContentKind::Grid),
+                ],
+                active_tab_id: 1,
+                linked_peer: None,
+            },
+            focused_pane_id: 1,
+            closed_tabs_count: 0,
+        };
+        let tab_drag = DragKind::Tab {
+            source_pane_id: 1,
+            source_pane_tab_count: 2,
+        };
+        let tab_right = resolve_drop_target_for_tree(Pos2::new(1220.0, 360.0), &multi_tab_single, bounds, tab_drag, None)
+            .expect("single-pane multi-tab can split right");
+        assert_eq!(tab_right.split(), Some((WorkspaceSplitAxis::Horizontal, false)));
+
+        // External cross-window drag target resolution (works on single-pane Center too!).
+        let ctx = egui::Context::default();
+        let ext_tab = ExternalWorkspaceDragKind::Tab {
+            title: "Other Window Tab".to_owned(),
+        };
+        let ext_center = resolve_external_drop_target(&ctx, &single_tree, Pos2::new(640.0, 360.0), &ext_tab);
+        // Without cached bounds, falls back to ctx.content_rect(); let's test explicit bounds via resolve_drop_target_for_tree:
+        let _ = ext_center;
+        let ext_center_explicit = resolve_drop_target_for_tree(
+            Pos2::new(640.0, 360.0),
+            &single_tree,
+            bounds,
+            external_drag_kind_to_drag(&ext_tab),
+            None,
+        )
+        .expect("external tab can merge onto center of another window's single pane");
+        assert_eq!(ext_center_explicit.target_pane_id(), 1);
+        assert_eq!(ext_center_explicit.split(), None);
+        assert_eq!(ext_center_explicit.tab_index(), None);
+
+        // Dropping onto a multi-tab single pane's LeafTabBar resolves to TabBar insertion slot.
+        let bar_drop = resolve_drop_target_for_tree(
+            Pos2::new(260.0, 14.0),
+            &multi_tab_single,
+            bounds,
+            external_drag_kind_to_drag(&ExternalWorkspaceDragKind::Asset {
+                keys: vec![42],
+                label: "1 photo".to_owned(),
+            }),
+            None,
+        )
+        .expect("asset drop on LeafTabBar");
+        assert!(matches!(
+            bar_drop,
+            WorkspaceDropTarget::TabBar { pane_id: 1, insert_index: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn in_window_asset_drag_splits_single_pane_respects_sidebar_and_tears_off() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sd = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let roots = [PathBuf::from("/photos")];
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let workspace_bounds = Rect::from_min_max(Pos2::new(220.0, 0.0), Pos2::new(1280.0, 720.0));
+
+        let frame = Frame {
+            tr: &tr,
+            palette: &palette,
+            roots: &roots,
+            sidebar_data: &sd,
+            scope: &scope,
+            filter: &filter,
+            tabs: &[],
+            items: &[],
+            total_items: 0,
+            selected_index: None,
+            selected_count: 0,
+            selected_total_bytes: 0,
+            selected_items: &[],
+            selected_item: None,
+            selected_exif: None,
+            selected_note: None,
+            selected_tags: &[],
+            selected_snapshots: &[],
+            selected_copies: &[],
+            active_copy_id: None,
+            styles: &[],
+            has_copied_recipe: false,
+            history_entries: &[],
+            history_cursor: 0,
+            viewing: false,
+            split_active: false,
+            last_scan: None,
+            progress: None,
+            grid_headers: &[],
+            visible_tiles: &[],
+            day_bands: &[],
+            grid_visible_fraction: 1.0,
+            grid_tile: 160.0,
+            grid_scroll_fraction: 0.0,
+            grid_date_range: None,
+            filmstrip_thumbs: &thumbs,
+            filmstrip_thumb_sizes: &thumb_sizes,
+            viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+            compare: CompareChoice::Off,
+            surround_bg: SurroundBg::Dark,
+            histogram: None,
+            video_playing: None,
+            video_time: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_label: None,
+            recipe: None,
+            can_undo_edit: false,
+            can_redo_edit: false,
+            full_screen: false,
+            mac: true,
+            leading_inset: 84.0,
+            surface: "EDR",
+            headroom: None,
+            fps: Some(120.0),
+            cache_bytes: 0,
+            team_status: None,
+            updates_available: false,
+            app_version: "0.1.0",
+            settings: Settings::default(),
+        };
+
+        // 1. Hovering over Sidebar does NOT consume or clear grid_drag_keys on release.
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &palette);
+        let mut st = WindowUi {
+            grid_drag_keys: vec![101, 102],
+            ..WindowUi::default()
+        };
+        let sidebar_pos = Pos2::new(110.0, 300.0);
+        let mut sidebar_out = Output::default();
+        let mut f_sb = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(sidebar_pos),
+                    egui::Event::PointerButton {
+                        pos: sidebar_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                show_workspace_tree(ui, workspace_bounds, &mut st, &frame, &mut sidebar_out);
+            },
+        );
+        f_sb.textures_delta.clear();
+        assert_eq!(st.grid_drag_keys, vec![101, 102]);
+        assert!(sidebar_out.actions.is_empty());
+
+        // 2. Dragging onto Right split edge of single-pane workspace emits CrossWindowAssetDragUpdate & DropAssetsOnPaneAt.
+        let right_edge = Pos2::new(1220.0, 360.0);
+        let mut drag_out = Output::default();
+        let mut f_drag = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(right_edge)],
+                ..Default::default()
+            },
+            |ui| {
+                show_workspace_tree(ui, workspace_bounds, &mut st, &frame, &mut drag_out);
+            },
+        );
+        f_drag.textures_delta.clear();
+        assert!(drag_out.actions.iter().any(|a| matches!(
+            a,
+            Action::CrossWindowAssetDragUpdate { item_keys, label, .. }
+            if item_keys == &[101, 102] && label == "2 photos"
+        )));
+
+        let mut drop_out = Output::default();
+        let mut f_drop = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerButton {
+                    pos: right_edge,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                show_workspace_tree(ui, workspace_bounds, &mut st, &frame, &mut drop_out);
+            },
+        );
+        f_drop.textures_delta.clear();
+        assert!(drop_out.actions.contains(&Action::DropAssetsOnPaneAt {
+            item_keys: vec![101, 102],
+            target_pane_id: 1,
+            split: Some((WorkspaceSplitAxis::Horizontal, false)),
+            index: None,
+        }));
+        assert!(drop_out.actions.contains(&Action::CrossWindowDragEnd));
+        assert!(st.grid_drag_keys.is_empty());
+
+        // 3. Releasing Filmstrip asset outside window emits TearOffAssetsAt + CrossWindowDragEnd.
+        st.filmstrip_drag_keys = vec![77];
+        let outside = Pos2::new(1340.0, 200.0);
+        let mut f_step = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(outside),
+                    egui::Event::PointerButton {
+                        pos: outside,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let mut o = Output::default();
+                show_workspace_tree(ui, workspace_bounds, &mut st, &frame, &mut o);
+            },
+        );
+        f_step.textures_delta.clear();
+        let mut tear_out = Output::default();
+        let mut f_tear = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                show_workspace_tree(ui, workspace_bounds, &mut st, &frame, &mut tear_out);
+            },
+        );
+        f_tear.textures_delta.clear();
+        assert!(tear_out.actions.contains(&Action::TearOffAssetsAt {
+            item_keys: vec![77],
+            local_pos: [1340.0, 200.0],
+        }));
+        assert!(tear_out.actions.contains(&Action::CrossWindowDragEnd));
+        assert!(st.filmstrip_drag_keys.is_empty());
+    }
+
+    #[test]
+    fn unfocused_pane_new_tab_action_external_drag_overlay_and_window_drag_guard() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sd = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let roots = [PathBuf::from("/photos")];
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        let frame = Frame {
+            tr: &tr,
+            palette: &palette,
+            roots: &roots,
+            sidebar_data: &sd,
+            scope: &scope,
+            filter: &filter,
+            tabs: &[],
+            items: &[],
+            total_items: 0,
+            selected_index: None,
+            selected_count: 0,
+            selected_total_bytes: 0,
+            selected_items: &[],
+            selected_item: None,
+            selected_exif: None,
+            selected_note: None,
+            selected_tags: &[],
+            selected_snapshots: &[],
+            selected_copies: &[],
+            active_copy_id: None,
+            styles: &[],
+            has_copied_recipe: false,
+            history_entries: &[],
+            history_cursor: 0,
+            viewing: false,
+            split_active: false,
+            last_scan: None,
+            progress: None,
+            grid_headers: &[],
+            visible_tiles: &[],
+            day_bands: &[],
+            grid_visible_fraction: 1.0,
+            grid_tile: 160.0,
+            grid_scroll_fraction: 0.0,
+            grid_date_range: None,
+            filmstrip_thumbs: &thumbs,
+            filmstrip_thumb_sizes: &thumb_sizes,
+            viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+            compare: CompareChoice::Off,
+            surround_bg: SurroundBg::Dark,
+            histogram: None,
+            video_playing: None,
+            video_time: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_label: None,
+            recipe: None,
+            can_undo_edit: false,
+            can_redo_edit: false,
+            full_screen: false,
+            mac: true,
+            leading_inset: 84.0,
+            surface: "EDR",
+            headroom: None,
+            fps: Some(120.0),
+            cache_bytes: 0,
+            team_status: None,
+            updates_available: false,
+            app_version: "0.1.0",
+            settings: Settings::default(),
+        };
+
+        // 2-pane split: Pane 1 (focused), Pane 2 (unfocused, 2 tabs -> shows LeafTabBar).
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &palette);
+        let mut st = WindowUi {
+            sidebar: true,
+            inspector: true,
+            ..WindowUi::default()
+        };
+        split_leaf(
+            &mut st.extra.workspace_tree,
+            1,
+            WorkspaceSplitAxis::Horizontal,
+            false,
+            2,
+            10,
+            sample_tab(2, "Selects", PaneContentKind::Grid),
+            0.5,
+        );
+        if let WorkspaceNodeUi::Split { second, .. } = &mut st.extra.workspace_tree.root
+            && let WorkspaceNodeUi::Leaf { tabs, .. } = second.as_mut()
+        {
+            tabs.push(sample_tab(3, "Bin", PaneContentKind::Grid));
+        }
+        st.extra.workspace_tree.focused_pane_id = 1;
+
+        // Warm-up pass + external cross-window drag overlay rendering.
+        st.extra.external_workspace_drag = Some(crate::state::ExternalWorkspaceDragUi {
+            kind: ExternalWorkspaceDragKind::Tab {
+                title: "Remote Tab".into(),
+            },
+            pointer_pos: Pos2::new(1210.0, 360.0),
+        });
+        let mut full0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                ..Default::default()
+            },
+            |ui| {
+                let mut o = Output::default();
+                show_workspace_tree(ui, bounds, &mut st, &frame, &mut o);
+            },
+        );
+        full0.textures_delta.clear();
+        assert_eq!(last_workspace_bounds(&ctx), Some(bounds));
+        let resolved = resolve_external_drop_target(
+            &ctx,
+            &st.extra.workspace_tree,
+            Pos2::new(1210.0, 360.0),
+            &ExternalWorkspaceDragKind::Tab {
+                title: "Remote Tab".into(),
+            },
+        )
+        .expect("external drop target resolves against cached layout");
+        assert_eq!(resolved.target_pane_id(), 2);
+        assert_eq!(resolved.split(), Some((WorkspaceSplitAxis::Horizontal, false)));
+        st.extra.external_workspace_drag = None;
+
+        // Clicking `+` on unfocused Pane 2 must emit `Action::NewTabInPane(2)` (not `NewTab` or `StartWindowDrag`).
+        let pills_p2 = ctx
+            .data(|d| d.get_temp::<CachedWorkspaceLayout>(last_layout_id()))
+            .and_then(|l| l.tab_pill_rects.get(&2).cloned())
+            .expect("pane 2 pills");
+        let plus_center = Pos2::new(pills_p2.last().unwrap().max.x + 4.0 + 11.0, pills_p2[0].center().y);
+        let mut plus_out = Output::default();
+        for pressed in [true, false] {
+            let mut o = Output::default();
+            let mut f_p = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    events: vec![
+                        egui::Event::PointerMoved(plus_center),
+                        egui::Event::PointerButton {
+                            pos: plus_center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    show_workspace_tree(ui, bounds, &mut st, &frame, &mut o);
+                },
+            );
+            f_p.textures_delta.clear();
+            plus_out.actions.extend(o.actions);
+        }
+        assert!(
+            plus_out.actions.contains(&Action::NewTabInPane(2)),
+            "unfocused pane `+` must emit NewTabInPane(2), got {:?}",
+            plus_out.actions
+        );
+        assert!(!plus_out.actions.contains(&Action::NewTab));
+        assert!(!plus_out.actions.contains(&Action::StartWindowDrag));
+
+        // Dragging empty trailing space of top-edge tab bar (`x = 580, y = 14`) emits `StartWindowDrag`.
+        let empty_start = Pos2::new(580.0, 14.0);
+        let empty_move = Pos2::new(600.0, 20.0);
+        let mut drag_win_actions = Vec::new();
+        for events in [
+            vec![
+                egui::Event::PointerMoved(empty_start),
+                egui::Event::PointerButton {
+                    pos: empty_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(empty_move)],
+            vec![egui::Event::PointerButton {
+                pos: empty_move,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let mut o = Output::default();
+            let mut f_w = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    show_workspace_tree(ui, bounds, &mut st, &frame, &mut o);
+                },
+            );
+            f_w.textures_delta.clear();
+            drag_win_actions.extend(o.actions);
+        }
+        assert!(
+            drag_win_actions.contains(&Action::StartWindowDrag),
+            "dragging empty trailing tab bar space should emit StartWindowDrag, got {drag_win_actions:?}"
+        );
     }
 }

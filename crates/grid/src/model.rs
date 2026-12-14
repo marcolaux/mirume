@@ -10,10 +10,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::item::{Item, Run, SortOrder, day_runs, find, locate};
+use crate::item::{Item, Run, SortOrder, day_runs};
 use crate::layout::{Hit, Layout, LayoutOptions, Mode, Params, Placed, Rect};
 use crate::nav::{self, Nav};
-use crate::selection::{Modifiers, Selection};
+use crate::selection::{Modifiers, Selection, nearest_surviving_index};
 
 /// Position of an item within a connected Virtual-Copy family rail (matching
 /// Swift `AssetCell.swift` `CopyGroupPosition`).
@@ -30,14 +30,33 @@ pub enum CopyGroupRole {
     Trailing,
 }
 
-/// Which item stays put through a relayout, and where on screen.
+/// Which item stays put through a relayout, and where on screen (matching
+/// macOS Swift `AssetGridController.PlaceAnchor`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Anchor {
-    pub key: i64,
-    pub id: i64,
-    /// The item's centre along the scroll axis, as a fraction of the viewport.
-    pub fraction: f64,
+pub enum PlaceAnchor {
+    /// Resting at the very top: stays at `scroll == 0.0` across reflows and
+    /// streaming deliveries.
+    Top,
+    /// Resting at the very bottom: stays pinned at `max_scroll()`.
+    Bottom,
+    /// Keeps `id`'s center at `fraction` of the visible viewport band.
+    Item { id: i64, fraction: f32 },
+    /// Places `id`'s leading edge flush with the top of the visible band.
+    ItemAtTop { id: i64 },
 }
+
+impl PlaceAnchor {
+    /// Returns the anchored item id if this anchor names a specific item.
+    pub fn id(self) -> Option<i64> {
+        match self {
+            Self::Top | Self::Bottom => None,
+            Self::Item { id, .. } | Self::ItemAtTop { id } => Some(id),
+        }
+    }
+}
+
+/// Backwards-compatible alias for [`PlaceAnchor`].
+pub type Anchor = PlaceAnchor;
 
 /// What the renderer draws: an immutable snapshot of the model.
 #[derive(Clone, Debug)]
@@ -80,6 +99,11 @@ impl ViewSlot {
         self.0.serial.load(Ordering::Acquire)
     }
 
+    /// Publishes an externally built [`View`] into this slot.
+    pub fn publish(&self, view: Arc<View>) {
+        self.put(view);
+    }
+
     fn put(&self, view: Arc<View>) {
         let serial = view.serial;
         *self.0.view.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
@@ -92,6 +116,10 @@ const REVEAL_PAD: f64 = 8.0;
 
 pub struct GridModel {
     items: Arc<Vec<Item>>,
+    /// Exact `item.id -> index` lookup so anchoring never depends on `(key, id)`
+    /// sort monotonicity (Filename / Size / Rating sorts, duplicate timestamps,
+    /// negative virtual-copy ids).
+    id_to_index: HashMap<i64, usize>,
     order: SortOrder,
     runs: Vec<Run>,
     layout: Arc<Layout>,
@@ -99,10 +127,10 @@ pub struct GridModel {
     scroll: f64,
     top_inset: f64,
     group_by_day: bool,
-    /// Kept through relayouts until the user scrolls, so a series of
-    /// relayouts (a resize, a zoom drag, scan ticks) never walks the place
-    /// away (the Swift grid's `placeAnchor` rule).
-    sticky: Option<Anchor>,
+    /// Kept through relayouts until the user scrolls or changes selection, so a
+    /// series of relayouts (a resize, a zoom drag, scan ticks) never walks the
+    /// place away (the Swift grid's `placeAnchor` rule).
+    sticky: Option<PlaceAnchor>,
     selection: Arc<Selection>,
     copy_rails: Arc<HashMap<i64, CopyGroupRole>>,
     paired_items: Arc<HashSet<i64>>,
@@ -115,11 +143,16 @@ pub struct GridModel {
 impl GridModel {
     /// `params` gives the viewport in points, the tile size and the mode.
     pub fn new(items: Vec<Item>, order: SortOrder, params: Params, scale: f64) -> GridModel {
+        let mut id_to_index = HashMap::with_capacity(items.len());
+        for (i, it) in items.iter().enumerate() {
+            id_to_index.entry(it.id).or_insert(i);
+        }
         let runs = day_runs(&items);
         let layout = Arc::new(Layout::new(&runs, items.len() as u32, params));
         let selection = Arc::new(Selection::new(items.len() as u32));
         GridModel {
             items: Arc::new(items),
+            id_to_index,
             order,
             runs,
             layout,
@@ -227,27 +260,112 @@ impl GridModel {
         self.show_original
     }
 
-    /// The anchor the next relayout keeps in place: the sticky one, or the
-    /// middle item if the user scrolled since the last relayout.
-    pub fn place_anchor(&self) -> Option<Anchor> {
-        self.sticky.or_else(|| self.anchor())
+    /// The anchor the next relayout keeps in place: the sticky one, or a fresh
+    /// capture if the user scrolled or changed selection since the last relayout.
+    pub fn place_anchor(&self) -> Option<PlaceAnchor> {
+        self.sticky.or_else(|| self.capture_anchor())
     }
 
-    /// The item nearest the middle of the viewport, and where it sits.
-    pub fn anchor(&self) -> Option<Anchor> {
-        let (index, fraction) = self.layout.middle(self.scroll)?;
+    /// Sets the sticky anchor (e.g. for per-tab/scope persistence) and applies
+    /// it immediately if items are loaded.
+    pub fn set_place_anchor(&mut self, anchor: Option<PlaceAnchor>) {
+        self.sticky = anchor;
+        if self.items.is_empty() {
+            return;
+        }
+        if let Some(a) = anchor {
+            let before = self.scroll;
+            if !self.apply_anchor(a) {
+                self.sticky = None;
+            }
+            self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll());
+            if self.scroll != before {
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Clears any sticky anchor (e.g. when switching tabs or scopes).
+    pub fn clear_sticky(&mut self) {
+        self.sticky = None;
+    }
+
+    /// Captures the current viewport anchor using macOS Swift `captureAnchor()`
+    /// rules: `Top` when at top (`scroll <= 1.0`), `Bottom` when at bottom
+    /// (`max_scroll > 1.0 && scroll >= max_scroll - 1.0`), otherwise the visible
+    /// selected item closest to viewport center, or the nearest visible item.
+    pub fn capture_anchor(&self) -> Option<PlaceAnchor> {
+        if self.items.is_empty() {
+            return None;
+        }
+        if self.scroll <= 1.0 {
+            return Some(PlaceAnchor::Top);
+        }
+        let max_scroll = self.layout.max_scroll();
+        if max_scroll > 1.0 && self.scroll >= max_scroll - 1.0 {
+            return Some(PlaceAnchor::Bottom);
+        }
+        let (band_start, band_len) = self.layout.visible_band(self.scroll);
+        let (cx, cy) = match self.mode() {
+            Mode::Grid => (self.layout.params.viewport_w / 2.0, band_start + band_len / 2.0),
+            Mode::Strip => (band_start + band_len / 2.0, self.layout.params.viewport_h / 2.0),
+        };
+        let mut best_selected: Option<(f64, u32, Rect)> = None;
+        let mut best_any: Option<(f64, u32, Rect)> = None;
+        self.layout.visit(band_start, band_start + band_len, |p| {
+            if let Placed::Tile { index, rect } = p {
+                let (start, len) = self.layout.main_axis(&rect);
+                if start + len <= band_start || start >= band_start + band_len {
+                    return;
+                }
+                let d = (rect.x + rect.w / 2.0 - cx).hypot(rect.y + rect.h / 2.0 - cy);
+                if self.selection.contains(index) && best_selected.is_none_or(|(b, _, _)| d < b) {
+                    best_selected = Some((d, index, rect));
+                }
+                if best_any.is_none_or(|(b, _, _)| d < b) {
+                    best_any = Some((d, index, rect));
+                }
+            }
+        });
+        let (index, rect) = match best_selected.or(best_any) {
+            Some((_, idx, rect)) => (idx, rect),
+            None => {
+                let idx = self.layout.nearest(cx, cy)?;
+                (idx, self.layout.item_rect(idx))
+            }
+        };
+        let (start, len) = self.layout.main_axis(&rect);
+        let fraction = ((start + len / 2.0 - band_start) / band_len).clamp(0.0, 1.0) as f32;
         let it = self.items.get(index as usize)?;
-        Some(Anchor { key: it.key, id: it.id, fraction })
+        Some(PlaceAnchor::Item { id: it.id, fraction })
     }
 
-    /// How far, in points, `anchor`'s item moved on screen since it was taken.
-    pub fn drift(&self, anchor: &Anchor) -> Option<f64> {
-        let index = find(&self.items, self.order, anchor.key, anchor.id)?;
-        let r = self.layout.item_rect(index);
-        let (start, len) = self.layout.main_axis(&r);
-        let view = self.layout.viewport_len();
-        let now = (start + len / 2.0 - self.scroll) / view;
-        Some((now - anchor.fraction).abs() * view)
+    /// Backwards-compatible alias for [`Self::capture_anchor`].
+    pub fn anchor(&self) -> Option<PlaceAnchor> {
+        self.capture_anchor()
+    }
+
+    /// How far, in points, `anchor`'s target moved on screen since it was taken.
+    pub fn drift(&self, anchor: &PlaceAnchor) -> Option<f64> {
+        match *anchor {
+            PlaceAnchor::Top => (!self.items.is_empty()).then_some(self.scroll.abs()),
+            PlaceAnchor::Bottom => (!self.items.is_empty()).then_some((self.scroll - self.layout.max_scroll()).abs()),
+            PlaceAnchor::Item { id, fraction } => {
+                let index = *self.id_to_index.get(&id)? as u32;
+                let r = self.layout.item_rect(index);
+                let (start, len) = self.layout.main_axis(&r);
+                let (band_start, band_len) = self.layout.visible_band(self.scroll);
+                let now = (start + len / 2.0 - band_start) / band_len;
+                Some((now - f64::from(fraction)).abs() * band_len)
+            }
+            PlaceAnchor::ItemAtTop { id } => {
+                let index = *self.id_to_index.get(&id)? as u32;
+                let r = self.layout.item_rect(index);
+                let (start, _) = self.layout.main_axis(&r);
+                let (band_start, _) = self.layout.visible_band(self.scroll);
+                Some((start - band_start).abs())
+            }
+        }
     }
 
     /// Converts a point in the viewport (points, origin top left) to document coordinates.
@@ -389,28 +507,76 @@ impl GridModel {
         LayoutOptions { top_inset: self.top_inset, group_by_day: self.group_by_day }
     }
 
+    fn apply_anchor(&mut self, anchor: PlaceAnchor) -> bool {
+        match anchor {
+            PlaceAnchor::Top => {
+                self.scroll = 0.0;
+                true
+            }
+            PlaceAnchor::Bottom => {
+                self.scroll = self.layout.max_scroll();
+                true
+            }
+            PlaceAnchor::Item { id, fraction } => {
+                if let Some(&idx) = self.id_to_index.get(&id) {
+                    self.scroll = self.layout.scroll_to_place(idx as u32, f64::from(fraction));
+                    true
+                } else {
+                    false
+                }
+            }
+            PlaceAnchor::ItemAtTop { id } => {
+                if let Some(&idx) = self.id_to_index.get(&id) {
+                    self.scroll = self.layout.scroll_to_place_at_top(idx as u32);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     fn relayout(&mut self, params: Params, items: Option<(Vec<Item>, SortOrder)>) {
-        let anchor = self.sticky.or_else(|| self.anchor());
+        let anchor = self.sticky.or_else(|| self.capture_anchor());
         self.sticky = anchor;
-        if let Some((items, order)) = items {
-            let selection = self.selection.remap(&self.items, &items, order);
-            self.runs = day_runs(&items);
-            self.items = Arc::new(items);
+        let mut removed_fallback: Option<u32> = None;
+        if let Some((new_items, order)) = items {
+            let mut new_id_to_index = HashMap::with_capacity(new_items.len());
+            for (i, it) in new_items.iter().enumerate() {
+                new_id_to_index.entry(it.id).or_insert(i);
+            }
+            if let Some(PlaceAnchor::Item { id, .. } | PlaceAnchor::ItemAtTop { id }) = anchor
+                && !new_id_to_index.contains_key(&id)
+                && !new_items.is_empty()
+                && let Some(&old_idx) = self.id_to_index.get(&id)
+            {
+                removed_fallback = nearest_surviving_index(&self.items, old_idx, &new_id_to_index);
+            }
+            let selection = self.selection.remap_with_index(&self.items, &new_id_to_index, new_items.len());
+            self.runs = day_runs(&new_items);
+            self.items = Arc::new(new_items);
+            self.id_to_index = new_id_to_index;
             self.order = order;
             self.selection = Arc::new(selection);
         }
         let opts = self.layout_options();
         self.layout = Arc::new(Layout::new_with_options(&self.runs, self.items.len() as u32, params, opts));
-        if let Some(a) = anchor {
-            // A removed anchor item keeps the place of its neighbour.
-            let index = match locate(&self.items, self.order, a.key, a.id) {
-                Ok(i) => Some(i),
-                Err(i) if !self.items.is_empty() => Some(i.min(self.items.len() as u32 - 1)),
-                Err(_) => None,
-            };
-            if let Some(index) = index {
-                self.scroll = self.layout.scroll_to_place(index, a.fraction);
+        if !self.items.is_empty()
+            && let Some(a) = anchor
+            && !self.apply_anchor(a)
+        {
+            match (a, removed_fallback) {
+                (PlaceAnchor::Item { fraction, .. }, Some(idx)) => {
+                    self.scroll = self.layout.scroll_to_place(idx, f64::from(fraction));
+                }
+                (PlaceAnchor::ItemAtTop { .. }, Some(idx)) => {
+                    self.scroll = self.layout.scroll_to_place_at_top(idx);
+                }
+                _ => {
+                    self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll());
+                }
             }
+            self.sticky = self.capture_anchor();
         }
         self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll());
         self.dirty = true;
@@ -424,7 +590,7 @@ impl GridModel {
         if (next - self.top_inset).abs() <= 0.5 && !(next == 0.0 && self.top_inset != 0.0) {
             return;
         }
-        let at_top = self.scroll <= 0.5 && self.sticky.is_none();
+        let at_top = self.scroll <= 1.0 && matches!(self.sticky, None | Some(PlaceAnchor::Top));
         self.top_inset = next;
         if at_top {
             self.layout = Arc::new(Layout::new_with_options(
@@ -449,14 +615,33 @@ impl GridModel {
     }
 
     /// A new viewport (points) or display scale.
+    ///
+    /// When only `height` changes (`width` unchanged), scroll stays fixed
+    /// (clamped to the new `max_scroll`) and any sticky anchor is re-captured
+    /// in the new viewport height (Swift `adjustWithoutReflow`).
     pub fn set_viewport(&mut self, width: f64, height: f64, scale: f64) {
         let mut p = self.layout.params;
+        let width_changed = p.viewport_w != width;
+        let height_changed = p.viewport_h != height;
         p.viewport_w = width;
         p.viewport_h = height;
+        let scale_changed = self.scale != scale;
         self.scale = scale;
-        if p != self.layout.params {
+        if !width_changed && height_changed {
+            self.layout = Arc::new(Layout::new_with_options(
+                &self.runs,
+                self.items.len() as u32,
+                p,
+                self.layout_options(),
+            ));
+            self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll());
+            if self.sticky.is_some() && !self.items.is_empty() {
+                self.sticky = self.capture_anchor();
+            }
+            self.dirty = true;
+        } else if p != self.layout.params {
             self.relayout(p, None);
-        } else {
+        } else if scale_changed {
             self.dirty = true;
         }
     }
@@ -497,6 +682,7 @@ impl GridModel {
     pub fn click(&mut self, x: f64, y: f64, mods: Modifiers) -> Option<Hit> {
         let hit = self.hit(x, y);
         let sel = Arc::make_mut(&mut self.selection);
+        let prev_empty = sel.is_empty();
         match hit {
             Some(Hit::Tile(i)) => sel.apply(i, mods),
             Some(Hit::Header(n)) => {
@@ -510,6 +696,9 @@ impl GridModel {
             }
             None if !(mods.toggle || mods.extend) => sel.clear(),
             None => {}
+        }
+        if hit.is_some() || !prev_empty {
+            self.sticky = None;
         }
         self.dirty = true;
         hit
@@ -548,6 +737,7 @@ impl GridModel {
 
     pub fn select_all(&mut self) {
         Arc::make_mut(&mut self.selection).select_all();
+        self.sticky = None;
         self.dirty = true;
     }
 
@@ -559,19 +749,23 @@ impl GridModel {
                 sel.apply(i, Modifiers::NONE);
                 self.reveal(i);
             }
-            None => sel.clear(),
+            None => {
+                sel.clear();
+                self.sticky = None;
+            }
         }
         self.dirty = true;
     }
 
     pub fn clear_selection(&mut self) {
         Arc::make_mut(&mut self.selection).clear();
+        self.sticky = None;
         self.dirty = true;
     }
 
     /// Selects the item with `id`, if present, and reveals it.
     pub fn select_id(&mut self, id: i64) -> Option<u32> {
-        let index = self.items.iter().position(|it| it.id == id)? as u32;
+        let index = *self.id_to_index.get(&id)? as u32;
         Arc::make_mut(&mut self.selection).select_only(index);
         self.reveal(index);
         self.dirty = true;
@@ -638,21 +832,31 @@ impl GridModel {
 
         if *self.selection != next {
             self.selection = Arc::new(next);
+            self.sticky = None;
             self.dirty = true;
         }
     }
 
     // ---- hand-over ----------------------------------------------------------------
 
-    /// Publishes a new [`View`] if anything changed since the last call.
-    /// Returns whether it did, so the caller can ask for a frame.
-    pub fn publish(&mut self) -> bool {
+    /// Builds a new [`View`] if anything changed since the last publish/stage,
+    /// clearing `dirty` and advancing `serial` without publishing to [`ViewSlot`].
+    pub fn stage_view(&mut self) -> Option<Arc<View>> {
         if !self.dirty {
-            return false;
+            return None;
         }
         self.dirty = false;
         self.serial += 1;
-        self.slot.put(Arc::new(self.view()));
+        Some(Arc::new(self.view()))
+    }
+
+    /// Publishes a new [`View`] if anything changed since the last call.
+    /// Returns whether it did, so the caller can ask for a frame.
+    pub fn publish(&mut self) -> bool {
+        let Some(view) = self.stage_view() else {
+            return false;
+        };
+        self.slot.put(view);
         true
     }
 
@@ -700,7 +904,7 @@ mod tests {
             assert!(m.drift(&a).unwrap() < 1e-6, "width {w}");
         }
         // The same anchor holds across the whole series, not a fresh one each time.
-        assert_eq!(m.anchor().map(|b| b.id), Some(a.id));
+        assert_eq!(m.anchor().and_then(|b| b.id()), a.id());
         m.scroll_by(10.0);
         assert!(m.drift(&a).unwrap() > 9.0);
     }
@@ -729,8 +933,9 @@ mod tests {
         let mut m = model(&[400]);
         m.set_scroll(3000.0);
         let a = m.anchor().unwrap();
+        let anchor_id = a.id().unwrap();
         let before = m.scroll();
-        let kept: Vec<Item> = m.items().iter().copied().filter(|it| it.id != a.id).collect();
+        let kept: Vec<Item> = m.items().iter().copied().filter(|it| it.id != anchor_id).collect();
         m.set_items(kept, SortOrder::NewestFirst);
         assert!((m.scroll() - before).abs() < 200.0);
     }
@@ -956,6 +1161,219 @@ mod tests {
         assert!(toggled.contains(&5));
         assert!(toggled.contains(&1));
         assert!(toggled.contains(&(6 * 6 + 1)));
+    }
+
+    #[test]
+    fn non_monotonic_sorts_duplicate_keys_undated_and_negative_vc_ids_never_teleport() {
+        // Simulates Filename / Size / Rating sorts, duplicate sub-second bursts,
+        // undated files (key = 0), and negative virtual-copy IDs.
+        let mut mixed: Vec<Item> = (0..240)
+            .map(|i| {
+                let id = if i % 7 == 0 { -(i as i64 + 1) } else { (i as i64 * 37) % 1000 + 1000 };
+                let key = match i % 5 {
+                    0 => 0,                  // undated
+                    1 | 2 => 1_700_000_000,  // burst duplicate key
+                    3 => 1_700_000_500 - i as i64,
+                    _ => 1_699_000_000 + (i as i64 * 13),
+                };
+                Item { id, key, day: 20_000, aspect: 1.5, kind: MediaKind::Image }
+            })
+            .collect();
+        // Ensure unique IDs across the slice.
+        for (idx, it) in mixed.iter_mut().enumerate() {
+            it.id = if idx % 7 == 0 { -(idx as i64 + 1) } else { 10_000 + ((idx as i64 * 97) % 5000) + idx as i64 * 10_000 };
+        }
+        let mut m = GridModel::new(mixed.clone(), SortOrder::NewestFirst, params(), 2.0);
+        m.set_group_by_day(false);
+        m.set_scroll(m.max_scroll() * 0.45);
+        let a = m.place_anchor().expect("anchor");
+        let anchor_id = a.id().expect("item anchor");
+
+        for w in [750.0, 520.0, 1240.0, 1000.0] {
+            m.set_viewport(w, 600.0, 2.0);
+            assert!(m.drift(&a).expect("anchor exists") < 1e-6, "width {w} drifted");
+            assert_eq!(m.place_anchor().and_then(|p| p.id()), Some(anchor_id));
+        }
+        for tile in [90.0, 210.0, 150.0] {
+            m.set_tile(tile);
+            assert!(m.drift(&a).expect("anchor exists") < 1e-6, "tile {tile} drifted");
+            assert_eq!(m.place_anchor().and_then(|p| p.id()), Some(anchor_id));
+        }
+
+        // Prepending items + re-delivering in Filename/Rating-like order keeps the exact item anchored.
+        let mut prepended: Vec<Item> = (1..=30)
+            .map(|k| Item { id: -900_000 - k, key: 0, day: 20_000, aspect: 1.5, kind: MediaKind::Image })
+            .collect();
+        prepended.extend_from_slice(&mixed);
+        m.set_items(prepended, SortOrder::NewestFirst);
+        assert!(m.drift(&a).expect("anchor exists after redelivery") < 1e-6);
+    }
+
+    #[test]
+    fn place_anchor_top_and_bottom_pin_edges_across_reflow_and_redelivery() {
+        let mut m = model(&[10, 40, 200]);
+        // At top (within <= 1.0 pt): PlaceAnchor::Top keeps scroll = 0.0 across reflow and new items.
+        m.set_scroll(0.5);
+        assert_eq!(m.capture_anchor(), Some(PlaceAnchor::Top));
+        m.set_viewport(640.0, 600.0, 2.0);
+        assert_eq!(m.scroll(), 0.0);
+        let first = m.items()[0];
+        let mut fresh = vec![Item { id: 99_999_001, key: first.key + 86_400, day: first.day + 1, ..first }];
+        fresh.extend_from_slice(m.items());
+        m.set_items(fresh, SortOrder::NewestFirst);
+        assert_eq!(m.scroll(), 0.0);
+
+        // At bottom (within 1.0 pt of max_scroll): PlaceAnchor::Bottom stays pinned to new max_scroll.
+        let end = m.max_scroll();
+        m.set_scroll(end - 0.5);
+        assert_eq!(m.capture_anchor(), Some(PlaceAnchor::Bottom));
+        m.set_viewport(520.0, 600.0, 2.0);
+        assert!((m.scroll() - m.max_scroll()).abs() < 1e-9);
+        m.set_tile(210.0);
+        assert!((m.scroll() - m.max_scroll()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn capture_anchor_prioritizes_visible_selected_item_over_center() {
+        let mut m = model(&[400]);
+        m.set_scroll(2000.0);
+        // Find a visible tile near the top-left of the viewport (not the center tile) and select it.
+        let mut visible = Vec::new();
+        m.visible_tiles(|idx, rect| {
+            if rect.y >= 10.0 && rect.y + rect.h <= 590.0 {
+                visible.push((idx, rect));
+            }
+        });
+        assert!(visible.len() >= 12);
+        let top_idx = visible[0].0;
+        let top_id = m.items()[top_idx as usize].id;
+        let center_unselected = m.capture_anchor().and_then(|a| a.id()).expect("center item");
+        assert_ne!(center_unselected, top_id);
+
+        // Clicking `top_idx` clears any old sticky anchor and makes `top_id` the anchor!
+        m.click_index(top_idx, Modifiers::NONE);
+        let selected_anchor = m.place_anchor().expect("selected anchor");
+        assert_eq!(selected_anchor.id(), Some(top_id));
+
+        // Width resize keeps the selected top item at its exact viewport fraction.
+        m.set_viewport(650.0, 600.0, 2.0);
+        assert!(m.drift(&selected_anchor).expect("drift") < 1e-6);
+        assert_eq!(m.place_anchor().and_then(|a| a.id()), Some(top_id));
+
+        // Selecting a second visible item closer to center chooses the selected item closest to center.
+        let mut visible_now = Vec::new();
+        m.visible_tiles(|idx, rect| {
+            if rect.y >= 10.0 && rect.y + rect.h <= 590.0 {
+                visible_now.push((idx, rect));
+            }
+        });
+        let center_visible = m.capture_anchor().and_then(|a| a.id()); // currently top_id since only top_id is selected
+        assert_eq!(center_visible, Some(top_id));
+        let mid_idx = visible_now
+            .iter()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.x + a.w / 2.0 - 325.0).hypot(a.y + a.h / 2.0 - 300.0);
+                let db = (b.x + b.w / 2.0 - 325.0).hypot(b.y + b.h / 2.0 - 300.0);
+                da.total_cmp(&db)
+            })
+            .expect("visible item near center")
+            .0;
+        let mid_id = m.items()[mid_idx as usize].id;
+        assert_ne!(mid_id, top_id);
+        m.click_index(mid_idx, Modifiers::TOGGLE);
+        assert_eq!(m.place_anchor().and_then(|a| a.id()), Some(mid_id));
+
+        // Scrolling away so selected items are offscreen falls back to unselected center item.
+        m.set_scroll(m.max_scroll() * 0.85);
+        let after_scroll = m.capture_anchor().and_then(|a| a.id()).expect("fallback center");
+        assert_ne!(after_scroll, top_id);
+        assert_ne!(after_scroll, mid_id);
+    }
+
+    #[test]
+    fn height_only_resize_keeps_scroll_fixed_and_updates_sticky_fraction() {
+        let mut m = model(&[500]);
+        m.set_scroll(3200.0);
+        // 1) Unselected case: trigger width resize so `sticky` is populated at viewport_h = 600.
+        m.set_viewport(800.0, 600.0, 2.0);
+        assert!(matches!(m.place_anchor(), Some(PlaceAnchor::Item { .. })));
+        let scroll_before = m.scroll();
+
+        // Height-only resize: `viewport_w` unchanged, `viewport_h` grows from 600 -> 900.
+        // Scroll MUST NOT move, and `sticky` re-measures in the new 900 pt viewport.
+        m.set_viewport(800.0, 900.0, 2.0);
+        assert_eq!(m.scroll(), scroll_before);
+        let updated = match m.place_anchor().expect("updated sticky") {
+            PlaceAnchor::Item { id, fraction } => (id, fraction),
+            other => panic!("expected Item anchor, got {other:?}"),
+        };
+        let upd_idx = m.items().iter().position(|it| it.id == updated.0).expect("idx") as u32;
+        let y_before_width_resize = m.layout().item_rect(upd_idx).y - m.scroll();
+
+        // Subsequent width resize preserves the updated anchor's screen Y (no jump from old 600 pt fraction).
+        m.set_viewport(600.0, 900.0, 2.0);
+        let y_after_width_resize = m.layout().item_rect(upd_idx).y - m.scroll();
+        assert!((y_after_width_resize - y_before_width_resize).abs() < 1e-3);
+
+        // 2) Selected visible item case: keeps the exact same selected item across height resize
+        //    and rescales its fraction proportionally `(600 / 900)`.
+        m.set_viewport(800.0, 600.0, 2.0);
+        m.set_scroll(3200.0);
+        let sel_anchor = m.capture_anchor().expect("center item");
+        let sel_id = sel_anchor.id().expect("id");
+        let sel_idx = m.items().iter().position(|it| it.id == sel_id).expect("idx") as u32;
+        m.click_index(sel_idx, Modifiers::NONE);
+        m.set_viewport(780.0, 600.0, 2.0); // populate sticky
+        let init_sel = match m.place_anchor().expect("sticky sel") {
+            PlaceAnchor::Item { id, fraction } => (id, fraction),
+            other => panic!("expected Item, got {other:?}"),
+        };
+        assert_eq!(init_sel.0, sel_id);
+        let sel_scroll_before = m.scroll();
+        let sel_y_before = m.layout().item_rect(sel_idx).y - sel_scroll_before;
+
+        m.set_viewport(780.0, 900.0, 2.0);
+        assert_eq!(m.scroll(), sel_scroll_before);
+        let upd_sel = match m.place_anchor().expect("updated sel sticky") {
+            PlaceAnchor::Item { id, fraction } => (id, fraction),
+            other => panic!("expected Item, got {other:?}"),
+        };
+        assert_eq!(upd_sel.0, sel_id);
+        assert!((upd_sel.1 - init_sel.1 * (600.0 / 900.0)).abs() < 1e-4);
+
+        m.set_viewport(600.0, 900.0, 2.0);
+        let sel_y_after = m.layout().item_rect(sel_idx).y - m.scroll();
+        assert!((sel_y_after - sel_y_before).abs() < 1e-3);
+    }
+
+    #[test]
+    fn set_place_anchor_item_at_top_clear_sticky_and_top_inset() {
+        let mut m = model(&[300]);
+        m.set_top_inset(72.0);
+        let target_id = m.items()[120].id;
+        m.set_place_anchor(Some(PlaceAnchor::ItemAtTop { id: target_id }));
+        let r = m.layout().item_rect(120);
+        assert!(((r.y - m.scroll()) - 72.0).abs() < 1e-6);
+        assert_eq!(m.place_anchor(), Some(PlaceAnchor::ItemAtTop { id: target_id }));
+
+        // Resizing width keeps target_id flush below the 72 pt top inset.
+        m.set_viewport(680.0, 600.0, 2.0);
+        let r_after = m.layout().item_rect(120);
+        assert!(((r_after.y - m.scroll()) - 72.0).abs() < 1e-6);
+
+        // clear_sticky lets subsequent place_anchor() re-capture freshly.
+        m.clear_sticky();
+        assert!(matches!(m.place_anchor(), Some(PlaceAnchor::Item { .. })));
+
+        // Seeding an anchor on an empty model applies automatically once items arrive.
+        let saved_items = m.items().to_vec();
+        let mut empty = GridModel::new(Vec::new(), SortOrder::NewestFirst, params(), 2.0);
+        empty.set_top_inset(72.0);
+        empty.set_place_anchor(Some(PlaceAnchor::ItemAtTop { id: target_id }));
+        assert_eq!(empty.place_anchor(), Some(PlaceAnchor::ItemAtTop { id: target_id }));
+        empty.set_items(saved_items, SortOrder::NewestFirst);
+        let r_seeded = empty.layout().item_rect(120);
+        assert!(((r_seeded.y - empty.scroll()) - 72.0).abs() < 1e-6);
     }
 
     impl GridModel {

@@ -14,7 +14,7 @@
 //!   non-blocking 3×3 pointer RGB/zone readback, and live graded hardware video
 //!   (`VideoFrameSource` -> `Rgba16Float` -> [`DevelopEngine`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -34,8 +34,9 @@ use mirume_video::{ColorHookParams, GpuVideoFrame, VideoRenderer, f16_to_f32};
 use crate::loader::{LoaderOptions, LoaderStats, PreviewLoader, PreviewProvider, wanted_window};
 use crate::model::{
     AsShotWbSlot, CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MIN_COMPARE_SPLIT,
-    PointerSample, PointerSampleSlot, ViewSlot, ViewerDiagnostics, ViewerItem, ViewerView,
-    image_rect, loupe_rect, loupe_zoom,
+    MagnifierRequest, PointerSample, PointerSampleSlot, RenditionKey, ViewSlot, ViewerDiagnostics,
+    ViewerItem, ViewerView, ZoomMode, image_rect, interpolate_hero_transition, loupe_rect,
+    loupe_zoom,
 };
 use crate::raw_loader::{RawLoader, RawProvider};
 
@@ -61,7 +62,59 @@ impl Default for ViewerColors {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Supplies a fast, already-oriented RGBA8 stand-in thumbnail for a
+/// [`ViewerItem`] while its full viewer preview or RAW decode is loading.
+pub trait ThumbStandInProvider: Send + Sync {
+    fn load_thumb(&self, item: &ViewerItem) -> Option<mirume_media::DecodedImage>;
+}
+
+impl<F> ThumbStandInProvider for F
+where
+    F: Fn(&ViewerItem) -> Option<mirume_media::DecodedImage> + Send + Sync,
+{
+    fn load_thumb(&self, item: &ViewerItem) -> Option<mirume_media::DecodedImage> {
+        self(item)
+    }
+}
+
+/// Optional per-draw hero-zoom and backdrop crossfade override used during
+/// Grid ↔ Viewer mode transitions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitionOverride {
+    /// Surround backdrop alpha in `0.0..=1.0` (`1.0` = opaque resting draw).
+    pub backdrop_alpha: f32,
+    /// Optional photograph rectangle `[x, y, w, h]` in physical pixels relative
+    /// to the viewer draw viewport.
+    pub hero_rect_px: Option<[f32; 4]>,
+}
+
+impl Default for TransitionOverride {
+    fn default() -> Self {
+        Self { backdrop_alpha: 1.0, hero_rect_px: None }
+    }
+}
+
+/// High-level hero-zoom transition parameters resolved against the active
+/// photograph's aspect ratio (including frame-0 stand-in thumbnails).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeroTransitionParams {
+    /// Source grid thumbnail image rect `[x, y, w, h]` in physical window pixels.
+    pub from_rect_px: [f32; 4],
+    /// Target resting viewer viewport `[x, y, w, h]` in physical window pixels.
+    pub target_viewport_px: [f32; 4],
+    /// Normalized linear progress `0.0..=1.0`.
+    pub progress: f32,
+    /// `true` for `GridToViewer`, `false` for `ViewerToGrid`.
+    pub entering_viewer: bool,
+}
+
+#[derive(Clone, Copy)]
+enum TransitionSpec {
+    Override(TransitionOverride),
+    Hero(HeroTransitionParams),
+}
+
+#[derive(Clone)]
 pub struct ViewerOptions {
     pub loader: LoaderOptions,
     /// Maximum preview/RAW textures kept resident on the GPU.
@@ -74,6 +127,24 @@ pub struct ViewerOptions {
     pub pointer_sample_slot: Option<PointerSampleSlot>,
     /// Optional pre-created RAW as-shot Kelvin/Tint slot shared with the UI thread.
     pub as_shot_wb_slot: Option<AsShotWbSlot>,
+    /// Optional fast stand-in thumbnail provider to eliminate blank grey
+    /// frame-0 placeholders before `PreviewLoader` finishes decoding.
+    pub standin_provider: Option<Arc<dyn ThumbStandInProvider>>,
+}
+
+impl std::fmt::Debug for ViewerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewerOptions")
+            .field("loader", &self.loader)
+            .field("gpu_cache_slots", &self.gpu_cache_slots)
+            .field("colors", &self.colors)
+            .field("histogram_slot", &self.histogram_slot)
+            .field("image_size_slot", &self.image_size_slot)
+            .field("pointer_sample_slot", &self.pointer_sample_slot)
+            .field("as_shot_wb_slot", &self.as_shot_wb_slot)
+            .field("has_standin_provider", &self.standin_provider.is_some())
+            .finish()
+    }
 }
 
 impl Default for ViewerOptions {
@@ -86,6 +157,7 @@ impl Default for ViewerOptions {
             image_size_slot: None,
             pointer_sample_slot: None,
             as_shot_wb_slot: None,
+            standin_provider: None,
         }
     }
 }
@@ -117,10 +189,14 @@ struct Uniforms {
     viewport_mode: [f32; 4],
     background: [f32; 4],
     placeholder: [f32; 4],
-    /// `[zoom_scale, focus_peaking_strength, pixel_grid_enabled (0/1), 0.0]`
+    /// `[zoom_scale, focus_peaking_strength, pixel_grid_enabled (0/1), backdrop_alpha (0..=1)]`
     diag_params: [f32; 4],
-    /// `[flags (bit 0 = focus peaking, bit 1 = clipping), active_zones_mask, 0, 0]`
+    /// `[flags (bit 0 = focus peaking, bit 1 = clipping), active_zones_mask, loupe_mode (0..=3), 0]`
     diag_flags: [u32; 4],
+    /// `[mag_center_x, mag_center_y, mag_radius_px, mag_block_px]`
+    mag_circle: [f32; 4],
+    /// `[mag_norm_u, mag_norm_v, mag_uv_step_x, mag_uv_step_y]`
+    mag_sample: [f32; 4],
 }
 
 impl Uniforms {
@@ -146,14 +222,33 @@ impl Uniforms {
                 zoom_scale.max(1e-4),
                 diag.focus_peaking_strength.clamp(0.0, 1.0),
                 if diag.pixel_grid { 1.0 } else { 0.0 },
-                0.0,
+                1.0,
             ],
             diag_flags: [flags, u32::from(diag.active_zones_mask & 0x07FF), 0, 0],
+            mag_circle: [0.0; 4],
+            mag_sample: [0.0; 4],
         }
     }
 
     fn with_loupe_border(mut self) -> Self {
         self.diag_flags[2] = 1;
+        self
+    }
+
+    fn with_magnifier_circle(
+        mut self,
+        mode: u32,
+        mag_circle: [f32; 4],
+        mag_sample: [f32; 4],
+    ) -> Self {
+        self.diag_flags[2] = mode;
+        self.mag_circle = mag_circle;
+        self.mag_sample = mag_sample;
+        self
+    }
+
+    fn with_backdrop_alpha(mut self, alpha: f32) -> Self {
+        self.diag_params[3] = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
         self
     }
 }
@@ -170,9 +265,18 @@ struct GpuEntry {
     touch: u64,
 }
 
+struct StandInEntry {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    touch: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DevelopSourceKey {
     item_id: i64,
+    rendition_hash: u64,
+    is_raw: bool,
     full_raw: bool,
     video_seq: u64,
     log_profile: Option<LogProfile>,
@@ -282,10 +386,14 @@ pub struct ViewerRenderer {
     video_playing: bool,
 
     options: ViewerOptions,
-    gpu_cache: HashMap<i64, GpuEntry>,
+    standin_provider: Option<Arc<dyn ThumbStandInProvider>>,
+    gpu_cache: HashMap<RenditionKey, GpuEntry>,
+    standin_cache: HashMap<RenditionKey, StandInEntry>,
+    standin_misses: HashSet<RenditionKey>,
     clock: u64,
     items_seen: Option<Arc<Vec<ViewerItem>>>,
     active_id: Option<i64>,
+    active_rkey: Option<RenditionKey>,
     settled_seen: u64,
     raw_settled_seen: u64,
     pending: bool,
@@ -328,7 +436,11 @@ impl ViewerRenderer {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
-                targets: &[Some(format.into())],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
@@ -362,6 +474,7 @@ impl ViewerRenderer {
         let as_shot_wb_slot = options.as_shot_wb_slot.clone().unwrap_or_default();
         let pointer_readbacks = [make_readback_slot(device), make_readback_slot(device)];
 
+        let standin_provider = options.standin_provider.clone();
         Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -394,10 +507,14 @@ impl ViewerRenderer {
             video_linear_allocations: 0,
             video_playing: false,
             options,
+            standin_provider,
             gpu_cache: HashMap::new(),
+            standin_cache: HashMap::new(),
+            standin_misses: HashSet::new(),
             clock: 0,
             items_seen: None,
             active_id: None,
+            active_rkey: None,
             settled_seen: 0,
             raw_settled_seen: 0,
             pending: false,
@@ -486,7 +603,30 @@ impl ViewerRenderer {
     /// Prepares the primary viewer pane (`id = 0`), accepting the full
     /// render-target viewport rectangle `[x, y, w, h]`.
     pub fn prepare_rect(&mut self, view: &ViewerView, viewport_rect: [f32; 4]) -> ViewerFrameStats {
-        self.prepare_viewport_inner(0, view, viewport_rect, true)
+        self.prepare_viewport_inner(0, view, viewport_rect, true, None)
+    }
+
+    /// Prepares the primary viewer pane (`id = 0`) with an explicit hero-rect /
+    /// backdrop-alpha [`TransitionOverride`].
+    pub fn prepare_rect_with_override(
+        &mut self,
+        view: &ViewerView,
+        viewport_rect: [f32; 4],
+        transition: Option<TransitionOverride>,
+    ) -> ViewerFrameStats {
+        self.prepare_viewport_inner(0, view, viewport_rect, true, transition.map(TransitionSpec::Override))
+    }
+
+    /// Prepares the primary viewer pane (`id = 0`) for one frame of a Grid ↔ Viewer
+    /// hero-zoom transition, resolving the target fitted rect against the active
+    /// photograph (or frame-0 stand-in thumbnail).
+    pub fn prepare_rect_with_transition(
+        &mut self,
+        view: &ViewerView,
+        viewport_rect: [f32; 4],
+        params: HeroTransitionParams,
+    ) -> ViewerFrameStats {
+        self.prepare_viewport_inner(0, view, viewport_rect, true, Some(TransitionSpec::Hero(params)))
     }
 
     /// Prepares a secondary viewer pane (`id != 0`, e.g. synchronized 100% detail
@@ -494,14 +634,14 @@ impl ViewerRenderer {
     ///
     /// Shares the preview/RAW GPU cache and the developed `Rgba16Float` output
     /// texture with the primary pane so [`DevelopEngine`] only runs once when
-    /// multiple panes view the same `(item_id, recipe_hash)`.
+    /// multiple panes view the same `(item_id, rendition_hash, recipe_hash)`.
     pub fn prepare_secondary_viewport(
         &mut self,
         id: u64,
         view: &ViewerView,
         viewport_rect: [f32; 4],
     ) -> ViewerFrameStats {
-        self.prepare_viewport_inner(id, view, viewport_rect, false)
+        self.prepare_viewport_inner(id, view, viewport_rect, false, None)
     }
 
     fn prepare_viewport_inner(
@@ -510,6 +650,7 @@ impl ViewerRenderer {
         view: &ViewerView,
         viewport_rect: [f32; 4],
         is_primary: bool,
+        transition: Option<TransitionSpec>,
     ) -> ViewerFrameStats {
         // Non-blocking harvest of any completed 3×3 pointer readback.
         let _ = self.device.poll(wgpu::PollType::Poll);
@@ -532,19 +673,20 @@ impl ViewerRenderer {
             let slot = make_pane_slot(&self.device, &self.pipeline, &self.sampler, &self.fallback_tex);
             self.panes.insert(pane_id, slot);
         }
-        self.write_pane_bg(pane_id, vp_w, vp_h, bg);
 
         if is_primary && !self.items_seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, &view.items)) {
             self.loader.clear_failed();
             if let Some(rl) = &self.raw_loader {
                 rl.clear_failed();
             }
+            self.standin_misses.clear();
             self.items_seen = Some(Arc::clone(&view.items));
         }
 
         let Some(cur_idx) = view.current.filter(|&i| i < view.items.len()) else {
             if is_primary {
                 self.active_id = None;
+                self.active_rkey = None;
                 self.active_video_id = None;
                 self.active_video_frame = None;
                 self.video_linear_cache = None;
@@ -561,7 +703,10 @@ impl ViewerRenderer {
                 self.pointer_sample_slot.set(None);
                 self.as_shot_wb_slot.set(None);
             }
-            let u = Uniforms::from_diag([0.0; 4], vp_w, vp_h, 0.0, 1, bg, self.options.colors.placeholder, 1.0, diag);
+            let (backdrop_alpha, _) = resolve_transition(transition, (vp_w, vp_h), view.zoom, viewport_rect);
+            self.write_pane_bg(pane_id, vp_w, vp_h, bg, backdrop_alpha);
+            let u = Uniforms::from_diag([0.0; 4], vp_w, vp_h, 0.0, 1, bg, self.options.colors.placeholder, 1.0, diag)
+                .with_backdrop_alpha(backdrop_alpha);
             self.store_simple_pane(pane_id, viewport_rect, compare, u, None, None);
             let st = ViewerFrameStats {
                 active_id: None,
@@ -592,8 +737,10 @@ impl ViewerRenderer {
 
         let active_item = &view.items[cur_idx];
         let active_id = active_item.id;
+        let active_rkey = active_item.rendition_key();
         if is_primary {
             self.active_id = Some(active_id);
+            self.active_rkey = Some(active_rkey);
         }
 
         // Live video path (supports zero-copy direct draw OR Rgba16Float -> DevelopEngine live grading).
@@ -630,13 +777,16 @@ impl ViewerRenderer {
                 let need_develop = (!eff_recipe.is_visually_neutral() || view.mask_overlay_layer.is_some())
                     && compare != CompareMode::Before;
                 let need_linear = need_develop
+                    || transition.is_some()
                     || diag.any_overlay_active()
                     || diag.loupe_enabled
+                    || view.magnifier.is_some()
                     || matches!(compare, CompareMode::Split { .. } | CompareMode::SideBySide)
                     || view.pointer_uv.is_some()
                     || view.want_histogram;
 
                 let out_video_size = if !need_linear {
+                    self.write_pane_bg(pane_id, vp_w, vp_h, bg, 1.0);
                     let rect = image_rect(vw as f32, vh as f32, vp_w, vp_h, view.zoom);
                     let hook = ColorHookParams { log_profile: effective_log, ..Default::default() };
                     let vbind = {
@@ -670,6 +820,8 @@ impl ViewerRenderer {
                         .map_or((vw, vh), |c| (c.width, c.height));
                     let source_key = DevelopSourceKey {
                         item_id: active_id,
+                        rendition_hash: active_rkey.hash64(),
+                        is_raw: false,
                         full_raw: false,
                         video_seq: self.video_frame_seq,
                         log_profile: effective_log,
@@ -686,6 +838,25 @@ impl ViewerRenderer {
                     } else {
                         (vw, vh)
                     };
+                    let (backdrop_alpha, hero_rect_local) = resolve_transition(
+                        transition,
+                        (after_dims.0 as f32, after_dims.1 as f32),
+                        view.zoom,
+                        viewport_rect,
+                    );
+                    self.write_pane_bg(pane_id, vp_w, vp_h, bg, backdrop_alpha);
+                    let pane_compare = if hero_rect_local.is_some()
+                        && matches!(compare, CompareMode::Split { .. } | CompareMode::SideBySide)
+                    {
+                        CompareMode::Off
+                    } else {
+                        compare
+                    };
+                    let pane_diag = if hero_rect_local.is_some() {
+                        ViewerDiagnostics { loupe_enabled: false, ..diag }
+                    } else {
+                        diag
+                    };
                     self.prepare_textured_pane(
                         pane_id,
                         viewport_rect,
@@ -693,11 +864,14 @@ impl ViewerRenderer {
                         after_dims,
                         1,
                         view,
-                        compare,
+                        pane_compare,
                         bg,
-                        diag,
+                        pane_diag,
                         TextureOrigin::VideoLinear,
                         use_dev,
+                        backdrop_alpha,
+                        hero_rect_local,
+                        true,
                     );
                     if is_primary {
                         if let Some(puv) = view.pointer_uv {
@@ -743,22 +917,24 @@ impl ViewerRenderer {
             self.video_playing = false;
         }
 
-        // Still / RAW progressive path: upload embedded preview immediately.
-        if !self.gpu_cache.contains_key(&active_id)
-            && let Some(loaded) = self.loader.get(active_id)
+        // Still / RAW progressive path: upload embedded/decoded preview immediately.
+        if !self.gpu_cache.contains_key(&active_rkey)
+            && let Some(loaded) = self.loader.get_rendition(active_rkey)
         {
-            self.upload_entry(active_id, &loaded.image);
+            self.upload_entry(active_rkey, &loaded.image);
+            self.standin_cache.remove(&active_rkey);
         }
 
-        // Progressive RAW full-render upgrade for the active RAW item.
+        // Progressive RAW full-render upgrade for the active RAW rendition only
+        // (never overwrites a companion Image rendition sharing the same `id`).
         if let Some(rl) = &self.raw_loader {
             if is_primary {
                 rl.set_active(Some(active_item));
             }
-            let already_full = self.gpu_cache.get(&active_id).is_some_and(|e| e.full_raw);
+            let already_full = self.gpu_cache.get(&active_rkey).is_some_and(|e| e.full_raw);
             if !already_full
                 && active_item.kind == MediaKind::Raw
-                && let Some(raw_frame) = rl.take_or_get(active_id)
+                && let Some(raw_frame) = rl.take_or_get_rendition(active_rkey)
                 && let Some(pipe) = &self.raw_pipe
                 && let Ok(tex) = pipe.render_with_device(
                     &self.device,
@@ -775,7 +951,7 @@ impl ViewerRenderer {
                 };
                 let as_shot_wb = raw_as_shot_kelvin_tint(&raw_frame.meta);
                 self.gpu_cache.insert(
-                    active_id,
+                    active_rkey,
                     GpuEntry {
                         width: rw,
                         height: rh,
@@ -788,14 +964,15 @@ impl ViewerRenderer {
                         touch: self.clock,
                     },
                 );
+                self.standin_cache.remove(&active_rkey);
                 self.uploads += 1;
-                self.evict_gpu_cache(active_id);
+                self.evict_gpu_cache(active_rkey);
             }
         }
 
         if is_primary {
             if active_item.kind == MediaKind::Raw {
-                let wb = self.gpu_cache.get(&active_id).and_then(|e| e.as_shot_wb);
+                let wb = self.gpu_cache.get(&active_rkey).and_then(|e| e.as_shot_wb);
                 self.as_shot_wb_slot.set(wb);
             } else {
                 self.as_shot_wb_slot.set(None);
@@ -805,16 +982,36 @@ impl ViewerRenderer {
         // Warm at most one ready neighbour preview per frame into the GPU cache.
         if is_primary {
             for neighbor in wanted.iter().skip(1) {
-                if !self.gpu_cache.contains_key(&neighbor.id)
-                    && let Some(loaded) = self.loader.get(neighbor.id)
+                let nrkey = neighbor.rendition_key();
+                if !self.gpu_cache.contains_key(&nrkey)
+                    && let Some(loaded) = self.loader.get_rendition(nrkey)
                 {
-                    self.upload_entry(neighbor.id, &loaded.image);
+                    self.upload_entry(nrkey, &loaded.image);
+                    self.standin_cache.remove(&nrkey);
                     break;
                 }
             }
         }
 
-        let (ready, full_raw, image_size, develop_pending) = if let Some(entry) = self.gpu_cache.get_mut(&active_id) {
+        // If the real preview/RAW isn't in `gpu_cache` yet, try the fast thumbnail
+        // stand-in provider once per rendition so frame 0 shows the photo instead of
+        // a blank grey 3:2 box.
+        if !self.gpu_cache.contains_key(&active_rkey)
+            && !self.standin_cache.contains_key(&active_rkey)
+            && !self.standin_misses.contains(&active_rkey)
+            && let Some(provider) = self.standin_provider.clone()
+        {
+            if let Some(thumb) = provider.load_thumb(active_item) {
+                self.upload_standin(active_rkey, &thumb);
+            } else {
+                if self.standin_misses.len() >= 128 {
+                    self.standin_misses.clear();
+                }
+                self.standin_misses.insert(active_rkey);
+            }
+        }
+
+        let (ready, full_raw, image_size, develop_pending) = if let Some(entry) = self.gpu_cache.get_mut(&active_rkey) {
             entry.touch = self.clock;
             let orient = entry.orientation;
             let (dw, dh) = if matches!(orient, 5..=8) {
@@ -830,12 +1027,15 @@ impl ViewerRenderer {
                 && compare != CompareMode::Before;
             let source_key = DevelopSourceKey {
                 item_id: active_id,
+                rendition_hash: active_rkey.hash64(),
+                is_raw: active_item.kind == MediaKind::Raw,
                 full_raw: is_full,
                 video_seq: 0,
                 log_profile: None,
             };
             let (has_dev, dev_pending) = self.ensure_developed_for_still(
                 source_key,
+                active_rkey,
                 active_item,
                 ew,
                 eh,
@@ -851,6 +1051,26 @@ impl ViewerRenderer {
                 (dw, dh)
             };
 
+            let (backdrop_alpha, hero_rect_local) = resolve_transition(
+                transition,
+                (after_dims.0 as f32, after_dims.1 as f32),
+                view.zoom,
+                viewport_rect,
+            );
+            self.write_pane_bg(pane_id, vp_w, vp_h, bg, backdrop_alpha);
+            let pane_compare = if hero_rect_local.is_some()
+                && matches!(compare, CompareMode::Split { .. } | CompareMode::SideBySide)
+            {
+                CompareMode::Off
+            } else {
+                compare
+            };
+            let pane_diag = if hero_rect_local.is_some() {
+                ViewerDiagnostics { loupe_enabled: false, ..diag }
+            } else {
+                diag
+            };
+
             self.prepare_textured_pane(
                 pane_id,
                 viewport_rect,
@@ -858,11 +1078,14 @@ impl ViewerRenderer {
                 after_dims,
                 orient,
                 view,
-                compare,
+                pane_compare,
                 bg,
-                diag,
-                TextureOrigin::Still(active_id),
+                pane_diag,
+                TextureOrigin::Still(active_rkey),
                 use_dev,
+                backdrop_alpha,
+                hero_rect_local,
+                true,
             );
 
             if is_primary {
@@ -870,7 +1093,7 @@ impl ViewerRenderer {
                     self.enqueue_pointer_sample(
                         puv,
                         orient,
-                        TextureOrigin::Still(active_id),
+                        TextureOrigin::Still(active_rkey),
                         use_dev && compare != CompareMode::Before,
                     );
                 } else {
@@ -879,22 +1102,66 @@ impl ViewerRenderer {
             }
 
             (true, is_full, Some(after_dims), dev_pending)
+        } else if let Some(standin) = self.standin_cache.get_mut(&active_rkey) {
+            standin.touch = self.clock;
+            let (sw, sh) = (standin.width, standin.height);
+            let (backdrop_alpha, hero_rect_local) = resolve_transition(
+                transition,
+                (sw as f32, sh as f32),
+                ZoomMode::Fit,
+                viewport_rect,
+            );
+            self.write_pane_bg(pane_id, vp_w, vp_h, bg, backdrop_alpha);
+            if !is_primary && !self.loader.is_failed_rendition(active_rkey) {
+                self.loader.request_priority(active_item.clone());
+            }
+            self.prepare_textured_pane(
+                pane_id,
+                viewport_rect,
+                (sw, sh),
+                (sw, sh),
+                1,
+                view,
+                CompareMode::Off,
+                bg,
+                ViewerDiagnostics::default(),
+                TextureOrigin::StandIn(active_rkey),
+                false,
+                backdrop_alpha,
+                hero_rect_local,
+                false,
+            );
+            (false, false, None, false)
         } else {
-            let pw = (vp_w * 0.5).min(vp_h * 0.75);
-            let ph = pw * (2.0 / 3.0);
-            let rect = [(vp_w - pw) * 0.5, (vp_h - ph) * 0.5, pw, ph];
-            let u = Uniforms::from_diag(rect, vp_w, vp_h, 1.0, 1, bg, self.options.colors.placeholder, 1.0, diag);
+            let fallback_dims = match transition {
+                Some(TransitionSpec::Hero(p)) => (p.from_rect_px[2].max(1.0), p.from_rect_px[3].max(1.0)),
+                _ => (3.0, 2.0),
+            };
+            let (backdrop_alpha, hero_rect_local) =
+                resolve_transition(transition, fallback_dims, ZoomMode::Fit, viewport_rect);
+            self.write_pane_bg(pane_id, vp_w, vp_h, bg, backdrop_alpha);
+            let rect = hero_rect_local.unwrap_or_else(|| {
+                let pw = (vp_w * 0.5).min(vp_h * 0.75);
+                let ph = pw * (2.0 / 3.0);
+                [(vp_w - pw) * 0.5, (vp_h - ph) * 0.5, pw, ph]
+            });
+            let u = Uniforms::from_diag(rect, vp_w, vp_h, 1.0, 1, bg, self.options.colors.placeholder, 1.0, diag)
+                .with_backdrop_alpha(backdrop_alpha);
             self.store_simple_pane(pane_id, viewport_rect, compare, u, None, None);
+            if !is_primary && !self.loader.is_failed_rendition(active_rkey) {
+                self.loader.request_priority(active_item.clone());
+            }
             (false, false, None, false)
         };
 
         let raw_pending = active_item.kind == MediaKind::Raw
             && !full_raw
-            && self.raw_loader.as_ref().is_some_and(|r| r.is_pending(active_id));
+            && self.raw_loader.as_ref().is_some_and(|r| r.is_pending_rendition(active_rkey));
+        let preview_failed = self.loader.is_failed_rendition(active_rkey);
         if is_primary {
-            self.pending = ((!ready || develop_pending) && !self.loader.is_failed(active_id)) || raw_pending;
+            self.pending = ((!ready || develop_pending) && !preview_failed) || raw_pending;
             self.image_size_slot.set(image_size);
-        } else if develop_pending {
+        } else if (!ready && !preview_failed) || develop_pending {
             self.pending = true;
         }
         let st = ViewerFrameStats {
@@ -1028,6 +1295,7 @@ impl ViewerRenderer {
     fn ensure_developed_for_still(
         &mut self,
         source_key: DevelopSourceKey,
+        rkey: RenditionKey,
         active_item: &ViewerItem,
         ew: u32,
         eh: u32,
@@ -1054,25 +1322,25 @@ impl ViewerRenderer {
             .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
         let (dng_warp, dng_vig, as_shot_wb) = self
             .gpu_cache
-            .get(&source_key.item_id)
+            .get(&rkey)
             .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone(), e.as_shot_wb))
             .unwrap_or((None, None, None));
         eng.set_is_raw(source_key.full_raw);
         eng.set_as_shot_wb(if source_key.full_raw { as_shot_wb } else { None });
         if self.develop_loaded != Some(source_key) {
             if source_key.full_raw {
-                if let Some(entry) = self.gpu_cache.get(&source_key.item_id) {
+                if let Some(entry) = self.gpu_cache.get(&rkey) {
                     eng.load_from_rgba16f_texture(&entry.texture, ew, eh, orient);
                     eng.set_dng_opcodes(dng_warp, dng_vig);
                     self.develop_loaded = Some(source_key);
                 }
-            } else if let Some(loaded) = self.loader.get(source_key.item_id) {
+            } else if let Some(loaded) = self.loader.get_rendition(rkey) {
                 eng.load_rgba8_srgb(loaded.image.width, loaded.image.height, &loaded.image.rgba, orient);
                 eng.set_dng_opcodes(dng_warp, dng_vig);
                 self.develop_loaded = Some(source_key);
             } else {
                 self.loader.request_priority(active_item.clone());
-                let waiting = !self.loader.is_failed(source_key.item_id);
+                let waiting = !self.loader.is_failed_rendition(rkey);
                 return (false, waiting);
             }
         }
@@ -1158,6 +1426,9 @@ impl ViewerRenderer {
         diag: ViewerDiagnostics,
         origin: TextureOrigin,
         use_dev: bool,
+        backdrop_alpha: f32,
+        hero_rect_local: Option<[f32; 4]>,
+        allow_loupe: bool,
     ) {
         let vp_w = viewport_rect[2].max(1.0);
         let vp_h = viewport_rect[3].max(1.0);
@@ -1167,10 +1438,14 @@ impl ViewerRenderer {
         } else {
             (bw, bh)
         };
+        let is_standin = matches!(origin, TextureOrigin::StandIn(_));
         let placeholder = self.options.colors.placeholder;
 
         let before_tex = match origin {
-            TextureOrigin::Still(id) => self.gpu_cache.get(&id).map(|e| &e.texture).unwrap_or(&self.fallback_tex),
+            TextureOrigin::Still(rkey) => self.gpu_cache.get(&rkey).map(|e| &e.texture).unwrap_or(&self.fallback_tex),
+            TextureOrigin::StandIn(rkey) => {
+                self.standin_cache.get(&rkey).map(|e| &e.texture).unwrap_or(&self.fallback_tex)
+            }
             TextureOrigin::VideoLinear => {
                 self.video_linear_cache.as_ref().map(|c| &c.texture).unwrap_or(&self.fallback_tex)
             }
@@ -1191,6 +1466,75 @@ impl ViewerRenderer {
                            sub_vp: [f32; 4],
                            main_r: [f32; 4]|
          -> Option<PreparedLoupe> {
+            if !allow_loupe || hero_rect_local.is_some() {
+                return None;
+            }
+            if let Some(req) = view.magnifier {
+                if !req.is_valid() {
+                    return None;
+                }
+                let vp_s = viewport_scissor(sub_vp);
+                if vp_s.2 == 0 || vp_s.3 == 0 {
+                    return None;
+                }
+                let r = req.radius_px;
+                let x0 = (req.center_px[0] - r - 1.0).floor().max(vp_s.0 as f32);
+                let y0 = (req.center_px[1] - r - 1.0).floor().max(vp_s.1 as f32);
+                let x1 = (req.center_px[0] + r + 1.0).ceil().min((vp_s.0 + vp_s.2) as f32);
+                let y1 = (req.center_px[1] + r + 1.0).ceil().min((vp_s.1 + vp_s.3) as f32);
+                let sub_w = x1 - x0;
+                let sub_h = y1 - y0;
+                if sub_w < 1.0 || sub_h < 1.0 {
+                    return None;
+                }
+                let mag_center = [req.center_px[0] - x0, req.center_px[1] - y0];
+                let zoom = req.zoom.clamp(1.0, 64.0);
+                let (loupe_mode, mag_circle, mag_sample) = if req.pixelated {
+                    let norm_pos = [req.norm_pos[0].clamp(0.0, 1.0), req.norm_pos[1].clamp(0.0, 1.0)];
+                    let tex_oriented_w = if matches!(loupe_orient, 5..=8) {
+                        loupe_tex.height()
+                    } else {
+                        loupe_tex.width()
+                    }
+                    .max(1) as f32;
+                    let tex_scale_on_screen = main_r[2].max(1.0) / tex_oriented_w;
+                    let block_px = (tex_scale_on_screen * (zoom / 3.0).max(1.5))
+                        .max(r * (zoom / 30.0))
+                        .max(zoom);
+                    (
+                        3u32,
+                        [mag_center[0], mag_center[1], r, block_px],
+                        [norm_pos[0], norm_pos[1], 0.0, 0.0],
+                    )
+                } else {
+                    let norm_pos = [req.norm_pos[0].clamp(-2.0, 3.0), req.norm_pos[1].clamp(-2.0, 3.0)];
+                    let uv_step_x = 1.0 / (main_r[2].max(1.0) * zoom);
+                    let uv_step_y = 1.0 / (main_r[3].max(1.0) * zoom);
+                    (
+                        2u32,
+                        [mag_center[0], mag_center[1], r, 0.0],
+                        [norm_pos[0], norm_pos[1], uv_step_x, uv_step_y],
+                    )
+                };
+                let u_loupe = Uniforms::from_diag(
+                    [0.0, 0.0, sub_w, sub_h],
+                    sub_w,
+                    sub_h,
+                    2.0,
+                    loupe_orient,
+                    bg,
+                    placeholder,
+                    1.0,
+                    ViewerDiagnostics::default(),
+                )
+                .with_magnifier_circle(loupe_mode, mag_circle, mag_sample);
+                self.queue.write_buffer(loupe_buf, 0, bytemuck::bytes_of(&u_loupe));
+                let bind = make_bind_group(&self.device, &self.pipeline, loupe_buf, &self.sampler, loupe_tex);
+                return Some(PreparedLoupe {
+                    sub_rect: [x0, y0, sub_w, sub_h],
+                    bind,
+                });
+            }
             if !diag.loupe_enabled {
                 return None;
             }
@@ -1239,8 +1583,8 @@ impl ViewerRenderer {
                 let right_w = (vp_w - gap - left_w).max(1.0);
                 let left_rect = image_rect(bw, bh, left_w, vp_h, view.zoom);
                 let right_rect = image_rect(aw, ah, right_w, vp_h, view.zoom);
-                let left_scale = left_rect[2] / bw;
-                let right_scale = right_rect[2] / aw;
+                let left_scale = if is_standin { (left_rect[2] / bw).min(0.5) } else { left_rect[2] / bw };
+                let right_scale = if is_standin { (right_rect[2] / aw).min(0.5) } else { right_rect[2] / aw };
 
                 let u_left = Uniforms::from_diag(
                     left_rect,
@@ -1252,7 +1596,8 @@ impl ViewerRenderer {
                     placeholder,
                     left_scale,
                     diag,
-                );
+                )
+                .with_backdrop_alpha(backdrop_alpha);
                 let u_right = Uniforms::from_diag(
                     right_rect,
                     right_w,
@@ -1263,7 +1608,8 @@ impl ViewerRenderer {
                     placeholder,
                     right_scale,
                     diag,
-                );
+                )
+                .with_backdrop_alpha(backdrop_alpha);
                 self.queue.write_buffer(&slot.primary_uniforms, 0, bytemuck::bytes_of(&u_left));
                 self.queue.write_buffer(&slot.after_uniforms, 0, bytemuck::bytes_of(&u_right));
 
@@ -1283,15 +1629,28 @@ impl ViewerRenderer {
                 );
                 let sub_left = [viewport_rect[0], viewport_rect[1], left_w, vp_h];
                 let sub_right = [viewport_rect[0] + left_w + gap, viewport_rect[1], right_w, vp_h];
-                let loupe = build_loupe(
-                    &slot.loupe_uniforms,
-                    after_tex,
-                    after_orient,
-                    aw,
-                    ah,
-                    sub_right,
-                    right_rect,
-                );
+                let mag_on_left = view.magnifier.is_some_and(|m| m.center_px[0] < sub_right[0]);
+                let loupe = if mag_on_left {
+                    build_loupe(
+                        &slot.loupe_uniforms,
+                        before_tex,
+                        before_orient,
+                        bw,
+                        bh,
+                        sub_left,
+                        left_rect,
+                    )
+                } else {
+                    build_loupe(
+                        &slot.loupe_uniforms,
+                        after_tex,
+                        after_orient,
+                        aw,
+                        ah,
+                        sub_right,
+                        right_rect,
+                    )
+                };
                 slot.prepared = Some(PreparedPane {
                     viewport_rect,
                     compare,
@@ -1302,11 +1661,11 @@ impl ViewerRenderer {
                     loupe,
                 });
             }
-            CompareMode::Split { .. } => {
-                let before_rect = image_rect(bw, bh, vp_w, vp_h, view.zoom);
-                let after_rect = image_rect(aw, ah, vp_w, vp_h, view.zoom);
-                let before_scale = before_rect[2] / bw;
-                let after_scale = after_rect[2] / aw;
+            CompareMode::Split { position } => {
+                let before_rect = hero_rect_local.unwrap_or_else(|| image_rect(bw, bh, vp_w, vp_h, view.zoom));
+                let after_rect = hero_rect_local.unwrap_or_else(|| image_rect(aw, ah, vp_w, vp_h, view.zoom));
+                let before_scale = if is_standin { (before_rect[2] / bw).min(0.5) } else { before_rect[2] / bw };
+                let after_scale = if is_standin { (after_rect[2] / aw).min(0.5) } else { after_rect[2] / aw };
                 let u_before = Uniforms::from_diag(
                     before_rect,
                     vp_w,
@@ -1317,7 +1676,8 @@ impl ViewerRenderer {
                     placeholder,
                     before_scale,
                     diag,
-                );
+                )
+                .with_backdrop_alpha(backdrop_alpha);
                 let u_after = Uniforms::from_diag(
                     after_rect,
                     vp_w,
@@ -1328,7 +1688,8 @@ impl ViewerRenderer {
                     placeholder,
                     after_scale,
                     diag,
-                );
+                )
+                .with_backdrop_alpha(backdrop_alpha);
                 self.queue.write_buffer(&slot.primary_uniforms, 0, bytemuck::bytes_of(&u_before));
                 self.queue.write_buffer(&slot.after_uniforms, 0, bytemuck::bytes_of(&u_after));
                 let primary_bind = make_bind_group(
@@ -1345,15 +1706,29 @@ impl ViewerRenderer {
                     &self.sampler,
                     after_tex,
                 );
-                let loupe = build_loupe(
-                    &slot.loupe_uniforms,
-                    after_tex,
-                    after_orient,
-                    aw,
-                    ah,
-                    viewport_rect,
-                    after_rect,
-                );
+                let split_x = viewport_rect[0] + vp_w * position.clamp(MIN_COMPARE_SPLIT, MAX_COMPARE_SPLIT);
+                let mag_on_before = view.magnifier.is_some_and(|m| m.center_px[0] < split_x);
+                let loupe = if mag_on_before {
+                    build_loupe(
+                        &slot.loupe_uniforms,
+                        before_tex,
+                        before_orient,
+                        bw,
+                        bh,
+                        viewport_rect,
+                        before_rect,
+                    )
+                } else {
+                    build_loupe(
+                        &slot.loupe_uniforms,
+                        after_tex,
+                        after_orient,
+                        aw,
+                        ah,
+                        viewport_rect,
+                        after_rect,
+                    )
+                };
                 slot.prepared = Some(PreparedPane {
                     viewport_rect,
                     compare,
@@ -1365,9 +1740,10 @@ impl ViewerRenderer {
                 });
             }
             CompareMode::Before => {
-                let rect = image_rect(bw, bh, vp_w, vp_h, view.zoom);
-                let zoom_scale = rect[2] / bw;
-                let u = Uniforms::from_diag(rect, vp_w, vp_h, 2.0, before_orient, bg, placeholder, zoom_scale, diag);
+                let rect = hero_rect_local.unwrap_or_else(|| image_rect(bw, bh, vp_w, vp_h, view.zoom));
+                let zoom_scale = if is_standin { (rect[2] / bw).min(0.5) } else { rect[2] / bw };
+                let u = Uniforms::from_diag(rect, vp_w, vp_h, 2.0, before_orient, bg, placeholder, zoom_scale, diag)
+                    .with_backdrop_alpha(backdrop_alpha);
                 self.queue.write_buffer(&slot.primary_uniforms, 0, bytemuck::bytes_of(&u));
                 let primary_bind = make_bind_group(
                     &self.device,
@@ -1396,9 +1772,10 @@ impl ViewerRenderer {
                 });
             }
             CompareMode::Off => {
-                let rect = image_rect(aw, ah, vp_w, vp_h, view.zoom);
-                let zoom_scale = rect[2] / aw;
-                let u = Uniforms::from_diag(rect, vp_w, vp_h, 2.0, after_orient, bg, placeholder, zoom_scale, diag);
+                let rect = hero_rect_local.unwrap_or_else(|| image_rect(aw, ah, vp_w, vp_h, view.zoom));
+                let zoom_scale = if is_standin { (rect[2] / aw).min(0.5) } else { rect[2] / aw };
+                let u = Uniforms::from_diag(rect, vp_w, vp_h, 2.0, after_orient, bg, placeholder, zoom_scale, diag)
+                    .with_backdrop_alpha(backdrop_alpha);
                 self.queue.write_buffer(&slot.primary_uniforms, 0, bytemuck::bytes_of(&u));
                 let primary_bind = make_bind_group(
                     &self.device,
@@ -1587,8 +1964,12 @@ impl ViewerRenderer {
             (&dev.texture, 1u16)
         } else {
             match origin {
-                TextureOrigin::Still(id) => {
-                    let Some(e) = self.gpu_cache.get(&id) else { return };
+                TextureOrigin::Still(rkey) => {
+                    let Some(e) = self.gpu_cache.get(&rkey) else { return };
+                    (&e.texture, orient)
+                }
+                TextureOrigin::StandIn(rkey) => {
+                    let Some(e) = self.standin_cache.get(&rkey) else { return };
                     (&e.texture, orient)
                 }
                 TextureOrigin::VideoLinear => {
@@ -1688,14 +2069,14 @@ impl ViewerRenderer {
         }
     }
 
-    fn upload_entry(&mut self, id: i64, img: &mirume_media::DecodedImage) {
+    fn upload_entry(&mut self, rkey: RenditionKey, img: &mirume_media::DecodedImage) {
         let max_dim = self.device.limits().max_texture_dimension_2d;
         if img.width == 0 || img.height == 0 || img.width > max_dim || img.height > max_dim {
             return;
         }
         let tex = upload_texture(&self.device, &self.queue, img.width, img.height, &img.rgba);
         self.gpu_cache.insert(
-            id,
+            rkey,
             GpuEntry {
                 width: img.width,
                 height: img.height,
@@ -1709,16 +2090,39 @@ impl ViewerRenderer {
             },
         );
         self.uploads += 1;
-        self.evict_gpu_cache(id);
+        self.evict_gpu_cache(rkey);
     }
 
-    fn evict_gpu_cache(&mut self, keep_id: i64) {
+    fn upload_standin(&mut self, rkey: RenditionKey, img: &mirume_media::DecodedImage) {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if img.width == 0
+            || img.height == 0
+            || img.width > max_dim
+            || img.height > max_dim
+            || img.rgba.len() != (img.width as usize) * (img.height as usize) * 4
+        {
+            return;
+        }
+        let tex = upload_texture(&self.device, &self.queue, img.width, img.height, &img.rgba);
+        self.standin_cache.insert(
+            rkey,
+            StandInEntry {
+                width: img.width,
+                height: img.height,
+                texture: tex,
+                touch: self.clock,
+            },
+        );
+        self.evict_standin_cache(rkey);
+    }
+
+    fn evict_gpu_cache(&mut self, keep_key: RenditionKey) {
         let cap = self.options.gpu_cache_slots.max(1);
         while self.gpu_cache.len() > cap {
             let victim = self
                 .gpu_cache
                 .iter()
-                .filter(|&(&k, _)| Some(k) != self.active_id && k != keep_id)
+                .filter(|&(&k, _)| Some(k) != self.active_rkey && k != keep_key)
                 .min_by_key(|(_, e)| e.touch)
                 .map(|(&k, _)| k);
             let Some(k) = victim else { break };
@@ -1726,7 +2130,21 @@ impl ViewerRenderer {
         }
     }
 
-    fn write_pane_bg(&self, pane_id: u64, vp_w: f32, vp_h: f32, background: [f32; 4]) {
+    fn evict_standin_cache(&mut self, keep_key: RenditionKey) {
+        const STANDIN_CAP: usize = 8;
+        while self.standin_cache.len() > STANDIN_CAP {
+            let victim = self
+                .standin_cache
+                .iter()
+                .filter(|&(&k, _)| Some(k) != self.active_rkey && k != keep_key)
+                .min_by_key(|(_, e)| e.touch)
+                .map(|(&k, _)| k);
+            let Some(k) = victim else { break };
+            self.standin_cache.remove(&k);
+        }
+    }
+
+    fn write_pane_bg(&self, pane_id: u64, vp_w: f32, vp_h: f32, background: [f32; 4], backdrop_alpha: f32) {
         let Some(slot) = self.panes.get(&pane_id) else { return };
         let u = Uniforms::from_diag(
             [0.0; 4],
@@ -1738,14 +2156,60 @@ impl ViewerRenderer {
             self.options.colors.placeholder,
             1.0,
             ViewerDiagnostics::default(),
-        );
+        )
+        .with_backdrop_alpha(backdrop_alpha);
         self.queue.write_buffer(&slot.bg_uniforms, 0, bytemuck::bytes_of(&u));
+    }
+}
+
+fn resolve_transition(
+    spec: Option<TransitionSpec>,
+    img_dims: (f32, f32),
+    zoom: ZoomMode,
+    draw_viewport_px: [f32; 4],
+) -> (f32, Option<[f32; 4]>) {
+    match spec {
+        None => (1.0, None),
+        Some(TransitionSpec::Override(ov)) => {
+            let alpha = if ov.backdrop_alpha.is_finite() {
+                ov.backdrop_alpha.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (alpha, ov.hero_rect_px)
+        }
+        Some(TransitionSpec::Hero(params)) => {
+            let tvp = params.target_viewport_px;
+            let tw = tvp[2].max(1.0);
+            let th = tvp[3].max(1.0);
+            let local_target = image_rect(img_dims.0.max(1.0), img_dims.1.max(1.0), tw, th, zoom);
+            let target_win = [
+                tvp[0] + local_target[0],
+                tvp[1] + local_target[1],
+                local_target[2],
+                local_target[3],
+            ];
+            let (hero_win, alpha) = interpolate_hero_transition(
+                params.from_rect_px,
+                target_win,
+                params.progress,
+                params.entering_viewer,
+            );
+            let hero_local = [
+                hero_win[0] - draw_viewport_px[0],
+                hero_win[1] - draw_viewport_px[1],
+                hero_win[2],
+                hero_win[3],
+            ];
+            (alpha, Some(hero_local))
+        }
     }
 }
 
 #[derive(Clone, Copy)]
 enum TextureOrigin {
-    Still(i64),
+    Still(RenditionKey),
+    StandIn(RenditionKey),
     VideoLinear,
 }
 
@@ -1964,11 +2428,19 @@ pub struct ViewerLayer {
     renderer: ViewerRenderer,
     slot: ViewSlot,
     drawn_serial: u64,
+    magnifier_override: Option<Option<MagnifierRequest>>,
+    prepared_magnifier_override: Option<Option<MagnifierRequest>>,
 }
 
 impl ViewerLayer {
     pub fn new(renderer: ViewerRenderer, slot: ViewSlot) -> Self {
-        Self { renderer, slot, drawn_serial: 0 }
+        Self {
+            renderer,
+            slot,
+            drawn_serial: 0,
+            magnifier_override: None,
+            prepared_magnifier_override: None,
+        }
     }
 
     pub fn renderer(&self) -> &ViewerRenderer {
@@ -1998,14 +2470,56 @@ impl ViewerLayer {
     pub fn slot(&self) -> &ViewSlot {
         &self.slot
     }
+
+    /// Sets or clears an optional render-thread magnifier override (e.g. from
+    /// `LayerHandle::set_magnifier`).
+    ///
+    /// - `None`: use `ViewerView::magnifier` from the published view slot.
+    /// - `Some(req)`: override `ViewerView::magnifier` with `req`.
+    pub fn set_magnifier_override(&mut self, magnifier: Option<Option<MagnifierRequest>>) {
+        self.magnifier_override = magnifier;
+    }
+
+    pub fn magnifier_override(&self) -> Option<Option<MagnifierRequest>> {
+        self.magnifier_override
+    }
+
+    fn resolve_view<'a>(&self, view: &'a ViewerView) -> std::borrow::Cow<'a, ViewerView> {
+        match self.magnifier_override {
+            Some(req_opt) if view.magnifier != req_opt => {
+                let mut cloned = view.clone();
+                cloned.magnifier = req_opt;
+                std::borrow::Cow::Owned(cloned)
+            }
+            _ => std::borrow::Cow::Borrowed(view),
+        }
+    }
+
+    /// Prepares the viewer layer for one frame of a Grid ↔ Viewer hero-zoom
+    /// transition.
+    pub fn prepare_with_transition(&mut self, frame: &mirume_gpu::FrameInfo<'_>, params: HeroTransitionParams) {
+        let serial = self.slot.serial();
+        self.prepared_magnifier_override = self.magnifier_override;
+        if let Some(view) = self.slot.latest() {
+            let resolved = self.resolve_view(&view);
+            self.renderer.prepare_rect_with_transition(
+                resolved.as_ref(),
+                [frame.viewport.x, frame.viewport.y, frame.viewport.w, frame.viewport.h],
+                params,
+            );
+            self.drawn_serial = serial.max(view.serial);
+        }
+    }
 }
 
 impl mirume_gpu::Layer for ViewerLayer {
     fn prepare(&mut self, frame: &mirume_gpu::FrameInfo<'_>) {
         let serial = self.slot.serial();
+        self.prepared_magnifier_override = self.magnifier_override;
         if let Some(view) = self.slot.latest() {
+            let resolved = self.resolve_view(&view);
             self.renderer.prepare_rect(
-                &view,
+                resolved.as_ref(),
                 [frame.viewport.x, frame.viewport.y, frame.viewport.w, frame.viewport.h],
             );
             self.drawn_serial = serial.max(view.serial);
@@ -2017,12 +2531,127 @@ impl mirume_gpu::Layer for ViewerLayer {
     }
 
     fn animating(&self) -> bool {
-        self.slot.serial() != self.drawn_serial || self.renderer.needs_frame()
+        self.slot.serial() != self.drawn_serial
+            || self.magnifier_override != self.prepared_magnifier_override
+            || self.renderer.needs_frame()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use mirume_develop::{EditRecipe, Exposure};
+    use mirume_gpu::{GpuContext, Layer};
+    use mirume_media::{DecodedImage, DecoderScratch};
+    use mirume_raw::color::Mat3;
+    use mirume_raw::{CfaPattern, RawFrame, RawMeta};
+
+    use crate::model::{ViewerBackground, ViewerModel};
+
+    struct TestTarget {
+        target: wgpu::Texture,
+        view: wgpu::TextureView,
+        readback: wgpu::Buffer,
+        row_bytes: u32,
+        w: u32,
+        h: u32,
+    }
+
+    fn make_target(gpu: &GpuContext, w: u32, h: u32) -> TestTarget {
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewer unit target"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let row_bytes = (w * 8).div_ceil(align) * align;
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewer unit readback"),
+            size: u64::from(row_bytes * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        TestTarget { target, view, readback, row_bytes, w, h }
+    }
+
+    fn draw_and_read(
+        gpu: &GpuContext,
+        tgt: &TestTarget,
+        clear_color: Option<wgpu::Color>,
+        draw_fn: impl FnOnce(&mut wgpu::RenderPass<'_>),
+    ) -> Vec<u8> {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let load = match clear_color {
+                Some(c) => wgpu::LoadOp::Clear(c),
+                None => wgpu::LoadOp::Load,
+            };
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &tgt.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            draw_fn(&mut pass);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tgt.target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &tgt.readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(tgt.row_bytes),
+                    rows_per_image: Some(tgt.h),
+                },
+            },
+            wgpu::Extent3d { width: tgt.w, height: tgt.h, depth_or_array_layers: 1 },
+        );
+        gpu.queue.submit([enc.finish()]);
+        tgt.readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("poll");
+        let bytes = tgt.readback.slice(..).get_mapped_range().expect("mapped").to_vec();
+        tgt.readback.unmap();
+        bytes
+    }
+
+    fn px_f32(bytes: &[u8], row_bytes: u32, x: u32, y: u32) -> [f32; 4] {
+        let i = (y * row_bytes + x * 8) as usize;
+        [
+            f16_to_f32(u16::from_le_bytes([bytes[i], bytes[i + 1]])),
+            f16_to_f32(u16::from_le_bytes([bytes[i + 2], bytes[i + 3]])),
+            f16_to_f32(u16::from_le_bytes([bytes[i + 4], bytes[i + 5]])),
+            f16_to_f32(u16::from_le_bytes([bytes[i + 6], bytes[i + 7]])),
+        ]
+    }
+
+    fn solid_img(w: u32, h: u32, rgba: [u8; 4]) -> DecodedImage {
+        let mut buf = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            buf.extend_from_slice(&rgba);
+        }
+        DecodedImage { width: w, height: h, rgba: buf }
+    }
+
     #[test]
     fn shader_validates() {
         let src = super::WGSL;
@@ -2034,5 +2663,542 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+
+    #[test]
+    fn companion_switch_recomputes_develop_and_wb_without_cache_collision() {
+        let Ok(gpu) = GpuContext::new_headless() else { return };
+
+        struct SplitKindPreview;
+        impl PreviewProvider for SplitKindPreview {
+            fn load(&self, item: &ViewerItem, _max_edge: u32, _scratch: &mut DecoderScratch) -> Option<DecodedImage> {
+                let color = match item.kind {
+                    MediaKind::Raw => [240, 20, 20, 255],
+                    MediaKind::Image => [20, 20, 240, 255],
+                    _ => [128, 128, 128, 255],
+                };
+                Some(solid_img(64, 48, color))
+            }
+        }
+
+        struct GreenRawProvider;
+        impl RawProvider for GreenRawProvider {
+            fn unpack(&self, item: &ViewerItem) -> Option<RawFrame> {
+                if item.kind != MediaKind::Raw {
+                    return None;
+                }
+                let (w, h) = (64u32, 48u32);
+                let mut pixels = vec![500u16; (w * h) as usize];
+                for y in 0..h {
+                    for x in 0..w {
+                        // RGGB: green sites at (odd, even) and (even, odd)
+                        if (x % 2) != (y % 2) {
+                            pixels[(y * w + x) as usize] = 14000;
+                        }
+                    }
+                }
+                Some(RawFrame {
+                    meta: RawMeta {
+                        width: w,
+                        height: h,
+                        active_rect: [0, 0, w, h],
+                        cfa: CfaPattern::RGGB,
+                        black_level: [0.0; 4],
+                        white_level: [16384.0; 4],
+                        as_shot_wb: [1.0, 1.0, 1.0],
+                        cam_to_srgb: Mat3::IDENTITY.to_f32(),
+                        baseline_exposure_ev: 0.0,
+                        orientation: 1,
+                        make: "Test".into(),
+                        model: "GreenRaw".into(),
+                        as_shot_kelvin: Some(4800.0),
+                        as_shot_tint: Some(2.0),
+                        dng_warp: None,
+                        dng_vignette: None,
+                    },
+                    pixels,
+                })
+            }
+        }
+
+        let tgt = make_target(&gpu, 160, 120);
+        let wb_slot = AsShotWbSlot::new();
+        let mut renderer = ViewerRenderer::new_with_raw(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba16Float,
+            Arc::new(SplitKindPreview),
+            Some(Arc::new(GreenRawProvider)),
+            ViewerOptions {
+                as_shot_wb_slot: Some(wb_slot.clone()),
+                gpu_cache_slots: 4,
+                ..Default::default()
+            },
+        );
+
+        let raw_item = ViewerItem {
+            id: 10,
+            path: PathBuf::from("/shot/10.arw"),
+            kind: MediaKind::Raw,
+            orientation: Some(1),
+        };
+        let jpg_item = ViewerItem {
+            id: 10,
+            path: PathBuf::from("/shot/10.jpg"),
+            kind: MediaKind::Image,
+            orientation: Some(1),
+        };
+
+        let mut model = ViewerModel::new();
+        model.set_recipe(
+            EditRecipe {
+                exposure: Some(Exposure { exposure: 0.2, ..Exposure::default() }),
+                ..Default::default()
+            },
+            false,
+        );
+        model.set_items(Arc::new(vec![raw_item.clone()]));
+        model.set_current(Some(0));
+        model.publish();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let v = model.view_slot().latest().unwrap();
+            let st = renderer.prepare(&v, (160.0, 120.0));
+            if st.full_raw && !renderer.needs_frame() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "RAW never settled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let raw_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));
+        let p_raw = px_f32(&raw_px, tgt.row_bytes, 80, 60);
+        assert!(p_raw[1] > p_raw[2] + 0.15, "RAW must render green demosaic: {p_raw:?}");
+        assert_eq!(wb_slot.get(), Some((4800.0, 2.0)));
+
+        // Switch to companion JPEG with identical item.id = 10.
+        model.set_items(Arc::new(vec![jpg_item]));
+        model.set_current(Some(0));
+        model.publish();
+
+        loop {
+            let v = model.view_slot().latest().unwrap();
+            let st = renderer.prepare(&v, (160.0, 120.0));
+            if st.ready && !renderer.needs_frame() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "companion JPEG never settled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let jpg_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));
+        let p_jpg = px_f32(&jpg_px, tgt.row_bytes, 80, 60);
+        assert!(p_jpg[2] > p_jpg[1] + 0.25, "companion JPEG must render blue, not stale RAW: {p_jpg:?}");
+        assert_eq!(wb_slot.get(), None);
+        assert!(!renderer.last_stats().full_raw);
+
+        // Toggle back to RAW: hits cached full-RAW rendition immediately without re-decoding.
+        let uploads_before = renderer.last_stats().uploads;
+        model.set_items(Arc::new(vec![raw_item]));
+        model.set_current(Some(0));
+        model.publish();
+        let v = model.view_slot().latest().unwrap();
+        let st_back = renderer.prepare(&v, (160.0, 120.0));
+        assert!(st_back.ready && st_back.full_raw);
+        assert_eq!(renderer.last_stats().uploads, uploads_before);
+        assert_eq!(wb_slot.get(), Some((4800.0, 2.0)));
+        let back_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));
+        let p_back = px_f32(&back_px, tgt.row_bytes, 80, 60);
+        assert!(p_back[1] > p_back[2] + 0.15, "RAW toggle back must restore green demosaic: {p_back:?}");
+    }
+
+    #[test]
+    fn standin_thumbnail_eliminates_grey_flash_and_upgrades_to_preview() {
+        let Ok(gpu) = GpuContext::new_headless() else { return };
+
+        struct GatedPreview(Arc<AtomicBool>);
+        impl PreviewProvider for GatedPreview {
+            fn load(&self, _item: &ViewerItem, _max_edge: u32, _scratch: &mut DecoderScratch) -> Option<DecodedImage> {
+                while !self.0.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Some(solid_img(64, 48, [10, 220, 30, 255]))
+            }
+        }
+
+        let gate = Arc::new(AtomicBool::new(false));
+        let tgt = make_target(&gpu, 160, 120);
+        let mut renderer = ViewerRenderer::new_with_raw(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba16Float,
+            Arc::new(GatedPreview(Arc::clone(&gate))),
+            None,
+            ViewerOptions {
+                standin_provider: Some(Arc::new(|_item: &ViewerItem| {
+                    Some(solid_img(32, 24, [255, 128, 10, 255]))
+                })),
+                ..Default::default()
+            },
+        );
+
+        let mut model = ViewerModel::new();
+        model.set_items(Arc::new(vec![ViewerItem {
+            id: 1,
+            path: PathBuf::from("a.jpg"),
+            kind: MediaKind::Image,
+            orientation: Some(1),
+        }]));
+        model.set_current(Some(0));
+        model.publish();
+        let v = model.view_slot().latest().unwrap();
+
+        // Frame 0 while PreviewLoader is gated: must draw orange stand-in instead of grey placeholder.
+        let st0 = renderer.prepare(&v, (160.0, 120.0));
+        assert!(!st0.ready);
+        assert!(renderer.needs_frame());
+        let bytes0 = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));
+        let c0 = px_f32(&bytes0, tgt.row_bytes, 80, 60);
+        assert!(c0[0] > 0.7 && c0[1] > 0.15 && c0[2] < 0.05, "frame 0 must show orange stand-in, got {c0:?}");
+
+        // Release gate -> upgrades cleanly to full green preview.
+        gate.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = renderer.prepare(&v, (160.0, 120.0));
+            if st.ready && !renderer.needs_frame() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "preview never finished after gate release");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let bytes1 = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));
+        let c1 = px_f32(&bytes1, tgt.row_bytes, 80, 60);
+        assert!(c1[1] > 0.6 && c1[0] < 0.05, "upgraded frame must show green preview, got {c1:?}");
+    }
+
+    #[test]
+    fn hero_transition_blends_backdrop_over_existing_grid_and_interpolates_rect() {
+        let Ok(gpu) = GpuContext::new_headless() else { return };
+
+        let tgt = make_target(&gpu, 200, 100);
+        let mut renderer = ViewerRenderer::new_with_raw(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba16Float,
+            Arc::new(crate::loader::MemoryPreviews(Arc::new(HashMap::from([(
+                1i64,
+                solid_img(100, 100, [0, 200, 255, 255]),
+            )])))),
+            None,
+            ViewerOptions::default(),
+        );
+
+        let mut model = ViewerModel::new();
+        model.set_background(ViewerBackground::Black);
+        model.set_items(Arc::new(vec![ViewerItem {
+            id: 1,
+            path: PathBuf::from("sq.jpg"),
+            kind: MediaKind::Image,
+            orientation: Some(1),
+        }]));
+        model.set_current(Some(0));
+        model.publish();
+        let v = model.view_slot().latest().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = renderer.prepare(&v, (200.0, 100.0));
+            if st.ready && !renderer.needs_frame() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "preview never loaded");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Underlying "grid" color: bright magenta (1, 0, 1).
+        let grid_bg = wgpu::Color { r: 1.0, g: 0.0, b: 1.0, a: 1.0 };
+        let from_rect = [10.0, 10.0, 20.0, 20.0];
+        let vp_rect = [0.0, 0.0, 200.0, 100.0];
+
+        // At t = 0.0 (GridToViewer): surround alpha = 0 -> corner remains magenta; hero box (10..30, 10..30) shows cyan photo.
+        renderer.prepare_rect_with_transition(
+            &v,
+            vp_rect,
+            HeroTransitionParams {
+                from_rect_px: from_rect,
+                target_viewport_px: vp_rect,
+                progress: 0.0,
+                entering_viewer: true,
+            },
+        );
+        // Seed target with grid_bg first, then blend Viewer on top via LoadOp::Load.
+        let _ = draw_and_read(&gpu, &tgt, Some(grid_bg), |_| {});
+        let b0 = draw_and_read(&gpu, &tgt, None, |pass| renderer.draw(pass));
+        let corner0 = px_f32(&b0, tgt.row_bytes, 190, 90);
+        let hero0 = px_f32(&b0, tgt.row_bytes, 20, 20);
+        assert!((corner0[0] - 1.0).abs() < 0.02 && corner0[1] < 0.02 && (corner0[2] - 1.0).abs() < 0.02, "t=0 corner must stay magenta: {corner0:?}");
+        assert!(hero0[1] > 0.5 && hero0[2] > 0.8 && hero0[0] < 0.05, "t=0 hero rect must show cyan photo: {hero0:?}");
+
+        // At t = 0.5 (e = 0.875): Black backdrop blends 87.5% over magenta -> ~(0.125, 0.0, 0.125).
+        renderer.prepare_rect_with_transition(
+            &v,
+            vp_rect,
+            HeroTransitionParams {
+                from_rect_px: from_rect,
+                target_viewport_px: vp_rect,
+                progress: 0.5,
+                entering_viewer: true,
+            },
+        );
+        let _ = draw_and_read(&gpu, &tgt, Some(grid_bg), |_| {});
+        let bmid = draw_and_read(&gpu, &tgt, None, |pass| renderer.draw(pass));
+        let corner_mid = px_f32(&bmid, tgt.row_bytes, 190, 90);
+        assert!((corner_mid[0] - 0.125).abs() < 0.02 && (corner_mid[2] - 0.125).abs() < 0.02, "t=0.5 surround must crossfade 87.5% to black: {corner_mid:?}");
+
+        // At t = 1.0 (GridToViewer): surround is opaque black, resting square (50..150, 0..100) is cyan.
+        renderer.prepare_rect_with_transition(
+            &v,
+            vp_rect,
+            HeroTransitionParams {
+                from_rect_px: from_rect,
+                target_viewport_px: vp_rect,
+                progress: 1.0,
+                entering_viewer: true,
+            },
+        );
+        let _ = draw_and_read(&gpu, &tgt, Some(grid_bg), |_| {});
+        let b1 = draw_and_read(&gpu, &tgt, None, |pass| renderer.draw(pass));
+        let corner1 = px_f32(&b1, tgt.row_bytes, 190, 90);
+        let center1 = px_f32(&b1, tgt.row_bytes, 100, 50);
+        assert!(corner1[0] < 0.01 && corner1[2] < 0.01, "t=1 corner must be black: {corner1:?}");
+        assert!(center1[1] > 0.5 && center1[2] > 0.8, "t=1 center must be cyan photo: {center1:?}");
+    }
+
+    #[test]
+    fn gpu_magnifier_renders_smooth_keystone_pixelated_eyedropper_and_fallbacks() {
+        let Ok(gpu) = GpuContext::new_headless() else { return };
+
+        // 600×600 image: dark blue everywhere, with:
+        // - a 40×40 bright yellow square centered at (150, 150) -> norm (0.25, 0.25)
+        // - single-pixel target at (450, 450) -> norm (0.7508, 0.7508): red at (450, 450),
+        //   green at (451, 450), white at (450, 451)
+        let (w, h) = (600u32, 600u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let c = if (130..170).contains(&x) && (130..170).contains(&y) {
+                    [245, 225, 20, 255]
+                } else if x == 450 && y == 450 {
+                    [245, 20, 20, 255]
+                } else if x == 451 && y == 450 {
+                    [20, 240, 20, 255]
+                } else if x == 450 && y == 451 {
+                    [245, 245, 245, 255]
+                } else {
+                    [15, 30, 130, 255]
+                };
+                rgba.extend_from_slice(&c);
+            }
+        }
+
+        let tgt = make_target(&gpu, 300, 300);
+        let mut renderer = ViewerRenderer::new_with_raw(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba16Float,
+            Arc::new(crate::loader::MemoryPreviews(Arc::new(HashMap::from([(
+                1i64,
+                DecodedImage { width: w, height: h, rgba },
+            )])))),
+            None,
+            ViewerOptions::default(),
+        );
+
+        let mut model = ViewerModel::new();
+        model.set_background(ViewerBackground::Black);
+
+        // 1) Graceful fallback when no item / texture is loaded yet.
+        model.set_magnifier(Some(MagnifierRequest {
+            norm_pos: [0.5, 0.5],
+            center_px: [150.0, 150.0],
+            radius_px: 40.0,
+            zoom: 4.0,
+            pixelated: false,
+        }));
+        model.publish();
+        let empty_v = model.view_slot().latest().unwrap();
+        let st_empty = renderer.prepare(&empty_v, (300.0, 300.0));
+        assert!(!st_empty.ready);
+        let empty_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));
+        let empty_center = px_f32(&empty_px, tgt.row_bytes, 150, 150);
+        assert!(empty_center[0] < 0.02 && empty_center[1] < 0.02 && empty_center[2] < 0.02);
+
+        // Load item and apply a small develop recipe so `developed_cache` (Rgba16Float) is active.
+        model.set_items(Arc::new(vec![ViewerItem {
+            id: 1,
+            path: PathBuf::from("mag.jpg"),
+            kind: MediaKind::Image,
+            orientation: Some(1),
+        }]));
+        model.set_current(Some(0));
+        model.set_recipe(
+            EditRecipe {
+                exposure: Some(Exposure { exposure: 0.1, ..Exposure::default() }),
+                ..Default::default()
+            },
+            false,
+        );
+        model.set_magnifier(None);
+        model.publish();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let v = model.view_slot().latest().unwrap();
+            let st = renderer.prepare(&v, (300.0, 300.0));
+            if st.ready && !renderer.needs_frame() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "preview never settled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // 2) Keystone smooth 4× magnifier centered on (200, 200) sampling norm (0.25, 0.25).
+        //    Also enable 100% loupe to confirm circular magnifier takes priority.
+        //    In 300×300 Fit (0.5×), the 40×40 yellow square is ±10 px on canvas; at 4× Keystone
+        //    zoom it expands to ±40 px -> pixel (225, 200) inside the r=45 lens is bright yellow,
+        //    while pixel (255, 200) outside the circular lens remains dark blue!
+        model.set_diagnostics(ViewerDiagnostics {
+            loupe_enabled: true,
+            loupe_size_px: 120.0,
+            ..Default::default()
+        });
+        model.set_pointer_uv(Some([0.75, 0.25]));
+        model.set_magnifier(Some(MagnifierRequest {
+            norm_pos: [0.25, 0.25],
+            center_px: [200.0, 200.0],
+            radius_px: 32.0,
+            zoom: 4.0,
+            pixelated: false,
+        }));
+        model.publish();
+        let v_ks = model.view_slot().latest().unwrap();
+        renderer.prepare(&v_ks, (300.0, 300.0));
+        let ks_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));
+        let ks_center = px_f32(&ks_px, tgt.row_bytes, 200, 200);
+        let ks_mag_offset = px_f32(&ks_px, tgt.row_bytes, 225, 200);
+        let ks_aa_edge = px_f32(&ks_px, tgt.row_bytes, 222, 222); // dist ≈ 31.82 on r=32 -> ~76% yellow + ~24% blue
+        let ks_outside_circle = px_f32(&ks_px, tgt.row_bytes, 236, 200);
+        assert!(
+            ks_center[0] > 0.7 && ks_center[1] > 0.6 && ks_center[2] < 0.05,
+            "Keystone magnifier center must be yellow: {ks_center:?}"
+        );
+        assert!(
+            ks_mag_offset[0] > 0.7 && ks_mag_offset[1] > 0.6 && ks_mag_offset[2] < 0.05,
+            "Keystone 4x zoom must keep (225, 200) inside yellow square: {ks_mag_offset:?}"
+        );
+        assert!(
+            ks_aa_edge[0] > 0.35 && ks_aa_edge[0] < ks_center[0] * 0.9 && ks_aa_edge[2] > ks_center[2] + 0.03,
+            "1 px anti-aliased circular edge at r=32 must blend yellow and blue: {ks_aa_edge:?}"
+        );
+        assert!(
+            ks_outside_circle[2] > ks_outside_circle[0] * 3.0,
+            "Outside circular Keystone lens must stay dark blue canvas: {ks_outside_circle:?}"
+        );
+
+        // 3) Eyedropper pixelated magnifier (`pixelated = true`, `zoom = 6.0`, `radius_px = 45.0`):
+        //    `block_px = (45 * 6 / 30).max(6) = 9.0` px per texel -> 10×10 crisp pixel neighborhood!
+        //    Sampling norm (450.5/600, 450.5/600) centered at (150, 150):
+        //    - (150, 150) & (152, 150) are inside the 9×9 red center block -> pure red!
+        //    - (159, 150) (+9 px = +1 texel right) is inside the green block (451, 450) -> pure green!
+        //    - (150, 159) (+9 px = +1 texel down) is inside the white block (450, 451) -> white!
+        //    - (200, 150) (outside radius 45) remains dark blue canvas!
+        model.set_diagnostics(ViewerDiagnostics::default());
+        model.set_pointer_uv(None);
+        model.set_magnifier(Some(MagnifierRequest {
+            norm_pos: [450.5 / 600.0, 450.5 / 600.0],
+            center_px: [150.0, 150.0],
+            radius_px: 45.0,
+            zoom: 6.0,
+            pixelated: true,
+        }));
+        model.publish();
+        let v_eye = model.view_slot().latest().unwrap();
+        renderer.prepare(&v_eye, (300.0, 300.0));
+        let eye_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));
+        let eye_c0 = px_f32(&eye_px, tgt.row_bytes, 150, 150);
+        let eye_c1 = px_f32(&eye_px, tgt.row_bytes, 152, 150);
+        let eye_grid = px_f32(&eye_px, tgt.row_bytes, 154, 150);
+        let eye_right = px_f32(&eye_px, tgt.row_bytes, 159, 150);
+        let eye_down = px_f32(&eye_px, tgt.row_bytes, 150, 159);
+        let eye_outside = px_f32(&eye_px, tgt.row_bytes, 200, 150);
+        assert!(eye_c0[0] > 0.7 && eye_c0[1] < 0.05 && eye_c0[2] < 0.05, "center red block: {eye_c0:?}");
+        assert!(eye_c1[0] > 0.7 && eye_c1[1] < 0.05 && eye_c1[2] < 0.05, "nearest-neighbor unblurred block: {eye_c1:?}");
+        assert!(
+            eye_grid[1] < eye_right[1] - 0.15 && eye_grid[0] > eye_right[0] + 0.01,
+            "1 px hairline pixel grid line at block boundary (154, 150): {eye_grid:?} vs {eye_right:?}"
+        );
+        assert!(eye_right[1] > 0.6 && eye_right[0] < 0.05 && eye_right[2] < 0.05, "adjacent green pixel block: {eye_right:?}");
+        assert!(eye_down[0] > 0.7 && eye_down[1] > 0.7 && eye_down[2] > 0.7, "adjacent white pixel block: {eye_down:?}");
+        assert!(eye_outside[2] > eye_outside[0] * 3.0, "outside eyedropper lens must remain dark blue: {eye_outside:?}");
+
+        // 4) Zoomed-in mode + offset pane viewport (`[60, 40, 220, 220]`): swapchain `center_px`
+        //    renders accurately at swapchain pixel `(180, 160)` and clips cleanly at pane edges.
+        model.set_actual(2.0);
+        model.set_magnifier(Some(MagnifierRequest {
+            norm_pos: [0.25, 0.25],
+            center_px: [180.0, 160.0],
+            radius_px: 30.0,
+            zoom: 4.0,
+            pixelated: false,
+        }));
+        model.publish();
+        let v_zoom = model.view_slot().latest().unwrap();
+        let offset_vp = [60.0, 40.0, 220.0, 220.0];
+        renderer.prepare_rect(&v_zoom, offset_vp);
+        let zoom_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| {
+            pass.set_viewport(60.0, 40.0, 220.0, 220.0, 0.0, 1.0);
+            pass.set_scissor_rect(60, 40, 220, 220);
+            renderer.draw(pass);
+        });
+        let zoom_center = px_f32(&zoom_px, tgt.row_bytes, 180, 160);
+        let zoom_outside_pane = px_f32(&zoom_px, tgt.row_bytes, 20, 20);
+        assert!(zoom_center[0] > 0.7 && zoom_center[1] > 0.6, "zoomed + offset pane center must be yellow: {zoom_center:?}");
+        assert!(zoom_outside_pane[0] < 0.02 && zoom_outside_pane[2] < 0.02, "outside pane stays clear black: {zoom_outside_pane:?}");
+
+        // 5) ViewerLayer::set_magnifier_override overrides published view cleanly and updates animating().
+        model.set_fit();
+        model.set_magnifier(None);
+        model.publish();
+        let mut layer = ViewerLayer::new(renderer, model.view_slot());
+        let frame = mirume_gpu::FrameInfo {
+            gpu: &gpu,
+            format: wgpu::TextureFormat::Rgba16Float,
+            extended: true,
+            viewport: mirume_gpu::PxRect { x: 0.0, y: 0.0, w: 300.0, h: 300.0 },
+            time: Duration::ZERO,
+        };
+        layer.prepare(&frame);
+        assert!(!layer.animating());
+
+        layer.set_magnifier_override(Some(Some(MagnifierRequest {
+            norm_pos: [0.25, 0.25],
+            center_px: [220.0, 220.0],
+            radius_px: 30.0,
+            zoom: 4.0,
+            pixelated: false,
+        })));
+        assert!(layer.animating());
+        layer.prepare(&frame);
+        assert!(!layer.animating());
+        let ov_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| layer.draw(pass));
+        let ov_center = px_f32(&ov_px, tgt.row_bytes, 220, 220);
+        assert!(ov_center[0] > 0.7 && ov_center[1] > 0.6, "ViewerLayer override must render yellow lens: {ov_center:?}");
+
+        layer.set_magnifier_override(Some(None));
+        assert!(layer.animating());
+        layer.prepare(&frame);
+        let cleared_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| layer.draw(pass));
+        let cleared_center = px_f32(&cleared_px, tgt.row_bytes, 220, 220);
+        assert!(cleared_center[2] > cleared_center[0] * 3.0, "cleared override must restore dark blue canvas: {cleared_center:?}");
     }
 }

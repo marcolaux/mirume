@@ -1105,14 +1105,11 @@ fn sidebar_top_header_band(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Ou
     let (band_rect, _) = ui.allocate_exact_size(Vec2::new(width, HEADER_BAND_HEIGHT), Sense::hover());
 
     // Native window drag & double-click zoom on empty space in the header band.
-    // Interacted first so buttons painted after sit on top.
+    // Interacted first so buttons painted after sit on top, then checked after
+    // buttons so press origins inside any header button never hijack clicks into
+    // a window drag or zoom.
     let drag_resp = ui.interact(band_rect, ui.make_persistent_id("sidebar-header-drag"), Sense::click_and_drag());
-    if drag_resp.drag_started() {
-        out.actions.push(Action::StartWindowDrag);
-    }
-    if drag_resp.double_clicked() {
-        out.actions.push(Action::ZoomWindow);
-    }
+    let menu_id = ui.make_persistent_id("sidebar-top-add-menu");
 
     let leading = if f.mac && !f.full_screen { f.leading_inset.max(76.0) } else { 10.0 };
     let controls_rect = Rect::from_min_max(
@@ -1120,18 +1117,27 @@ fn sidebar_top_header_band(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Ou
         Pos2::new((band_rect.right() - 8.0).max(band_rect.left()), band_rect.bottom()),
     );
 
+    let mut btn_rects: [Rect; 2] = [Rect::NOTHING; 2];
+    let mut any_btn_active = false;
+
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(controls_rect)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if widgets::chrome_icon_button(ui, p, Icon::Sidebar, false, &f.tr.t("toolbar-sidebar-tip")).clicked() {
+            let sidebar_btn =
+                widgets::chrome_icon_button(ui, p, Icon::Sidebar, false, &f.tr.t("toolbar-sidebar-tip"));
+            btn_rects[0] = sidebar_btn.rect;
+            any_btn_active |= sidebar_btn.clicked() || sidebar_btn.is_pointer_button_down_on();
+            if sidebar_btn.clicked() {
                 out.actions.push(Action::Command(catalog::VIEW_TOGGLE_SIDEBAR, Vec::new()));
             }
             let plus_btn = widgets::chrome_icon_button(ui, p, Icon::Plus, false, &f.tr.t("cmd-library-add-folder"));
+            btn_rects[1] = plus_btn.rect;
+            any_btn_active |= plus_btn.clicked() || plus_btn.is_pointer_button_down_on();
             Popup::menu(&plus_btn)
-                .id(ui.make_persistent_id("sidebar-top-add-menu"))
+                .id(menu_id)
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.set_min_width(196.0);
@@ -1146,6 +1152,22 @@ fn sidebar_top_header_band(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Ou
                 });
         },
     );
+
+    let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+    let interact_pos = drag_resp.interact_pointer_pos();
+    let in_button = |pos: Pos2| btn_rects.iter().any(|r| r.contains(pos));
+    let drag_in_button = press_origin.or(interact_pos).is_some_and(in_button);
+    let click_in_button = press_origin.is_some_and(in_button) || interact_pos.is_some_and(in_button);
+    let menu_open = Popup::is_id_open(ui.ctx(), menu_id);
+
+    if !any_btn_active && !menu_open {
+        if drag_resp.drag_started() && !drag_in_button {
+            out.actions.push(Action::StartWindowDrag);
+        }
+        if drag_resp.double_clicked() && !click_in_button {
+            out.actions.push(Action::ZoomWindow);
+        }
+    }
 }
 
 fn open_elsewhere_menu(ui: &mut Ui, f: &Frame<'_>, scope: SidebarScope, out: &mut Output) {

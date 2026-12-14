@@ -17,6 +17,10 @@ pub struct ShortcutContext {
     pub focus_mode: bool,
     pub has_active_overlay: bool,
     pub selected_has_edit: bool,
+    pub modal_open: bool,
+    pub compare_active: bool,
+    pub brush_tool_active: bool,
+    pub has_active_layer: bool,
 }
 
 fn egui_key(key: Key) -> Option<egui::Key> {
@@ -93,6 +97,10 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
             focus_mode: false,
             has_active_overlay: false,
             selected_has_edit: true,
+            modal_open: false,
+            compare_active: false,
+            brush_tool_active: false,
+            has_active_layer: true,
         },
     )
 }
@@ -134,7 +142,10 @@ pub fn collect_with_context(
                         | catalog::DEVELOP_PASTE_SELECTIVE
                         | catalog::COPY_CREATE
                 );
-            if (suppress_while_typing && typing) || (menu_owned && menus_own_modified) {
+            if (suppress_while_typing && typing)
+                || (!menu_owned && sc.modal_open)
+                || (menu_owned && menus_own_modified)
+            {
                 continue;
             }
             // In Browse mode, `grid_overlay` handles bare 2D arrow/Home/End navigation
@@ -152,11 +163,10 @@ pub fn collect_with_context(
             }
         }
 
-        if !typing {
+        if !typing && !sc.modal_open {
             // Additional Swift parity modified chords that do not carry a primary AppKit menu accelerator:
             let ctrl_shift = egui::Modifiers { ctrl: true, shift: true, ..Default::default() };
             let ctrl_only = egui::Modifiers { ctrl: true, ..Default::default() };
-            let alt_only = egui::Modifiers { alt: true, ..Default::default() };
             let cmd_only = egui::Modifiers { command: true, ..Default::default() };
             let cmd_shift = egui::Modifiers { command: true, shift: true, ..Default::default() };
 
@@ -165,20 +175,15 @@ pub fn collect_with_context(
             } else if input.consume_key(ctrl_only, egui::Key::Tab) {
                 push_unique(&mut out, catalog::TAB_NEXT);
             }
-            if input.consume_key(alt_only, egui::Key::ArrowUp) {
-                push_unique(&mut out, catalog::SELECT_FIRST);
-            }
-            if input.consume_key(alt_only, egui::Key::ArrowDown) {
-                push_unique(&mut out, catalog::SELECT_LAST);
-            }
             if input.consume_key(cmd_only, egui::Key::Backspace) {
                 push_unique(&mut out, catalog::ITEM_BIN);
             }
+            // Note: Wave 2B (`main.rs`) intercepts empty-args `ALBUM_CREATE` to open the inline New Album prompt.
             if input.consume_key(cmd_shift, egui::Key::N) {
                 push_unique(&mut out, catalog::ALBUM_CREATE);
             }
             if input.consume_key(cmd_only, egui::Key::Y) {
-                push_unique(&mut out, catalog::COPY_CREATE);
+                push_unique(&mut out, catalog::VIEW_TOGGLE_COMPARE);
             }
 
             // Cross-platform pane focus cycle fallback (`F6` / `⇧F6`).
@@ -241,8 +246,9 @@ pub fn collect_with_context(
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::W) {
                     push_unique(&mut out, catalog::VIEW_CLIPPING_WARNING);
                 }
-                // On Video, leave `M` unconsumed so `viewer_ui` toggles `Action::VideoToggleMute`!
-                if !sc.is_video && input.consume_key(egui::Modifiers::NONE, egui::Key::M) {
+                // On Video, leave `M` unconsumed so `viewer_ui` toggles `Action::VideoToggleMute`.
+                // On stills, gate `M` on an active mask layer (or shown mask overlay).
+                if !sc.is_video && sc.has_active_layer && input.consume_key(egui::Modifiers::NONE, egui::Key::M) {
                     push_unique(&mut out, catalog::VIEW_MASK_OVERLAY);
                 }
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::C) {
@@ -254,21 +260,25 @@ pub fn collect_with_context(
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::H) {
                     push_unique(&mut out, catalog::TOOL_HEAL);
                 }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket)
-                    || consume_text_char(input, &['['])
-                {
-                    push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_DEC);
-                }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket)
-                    || consume_text_char(input, &[']'])
-                {
-                    push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_INC);
+                if sc.brush_tool_active {
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket)
+                        || consume_text_char(input, &['['])
+                    {
+                        push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_DEC);
+                    }
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket)
+                        || consume_text_char(input, &[']'])
+                    {
+                        push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_INC);
+                    }
                 }
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::Z) {
                     push_unique(&mut out, catalog::VIEW_ZOOM_TOGGLE);
                 }
-                // Gate `Y` (Split/Compare toggle) when the selected item has no edits.
-                if sc.selected_has_edit && input.consume_key(egui::Modifiers::NONE, egui::Key::Y) {
+                // Gate `Y` (Split/Compare toggle) when neither edited nor already comparing.
+                if (sc.selected_has_edit || sc.compare_active)
+                    && input.consume_key(egui::Modifiers::NONE, egui::Key::Y)
+                {
                     push_unique(&mut out, catalog::VIEW_TOGGLE_COMPARE);
                 }
 
@@ -384,14 +394,15 @@ mod tests {
         assert_eq!(press(&ctx, egui::Key::F, shift, true, false), vec![catalog::VIEW_TOGGLE_FOCUS]);
         assert_eq!(press(&ctx, egui::Key::F, shift, false, false), vec![catalog::VIEW_TOGGLE_FOCUS]);
 
-        // Swift parity chords (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Alt+Up/Down`, `Cmd+Backspace`, `Shift+Cmd+N`, `Cmd+Y`).
+        // Swift parity chords (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Cmd+Backspace`, `Shift+Cmd+N`, `Cmd+Y`;
+        // `Alt+Up/Down` is left to `grid_ui`/`viewer_ui` for `Action::NavigateDay`).
         assert_eq!(press(&ctx, egui::Key::Tab, ctrl, true, false), vec![catalog::TAB_NEXT]);
         assert_eq!(press(&ctx, egui::Key::Tab, ctrl_shift, true, false), vec![catalog::TAB_PREVIOUS]);
-        assert_eq!(press(&ctx, egui::Key::ArrowUp, alt, true, false), vec![catalog::SELECT_FIRST]);
-        assert_eq!(press(&ctx, egui::Key::ArrowDown, alt, true, false), vec![catalog::SELECT_LAST]);
+        assert!(press(&ctx, egui::Key::ArrowUp, alt, true, false).is_empty());
+        assert!(press(&ctx, egui::Key::ArrowDown, alt, true, false).is_empty());
         assert_eq!(press(&ctx, egui::Key::Backspace, cmd, true, false), vec![catalog::ITEM_BIN]);
         assert_eq!(press(&ctx, egui::Key::N, cmd_shift, true, false), vec![catalog::ALBUM_CREATE]);
-        assert_eq!(press(&ctx, egui::Key::Y, cmd, true, false), vec![catalog::COPY_CREATE]);
+        assert_eq!(press(&ctx, egui::Key::Y, cmd, true, false), vec![catalog::VIEW_TOGGLE_COMPARE]);
 
         // Global bare shortcuts fire in both grid and viewer modes.
         assert_eq!(press(&ctx, egui::Key::I, none, true, false), vec![catalog::VIEW_TOGGLE_INSPECTOR]);
@@ -575,7 +586,14 @@ mod tests {
         let opt = egui::Modifiers { alt: true, ..Default::default() };
         let opt_shift = egui::Modifiers { alt: true, shift: true, ..Default::default() };
         let alt_gr = egui::Modifiers { ctrl: true, alt: true, ..Default::default() };
-        let still_sc = ShortcutContext { viewer: true, is_video: false, selected_has_edit: true, ..Default::default() };
+        let still_sc = ShortcutContext {
+            viewer: true,
+            is_video: false,
+            selected_has_edit: true,
+            brush_tool_active: true,
+            has_active_layer: true,
+            ..Default::default()
+        };
         let grid_sc = ShortcutContext { viewer: false, ..Default::default() };
         assert_eq!(press_text(egui::Key::Num5, "[", opt, still_sc), vec![catalog::TOOL_BRUSH_SIZE_DEC]);
         assert_eq!(press_text(egui::Key::Num6, "]", opt, still_sc), vec![catalog::TOOL_BRUSH_SIZE_INC]);
@@ -583,5 +601,95 @@ mod tests {
         assert_eq!(press_text(egui::Key::Num7, "\\", alt_gr, grid_sc), vec![catalog::VIEW_BEFORE_TOGGLE]);
         assert_eq!(press_text(egui::Key::Comma, "<", none, vid_sc), vec![catalog::VIDEO_STEP_BACK]);
         assert_eq!(press_text(egui::Key::Period, ">", shift, vid_sc), vec![catalog::VIDEO_STEP_FORWARD]);
+        // Bare `,`/`.` on video are left unconsumed for `viewer_ui` (±5s skip).
+        assert!(press_ctx(&ctx, egui::Key::Comma, none, true, vid_sc).is_empty());
+        assert!(press_ctx(&ctx, egui::Key::Period, none, true, vid_sc).is_empty());
+    }
+
+    #[test]
+    fn modal_open_suppresses_escape_and_single_key_shortcuts_and_gates_compare_brush_layer() {
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let cmd = egui::Modifiers { command: true, ..Default::default() };
+
+        // 1. `modal_open = true` does NOT consume Escape or fire single-key non-cmd shortcuts.
+        let modal_sc = ShortcutContext {
+            viewer: true,
+            focus_mode: true,
+            selected_has_edit: true,
+            modal_open: true,
+            brush_tool_active: true,
+            has_active_layer: true,
+            ..Default::default()
+        };
+        for key in [
+            egui::Key::Escape,
+            egui::Key::I,
+            egui::Key::E,
+            egui::Key::F,
+            egui::Key::Z,
+            egui::Key::Y,
+            egui::Key::M,
+            egui::Key::P,
+            egui::Key::W,
+            egui::Key::OpenBracket,
+            egui::Key::CloseBracket,
+            egui::Key::ArrowRight,
+        ] {
+            assert!(
+                press_ctx(&ctx, key, none, true, modal_sc).is_empty(),
+                "{key:?} must not be consumed when modal_open is true"
+            );
+        }
+        assert!(press_ctx(&ctx, egui::Key::F, shift, true, modal_sc).is_empty());
+
+        // 2. `Cmd+Y` emits `VIEW_TOGGLE_COMPARE`.
+        assert_eq!(
+            press_ctx(&ctx, egui::Key::Y, cmd, true, ShortcutContext { viewer: true, ..Default::default() }),
+            vec![catalog::VIEW_TOGGLE_COMPARE]
+        );
+
+        // 3. `Y` still works when `compare_active = true && !selected_has_edit` (e.g. after Undo).
+        let compare_exit_sc = ShortcutContext {
+            viewer: true,
+            selected_has_edit: false,
+            compare_active: true,
+            ..Default::default()
+        };
+        assert_eq!(press_ctx(&ctx, egui::Key::Y, none, true, compare_exit_sc), vec![catalog::VIEW_TOGGLE_COMPARE]);
+        assert!(
+            press_ctx(
+                &ctx,
+                egui::Key::Y,
+                none,
+                true,
+                ShortcutContext { viewer: true, selected_has_edit: false, compare_active: false, ..Default::default() }
+            )
+            .is_empty()
+        );
+
+        // 4. `[` / `]` are gated on `brush_tool_active` and `M` on `has_active_layer`.
+        let no_brush_no_layer = ShortcutContext {
+            viewer: true,
+            is_video: false,
+            brush_tool_active: false,
+            has_active_layer: false,
+            ..Default::default()
+        };
+        assert!(press_ctx(&ctx, egui::Key::OpenBracket, none, true, no_brush_no_layer).is_empty());
+        assert!(press_ctx(&ctx, egui::Key::CloseBracket, none, true, no_brush_no_layer).is_empty());
+        assert!(press_ctx(&ctx, egui::Key::M, none, true, no_brush_no_layer).is_empty());
+
+        let brush_and_layer = ShortcutContext {
+            viewer: true,
+            is_video: false,
+            brush_tool_active: true,
+            has_active_layer: true,
+            ..Default::default()
+        };
+        assert_eq!(press_ctx(&ctx, egui::Key::OpenBracket, none, true, brush_and_layer), vec![catalog::TOOL_BRUSH_SIZE_DEC]);
+        assert_eq!(press_ctx(&ctx, egui::Key::CloseBracket, none, true, brush_and_layer), vec![catalog::TOOL_BRUSH_SIZE_INC]);
+        assert_eq!(press_ctx(&ctx, egui::Key::M, none, true, brush_and_layer), vec![catalog::VIEW_MASK_OVERLAY]);
     }
 }

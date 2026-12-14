@@ -38,7 +38,11 @@ struct NewAlbumSelectionModal {
 #[derive(Clone, Copy, Debug, Default)]
 struct ActiveTileDrag {
     started_on_tile: bool,
+    keys_populated: bool,
     drag_out_emitted: bool,
+    hit_idx: usize,
+    is_selected: bool,
+    start_pos: Pos2,
     start_local: [f32; 2],
 }
 
@@ -348,14 +352,10 @@ pub fn header_bar_with_insets(
         ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, p.hairline));
     }
 
-    // Empty space acts as a native macOS titlebar drag/zoom region.
+    // Empty space acts as a native macOS titlebar drag/zoom region, evaluated
+    // AFTER interactive children so sliders, buttons, icons, and search never hijack.
     let drag_resp = ui.interact(rect, ui.make_persistent_id("grid-header-drag"), Sense::click_and_drag());
-    if drag_resp.drag_started() {
-        out.actions.push(Action::StartWindowDrag);
-    }
-    if drag_resp.double_clicked() {
-        out.actions.push(Action::ZoomWindow);
-    }
+    let mut interactive_rects: Vec<Rect> = Vec::new();
 
     let mut next_filter = f.filter.clone();
     let lead = leading_inset.max(0.0);
@@ -388,6 +388,7 @@ pub fn header_bar_with_insets(
                 // Separate Rating, Type, Color, Tags popovers (Tiers >= 390 pt)
                 let rating_active = next_filter.rating != RatingFilter::Any || next_filter.hide_rejected;
                 let rating_btn = header_icon_button(ui, p, Icon::StarFilled, rating_active, rating_active, &f.tr.t("filter-rating"));
+                interactive_rects.push(rating_btn.rect);
                 Popup::menu(&rating_btn)
                     .id(ui.make_persistent_id("grid-header-rating-popover"))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -398,6 +399,7 @@ pub fn header_bar_with_insets(
 
                 let kind_active = next_filter.kind != KindFilter::All || next_filter.edited_only;
                 let kind_btn = header_icon_button(ui, p, Icon::Camera, kind_active, kind_active, &f.tr.t("filter-type"));
+                interactive_rects.push(kind_btn.rect);
                 Popup::menu(&kind_btn)
                     .id(ui.make_persistent_id("grid-header-kind-popover"))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -408,6 +410,7 @@ pub fn header_bar_with_insets(
 
                 let color_active = !next_filter.labels.is_empty();
                 let color_btn = header_icon_button(ui, p, Icon::Palette, color_active, color_active, &f.tr.t("inspector-label"));
+                interactive_rects.push(color_btn.rect);
                 Popup::menu(&color_btn)
                     .id(ui.make_persistent_id("grid-header-color-popover"))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -418,6 +421,7 @@ pub fn header_bar_with_insets(
 
                 let tags_active = !next_filter.tags.is_empty();
                 let tags_btn = header_icon_button(ui, p, Icon::Filter, tags_active, tags_active, &f.tr.t("filter-tags"));
+                interactive_rects.push(tags_btn.rect);
                 Popup::menu(&tags_btn)
                     .id(ui.make_persistent_id("grid-header-tags-popover"))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -435,6 +439,7 @@ pub fn header_bar_with_insets(
                     non_search_filters_active,
                     &f.tr.t("filter-type"),
                 );
+                interactive_rects.push(filter_btn.rect);
                 Popup::menu(&filter_btn)
                     .id(ui.make_persistent_id("grid-header-filter-popover"))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -446,6 +451,7 @@ pub fn header_bar_with_insets(
                 // Tier 6 (< 290 pt): ultra-compact Filter & View popover
                 let any_active = non_search_filters_active || next_filter.sort != SortMode::DateOldest;
                 let fv_btn = header_icon_button(ui, p, Icon::Filter, any_active, non_search_filters_active, "Filter & View");
+                interactive_rects.push(fv_btn.rect);
                 Popup::menu(&fv_btn)
                     .id(ui.make_persistent_id("grid-header-filter-view-popover"))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -457,13 +463,14 @@ pub fn header_bar_with_insets(
                         render_sort_menu_rows(ui, p, f, &mut next_filter);
                         ui.separator();
                         popover_section_label(ui, p, "Tile Size");
-                        render_tile_size_row(ui, p, f, out, 150.0);
+                        let _ = render_tile_size_row(ui, p, f, out, 150.0);
                     });
             }
 
             if layout.shows_separate_sort_menu {
                 let sort_active = next_filter.sort != SortMode::DateOldest;
                 let sort_btn = header_icon_button(ui, p, Icon::Sort, sort_active, false, &f.tr.t("filter-sort"));
+                interactive_rects.push(sort_btn.rect);
                 Popup::menu(&sort_btn)
                     .id(ui.make_persistent_id("grid-header-sort-popover"))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -480,13 +487,16 @@ pub fn header_bar_with_insets(
                 if layout.shows_inline_search {
                     let search_w = (inner.width() * 0.24).clamp(112.0, 176.0);
                     let req = st.search_focus_requested;
-                    let _ = header_search_field(ui, p, &mut next_filter.search, &f.tr.t("toolbar-search"), search_w, req);
+                    let (_, search_rect) =
+                        header_search_field(ui, p, &mut next_filter.search, &f.tr.t("toolbar-search"), search_w, req);
+                    interactive_rects.push(search_rect);
                     if req {
                         st.search_focus_requested = false;
                     }
                 } else {
                     let search_active = !next_filter.search.is_empty();
                     let search_btn = header_icon_button(ui, p, Icon::Search, search_active, search_active, &f.tr.t("toolbar-search"));
+                    interactive_rects.push(search_btn.rect);
                     if st.search_focus_requested {
                         Popup::open_id(ui.ctx(), ui.make_persistent_id("grid-header-search-popover"));
                     }
@@ -511,15 +521,17 @@ pub fn header_bar_with_insets(
                 st.search.clone_from(&next_filter.search);
 
                 if layout.shows_inline_thumbnail_size {
-                    render_tile_size_row(ui, p, f, out, 86.0);
+                    let row_rect = render_tile_size_row(ui, p, f, out, 86.0);
+                    interactive_rects.push(row_rect);
                 } else if layout.shows_separate_size_popover {
                     let size_btn = header_icon_button(ui, p, Icon::Grid, false, false, &f.tr.t("toolbar-browse"));
+                    interactive_rects.push(size_btn.rect);
                     Popup::menu(&size_btn)
                         .id(ui.make_persistent_id("grid-header-size-popover"))
                         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
                             ui.set_min_width(188.0);
-                            render_tile_size_row(ui, p, f, out, 140.0);
+                            let _ = render_tile_size_row(ui, p, f, out, 140.0);
                         });
                 }
 
@@ -533,6 +545,24 @@ pub fn header_bar_with_insets(
             });
         },
     );
+
+    let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+    let interact_pos = drag_resp.interact_pointer_pos();
+    let other_pointer_active = ui.ctx().dragged_id().is_some_and(|id| id != drag_resp.id)
+        || (ui.ctx().egui_is_using_pointer() && !drag_resp.dragged() && !drag_resp.is_pointer_button_down_on());
+    let pointer_on_child = interactive_rects.iter().any(|r| {
+        let expanded = r.expand(2.0);
+        press_origin.is_some_and(|pt| expanded.contains(pt))
+            || interact_pos.is_some_and(|pt| expanded.contains(pt))
+    });
+    if !pointer_on_child && !other_pointer_active && !Popup::is_any_open(ui.ctx()) {
+        if drag_resp.drag_started() {
+            out.actions.push(Action::StartWindowDrag);
+        }
+        if drag_resp.double_clicked() {
+            out.actions.push(Action::ZoomWindow);
+        }
+    }
 
     if next_filter != *f.filter {
         out.actions.push(Action::SetFilter(next_filter));
@@ -695,18 +725,55 @@ fn render_sort_menu_rows(ui: &mut Ui, p: &Palette, f: &Frame<'_>, next_filter: &
     }
 }
 
-fn render_tile_size_row(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output, slider_w: f32) {
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let (sm_r, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-        icons::paint(ui.painter(), sm_r, Icon::Grid, p.secondary);
-        let mut tile = f.grid_tile.clamp(64.0, 320.0);
-        if mini_tile_slider(ui, p, &mut tile, 64.0..=320.0, slider_w) {
-            out.actions.push(Action::GridTileSize(tile));
-        }
-        let (lg_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-        icons::paint(ui.painter(), lg_r, Icon::Grid, p.secondary);
-    });
+fn render_tile_size_row(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output, slider_w: f32) -> Rect {
+    let btn_w = 18.0;
+    let gap = 4.0;
+    let row_w = btn_w * 2.0 + gap * 2.0 + slider_w;
+    let inner = ui.allocate_ui_with_layout(
+        Vec2::new(row_w, 28.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let mut tile = f.grid_tile.clamp(64.0, 320.0);
+
+            // Force strict LTR ordering so small grid sits on the left (`64`) and large grid on the right (`320`).
+            let (sm_hit, sm_resp) = ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click_and_drag());
+            let sm_fg = if sm_resp.hovered() { p.text } else { p.secondary };
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(sm_hit.center(), Vec2::splat(11.0)),
+                Icon::Grid,
+                sm_fg,
+            );
+            if sm_resp.clicked() {
+                let next = (tile - 24.0).clamp(64.0, 320.0);
+                if (next - tile).abs() > 0.25 {
+                    out.actions.push(Action::GridTileSize(next));
+                    tile = next;
+                }
+            }
+
+            if mini_tile_slider(ui, p, &mut tile, 64.0..=320.0, slider_w) {
+                out.actions.push(Action::GridTileSize(tile));
+            }
+
+            let (lg_hit, lg_resp) = ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click_and_drag());
+            let lg_fg = if lg_resp.hovered() { p.text } else { p.secondary };
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(lg_hit.center(), Vec2::splat(14.0)),
+                Icon::Grid,
+                lg_fg,
+            );
+            if lg_resp.clicked() {
+                let next = (tile + 24.0).clamp(64.0, 320.0);
+                if (next - tile).abs() > 0.25 {
+                    out.actions.push(Action::GridTileSize(next));
+                }
+            }
+        },
+    );
+    inner.response.rect
 }
 
 // ============================================================================
@@ -1366,7 +1433,7 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         if clipped_cell.width() < 16.0 || clipped_cell.height() < 16.0 {
             continue;
         }
-        paint_tile_overlay(ui, p, st, cell, clipped_cell, item, vt.aspect);
+        paint_tile_overlay(ui, p, st, cell, clipped_cell, item, vt.aspect, vt.selected);
     }
 
     // `\` Original Grid Mode floating pill badge at top-right of grid when active
@@ -1432,50 +1499,39 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         if hit.is_none() || modifiers.alt {
             // Start 120 Hz rubber-band marquee from empty gutter space or with ⌥ held.
             st.grid_marquee_origin = Some(pos);
+            st.grid_marquee_origin_scroll = st.extra.grid_scroll_pts;
             st.grid_drag_keys.clear();
             st.grid_drag_paths.clear();
             tile_drag = ActiveTileDrag::default();
         } else if let Some((hit_idx, is_selected)) = hit {
             // Internal tile drag: do NOT hijack pointer immediately with external AppKit drag!
-            // Populate `st.grid_drag_keys` & `st.grid_drag_paths` so Sidebar Album rows can
-            // accept drops, and only fire `GridDragStart` + `DragOut` at the window boundary.
+            // Populate `st.grid_drag_keys` & `st.grid_drag_paths` once past the 6 pt threshold
+            // so Sidebar Album rows & Workspace drop zones can accept drops, and only fire Finder
+            // `DragOut` at the outer window boundary when Option or Cmd is held.
             st.grid_marquee_origin = None;
-            tile_drag = ActiveTileDrag {
-                started_on_tile: true,
-                drag_out_emitted: false,
-                start_local: local,
-            };
+            st.grid_marquee_origin_scroll = 0.0;
             st.grid_drag_keys.clear();
             st.grid_drag_paths.clear();
-            if !is_selected {
-                out.actions.push(Action::GridClick {
-                    pos: local,
-                    shift: false,
-                    toggle: false,
-                    double: false,
-                });
-                if let Some(it) = f.items.get(hit_idx) {
-                    st.grid_drag_keys.push(it.key);
-                    st.grid_drag_paths.push(it.path.clone());
-                }
-            } else if !f.selected_items.is_empty() {
-                for it in f.selected_items {
-                    st.grid_drag_keys.push(it.key);
-                    st.grid_drag_paths.push(it.path.clone());
-                }
-            } else if let Some(it) = f.items.get(hit_idx).or(f.selected_item) {
-                st.grid_drag_keys.push(it.key);
-                st.grid_drag_paths.push(it.path.clone());
-            }
+            tile_drag = ActiveTileDrag {
+                started_on_tile: true,
+                keys_populated: false,
+                drag_out_emitted: false,
+                hit_idx,
+                is_selected,
+                start_pos: pos,
+                start_local: local,
+            };
         }
     }
 
     if let Some(origin) = st.grid_marquee_origin {
         let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
         if let Some(cur_pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().input(|i| i.pointer.latest_pos())) {
-            let min_pt = Pos2::new(origin.x.min(cur_pos.x), origin.y.min(cur_pos.y));
-            let max_pt = Pos2::new(origin.x.max(cur_pos.x), origin.y.max(cur_pos.y));
-            let marquee_rect = Rect::from_min_max(min_pt, max_pt).intersect(rect);
+            let scroll_dy = st.extra.grid_scroll_pts - st.grid_marquee_origin_scroll;
+            let visual_origin = Pos2::new(origin.x, origin.y - scroll_dy);
+            let vis_min_pt = Pos2::new(visual_origin.x.min(cur_pos.x), visual_origin.y.min(cur_pos.y));
+            let vis_max_pt = Pos2::new(visual_origin.x.max(cur_pos.x), visual_origin.y.max(cur_pos.y));
+            let marquee_rect = Rect::from_min_max(vis_min_pt, vis_max_pt).intersect(rect);
 
             if marquee_rect.is_positive() {
                 let painter = ui.painter().with_clip_rect(rect);
@@ -1483,6 +1539,8 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
                 painter.rect_stroke(marquee_rect, CornerRadius::same(2), Stroke::new(1.0, p.accent), StrokeKind::Inside);
             }
 
+            let min_pt = Pos2::new(origin.x.min(cur_pos.x), origin.y.min(cur_pos.y));
+            let max_pt = Pos2::new(origin.x.max(cur_pos.x), origin.y.max(cur_pos.y));
             let local_min = to_local(min_pt);
             let local_max = to_local(max_pt);
             out.actions.push(Action::GridMarqueeSelect {
@@ -1508,24 +1566,53 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         }
         if !pointer_down || resp.drag_stopped() {
             st.grid_marquee_origin = None;
+            st.grid_marquee_origin_scroll = 0.0;
         }
     } else if tile_drag.started_on_tile {
         let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
         if pointer_down {
             let win_rect = ui.ctx().content_rect();
-            if let Some(ptr) = ui.ctx().input(|i| i.pointer.latest_pos()) {
-                // Paint subtle floating drag count badge near cursor while dragging inside window.
-                if !st.grid_drag_keys.is_empty() && !tile_drag.drag_out_emitted {
-                    paint_grid_drag_cursor_badge(ui.ctx(), p, ptr, st.grid_drag_keys.len());
-                }
-                if !tile_drag.drag_out_emitted && !win_rect.shrink(6.0).contains(ptr) {
-                    out.actions.push(Action::GridDragStart {
-                        pos: tile_drag.start_local,
-                    });
-                    if !st.grid_drag_paths.is_empty() {
-                        out.actions.push(Action::DragOut(st.grid_drag_paths.clone()));
+            if let Some(ptr) = ui.ctx().input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos())) {
+                if !tile_drag.keys_populated && ptr.distance(tile_drag.start_pos) > 6.0 {
+                    st.grid_drag_keys.clear();
+                    st.grid_drag_paths.clear();
+                    if !tile_drag.is_selected {
+                        out.actions.push(Action::GridClick {
+                            pos: tile_drag.start_local,
+                            shift: false,
+                            toggle: false,
+                            double: false,
+                        });
+                        if let Some(it) = f.items.get(tile_drag.hit_idx) {
+                            st.grid_drag_keys.push(it.key);
+                            st.grid_drag_paths.push(it.path.clone());
+                        }
+                    } else if !f.selected_items.is_empty() {
+                        for it in f.selected_items {
+                            st.grid_drag_keys.push(it.key);
+                            st.grid_drag_paths.push(it.path.clone());
+                        }
+                    } else if let Some(it) = f.items.get(tile_drag.hit_idx).or(f.selected_item) {
+                        st.grid_drag_keys.push(it.key);
+                        st.grid_drag_paths.push(it.path.clone());
                     }
-                    tile_drag.drag_out_emitted = true;
+                    tile_drag.keys_populated = true;
+                }
+                if tile_drag.keys_populated {
+                    // Paint subtle floating drag count badge near cursor while dragging inside window.
+                    if !st.grid_drag_keys.is_empty() && !tile_drag.drag_out_emitted {
+                        paint_grid_drag_cursor_badge(ui.ctx(), p, ptr, st.grid_drag_keys.len());
+                    }
+                    // Finder DragOut triggers only outside the outer window rect when Option or Cmd is held,
+                    // leaving regular outside-window drags available for cross-window drop / tear-off.
+                    if !tile_drag.drag_out_emitted
+                        && !win_rect.contains(ptr)
+                        && (modifiers.alt || modifiers.command)
+                        && !st.grid_drag_paths.is_empty()
+                    {
+                        out.actions.push(Action::DragOut(st.grid_drag_paths.clone()));
+                        tile_drag.drag_out_emitted = true;
+                    }
                 }
             }
         } else {
@@ -1575,22 +1662,50 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         }
     }
 
-    // 2D keyboard navigation & culling shortcuts when not typing in a text field
-    if !ui.ctx().egui_wants_keyboard_input() {
+    // 2D keyboard navigation & culling shortcuts ONLY when this pane has focus, no modal is open, and not typing
+    if st.rendering_pane_focused && !st.has_open_modal() && !ui.ctx().egui_wants_keyboard_input() {
+        let cur_label = f.selected_item.and_then(|it| it.label.as_deref());
         ui.ctx().input_mut(|input| {
-            let m = input.modifiers;
-            for (egui_k, grid_k) in [
-                (Key::ArrowLeft, GridKey::Left),
-                (Key::ArrowRight, GridKey::Right),
-                (Key::ArrowUp, GridKey::Up),
-                (Key::ArrowDown, GridKey::Down),
-                (Key::Home, GridKey::Home),
-                (Key::End, GridKey::End),
-                (Key::PageUp, GridKey::PageUp),
-                (Key::PageDown, GridKey::PageDown),
+            let alt_only = egui::Modifiers { alt: true, ..Default::default() };
+            if input.consume_key(alt_only, Key::ArrowUp) {
+                out.actions.push(Action::NavigateDay(-1));
+            }
+            if input.consume_key(alt_only, Key::ArrowDown) {
+                out.actions.push(Action::NavigateDay(1));
+            }
+
+            let cmd_only = egui::Modifiers { command: true, ..Default::default() };
+            for (k, idx) in [
+                (Key::Num1, 0usize),
+                (Key::Num2, 1),
+                (Key::Num3, 2),
+                (Key::Num4, 3),
+                (Key::Num5, 4),
+                (Key::Num6, 5),
+                (Key::Num7, 6),
+                (Key::Num8, 7),
+                (Key::Num9, usize::MAX),
             ] {
-                if input.consume_key(m, egui_k) {
-                    out.actions.push(Action::GridNav { key: grid_k, shift: m.shift, toggle: m.command });
+                if input.consume_key(cmd_only, k) {
+                    out.actions.push(Action::SelectTabByIndex(idx));
+                }
+            }
+
+            let m = input.modifiers;
+            if !m.alt && !m.ctrl {
+                for (egui_k, grid_k) in [
+                    (Key::ArrowLeft, GridKey::Left),
+                    (Key::ArrowRight, GridKey::Right),
+                    (Key::ArrowUp, GridKey::Up),
+                    (Key::ArrowDown, GridKey::Down),
+                    (Key::Home, GridKey::Home),
+                    (Key::End, GridKey::End),
+                    (Key::PageUp, GridKey::PageUp),
+                    (Key::PageDown, GridKey::PageDown),
+                ] {
+                    if input.consume_key(m, egui_k) {
+                        out.actions.push(Action::GridNav { key: grid_k, shift: m.shift, toggle: m.command });
+                    }
                 }
             }
 
@@ -1607,6 +1722,9 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
                         out.actions.push(Action::SetRating(rating));
                     }
                 }
+                if input.consume_key(egui::Modifiers::NONE, Key::U) {
+                    out.actions.push(Action::SetRating(0));
+                }
                 for (k, label) in [
                     (Key::Num6, "red"),
                     (Key::Num7, "orange"),
@@ -1614,7 +1732,12 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
                     (Key::Num9, "green"),
                 ] {
                     if input.consume_key(egui::Modifiers::NONE, k) {
-                        out.actions.push(Action::SetColorLabel(Some(label.to_owned())));
+                        let next = if cur_label.is_some_and(|l| l.eq_ignore_ascii_case(label)) {
+                            None
+                        } else {
+                            Some(label.to_owned())
+                        };
+                        out.actions.push(Action::SetColorLabel(next));
                     }
                 }
                 if input.consume_key(egui::Modifiers::NONE, Key::X) {
@@ -1705,6 +1828,7 @@ pub fn empty_collection_state(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut 
 
 // ---- Tile overlays (Swift AssetCell parity + RAW+JPG, Copy Rails, Original) -----
 
+#[allow(clippy::too_many_arguments)]
 fn paint_tile_overlay(
     ui: &Ui,
     p: &Palette,
@@ -1713,6 +1837,7 @@ fn paint_tile_overlay(
     clipped_cell: Rect,
     item: &SessionItem,
     thumb_aspect: Option<f32>,
+    selected: bool,
 ) {
     // 1. Filename caption cleanly BELOW the image
     if cell.width() >= 84.0 {
@@ -1773,10 +1898,14 @@ fn paint_tile_overlay(
     let badge_bg = Color32::from_black_alpha(152);
     let badge_h = 15.0;
 
-    // Top-right `RAW+JPG` companion pill badge (`↓` toggle)
+    // Top-right `RAW+JPG` companion pill badge (shows `JPG` only on the selected tile when showing companion)
     let mut top_right_x = img.right() - 5.0;
     if st.extra.raw_jpg_paired_keys.contains(&item.key) {
-        let lbl = if st.extra.showing_jpeg_companion { "JPG (↓)" } else { "RAW+JPG" };
+        let lbl = if st.extra.showing_jpeg_companion && selected {
+            "JPG"
+        } else {
+            "RAW+JPG"
+        };
         let g = painter.layout_no_wrap(lbl.to_owned(), FontId::new(8.5, semibold()), Color32::WHITE);
         let bw = g.size().x + 8.0;
         let r = Rect::from_min_size(Pos2::new(top_right_x - bw, img.top() + 5.0), Vec2::new(bw, badge_h));
@@ -2268,7 +2397,7 @@ fn header_icon_button(
     badge_dot: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click_and_drag());
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
@@ -2413,7 +2542,7 @@ fn mini_tile_slider(
     let max = *range.end();
     let span = (max - min).max(1e-6);
 
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click_and_drag());
     let thumb_r = 5.0;
     let left = rect.left() + thumb_r;
     let right = (rect.right() - thumb_r).max(left + 1.0);
@@ -2474,9 +2603,9 @@ fn header_search_field(
     hint: &str,
     width: f32,
     request_focus: bool,
-) -> bool {
+) -> (bool, Rect) {
     let h = 23.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+    let (rect, bg_resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click_and_drag());
     let radius = CornerRadius::same(11);
     let fill = if p.dark { Color32::from_rgb(0x1c, 0x1c, 0x1f) } else { Color32::WHITE };
 
@@ -2504,7 +2633,7 @@ fn header_search_field(
         )
     };
 
-    if request_focus {
+    if request_focus || bg_resp.clicked() {
         edit_resp.request_focus();
     }
 
@@ -2528,7 +2657,11 @@ fn header_search_field(
     }
 
     let clear_rect = Rect::from_center_size(Pos2::new(rect.right() - 11.0, rect.center().y), Vec2::splat(16.0));
-    let clear_resp = ui.interact(clear_rect, ui.make_persistent_id("grid-header-search-clear"), Sense::click());
+    let clear_resp = ui.interact(
+        clear_rect,
+        ui.make_persistent_id("grid-header-search-clear"),
+        Sense::click_and_drag(),
+    );
     if clear_resp.hovered() {
         ui.painter().circle_filled(clear_rect.center(), 6.5, p.hover);
     }
@@ -2543,7 +2676,7 @@ fn header_search_field(
         dismissed = true;
     }
 
-    dismissed
+    (dismissed, rect)
 }
 
 // ---- Geometry & Formatting helpers -----------------------------------------------
@@ -2947,5 +3080,413 @@ mod tests {
             });
             full.textures_delta.clear();
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_test_frame<'a>(
+        tr: &'a Tr,
+        palette: &'a Palette,
+        data: &'a SidebarData,
+        scope: &'a SidebarScope,
+        filter: &'a GridFilter,
+        items: &'a [SessionItem],
+        tiles: &'a [VisibleTile],
+        thumbs: &'a HashMap<i64, egui::TextureId>,
+        thumb_sizes: &'a HashMap<i64, [u32; 2]>,
+    ) -> Frame<'a> {
+        Frame {
+            tr,
+            palette,
+            roots: &[],
+            sidebar_data: data,
+            scope,
+            filter,
+            tabs: &[],
+            items,
+            total_items: items.len(),
+            selected_index: items.first().map(|_| 0),
+            selected_count: usize::from(!items.is_empty()),
+            selected_total_bytes: items.first().map_or(0, |i| i.size),
+            selected_items: items.get(..1).unwrap_or(&[]),
+            selected_item: items.first(),
+            selected_exif: None,
+            selected_note: None,
+            selected_tags: &[],
+            selected_snapshots: &[],
+            selected_copies: &[],
+            active_copy_id: None,
+            styles: &[],
+            has_copied_recipe: false,
+            history_entries: &[],
+            history_cursor: 0,
+            viewing: false,
+            split_active: false,
+            last_scan: None,
+            progress: None,
+            grid_headers: &[],
+            visible_tiles: tiles,
+            day_bands: &[],
+            grid_visible_fraction: 1.0,
+            grid_tile: 160.0,
+            grid_scroll_fraction: 0.0,
+            grid_date_range: None,
+            filmstrip_thumbs: thumbs,
+            filmstrip_thumb_sizes: thumb_sizes,
+            viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+            compare: CompareChoice::Off,
+            surround_bg: SurroundBg::Dark,
+            histogram: None,
+            video_playing: None,
+            video_time: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_label: None,
+            recipe: None,
+            can_undo_edit: false,
+            can_redo_edit: false,
+            full_screen: false,
+            mac: true,
+            leading_inset: 92.0,
+            surface: "EDR",
+            headroom: None,
+            fps: Some(120.0),
+            cache_bytes: 0,
+            team_status: None,
+            updates_available: false,
+            app_version: "0.1.0",
+            settings: Settings::default(),
+        }
+    }
+
+    #[test]
+    fn header_slider_is_ltr_and_never_hijacked_by_window_drag() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let data = SidebarData::default();
+        let scope = SidebarScope::default();
+        let filter = GridFilter::default();
+        let items = sample_items();
+        let tiles = [];
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let f = make_test_frame(&tr, &palette, &data, &scope, &filter, &items, &tiles, &thumbs, &thumb_sizes);
+
+        let ctx = egui::Context::default();
+        let mut st = WindowUi::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 200.0));
+        let header_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, GRID_HEADER_HEIGHT));
+
+        let mut row_rect = Rect::NOTHING;
+        let mut warm = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let mut o = Output::default();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    row_rect = render_tile_size_row(ui, &palette, &f, &mut o, 86.0);
+                });
+            },
+        );
+        warm.textures_delta.clear();
+
+        // Verify `render_tile_size_row` places small icon on LEFT (`min`) and large icon on RIGHT (`max`)
+        // even inside an RTL parent! Clicking small icon steps down (-24), clicking large steps up (+24).
+        let sm_click = Pos2::new(row_rect.left() + 9.0, row_rect.center().y);
+        let lg_click = Pos2::new(row_rect.right() - 9.0, row_rect.center().y);
+        for (click_pt, expected_tile) in [(sm_click, 136.0f32), (lg_click, 184.0f32)] {
+            let mut click_out = Output::default();
+            for (t, pressed) in [(0.02, true), (0.04, false)] {
+                let mut f_step = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        events: vec![
+                            egui::Event::PointerMoved(click_pt),
+                            egui::Event::PointerButton {
+                                pos: click_pt,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let _ = render_tile_size_row(ui, &palette, &f, &mut click_out, 86.0);
+                        });
+                    },
+                );
+                f_step.textures_delta.clear();
+            }
+            assert!(
+                click_out
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, Action::GridTileSize(v) if (*v - expected_tile).abs() < 0.5)),
+                "clicking icon at {click_pt:?} should emit GridTileSize({expected_tile}), got {:?}",
+                click_out.actions
+            );
+        }
+
+        // Warm-up header_bar_with_insets and verify dragging across slider does NOT emit StartWindowDrag.
+        let mut warm_hdr = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.045),
+                ..Default::default()
+            },
+            |ui| {
+                let mut o = Output::default();
+                ui.scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
+                    header_bar_with_insets(ui, 0.0, 0.0, &mut st, &f, &mut o);
+                });
+            },
+        );
+        warm_hdr.textures_delta.clear();
+
+        // In 900 px header: trailing_pad = 10 -> x=890; search_w = 176 -> 714..890; item_spacing=6 -> row right at 708, width = 130 -> 578..708!
+        let slider_start = Pos2::new(630.0, 17.0);
+        let slider_drag_to = Pos2::new(665.0, 17.0);
+        let mut drag_out = Output::default();
+        for (t, events) in [
+            (
+                0.05,
+                vec![
+                    egui::Event::PointerMoved(slider_start),
+                    egui::Event::PointerButton {
+                        pos: slider_start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            (0.10, vec![egui::Event::PointerMoved(slider_drag_to)]),
+            (
+                0.15,
+                vec![egui::Event::PointerButton {
+                    pos: slider_drag_to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+        ] {
+            let mut full = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
+                        header_bar_with_insets(ui, 0.0, 0.0, &mut st, &f, &mut drag_out);
+                    });
+                },
+            );
+            full.textures_delta.clear();
+        }
+        assert!(
+            !drag_out.actions.contains(&Action::StartWindowDrag),
+            "dragging tile-size slider must never emit StartWindowDrag: {:?}",
+            drag_out.actions
+        );
+        assert!(
+            drag_out.actions.iter().any(|a| matches!(a, Action::GridTileSize(_))),
+            "dragging tile-size slider must emit GridTileSize: {:?}",
+            drag_out.actions
+        );
+
+        // Dragging empty header space (e.g. x=350, y=17) DOES emit `StartWindowDrag`.
+        let empty_start = Pos2::new(350.0, 17.0);
+        let empty_end = Pos2::new(370.0, 17.0);
+        let mut win_drag_out = Output::default();
+        for (t, events) in [
+            (
+                0.20,
+                vec![
+                    egui::Event::PointerMoved(empty_start),
+                    egui::Event::PointerButton {
+                        pos: empty_start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            (0.25, vec![egui::Event::PointerMoved(empty_end)]),
+            (
+                0.30,
+                vec![egui::Event::PointerButton {
+                    pos: empty_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+        ] {
+            let mut full = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
+                        header_bar_with_insets(ui, 0.0, 0.0, &mut st, &f, &mut win_drag_out);
+                    });
+                },
+            );
+            full.textures_delta.clear();
+        }
+        assert!(
+            win_drag_out.actions.contains(&Action::StartWindowDrag),
+            "dragging empty header space should emit StartWindowDrag"
+        );
+    }
+
+    #[test]
+    fn grid_keyboard_focus_gating_unrate_label_toggle_day_nav_tabs_and_paired_badge() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let data = SidebarData::default();
+        let scope = SidebarScope::default();
+        let filter = GridFilter::default();
+        let items = sample_items(); // item[0] has label: Some("red")
+        let tiles = [
+            VisibleTile { index: 0, rect: [10.0, 20.0, 160.0, 160.0], selected: true, aspect: Some(1.5) },
+            VisibleTile { index: 1, rect: [180.0, 20.0, 160.0, 160.0], selected: false, aspect: Some(1.5) },
+        ];
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let f = make_test_frame(&tr, &palette, &data, &scope, &filter, &items, &tiles, &thumbs, &thumb_sizes);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+
+        // 1. Unfocused pane (`rendering_pane_focused = false`) suppresses Grid keyboard shortcuts.
+        let ctx = egui::Context::default();
+        let mut st_unfocused = WindowUi {
+            rendering_pane_focused: false,
+            ..WindowUi::default()
+        };
+        let mut raw_u = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        raw_u.events.push(egui::Event::Key {
+            key: Key::U,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out_unfocused = Output::default();
+        let mut full_u = ctx.run_ui(raw_u, |ui| {
+            grid_overlay_with_state(ui, rect, &mut st_unfocused, &f, &mut out_unfocused);
+        });
+        full_u.textures_delta.clear();
+        assert!(out_unfocused.actions.is_empty());
+
+        // 2. Focused pane: `U` -> SetRating(0), `6` (matching "red") -> SetColorLabel(None),
+        //    `⌥↑` -> NavigateDay(-1), `⌘9` -> SelectTabByIndex(usize::MAX).
+        let mut st = WindowUi {
+            rendering_pane_focused: true,
+            ..WindowUi::default()
+        };
+        st.extra.raw_jpg_paired_keys.insert(1);
+        st.extra.raw_jpg_paired_keys.insert(2);
+        st.extra.showing_jpeg_companion = true;
+
+        let mut raw = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        for (key, modifiers) in [
+            (Key::U, egui::Modifiers::NONE),
+            (Key::Num6, egui::Modifiers::NONE),
+            (Key::ArrowUp, egui::Modifiers { alt: true, ..Default::default() }),
+            (Key::Num9, egui::Modifiers { command: true, ..Default::default() }),
+        ] {
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+        }
+        let mut out = Output::default();
+        let mut full = ctx.run_ui(raw, |ui| {
+            grid_overlay_with_state(ui, rect, &mut st, &f, &mut out);
+        });
+        full.textures_delta.clear();
+
+        assert!(out.actions.contains(&Action::SetRating(0)));
+        assert!(out.actions.contains(&Action::SetColorLabel(None)));
+        assert!(out.actions.contains(&Action::NavigateDay(-1)));
+        assert!(out.actions.contains(&Action::SelectTabByIndex(usize::MAX)));
+
+        // 3. Bug 2 guard: unselected paired tile #2 must render "RAW+JPG" (never "JPG (↓)" leak).
+        let mut texts = Vec::new();
+        fn collect_texts(shape: &Shape, out: &mut Vec<String>) {
+            match shape {
+                Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        for cs in &full.shapes {
+            collect_texts(&cs.shape, &mut texts);
+        }
+        assert!(!texts.iter().any(|t| t == "JPG (↓)"));
+        assert!(texts.iter().any(|t| t == "JPG"));
+        assert!(texts.iter().any(|t| t == "RAW+JPG"));
+
+        // 4. Marquee autoscroll visual rect tracks `-(grid_scroll_pts - grid_marquee_origin_scroll)`.
+        let ctx_m = egui::Context::default();
+        let mut st_m = WindowUi {
+            grid_marquee_origin: Some(Pos2::new(100.0, 200.0)),
+            grid_marquee_origin_scroll: 100.0,
+            ..WindowUi::default()
+        };
+        st_m.extra.grid_scroll_pts = 160.0; // scrolled down 60 pt -> visual origin.y = 140.0
+        let mut raw_m = egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerMoved(Pos2::new(220.0, 300.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(220.0, 300.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = &mut raw_m;
+        let mut out_m = Output::default();
+        let mut full_m = ctx_m.run_ui(raw_m, |ui| {
+            grid_overlay_with_state(ui, rect, &mut st_m, &f, &mut out_m);
+        });
+        full_m.textures_delta.clear();
+        let mut marquee_top = None;
+        fn find_marquee_top(shape: &Shape, out: &mut Option<f32>) {
+            match shape {
+                Shape::Vec(v) => v.iter().for_each(|s| find_marquee_top(s, out)),
+                Shape::Rect(rs) if (rs.rect.width() - 120.0).abs() < 1.0 && (rs.rect.height() - 160.0).abs() < 1.0 => {
+                    *out = Some(rs.rect.top());
+                }
+                _ => {}
+            }
+        }
+        for cs in &full_m.shapes {
+            find_marquee_top(&cs.shape, &mut marquee_top);
+        }
+        assert_eq!(marquee_top, Some(140.0), "marquee visual top must shift by -(scroll - origin_scroll)");
     }
 }

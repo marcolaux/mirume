@@ -17,7 +17,7 @@ use mirume_fsio::SourceFs;
 use mirume_raw::{RawFrame, RawWorker};
 
 use crate::loader::lock;
-use crate::model::ViewerItem;
+use crate::model::{RenditionKey, ViewerItem};
 
 /// Supplies an unpacked [`RawFrame`] for a RAW [`ViewerItem`].
 pub trait RawProvider: Send + Sync {
@@ -72,9 +72,9 @@ impl RawProvider for SandboxedRawProvider {
 
 struct State {
     wanted: Option<ViewerItem>,
-    in_flight: Option<i64>,
-    failed: HashSet<i64>,
-    cache: HashMap<i64, Arc<RawFrame>>,
+    in_flight: Option<RenditionKey>,
+    failed: HashSet<RenditionKey>,
+    cache: HashMap<RenditionKey, Arc<RawFrame>>,
 }
 
 struct Shared {
@@ -116,9 +116,10 @@ impl RawLoader {
         let mut st = lock(&self.shared.state);
         match item {
             Some(it) if it.kind == MediaKind::Raw => {
-                if st.cache.contains_key(&it.id)
-                    || st.in_flight == Some(it.id)
-                    || st.failed.contains(&it.id)
+                let rkey = it.rendition_key();
+                if st.cache.contains_key(&rkey)
+                    || st.in_flight == Some(rkey)
+                    || st.failed.contains(&rkey)
                 {
                     st.wanted = None;
                 } else {
@@ -133,13 +134,26 @@ impl RawLoader {
         }
     }
 
+    pub fn take_or_get_rendition(&self, key: RenditionKey) -> Option<Arc<RawFrame>> {
+        lock(&self.shared.state).cache.get(&key).cloned()
+    }
+
     pub fn take_or_get(&self, id: i64) -> Option<Arc<RawFrame>> {
-        lock(&self.shared.state).cache.get(&id).cloned()
+        lock(&self.shared.state)
+            .cache
+            .iter()
+            .find(|(k, _)| k.id == id)
+            .map(|(_, frame)| Arc::clone(frame))
+    }
+
+    pub fn is_pending_rendition(&self, key: RenditionKey) -> bool {
+        let st = lock(&self.shared.state);
+        st.in_flight == Some(key) || st.wanted.as_ref().is_some_and(|w| w.rendition_key() == key)
     }
 
     pub fn is_pending(&self, id: i64) -> bool {
         let st = lock(&self.shared.state);
-        st.in_flight == Some(id) || st.wanted.as_ref().is_some_and(|w| w.id == id)
+        st.in_flight.is_some_and(|k| k.id == id) || st.wanted.as_ref().is_some_and(|w| w.id == id)
     }
 
     pub fn clear_failed(&self) {
@@ -163,18 +177,19 @@ impl Drop for RawLoader {
 
 fn run_worker(shared: Arc<Shared>, provider: Arc<dyn RawProvider>) {
     loop {
-        let item = {
+        let (item, rkey) = {
             let mut st = lock(&shared.state);
             loop {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
                 if let Some(next) = st.wanted.take() {
-                    if st.cache.contains_key(&next.id) || st.failed.contains(&next.id) {
+                    let rkey = next.rendition_key();
+                    if st.cache.contains_key(&rkey) || st.failed.contains(&rkey) {
                         continue;
                     }
-                    st.in_flight = Some(next.id);
-                    break next;
+                    st.in_flight = Some(rkey);
+                    break (next, rkey);
                 }
                 st = shared.ready.wait(st).unwrap_or_else(|e| e.into_inner());
             }
@@ -190,10 +205,10 @@ fn run_worker(shared: Arc<Shared>, provider: Arc<dyn RawProvider>) {
                 if st.cache.len() >= 2 {
                     st.cache.clear();
                 }
-                st.cache.insert(item.id, Arc::new(frame));
+                st.cache.insert(rkey, Arc::new(frame));
             }
             None => {
-                st.failed.insert(item.id);
+                st.failed.insert(rkey);
             }
         }
         drop(st);

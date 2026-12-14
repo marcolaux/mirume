@@ -360,38 +360,77 @@ impl Layout {
         })
     }
 
+    /// Start and length of the visible band along the scroll axis (accounting
+    /// for `top_inset` in grid mode), in document points.
+    pub fn visible_band(&self, scroll: f64) -> (f64, f64) {
+        match self.params.mode {
+            Mode::Grid => {
+                let top_inset = self.options.top_inset.min((self.params.viewport_h - 1.0).max(0.0));
+                (scroll + top_inset, (self.params.viewport_h - top_inset).max(1.0))
+            }
+            Mode::Strip => (scroll, self.params.viewport_w.max(1.0)),
+        }
+    }
+
     /// The item nearest the middle of the viewport, and where it sits.
     pub fn middle(&self, scroll: f64) -> Option<(u32, f64)> {
-        let view = self.viewport_len();
-        let centre = scroll + view / 2.0;
+        if self.count == 0 {
+            return None;
+        }
+        let (band_start, band_len) = self.visible_band(scroll);
+        let centre = band_start + band_len / 2.0;
         let cross_centre = match self.params.mode {
             Mode::Grid => self.params.viewport_w / 2.0,
             Mode::Strip => self.params.viewport_h / 2.0,
         };
         let mut best: Option<(f64, u32, Rect)> = None;
-        self.visit(centre - self.pitch * 2.0, centre + self.pitch * 2.0, |p| {
+        self.visit(band_start, band_start + band_len, |p| {
             if let Placed::Tile { index, rect } = p {
                 let (start, len) = self.main_axis(&rect);
+                if start + len <= band_start || start >= band_start + band_len {
+                    return;
+                }
                 let cross = match self.params.mode {
                     Mode::Grid => rect.x + rect.w / 2.0,
                     Mode::Strip => rect.y + rect.h / 2.0,
                 };
-                let d = (start + len / 2.0 - centre).abs() * 4.0 + (cross - cross_centre).abs();
+                let d = (start + len / 2.0 - centre).hypot(cross - cross_centre);
                 if best.is_none_or(|(b, _, _)| d < b) {
                     best = Some((d, index, rect));
                 }
             }
         });
-        let (_, index, rect) = best?;
+        if let Some((_, index, rect)) = best {
+            let (start, len) = self.main_axis(&rect);
+            return Some((index, ((start + len / 2.0 - band_start) / band_len).clamp(0.0, 1.0)));
+        }
+        // Fallback when the visible band has no overlapping tiles (e.g. a
+        // header-only band or sparse viewport).
+        let (nx, ny) = match self.params.mode {
+            Mode::Grid => (cross_centre, centre),
+            Mode::Strip => (centre, cross_centre),
+        };
+        let idx = self.nearest(nx, ny)?;
+        let rect = self.item_rect(idx);
         let (start, len) = self.main_axis(&rect);
-        Some((index, (start + len / 2.0 - scroll) / view))
+        Some((idx, ((start + len / 2.0 - band_start) / band_len).clamp(0.0, 1.0)))
     }
 
-    /// The scroll position that puts `index`'s centre at `fraction` of the viewport.
+    /// The scroll position that puts `index`'s centre at `fraction` of the visible band.
     pub fn scroll_to_place(&self, index: u32, fraction: f64) -> f64 {
         let rect = self.item_rect(index.min(self.count.saturating_sub(1)));
         let (start, len) = self.main_axis(&rect);
-        (start + len / 2.0 - fraction * self.viewport_len()).clamp(0.0, self.max_scroll())
+        let (band_start, band_len) = self.visible_band(0.0);
+        (start + len / 2.0 - fraction * band_len - band_start).clamp(0.0, self.max_scroll())
+    }
+
+    /// The scroll position that puts `index`'s leading edge flush with the top
+    /// of the visible band (below `top_inset` in grid mode).
+    pub fn scroll_to_place_at_top(&self, index: u32) -> f64 {
+        let rect = self.item_rect(index.min(self.count.saturating_sub(1)));
+        let (start, _) = self.main_axis(&rect);
+        let (band_start, _) = self.visible_band(0.0);
+        (start - band_start).clamp(0.0, self.max_scroll())
     }
 
     /// The smallest scroll change that shows all of `index` with `pad` points
@@ -656,5 +695,40 @@ mod tests {
             assert_eq!(r.y, row0_y + layout.pitch);
             assert_eq!(layout.hit(r.x + 4.0, r.y + 4.0), Some(Hit::Tile(idx)));
         }
+    }
+
+    #[test]
+    fn middle_finds_items_on_sparse_viewport_and_respects_top_inset() {
+        // 1-item days separated by huge 220 pt headers so a tile can sit > 2 * pitch from viewport centre.
+        let items = items(&[1, 1, 1, 1, 1]);
+        let runs = day_runs(&items);
+        let p = Params {
+            viewport_w: 1000.0,
+            viewport_h: 600.0,
+            tile: 60.0,
+            gap: 10.0,
+            header: 220.0,
+            margin: 20.0,
+            mode: Mode::Grid,
+        };
+        let layout = Layout::new_with_options(&runs, items.len() as u32, p, LayoutOptions { top_inset: 80.0, group_by_day: true });
+
+        // Place scroll right in the middle of a giant header gap.
+        let s2_top = layout.sections()[2].top;
+        let scroll = s2_top - 100.0;
+        let (idx, frac) = layout.middle(scroll).expect("sparse viewport must still yield middle item");
+        assert!(idx < items.len() as u32);
+        assert!((0.0..=1.0).contains(&frac));
+
+        // scroll_to_place and scroll_to_place_at_top honor top_inset = 80.0.
+        let scroll_mid = layout.scroll_to_place(2, 0.5);
+        let r2 = layout.item_rect(2);
+        let (band_start, band_len) = layout.visible_band(scroll_mid);
+        assert!((band_start - (scroll_mid + 80.0)).abs() < 1e-9);
+        assert!((band_len - 520.0).abs() < 1e-9);
+        assert!((r2.y + r2.h / 2.0 - (band_start + 0.5 * band_len)).abs() < 1e-9);
+
+        let scroll_top = layout.scroll_to_place_at_top(2);
+        assert!(((r2.y - scroll_top) - 80.0).abs() < 1e-9);
     }
 }

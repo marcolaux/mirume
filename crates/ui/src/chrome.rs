@@ -17,6 +17,7 @@ use mirume_core::{CommandId, catalog};
 
 use crate::dialogs;
 use crate::grid_ui;
+use crate::i18n::Language;
 use crate::icons::{self, Icon};
 use crate::inspector;
 use crate::sidebar;
@@ -66,25 +67,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
         inspector::show_animated(ui, st, &f, &mut out, inspector_t);
     }
 
-    let tree_is_split = matches!(st.extra.workspace_tree.root, WorkspaceNodeUi::Split { .. });
     let mut progress_anchor_rect = window_rect;
-    let show_tabs = !tree_is_split && (f.tabs.len() > 1 || f.split_active) && !st.focus_mode;
-    let viewer_touches_top = !tree_is_split && !show_tabs && f.viewing && f.selected_item.is_some() && !f.roots.is_empty();
+    let mut leading_viewer_touches_top = false;
+    let mut trailing_viewer_touches_top = false;
 
     egui::CentralPanel::no_frame().show(ui, |ui| {
         let full_rect = ui.max_rect();
-        let mut rect = full_rect;
-
-        // 29 pt Workspace Tab Strip ONLY when multiple tabs or legacy 2-pane Split View are active.
-        if show_tabs {
-            let tab_rect = Rect::from_min_max(
-                rect.min,
-                Pos2::new(rect.max.x, (rect.min.y + viewer_ui::TAB_STRIP_HEIGHT).min(rect.max.y)),
-            );
-            viewer_ui::workspace_tab_strip(ui, tab_rect, st, &f, &mut out);
-            rect = Rect::from_min_max(Pos2::new(rect.min.x, tab_rect.max.y), rect.max);
-        }
-
+        let rect = full_rect;
         progress_anchor_rect = rect;
 
         if st.force_viewer {
@@ -95,7 +84,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
         } else if f.roots.is_empty() {
             if f.progress.is_some() {
                 ui.painter().rect_filled(rect, 0.0, p.content);
-                paint_titlebar_drag_band(ui, rect, &mut out);
+                paint_titlebar_drag_band(ui, rect, st, &f, sidebar_t, inspector_t, &mut out);
                 ui.scope_builder(
                     egui::UiBuilder::new()
                         .max_rect(rect)
@@ -108,36 +97,148 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
                     },
                 );
             } else {
-                empty_state(ui, rect, &f, &mut out);
+                empty_state(ui, rect, st, &f, sidebar_t, inspector_t, &mut out);
             }
-        } else if tree_is_split && !st.focus_mode {
-            // Recursive N-Pane Multi-Split Workspace Tree: renders per-leaf `LeafTabBar`s,
-            // draggable dividers, `SplitDropGeometry` drop/tear-off, and Link pills, then
+        } else if st.focus_mode {
+            st.rendering_pane_focused = true;
+            st.rendering_pane_id = None;
+            if f.viewing && f.selected_item.is_some() {
+                let photo = viewer_ui::viewer_area(ui, rect, st, &f, &mut out);
+                out.content = Some(photo);
+            } else {
+                let grid_rect = show_grid_column(ui, rect, st, &f, sidebar_t, inspector_t, &mut out);
+                out.content = Some(grid_rect);
+            }
+        } else {
+            // Unified N-Pane & Single-Pane Workspace Tree: renders per-leaf `LeafTabBar`s
+            // (hidden automatically for 1-tab single-pane), draggable dividers, `SplitDropGeometry`
+            // tab/asset drop & tear-off zones, cross-window previews, and Link pills, then
             // populates each leaf's inner Grid / Viewer chrome & GPU viewport.
-            workspace_ui::show_workspace_tree(ui, rect, st, &f, &mut out);
+            let effective_tree = effective_workspace_tree(st, &f);
+            workspace_ui::show_workspace_tree_with(ui, rect, &effective_tree, st, &f, &mut out);
+
             let primary_press_pos = ui.ctx().input(|i| {
                 i.pointer
                     .button_pressed(egui::PointerButton::Primary)
                     .then(|| i.pointer.interact_pos())
                     .flatten()
             });
+            let modal_or_popup_open = st.has_open_modal() || egui::Popup::is_any_open(ui.ctx());
             let leaf_panes = out.panes.clone();
+
+            leading_viewer_touches_top = leaf_panes.iter().any(|pane| {
+                pane.kind == PaneContentKind::Viewer
+                    && pane.rect.min.y <= full_rect.min.y + 1.0
+                    && (pane.rect.min.x <= full_rect.min.x + 1.0
+                        || (sidebar_t < 0.98
+                            && pane.rect.min.x < window_rect.min.x + f.leading_inset.max(10.0) + 68.0))
+            });
+            trailing_viewer_touches_top = leaf_panes.iter().any(|pane| {
+                pane.kind == PaneContentKind::Viewer
+                    && pane.rect.min.y <= full_rect.min.y + 1.0
+                    && ((pane.rect.max.x - full_rect.max.x).abs() <= 2.0
+                        || (inspector_t < 0.98 && pane.rect.max.x > window_rect.max.x - 46.0))
+            });
+
+            let lead_hit = (sidebar_t < 0.98)
+                .then(|| floating_leading_hit_rect(window_rect, &f, leading_viewer_touches_top));
+            let trail_hit = (inspector_t < 0.98)
+                .then(|| floating_trailing_hit_rect(window_rect, trailing_viewer_touches_top));
+
             let mut updated_panes = Vec::with_capacity(leaf_panes.len());
             for mut pane in leaf_panes {
+                let press_in_corner = primary_press_pos.is_some_and(|pos| {
+                    lead_hit.is_some_and(|r| r.contains(pos)) || trail_hit.is_some_and(|r| r.contains(pos))
+                });
                 if !pane.focused
+                    && !modal_or_popup_open
+                    && !press_in_corner
                     && primary_press_pos.is_some_and(|pos| pane.rect.contains(pos))
                     && !out.actions.contains(&Action::FocusPane(pane.pane_id))
                 {
                     out.actions.push(Action::FocusPane(pane.pane_id));
                 }
-                pane.rect = ui
-                    .push_id(("workspace-leaf", pane.pane_id), |ui| match pane.kind {
-                        PaneContentKind::Grid => show_grid_column(ui, pane.rect, st, &f, &mut out),
-                        PaneContentKind::Viewer => viewer_ui::viewer_area(ui, pane.rect, st, &f, &mut out),
-                    })
-                    .inner;
+
+                st.rendering_pane_focused = pane.focused;
+                st.rendering_pane_id = Some(pane.pane_id);
+
+                let snap_opt = if !pane.focused {
+                    st.extra.pane_snapshots.get(&pane.pane_id).cloned()
+                } else {
+                    None
+                };
+
+                pane.rect = if let Some(snap) = snap_opt {
+                    let snap_selected_item = snap.selected_index.and_then(|idx| snap.items.get(idx));
+                    let snap_selected_items: &[mirume_session::Item] = match snap.selected_index {
+                        Some(idx) if idx < snap.items.len() => &snap.items[idx..=idx],
+                        _ => &[],
+                    };
+                    let mut local_f = f;
+                    local_f.scope = &snap.scope;
+                    local_f.filter = &snap.filter;
+                    local_f.items = &snap.items;
+                    local_f.total_items = snap.total_items;
+                    local_f.selected_index = snap.selected_index;
+                    local_f.selected_count = snap.selected_count;
+                    local_f.selected_item = snap_selected_item;
+                    local_f.selected_items = snap_selected_items;
+                    local_f.selected_total_bytes = snap_selected_item.map_or(0, |it| it.size);
+                    local_f.grid_headers = &snap.grid_headers;
+                    local_f.visible_tiles = &snap.visible_tiles;
+                    local_f.day_bands = &snap.day_bands;
+                    local_f.grid_tile = snap.grid_tile;
+                    local_f.grid_scroll_fraction = snap.grid_scroll_fraction;
+                    local_f.grid_visible_fraction = snap.grid_visible_fraction;
+                    local_f.grid_date_range = snap.grid_date_range;
+                    local_f.viewer_zoom_pct = snap.viewer_zoom_pct;
+                    local_f.compare = snap.compare;
+                    local_f.log_label = snap.log_label.as_deref();
+                    local_f.video_playing = snap.video_playing;
+                    local_f.video_time = snap.video_time;
+
+                    let saved_day_spans = std::mem::replace(&mut st.extra.day_spans, snap.day_spans);
+                    let saved_showing_jpeg =
+                        std::mem::replace(&mut st.extra.showing_jpeg_companion, snap.showing_jpeg_companion);
+                    let saved_grid_top_inset = st.extra.grid_top_inset;
+                    let saved_multi_scopes = std::mem::take(&mut st.extra.multi_scopes);
+
+                    let inner_rect = ui
+                        .push_id(("workspace-leaf", pane.pane_id), |ui| match pane.kind {
+                            PaneContentKind::Grid => {
+                                show_grid_column(ui, pane.rect, st, &local_f, sidebar_t, inspector_t, &mut out)
+                            }
+                            PaneContentKind::Viewer => viewer_ui::viewer_area(ui, pane.rect, st, &local_f, &mut out),
+                        })
+                        .inner;
+
+                    st.extra.day_spans = saved_day_spans;
+                    st.extra.showing_jpeg_companion = saved_showing_jpeg;
+                    st.extra.grid_top_inset = saved_grid_top_inset;
+                    st.extra.multi_scopes = saved_multi_scopes;
+                    inner_rect
+                } else {
+                    let saved_grid_top_inset = st.extra.grid_top_inset;
+                    let inner_rect = ui
+                        .push_id(("workspace-leaf", pane.pane_id), |ui| match pane.kind {
+                            PaneContentKind::Grid => {
+                                show_grid_column(ui, pane.rect, st, &f, sidebar_t, inspector_t, &mut out)
+                            }
+                            PaneContentKind::Viewer => viewer_ui::viewer_area(ui, pane.rect, st, &f, &mut out),
+                        })
+                        .inner;
+                    if !pane.focused {
+                        st.extra.grid_top_inset = saved_grid_top_inset;
+                    }
+                    inner_rect
+                };
+
                 updated_panes.push(pane);
             }
+
+            st.rendering_pane_focused = true;
+            st.rendering_pane_id = None;
+
             if let Some(first_pane) = updated_panes.first() {
                 out.content = Some(first_pane.rect);
             }
@@ -145,24 +246,6 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
                 out.split_secondary = Some(second_pane.rect);
             }
             out.panes = updated_panes;
-        } else if f.split_active && !st.focus_mode {
-            // Side-by-side Split View: Grid on the left (44%), live Viewer on the right (56%).
-            let split_x = (rect.min.x + rect.width() * 0.44).round();
-            let left_full = Rect::from_min_max(rect.min, Pos2::new(split_x, rect.max.y));
-            let right_full = Rect::from_min_max(Pos2::new((split_x + 1.0).min(rect.max.x), rect.min.y), rect.max);
-
-            let left_grid = show_grid_column(ui, left_full, st, &f, &mut out);
-            ui.painter().vline(split_x + 0.5, rect.y_range(), Stroke::new(1.0, p.hairline));
-            let right_photo = viewer_ui::viewer_area(ui, right_full, st, &f, &mut out);
-
-            out.content = Some(left_grid);
-            out.split_secondary = Some(right_photo);
-        } else if f.viewing && f.selected_item.is_some() {
-            let photo = viewer_ui::viewer_area(ui, rect, st, &f, &mut out);
-            out.content = Some(photo);
-        } else {
-            let grid_rect = show_grid_column(ui, rect, st, &f, &mut out);
-            out.content = Some(grid_rect);
         }
 
         if st.hovered_files > 0 {
@@ -176,7 +259,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
             paint_floating_leading_chrome(
                 ui.ctx(),
                 window_rect,
-                viewer_touches_top,
+                leading_viewer_touches_top,
                 glass_active,
                 1.0 - sidebar_t,
                 &f,
@@ -187,7 +270,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
             paint_floating_trailing_chrome(
                 ui.ctx(),
                 window_rect,
-                viewer_touches_top,
+                trailing_viewer_touches_top,
                 glass_active,
                 1.0 - inspector_t,
                 &f,
@@ -220,6 +303,41 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     out
 }
 
+/// Normalizes an uninitialized single-leaf default `WorkspaceTreeUi` when a legacy
+/// caller passes `f.viewing == true` without updating `st.extra.workspace_tree`.
+fn effective_workspace_tree(st: &WindowUi, f: &Frame<'_>) -> WorkspaceTreeUi {
+    let mut tree = st.extra.workspace_tree.clone();
+    if let WorkspaceNodeUi::Leaf { tabs, active_tab_id, .. } = &mut tree.root
+        && tabs.len() == 1
+        && tabs[0].id == *active_tab_id
+        && tabs[0].kind == PaneContentKind::Grid
+        && !f.split_active
+        && f.tabs.len() <= 1
+        && f.viewing
+        && f.selected_item.is_some()
+    {
+        tabs[0].kind = PaneContentKind::Viewer;
+    }
+    tree
+}
+
+fn floating_leading_hit_rect(window_rect: Rect, f: &Frame<'_>, glass: bool) -> Rect {
+    let x = window_rect.min.x + f.leading_inset.max(10.0);
+    let y = window_rect.min.y + 17.0 - if glass { 13.0 } else { 11.0 };
+    Rect::from_min_size(
+        Pos2::new(x, y),
+        Vec2::new(if glass { 68.0 } else { 60.0 }, if glass { 26.0 } else { 22.0 }),
+    )
+}
+
+fn floating_trailing_hit_rect(window_rect: Rect, glass: bool) -> Rect {
+    let pad = if glass { 4.0 } else { 0.0 };
+    let w = 28.0 + pad * 2.0;
+    let x = (window_rect.max.x - 10.0 - w).max(window_rect.min.x);
+    let y = window_rect.min.y + 17.0 - if glass { 13.0 } else { 11.0 };
+    Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, if glass { 26.0 } else { 22.0 }))
+}
+
 /// Renders the per-grid `GridHeaderBar`, optional `ScopeChipRow`, and either
 /// `empty_collection_state` (when no items match / Bin is empty) or the
 /// left-edge Date Timeline Scrubber + transparent GPU `grid_overlay`.
@@ -228,18 +346,27 @@ fn show_grid_column(
     area: Rect,
     st: &mut WindowUi,
     f: &Frame<'_>,
+    sidebar_t: f32,
+    inspector_t: f32,
     out: &mut Output,
 ) -> Rect {
-    let touches_top = area.min.y <= 1.0 && !st.focus_mode;
-    let touches_left = area.min.x <= 1.0;
-    let touches_right = (area.max.x - ui.ctx().content_rect().max.x).abs() <= 2.0;
-    let header_lead = if touches_top && touches_left && !st.sidebar {
-        f.leading_inset.max(10.0) + 64.0
+    let window_rect = ui.ctx().content_rect();
+    let touches_top = area.min.y <= window_rect.min.y + 1.0 && !st.focus_mode;
+    let touches_left = area.min.x <= window_rect.min.x + 1.0;
+    let touches_right = (area.max.x - window_rect.max.x).abs() <= 2.0;
+    let floating_lead_right = window_rect.min.x + f.leading_inset.max(10.0) + 64.0;
+    let header_lead = if touches_top
+        && ((sidebar_t < 0.98 && area.min.x < floating_lead_right) || (touches_left && !st.sidebar))
+    {
+        (floating_lead_right - area.min.x).max(0.0)
     } else {
         0.0
     };
-    let header_trail = if touches_top && touches_right && !st.inspector {
-        38.0
+    let floating_trail_left = window_rect.max.x - 38.0;
+    let header_trail = if touches_top
+        && ((inspector_t < 0.98 && area.max.x > floating_trail_left) || (touches_right && !st.inspector))
+    {
+        (area.max.x - floating_trail_left).max(0.0)
     } else {
         0.0
     };
@@ -337,13 +464,9 @@ fn paint_floating_leading_chrome(
 ) {
     let is_light = f.surround_bg.is_light();
     let p = if glass { widgets::glass_ink_palette(f.palette, is_light) } else { *f.palette };
-    let x = window_rect.min.x + f.leading_inset.max(10.0);
-    // Vertically centered at midY = 17 pt (matching macOS traffic lights).
-    let y = window_rect.min.y + 17.0 - if glass { 13.0 } else { 11.0 };
-    let hit_rect = Rect::from_min_size(
-        Pos2::new(x, y),
-        Vec2::new(if glass { 68.0 } else { 60.0 }, if glass { 26.0 } else { 22.0 }),
-    );
+    let hit_rect = floating_leading_hit_rect(window_rect, f, glass);
+    let x = hit_rect.min.x;
+    let y = hit_rect.min.y;
     let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| hit_rect.expand(4.0).contains(pos));
     let hover_t = ctx.animate_bool_with_time(egui::Id::unique("floating-leading-hover"), hovered, 0.14);
 
@@ -411,11 +534,9 @@ fn paint_floating_trailing_chrome(
 ) {
     let is_light = f.surround_bg.is_light();
     let p = if glass { widgets::glass_ink_palette(f.palette, is_light) } else { *f.palette };
-    let pad = if glass { 4.0 } else { 0.0 };
-    let w = 28.0 + pad * 2.0;
-    let x = (window_rect.max.x - 10.0 - w).max(window_rect.min.x);
-    let y = window_rect.min.y + 17.0 - if glass { 13.0 } else { 11.0 };
-    let hit_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, if glass { 26.0 } else { 22.0 }));
+    let hit_rect = floating_trailing_hit_rect(window_rect, glass);
+    let x = hit_rect.min.x;
+    let y = hit_rect.min.y;
     let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| hit_rect.expand(4.0).contains(pos));
     let hover_t = ctx.animate_bool_with_time(egui::Id::unique("floating-trailing-hover"), hovered, 0.14);
 
@@ -542,23 +663,65 @@ fn paint_floating_progress_pill(
         });
 }
 
-fn paint_titlebar_drag_band(ui: &mut Ui, rect: Rect, out: &mut Output) {
-    let band = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, (rect.min.y + 34.0).min(rect.max.y)));
-    let resp = ui.interact(band, ui.make_persistent_id("empty-titlebar-drag"), Sense::click_and_drag());
-    if resp.drag_started() {
-        out.actions.push(Action::StartWindowDrag);
+fn paint_titlebar_drag_band(
+    ui: &mut Ui,
+    rect: Rect,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    sidebar_t: f32,
+    inspector_t: f32,
+    out: &mut Output,
+) {
+    if st.has_open_modal() || egui::Popup::is_any_open(ui.ctx()) {
+        return;
     }
-    if resp.double_clicked() {
-        out.actions.push(Action::ZoomWindow);
+    let window_rect = ui.ctx().content_rect();
+    let lead = if !st.focus_mode && (sidebar_t < 0.98 || !st.sidebar) {
+        (window_rect.min.x + f.leading_inset.max(10.0) + 68.0 - rect.min.x).max(0.0)
+    } else {
+        0.0
+    };
+    let trail = if !st.focus_mode && (inspector_t < 0.98 || !st.inspector) {
+        (rect.max.x - (window_rect.max.x - 46.0)).max(0.0)
+    } else {
+        0.0
+    };
+    let min_x = (rect.min.x + lead).min(rect.max.x);
+    let max_x = (rect.max.x - trail).max(min_x);
+    let band = Rect::from_min_max(Pos2::new(min_x, rect.min.y), Pos2::new(max_x, (rect.min.y + 34.0).min(rect.max.y)));
+    if band.width() < 8.0 || band.height() < 4.0 {
+        return;
+    }
+    let resp = ui.interact(band, ui.make_persistent_id("empty-titlebar-drag"), Sense::click_and_drag());
+    let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+    let in_corner = press_origin.is_some_and(|pos| {
+        (!st.focus_mode && sidebar_t < 0.98 && floating_leading_hit_rect(window_rect, f, false).contains(pos))
+            || (!st.focus_mode && inspector_t < 0.98 && floating_trailing_hit_rect(window_rect, false).contains(pos))
+    });
+    if !in_corner {
+        if resp.drag_started() {
+            out.actions.push(Action::StartWindowDrag);
+        }
+        if resp.double_clicked() {
+            out.actions.push(Action::ZoomWindow);
+        }
     }
 }
 
 // ---- empty state, drop overlay, test animation -----------------------------------
 
-fn empty_state(ui: &mut egui::Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
+fn empty_state(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    sidebar_t: f32,
+    inspector_t: f32,
+    out: &mut Output,
+) {
     let p = f.palette;
     ui.painter().rect_filled(rect, 0.0, p.content);
-    paint_titlebar_drag_band(ui, rect, out);
+    paint_titlebar_drag_band(ui, rect, st, f, sidebar_t, inspector_t, out);
     let card = Rect::from_center_size(rect.center(), Vec2::new(rect.width().min(440.0) - 32.0, 224.0));
     dashed_round_rect(ui.painter(), card, 14.0, Stroke::new(1.5, p.tertiary));
     ui.scope_builder(
@@ -738,13 +901,17 @@ fn shortcuts_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
         open = false;
     }
 
+    let de = f.tr.language() == Language::German;
+    let l = |en: &str, ger: &str| -> String { if de { ger.to_owned() } else { en.to_owned() } };
+
+    let win_h = (ctx.content_rect().height() - 48.0).clamp(360.0, 660.0);
     egui::Window::new(f.tr.t("shortcuts-title"))
         .id(egui::Id::unique("mirume-shortcuts-window"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -16.0])
-        .fixed_size([680.0, 470.0])
+        .anchor(Align2::CENTER_CENTER, [0.0, -4.0])
+        .fixed_size([760.0, win_h])
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.columns(2, |cols| {
@@ -758,17 +925,20 @@ fn shortcuts_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
                         (f.tr.t("cmd-view-toggle-sidebar"), &["⌃⌘S"][..]),
                         (f.tr.t("cmd-view-zoom-toggle"), &["Z"][..]),
                         (f.tr.t("viewer-back-to-grid"), &["Esc"][..]),
+                        (f.tr.t("cmd-window-full-screen"), &["F", "⌃⌘F"][..]),
                         (f.tr.t("cmd-view-shortcuts"), &["⌘/", "?"][..]),
                     ];
                     shortcut_section_card(&mut cols[0], p, Icon::Grid, &f.tr.t("shortcuts-nav"), &nav_rows);
-                    cols[0].add_space(12.0);
+                    cols[0].add_space(7.0);
 
                     let prev_next = format!("{} / {}", f.tr.t("cmd-select-previous"), f.tr.t("cmd-select-next"));
                     let cull_rows = [
                         (prev_next, &["←", "→", "Space"][..]),
+                        (l("Previous / Next Day", "Vorheriger / Nächster Tag"), &["⌥↑", "⌥↓"][..]),
                         (f.tr.t("cmd-item-rate"), &["1–5"][..]),
                         (f.tr.t("filter-rating-unrated"), &["0", "U"][..]),
                         (f.tr.t("shortcuts-raise-rating"), &["↑"][..]),
+                        (l("RAW/JPG or LOG Profile", "RAW/JPG oder LOG-Profil"), &["↓"][..]),
                         (f.tr.t("cmd-item-reject"), &["X"][..]),
                         (f.tr.t("cmd-item-label"), &["6–9"][..]),
                         (f.tr.t("cmd-item-bin"), &["⌫"][..]),
@@ -779,35 +949,53 @@ fn shortcuts_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
                     // Right column: Develop & Edits + Video + Tabs & Windows
                     let undo_redo = format!("{} / {}", f.tr.t("cmd-edit-undo"), f.tr.t("cmd-edit-redo"));
                     let dev_rows = [
-                        (f.tr.t("cmd-view-toggle-compare"), &["\\", "Y"][..]),
-                        (f.tr.t("cmd-develop-copy"), &["⇧⌘C"][..]),
-                        (f.tr.t("cmd-develop-paste"), &["⇧⌘V"][..]),
-                        (f.tr.t("cmd-develop-paste-selective"), &["⌥⇧⌘V"][..]),
+                        (f.tr.t("cmd-view-before-toggle"), &["\\"][..]),
+                        (f.tr.t("cmd-view-toggle-compare"), &["⌘Y", "Y"][..]),
+                        (
+                            format!(
+                                "{} / {}",
+                                f.tr.t("cmd-view-focus-peaking"),
+                                f.tr.t("cmd-view-clipping-warning")
+                            ),
+                            &["P", "W"][..],
+                        ),
+                        (f.tr.t("cmd-view-mask-overlay"), &["M"][..]),
+                        (l("Crop / Brush / Heal", "Freistellen / Pinsel / Retusche"), &["C", "B", "H"][..]),
+                        (l("Brush Size", "Pinselgröße"), &["[", "]"][..]),
+                        (
+                            l("Copy / Paste / Selective Paste", "Kopieren / Einsetzen / Auswahl"),
+                            &["⇧⌘C", "⇧⌘V", "⌥⇧⌘V"][..],
+                        ),
                         (f.tr.t("cmd-develop-export-sheet"), &["⌘E"][..]),
                         (undo_redo, &["⌘Z", "⇧⌘Z"][..]),
                     ];
                     shortcut_section_card(&mut cols[1], p, Icon::Sliders, &f.tr.t("shortcuts-develop"), &dev_rows);
-                    cols[1].add_space(12.0);
+                    cols[1].add_space(7.0);
 
                     let video_rows = [
                         (f.tr.t("cmd-video-toggle-play"), &["Space", "K"][..]),
-                        (f.tr.t("shortcuts-video-shuttle"), &["J", "L"][..]),
-                        (f.tr.t("shortcuts-video-step"), &[",", "."][..]),
-                        (f.tr.t("shortcuts-video-mute"), &["M"][..]),
-                        (f.tr.t("cmd-view-cycle-log"), &["↓"][..]),
+                        (l("Shuttle Reverse / Pause / Forward", "Spulen Rück / Pause / Vor"), &["J", "K", "L"][..]),
+                        (f.tr.t("shortcuts-video-shuttle"), &[",", "."][..]),
+                        (l("Step Back / Forward 1 Frame", "1 Bild zurück / vor"), &["<", ">"][..]),
+                        (l("Mute / Cycle LOG Profile", "Ton / LOG-Profil"), &["M", "↓"][..]),
                     ];
                     shortcut_section_card(&mut cols[1], p, Icon::Play, &f.tr.t("shortcuts-video"), &video_rows);
-                    cols[1].add_space(12.0);
+                    cols[1].add_space(7.0);
 
                     let tabs_rows = [
-                        (f.tr.t("cmd-tab-new"), &["⌘T"][..]),
-                        (f.tr.t("cmd-tab-reopen"), &["⇧⌘T"][..]),
-                        (f.tr.t("cmd-tab-close"), &["⌘W"][..]),
-                        (f.tr.t("cmd-window-close"), &["⇧⌘W"][..]),
-                        (f.tr.t("cmd-tab-split"), &["⌘D"][..]),
+                        (format!("{} / {}", f.tr.t("cmd-tab-new"), f.tr.t("cmd-tab-reopen")), &["⌘T", "⇧⌘T"][..]),
+                        (
+                            format!("{} / {}", f.tr.t("cmd-tab-close"), f.tr.t("cmd-window-close")),
+                            &["⌘W", "⇧⌘W"][..],
+                        ),
+                        (l("Select / Cycle Tabs", "Tab wählen / wechseln"), &["⌘1–9", "⌃Tab", "⌃⇧Tab"][..]),
+                        (
+                            format!("{} / {}", f.tr.t("cmd-pane-split-right"), f.tr.t("cmd-pane-split-down")),
+                            &["⌘\\", "⇧⌘\\"][..],
+                        ),
+                        (l("Focus Adjacent Pane", "Nachbarbereich fokussieren"), &["⌥⌘←→↑↓"][..]),
                         (f.tr.t("cmd-view-toggle-focus"), &["⇧F"][..]),
                         (f.tr.t("cmd-window-new"), &["⌘N"][..]),
-                        (f.tr.t("cmd-window-full-screen"), &["⌃⌘F"][..]),
                     ];
                     shortcut_section_card(&mut cols[1], p, Icon::Split, &f.tr.t("shortcuts-tabs"), &tabs_rows);
                 });
@@ -824,16 +1012,17 @@ fn shortcut_section_card(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, rows
         icons::paint(ui.painter(), ir, icon, p.secondary);
         ui.label(RichText::new(title).font(FontId::new(12.0, semibold())).color(p.secondary));
     });
-    ui.add_space(4.0);
+    ui.add_space(3.0);
 
     let card_fill = if p.dark { Color32::from_white_alpha(8) } else { Color32::from_black_alpha(7) };
     egui::Frame::NONE
         .fill(card_fill)
         .stroke(Stroke::new(1.0, p.hairline))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(Margin::symmetric(10, 3))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 1.0;
             for (idx, (action, keys)) in rows.iter().enumerate() {
                 if idx > 0 {
                     let w = ui.available_width().max(10.0);
@@ -841,8 +1030,8 @@ fn shortcut_section_card(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, rows
                     ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, p.hairline));
                 }
                 ui.horizontal(|ui| {
-                    ui.set_min_height(22.0);
-                    ui.label(RichText::new(action).size(12.0).color(p.text));
+                    ui.set_min_height(17.0);
+                    ui.label(RichText::new(action).size(11.5).color(p.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         for key in keys.iter().rev() {
@@ -855,9 +1044,9 @@ fn shortcut_section_card(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, rows
 }
 
 fn paint_keycap(ui: &mut Ui, p: &Palette, text: &str) {
-    let font = FontId::new(10.5, FontFamily::Monospace);
+    let font = FontId::new(10.0, FontFamily::Monospace);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, p.text);
-    let size = Vec2::new((galley.size().x + 10.0).max(20.0), 18.0);
+    let size = Vec2::new((galley.size().x + 9.0).max(18.0), 16.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
         let radius = CornerRadius::same(4);
@@ -1058,5 +1247,312 @@ mod tests {
         });
         full.textures_delta.clear();
         assert!(out.content.is_some());
+
+        // Frame 2: anchored egui::Window (`shortcuts_window`) completes layout and paints all shortcut keycaps.
+        let raw2 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..egui::RawInput::default()
+        };
+        let mut full2 = ctx.run_ui(raw2, |ui| {
+            let _ = show(ui, &mut st, frame);
+        });
+        full2.textures_delta.clear();
+
+        let mut texts = Vec::new();
+        for cs in &full2.shapes {
+            fn collect_text(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            collect_text(s, out);
+                        }
+                    }
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.text().to_owned()),
+                    _ => {}
+                }
+            }
+            collect_text(&cs.shape, &mut texts);
+        }
+        for expected_key in ["⌘\\", "⇧⌘\\", "⌥⌘←→↑↓", "⌘Y", "⌘1–9", "<", ">", "U"] {
+            assert!(
+                texts.iter().any(|t| t == expected_key),
+                "expected keycap {expected_key:?} in shortcuts_window, got {texts:?}"
+            );
+        }
+        assert!(!texts.iter().any(|t| t == "⌘D"), "stale ⌘D must not appear in shortcuts_window");
+    }
+
+    #[test]
+    fn unified_single_pane_multi_tab_and_unfocused_pane_snapshot_isolation() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let roots = [PathBuf::from("/photos")];
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+
+        let item1 = mirume_session::Item {
+            key: 1,
+            root_key: 1,
+            path: PathBuf::from("/photos/A.RAF"),
+            rel_path: "A.RAF".into(),
+            kind: mirume_core::MediaKind::Raw,
+            size: 1000,
+            modified: None,
+            modified_secs: None,
+            pixel_size: Some((6000, 4000)),
+            orientation: Some(1),
+            rating: Some(5),
+            is_rejected: false,
+            label: None,
+            camera_make: None,
+            camera_model: None,
+            has_edit: false,
+            has_note: false,
+            is_binned: false,
+            duration_seconds: None,
+        };
+        let item2 = mirume_session::Item {
+            key: 2,
+            root_key: 1,
+            path: PathBuf::from("/photos/B.MOV"),
+            rel_path: "B.MOV".into(),
+            kind: mirume_core::MediaKind::Video,
+            size: 2000,
+            modified: None,
+            modified_secs: None,
+            pixel_size: Some((3840, 2160)),
+            orientation: Some(1),
+            rating: Some(3),
+            is_rejected: false,
+            label: None,
+            camera_make: None,
+            camera_model: None,
+            has_edit: true,
+            has_note: false,
+            is_binned: false,
+            duration_seconds: Some(12.0),
+        };
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &palette);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // 1. Single-pane multi-tab window (`sidebar = false, inspector = false`) renders via workspace_ui
+        //    with `LeafTabBar` below top chrome clearance and emits `Action::NewTabInPane(1)` on `+` click.
+        let mut st_single = WindowUi {
+            sidebar: false,
+            inspector: false,
+            ..WindowUi::default()
+        };
+        st_single.extra.workspace_tree = WorkspaceTreeUi {
+            root: WorkspaceNodeUi::Leaf {
+                pane_id: 1,
+                tabs: vec![
+                    WorkspaceLeafTab {
+                        id: 1,
+                        title: "All Media".into(),
+                        kind: PaneContentKind::Grid,
+                        scope: SidebarScope::AllMedia,
+                        filtered: false,
+                    },
+                    WorkspaceLeafTab {
+                        id: 2,
+                        title: "Bin".into(),
+                        kind: PaneContentKind::Grid,
+                        scope: SidebarScope::Bin,
+                        filtered: false,
+                    },
+                ],
+                active_tab_id: 1,
+                linked_peer: None,
+            },
+            focused_pane_id: 1,
+            closed_tabs_count: 0,
+        };
+
+        let items_main = [item1.clone()];
+        let f_single = Frame {
+            tr: &tr,
+            palette: &palette,
+            roots: &roots,
+            sidebar_data: &sidebar_data,
+            scope: &scope,
+            filter: &filter,
+            tabs: &[],
+            items: &items_main,
+            total_items: 1,
+            selected_index: Some(0),
+            selected_count: 1,
+            selected_total_bytes: 1000,
+            selected_items: &items_main,
+            selected_item: Some(&items_main[0]),
+            selected_exif: None,
+            selected_note: None,
+            selected_tags: &[],
+            selected_snapshots: &[],
+            selected_copies: &[],
+            active_copy_id: None,
+            styles: &[],
+            has_copied_recipe: false,
+            history_entries: &[],
+            history_cursor: 0,
+            viewing: false,
+            split_active: false,
+            last_scan: None,
+            progress: None,
+            grid_headers: &[],
+            visible_tiles: &[],
+            day_bands: &[],
+            grid_visible_fraction: 1.0,
+            grid_tile: 160.0,
+            grid_scroll_fraction: 0.0,
+            grid_date_range: None,
+            filmstrip_thumbs: &thumbs,
+            filmstrip_thumb_sizes: &thumb_sizes,
+            viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+            compare: CompareChoice::Off,
+            surround_bg: SurroundBg::Dark,
+            histogram: None,
+            video_playing: None,
+            video_time: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_label: None,
+            recipe: None,
+            can_undo_edit: false,
+            can_redo_edit: false,
+            full_screen: false,
+            mac: true,
+            leading_inset: 84.0,
+            surface: "EDR",
+            headroom: None,
+            fps: Some(120.0),
+            cache_bytes: 0,
+            team_status: None,
+            updates_available: false,
+            app_version: "0.1.0",
+            settings: Settings::default(),
+        };
+
+        let mut out_single = Output::default();
+        let mut full_s = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                out_single = show(ui, &mut st_single, f_single);
+            },
+        );
+        full_s.textures_delta.clear();
+        assert_eq!(out_single.panes.len(), 1);
+        assert!(
+            out_single.panes[0].rect.min.y > workspace_ui::LEAF_TAB_BAR_HEIGHT,
+            "single-pane 2-tab grid content must sit below 29 pt LeafTabBar, got {:?}",
+            out_single.panes[0].rect
+        );
+
+        // 2. Multi-pane split with independent `PaneSnapshotUi` on unfocused pane 2:
+        //    pane 2 must render its own `F-Log2` / `200%` / `B.MOV` HUD and restore `st.extra` & focus flags!
+        let mut st_split = WindowUi {
+            sidebar: false,
+            inspector: false,
+            ..WindowUi::default()
+        };
+        st_split.extra.reduce_motion = true;
+        st_split.extra.day_spans = vec![(20_370, 0.0, 1.0)];
+        st_split.extra.showing_jpeg_companion = false;
+        workspace_ui::split_leaf(
+            &mut st_split.extra.workspace_tree,
+            1,
+            WorkspaceSplitAxis::Horizontal,
+            false,
+            2,
+            10,
+            WorkspaceLeafTab {
+                id: 2,
+                title: "B.MOV".into(),
+                kind: PaneContentKind::Viewer,
+                scope: SidebarScope::Bin,
+                filtered: false,
+            },
+            0.5,
+        );
+        st_split.extra.workspace_tree.focused_pane_id = 1;
+        st_split.extra.pane_snapshots.insert(
+            2,
+            PaneSnapshotUi {
+                pane_id: 2,
+                scope: SidebarScope::Bin,
+                filter: GridFilter::default(),
+                items: vec![item2],
+                total_items: 1,
+                selected_index: Some(0),
+                selected_count: 1,
+                grid_headers: Vec::new(),
+                visible_tiles: Vec::new(),
+                day_bands: Vec::new(),
+                grid_tile: 160.0,
+                grid_scroll_fraction: 0.0,
+                grid_visible_fraction: 1.0,
+                grid_date_range: None,
+                day_spans: vec![(20_400, 0.0, 0.5), (20_410, 0.5, 1.0)],
+                viewer_zoom_pct: Some(200),
+                compare: CompareChoice::Off,
+                log_label: Some("F-Log2".into()),
+                video_playing: Some(true),
+                video_time: Some((3.0, 12.0)),
+                showing_jpeg_companion: true,
+            },
+        );
+
+        let mut out_split = Output::default();
+        let mut full_sp = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                out_split = show(ui, &mut st_split, f_single);
+            },
+        );
+        full_sp.textures_delta.clear();
+        assert_eq!(out_split.panes.len(), 2);
+        assert!(st_split.rendering_pane_focused);
+        assert_eq!(st_split.rendering_pane_id, None);
+        assert_eq!(st_split.extra.day_spans, vec![(20_370, 0.0, 1.0)]);
+        assert!(!st_split.extra.showing_jpeg_companion);
+
+        let mut split_texts = Vec::new();
+        for cs in &full_sp.shapes {
+            fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            collect_t(s, out);
+                        }
+                    }
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.text().to_owned()),
+                    _ => {}
+                }
+            }
+            collect_t(&cs.shape, &mut split_texts);
+        }
+        assert!(
+            split_texts.iter().any(|t| t.contains("F-Log2")),
+            "unfocused Viewer pane must render its own snapshot log_label F-Log2, got {split_texts:?}"
+        );
+        assert!(
+            split_texts.iter().any(|t| t == "00:03 / 00:12"),
+            "unfocused Viewer pane must render its own snapshot video timecode 00:03 / 00:12, got {split_texts:?}"
+        );
+        assert!(
+            split_texts.iter().any(|t| t == "B.MOV"),
+            "unfocused Viewer pane must render its own snapshot item B.MOV, got {split_texts:?}"
+        );
     }
 }

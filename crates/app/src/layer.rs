@@ -3,8 +3,9 @@
 //! without rebuilding the window's render thread or swapchain.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use mirume_fsio::SourceFs;
 use mirume_gpu::test_pattern::TestPattern;
@@ -13,15 +14,18 @@ use mirume_grid::{
     Decoder, DualThumbnailSource, EditedThumbStore, GridLayer, GridRenderer, RenderOptions, SourceError,
     SqliteThumbnails, ThumbnailReader, ThumbnailSource, View as GridView, ViewSlot as GridViewSlot,
 };
-use mirume_media::ThumbnailStore;
+use mirume_media::{DecodedImage, DecoderScratch, ThumbnailStore};
 use mirume_viewer::{
-    AsShotWbSlot, FsPreviewProvider, HistogramSlot, ImageSizeSlot, PointerSampleSlot, SandboxedRawProvider,
-    ViewSlot as ViewerViewSlot, ViewerLayer, ViewerOptions, ViewerRenderer, ViewerView,
+    AsShotWbSlot, FsPreviewProvider, HeroTransitionParams, HistogramSlot, ImageSizeSlot,
+    MagnifierRequest, PointerSampleSlot, SandboxedRawProvider, ThumbStandInProvider,
+    ViewSlot as ViewerViewSlot, ViewerItem, ViewerLayer, ViewerOptions, ViewerRenderer,
+    ViewerView,
 };
 
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ActiveMode {
+    #[default]
     Empty = 0,
     Grid = 1,
     Viewer = 2,
@@ -49,19 +53,124 @@ pub struct PaneLayerViewport {
     pub rect: PxRect,
 }
 
+/// Direction of a matched-rect hero zoom transition between Grid and Viewer.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionDirection {
+    GridToViewer,
+    ViewerToGrid,
+}
+
+/// Specification for a 120 Hz matched-rect hero zoom + backdrop crossfade
+/// between [`ActiveMode::Grid`] and [`ActiveMode::Viewer`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModeTransition {
+    pub direction: TransitionDirection,
+    /// Source grid thumbnail image rect in physical pixels `[x, y, w, h]`.
+    pub from_rect_px: [f32; 4],
+    /// Grid viewport rect in physical pixels `[x, y, w, h]`.
+    pub grid_viewport_px: [f32; 4],
+    /// Full viewer target rect (viewport) in physical pixels `[x, y, w, h]`.
+    pub viewer_viewport_px: [f32; 4],
+    pub item_id: i64,
+    pub duration_secs: f32,
+}
+
+impl Default for ModeTransition {
+    fn default() -> Self {
+        Self {
+            direction: TransitionDirection::GridToViewer,
+            from_rect_px: [0.0; 4],
+            grid_viewport_px: [0.0; 4],
+            viewer_viewport_px: [0.0; 4],
+            item_id: 0,
+            duration_secs: 0.16,
+        }
+    }
+}
+
+/// Transition action bundled inside [`LayerFrameCommit`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum TransitionCommit {
+    #[default]
+    Keep,
+    Start(ModeTransition),
+    Cancel,
+}
+
+/// Atomic layer state bundle applied inside
+/// [`mirume_gpu::WindowRenderer::update_with_sync`] right before `Layer::prepare`.
+#[allow(dead_code)]
+#[derive(Clone, Default)]
+pub struct LayerFrameCommit {
+    pub mode: ActiveMode,
+    pub split_rects: Option<(PxRect, PxRect)>,
+    pub pane_viewports: Vec<PaneLayerViewport>,
+    pub pane_grid_views: HashMap<u64, Arc<GridView>>,
+    pub pane_viewer_views: HashMap<u64, ViewerView>,
+    pub transition: TransitionCommit,
+    /// Optional atomic magnifier override (`None` = unchanged, `Some(None)` =
+    /// clear magnifier, `Some(Some(req))` = show circular magnifier `req`).
+    pub magnifier: Option<Option<MagnifierRequest>>,
+}
+
+impl std::fmt::Debug for LayerFrameCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayerFrameCommit")
+            .field("mode", &self.mode)
+            .field("split_rects", &self.split_rects)
+            .field("pane_viewports", &self.pane_viewports)
+            .field("pane_grid_views_len", &self.pane_grid_views.len())
+            .field("pane_viewer_views_len", &self.pane_viewer_views.len())
+            .field("transition", &self.transition)
+            .field("magnifier", &self.magnifier)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingTransition {
+    seq: u64,
+    spec: ModeTransition,
+}
+
+#[derive(Clone)]
+struct CommittedLayerState {
+    mode: ActiveMode,
+    split_rects: Option<(PxRect, PxRect)>,
+    pane_viewports: Vec<PaneLayerViewport>,
+    pane_grid_views: HashMap<u64, Arc<GridView>>,
+    pane_viewer_views: HashMap<u64, ViewerView>,
+    pending_transition: Option<PendingTransition>,
+    transition_cancel_gen: u64,
+    magnifier_override: Option<Option<MagnifierRequest>>,
+    magnifier_gen: u64,
+}
+
+fn rect_is_valid_nonempty(r: [f32; 4]) -> bool {
+    r[0].is_finite() && r[1].is_finite() && r[2].is_finite() && r[3].is_finite() && r[2] >= 1.0 && r[3] >= 1.0
+}
+
+fn rect_contains_px(rect: [f32; 4], pt: [f32; 2]) -> bool {
+    pt[0] >= rect[0] && pt[0] <= rect[0] + rect[2] && pt[1] >= rect[1] && pt[1] <= rect[1] + rect[3]
+}
+
 /// Control handle kept by the main thread to steer [`ContentLayer`] on the
 /// render thread and share the live GPU histogram slot.
 #[derive(Clone)]
 pub struct LayerHandle {
     mode: Arc<AtomicU8>,
+    committed: Arc<Mutex<CommittedLayerState>>,
+    reduce_motion: Arc<AtomicBool>,
+    transition_active: Arc<AtomicBool>,
+    magnifier_gen: Arc<AtomicU64>,
+    prewarm_viewer: Arc<AtomicBool>,
     refresh_thumbs: Arc<AtomicBool>,
     invalidated_thumb_ids: Arc<Mutex<Vec<i64>>>,
     edited_thumbs: EditedThumbStore,
     vc_masters: Arc<RwLock<HashMap<i64, i64>>>,
-    split_rects: Arc<Mutex<Option<(PxRect, PxRect)>>>,
-    pane_viewports: Arc<Mutex<Vec<PaneLayerViewport>>>,
-    pane_grid_views: Arc<Mutex<HashMap<u64, Arc<GridView>>>>,
-    pane_viewer_views: Arc<Mutex<HashMap<u64, ViewerView>>>,
     histogram_slot: HistogramSlot,
     image_size_slot: ImageSizeSlot,
     pointer_sample_slot: PointerSampleSlot,
@@ -72,14 +181,25 @@ impl LayerHandle {
     pub fn new(initial: ActiveMode) -> Self {
         Self {
             mode: Arc::new(AtomicU8::new(initial as u8)),
+            committed: Arc::new(Mutex::new(CommittedLayerState {
+                mode: initial,
+                split_rects: None,
+                pane_viewports: Vec::new(),
+                pane_grid_views: HashMap::new(),
+                pane_viewer_views: HashMap::new(),
+                pending_transition: None,
+                transition_cancel_gen: 0,
+                magnifier_override: None,
+                magnifier_gen: 0,
+            })),
+            reduce_motion: Arc::new(AtomicBool::new(false)),
+            transition_active: Arc::new(AtomicBool::new(false)),
+            magnifier_gen: Arc::new(AtomicU64::new(0)),
+            prewarm_viewer: Arc::new(AtomicBool::new(false)),
             refresh_thumbs: Arc::new(AtomicBool::new(false)),
             invalidated_thumb_ids: Arc::new(Mutex::new(Vec::new())),
             edited_thumbs: EditedThumbStore::new(),
             vc_masters: Arc::new(RwLock::new(HashMap::new())),
-            split_rects: Arc::new(Mutex::new(None)),
-            pane_viewports: Arc::new(Mutex::new(Vec::new())),
-            pane_grid_views: Arc::new(Mutex::new(HashMap::new())),
-            pane_viewer_views: Arc::new(Mutex::new(HashMap::new())),
             histogram_slot: HistogramSlot::new(),
             image_size_slot: ImageSizeSlot::new(),
             pointer_sample_slot: PointerSampleSlot::new(),
@@ -91,8 +211,139 @@ impl LayerHandle {
         ActiveMode::from_u8(self.mode.load(Ordering::Acquire))
     }
 
+    #[allow(dead_code)]
     pub fn set_mode(&self, mode: ActiveMode) {
+        let mut st = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        st.mode = mode;
         self.mode.store(mode as u8, Ordering::Release);
+        if !matches!(mode, ActiveMode::Grid | ActiveMode::Viewer) {
+            st.pending_transition = None;
+            st.transition_cancel_gen = st.transition_cancel_gen.wrapping_add(1);
+            self.transition_active.store(false, Ordering::Release);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_reduce_motion(&self, reduce_motion: bool) {
+        self.reduce_motion.store(reduce_motion, Ordering::Release);
+        if reduce_motion {
+            self.cancel_transition();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn reduce_motion(&self) -> bool {
+        self.reduce_motion.load(Ordering::Acquire)
+    }
+
+    /// Requests pre-warming `ViewerLayer` on the next `ContentLayer::prepare`.
+    #[allow(dead_code)]
+    pub fn prewarm_viewer(&self) {
+        self.prewarm_viewer.store(true, Ordering::Release);
+    }
+
+    /// Starts a 120 Hz matched-rect hero zoom + backdrop crossfade transition.
+    /// Respects [`Self::reduce_motion`] and ignores non-positive durations or
+    /// empty `from_rect_px` rectangles.
+    #[allow(dead_code)]
+    pub fn start_transition(&self, spec: ModeTransition) {
+        if self.reduce_motion.load(Ordering::Acquire)
+            || !spec.duration_secs.is_finite()
+            || spec.duration_secs <= 0.0
+            || !rect_is_valid_nonempty(spec.from_rect_px)
+        {
+            self.cancel_transition();
+            return;
+        }
+        let mut st = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        st.transition_cancel_gen = st.transition_cancel_gen.wrapping_add(1);
+        st.pending_transition = Some(PendingTransition { seq: st.transition_cancel_gen, spec });
+        self.transition_active.store(true, Ordering::Release);
+    }
+
+    /// Cancels any queued or in-flight mode transition immediately.
+    #[allow(dead_code)]
+    pub fn cancel_transition(&self) {
+        let mut st = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        st.transition_cancel_gen = st.transition_cancel_gen.wrapping_add(1);
+        st.pending_transition = None;
+        self.transition_active.store(false, Ordering::Release);
+    }
+
+    /// Atomically commits mode, split rects, pane viewports, per-pane views, and
+    /// optional transition start/cancel under a single lock acquisition.
+    #[allow(dead_code)]
+    pub fn apply_commit(&self, commit: LayerFrameCommit) {
+        let mut st = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        st.mode = commit.mode;
+        self.mode.store(commit.mode as u8, Ordering::Release);
+        st.split_rects = commit.split_rects;
+        st.pane_viewports = commit.pane_viewports;
+        st.pane_grid_views = commit.pane_grid_views;
+        st.pane_viewer_views = commit.pane_viewer_views;
+        if let Some(mag) = commit.magnifier {
+            let next = Some(mag);
+            if st.magnifier_override != next {
+                st.magnifier_override = next;
+                st.magnifier_gen = st.magnifier_gen.wrapping_add(1);
+                self.magnifier_gen.store(st.magnifier_gen, Ordering::Release);
+            }
+        }
+        match commit.transition {
+            TransitionCommit::Keep => {
+                if !matches!(commit.mode, ActiveMode::Grid | ActiveMode::Viewer) {
+                    st.transition_cancel_gen = st.transition_cancel_gen.wrapping_add(1);
+                    st.pending_transition = None;
+                    self.transition_active.store(false, Ordering::Release);
+                }
+            }
+            TransitionCommit::Cancel => {
+                st.transition_cancel_gen = st.transition_cancel_gen.wrapping_add(1);
+                st.pending_transition = None;
+                self.transition_active.store(false, Ordering::Release);
+            }
+            TransitionCommit::Start(spec) => {
+                if matches!(commit.mode, ActiveMode::Grid | ActiveMode::Viewer)
+                    && !self.reduce_motion.load(Ordering::Acquire)
+                    && spec.duration_secs.is_finite()
+                    && spec.duration_secs > 0.0
+                    && rect_is_valid_nonempty(spec.from_rect_px)
+                {
+                    st.transition_cancel_gen = st.transition_cancel_gen.wrapping_add(1);
+                    st.pending_transition = Some(PendingTransition { seq: st.transition_cancel_gen, spec });
+                    self.transition_active.store(true, Ordering::Release);
+                } else {
+                    st.transition_cancel_gen = st.transition_cancel_gen.wrapping_add(1);
+                    st.pending_transition = None;
+                    self.transition_active.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Alias for [`Self::apply_commit`] used inside `WindowRenderer::update_with_sync`.
+    #[allow(dead_code)]
+    pub fn stage_committed_state(&self, commit: LayerFrameCommit) {
+        self.apply_commit(commit);
+    }
+
+    /// Sets or clears the live GPU-sampled circular pixel magnifier override
+    /// (`Some(req)` shows the magnifier, `None` clears it).
+    #[allow(dead_code)]
+    pub fn set_magnifier(&self, req: Option<MagnifierRequest>) {
+        let mut st = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        let next = Some(req);
+        if st.magnifier_override != next {
+            st.magnifier_override = next;
+            st.magnifier_gen = st.magnifier_gen.wrapping_add(1);
+            self.magnifier_gen.store(st.magnifier_gen, Ordering::Release);
+        }
+    }
+
+    /// Returns the active magnifier set via [`Self::set_magnifier`] or [`LayerFrameCommit::magnifier`].
+    #[allow(dead_code)]
+    pub fn magnifier(&self) -> Option<MagnifierRequest> {
+        self.committed.lock().unwrap_or_else(|e| e.into_inner()).magnifier_override.flatten()
     }
 
     pub fn refresh_thumbnails(&self) {
@@ -113,13 +364,15 @@ impl LayerHandle {
 
     /// Publishes the exact physical-pixel `(grid_rect, viewer_rect)` when
     /// [`ActiveMode::Split`] is active (`None` falls back to a 50/50 split).
+    #[allow(dead_code)]
     pub fn set_split_rects(&self, rects: Option<(PxRect, PxRect)>) {
-        *self.split_rects.lock().unwrap_or_else(|e| e.into_inner()) = rects;
+        self.committed.lock().unwrap_or_else(|e| e.into_inner()).split_rects = rects;
     }
 
     /// Returns the last published `(grid_rect, viewer_rect)` for split mode.
+    #[allow(dead_code)]
     pub fn split_rects(&self) -> Option<(PxRect, PxRect)> {
-        *self.split_rects.lock().unwrap_or_else(|e| e.into_inner())
+        self.committed.lock().unwrap_or_else(|e| e.into_inner()).split_rects
     }
 
     /// Updates synthetic virtual-copy id -> master `file_key` mapping for base thumbnail reads.
@@ -128,30 +381,52 @@ impl LayerHandle {
     }
 
     /// Publishes multi-pane GPU viewports from `Output::panes` in physical pixels.
+    #[allow(dead_code)]
     pub fn set_pane_viewports(&self, panes: Vec<PaneLayerViewport>) {
-        *self.pane_viewports.lock().unwrap_or_else(|e| e.into_inner()) = panes;
+        self.committed.lock().unwrap_or_else(|e| e.into_inner()).pane_viewports = panes;
     }
 
+    #[allow(dead_code)]
     pub fn pane_viewports(&self) -> Vec<PaneLayerViewport> {
-        self.pane_viewports.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.committed.lock().unwrap_or_else(|e| e.into_inner()).pane_viewports.clone()
     }
 
     /// Publishes per-pane independent [`mirume_grid::View`] snapshots for multi-pane splits.
+    #[allow(dead_code)]
     pub fn set_pane_grid_views(&self, views: HashMap<u64, Arc<GridView>>) {
-        *self.pane_grid_views.lock().unwrap_or_else(|e| e.into_inner()) = views;
+        self.committed.lock().unwrap_or_else(|e| e.into_inner()).pane_grid_views = views;
     }
 
+    #[allow(dead_code)]
     pub fn pane_grid_views(&self) -> HashMap<u64, Arc<GridView>> {
-        self.pane_grid_views.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.committed.lock().unwrap_or_else(|e| e.into_inner()).pane_grid_views.clone()
     }
 
     /// Publishes per-pane independent [`mirume_viewer::ViewerView`] snapshots for multi-pane splits.
+    #[allow(dead_code)]
     pub fn set_pane_viewer_views(&self, views: HashMap<u64, ViewerView>) {
-        *self.pane_viewer_views.lock().unwrap_or_else(|e| e.into_inner()) = views;
+        self.committed.lock().unwrap_or_else(|e| e.into_inner()).pane_viewer_views = views;
     }
 
+    #[allow(dead_code)]
     pub fn pane_viewer_views(&self) -> HashMap<u64, ViewerView> {
-        self.pane_viewer_views.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.committed.lock().unwrap_or_else(|e| e.into_inner()).pane_viewer_views.clone()
+    }
+
+    fn take_prepare_snapshot(&self) -> CommittedLayerState {
+        let mut st = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = st.pending_transition.take();
+        CommittedLayerState {
+            mode: st.mode,
+            split_rects: st.split_rects,
+            pane_viewports: st.pane_viewports.clone(),
+            pane_grid_views: st.pane_grid_views.clone(),
+            pane_viewer_views: st.pane_viewer_views.clone(),
+            pending_transition: pending,
+            transition_cancel_gen: st.transition_cancel_gen,
+            magnifier_override: st.magnifier_override,
+            magnifier_gen: st.magnifier_gen,
+        }
     }
 
     /// Shared slot populated with the latest settled GPU histogram by the
@@ -249,13 +524,58 @@ impl ThumbnailReader for StoreThumbReader {
     }
 }
 
+struct StandInScratch {
+    reader: Option<Box<dyn ThumbnailReader>>,
+    decoder: DecoderScratch,
+    buf: Vec<u8>,
+}
+
+struct ContentThumbStandIn {
+    edited: EditedThumbStore,
+    base: Arc<dyn ThumbnailSource>,
+    scratch: Mutex<StandInScratch>,
+}
+
+impl ThumbStandInProvider for ContentThumbStandIn {
+    fn load_thumb(&self, item: &ViewerItem) -> Option<DecodedImage> {
+        let mut st = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(jpeg) = self.edited.get(item.id)
+            && let Ok(img) = st.decoder.decode_jpeg_bytes(&jpeg, 0)
+        {
+            return Some(img);
+        }
+        if st.reader.is_none() {
+            st.reader = self.base.open_reader().ok();
+        }
+        let StandInScratch { reader: Some(reader), decoder, buf } = &mut *st else {
+            return None;
+        };
+        if reader.read(item.id, buf).ok()? && !buf.is_empty() {
+            return decoder.decode_jpeg_bytes(buf, 0).ok();
+        }
+        None
+    }
+}
+
+struct ActiveTransition {
+    spec: ModeTransition,
+    started_at: Option<Duration>,
+}
+
 pub struct ContentLayer {
     handle: LayerHandle,
+    thumb_source: Option<Arc<dyn ThumbnailSource>>,
     grid_cfg: Option<GridInit>,
     viewer_cfg: Option<ViewerInit>,
     grid: Option<GridLayer>,
     viewer: Option<ViewerLayer>,
     test_pattern: Option<TestPattern>,
+    prepared_mode: ActiveMode,
+    prepared_transition: Option<(PxRect, PxRect)>,
+    active_transition: Option<ActiveTransition>,
+    seen_transition_gen: u64,
+    prepared_magnifier_gen: u64,
+    grid_prepares: u64,
     split_rects: Option<(PxRect, PxRect)>,
     prepared_panes: Vec<PaneLayerViewport>,
     full_target_px: (u32, u32),
@@ -263,8 +583,6 @@ pub struct ContentLayer {
 
 struct GridInit {
     slot: GridViewSlot,
-    thumbs: Arc<ThumbnailStore>,
-    thumbs_path: Option<std::path::PathBuf>,
 }
 
 struct ViewerInit {
@@ -284,30 +602,55 @@ pub struct ContentConfig {
 
 impl ContentLayer {
     pub fn new(gpu: &GpuContext, format: wgpu::TextureFormat, cfg: ContentConfig) -> Self {
+        let initial_mode = cfg.handle.mode();
         if let Some((size, animate)) = cfg.test_pattern {
             return Self {
                 handle: cfg.handle,
+                thumb_source: None,
                 grid_cfg: None,
                 viewer_cfg: None,
                 grid: None,
                 viewer: None,
                 test_pattern: Some(TestPattern::new(gpu, format, size, animate)),
+                prepared_mode: initial_mode,
+                prepared_transition: None,
+                active_transition: None,
+                seen_transition_gen: 0,
+                prepared_magnifier_gen: 0,
+                grid_prepares: 0,
                 split_rects: None,
                 prepared_panes: Vec::new(),
                 full_target_px: (1, 1),
             };
         }
 
+        let base_source: Arc<dyn ThumbnailSource> =
+            match cfg.thumbs_path.as_deref().and_then(|p| SqliteThumbnails::open(p).ok()) {
+                Some(sqlite) => Arc::new(sqlite),
+                None => Arc::new(StoreThumbSource(Arc::clone(&cfg.thumbs))),
+            };
+        let vc_aware: Arc<dyn ThumbnailSource> = Arc::new(VcBaseThumbSource {
+            inner: base_source,
+            vc_masters: Arc::clone(&cfg.handle.vc_masters),
+        });
+
         // Defer allocating the 256 MB GPU thumbnail cache and spawning worker
         // threads until the first frame that actually enters Grid, Viewer, or
         // Split mode (keeps window startup fast and an empty window lightweight).
         Self {
             handle: cfg.handle,
-            grid_cfg: Some(GridInit { slot: cfg.grid_slot, thumbs: cfg.thumbs, thumbs_path: cfg.thumbs_path }),
+            thumb_source: Some(vc_aware),
+            grid_cfg: Some(GridInit { slot: cfg.grid_slot }),
             viewer_cfg: Some(ViewerInit { slot: cfg.viewer_slot, fs: cfg.fs }),
             grid: None,
             viewer: None,
             test_pattern: None,
+            prepared_mode: initial_mode,
+            prepared_transition: None,
+            active_transition: None,
+            seen_transition_gen: 0,
+            prepared_magnifier_gen: 0,
+            grid_prepares: 0,
             split_rects: None,
             prepared_panes: Vec::new(),
             full_target_px: (1, 1),
@@ -319,6 +662,7 @@ impl ContentLayer {
             return;
         }
         let Some(init) = self.grid_cfg.take() else { return };
+        let Some(base_vc) = self.thumb_source.as_ref() else { return };
         #[cfg(feature = "turbojpeg")]
         let decoder = Decoder::Turbo;
         #[cfg(not(feature = "turbojpeg"))]
@@ -326,14 +670,7 @@ impl ContentLayer {
 
         let options = RenderOptions { decoder, ..RenderOptions::default() };
         let edited_store = self.handle.edited_thumbs();
-        let vc_masters = Arc::clone(&self.handle.vc_masters);
-        let base_source: Arc<dyn ThumbnailSource> =
-            match init.thumbs_path.as_deref().and_then(|p| SqliteThumbnails::open(p).ok()) {
-                Some(sqlite) => Arc::new(sqlite),
-                None => Arc::new(StoreThumbSource(init.thumbs)),
-            };
-        let vc_aware = Arc::new(VcBaseThumbSource { inner: base_source, vc_masters });
-        let dual = DualThumbnailSource::new(vc_aware, edited_store);
+        let dual = DualThumbnailSource::new(Arc::clone(base_vc), edited_store);
         let grid_renderer = GridRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, &dual, options).ok();
         self.grid = grid_renderer.map(|r| GridLayer::new(r, init.slot));
     }
@@ -345,11 +682,23 @@ impl ContentLayer {
         let Some(init) = self.viewer_cfg.take() else { return };
         let provider = Arc::new(FsPreviewProvider::new(Arc::clone(&init.fs)));
         let raw_provider = Arc::new(SandboxedRawProvider::new(init.fs));
+        let standin_provider = self.thumb_source.as_ref().map(|base| {
+            Arc::new(ContentThumbStandIn {
+                edited: self.handle.edited_thumbs(),
+                base: Arc::clone(base),
+                scratch: Mutex::new(StandInScratch {
+                    reader: None,
+                    decoder: DecoderScratch::new(),
+                    buf: Vec::new(),
+                }),
+            }) as Arc<dyn ThumbStandInProvider>
+        });
         let options = ViewerOptions {
             histogram_slot: Some(self.handle.histogram_slot()),
             image_size_slot: Some(self.handle.image_size_slot.clone()),
             pointer_sample_slot: Some(self.handle.pointer_sample_slot.clone()),
             as_shot_wb_slot: Some(self.handle.as_shot_wb_slot()),
+            standin_provider,
             ..ViewerOptions::default()
         };
         self.viewer = Some(ViewerLayer::new(
@@ -364,6 +713,88 @@ impl ContentLayer {
             init.slot,
         ));
     }
+
+    fn prepare_transition(
+        &mut self,
+        frame: &FrameInfo<'_>,
+        mode: ActiveMode,
+        spec: ModeTransition,
+        t: f32,
+        magnifier_override: Option<Option<MagnifierRequest>>,
+    ) {
+        self.prepared_mode = mode;
+        self.ensure_grid(frame);
+        self.ensure_viewer(frame);
+
+        let grid_vp_raw = valid_rect_or(spec.grid_viewport_px, frame.viewport);
+        let viewer_vp_raw = valid_rect_or(spec.viewer_viewport_px, frame.viewport);
+        let grid_vp = clamp_to_bounds(grid_vp_raw, frame.viewport);
+        let draw_viewer_vp = clamp_to_bounds(union_px(grid_vp_raw, viewer_vp_raw), frame.viewport);
+
+        if !grid_vp.is_empty()
+            && let Some(grid) = self.grid.as_mut()
+        {
+            let grid_frame = FrameInfo {
+                gpu: frame.gpu,
+                format: frame.format,
+                extended: frame.extended,
+                viewport: grid_vp,
+                time: frame.time,
+            };
+            grid.prepare(&grid_frame);
+        }
+
+        if !draw_viewer_vp.is_empty()
+            && let Some(viewer) = self.viewer.as_mut()
+        {
+            let viewer_frame = FrameInfo {
+                gpu: frame.gpu,
+                format: frame.format,
+                extended: frame.extended,
+                viewport: draw_viewer_vp,
+                time: frame.time,
+            };
+            viewer.set_magnifier_override(magnifier_override);
+            viewer.prepare_with_transition(
+                &viewer_frame,
+                HeroTransitionParams {
+                    from_rect_px: spec.from_rect_px,
+                    target_viewport_px: [
+                        viewer_vp_raw.x,
+                        viewer_vp_raw.y,
+                        viewer_vp_raw.w,
+                        viewer_vp_raw.h,
+                    ],
+                    progress: t,
+                    entering_viewer: spec.direction == TransitionDirection::GridToViewer,
+                },
+            );
+        }
+
+        self.prepared_transition = Some((grid_vp, draw_viewer_vp));
+    }
+}
+
+fn valid_rect_or(raw: [f32; 4], fallback: PxRect) -> PxRect {
+    if rect_is_valid_nonempty(raw) {
+        PxRect { x: raw[0], y: raw[1], w: raw[2], h: raw[3] }
+    } else {
+        fallback
+    }
+}
+
+fn union_px(a: PxRect, b: PxRect) -> PxRect {
+    if a.is_empty() {
+        return b;
+    }
+    if b.is_empty() {
+        return a;
+    }
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.w).max(b.x + b.w);
+    let y1 = (a.y + a.h).max(b.y + b.h);
+    PxRect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
 }
 
 fn default_split_rects(viewport: PxRect) -> (PxRect, PxRect) {
@@ -422,38 +853,73 @@ impl Layer for ContentLayer {
             grid.renderer().invalidate_ids(&inv_ids);
         }
         self.prepared_panes.clear();
+        self.prepared_transition = None;
+        self.split_rects = None;
         self.full_target_px = (
             (frame.viewport.x + frame.viewport.w).ceil().max(1.0) as u32,
             (frame.viewport.y + frame.viewport.h).ceil().max(1.0) as u32,
         );
-        match self.handle.mode() {
-            ActiveMode::Empty => {
-                self.split_rects = None;
+
+        let snap = self.handle.take_prepare_snapshot();
+        self.prepared_magnifier_gen = snap.magnifier_gen;
+        if let Some(pending) = snap.pending_transition {
+            self.seen_transition_gen = pending.seq;
+            self.active_transition = Some(ActiveTransition { spec: pending.spec, started_at: None });
+        } else if snap.transition_cancel_gen != self.seen_transition_gen {
+            self.seen_transition_gen = snap.transition_cancel_gen;
+            self.active_transition = None;
+        }
+        if !matches!(snap.mode, ActiveMode::Grid | ActiveMode::Viewer) {
+            self.active_transition = None;
+            self.handle.transition_active.store(false, Ordering::Release);
+        }
+
+        if let Some(mut tr) = self.active_transition.take() {
+            let start = *tr.started_at.get_or_insert(frame.time);
+            let elapsed = frame.time.saturating_sub(start).as_secs_f32();
+            let duration = tr.spec.duration_secs.max(0.0);
+            if duration > 0.0 && elapsed < duration {
+                let t = (elapsed / duration).clamp(0.0, 1.0);
+                let spec = tr.spec;
+                self.active_transition = Some(tr);
+                self.handle.transition_active.store(true, Ordering::Release);
+                self.prepare_transition(frame, snap.mode, spec, t, snap.magnifier_override);
+                return;
             }
+            self.handle.transition_active.store(false, Ordering::Release);
+        }
+
+        self.prepared_mode = snap.mode;
+        match snap.mode {
+            ActiveMode::Empty => {}
             ActiveMode::Grid => {
-                self.split_rects = None;
                 self.ensure_grid(frame);
                 if let Some(grid) = self.grid.as_mut() {
                     grid.prepare(frame);
                 }
+                self.grid_prepares = self.grid_prepares.saturating_add(1);
+                if self.viewer.is_none()
+                    && self.viewer_cfg.is_some()
+                    && (self.grid_prepares >= 2 || self.handle.prewarm_viewer.swap(false, Ordering::AcqRel))
+                {
+                    self.ensure_viewer(frame);
+                }
             }
             ActiveMode::Viewer => {
-                self.split_rects = None;
                 self.ensure_viewer(frame);
                 if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.set_magnifier_override(snap.magnifier_override);
                     viewer.prepare(frame);
                 }
             }
             ActiveMode::TestPattern => {
-                self.split_rects = None;
                 if let Some(tp) = self.test_pattern.as_mut() {
                     tp.prepare(frame);
                 }
             }
             ActiveMode::Split => {
-                let panes = self.handle.pane_viewports();
+                let panes = snap.pane_viewports;
                 if panes.len() >= 2 {
-                    self.split_rects = None;
                     let has_grid = panes.iter().any(|p| !p.is_viewer);
                     let has_viewer = panes.iter().any(|p| p.is_viewer);
                     if has_grid {
@@ -470,7 +936,7 @@ impl Layer for ContentLayer {
                         }
                     }
                     if let Some(grid) = self.grid.as_mut() {
-                        let pane_grid_map = self.handle.pane_grid_views();
+                        let pane_grid_map = &snap.pane_grid_views;
                         let fallback_view = grid.slot().latest();
                         let resolved: Vec<(u64, Arc<GridView>, PxRect)> = clamped_panes
                             .iter()
@@ -490,24 +956,30 @@ impl Layer for ContentLayer {
                         }
                     }
                     if let Some(viewer) = self.viewer.as_mut() {
-                        let pane_viewer_map = self.handle.pane_viewer_views();
+                        viewer.set_magnifier_override(snap.magnifier_override);
+                        let pane_viewer_map = &snap.pane_viewer_views;
                         let fallback_view = viewer.slot().latest();
+                        let viewer_pane_count = clamped_panes.iter().filter(|p| p.is_viewer).count();
                         let mut first_viewer = true;
                         for p in clamped_panes.iter().filter(|p| p.is_viewer) {
                             let r = [p.rect.x, p.rect.y, p.rect.w, p.rect.h];
-                            if let Some(pane_view) = pane_viewer_map.get(&p.pane_id) {
+                            let chosen = pane_viewer_map.get(&p.pane_id).or(fallback_view.as_deref());
+                            if let Some(base_view) = chosen {
+                                let view_owned;
+                                let pane_view = if let Some(override_mag) = snap.magnifier_override {
+                                    let filtered = override_mag.filter(|req| {
+                                        viewer_pane_count <= 1 || rect_contains_px(r, req.center_px)
+                                    });
+                                    view_owned = ViewerView { magnifier: filtered, ..base_view.clone() };
+                                    &view_owned
+                                } else {
+                                    base_view
+                                };
                                 if first_viewer {
                                     viewer.renderer_mut().prepare_rect(pane_view, r);
                                     first_viewer = false;
                                 } else {
                                     viewer.renderer_mut().prepare_secondary_viewport(p.pane_id.max(1), pane_view, r);
-                                }
-                            } else if let Some(ref fb) = fallback_view {
-                                if first_viewer {
-                                    viewer.renderer_mut().prepare_rect(fb, r);
-                                    first_viewer = false;
-                                } else {
-                                    viewer.renderer_mut().prepare_secondary_viewport(p.pane_id.max(1), fb, r);
                                 }
                             }
                         }
@@ -517,7 +989,7 @@ impl Layer for ContentLayer {
                     self.ensure_grid(frame);
                     self.ensure_viewer(frame);
                     let (raw_left, raw_right) =
-                        self.handle.split_rects().unwrap_or_else(|| default_split_rects(frame.viewport));
+                        snap.split_rects.unwrap_or_else(|| default_split_rects(frame.viewport));
                     let left = clamp_to_bounds(raw_left, frame.viewport);
                     let right = clamp_to_bounds(raw_right, frame.viewport);
                     self.split_rects = Some((left, right));
@@ -543,6 +1015,7 @@ impl Layer for ContentLayer {
                             viewport: right,
                             time: frame.time,
                         };
+                        viewer.set_magnifier_override(snap.magnifier_override);
                         viewer.prepare(&right_frame);
                     }
                 }
@@ -551,7 +1024,20 @@ impl Layer for ContentLayer {
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        match self.handle.mode() {
+        if let Some((grid_vp, viewer_vp)) = self.prepared_transition {
+            if let Some(grid) = self.grid.as_ref()
+                && set_sub_viewport(pass, grid_vp)
+            {
+                grid.draw(pass);
+            }
+            if let Some(viewer) = self.viewer.as_ref()
+                && set_sub_viewport(pass, viewer_vp)
+            {
+                viewer.draw(pass);
+            }
+            return;
+        }
+        match self.prepared_mode {
             ActiveMode::Empty => {}
             ActiveMode::Grid => {
                 if let Some(grid) = self.grid.as_ref() {
@@ -607,6 +1093,12 @@ impl Layer for ContentLayer {
             return true;
         }
         if !self.handle.invalidated_thumb_ids.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return true;
+        }
+        if self.active_transition.is_some() || self.handle.transition_active.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.handle.magnifier_gen.load(Ordering::Acquire) != self.prepared_magnifier_gen {
             return true;
         }
         match self.handle.mode() {
@@ -706,5 +1198,279 @@ mod tests {
         assert_eq!(out, vec![1, 2, 3]);
         assert!(reader.read_original(-101, &mut out).unwrap());
         assert_eq!(out, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn transition_handle_respects_reduce_motion_and_atomic_commit() {
+        let handle = LayerHandle::new(ActiveMode::Grid);
+        assert!(!handle.transition_active.load(Ordering::Acquire));
+
+        let spec = ModeTransition {
+            direction: TransitionDirection::GridToViewer,
+            from_rect_px: [50.0, 80.0, 200.0, 150.0],
+            grid_viewport_px: [0.0, 0.0, 1000.0, 800.0],
+            viewer_viewport_px: [0.0, 0.0, 1000.0, 800.0],
+            item_id: 42,
+            duration_secs: 0.16,
+        };
+
+        // Valid start activates transition.
+        handle.start_transition(spec);
+        assert!(handle.transition_active.load(Ordering::Acquire));
+        let snap = handle.take_prepare_snapshot();
+        assert!(snap.pending_transition.is_some());
+
+        // Cancel clears pending and flag.
+        handle.cancel_transition();
+        assert!(!handle.transition_active.load(Ordering::Acquire));
+        let snap = handle.take_prepare_snapshot();
+        assert!(snap.pending_transition.is_none());
+
+        // reduce_motion suppresses starting transitions.
+        handle.set_reduce_motion(true);
+        assert!(handle.reduce_motion());
+        handle.start_transition(spec);
+        assert!(!handle.transition_active.load(Ordering::Acquire));
+        assert!(handle.take_prepare_snapshot().pending_transition.is_none());
+
+        // Re-enabling motion allows atomic LayerFrameCommit to switch mode + start transition.
+        handle.set_reduce_motion(false);
+        let split_l = PxRect { x: 0.0, y: 0.0, w: 400.0, h: 800.0 };
+        let split_r = PxRect { x: 400.0, y: 0.0, w: 600.0, h: 800.0 };
+        handle.stage_committed_state(LayerFrameCommit {
+            mode: ActiveMode::Viewer,
+            split_rects: Some((split_l, split_r)),
+            pane_viewports: vec![PaneLayerViewport { pane_id: 7, is_viewer: true, rect: split_r }],
+            pane_grid_views: HashMap::new(),
+            pane_viewer_views: HashMap::new(),
+            transition: TransitionCommit::Start(spec),
+            magnifier: None,
+        });
+        assert_eq!(handle.mode(), ActiveMode::Viewer);
+        assert_eq!(handle.split_rects(), Some((split_l, split_r)));
+        assert_eq!(handle.pane_viewports().len(), 1);
+        assert!(handle.transition_active.load(Ordering::Acquire));
+        let snap = handle.take_prepare_snapshot();
+        assert_eq!(snap.mode, ActiveMode::Viewer);
+        assert_eq!(snap.pending_transition.unwrap().spec.item_id, 42);
+    }
+
+    #[test]
+    fn content_thumb_standin_prefers_edited_and_falls_back_to_base() {
+        let jpeg_buf = {
+            let img = DecodedImage { width: 16, height: 12, rgba: vec![200u8; 16 * 12 * 4] };
+            DecoderScratch::new().encode_jpeg(&img, 90).unwrap()
+        };
+        let edited_buf = {
+            let img = DecodedImage { width: 12, height: 16, rgba: vec![60u8; 12 * 16 * 4] };
+            DecoderScratch::new().encode_jpeg(&img, 90).unwrap()
+        };
+
+        let mut base_map = HashMap::new();
+        base_map.insert(7i64, jpeg_buf);
+        let base = Arc::new(mirume_grid::MemoryThumbnails(Arc::new(base_map)));
+        let edited = EditedThumbStore::new();
+        let standin = ContentThumbStandIn {
+            edited: edited.clone(),
+            base,
+            scratch: Mutex::new(StandInScratch {
+                reader: None,
+                decoder: DecoderScratch::new(),
+                buf: Vec::new(),
+            }),
+        };
+
+        let item = ViewerItem {
+            id: 7,
+            path: std::path::PathBuf::from("a.arw"),
+            kind: mirume_core::MediaKind::Raw,
+            orientation: Some(1),
+        };
+        let from_base = standin.load_thumb(&item).expect("base thumb decodes");
+        assert_eq!((from_base.width, from_base.height), (16, 12));
+
+        edited.insert(7, edited_buf);
+        let from_edited = standin.load_thumb(&item).expect("edited thumb overrides base");
+        assert_eq!((from_edited.width, from_edited.height), (12, 16));
+    }
+
+    #[test]
+    fn content_layer_transition_prewarms_animates_and_completes() {
+        let Ok(gpu) = GpuContext::new_headless() else { return };
+        let format = wgpu::TextureFormat::Rgba16Float;
+
+        let handle = LayerHandle::new(ActiveMode::Grid);
+        let mut grid_model = mirume_grid::GridModel::new(
+            vec![mirume_grid::Item {
+                id: 1,
+                key: 1,
+                day: 0,
+                aspect: 1.5,
+                kind: mirume_core::MediaKind::Image,
+            }],
+            mirume_grid::SortOrder::NewestFirst,
+            mirume_grid::Params { viewport_w: 320.0, viewport_h: 240.0, ..Default::default() },
+            1.0,
+        );
+        grid_model.publish();
+
+        let mut viewer_model = mirume_viewer::ViewerModel::new();
+        viewer_model.set_items(Arc::new(vec![ViewerItem {
+            id: 1,
+            path: std::path::PathBuf::from("/nonexistent_preview_uses_standin.jpg"),
+            kind: mirume_core::MediaKind::Image,
+            orientation: Some(1),
+        }]));
+        viewer_model.set_current(Some(0));
+        viewer_model.publish();
+
+        let thumbs = Arc::new(ThumbnailStore::open_in_memory().unwrap());
+        let thumb_jpeg = DecoderScratch::new()
+            .encode_jpeg(&DecodedImage { width: 32, height: 24, rgba: vec![240u8; 32 * 24 * 4] }, 90)
+            .unwrap();
+        thumbs
+            .put_batch(&[mirume_media::ThumbnailRecord {
+                file_id: 1,
+                data: thumb_jpeg,
+                width: 32,
+                height: 24,
+                source_size: 100,
+                source_modified: None,
+            }])
+            .unwrap();
+
+        let mut layer = ContentLayer::new(
+            &gpu,
+            format,
+            ContentConfig {
+                handle: handle.clone(),
+                grid_slot: grid_model.view_slot(),
+                viewer_slot: viewer_model.view_slot(),
+                fs: Arc::new(mirume_fsio::LocalFs),
+                thumbs,
+                thumbs_path: None,
+                test_pattern: None,
+            },
+        );
+
+        let vp = PxRect { x: 0.0, y: 0.0, w: 320.0, h: 240.0 };
+        // Frame 1 in Grid keeps Viewer unbuilt (preserves startup first_present_ms).
+        layer.prepare(&FrameInfo { gpu: &gpu, format, extended: true, viewport: vp, time: Duration::from_millis(0) });
+        assert!(layer.grid.is_some());
+        assert!(layer.viewer.is_none());
+
+        // Frame 2 in Grid pre-warms ViewerLayer cleanly.
+        layer.prepare(&FrameInfo { gpu: &gpu, format, extended: true, viewport: vp, time: Duration::from_millis(16) });
+        assert!(layer.viewer.is_some());
+
+        // Start GridToViewer transition: animates across 0 ms -> 80 ms, finishes at 170 ms.
+        handle.stage_committed_state(LayerFrameCommit {
+            mode: ActiveMode::Viewer,
+            split_rects: None,
+            pane_viewports: Vec::new(),
+            pane_grid_views: HashMap::new(),
+            pane_viewer_views: HashMap::new(),
+            transition: TransitionCommit::Start(ModeTransition {
+                direction: TransitionDirection::GridToViewer,
+                from_rect_px: [20.0, 20.0, 80.0, 60.0],
+                grid_viewport_px: [0.0, 0.0, 320.0, 240.0],
+                viewer_viewport_px: [0.0, 0.0, 320.0, 240.0],
+                item_id: 1,
+                duration_secs: 0.16,
+            }),
+            magnifier: None,
+        });
+        assert!(layer.animating());
+
+        layer.prepare(&FrameInfo { gpu: &gpu, format, extended: true, viewport: vp, time: Duration::from_millis(100) });
+        assert!(layer.prepared_transition.is_some());
+        assert!(layer.animating());
+
+        layer.prepare(&FrameInfo { gpu: &gpu, format, extended: true, viewport: vp, time: Duration::from_millis(180) });
+        assert!(layer.prepared_transition.is_some());
+        assert!(layer.animating());
+
+        layer.prepare(&FrameInfo { gpu: &gpu, format, extended: true, viewport: vp, time: Duration::from_millis(270) });
+        assert!(layer.prepared_transition.is_none());
+        assert!(!handle.transition_active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn handle_magnifier_and_atomic_commit_drive_content_layer() {
+        let handle = LayerHandle::new(ActiveMode::Viewer);
+        assert_eq!(handle.magnifier(), None);
+
+        let req_ks = MagnifierRequest {
+            norm_pos: [0.25, 0.25],
+            center_px: [120.0, 90.0],
+            radius_px: 32.0,
+            zoom: 4.0,
+            pixelated: false,
+        };
+        handle.set_magnifier(Some(req_ks));
+        assert_eq!(handle.magnifier(), Some(req_ks));
+
+        // Commit with magnifier: None leaves existing magnifier untouched.
+        handle.apply_commit(LayerFrameCommit {
+            mode: ActiveMode::Viewer,
+            magnifier: None,
+            ..Default::default()
+        });
+        assert_eq!(handle.magnifier(), Some(req_ks));
+
+        let req_eye = MagnifierRequest {
+            norm_pos: [0.5, 0.5],
+            center_px: [200.0, 140.0],
+            radius_px: 48.0,
+            zoom: 6.0,
+            pixelated: true,
+        };
+        handle.apply_commit(LayerFrameCommit {
+            mode: ActiveMode::Viewer,
+            magnifier: Some(Some(req_eye)),
+            ..Default::default()
+        });
+        assert_eq!(handle.magnifier(), Some(req_eye));
+
+        handle.apply_commit(LayerFrameCommit {
+            mode: ActiveMode::Viewer,
+            magnifier: Some(None),
+            ..Default::default()
+        });
+        assert_eq!(handle.magnifier(), None);
+
+        let Ok(gpu) = GpuContext::new_headless() else { return };
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let grid_model = mirume_grid::GridModel::new(
+            Vec::new(),
+            mirume_grid::SortOrder::NewestFirst,
+            mirume_grid::Params::default(),
+            1.0,
+        );
+        let mut viewer_model = mirume_viewer::ViewerModel::new();
+        viewer_model.publish();
+        let thumbs = Arc::new(ThumbnailStore::open_in_memory().unwrap());
+        let mut layer = ContentLayer::new(
+            &gpu,
+            format,
+            ContentConfig {
+                handle: handle.clone(),
+                grid_slot: grid_model.view_slot(),
+                viewer_slot: viewer_model.view_slot(),
+                fs: Arc::new(mirume_fsio::LocalFs),
+                thumbs,
+                thumbs_path: None,
+                test_pattern: None,
+            },
+        );
+        let vp = PxRect { x: 0.0, y: 0.0, w: 320.0, h: 240.0 };
+        layer.prepare(&FrameInfo { gpu: &gpu, format, extended: true, viewport: vp, time: Duration::ZERO });
+        assert!(!layer.animating());
+
+        handle.set_magnifier(Some(req_eye));
+        assert!(layer.animating());
+        layer.prepare(&FrameInfo { gpu: &gpu, format, extended: true, viewport: vp, time: Duration::from_millis(16) });
+        assert_eq!(layer.viewer.as_ref().unwrap().magnifier_override(), Some(Some(req_eye)));
+        assert!(!layer.animating());
     }
 }
