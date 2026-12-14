@@ -11,6 +11,9 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 license = "LicenseRef-Proprietary"
+authors = ["Marco Laux"]
+homepage = "https://mirume.miniml.net/"
+repository = "https://github.com/marcolaux/mirume"
 
 [workspace.dependencies]
 mirume-core = { path = "crates/core" }

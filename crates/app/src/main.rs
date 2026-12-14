@@ -1,4 +1,4 @@
-//! Mirume, the Rust rewrite: macOS-parity app shell.
+//! Mirume, the Rust rewrite: cross-platform RAW photo & video darkroom.
 //!
 //! The "direct" layout (plan, section 1): we own each window, its wgpu
 //! surface (`Rgba16Float`, extended linear sRGB) and a render thread
@@ -11,6 +11,8 @@
 //! mirume [--open <folder>]… [--library <file> | --memory] [--exec '<command>']… [--sdr] [--test-image]
 //! mirume --bench startup|idle|pacing [--seconds S] [--warmup W] [--chrome still|anim]
 //! ```
+
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod layer;
 mod look_previews;
@@ -245,6 +247,8 @@ enum UserEvent {
     ImmichStatus { window: Option<WindowId>, connected: Option<bool>, status: String, refresh: bool },
     /// Background 10s TeamSync tick finished.
     TeamSyncFinished,
+    /// Cross-platform updater state changed (check result, download progress, ready to install).
+    UpdaterChanged,
     /// Background single-root rescan finished.
     RootScanFinished {
         root_key: i64,
@@ -1069,6 +1073,8 @@ struct Win {
     filmstrip_thumbs: FilmstripThumbCache,
     /// Strictly lazy Develop preview manager (B&W styles, B&W film stocks, toning swatches, visible LUTs).
     look_previews: look_previews::LazyLookPreviewManager,
+    /// Owned egui texture handle for the embedded Mirume app icon (About & Update dialogs).
+    _app_icon_tex: Option<egui::TextureHandle>,
     /// True while the live viewer canvas is showing a non-destructive hover preview over a style/LUT card.
     hover_preview_active: bool,
     /// Content hash of the currently displayed hover preview (prevents redundant viewer set_recipe calls).
@@ -3192,6 +3198,21 @@ impl App {
                 .with_title_hidden(true)
                 .with_fullsize_content_view(true);
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some((rgba, w, h)) = decoded_app_icon()
+                && let Ok(icon) = winit::window::Icon::from_rgba(rgba.clone(), w, h)
+            {
+                attrs = attrs.with_window_icon(Some(icon));
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtWayland::with_name(attrs, updater::APP_ID, "mirume");
+            attrs = WindowAttributesExtX11::with_name(attrs, "mirume", updater::APP_ID);
+        }
         if let Some((lx, ly)) = logical_pos {
             attrs = attrs.with_position(winit::dpi::LogicalPosition::new(lx, ly));
         } else if let Some(prev) = self.focused.and_then(|id| self.windows.get(&id))
@@ -3411,9 +3432,14 @@ impl App {
         // VoiceOver: the adapter must exist before the window is shown.
         state.init_accesskit(event_loop, &window, self.proxy.clone());
         let egui = egui_wgpu::Renderer::new(&gpu.device, CHROME_FORMAT, egui_wgpu::RendererOptions::default());
+        let app_icon_tex = decoded_app_icon().map(|(rgba, w, h)| {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            ctx.load_texture("mirume-app-icon", color_img, egui::TextureOptions::LINEAR)
+        });
         let mut ui = WindowUi {
             force_viewer: self.args.test_image,
             animate_overlay: self.args.chrome_anim,
+            app_icon: app_icon_tex.as_ref().map(egui::TextureHandle::id),
             ..WindowUi::default()
         };
         self.prefs.apply_to_ui(&mut ui);
@@ -3491,6 +3517,7 @@ impl App {
             active_edit: None,
             filmstrip_thumbs: FilmstripThumbCache::default(),
             look_previews: look_previews::LazyLookPreviewManager::new(),
+            _app_icon_tex: app_icon_tex,
             hover_preview_active: false,
             last_hover_preview_hash: None,
             last_histogram_ptr: 0,
@@ -4164,6 +4191,8 @@ impl App {
                 .map(|r| PortraitSliders::read_from_recipe(r, win.ui.selected_face_idx.map(|i| i as i32)))
                 .unwrap_or_default();
 
+            let updater_state = self.updater.state();
+            win.ui.update_ui = updater_state.to_ui_state(win.ui.update_ui.dialog_open);
             let active_tab = win.workspace.active_tab();
             let frame = chrome::Frame {
                 tr: &self.tr,
@@ -4224,8 +4253,8 @@ impl App {
                 fps: win.fps,
                 cache_bytes,
                 team_status: Some(team_status),
-                updates_available: self.updater.state().available,
-                app_version: &self.updater.state().version_description,
+                updates_available: updater_state.available,
+                app_version: &updater_state.version_description,
                 settings: self.settings,
             };
 
@@ -4882,6 +4911,23 @@ impl App {
                     }
                 }
                 Action::Reveal(path) => reveal_path(&path),
+                Action::OpenUrl(url) => open_external_url(&url),
+                Action::DownloadUpdate => {
+                    self.updater.start_download();
+                    self.mark_all_dirty();
+                }
+                Action::InstallUpdate => {
+                    match self.updater.install_and_relaunch() {
+                        Ok(true) => {
+                            self.dispatch(event_loop, Some(id), catalog::APP_QUIT, Vec::new());
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            eprintln!("mirume: update install failed: {err}");
+                            self.mark_all_dirty();
+                        }
+                    }
+                }
                 Action::CopyText(text) => self.copy_text_for_window(id, &text),
                 Action::CopyMediaToClipboard => self.copy_selected_media_to_clipboard(id),
                 Action::CopyFilenameToClipboard => self.copy_selected_filenames_to_clipboard(id),
@@ -9388,7 +9434,15 @@ impl App {
                 }
                 event_loop.exit();
             }
-            catalog::APP_CHECK_UPDATES => self.updater.check_for_updates(),
+            catalog::APP_CHECK_UPDATES => {
+                if self.updater.check_for_updates(true)
+                    && let Some(t) = target
+                    && let Some(win) = self.windows.get_mut(&t)
+                {
+                    win.ui.update_ui.dialog_open = true;
+                    win.dirty = true;
+                }
+            }
             catalog::WINDOW_NEW => self.open_window(event_loop),
             catalog::WINDOW_CLOSE => {
                 if let Some(t) = target {
@@ -10143,11 +10197,49 @@ impl App {
     }
 }
 
+fn decoded_app_icon() -> Option<(Vec<u8>, u32, u32)> {
+    static ICON: std::sync::OnceLock<Option<(Vec<u8>, u32, u32)>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        const PNG: &[u8] = include_bytes!("../../../packaging/icons/mirume-128.png");
+        let img = image::load_from_memory_with_format(PNG, image::ImageFormat::Png).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        Some((img.into_raw(), w, h))
+    })
+    .clone()
+}
+
+fn open_external_url(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 fn reveal_path(path: &std::path::Path) {
     #[cfg(target_os = "macos")]
     mac::reveal(path);
-    #[cfg(not(target_os = "macos"))]
-    let _ = path;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -10353,6 +10445,9 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Presented => {}
             UserEvent::DbChanged => {
                 self.refresh_snapshot(None);
+            }
+            UserEvent::UpdaterChanged => {
+                self.mark_all_dirty();
             }
             UserEvent::ThumbnailsUpdated => {
                 self.snapshot.cache_bytes = self.thumbs.total_bytes().unwrap_or(0);
@@ -10814,7 +10909,13 @@ fn main() {
         let _ = gate.protect(root);
     }
 
-    let updater = updater::Updater::new();
+    let updater_proxy = proxy.clone();
+    let updater = updater::Updater::new(
+        prefs.auto_check_updates,
+        Arc::new(move || {
+            let _ = updater_proxy.send_event(UserEvent::UpdaterChanged);
+        }),
+    );
     let settings = prefs.to_settings(updater.state().auto_checks);
     let language = settings.language.unwrap_or_else(Language::from_system);
     #[cfg(target_os = "macos")]

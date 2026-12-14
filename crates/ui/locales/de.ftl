@@ -221,8 +221,19 @@ settings-updates = Updates
 settings-auto-check = Automatisch nach Updates suchen
 settings-check-now = Nach Updates suchen …
 settings-updates-unavailable = Automatische Updates sind in signierten Release-Builds aktiv.
+settings-updates-flatpak = Updates werden über Flatpak verwaltet (flatpak update wtf.laux.Mirume).
+settings-updates-checking = Suche nach Updates …
+settings-updates-up-to-date = Mirume ist auf dem neuesten Stand.
+settings-updates-available = Update verfügbar: Version { $version }
+settings-updates-download = Update laden
+settings-updates-download-manual = Release-Seite öffnen …
+settings-updates-downloading = Lade Version { $version } … ({ $pct } %)
+settings-updates-ready = Version { $version } ist bereit zur Installation.
+settings-updates-install = Neustarten & aktualisieren
+settings-updates-release-notes = Versionshinweise …
 about-title = Über { app-name }
-about-body = Prototyp von Meilenstein 4 der Rust-Neufassung. Gebaut mit egui und wgpu.
+about-body = Schnelle, nicht-destruktive RAW-Foto- & Video-Dunkelkammer.
+about-copyright = © Marco Laux
 about-close = Schließen
 
 ## Seitenleiste

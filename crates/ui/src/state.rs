@@ -1543,6 +1543,50 @@ impl Default for Settings {
     }
 }
 
+/// Which platform update mechanism owns this running build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateChannelUi {
+    #[default]
+    Disabled,
+    Sparkle,
+    WindowsInstaller,
+    WindowsPortable,
+    LinuxAppImage,
+    LinuxFlatpak,
+    LinuxManual,
+}
+
+/// Live progress phase for in-app updates (Windows installer, Linux AppImage, manual check).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum UpdatePhaseUi {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        release_notes_url: Option<String>,
+        can_self_install: bool,
+    },
+    Downloading {
+        version: String,
+        progress: f32,
+    },
+    ReadyToInstall {
+        version: String,
+    },
+    Error(String),
+}
+
+/// UI-facing snapshot of the platform updater, synced from `mirume-app`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateUiState {
+    pub channel: UpdateChannelUi,
+    pub phase: UpdatePhaseUi,
+    pub preflight_warning: Option<String>,
+    pub dialog_open: bool,
+}
+
 /// Per-window persistent chrome state (non-blocking UI state).
 pub struct WindowUi {
     pub sidebar: bool,
@@ -1697,6 +1741,10 @@ pub struct WindowUi {
     pub search: String,
     pub notes: String,
     pub epoch: Option<std::time::Instant>,
+    /// Embedded Mirume app icon texture for the About dialog (registered by `mirume-app`).
+    pub app_icon: Option<egui::TextureId>,
+    /// Live cross-platform updater UI snapshot synced by `mirume-app`.
+    pub update_ui: UpdateUiState,
     /// Wave-3 extended read/write snapshot state.
     pub extra: WindowSnapshotExtra,
 }
@@ -1827,6 +1875,8 @@ impl Default for WindowUi {
             search: String::new(),
             notes: String::new(),
             epoch: None,
+            app_icon: None,
+            update_ui: UpdateUiState::default(),
             extra: WindowSnapshotExtra::default(),
         }
     }
@@ -1861,6 +1911,7 @@ impl WindowUi {
             || self.easy_customize_open
             || self.focus_peaking_popover_open
             || self.new_album_with_selection_open
+            || self.update_ui.dialog_open
     }
 }
 
@@ -2248,6 +2299,12 @@ pub enum Action {
     OpenNewAlbumPrompt,
     /// Clicked a tile inside a locked multi-image full-view pane.
     ViewerMultiClick { pane_id: u64, file_key: i64, double: bool, toggle: bool },
+    /// Begin downloading an available update (Windows installer / Linux AppImage).
+    DownloadUpdate,
+    /// Apply a verified downloaded update and restart the application.
+    InstallUpdate,
+    /// Open an external HTTPS URL in the system browser (e.g. homepage / release notes).
+    OpenUrl(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]

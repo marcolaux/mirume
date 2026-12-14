@@ -1,19 +1,19 @@
 #!/bin/sh
-# Bumps Mirume's MARKETING_VERSION and CURRENT_PROJECT_VERSION in App/project.yml
-# (plus the website version label when the marketing version changes) and
-# regenerates App/Mirume.xcodeproj if xcodegen is installed.
+# Bumps Mirume's workspace version in Cargo.toml and numeric build number in
+# packaging/version.env (plus the website version label when marketing version
+# changes, and legacy App/project.yml if present).
 #
 # Usage:
 #   ./scripts/bump-version.sh <patch|minor|major|build|X.Y.Z> [--build N] [--no-website] [--dry-run]
 #   ./scripts/bump-version.sh --current
 #
 # Examples:
-#   ./scripts/bump-version.sh patch          # 0.1.0 (1) -> 0.1.1 (2)
-#   ./scripts/bump-version.sh minor          # 0.1.0 (1) -> 0.2.0 (2)
-#   ./scripts/bump-version.sh major          # 0.1.0 (1) -> 1.0.0 (2)
-#   ./scripts/bump-version.sh build          # 0.1.0 (1) -> 0.1.0 (2)
-#   ./scripts/bump-version.sh 0.2.0          # 0.1.0 (1) -> 0.2.0 (2)
-#   ./scripts/bump-version.sh 0.2.0 --build 5
+#   ./scripts/bump-version.sh patch          # 0.2.0 (10) -> 0.2.1 (11)
+#   ./scripts/bump-version.sh minor          # 0.2.0 (10) -> 0.3.0 (11)
+#   ./scripts/bump-version.sh major          # 0.2.0 (10) -> 1.0.0 (11)
+#   ./scripts/bump-version.sh build          # 0.2.0 (10) -> 0.2.0 (11)
+#   ./scripts/bump-version.sh 0.3.0          # 0.2.0 (10) -> 0.3.0 (11)
+#   ./scripts/bump-version.sh 0.3.0 --build 15
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -80,16 +80,18 @@ action, explicit_build, update_website_flag, dry_run_flag = sys.argv[1:5]
 update_website = update_website_flag == "1"
 dry_run = dry_run_flag == "1"
 
-project_yml = pathlib.Path("App/project.yml")
-text = project_yml.read_text(encoding="utf-8")
+cargo_toml = pathlib.Path("Cargo.toml")
+version_env = pathlib.Path("packaging/version.env")
+cargo_text = cargo_toml.read_text(encoding="utf-8")
+env_text = version_env.read_text(encoding="utf-8")
 
-m_ver = re.search(r'(MARKETING_VERSION:\s*")(\d+\.\d+\.\d+)(")', text)
-m_bld = re.search(r'(CURRENT_PROJECT_VERSION:\s*")(\d+)(")', text)
+m_ver = re.search(r'(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"', cargo_text)
+m_bld = re.search(r'(?m)^MIRUME_BUILD_NUMBER=(\d+)\s*$', env_text)
 if not m_ver or not m_bld:
-    sys.exit("Error: Could not find MARKETING_VERSION or CURRENT_PROJECT_VERSION in App/project.yml")
+    sys.exit("Error: Could not read version from Cargo.toml or MIRUME_BUILD_NUMBER from packaging/version.env")
 
-cur_ver = m_ver.group(2)
-cur_build = int(m_bld.group(2))
+cur_ver = m_ver.group(1)
+cur_build = int(m_bld.group(1))
 
 if action == "current":
     print(f"{cur_ver} ({cur_build})")
@@ -118,7 +120,7 @@ if explicit_build:
     if new_build <= cur_build:
         print(
             f"Warning: new build number ({new_build}) is not greater than current ({cur_build}); "
-            "Sparkle compares CURRENT_PROJECT_VERSION to detect updates.",
+            "Sparkle and desktop updaters compare build numbers for same-version updates.",
             file=sys.stderr,
         )
 else:
@@ -131,44 +133,42 @@ if new_ver == cur_ver and new_build == cur_build:
 prefix = "[dry-run] " if dry_run else ""
 print(f"{prefix}Mirume version: {cur_ver} ({cur_build}) -> {new_ver} ({new_build})")
 
-new_text = re.sub(
-    r'(MARKETING_VERSION:\s*")\d+\.\d+\.\d+(")',
+new_cargo = re.sub(
+    r'(?m)^(version\s*=\s*")\d+\.\d+\.\d+(")',
     rf'\g<1>{new_ver}\g<2>',
-    text,
+    cargo_text,
     count=1,
 )
-new_text = re.sub(
-    r'(CURRENT_PROJECT_VERSION:\s*")\d+(")',
+new_env = re.sub(
+    r'(?m)^(MIRUME_BUILD_NUMBER=)\d+(\s*)$',
     rf'\g<1>{new_build}\g<2>',
-    new_text,
+    env_text,
     count=1,
 )
 
 if not dry_run:
-    project_yml.write_text(new_text, encoding="utf-8")
-print(f"  {prefix}Updated {project_yml}")
+    cargo_toml.write_text(new_cargo, encoding="utf-8")
+    version_env.write_text(new_env, encoding="utf-8")
+print(f"  {prefix}Updated {cargo_toml}")
+print(f"  {prefix}Updated {version_env}")
 
 if update_website and new_ver != cur_ver:
     website_files = [
         pathlib.Path("website/index.html"),
         pathlib.Path("website/src/i18n.js"),
     ]
-    old_tag = f"v{cur_ver} ·"
-    new_tag = f"v{new_ver} ·"
     for path in website_files:
         if not path.exists():
             continue
         content = path.read_text(encoding="utf-8")
-        if old_tag in content:
-            updated = content.replace(old_tag, new_tag)
+        updated = re.sub(r"v\d+\.\d+\.\d+ ·", f"v{new_ver} ·", content)
+        if updated != content:
             if not dry_run:
                 path.write_text(updated, encoding="utf-8")
             print(f"  {prefix}Updated {path}")
 PY
 
-if [ "$ACTION" != "current" ] && [ "$DRY_RUN" -eq 0 ]; then
-    if command -v xcodegen >/dev/null 2>&1; then
-        (cd App && xcodegen generate --quiet)
-        echo "  Regenerated App/Mirume.xcodeproj"
-    fi
+if [ "$ACTION" != "current" ] && [ "$DRY_RUN" -eq 0 ] && command -v cargo >/dev/null 2>&1; then
+    cargo metadata --format-version 1 --offline >/dev/null 2>&1 || true
+    echo "  Synced Cargo.lock workspace version"
 fi

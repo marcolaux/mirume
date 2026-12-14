@@ -44,6 +44,14 @@ jobs:
       - name: Disable Jekyll processing
         run: touch dist/.nojekyll
 
+      - name: Carry Flatpak OSTree repository (if published)
+        working-directory: .
+        run: |
+          if git ls-remote --exit-code --heads origin flatpak-repo >/dev/null 2>&1; then
+            git fetch --depth 1 origin flatpak-repo
+            git archive origin/flatpak-repo flatpak | tar -x -C website/dist
+          fi
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 

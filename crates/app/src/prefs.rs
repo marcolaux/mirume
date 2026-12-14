@@ -70,6 +70,12 @@ pub struct UiPrefs {
     pub layer_slider_pins_added: Vec<String>,
     #[serde(default)]
     pub layer_slider_pins_removed: Vec<String>,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+}
+
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 impl Default for UiPrefs {
@@ -119,6 +125,7 @@ impl Default for UiPrefs {
             last_scroll_anchor: None,
             layer_slider_pins_added: Vec::new(),
             layer_slider_pins_removed: Vec::new(),
+            auto_check_updates: true,
         }
     }
 }
@@ -339,6 +346,7 @@ impl UiPrefs {
             last_scroll_anchor: None,
             layer_slider_pins_added: ui.layer_slider_pins_added.clone(),
             layer_slider_pins_removed: ui.layer_slider_pins_removed.clone(),
+            auto_check_updates: settings.auto_check_updates,
         }
     }
 

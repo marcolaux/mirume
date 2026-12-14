@@ -54,7 +54,11 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
 fi
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
-# Numeric CFBundleVersion strictly above Swift v0.1.4 (build 3) so Sparkle updates over Swift cleanly.
+# Read monotonic numeric CFBundleVersion from packaging/version.env (overridable via env).
+if [ -z "${MIRUME_BUILD_NUMBER:-}" ] && [ -f "$ROOT/packaging/version.env" ]; then
+  # shellcheck disable=SC1091
+  . "$ROOT/packaging/version.env"
+fi
 BUILD_NUMBER="${MIRUME_BUILD_NUMBER:-10}"
 
 if [ "$RELEASE_CHANNEL" -eq 1 ]; then
@@ -322,7 +326,9 @@ fi
 if [ -f "$ROOT/Sources/MirumeDevelop/Resources/LookMatch2Bv3.bin" ]; then
   cp -f "$ROOT/Sources/MirumeDevelop/Resources/LookMatch2Bv3.bin" "$APP/Contents/Resources/LookMatch2Bv3.bin"
 fi
-if [ -f "$ROOT/App/Mirume/Resources/AppIcon.icns" ]; then
+if [ -f "$ROOT/packaging/icons/mirume.icns" ]; then
+  cp -f "$ROOT/packaging/icons/mirume.icns" "$APP/Contents/Resources/AppIcon.icns"
+elif [ -f "$ROOT/App/Mirume/Resources/AppIcon.icns" ]; then
   cp -f "$ROOT/App/Mirume/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 elif [ -f "$ROOT/docs/icon-1024.png" ] && command -v iconutil >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
   ICONSET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mirume-icon.XXXXXX")/AppIcon.iconset
@@ -336,8 +342,14 @@ elif [ -f "$ROOT/docs/icon-1024.png" ] && command -v iconutil >/dev/null 2>&1 &&
   rm -rf "$(dirname "$ICONSET_DIR")"
 fi
 
-if [ "$RELEASE_CHANNEL" -eq 1 ] && [ -n "$SPARKLE_FW" ] && [ -d "$SPARKLE_FW" ]; then
-  ditto "$SPARKLE_FW" "$APP/Contents/Frameworks/Sparkle.framework"
+if [ "$RELEASE_CHANNEL" -eq 1 ]; then
+  if [ -z "$SPARKLE_FW" ] && [ -x "$ROOT/scripts/fetch-sparkle.sh" ]; then
+    SPARKLE_FW=$("$ROOT/scripts/fetch-sparkle.sh")
+  fi
+  if [ -n "$SPARKLE_FW" ] && [ -d "$SPARKLE_FW" ]; then
+    rm -rf "$APP/Contents/Frameworks/Sparkle.framework"
+    ditto "$SPARKLE_FW" "$APP/Contents/Frameworks/Sparkle.framework"
+  fi
 fi
 
 ICON_KEY=""
@@ -396,6 +408,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleName</key><string>Mirume</string>
   <key>CFBundleDisplayName</key><string>$DISPLAY_NAME</string>
@@ -408,6 +421,10 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>$MIN_MACOS</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSSupportsAutomaticTermination</key><true/>
+  <key>NSSupportsSuddenTermination</key><false/>
+  <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Marco Laux</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
 $ICON_KEY
 $DOC_TYPES

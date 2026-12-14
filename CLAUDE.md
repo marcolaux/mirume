@@ -1,8 +1,8 @@
 # Mirume
 
-Native macOS image/video viewer for photographers and videographers. Drag folders in, see everything sorted by capture date, fast — 10,000+ files, often on a 100 Mbit NAS.
+Native cross-platform (macOS, Windows, Linux) RAW image & LOG video viewer and darkroom for photographers and videographers. Drag folders in, see everything sorted by capture date, fast — 10,000+ files, often on a 100 Mbit NAS.
 
-**`PLAN.md` and `docs/RUST-REWRITE-PLAN.md` are the authoritative design documents.** **As of 2026-12-14, Swift development is frozen; Rust (`crates/*`) is the sole active codebase going forward** (the Swift app on `main` / `v0.1.4` is read-only historical/wire-format reference only). On this branch (`rust-rewrite`, worktree `/Users/marco/Projects/mirume-rust`), Milestones `M0–M7.5` (`M7.5a–M7.5e` production hardening, B&W preset Swift-parity verification, strictly lazy previews, GPU/VRAM/120 Hz/DB optimizations, and UI/UX polish) are built and verified across the 17-crate Rust workspace ahead of `M8` (Windows & Linux beta). Read [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md) and [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md) before editing any crate.
+**`PLAN.md` and `docs/RUST-REWRITE-PLAN.md` are the authoritative design documents.** **Rust (`crates/*`) is the sole active codebase on `main`** (the historical Swift app from `v0.1.4` is preserved read-only on the `swift-legacy` branch / `v0.1.4` tag as wire-format reference only). Read [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md), [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md), and [`docs/RELEASING.md`](docs/RELEASING.md) before editing any crate or release workflow.
 
 Target: macOS 27+ (retargeted 2026-10-11 so 27-only APIs need no availability checks), Xcode 27.0 (the machine's `/Applications/Xcode.app` since 2026-10; it was 26.6 and some comments still say so), Swift 6.3, strict concurrency. Non-sandboxed, Developer ID distribution.
 
@@ -70,7 +70,7 @@ Coordinate through module boundaries; do not edit another agent's target.
 
 ## Build & test
 
-### Rust workspace (`rust-rewrite`, `/Users/marco/Projects/mirume-rust`)
+### Rust workspace (`main`)
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -78,7 +78,9 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p mirume-app --all-targets --features turbojpeg,libraw --locked -- -D warnings
 cargo test --workspace --locked
 cargo test -p mirume-raw --features libraw --locked
-./scripts/rust/bundle-mac.sh                             # builds self-contained build/Mirume Rust Preview.app (bundles Frameworks/*.dylib)
+./scripts/build-app.sh                                   # builds signed release build/Mirume.app (embeds Sparkle 2 + dylibs + icons)
+./scripts/build-app.sh --preview                         # builds dev preview build/Mirume Rust Preview.app
+./scripts/release-mac.sh                                 # builds notarized DMG + Sparkle appcast.xml (--publish to release + dispatch Win/Linux/Flatpak CI)
 build/target/release/mirume-cli scan <path>              # NAS/local read-only measurement (numbers only)
 ```
 

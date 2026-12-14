@@ -1,0 +1,71 @@
+# Flatpak manifest TEMPLATE for Mirume.
+# `.github/workflows/flatpak-publish.yml` fills @VERSION@, @SHA256@, @SIZE@,
+# and @DATE@ from the published GitHub Release and builds it into the OSTree
+# repository served at https://mirume.miniml.net/flatpak/repo/.
+#
+# Just like Hypha, the app payload is shipped as `extra-data`: each OSTree
+# commit stores only the URL, byte length, and SHA-256 of the GitHub Release
+# tarball, so `flatpak install` and `flatpak update` download and verify the
+# tarball directly from GitHub Releases and unpack it into /app/extra via
+# `apply_extra`. That keeps the Pages/OSTree repository tiny (a few KB per
+# version) and avoids GitHub's 100 MB file-size limit.
+app-id: wtf.laux.Mirume
+runtime: org.freedesktop.Platform
+runtime-version: "24.08"
+sdk: org.freedesktop.Sdk
+command: mirume
+separate-locales: false
+finish-args:
+  - --share=ipc
+  # Immich sync and network shares
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  # GPU rendering (wgpu / Vulkan)
+  - --device=dri
+  # Video audio playback
+  - --socket=pulseaudio
+  # Photographers open folders across home, external drives, camera cards, and NAS mounts.
+  # Mirume enforces read-only source access via SourceFs/WriteGate (CLAUDE.md invariant 1).
+  - --filesystem=home
+  - --filesystem=/media
+  - --filesystem=/run/media
+  - --filesystem=/mnt
+  # Keyring (Immich API token) & Show in File Manager
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.FileManager1
+  - --talk-name=org.freedesktop.Notifications
+modules:
+  - name: mirume
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 apply_extra.sh /app/bin/apply_extra
+      - install -Dm755 mirume.sh /app/bin/mirume
+      - install -Dm644 wtf.laux.Mirume.desktop /app/share/applications/wtf.laux.Mirume.desktop
+      - install -Dm644 wtf.laux.Mirume.metainfo.xml /app/share/metainfo/wtf.laux.Mirume.metainfo.xml
+      - install -Dm644 wtf.laux.Mirume.xml /app/share/mime/packages/wtf.laux.Mirume.xml
+      - install -Dm644 icon-512.png /app/share/icons/hicolor/512x512/apps/wtf.laux.Mirume.png
+      - install -Dm644 icon-256.png /app/share/icons/hicolor/256x256/apps/wtf.laux.Mirume.png
+      - install -Dm644 icon-128.png /app/share/icons/hicolor/128x128/apps/wtf.laux.Mirume.png
+    sources:
+      - type: extra-data
+        filename: mirume.tar.gz
+        url: https://github.com/marcolaux/mirume/releases/download/v@VERSION@/Mirume-@VERSION@-linux-x86_64.tar.gz
+        sha256: "@SHA256@"
+        size: @SIZE@
+      - type: file
+        path: apply_extra.sh
+      - type: file
+        path: mirume.sh
+      - type: file
+        path: wtf.laux.Mirume.desktop
+      - type: file
+        path: wtf.laux.Mirume.metainfo.xml
+      - type: file
+        path: wtf.laux.Mirume.xml
+      - type: file
+        path: icon-512.png
+      - type: file
+        path: icon-256.png
+      - type: file
+        path: icon-128.png

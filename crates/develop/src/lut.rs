@@ -811,15 +811,28 @@ impl FilmLutRegistry {
         })
     }
 
-    /// Discovers bundled `FilmLuts` from macOS app bundle `Contents/Resources/FilmLuts`
-    /// or the repository fallback `CARGO_MANIFEST_DIR/../../App/Mirume/Resources/FilmLuts`.
+    /// Discovers bundled `FilmLuts` from:
+    /// 1. `MIRUME_RESOURCES_DIR/FilmLuts` (Flatpak / custom override)
+    /// 2. `<exe_dir>/resources/FilmLuts` & `<exe_dir>/Resources/FilmLuts` (Windows / Linux tar.gz)
+    /// 3. `<exe_dir>/../Resources/FilmLuts` (macOS `.app` bundle)
+    /// 4. `<exe_dir>/../share/mirume/FilmLuts` (Linux AppImage / FHS)
+    /// 5. Repository fallback `CARGO_MANIFEST_DIR/../../App/Mirume/Resources/FilmLuts`.
     pub fn load_bundled() -> Result<Self, LutError> {
         let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(macos_dir) = exe.parent()
-            && let Some(contents_dir) = macos_dir.parent()
+        if let Ok(res_dir) = std::env::var("MIRUME_RESOURCES_DIR")
+            && !res_dir.is_empty()
         {
-            candidates.push(contents_dir.join("Resources").join("FilmLuts"));
+            candidates.push(PathBuf::from(res_dir).join("FilmLuts"));
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            candidates.push(exe_dir.join("resources").join("FilmLuts"));
+            candidates.push(exe_dir.join("Resources").join("FilmLuts"));
+            if let Some(parent) = exe_dir.parent() {
+                candidates.push(parent.join("Resources").join("FilmLuts"));
+                candidates.push(parent.join("share").join("mirume").join("FilmLuts"));
+            }
         }
         candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../App/Mirume/Resources/FilmLuts"));
 

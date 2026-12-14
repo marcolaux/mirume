@@ -25,7 +25,9 @@ use mirume_develop::export_plan::{
 
 use crate::i18n::Language;
 use crate::icons::{self, Icon};
-use crate::state::{Action, Appearance, Frame, Output, Settings, SettingsTab, SurroundBg, WindowUi};
+use crate::state::{
+    Action, Appearance, Frame, Output, Settings, SettingsTab, SurroundBg, UpdateChannelUi, UpdatePhaseUi, WindowUi,
+};
 use crate::theme::{self, Palette, color_label_rgb, semibold};
 use crate::widgets;
 
@@ -43,6 +45,7 @@ pub fn show_all_dialogs(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>, out
     capture_one_import_sheet(ctx, st, f, out);
     export_lut_sheet(ctx, st, f, out);
     settings_sheet(ctx, st, f, out);
+    update_sheet(ctx, st, f, out);
     activity_sheet(ctx, st, f, out);
     confirm_bin_selected_dialog(ctx, st, f, out);
 }
@@ -2094,17 +2097,29 @@ fn render_settings_general_tab(
             });
             ui.end_row();
 
-            // Sparkle Auto-Updates
+            // Cross-Platform Auto-Updates (Sparkle macOS / Windows NSIS / Linux AppImage / Flatpak)
             ui.label(f.tr.t("settings-updates"));
             ui.vertical(|ui| {
                 ui.label(RichText::new(f.app_version).color(p.secondary));
-                ui.checkbox(&mut s.auto_check_updates, f.tr.t("settings-auto-check"));
-                if f.updates_available {
-                    if ui.button(f.tr.t("settings-check-now")).clicked() {
-                        out.actions.push(Action::Command(catalog::APP_CHECK_UPDATES, Vec::new()));
+                match st.update_ui.channel {
+                    UpdateChannelUi::LinuxFlatpak => {
+                        ui.label(RichText::new(f.tr.t("settings-updates-flatpak")).size(11.0).color(p.secondary));
                     }
-                } else {
-                    ui.label(RichText::new(f.tr.t("settings-updates-unavailable")).size(11.0).color(p.tertiary));
+                    _ => {
+                        if f.updates_available {
+                            ui.checkbox(&mut s.auto_check_updates, f.tr.t("settings-auto-check"));
+                        }
+                        if let Some(warn) = &st.update_ui.preflight_warning {
+                            ui.label(RichText::new(warn).size(11.0).color(p.warning));
+                        }
+                        if f.updates_available {
+                            render_update_controls(ui, p, st, f, out);
+                        } else {
+                            ui.label(
+                                RichText::new(f.tr.t("settings-updates-unavailable")).size(11.0).color(p.tertiary),
+                            );
+                        }
+                    }
                 }
             });
             ui.end_row();
@@ -2118,6 +2133,141 @@ fn render_settings_general_tab(
             .size(10.5)
             .color(p.tertiary),
     );
+}
+
+fn render_update_controls(ui: &mut Ui, p: &Palette, st: &WindowUi, f: &Frame<'_>, out: &mut Output) {
+    match &st.update_ui.phase {
+        UpdatePhaseUi::Idle => {
+            if ui.button(f.tr.t("settings-check-now")).clicked() {
+                out.actions.push(Action::Command(catalog::APP_CHECK_UPDATES, Vec::new()));
+            }
+        }
+        UpdatePhaseUi::Checking => {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(13.0).color(p.secondary));
+                ui.label(RichText::new(f.tr.t("settings-updates-checking")).size(11.5).color(p.secondary));
+            });
+        }
+        UpdatePhaseUi::UpToDate => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(f.tr.t("settings-updates-up-to-date")).size(11.5).color(p.success));
+                if ui.small_button(f.tr.t("settings-check-now")).clicked() {
+                    out.actions.push(Action::Command(catalog::APP_CHECK_UPDATES, Vec::new()));
+                }
+            });
+        }
+        UpdatePhaseUi::Available { version, release_notes_url, can_self_install } => {
+            let msg = f.tr.t_args(
+                "settings-updates-available",
+                &[("version", fluent_bundle::FluentValue::from(version.as_str()))],
+            );
+            ui.label(RichText::new(msg).size(11.5).font(FontId::new(11.5, semibold())).color(p.accent));
+            ui.horizontal(|ui| {
+                if *can_self_install {
+                    let btn = egui::Button::new(
+                        RichText::new(f.tr.t("settings-updates-download"))
+                            .font(FontId::new(11.5, semibold()))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent);
+                    if ui.add(btn).clicked() {
+                        out.actions.push(Action::DownloadUpdate);
+                    }
+                } else if let Some(url) = release_notes_url
+                    && ui.button(f.tr.t("settings-updates-download-manual")).clicked()
+                {
+                    out.actions.push(Action::OpenUrl(url.clone()));
+                }
+                if let Some(url) = release_notes_url
+                    && ui.button(f.tr.t("settings-updates-release-notes")).clicked()
+                {
+                    out.actions.push(Action::OpenUrl(url.clone()));
+                }
+            });
+        }
+        UpdatePhaseUi::Downloading { version, progress } => {
+            let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+            let msg = f.tr.t_args(
+                "settings-updates-downloading",
+                &[
+                    ("version", fluent_bundle::FluentValue::from(version.as_str())),
+                    ("pct", fluent_bundle::FluentValue::from(pct)),
+                ],
+            );
+            ui.label(RichText::new(msg).size(11.5).color(p.secondary));
+            ui.add(egui::ProgressBar::new(progress.clamp(0.0, 1.0)).desired_width(240.0));
+        }
+        UpdatePhaseUi::ReadyToInstall { version } => {
+            let msg = f.tr.t_args(
+                "settings-updates-ready",
+                &[("version", fluent_bundle::FluentValue::from(version.as_str()))],
+            );
+            ui.label(RichText::new(msg).size(11.5).font(FontId::new(11.5, semibold())).color(p.success));
+            let btn = egui::Button::new(
+                RichText::new(f.tr.t("settings-updates-install"))
+                    .font(FontId::new(11.5, semibold()))
+                    .color(Color32::WHITE),
+            )
+            .fill(p.accent);
+            if ui.add(btn).clicked() {
+                out.actions.push(Action::InstallUpdate);
+            }
+        }
+        UpdatePhaseUi::Error(err) => {
+            ui.label(RichText::new(err).size(11.0).color(p.danger));
+            if ui.small_button(f.tr.t("settings-check-now")).clicked() {
+                out.actions.push(Action::Command(catalog::APP_CHECK_UPDATES, Vec::new()));
+            }
+        }
+    }
+}
+
+/// Modal update sheet shown on Windows / Linux when checking for or installing an update.
+pub fn update_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    if !st.update_ui.dialog_open {
+        return;
+    }
+    let p = f.palette;
+    let mut open = st.update_ui.dialog_open;
+    let mut close = consume_escape(ctx);
+    egui::Window::new(f.tr.t("settings-updates"))
+        .id(egui::Id::unique("mirume-update-sheet"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, -32.0])
+        .fixed_size([380.0, 0.0])
+        .show(ctx, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    if let Some(icon_tex) = st.app_icon {
+                        ui.add(egui::Image::new((icon_tex, Vec2::splat(40.0))).corner_radius(CornerRadius::same(9)));
+                        ui.add_space(6.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(f.tr.t("app-name")).font(FontId::new(15.0, semibold())));
+                        ui.label(RichText::new(f.app_version).size(11.5).color(p.secondary));
+                    });
+                });
+                ui.add_space(10.0);
+                if st.update_ui.channel == UpdateChannelUi::LinuxFlatpak {
+                    ui.label(RichText::new(f.tr.t("settings-updates-flatpak")).size(12.0).color(p.secondary));
+                } else {
+                    if let Some(warn) = &st.update_ui.preflight_warning {
+                        ui.label(RichText::new(warn).size(11.5).color(p.warning));
+                        ui.add_space(4.0);
+                    }
+                    render_update_controls(ui, p, st, f, out);
+                }
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(f.tr.t("about-close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+    st.update_ui.dialog_open = open && !close;
 }
 
 fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {

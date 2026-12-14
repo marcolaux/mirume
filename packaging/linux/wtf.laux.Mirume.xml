@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-mirume-project">
+    <comment>Mirume Project</comment>
+    <comment xml:lang="de">Mirume-Projekt</comment>
+    <sub-class-of type="application/vnd.sqlite3"/>
+    <glob pattern="*.mirume"/>
+  </mime-type>
+  <mime-type type="application/x-mirume-style">
+    <comment>Mirume Style</comment>
+    <comment xml:lang="de">Mirume-Stil</comment>
+    <sub-class-of type="application/json"/>
+    <glob pattern="*.mirumestyle"/>
+  </mime-type>
+</mime-info>

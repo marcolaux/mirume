@@ -1,0 +1,284 @@
+name: Release (Windows & Linux)
+
+# Build the desktop platforms CI can build for a `v*` tag — Windows x64
+# (NSIS installer + portable ZIP) and Linux x86_64 (AppImage + tar.gz) —
+# verify them, and stage them on a DRAFT release `ci-v<version>`.
+#
+# Modeled directly on Hypha's release workflow:
+# - THERE IS NO macOS LEG here by design: macOS is built, Developer-ID-signed,
+#   notarized, stapled, and Sparkle-EdDSA-signed locally on Mac via
+#   `./scripts/release-mac.sh` (where the Developer ID cert & Sparkle key live).
+# - Staging uses a draft GitHub Release (`ci-v<version>`) instead of Actions
+#   artifacts, avoiding storage quota burn and keeping `releases/latest` atomic.
+# - When dispatched with `publish=true` (as `./scripts/release-mac.sh --publish`
+#   does after macOS `v<version>` is live), the `publish` job verifies all
+#   SHA-256 checksums, attaches Windows + Linux installers and update feeds
+#   (`latest-windows.json`, `latest-linux.json`, `SHA256SUMS.txt`) into the
+#   published `v<version>` release, deletes the `ci-v<version>` staging draft,
+#   and optionally dispatches `flatpak-publish.yml`.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (vX.Y.Z). Defaults to the ref the run was started on."
+        required: false
+        type: string
+      publish:
+        description: "Attach the verified Windows/Linux assets into the already-published v<version> release."
+        required: false
+        type: boolean
+        default: false
+      flatpak:
+        description: "After publishing, dispatch flatpak-publish.yml to update the Flatpak OSTree repo."
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RELEASE_REF: ${{ inputs.tag || github.ref }}
+
+jobs:
+  verify:
+    name: Verify (tag ↔ Cargo.toml, read-only & unit tests)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build_number: ${{ steps.version.outputs.build_number }}
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Tag matches Cargo.toml and packaging/version.env
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          REF="${RELEASE_REF}"
+          TAG="${REF#refs/tags/}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$TAG' is not a vX.Y.Z tag — pass a release tag in the 'tag' input"
+            exit 1
+          fi
+          VER="${TAG#v}"
+          CARGO_VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$CARGO_VER" != "$VER" ]; then
+            echo "::error::Cargo.toml is at $CARGO_VER, but tag says $VER"
+            exit 1
+          fi
+          # shellcheck disable=SC1091
+          source packaging/version.env
+          if [[ ! "${MIRUME_BUILD_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error::packaging/version.env missing numeric MIRUME_BUILD_NUMBER"
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "build_number=$MIRUME_BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Releasing Mirume $VER (build $MIRUME_BUILD_NUMBER) from $(git rev-parse --short HEAD)"
+
+      - name: Linux build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libdbus-1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> build/target'
+
+      # Runs the workspace test suite including crates/cli/tests/read_only.rs (CLAUDE.md invariant 1).
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  stage:
+    name: Create staging draft
+    needs: [verify]
+    runs-on: ubuntu-latest
+    env:
+      STAGING_TAG: ci-v${{ needs.verify.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Replace staging draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$STAGING_TAG" --repo "${{ github.repository }}" --json isDraft --jq .isDraft > draft.txt 2>/dev/null; then
+            if [ "$(cat draft.txt)" != "true" ]; then
+              echo "::error::$STAGING_TAG exists and is PUBLISHED — refusing to touch it"
+              exit 1
+            fi
+            gh release delete "$STAGING_TAG" --repo "${{ github.repository }}" --yes
+          fi
+          gh release create "$STAGING_TAG" --repo "${{ github.repository }}" --draft --target main \
+            --title "CI staging for ${{ needs.verify.outputs.tag }} — not a release" \
+            --notes "Windows/Linux build of ${{ needs.verify.outputs.sha }} from ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}."
+
+  package-windows:
+    name: Package windows-x64
+    needs: [verify, stage]
+    runs-on: windows-latest
+    env:
+      STAGING_TAG: ci-v${{ needs.verify.outputs.version }}
+      MIRUME_BUILD_NUMBER: ${{ needs.verify.outputs.build_number }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> build/target'
+
+      - name: Build release binaries (mirume + mirume-raw-worker)
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p mirume-app
+          cargo build --release --locked -p mirume-raw --bin mirume-raw-worker
+
+      - name: Package NSIS installer, portable ZIP & latest-windows.json
+        shell: pwsh
+        run: |
+          & .\scripts\ci\package-windows.ps1 `
+            -Version "${{ needs.verify.outputs.version }}" `
+            -BuildNumber "${{ needs.verify.outputs.build_number }}" `
+            -Tag "${{ needs.verify.outputs.tag }}" `
+            -Repo "${{ github.repository }}"
+
+      - name: Upload windows-x64 to staging draft
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -File build\stage-windows | ForEach-Object { $_.FullName }
+          gh release upload "$env:STAGING_TAG" @files --clobber --repo "${{ github.repository }}"
+
+  package-linux:
+    name: Package linux-x86_64
+    needs: [verify, stage]
+    runs-on: ubuntu-latest
+    env:
+      STAGING_TAG: ci-v${{ needs.verify.outputs.version }}
+      MIRUME_BUILD_NUMBER: ${{ needs.verify.outputs.build_number }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Install Linux build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libdbus-1-dev libturbojpeg0-dev libraw-dev \
+            patchelf desktop-file-utils file zsync
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> build/target'
+
+      - name: Build release binaries (mirume + mirume-raw-worker)
+        run: |
+          APP_FEATURES=""
+          RAW_FEATURES=""
+          if pkg-config --exists libturbojpeg; then
+            APP_FEATURES="turbojpeg"
+          fi
+          if pkg-config --exists libraw_r; then
+            RAW_FEATURES="--features libraw"
+            APP_FEATURES="${APP_FEATURES:+$APP_FEATURES,}libraw"
+          fi
+          if [ -n "$APP_FEATURES" ]; then
+            cargo build --release --locked -p mirume-app --features "$APP_FEATURES"
+          else
+            cargo build --release --locked -p mirume-app
+          fi
+          cargo build --release --locked -p mirume-raw --bin mirume-raw-worker $RAW_FEATURES
+
+      - name: Package tar.gz, AppImage & latest-linux.json
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          ./scripts/ci/package-linux.sh \
+            "${{ needs.verify.outputs.version }}" \
+            "${{ needs.verify.outputs.build_number }}" \
+            "${{ needs.verify.outputs.tag }}" \
+            "build/stage-linux"
+
+      - name: Upload linux-x86_64 to staging draft
+        run: |
+          gh release upload "$STAGING_TAG" build/stage-linux/* --clobber --repo "${{ github.repository }}"
+
+  publish:
+    name: Publish Windows & Linux into ${{ needs.verify.outputs.tag }}
+    needs: [verify, package-windows, package-linux]
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+      STAGING_TAG: ci-v${{ needs.verify.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout tooling
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Verify target release is published and validate staged assets
+        run: |
+          set -euo pipefail
+          IS_DRAFT=$(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft --jq .isDraft)
+          if [ "$IS_DRAFT" != "false" ]; then
+            echo "::error::Release $TAG is not published yet (publish macOS first via ./scripts/release-mac.sh --publish)"
+            exit 1
+          fi
+          rm -rf publish-stage && mkdir publish-stage
+          gh release download "$STAGING_TAG" --dir publish-stage --repo "${{ github.repository }}"
+          python3 scripts/ci/make-update-manifest.py verify --dir publish-stage --manifest latest-windows.json
+          python3 scripts/ci/make-update-manifest.py verify --dir publish-stage --manifest latest-linux.json
+
+          # Build combined SHA256SUMS.txt (including macOS DMG checksum if present on the release).
+          : > publish-stage/SHA256SUMS.txt
+          if gh release download "$TAG" --pattern "Mirume-arm64.dmg.sha256" --dir publish-stage --repo "${{ github.repository }}" 2>/dev/null; then
+            cat publish-stage/Mirume-arm64.dmg.sha256 >> publish-stage/SHA256SUMS.txt
+          fi
+          cat publish-stage/SHA256SUMS-windows.txt publish-stage/SHA256SUMS-linux.txt >> publish-stage/SHA256SUMS.txt
+          cat publish-stage/SHA256SUMS.txt
+
+      - name: Upload binaries first, then update feeds
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          BINARIES=(publish-stage/*.exe publish-stage/*.zip publish-stage/*.AppImage publish-stage/*.AppImage.zsync publish-stage/*.tar.gz)
+          gh release upload "$TAG" "${BINARIES[@]}" --clobber --repo "${{ github.repository }}"
+          gh release upload "$TAG" \
+            publish-stage/latest-windows.json \
+            publish-stage/latest-linux.json \
+            publish-stage/SHA256SUMS.txt \
+            --clobber --repo "${{ github.repository }}"
+          gh release delete "$STAGING_TAG" --repo "${{ github.repository }}" --yes
+
+      - name: Dispatch Flatpak publish
+        if: ${{ inputs.flatpak }}
+        run: |
+          gh workflow run flatpak-publish.yml --repo "${{ github.repository }}" --ref main -f tag="$TAG"

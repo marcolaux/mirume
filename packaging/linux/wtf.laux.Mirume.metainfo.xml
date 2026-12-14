@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Filled by CI (release.yml / flatpak-publish.yml): @VERSION@ and @DATE@ name the release. -->
+<component type="desktop-application">
+  <id>wtf.laux.Mirume</id>
+  <name>Mirume</name>
+  <summary>Fast, non-destructive RAW &amp; video darkroom</summary>
+  <summary xml:lang="de">Schnelle, nicht-destruktive RAW- &amp; Video-Dunkelkammer</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <developer id="wtf.laux">
+    <name>Marco Laux</name>
+  </developer>
+  <description>
+    <p>Mirume is a fast, non-destructive RAW photo and LOG video viewer and darkroom for photographers and videographers. Open any folder on local disks or a NAS without catalog lock-in, cull large libraries quickly, grade with real film stocks and 3D LUTs, and view LOG video naturally — your source files are never overwritten.</p>
+  </description>
+  <description xml:lang="de">
+    <p>Mirume ist ein schneller, nicht-destruktiver RAW-Foto- und LOG-Video-Viewer mit Dunkelkammer für Fotografen und Videografen. Öffne beliebige Ordner auf lokalen Laufwerken oder einem NAS ohne Katalog-Zwang, sichte große Bestände flüssig, entwickle mit echten Filmprofilen und 3D-LUTs und betrachte LOG-Videos natürlich – deine Originaldateien werden niemals überschrieben.</p>
+  </description>
+  <launchable type="desktop-id">wtf.laux.Mirume.desktop</launchable>
+  <provides>
+    <binary>mirume</binary>
+  </provides>
+  <categories>
+    <category>Graphics</category>
+    <category>Photography</category>
+    <category>Viewer</category>
+  </categories>
+  <url type="homepage">https://mirume.miniml.net/</url>
+  <url type="bugtracker">https://github.com/marcolaux/mirume/issues</url>
+  <url type="vcs-browser">https://github.com/marcolaux/mirume</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@">
+      <url type="details">https://github.com/marcolaux/mirume/releases/tag/v@VERSION@</url>
+    </release>
+  </releases>
+</component>

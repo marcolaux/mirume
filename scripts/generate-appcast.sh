@@ -50,9 +50,13 @@ if [ ! -f "$DMG_PATH" ]; then
     exit 1
 fi
 
-# Locate Sparkle's sign_update CLI bundled with the resolved Swift package.
+# Locate Sparkle's sign_update CLI (vendored via fetch-sparkle.sh first, then legacy paths).
+if [ ! -x "build/vendor/sparkle/bin/sign_update" ] && [ -x "./scripts/fetch-sparkle.sh" ]; then
+    ./scripts/fetch-sparkle.sh >/dev/null
+fi
 SIGN_UPDATE=""
 for candidate in \
+    "build/vendor/sparkle/bin/sign_update" \
     "build/DerivedData/Release/SourcePackages/artifacts/sparkle/Sparkle/bin/sign_update" \
     "build/DerivedData/Debug/SourcePackages/artifacts/sparkle/Sparkle/bin/sign_update" \
     "$(command -v sign_update 2>/dev/null || true)"; do
@@ -63,7 +67,7 @@ for candidate in \
 done
 
 if [ -z "$SIGN_UPDATE" ]; then
-    echo "Could not find Sparkle's sign_update tool. Run ./scripts/build-app.sh first." >&2
+    echo "Could not find Sparkle's sign_update tool. Run ./scripts/fetch-sparkle.sh first." >&2
     exit 1
 fi
 

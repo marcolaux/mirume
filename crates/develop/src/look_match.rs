@@ -1353,17 +1353,31 @@ pub struct LookMatchModel {
 
 impl LookMatchModel {
     /// Locates and loads `LookMatch2Bv3.bin` from `MIRUME_LOOKMATCH_MODEL`,
-    /// macOS bundle `Contents/Resources/LookMatch2Bv3.bin`, or the worktree's
+    /// `MIRUME_RESOURCES_DIR/LookMatch2Bv3.bin`, sibling `resources/` (Windows /
+    /// Linux tar.gz / Flatpak), macOS bundle `Contents/Resources/`, Linux
+    /// AppImage `../share/mirume/`, or the worktree's
     /// `Sources/MirumeDevelop/Resources/LookMatch2Bv3.bin`.
     pub fn load_default() -> Result<Self, LookMatchError> {
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(env_path) = std::env::var("MIRUME_LOOKMATCH_MODEL") {
+        if let Ok(env_path) = std::env::var("MIRUME_LOOKMATCH_MODEL")
+            && !env_path.is_empty()
+        {
             candidates.push(PathBuf::from(env_path));
+        }
+        if let Ok(res_dir) = std::env::var("MIRUME_RESOURCES_DIR")
+            && !res_dir.is_empty()
+        {
+            candidates.push(PathBuf::from(res_dir).join("LookMatch2Bv3.bin"));
         }
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
-            candidates.push(dir.join("../Resources/LookMatch2Bv3.bin"));
+            candidates.push(dir.join("resources").join("LookMatch2Bv3.bin"));
+            candidates.push(dir.join("Resources").join("LookMatch2Bv3.bin"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("Resources").join("LookMatch2Bv3.bin"));
+                candidates.push(parent.join("share").join("mirume").join("LookMatch2Bv3.bin"));
+            }
         }
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         candidates.push(manifest.join("../../Sources/MirumeDevelop/Resources/LookMatch2Bv3.bin"));

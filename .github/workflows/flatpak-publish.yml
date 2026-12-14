@@ -1,0 +1,193 @@
+name: Flatpak
+
+# Publish a PUBLISHED release into the Flatpak OSTree repository served at
+# https://mirume.miniml.net/flatpak/repo/ (modeled on Hypha's flatpak-publish.yml).
+#
+# The OSTree repo lives on the orphan `flatpak-repo` branch of this repository,
+# and `.github/workflows/pages.yml` carries `flatpak/` alongside `website/dist`
+# whenever GitHub Pages deploys. Each version uses `extra-data` pointing to the
+# GitHub Release tarball (`Mirume-<version>-linux-x86_64.tar.gz`) with its exact
+# byte size and SHA-256 checksum, so the OSTree repo stays tiny (a few KB per
+# release) and `flatpak install` / `flatpak update` pull binaries directly from
+# GitHub Releases.
+#
+# Required secret:
+#   FLATPAK_GPG_PRIVATE_KEY — ASCII-armored GPG private key (no passphrase).
+#   One-time setup documented in docs/RELEASING.md.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "A PUBLISHED release tag (vX.Y.Z)."
+        required: true
+        type: string
+
+concurrency:
+  group: flatpak-repo
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  APP_ID: wtf.laux.Mirume
+  PAGES_URL: https://mirume.miniml.net
+
+jobs:
+  publish:
+    name: Build & sign Flatpak repository
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions@sha256:66eb59fd5d923833e8e4142f60e542156aad4b8b1d5db38149d814c659e274bc # freedesktop-24.08
+      options: --privileged
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Fill Flatpak manifest from published release
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must be vX.Y.Z, got '$TAG'"; exit 1
+          fi
+          VERSION="${TAG#v}"
+          TAR_NAME="Mirume-${VERSION}-linux-x86_64.tar.gz"
+          BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          curl -fsSL -o "$RUNNER_TEMP/mirume.tar.gz" "$BASE/$TAR_NAME"
+          SHA=$(sha256sum "$RUNNER_TEMP/mirume.tar.gz" | cut -d' ' -f1)
+          SIZE=$(stat -c %s "$RUNNER_TEMP/mirume.tar.gz")
+
+          # Verify against the published release's SHA256SUMS.txt.
+          LISTED=$(curl -fsSL "$BASE/SHA256SUMS.txt" | awk -v f="$TAR_NAME" '$2 == f { print $1 }')
+          if [ "$LISTED" != "$SHA" ]; then
+            echo "::error::$TAR_NAME is $SHA, SHA256SUMS.txt says '$LISTED'"; exit 1
+          fi
+
+          # Verify tarball contains the binaries (here-string avoids EPIPE under pipefail).
+          LIST=$(tar -tzf "$RUNNER_TEMP/mirume.tar.gz")
+          grep -qx "Mirume-${VERSION}-linux-x86_64/mirume" <<< "$LIST"
+          grep -qx "Mirume-${VERSION}-linux-x86_64/mirume-raw-worker" <<< "$LIST"
+
+          rm -rf build-src && mkdir -p build-src
+          cp -f packaging/linux/flatpak/wtf.laux.Mirume.yml build-src/
+          cp -f packaging/linux/flatpak/apply_extra.sh build-src/
+          cp -f packaging/linux/flatpak/mirume.sh build-src/
+          cp -f packaging/linux/wtf.laux.Mirume.desktop build-src/
+          cp -f packaging/linux/wtf.laux.Mirume.metainfo.xml build-src/
+          cp -f packaging/linux/wtf.laux.Mirume.xml build-src/
+          cp -f packaging/icons/mirume-512.png build-src/icon-512.png
+          cp -f packaging/icons/mirume-256.png build-src/icon-256.png
+          cp -f packaging/icons/mirume-128.png build-src/icon-128.png
+
+          sed -i "s/@VERSION@/$VERSION/g; s/@SHA256@/$SHA/g; s/@SIZE@/$SIZE/g; s/@DATE@/$(date -u +%F)/g" \
+            "build-src/$APP_ID.yml" "build-src/$APP_ID.metainfo.xml"
+          if grep -n '@[A-Z0-9]*@' "build-src/$APP_ID.yml" "build-src/$APP_ID.metainfo.xml"; then
+            echo "::error::a placeholder survived"; exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "$TAG: $SIZE bytes, sha256 $SHA"
+
+      - name: Import Flatpak GPG signing key
+        shell: bash
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FLATPAK_GPG_PRIVATE_KEY" ]; then
+            echo "::error::FLATPAK_GPG_PRIVATE_KEY secret is not set — see docs/RELEASING.md"
+            exit 1
+          fi
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          printf '%s\n' "$FLATPAK_GPG_PRIVATE_KEY" | gpg --batch --import
+          KEYID=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "KEYID=$KEYID" >> "$GITHUB_ENV"
+
+      - name: Clone or initialize flatpak-repo branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          rm -rf flatpak-out
+          if git ls-remote --exit-code --heads "$REPO_URL" flatpak-repo >/dev/null 2>&1; then
+            git clone --depth 1 --branch flatpak-repo "$REPO_URL" flatpak-out
+          else
+            mkdir -p flatpak-out
+            git -C flatpak-out init
+            git -C flatpak-out remote add origin "$REPO_URL"
+          fi
+          mkdir -p flatpak-out/flatpak
+          if [ -f flatpak-out/flatpak/repo/config ]; then
+            mkdir -p flatpak-out/flatpak/repo/{tmp,state,extensions,objects,refs/heads,refs/remotes,refs/mirrors}
+          fi
+
+      - name: Build and sign into OSTree repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --force-clean \
+            --default-branch=stable --gpg-sign="$KEYID" --gpg-homedir="$GNUPGHOME" \
+            --repo=flatpak-out/flatpak/repo build "build-src/$APP_ID.yml"
+          flatpak build-update-repo --gpg-sign="$KEYID" --gpg-homedir="$GNUPGHOME" \
+            --title=Mirume --default-branch=stable --prune --prune-depth=2 flatpak-out/flatpak/repo
+          rm -rf flatpak-out/flatpak/repo/tmp/* flatpak-out/flatpak/repo/.lock
+          BIG=$(find flatpak-out/flatpak -type f -size +90M)
+          if [ -n "$BIG" ]; then echo "::error::over 90 MB: $BIG"; exit 1; fi
+          flatpak repo flatpak-out/flatpak/repo
+
+      - name: Write .flatpakref and .flatpakrepo install files
+        shell: bash
+        run: |
+          set -euo pipefail
+          GPGKEY=$(gpg --export "$KEYID" | base64 -w0)
+          cat > flatpak-out/flatpak/mirume.flatpakref <<EOF
+          [Flatpak Ref]
+          Name=$APP_ID
+          Branch=stable
+          Title=Mirume
+          Url=$PAGES_URL/flatpak/repo/
+          RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo
+          Homepage=$PAGES_URL/
+          IsRuntime=false
+          GPGKey=$GPGKEY
+          EOF
+          cat > flatpak-out/flatpak/mirume.flatpakrepo <<EOF
+          [Flatpak Repo]
+          Title=Mirume
+          Url=$PAGES_URL/flatpak/repo/
+          Homepage=$PAGES_URL/
+          GPGKey=$GPGKEY
+          EOF
+          sed -i 's/^[[:space:]]*//' flatpak-out/flatpak/mirume.flatpakref flatpak-out/flatpak/mirume.flatpakrepo
+
+      - name: Push flatpak-repo branch and trigger GitHub Pages deploy
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd flatpak-out
+          git config user.name "Mirume Release"
+          git config user.email "release@users.noreply.github.com"
+          git checkout -q --orphan publish
+          git add -A
+          git commit -q -m "flatpak: $TAG"
+          git push -q --force origin publish:flatpak-repo
+          echo "Published $TAG to flatpak-repo; triggering GitHub Pages deploy..."
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/pages.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "Pages deploy triggered → $PAGES_URL/flatpak/repo/"

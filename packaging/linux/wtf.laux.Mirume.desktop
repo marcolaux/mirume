@@ -1,0 +1,15 @@
+[Desktop Entry]
+Name=Mirume
+GenericName=RAW & Video Darkroom
+GenericName[de]=RAW- & Video-Dunkelkammer
+Comment=Fast, non-destructive RAW photo & video viewer and darkroom
+Comment[de]=Schneller, nicht-destruktiver RAW-Foto- & Video-Viewer und Dunkelkammer
+Exec=mirume %U
+Icon=wtf.laux.Mirume
+Terminal=false
+Type=Application
+Categories=Graphics;Photography;Viewer;
+Keywords=RAW;Photo;Video;Darkroom;LUT;Film;EXIF;Immich;
+MimeType=application/x-mirume-project;application/x-mirume-style;inode/directory;image/jpeg;image/png;image/tiff;image/webp;image/heif;image/x-adobe-dng;image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-sony-arw;image/x-fuji-raf;image/x-panasonic-rw2;image/x-olympus-orf;video/mp4;video/quicktime;
+StartupWMClass=wtf.laux.Mirume
+StartupNotify=true

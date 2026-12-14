@@ -4,9 +4,10 @@ name: Rust
 
 on:
   push:
-    branches: [rust-rewrite]
+    branches: [main]
     paths:
       - 'crates/**'
+      - 'packaging/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
@@ -14,6 +15,7 @@ on:
   pull_request:
     paths:
       - 'crates/**'
+      - 'packaging/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'

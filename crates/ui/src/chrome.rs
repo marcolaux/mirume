@@ -372,7 +372,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     viewer_ui::paste_edits_sheet(ui.ctx(), st, &f, &mut out);
     dialogs::show_all_dialogs(ui, st, &f, &mut out);
     shortcuts_window(ui.ctx(), st, &f);
-    about_window(ui.ctx(), st, &f);
+    about_window(ui.ctx(), st, &f, &mut out);
 
     // Fallback `⌘1`–`⌘9` tab switching (`⌘9` = last tab) for empty Grid tabs / empty states
     // where neither `grid_ui` nor `viewer_ui` consumed the key.
@@ -1160,7 +1160,7 @@ fn paint_keycap(ui: &mut Ui, p: &Palette, text: &str) {
 
 // ---- About window ----------------------------------------------------------------
 
-fn about_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
+fn about_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     if !st.about_open {
         return;
     }
@@ -1172,19 +1172,45 @@ fn about_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
         .resizable(false)
         .title_bar(false)
         .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
-        .fixed_size([300.0, 0.0])
+        .fixed_size([320.0, 0.0])
         .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(10.0);
-                ui.label(RichText::new(f.tr.t("app-name")).font(FontId::new(22.0, semibold())));
-                ui.label(RichText::new(f.app_version).color(f.palette.secondary));
-                ui.add_space(8.0);
-                ui.label(f.tr.t("about-body"));
-                ui.add_space(10.0);
-                if ui.button(f.tr.t("about-close")).clicked() {
-                    close = true;
+                ui.add_space(12.0);
+                if let Some(icon_tex) = st.app_icon {
+                    ui.add(egui::Image::new((icon_tex, Vec2::splat(64.0))).corner_radius(CornerRadius::same(14)));
+                    ui.add_space(8.0);
                 }
-                ui.add_space(4.0);
+                ui.label(RichText::new(f.tr.t("app-name")).font(FontId::new(20.0, semibold())));
+                ui.label(RichText::new(f.app_version).size(12.0).color(f.palette.secondary));
+                ui.add_space(8.0);
+                ui.label(RichText::new(f.tr.t("about-body")).size(12.0));
+                ui.add_space(6.0);
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("mirume.miniml.net").size(11.5).color(f.palette.accent))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    out.actions.push(Action::OpenUrl("https://mirume.miniml.net/".to_owned()));
+                }
+                ui.label(RichText::new(f.tr.t("about-copyright")).size(10.5).color(f.palette.tertiary));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let show_check = f.updates_available
+                        && !matches!(st.update_ui.channel, UpdateChannelUi::LinuxFlatpak);
+                    let total_w = if show_check { 200.0 } else { 88.0 };
+                    let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
+                    ui.add_space(pad);
+                    if show_check && ui.button(f.tr.t("settings-check-now")).clicked() {
+                        close = true;
+                        out.actions.push(Action::Command(catalog::APP_CHECK_UPDATES, Vec::new()));
+                    }
+                    if ui.button(f.tr.t("about-close")).clicked() {
+                        close = true;
+                    }
+                });
+                ui.add_space(6.0);
             });
         });
     st.about_open = open && !close;

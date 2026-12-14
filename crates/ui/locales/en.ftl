@@ -221,8 +221,19 @@ settings-updates = Updates
 settings-auto-check = Check for updates automatically
 settings-check-now = Check for Updates…
 settings-updates-unavailable = Automatic updates are enabled in signed release builds.
+settings-updates-flatpak = Updates are managed by Flatpak (flatpak update wtf.laux.Mirume).
+settings-updates-checking = Checking for updates…
+settings-updates-up-to-date = Mirume is up to date.
+settings-updates-available = Update available: Version { $version }
+settings-updates-download = Download Update
+settings-updates-download-manual = Open Release Page…
+settings-updates-downloading = Downloading Version { $version }… ({ $pct }%)
+settings-updates-ready = Version { $version } is ready to install.
+settings-updates-install = Restart & Update
+settings-updates-release-notes = Release Notes…
 about-title = About { app-name }
-about-body = Milestone 4 prototype of the Rust rewrite. Built with egui and wgpu.
+about-body = Fast, non-destructive RAW photo & video darkroom.
+about-copyright = © Marco Laux
 about-close = Close
 
 ## Sidebar
