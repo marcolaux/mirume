@@ -172,6 +172,9 @@ struct LeafBarsRoot: View {
                 .background(.bar, ignoresSafeAreaEdges: [])
                 .transition(.opacity)
             }
+            if showsGridToolbar, let tab {
+                TeamClaimBar(tab: tab)
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onHeight($0) }

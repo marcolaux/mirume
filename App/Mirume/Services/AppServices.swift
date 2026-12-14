@@ -67,6 +67,9 @@ final class AppServices {
     /// Here rather than on the library model because that window is a scene
     /// of its own and finds everything through the launch state.
     let activity = ActivityLog()
+    /// Several people, one set of pictures: the team journal on the NAS
+    /// (docs/TEAM-SYNC.md). Idle until the library joins a team.
+    let team: TeamService
     /// Publishing edited photos to Immich: off until configured and verified.
     private(set) var publishing: ImmichPublishService!
 
@@ -140,6 +143,9 @@ final class AppServices {
             }
         }
         immich.start()
+        team = TeamService(library: library, luts: LUTCatalog.store)
+        team.start()
+        team.watchEditing(editLeases)
         albums = ImmichAlbumService(library: library, immich: immich)
         trash = ImmichTrashService(library: library, immich: immich)
         localAlbums = LocalAlbumService(library: library)

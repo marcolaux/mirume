@@ -17,6 +17,7 @@ let package = Package(
         .library(name: "MirumeCoordinator", targets: ["MirumeCoordinator"]),
         .library(name: "MirumeImmich", targets: ["MirumeImmich"]),
         .library(name: "MirumeDevelop", targets: ["MirumeDevelop"]),
+        .library(name: "MirumeTeam", targets: ["MirumeTeam"]),
         .executable(name: "scanbench", targets: ["scanbench"]),
         .executable(name: "immichprobe", targets: ["immichprobe"]),
     ],
@@ -45,6 +46,13 @@ let package = Package(
         // URLSession. Owner: mirume-d4
         .target(name: "MirumeImmich", dependencies: ["MirumeCore"]),
 
+        // The shared `.mirume-team` folder on the NAS: journal segments,
+        // roots, devices, claims (docs/TEAM-SYNC.md). Core-only like Immich:
+        // the database it feeds and the loop that drives it live elsewhere,
+        // and this is the part a cross-platform client reimplements first.
+        // Owner: mirume-48
+        .target(name: "MirumeTeam", dependencies: ["MirumeCore"]),
+
         // The only target that depends on both Ingest and DB. Ingest and DB stay
         // independent of each other; this is where they meet. Owner: mirume-48
         .target(
@@ -58,8 +66,10 @@ let package = Package(
             // mirror rows and the scan-time metadata provider both live here.
             // Develop too: the edit publisher renders a recipe with the export
             // renderer and places the result for Immich (docs/DEVELOP.md).
+            // Team too: the sync loop that moves the outbox to the shared
+            // journal and applies colleagues' changes (docs/TEAM-SYNC.md).
             dependencies: ["MirumeCore", "MirumeDB", "MirumeIngest", "MirumeMedia", "MirumeImmich",
-                           "MirumeDevelop"]
+                           "MirumeDevelop", "MirumeTeam"]
         ),
 
         // The non-destructive edit engine: recipe → Core Image graph. GRDB- and
@@ -91,6 +101,7 @@ let package = Package(
         .testTarget(name: "MirumeMediaTests", dependencies: ["MirumeMedia"]),
         .testTarget(name: "MirumeDevelopTests", dependencies: ["MirumeDevelop"]),
         .testTarget(name: "MirumeImmichTests", dependencies: ["MirumeImmich"]),
+        .testTarget(name: "MirumeTeamTests", dependencies: ["MirumeTeam"]),
         .testTarget(name: "MirumeCoordinatorTests", dependencies: ["MirumeCoordinator"]),
     ]
 )

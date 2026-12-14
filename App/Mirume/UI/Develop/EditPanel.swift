@@ -41,6 +41,7 @@ struct EditPanel: View {
             } else {
                 overview
                 if let conflict = develop.editConflict { EditConflictNotice(holder: conflict) }
+                if let colleague = develop.teamEditor { TeamEditNotice(author: colleague) }
                 if !develop.syncTargets.isEmpty {
                     syncBar
                         .disabled(develop.isEditBlocked)

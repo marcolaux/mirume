@@ -21,6 +21,7 @@ struct SettingsView: View {
     enum Pane: String {
         case general
         case immich
+        case team
     }
 
     /// The Settings scene has no window of its own to hand it a model, so it
@@ -39,6 +40,11 @@ struct SettingsView: View {
             if let immich {
                 Tab("Immich", systemImage: "photo.stack", value: Pane.immich.rawValue) {
                     ImmichSettingsPane(service: immich.service, publishing: immich.publishing, project: immich.project)
+                }
+            }
+            if let services {
+                Tab("Team", systemImage: "person.2", value: Pane.team.rawValue) {
+                    TeamSettingsPane(team: services.team, library: services.library)
                 }
             }
         }

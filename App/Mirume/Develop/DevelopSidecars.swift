@@ -147,6 +147,16 @@ final class DevelopSidecars {
             return .settled
         }
         guard !info.isMissing else { return .failed }
+        // In a team, one Mac writes each picture's sidecar: the one whose
+        // change to its edit is the newest. The others got that edit from
+        // the journal and leave the file alone, so two Macs never write the
+        // same `.xmp` on the NAS (docs/TEAM-SYNC.md, "Sidecars").
+        if (try? await database.teamEditWrittenElsewhere(id.fileID)) == true {
+            Trace.note("develop sidecar \(info.filename) left to the colleague who edited it last")
+            written.updateValue(observedHash, forKey: id)
+            settle(id)
+            return .settled
+        }
         // Immich's own folders are Immich's: the mirror owns what lies beside
         // those originals, and this writer's `crs:` would race it. An external
         // library — the user's own layout — is not gated; that is where the
