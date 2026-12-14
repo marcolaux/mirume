@@ -113,6 +113,10 @@ fn v1_browse(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS file_on_location ON file(root_key, relative_path);
         CREATE INDEX IF NOT EXISTS file_on_filename_size ON file(filename_lower, size);
+        CREATE INDEX IF NOT EXISTS file_on_volume_document ON file(volume_id, document_id)
+            WHERE document_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS file_on_volume_inode ON file(volume_id, inode)
+            WHERE inode IS NOT NULL;
         CREATE INDEX IF NOT EXISTS file_on_missing ON file(missing_since) WHERE missing_since IS NOT NULL;
         CREATE TABLE IF NOT EXISTS file_metadata (
             file_key                 INTEGER PRIMARY KEY REFERENCES file(key) ON DELETE CASCADE,
@@ -146,6 +150,8 @@ fn v1_browse(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         -- creation date: copies reset it), then name, then key.
         CREATE INDEX IF NOT EXISTS rust_file_on_grid_order ON file(modification_date, filename_lower, key)
             WHERE missing_since IS NULL;
+        CREATE INDEX IF NOT EXISTS file_metadata_on_camera_model ON file_metadata(camera_model)
+            WHERE camera_model IS NOT NULL;
         ",
     )
 }

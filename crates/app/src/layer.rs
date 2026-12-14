@@ -11,8 +11,8 @@ use mirume_fsio::SourceFs;
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{FrameInfo, GpuContext, Layer, PxRect, wgpu};
 use mirume_grid::{
-    Decoder, DualThumbnailSource, EditedThumbStore, GridLayer, GridRenderer, RenderOptions, SourceError,
-    SqliteThumbnails, ThumbnailReader, ThumbnailSource, View as GridView, ViewSlot as GridViewSlot,
+    Colors as GridColors, Decoder, DualThumbnailSource, EditedThumbStore, GridLayer, GridRenderer, RenderOptions,
+    SourceError, SqliteThumbnails, ThumbnailReader, ThumbnailSource, View as GridView, ViewSlot as GridViewSlot,
 };
 use mirume_media::{DecodedImage, DecoderScratch, ThumbnailStore};
 use mirume_viewer::{
@@ -169,6 +169,8 @@ pub struct LayerHandle {
     prewarm_viewer: Arc<AtomicBool>,
     refresh_thumbs: Arc<AtomicBool>,
     invalidated_thumb_ids: Arc<Mutex<Vec<i64>>>,
+    grid_colors: Arc<Mutex<GridColors>>,
+    grid_colors_gen: Arc<AtomicU64>,
     edited_thumbs: EditedThumbStore,
     vc_masters: Arc<RwLock<HashMap<i64, i64>>>,
     histogram_slot: HistogramSlot,
@@ -198,6 +200,8 @@ impl LayerHandle {
             prewarm_viewer: Arc::new(AtomicBool::new(false)),
             refresh_thumbs: Arc::new(AtomicBool::new(false)),
             invalidated_thumb_ids: Arc::new(Mutex::new(Vec::new())),
+            grid_colors: Arc::new(Mutex::new(GridColors::for_appearance(true, None))),
+            grid_colors_gen: Arc::new(AtomicU64::new(0)),
             edited_thumbs: EditedThumbStore::new(),
             vc_masters: Arc::new(RwLock::new(HashMap::new())),
             histogram_slot: HistogramSlot::new(),
@@ -360,6 +364,18 @@ impl LayerHandle {
         }
         let mut guard = self.invalidated_thumb_ids.lock().unwrap_or_else(|e| e.into_inner());
         guard.extend_from_slice(ids);
+    }
+
+    pub fn set_grid_colors(&self, colors: GridColors) {
+        let mut guard = self.grid_colors.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != colors {
+            *guard = colors;
+            self.grid_colors_gen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn grid_colors(&self) -> GridColors {
+        *self.grid_colors.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Publishes the exact physical-pixel `(grid_rect, viewer_rect)` when
@@ -555,6 +571,12 @@ impl ThumbStandInProvider for ContentThumbStandIn {
         }
         None
     }
+
+    fn load_edited_thumb(&self, item: &ViewerItem) -> Option<DecodedImage> {
+        let jpeg = self.edited.get(item.id)?;
+        let mut st = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        st.decoder.decode_jpeg_bytes(&jpeg, 0).ok()
+    }
 }
 
 struct ActiveTransition {
@@ -575,6 +597,7 @@ pub struct ContentLayer {
     active_transition: Option<ActiveTransition>,
     seen_transition_gen: u64,
     prepared_magnifier_gen: u64,
+    prepared_grid_colors_gen: u64,
     grid_prepares: u64,
     split_rects: Option<(PxRect, PxRect)>,
     prepared_panes: Vec<PaneLayerViewport>,
@@ -598,11 +621,14 @@ pub struct ContentConfig {
     pub thumbs: Arc<ThumbnailStore>,
     pub thumbs_path: Option<std::path::PathBuf>,
     pub test_pattern: Option<((u32, u32), bool)>,
+    pub grid_colors: GridColors,
 }
 
 impl ContentLayer {
     pub fn new(gpu: &GpuContext, format: wgpu::TextureFormat, cfg: ContentConfig) -> Self {
         let initial_mode = cfg.handle.mode();
+        cfg.handle.set_grid_colors(cfg.grid_colors);
+        let initial_colors_gen = cfg.handle.grid_colors_gen.load(Ordering::Acquire);
         if let Some((size, animate)) = cfg.test_pattern {
             return Self {
                 handle: cfg.handle,
@@ -617,6 +643,7 @@ impl ContentLayer {
                 active_transition: None,
                 seen_transition_gen: 0,
                 prepared_magnifier_gen: 0,
+                prepared_grid_colors_gen: initial_colors_gen,
                 grid_prepares: 0,
                 split_rects: None,
                 prepared_panes: Vec::new(),
@@ -650,6 +677,7 @@ impl ContentLayer {
             active_transition: None,
             seen_transition_gen: 0,
             prepared_magnifier_gen: 0,
+            prepared_grid_colors_gen: initial_colors_gen,
             grid_prepares: 0,
             split_rects: None,
             prepared_panes: Vec::new(),
@@ -668,11 +696,13 @@ impl ContentLayer {
         #[cfg(not(feature = "turbojpeg"))]
         let decoder = Decoder::Zune;
 
-        let options = RenderOptions { decoder, ..RenderOptions::default() };
+        let colors_gen = self.handle.grid_colors_gen.load(Ordering::Acquire);
+        let options = RenderOptions { decoder, colors: self.handle.grid_colors(), ..RenderOptions::default() };
         let edited_store = self.handle.edited_thumbs();
         let dual = DualThumbnailSource::new(Arc::clone(base_vc), edited_store);
         let grid_renderer = GridRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, &dual, options).ok();
         self.grid = grid_renderer.map(|r| GridLayer::new(r, init.slot));
+        self.prepared_grid_colors_gen = colors_gen;
     }
 
     fn ensure_viewer(&mut self, frame: &FrameInfo<'_>) {
@@ -847,10 +877,20 @@ impl Layer for ContentLayer {
             let mut guard = self.handle.invalidated_thumb_ids.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        if !inv_ids.is_empty()
-            && let Some(grid) = self.grid.as_ref()
+        if !inv_ids.is_empty() {
+            if let Some(grid) = self.grid.as_ref() {
+                grid.renderer().invalidate_ids(&inv_ids);
+            }
+            if let Some(viewer) = self.viewer.as_mut() {
+                viewer.invalidate_standins(&inv_ids);
+            }
+        }
+        let colors_gen = self.handle.grid_colors_gen.load(Ordering::Acquire);
+        if colors_gen != self.prepared_grid_colors_gen
+            && let Some(grid) = self.grid.as_mut()
         {
-            grid.renderer().invalidate_ids(&inv_ids);
+            grid.renderer_mut().set_colors(self.handle.grid_colors());
+            self.prepared_grid_colors_gen = colors_gen;
         }
         self.prepared_panes.clear();
         self.prepared_transition = None;
@@ -1101,6 +1141,11 @@ impl Layer for ContentLayer {
         if self.handle.magnifier_gen.load(Ordering::Acquire) != self.prepared_magnifier_gen {
             return true;
         }
+        if self.grid.is_some()
+            && self.handle.grid_colors_gen.load(Ordering::Acquire) != self.prepared_grid_colors_gen
+        {
+            return true;
+        }
         match self.handle.mode() {
             ActiveMode::Empty => false,
             ActiveMode::Grid => self.grid.as_ref().is_some_and(Layer::animating),
@@ -1288,10 +1333,13 @@ mod tests {
         };
         let from_base = standin.load_thumb(&item).expect("base thumb decodes");
         assert_eq!((from_base.width, from_base.height), (16, 12));
+        assert!(standin.load_edited_thumb(&item).is_none());
 
         edited.insert(7, edited_buf);
         let from_edited = standin.load_thumb(&item).expect("edited thumb overrides base");
         assert_eq!((from_edited.width, from_edited.height), (12, 16));
+        let edited_only = standin.load_edited_thumb(&item).expect("load_edited_thumb returns edited");
+        assert_eq!((edited_only.width, edited_only.height), (12, 16));
     }
 
     #[test]
@@ -1350,6 +1398,7 @@ mod tests {
                 thumbs,
                 thumbs_path: None,
                 test_pattern: None,
+                grid_colors: GridColors::for_appearance(true, None),
             },
         );
 
@@ -1461,6 +1510,7 @@ mod tests {
                 thumbs,
                 thumbs_path: None,
                 test_pattern: None,
+                grid_colors: GridColors::for_appearance(true, None),
             },
         );
         let vp = PxRect { x: 0.0, y: 0.0, w: 320.0, h: 240.0 };
@@ -1472,5 +1522,45 @@ mod tests {
         layer.prepare(&FrameInfo { gpu: &gpu, format, extended: true, viewport: vp, time: Duration::from_millis(16) });
         assert_eq!(layer.viewer.as_ref().unwrap().magnifier_override(), Some(Some(req_eye)));
         assert!(!layer.animating());
+    }
+
+    #[test]
+    fn grid_colors_update_applies_to_renderer_and_marks_animating() {
+        let Ok(gpu) = GpuContext::new_headless() else { return };
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let handle = LayerHandle::new(ActiveMode::Grid);
+        let dark = GridColors::for_appearance(true, None);
+        let light = GridColors::for_appearance(false, Some([10, 132, 255]));
+        let mut grid_model = mirume_grid::GridModel::new(
+            Vec::new(),
+            mirume_grid::SortOrder::NewestFirst,
+            mirume_grid::Params::default(),
+            1.0,
+        );
+        grid_model.publish();
+        let viewer_model = mirume_viewer::ViewerModel::new();
+        let thumbs = Arc::new(ThumbnailStore::open_in_memory().unwrap());
+        let mut layer = ContentLayer::new(
+            &gpu,
+            format,
+            ContentConfig {
+                handle: handle.clone(),
+                grid_slot: grid_model.view_slot(),
+                viewer_slot: viewer_model.view_slot(),
+                fs: Arc::new(mirume_fsio::LocalFs),
+                thumbs,
+                thumbs_path: None,
+                test_pattern: None,
+                grid_colors: dark,
+            },
+        );
+        let vp = PxRect { x: 0.0, y: 0.0, w: 320.0, h: 240.0 };
+        layer.prepare(&FrameInfo { gpu: &gpu, format, extended: true, viewport: vp, time: Duration::ZERO });
+        assert_eq!(layer.grid.as_ref().unwrap().renderer().colors(), dark);
+
+        handle.set_grid_colors(light);
+        assert!(layer.animating());
+        layer.prepare(&FrameInfo { gpu: &gpu, format, extended: true, viewport: vp, time: Duration::from_millis(16) });
+        assert_eq!(layer.grid.as_ref().unwrap().renderer().colors(), light);
     }
 }

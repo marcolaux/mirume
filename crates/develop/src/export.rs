@@ -245,6 +245,7 @@ pub fn develop_upright_tiles_with_context(
             mask_overlay: Default::default(),
             is_raw: dev_ctx.is_raw,
             as_shot_wb: dev_ctx.as_shot_wb,
+            render_scale: 1.0,
         };
         render_cpu_tiled_with_context(&work_tiles, recipe, MomentsQuality::Full, cpu_ctx)
     };

@@ -212,9 +212,10 @@ kind-sidecar = Sidecar
 settings-title = Einstellungen
 settings-language = Sprache
 settings-language-system = System
-settings-frame-rate = Bildrate bei Bewegung
-settings-frame-rate-display = Wie Display
-settings-frame-rate-60 = 60 Hz
+settings-appearance = Erscheinungsbild
+settings-appearance-system = System
+settings-appearance-light = Hell
+settings-appearance-dark = Dunkel
 settings-animate = Testbild animieren
 settings-updates = Updates
 settings-auto-check = Automatisch nach Updates suchen
@@ -592,3 +593,26 @@ team-root-missing = Auf diesem Mac nicht zugewiesen
 team-colleagues = Teammitglieder
 team-active-reviews = Aktive Durchsichten
 team-end-review = Durchsicht beenden
+pane-drag-handle-tooltip = Ziehen, um Bereich zu verschieben oder neu anzuordnen
+viewer-edit-disabled-multi = Bearbeiten ist bei mehreren ausgewählten Bildern nicht verfügbar
+viewer-multi-selected = { $count } ausgewählt
+grid-open-full-view = In Vollbildansicht öffnen
+confirm-bin-title-named = „{ $name }“ in den Papierkorb legen?
+
+## M7.5: Schwarzweiß-Presets, Sicherheitsabfragen & Entwickeln-Feinschliff
+develop-bw-film-stocks = S/W-Filmmaterial
+develop-monochrome-styles = Monochrom-Stile
+develop-darkroom-toning = Dunkelkammer-Tonung
+develop-color-sensitivity = Farbempfindlichkeit
+develop-split-toning = Teiltonung
+develop-save-style-hint = Aktuelle Bearbeitungen als Stil sichern …
+develop-portrait-rescan = Neu scannen
+confirm-delete-smart-album = Intelligentes Album löschen?
+confirm-delete-album-group = Albengruppe löschen?
+confirm-leave-team = Team verlassen?
+grid-undated = Ohne Datum
+confirm-bin-title-count = { $count ->
+    [one] 1 Objekt in den Papierkorb legen?
+   *[other] { $count } Objekte in den Papierkorb legen?
+}
+confirm-bin-body = Originaldateien auf dem Datenträger werden nicht gelöscht. Du kannst Objekte jederzeit aus „Aussortiert“ wiederherstellen.

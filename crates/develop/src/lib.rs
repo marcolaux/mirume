@@ -53,11 +53,12 @@ pub use params::{
     DevelopPlan, DevelopUniforms, GpuLayer, GuidedUniforms, LaplacianUniforms, apply_levels_channel, bake_curve_lut,
     bake_tone_lut, effective_base_characteristics, wb_multipliers, wb_multipliers_relative,
 };
+pub use pointwise::render_toning_swatch_rgba8;
 pub use recipe::{
     AdaptiveTone, AiSelection, BaseCharacteristics, BaseToneCurve, BlackAndWhite, BrushPressure, BrushStroke,
-    BrushStrokes, BurnEdge, BurnEdges, Clarity, ClarityMethod, ClarityMode, ColorAdjustment, ColorBalance,
-    ColorBalanceZone, ColorBand, ColorEditor, ColorEditorRange, ColorFilter, ColorRange, CurvePoint, Curves,
-    CurvesExtra, Dehaze, EditHistory, EditRecipe, Exposure, FacePart, FaceRegion, Geometry, Grain, GrainFull,
+    BrushStrokes, BurnEdge, BurnEdges, BwFilmStock, Clarity, ClarityMethod, ClarityMode, ColorAdjustment,
+    ColorBalance, ColorBalanceZone, ColorBand, ColorEditor, ColorEditorRange, ColorFilter, ColorRange, CurvePoint,
+    Curves, CurvesExtra, Dehaze, EditHistory, EditRecipe, Exposure, FacePart, FaceRegion, Geometry, Grain, GrainFull,
     GrainKind, GrainStyle, HighDynamicRange, Keystone, Layer, LayerAdjustments, LensCorrection, Levels,
     LevelsChannel, LinearGradient, LogInterpretation, LookMatch, LookMatchProvenance, LuminanceRange, Lut,
     LutDomain, LutEntry, Mask, MaskComponent, MaskComponentMode, MaskLayer, MaskShape, Moire, Monochrome,

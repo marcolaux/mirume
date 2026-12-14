@@ -380,7 +380,44 @@ fn progressive_raw_upgrade_renders_full_res_rgba16float() {
     let r = f16_to_f32(u16::from_le_bytes([buf[base], buf[base + 1]]));
     let g = f16_to_f32(u16::from_le_bytes([buf[base + 2], buf[base + 3]]));
     let b = f16_to_f32(u16::from_le_bytes([buf[base + 4], buf[base + 5]]));
-    assert!((r - 0.5).abs() < 0.02 && (g - 0.5).abs() < 0.02 && (b - 0.5).abs() < 0.02, "RAW center ({r}, {g}, {b})");
+    let expected_auto = mirume_develop::pointwise::apply_base_curve([0.5, 0.5, 0.5], 1.0)[0];
+    assert!(
+        (r - expected_auto).abs() < 0.02
+            && (g - expected_auto).abs() < 0.02
+            && (b - expected_auto).abs() < 0.02,
+        "unedited RAW center should apply BaseToneCurve::Auto (~{expected_auto}), got ({r}, {g}, {b})"
+    );
+
+    // Switching BaseCharacteristics to Linear returns exact scene-linear 0.5.
+    let linear_recipe = mirume_develop::EditRecipe {
+        base: Some(mirume_develop::BaseCharacteristics {
+            tone_curve: mirume_develop::BaseToneCurve::Linear,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    model.set_recipe(linear_recipe, false);
+    let (_elapsed, buf_lin) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let r_lin = f16_to_f32(u16::from_le_bytes([buf_lin[base], buf_lin[base + 1]]));
+    let g_lin = f16_to_f32(u16::from_le_bytes([buf_lin[base + 2], buf_lin[base + 3]]));
+    let b_lin = f16_to_f32(u16::from_le_bytes([buf_lin[base + 4], buf_lin[base + 5]]));
+    assert!(
+        (r_lin - 0.5).abs() < 0.02 && (g_lin - 0.5).abs() < 0.02 && (b_lin - 0.5).abs() < 0.02,
+        "Linear RAW center should be scene-linear 0.5, got ({r_lin}, {g_lin}, {b_lin})"
+    );
+
+    // CompareMode::Before on an edited RAW shows the unedited BaseToneCurve::Auto base (~expected_auto).
+    model.set_compare(mirume_viewer::CompareMode::Before);
+    let (_elapsed, buf_before) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    let r_bef = f16_to_f32(u16::from_le_bytes([buf_before[base], buf_before[base + 1]]));
+    let g_bef = f16_to_f32(u16::from_le_bytes([buf_before[base + 2], buf_before[base + 3]]));
+    let b_bef = f16_to_f32(u16::from_le_bytes([buf_before[base + 4], buf_before[base + 5]]));
+    assert!(
+        (r_bef - expected_auto).abs() < 0.02
+            && (g_bef - expected_auto).abs() < 0.02
+            && (b_bef - expected_auto).abs() < 0.02,
+        "RAW Before compare should show unedited Auto base (~{expected_auto}), got ({r_bef}, {g_bef}, {b_bef})"
+    );
 }
 
 fn make_offscreen(gpu: &GpuContext, w: u32, h: u32) -> Offscreen {
@@ -1313,6 +1350,78 @@ fn crop_and_90deg_rotation_fill_viewport_without_baked_bars_and_crop_editing_unv
     let left_pillar = read_px(&off, &buf_rot, 20, 150);
     assert!(top_portrait[2] > top_portrait[0] * 3.0, "90deg portrait top should be cyan image pixel, got {top_portrait:?}");
     assert!((left_pillar[0] - 0.18).abs() < 0.02, "90deg portrait pillarbox must be MidGrey surround, got {left_pillar:?}");
+}
+
+#[test]
+fn crop_editing_rotation_shows_dimmed_silhouette_outside_crop_and_clean_surround() {
+    use mirume_develop::{EditRecipe, Geometry};
+    use mirume_viewer::{MemoryPreviews, ViewerBackground};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    // 200×120 solid bright orange photo so inside-crop, rotated out-of-crop silhouette,
+    // and MidGrey surround corners are unmistakably distinct.
+    let (iw, ih) = (200u32, 120u32);
+    let mut rgba = Vec::with_capacity((iw * ih * 4) as usize);
+    for _ in 0..(iw * ih) {
+        rgba.extend_from_slice(&[240, 120, 20, 255]);
+    }
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::from([(
+        1,
+        DecodedImage { width: iw, height: ih, rgba },
+    )]))));
+
+    let off = make_offscreen(&gpu, 300, 300);
+    let renderer = ViewerRenderer::new(&gpu.device, &gpu.queue, off.format, previews, ViewerOptions::default());
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 1,
+        path: "straighten.jpg".into(),
+        kind: MediaKind::Image,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+    model.set_background(ViewerBackground::MidGrey);
+    // Zoom out slightly below Fit (scale = 1.0 on 200×120 in 300×300 -> rect [50, 90, 200, 120])
+    // so all 4 rotated corners remain inside the viewport with generous surround margin.
+    model.set_actual(1.0);
+
+    let recipe = EditRecipe {
+        geometry: Some(Geometry { angle: 20.0, ..Default::default() }),
+        ..EditRecipe::default()
+    };
+    model.set_recipe(recipe, false);
+    model.set_crop_editing(true);
+
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+    let (_, buf) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+
+    // 1) Center pixel (150, 150) is inside the inscribed crop: full bright linear orange.
+    let center = read_px(&off, &buf, 150, 150);
+    assert!(center[0] > 0.75 && center[0] > center[2] * 20.0, "center must be bright orange, got {center:?}");
+
+    // 2) Rotated top-right corner of the 200×120 rect (+90, -48 rotated +20° CW around (150, 150))
+    //    lands at ≈ (251, 136), which is BOTH outside the inscribed crop AND outside the unrotated
+    //    [50..250, 90..210] rect — it must be rendered as a visible dimmed orange silhouette!
+    let (s, c) = 20.0_f32.to_radians().sin_cos();
+    let wing_x = (150.0 + 90.0 * c - (-48.0) * s).round() as u32;
+    let wing_y = (150.0 + 90.0 * s + (-48.0) * c).round() as u32;
+    let wing = read_px(&off, &buf, wing_x, wing_y);
+    assert!(
+        wing[0] > 0.15 && wing[0] < center[0] * 0.45 && wing[0] > wing[2] * 10.0,
+        "rotated corner outside crop at ({wing_x}, {wing_y}) must be dimmed orange silhouette, got {wing:?} (center={center:?})"
+    );
+
+    // 3) Empty corner wedge inside the unrotated rect [50..250, 90..210] where the rotated photo
+    //    pulled away (e.g. top-left (55, 95)) must be clean MidGrey surround (~0.18), NOT black!
+    let wedge = read_px(&off, &buf, 55, 95);
+    assert!(
+        (wedge[0] - 0.18).abs() < 0.02 && (wedge[1] - 0.18).abs() < 0.02 && (wedge[2] - 0.18).abs() < 0.02,
+        "empty rotated corner wedge must be MidGrey surround (not black), got {wedge:?}"
+    );
 }
 
 #[test]

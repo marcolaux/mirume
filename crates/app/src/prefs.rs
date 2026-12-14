@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use mirume_develop::export_plan::ExportPresetLibrary;
 use mirume_fsio::write::WriteGate;
 use mirume_ui::chrome::{
-    AdvancedEditTab, ColorBalanceTab, ColorEditorTab, EditMode, EditTab, FilmstripEdge, InspectorFace, Settings,
-    SidebarScope, SortMode, SurroundBg, WindowUi, WorkspaceTreeUi,
+    AdvancedEditTab, Appearance, ColorBalanceTab, ColorEditorTab, EditMode, EditTab, FilmstripEdge, InspectorFace,
+    Settings, SidebarScope, SortMode, SurroundBg, WindowUi, WorkspaceTreeUi,
 };
 use mirume_ui::i18n::Language;
 use serde::{Deserialize, Serialize};
@@ -43,7 +43,8 @@ pub struct UiPrefs {
     pub window_width: f64,
     pub window_height: f64,
     pub language: Option<String>,
-    pub cap_60: bool,
+    #[serde(default)]
+    pub appearance: Appearance,
     pub write_xmp_ratings: bool,
     pub write_xmp_tags: bool,
     pub write_xmp_edits: bool,
@@ -65,6 +66,10 @@ pub struct UiPrefs {
     pub preferred_jpeg_companion: bool,
     #[serde(default)]
     pub last_scroll_anchor: Option<crate::workspace::SerializedPlaceAnchor>,
+    #[serde(default)]
+    pub layer_slider_pins_added: Vec<String>,
+    #[serde(default)]
+    pub layer_slider_pins_removed: Vec<String>,
 }
 
 impl Default for UiPrefs {
@@ -93,7 +98,7 @@ impl Default for UiPrefs {
             window_width: 1340.0,
             window_height: 860.0,
             language: None,
-            cap_60: false,
+            appearance: Appearance::System,
             write_xmp_ratings: false,
             write_xmp_tags: false,
             write_xmp_edits: false,
@@ -112,6 +117,8 @@ impl Default for UiPrefs {
             pinned_luts: Vec::new(),
             preferred_jpeg_companion: false,
             last_scroll_anchor: None,
+            layer_slider_pins_added: Vec::new(),
+            layer_slider_pins_removed: Vec::new(),
         }
     }
 }
@@ -199,6 +206,8 @@ impl UiPrefs {
         };
         ui.filmstrip_left_width = self.filmstrip_left_width.clamp(70.0, 336.0);
         ui.filmstrip_bottom_height = self.filmstrip_bottom_height.clamp(64.0, 260.0);
+        ui.layer_slider_pins_added = self.layer_slider_pins_added.clone();
+        ui.layer_slider_pins_removed = self.layer_slider_pins_removed.clone();
     }
 
     pub fn capture_from(
@@ -277,7 +286,7 @@ impl UiPrefs {
                 Language::English => "en".into(),
                 Language::German => "de".into(),
             }),
-            cap_60: settings.cap_60,
+            appearance: settings.appearance,
             write_xmp_ratings: settings.write_xmp_ratings,
             write_xmp_tags: settings.write_xmp_tags,
             write_xmp_edits: settings.write_xmp_edits,
@@ -328,6 +337,8 @@ impl UiPrefs {
             },
             preferred_jpeg_companion: ui.extra.showing_jpeg_companion,
             last_scroll_anchor: None,
+            layer_slider_pins_added: ui.layer_slider_pins_added.clone(),
+            layer_slider_pins_removed: ui.layer_slider_pins_removed.clone(),
         }
     }
 
@@ -382,7 +393,7 @@ impl UiPrefs {
                 Some("de") => Some(Language::German),
                 _ => None,
             },
-            cap_60: self.cap_60,
+            appearance: self.appearance,
             animate: false,
             auto_check_updates,
             write_xmp_ratings: self.write_xmp_ratings,
@@ -433,12 +444,19 @@ mod tests {
             SortMode::DateNewest,
             &SidebarScope::Camera("ILCE-7M4".into()),
             (1440.0, 900.0),
-            Settings { write_xmp_ratings: false, default_surround_bg: SurroundBg::MidGrey, ..Settings::default() },
+            Settings {
+                appearance: Appearance::Light,
+                write_xmp_ratings: false,
+                default_surround_bg: SurroundBg::MidGrey,
+                ..Settings::default()
+            },
         );
         prefs.save(Some(&path), &gate);
 
         let loaded = UiPrefs::load(Some(&path));
         assert_eq!(loaded, prefs);
+        assert_eq!(loaded.appearance, Appearance::Light);
+        assert_eq!(loaded.to_settings(false).appearance, Appearance::Light);
         assert_eq!(loaded.sort_mode(), SortMode::DateNewest);
         assert_eq!(loaded.sidebar_scope(), SidebarScope::Camera("ILCE-7M4".into()));
 
@@ -466,14 +484,33 @@ mod tests {
         gate.allow(dir.path()).unwrap();
         let path = dir.path().join("ui_state.json");
 
-        // 1. Legacy JSON missing all new fields deserializes cleanly with defaults.
-        std::fs::write(&path, br#"{"sidebar_open":false,"grid_tile":196.0}"#).unwrap();
+        // 1. Legacy JSON missing all new fields (and carrying removed `"cap_60": true`)
+        // deserializes cleanly with defaults.
+        std::fs::write(&path, br#"{"sidebar_open":false,"grid_tile":196.0,"cap_60":true}"#).unwrap();
         let legacy = UiPrefs::load(Some(&path));
         assert!(!legacy.sidebar_open);
         assert_eq!(legacy.grid_tile, 196.0);
+        assert_eq!(legacy.appearance, Appearance::System);
+        assert_eq!(legacy.to_settings(false).appearance, Appearance::System);
         assert!(!legacy.preferred_jpeg_companion);
         assert_eq!(legacy.last_scroll_anchor, None);
         assert_eq!(legacy.persisted_workspace, None);
+
+        // Verify all Appearance variants round-trip cleanly.
+        for appearance in [Appearance::System, Appearance::Light, Appearance::Dark] {
+            let p = UiPrefs::capture_from(
+                &WindowUi::default(),
+                180.0,
+                SortMode::DateOldest,
+                &SidebarScope::AllMedia,
+                (1280.0, 800.0),
+                Settings { appearance, ..Settings::default() },
+            );
+            p.save(Some(&path), &gate);
+            let round = UiPrefs::load(Some(&path));
+            assert_eq!(round.appearance, appearance);
+            assert_eq!(round.to_settings(true).appearance, appearance);
+        }
 
         // 2. Full round-trip including `preferred_jpeg_companion`, `last_scroll_anchor`, and `persisted_workspace`.
         let mut ws = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));

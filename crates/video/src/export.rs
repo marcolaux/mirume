@@ -220,19 +220,16 @@ pub fn linear_f16_rgba_to_srgb_bgra8(
         return Err("destination BGRA buffer too small".into());
     }
 
-    let mut frame_peak = 0.0f32;
-    for px in src_f16[..expected_u16].as_chunks::<4>().0 {
-        for &ch_bits in &px[..3] {
+    let has_hdr = src_f16[..expected_u16].as_chunks::<4>().0.iter().any(|px| {
+        px[..3].iter().any(|&ch_bits| {
             let v = f16_to_f32(ch_bits);
-            if v.is_finite() && v > frame_peak {
-                frame_peak = v;
-            }
-        }
-    }
-
-    let has_hdr = frame_peak > 1.0 + 1e-4;
-    let knee = (2.0 - frame_peak).clamp(0.75, 1.0);
-    let span = (1.0 - knee).max(1e-6);
+            v.is_finite() && v > 1.0 + 1e-4
+        })
+    });
+    // Fixed, deterministic HDR -> SDR highlight rolloff (no per-frame peak pumping).
+    // Preserves SDR clips (<= 1.0) verbatim and smoothly compresses HDR (> 0.80) into [0.80, 1.0).
+    const KNEE: f32 = 0.80;
+    const SPAN: f32 = 1.0 - KNEE;
 
     for y in 0..height {
         let src_row = &src_f16[y * width * 4..(y + 1) * width * 4];
@@ -247,9 +244,9 @@ pub fn linear_f16_rgba_to_srgb_bgra8(
 
             if has_hdr {
                 let m = rf.max(gf).max(bf);
-                if m > knee {
-                    let t = m - knee;
-                    let mapped = knee + span * t / (span + t);
+                if m > KNEE {
+                    let t = m - KNEE;
+                    let mapped = KNEE + SPAN * t / (SPAN + t);
                     let scale = mapped / m;
                     rf *= scale;
                     gf *= scale;
@@ -361,7 +358,7 @@ mod macos {
         linear_f16_rgba_to_srgb_bgra8, readback_rgba16f_texture, FrameDevelopFn, VideoExportCodec,
         VideoExportConfig, VideoExportMetadata, VideoExportReport,
     };
-    use crate::color::{ColorHookParams, ColorTransfer};
+    use crate::color::ColorHookParams;
     use crate::mac_player::{color_desc_from_attachments, inspect_video_track};
     use crate::metal_import::MetalZeroCopyImporter;
     use crate::renderer::{fit_even_dimensions, VideoRenderer};
@@ -685,11 +682,10 @@ mod macos {
                         }
                         if let Some(img_buf) = unsafe { sample.image_buffer() } {
                             let color = color_desc_from_attachments(&img_buf, track_info.orientation);
-                            let is_hdr = matches!(color.transfer, ColorTransfer::Pq | ColorTransfer::Hlg);
-                            let frame_hook = ColorHookParams {
-                                tone_map_sdr: base_hook.tone_map_sdr || is_hdr,
-                                ..base_hook
-                            };
+                            // Keep full HDR headroom through the GPU render & develop callback;
+                            // single deterministic SDR highlight rolloff runs once in `linear_f16_rgba_to_srgb_bgra8`
+                            // (avoiding double-tonemapping HDR exports).
+                            let frame_hook = base_hook;
                             let gpu_frame = match importer.import_pixel_buffer(device, img_buf, color) {
                                 Ok(f) => f,
                                 Err(e) => return abort(format!("zero-copy import failed: {e}")),

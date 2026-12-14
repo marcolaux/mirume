@@ -143,12 +143,13 @@ fn eval_shape(@builtin(global_invocation_id) id: vec3<u32>) {
         // Full
         m = 1.0;
     } else if (kind == 1) {
-        // Linear gradient
-        let start = shape_u.p0.xy;
-        let end = shape_u.p0.zw;
-        let d = end - start;
-        let len2 = max(dot(d, d), 1e-8);
-        let t = clamp(dot(uv - start, d) / len2, 0.0, 1.0);
+        // Linear gradient in oriented pixel space (matches Swift CILinearGradient;
+        // iso-contours are strictly perpendicular to the pixel-space start->end axis).
+        let start_px = shape_u.p0.xy * shape_u.info.yz;
+        let end_px = shape_u.p0.zw * shape_u.info.yz;
+        let d = end_px - start_px;
+        let len2 = max(dot(d, d), 1e-6);
+        let t = clamp(dot(vec2<f32>(px, py) - start_px, d) / len2, 0.0, 1.0);
         m = 1.0 - t;
     } else if (kind == 2) {
         // Radial plain

@@ -149,13 +149,65 @@ pub fn pick_skin_tone_at(
     ce.skin_tone = Some(skin);
 }
 
-fn ensure_mask_layers_in_recipe(recipe: &mut EditRecipe) -> &mut Vec<MaskLayer> {
+pub fn ensure_mask_layers_in_recipe(recipe: &mut EditRecipe) -> &mut Vec<MaskLayer> {
     if recipe.mask_layers.is_none() {
         let converted = recipe.effective_mask_layers();
         recipe.layers = None;
         return recipe.mask_layers.get_or_insert(converted);
     }
     recipe.mask_layers.get_or_insert_with(Vec::new)
+}
+
+/// Samples a 5×5 linear RGB patch at `point` and builds a display-luminance `LuminanceRange`
+/// band `±0.10` around the sampled Rec.709 display luminance (exact Swift `DevelopModel.sampleColor` parity).
+pub fn sample_luminance_range_at(
+    linear_rgba: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    point: NormalizedPoint,
+) -> mirume_develop::LuminanceRange {
+    let patch = sample_linear_patch(linear_rgba, width, height, point);
+    if patch.is_empty() {
+        return mirume_develop::LuminanceRange::default();
+    }
+    let n = patch.len() as f32;
+    let avg = patch
+        .into_iter()
+        .fold([0.0f32; 3], |acc, c| [acc[0] + c[0] / n, acc[1] + c[1] / n, acc[2] + c[2] / n]);
+    let lin_y = (0.2126 * avg[0] + 0.7152 * avg[1] + 0.0722 * avg[2]).max(0.0);
+    let disp_y = f64::from(mirume_develop::masks::encode_display_scalar(lin_y)).clamp(0.0, 1.0);
+    mirume_develop::LuminanceRange {
+        low: (disp_y - 0.1).clamp(0.0, 1.0),
+        high: (disp_y + 0.1).clamp(0.0, 1.0),
+        softness: 0.1,
+    }
+}
+
+/// Updates a `LuminanceRange` mask component at `(layer_idx, component_idx)`, preserving softness.
+pub fn set_luminance_range_on_recipe(
+    recipe: &mut EditRecipe,
+    layer_idx: usize,
+    component_idx: usize,
+    mut range: mirume_develop::LuminanceRange,
+) {
+    let layers = ensure_mask_layers_in_recipe(recipe);
+    while layers.len() <= layer_idx {
+        let num = layers.len() + 1;
+        layers.push(MaskLayer::new(
+            format!("Layer {num}"),
+            SwiftMask { components: vec![MaskComponent::new(MaskShape::LuminanceRange(range))], feather: 0.0 },
+            EditRecipe::default(),
+        ));
+    }
+    let layer = &mut layers[layer_idx];
+    if let Some(comp) = layer.mask.components.get_mut(component_idx) {
+        if let MaskShape::LuminanceRange(prev) = comp.shape {
+            range.softness = prev.softness;
+        }
+        comp.shape = MaskShape::LuminanceRange(range);
+    } else {
+        layer.mask.components.push(MaskComponent::new(MaskShape::LuminanceRange(range)));
+    }
 }
 
 /// Finds an existing retouch layer matching `is_clone` or appends a new `"Heal N"` / `"Clone N"`
@@ -189,6 +241,8 @@ pub fn ensure_retouch_layer_in_recipe(recipe: &mut EditRecipe, is_clone: bool) -
 }
 
 /// Appends one pressure-sensitive brush dab onto `(layer_idx, component_idx)` in `recipe.mask_layers`.
+/// Never overwrites a non-Brush component; appends/reuses a Brush component instead.
+/// Returns `(resolved_layer_idx, resolved_component_idx)`.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_brush_dab_to_recipe(
     recipe: &mut EditRecipe,
@@ -201,8 +255,10 @@ pub fn apply_brush_dab_to_recipe(
     pressure: f32,
     erase: bool,
     start_new_stroke: bool,
-) {
-    let _ = apply_dab_to_recipe_inner(
+    pressure_sizes: bool,
+    pressure_flows: bool,
+) -> (usize, usize) {
+    apply_dab_to_recipe_inner(
         recipe,
         layer_idx,
         component_idx,
@@ -213,8 +269,10 @@ pub fn apply_brush_dab_to_recipe(
         pressure,
         erase,
         start_new_stroke,
+        pressure_sizes,
+        pressure_flows,
         None,
-    );
+    )
 }
 
 /// Appends one retouch (`Heal`/`Clone`) dab onto a real retouch layer (`layer.retouch.is_some()`),
@@ -245,8 +303,11 @@ pub fn apply_retouch_dab_to_recipe(
         pressure,
         erase,
         start_new_stroke,
+        true,
+        true,
         Some(is_clone),
     )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,9 +322,11 @@ fn apply_dab_to_recipe_inner(
     pressure: f32,
     erase: bool,
     start_new_stroke: bool,
+    pressure_sizes: bool,
+    pressure_flows: bool,
     retouch_is_clone: Option<bool>,
-) -> usize {
-    let (resolved_layer_idx, resolved_comp_idx) = if let Some(is_clone) = retouch_is_clone {
+) -> (usize, usize) {
+    let (resolved_layer_idx, mut resolved_comp_idx) = if let Some(is_clone) = retouch_is_clone {
         let has_target_retouch = recipe
             .mask_layers
             .as_ref()
@@ -296,7 +359,7 @@ fn apply_dab_to_recipe_inner(
         while layers.len() <= layer_idx {
             let num = layers.len() + 1;
             layers.push(MaskLayer::new(
-                format!("Brush {num}"),
+                format!("Layer {num}"),
                 SwiftMask {
                     components: vec![MaskComponent::new(MaskShape::Brush(BrushStrokes::default()))],
                     feather: 0.0,
@@ -309,40 +372,75 @@ fn apply_dab_to_recipe_inner(
 
     let layers = ensure_mask_layers_in_recipe(recipe);
     let layer = &mut layers[resolved_layer_idx];
-    while layer.mask.components.len() <= resolved_comp_idx {
-        layer.mask.components.push(MaskComponent::new(MaskShape::Brush(BrushStrokes::default())));
+    // NEVER destructively overwrite an existing non-Brush component (e.g. Linear/Radial/AI/Range).
+    let target_is_brush = layer
+        .mask
+        .components
+        .get(resolved_comp_idx)
+        .is_some_and(|c| matches!(c.shape, MaskShape::Brush(_)));
+    let mut stroke_erase = erase;
+    if !target_is_brush {
+        let has_non_brush = layer.mask.components.iter().any(|c| !matches!(c.shape, MaskShape::Brush(_)));
+        let want_mode = if erase && has_non_brush {
+            mirume_develop::MaskComponentMode::Subtract
+        } else {
+            mirume_develop::MaskComponentMode::Add
+        };
+        if let Some(existing) = layer
+            .mask
+            .components
+            .iter()
+            .position(|c| matches!(c.shape, MaskShape::Brush(_)) && c.mode == want_mode)
+        {
+            resolved_comp_idx = existing;
+        } else {
+            let mut comp = MaskComponent::new(MaskShape::Brush(BrushStrokes::default()));
+            comp.mode = want_mode;
+            layer.mask.components.push(comp);
+            resolved_comp_idx = layer.mask.components.len() - 1;
+        }
+        if want_mode == mirume_develop::MaskComponentMode::Subtract {
+            // Subtracting via a Subtract brush component paints positively into the subtracted mask.
+            stroke_erase = false;
+        }
+    } else if layer.mask.components[resolved_comp_idx].mode == mirume_develop::MaskComponentMode::Subtract {
+        // Already on a Subtract brush component: paint strokes subtract from the combined mask.
+        stroke_erase = false;
     }
+
     let comp = &mut layer.mask.components[resolved_comp_idx];
-    if !matches!(comp.shape, MaskShape::Brush(_)) {
-        comp.shape = MaskShape::Brush(BrushStrokes::default());
-    }
     let MaskShape::Brush(strokes) = &mut comp.shape else {
-        return resolved_layer_idx;
+        return (resolved_layer_idx, resolved_comp_idx);
     };
     let pressure_f64 = f64::from(pressure.clamp(0.05, 1.0));
     let need_new = start_new_stroke
         || strokes.strokes.is_empty()
-        || strokes.strokes.last().is_some_and(|s| s.is_eraser != erase);
+        || strokes.strokes.last().is_some_and(|s| s.is_eraser != stroke_erase);
     if need_new {
         strokes.strokes.push(BrushStroke {
             points: vec![point],
-            radius: f64::from(radius.clamp(0.003, 0.35)),
+            radius: f64::from(radius.clamp(0.002, 0.25)),
             hardness: f64::from((hardness * 100.0).clamp(0.0, 100.0)),
             flow: f64::from((flow * 100.0).clamp(1.0, 100.0)),
-            is_eraser: erase,
+            is_eraser: stroke_erase,
             pressures: Some(vec![pressure_f64]),
-            pressure_sizes: true,
-            pressure_flows: true,
+            pressure_sizes,
+            pressure_flows,
         });
     } else if let Some(last) = strokes.strokes.last_mut() {
         last.points.push(point);
         last.pressures.get_or_insert_with(Vec::new).push(pressure_f64);
     }
-    resolved_layer_idx
+    (resolved_layer_idx, resolved_comp_idx)
 }
 
-/// Inserts or replaces an AI / Face mask component on `layer_idx` in `recipe.mask_layers`.
-pub fn set_ai_mask_component_on_recipe(recipe: &mut EditRecipe, layer_idx: usize, kind: &AiMaskRequestKind) {
+/// Inserts or replaces an AI / Face mask component on `(layer_idx, component_idx)` in `recipe.mask_layers`.
+pub fn set_ai_mask_component_on_recipe(
+    recipe: &mut EditRecipe,
+    layer_idx: usize,
+    component_idx: usize,
+    kind: &AiMaskRequestKind,
+) {
     let shape = match kind {
         AiMaskRequestKind::Subject => MaskShape::Subject,
         AiMaskRequestKind::People => MaskShape::People,
@@ -353,21 +451,22 @@ pub fn set_ai_mask_component_on_recipe(recipe: &mut EditRecipe, layer_idx: usize
         AiMaskRequestKind::Face(part) => MaskShape::Face(FaceRegion { part: *part, face: None }),
     };
     let name = match kind {
-        AiMaskRequestKind::Subject => "AI Subject".to_owned(),
-        AiMaskRequestKind::People => "AI People".to_owned(),
-        AiMaskRequestKind::Select { .. } => "AI Select".to_owned(),
+        AiMaskRequestKind::Subject => "Subject".to_owned(),
+        AiMaskRequestKind::People => "People".to_owned(),
+        AiMaskRequestKind::Select { .. } => "Layer".to_owned(),
         AiMaskRequestKind::Face(FacePart::Skin) => "Portrait · Skin".to_owned(),
         AiMaskRequestKind::Face(FacePart::Eyes) => "Portrait · Eyes".to_owned(),
         AiMaskRequestKind::Face(FacePart::Irises) => "Portrait · Irises".to_owned(),
         AiMaskRequestKind::Face(FacePart::Teeth) => "Portrait · Teeth".to_owned(),
         AiMaskRequestKind::Face(FacePart::Lips) => "Portrait · Lips".to_owned(),
     };
-    let layers = recipe.mask_layers.get_or_insert_with(Vec::new);
+    let layers = ensure_mask_layers_in_recipe(recipe);
     if layer_idx < layers.len() {
-        if let Some(first) = layers[layer_idx].mask.components.first_mut() {
-            first.shape = shape;
+        let comps = &mut layers[layer_idx].mask.components;
+        if let Some(comp) = comps.get_mut(component_idx) {
+            comp.shape = shape;
         } else {
-            layers[layer_idx].mask.components.push(MaskComponent::new(shape));
+            comps.push(MaskComponent::new(shape));
         }
     } else {
         layers.push(MaskLayer::new(

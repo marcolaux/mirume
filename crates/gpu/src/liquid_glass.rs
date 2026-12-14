@@ -168,15 +168,12 @@ struct BlurTargets {
     down3_view: wgpu::TextureView,
     _up2_tex: wgpu::Texture,
     up2_view: wgpu::TextureView,
-    _up1_tex: wgpu::Texture,
-    up1_view: wgpu::TextureView,
 
-    /// Bind groups for Kawase passes (`scene -> down1 -> down2 -> down3 -> up2 -> up1`).
+    /// Bind groups for Kawase passes (`scene -> down1 -> down2 -> down3 -> up2`).
     bg_scene: wgpu::BindGroup,
     bg_down1: wgpu::BindGroup,
     bg_down2: wgpu::BindGroup,
     bg_down3: wgpu::BindGroup,
-    bg_up2: wgpu::BindGroup,
     /// Bind group for `fs_glass` reading `(scene, samp, uniforms, up2, down3)`.
     bg_glass: wgpu::BindGroup,
 }
@@ -437,14 +434,12 @@ impl LiquidGlassPass {
             let down2_tex = make_rgba16f_target(device, "glass kawase down2", w2, h2);
             let down3_tex = make_rgba16f_target(device, "glass kawase down3", w3, h3);
             let up2_tex = make_rgba16f_target(device, "glass kawase up2", w2, h2);
-            let up1_tex = make_rgba16f_target(device, "glass kawase up1", w1, h1);
 
             let scene_view = scene_tex.create_view(&Default::default());
             let down1_view = down1_tex.create_view(&Default::default());
             let down2_view = down2_tex.create_view(&Default::default());
             let down3_view = down3_tex.create_view(&Default::default());
             let up2_view = up2_tex.create_view(&Default::default());
-            let up1_view = up1_tex.create_view(&Default::default());
 
             let bind_single = |label: &str, view: &wgpu::TextureView| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -461,7 +456,6 @@ impl LiquidGlassPass {
             let bg_down1 = bind_single("glass bg down1", &down1_view);
             let bg_down2 = bind_single("glass bg down2", &down2_view);
             let bg_down3 = bind_single("glass bg down3", &down3_view);
-            let bg_up2 = bind_single("glass bg up2", &up2_view);
 
             let bg_glass = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("glass main bg"),
@@ -487,13 +481,10 @@ impl LiquidGlassPass {
                 down3_view,
                 _up2_tex: up2_tex,
                 up2_view,
-                _up1_tex: up1_tex,
-                up1_view,
                 bg_scene,
                 bg_down1,
                 bg_down2,
                 bg_down3,
-                bg_up2,
                 bg_glass,
             });
         }
@@ -510,6 +501,13 @@ impl LiquidGlassPass {
         self.targets.as_ref().map(|t| &t._scene_tex)
     }
 
+    /// Releases offscreen `Rgba16Float` blur pyramid targets (~80–115 MB/window VRAM)
+    /// when Liquid Glass blur is inactive (Reduce Transparency, Grid-only, or disabled).
+    pub fn release_targets(&mut self) {
+        self.targets = None;
+        self.active_blur = false;
+    }
+
     /// Uploads uniforms and instanced `GlassPrimitive` data for this frame.
     pub fn prepare(
         &mut self,
@@ -522,6 +520,8 @@ impl LiquidGlassPass {
         self.active_blur = config.active() && !primitives.is_empty();
         if self.active_blur {
             self.ensure_targets(device, size.0, size.1);
+        } else {
+            self.targets = None;
         }
 
         let u = GlassUniforms {
@@ -583,7 +583,6 @@ impl LiquidGlassPass {
         run(encoder, "kawase down 1/4", &self.down_pipeline, &t.bg_down1, &t.down2_view);
         run(encoder, "kawase down 1/8", &self.down_pipeline, &t.bg_down2, &t.down3_view);
         run(encoder, "kawase up 1/4", &self.up_pipeline, &t.bg_down3, &t.up2_view);
-        run(encoder, "kawase up 1/2", &self.up_pipeline, &t.bg_up2, &t.up1_view);
     }
 
     /// Blits the offscreen `Rgba16Float` scene texture onto the active render pass.

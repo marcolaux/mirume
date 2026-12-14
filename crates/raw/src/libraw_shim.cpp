@@ -56,10 +56,15 @@ static inline uint8_t map_ch(int c) {
 }
 
 static inline uint16_t flip_to_exif(int flip) {
+    // Map all 8 LibRaw `sizes.flip` values to EXIF Orientation 1..=8 (including mirrored orientations).
     switch (flip) {
-        case 3: return 3;
-        case 5: return 8;
-        case 6: return 6;
+        case 1: return 2; // Mirror horizontal
+        case 2: return 4; // Mirror vertical
+        case 3: return 3; // Rotate 180
+        case 4: return 5; // Mirror horizontal + Rotate 270 CW (transpose)
+        case 5: return 8; // Rotate 270 CW (90 CCW)
+        case 6: return 6; // Rotate 90 CW
+        case 7: return 7; // Mirror horizontal + Rotate 90 CW (transverse)
         default: return 1;
     }
 }
@@ -260,7 +265,14 @@ LrUnpackResult lr_unpack_buffer(const uint8_t *buf, size_t len) {
                 int q = ry * 2 + rx;
                 int ay = (ry + static_cast<int>(sz.top_margin & 1)) & 1;
                 int ax = (rx + static_cast<int>(sz.left_margin & 1)) & 1;
-                int c4 = (r.cfa_kind == 0) ? p->COLOR(ay, ax) : 0;
+                int c4 = 0;
+                if (r.cfa_kind == 0) {
+                    c4 = p->COLOR(ay, ax);
+                } else if (r.cfa_kind == 1) {
+                    int xay = (ry + static_cast<int>(sz.top_margin % 6)) % 6;
+                    int xax = (rx + static_cast<int>(sz.left_margin % 6)) % 6;
+                    c4 = map_ch(id.xtrans[xay][xax]);
+                }
                 if (c4 < 0 || c4 > 3) c4 = 0;
 
                 float blk = static_cast<float>(col.cblack[c4]);

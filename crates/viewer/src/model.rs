@@ -1,6 +1,7 @@
 //! Pure viewer state (no GPU): active item, neighbour list, fit/zoom/pan
 //! geometry, and immutable [`ViewerView`] publishing into a [`ViewSlot`].
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,7 @@ use mirume_media::log_color::LogProfile;
 use mirume_video::VideoFrameSource;
 
 /// Minimum and maximum custom zoom factor (image pixel per physical display pixel).
-pub const MIN_ZOOM: f32 = 0.05;
+pub const MIN_ZOOM: f32 = 0.01;
 pub const MAX_ZOOM: f32 = 16.0;
 
 /// Minimum and maximum split divider position (fraction of viewport width).
@@ -421,11 +422,173 @@ pub fn interpolate_hero_transition(
     }
 }
 
+/// Pure deterministic grid layout for multi-image comparison mode.
+///
+/// Cell rectangles are `[x, y, w, h]` in the same coordinate space as the
+/// caller's `viewport` (logical points on the UI thread, physical pixels on
+/// the GPU render thread).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiGridLayout {
+    pub cells: Vec<[f32; 4]>,
+    pub cols: usize,
+    pub rows: usize,
+    pub content_height: f32,
+    pub max_scroll: f32,
+}
+
+/// Computes deterministic multi-image comparison tile cells inside `viewport`
+/// (`[x, y, w, h]`), centering any partial last row horizontally and clamping
+/// `scroll` into `0.0..=max_scroll`.
+#[allow(clippy::too_many_arguments)]
+pub fn multi_grid_rects(
+    count: usize,
+    viewport: [f32; 4],
+    pad_top: f32,
+    pad_bottom: f32,
+    pad_side: f32,
+    gap: f32,
+    min_cell: f32,
+    scroll: f32,
+) -> MultiGridLayout {
+    if count == 0 {
+        return MultiGridLayout {
+            cells: Vec::new(),
+            cols: 0,
+            rows: 0,
+            content_height: 0.0,
+            max_scroll: 0.0,
+        };
+    }
+
+    let pad_top = if pad_top.is_finite() { pad_top.max(0.0) } else { 0.0 };
+    let pad_bottom = if pad_bottom.is_finite() { pad_bottom.max(0.0) } else { 0.0 };
+    let pad_side = if pad_side.is_finite() { pad_side.max(0.0) } else { 0.0 };
+    let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+    let min_cell = if min_cell.is_finite() { min_cell.max(1.0) } else { 1.0 };
+
+    let ix = viewport[0] + pad_side;
+    let iy = viewport[1] + pad_top;
+    let iw = (viewport[2] - 2.0 * pad_side).max(1.0);
+    let ih = (viewport[3] - pad_top - pad_bottom).max(1.0);
+
+    let (cols, rows, cell_w, cell_h, content_height, max_scroll) = match count {
+        1 => (1, 1, iw, ih, ih, 0.0),
+        2 => {
+            let (c, r) = if iw >= ih * 0.9 { (2, 1) } else { (1, 2) };
+            let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
+            let ch = ((ih - gap * (r - 1) as f32) / r as f32).max(1.0);
+            let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
+            (c, r, cw, ch, ch_total, 0.0)
+        }
+        3 => {
+            let (c, r) = if iw / ih >= 1.85 { (3, 1) } else { (2, 2) };
+            let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
+            let ch = ((ih - gap * (r - 1) as f32) / r as f32).max(1.0);
+            let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
+            (c, r, cw, ch, ch_total, 0.0)
+        }
+        4 => {
+            let (c, r) = (2, 2);
+            let cw = ((iw - gap) * 0.5).max(1.0);
+            let ch = ((ih - gap) * 0.5).max(1.0);
+            let ch_total = 2.0 * ch + gap;
+            (c, r, cw, ch, ch_total, 0.0)
+        }
+        _ => {
+            let mut max_cols_fit_width = 1usize;
+            for c in 1..=count {
+                let cw = (iw - gap * (c - 1) as f32) / c as f32;
+                if cw >= min_cell {
+                    max_cols_fit_width = c;
+                } else {
+                    break;
+                }
+            }
+
+            let mut best_fit: Option<(usize, usize, f32, f32, f32, f32)> = None;
+            for c in 1..=max_cols_fit_width {
+                let r = count.div_ceil(c);
+                let needed_h = r as f32 * min_cell + (r - 1) as f32 * gap;
+                if needed_h <= ih + 1e-3 {
+                    let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
+                    let ch = ((ih - gap * (r - 1) as f32) / r as f32).max(1.0);
+                    let score = cw.min(ch);
+                    let area = cw * ch;
+                    let better = match best_fit {
+                        None => true,
+                        Some((_, _, _, _, best_score, best_area)) => {
+                            score > best_score + 1e-4
+                                || ((score - best_score).abs() <= 1e-4 && area > best_area)
+                        }
+                    };
+                    if better {
+                        best_fit = Some((c, r, cw, ch, score, area));
+                    }
+                }
+            }
+
+            if let Some((c, r, cw, ch, _, _)) = best_fit {
+                let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
+                (c, r, cw, ch, ch_total, 0.0)
+            } else {
+                let c = max_cols_fit_width;
+                let r = count.div_ceil(c);
+                let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
+                let ch = (cw * 0.78).max(min_cell);
+                let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
+                let max_s = (ch_total - ih).max(0.0);
+                (c, r, cw, ch, ch_total, max_s)
+            }
+        }
+    };
+
+    let clamped_scroll = if scroll.is_finite() { scroll.clamp(0.0, max_scroll) } else { 0.0 };
+    let mut cells = Vec::with_capacity(count);
+    for idx in 0..count {
+        let row = idx / cols;
+        let col = idx % cols;
+        let items_in_row = if row + 1 == rows { count - row * cols } else { cols };
+        let row_w = items_in_row as f32 * cell_w + (items_in_row.saturating_sub(1)) as f32 * gap;
+        let row_x0 = ix + (iw - row_w) * 0.5;
+        let x = row_x0 + col as f32 * (cell_w + gap);
+        let y = iy + row as f32 * (cell_h + gap) - clamped_scroll;
+        cells.push([x, y, cell_w, cell_h]);
+    }
+
+    MultiGridLayout { cells, cols, rows, content_height, max_scroll }
+}
+
+/// Display style of the viewer's GPU mask overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ViewerMaskOverlayStyle {
+    /// Swift rubylith red tint `(1.0, 0.15, 0.10)`.
+    #[default]
+    Red,
+    /// Translucent green tint `(0.15, 0.90, 0.32)`.
+    Green,
+    /// Grayscale matte (`0` = unmasked black, `1` = full-mask white).
+    BlackAndWhite,
+}
+
 /// Immutable snapshot handed from the UI thread to the render thread.
 #[derive(Clone)]
 pub struct ViewerView {
     pub items: Arc<Vec<ViewerItem>>,
     pub current: Option<usize>,
+    /// Multi-image comparison items (`len() >= 2` activates multi-image GPU grid).
+    pub multi_items: Arc<Vec<ViewerItem>>,
+    /// Optional set of edited item IDs that should prefer edited stand-in thumbnails
+    /// over unedited embedded previews in multi-image comparison mode.
+    pub multi_edited_ids: Arc<HashSet<i64>>,
+    /// Vertical scroll offset in physical pixels for multi-image comparison mode.
+    pub multi_scroll_px: f32,
+    /// Multi-image grid padding & sizing in physical pixels (multiply logical
+    /// UI points by `pixels_per_point` so GPU tiles match UI overlays 1:1).
+    pub multi_pad_top_px: f32,
+    pub multi_pad_bottom_px: f32,
+    pub multi_pad_side_px: f32,
+    pub multi_gap_px: f32,
+    pub multi_min_cell_px: f32,
     pub zoom: ZoomMode,
     /// `+1` when stepping forward, `-1` when stepping backward.
     pub direction: i8,
@@ -456,8 +619,12 @@ pub struct ViewerView {
     pub magnifier: Option<MagnifierRequest>,
     /// Currently selected layer index in the Inspector (drives O(1) `below_active_cache`).
     pub active_layer_index: Option<usize>,
-    /// Layer index visualized in ruby-red when Red Mask Overlay (`M`) is active.
+    /// Layer index visualized when Mask Overlay (`M` or active drag) is active.
     pub mask_overlay_layer: Option<usize>,
+    /// Visual style of the GPU mask overlay (`Red` rubylith, `Green`, or `BlackAndWhite` matte).
+    pub mask_overlay_style: ViewerMaskOverlayStyle,
+    /// Opacity strength percentage (`0..=100`, Swift `55` pinned / `30` while actively dragging).
+    pub mask_overlay_alpha_pct: u8,
     /// Optional custom `.cube` LUT resolver (in addition to bundled `spektrafilm` LUTs).
     pub lut_resolver: Option<Arc<dyn LutResolver>>,
     pub lut_resolver_serial: u64,
@@ -577,6 +744,14 @@ impl AsShotWbSlot {
 pub struct ViewerModel {
     items: Arc<Vec<ViewerItem>>,
     current: Option<usize>,
+    multi_items: Arc<Vec<ViewerItem>>,
+    multi_edited_ids: Arc<HashSet<i64>>,
+    multi_scroll_px: f32,
+    multi_pad_top_px: f32,
+    multi_pad_bottom_px: f32,
+    multi_pad_side_px: f32,
+    multi_gap_px: f32,
+    multi_min_cell_px: f32,
     zoom: ZoomMode,
     direction: i8,
     video_source: Option<VideoFrameSource>,
@@ -592,6 +767,8 @@ pub struct ViewerModel {
     magnifier: Option<MagnifierRequest>,
     active_layer_index: Option<usize>,
     mask_overlay_layer: Option<usize>,
+    mask_overlay_style: ViewerMaskOverlayStyle,
+    mask_overlay_alpha_pct: u8,
     lut_resolver: Option<Arc<dyn LutResolver>>,
     lut_resolver_serial: u64,
     external_masks: Option<Arc<ExternalMaskProvider>>,
@@ -612,6 +789,14 @@ impl ViewerModel {
         Self {
             items: Arc::new(Vec::new()),
             current: None,
+            multi_items: Arc::new(Vec::new()),
+            multi_edited_ids: Arc::new(HashSet::new()),
+            multi_scroll_px: 0.0,
+            multi_pad_top_px: 16.0,
+            multi_pad_bottom_px: 16.0,
+            multi_pad_side_px: 16.0,
+            multi_gap_px: 12.0,
+            multi_min_cell_px: 200.0,
             zoom: ZoomMode::Fit,
             direction: 1,
             video_source: None,
@@ -627,6 +812,8 @@ impl ViewerModel {
             magnifier: None,
             active_layer_index: None,
             mask_overlay_layer: None,
+            mask_overlay_style: ViewerMaskOverlayStyle::Red,
+            mask_overlay_alpha_pct: 55,
             lut_resolver: None,
             lut_resolver_serial: 0,
             external_masks: None,
@@ -651,6 +838,76 @@ impl ViewerModel {
 
     pub fn items(&self) -> &Arc<Vec<ViewerItem>> {
         &self.items
+    }
+
+    pub fn multi_items(&self) -> &Arc<Vec<ViewerItem>> {
+        &self.multi_items
+    }
+
+    /// Sets the multi-image comparison item list (`len() >= 2` activates
+    /// multi-image comparison rendering; empty or `len() < 2` returns to
+    /// single-image mode).
+    pub fn set_multi_items(&mut self, items: Arc<Vec<ViewerItem>>) {
+        if !Arc::ptr_eq(&self.multi_items, &items) && *self.multi_items != *items {
+            self.multi_items = items;
+            self.dirty = true;
+        }
+    }
+
+    pub fn multi_edited_ids(&self) -> &Arc<HashSet<i64>> {
+        &self.multi_edited_ids
+    }
+
+    /// Sets the item IDs that have non-neutral edits and should prefer edited
+    /// stand-in thumbnails in multi-image comparison mode.
+    pub fn set_multi_edited_ids(&mut self, ids: Arc<HashSet<i64>>) {
+        if !Arc::ptr_eq(&self.multi_edited_ids, &ids) && *self.multi_edited_ids != *ids {
+            self.multi_edited_ids = ids;
+            self.dirty = true;
+        }
+    }
+
+    pub fn multi_scroll_px(&self) -> f32 {
+        self.multi_scroll_px
+    }
+
+    /// Sets the vertical scroll offset (in physical pixels) for multi-image mode.
+    pub fn set_multi_scroll_px(&mut self, scroll_px: f32) {
+        let s = if scroll_px.is_finite() { scroll_px.max(0.0) } else { 0.0 };
+        if (self.multi_scroll_px - s).abs() > 1e-3 {
+            self.multi_scroll_px = s;
+            self.dirty = true;
+        }
+    }
+
+    /// Sets multi-image layout padding, gap, and minimum cell edge in physical pixels
+    /// so the GPU renderer and UI overlay compute identical tile rects.
+    pub fn set_multi_layout_px(
+        &mut self,
+        pad_top_px: f32,
+        pad_bottom_px: f32,
+        pad_side_px: f32,
+        gap_px: f32,
+        min_cell_px: f32,
+    ) {
+        let pt = if pad_top_px.is_finite() { pad_top_px.max(0.0) } else { 0.0 };
+        let pb = if pad_bottom_px.is_finite() { pad_bottom_px.max(0.0) } else { 0.0 };
+        let ps = if pad_side_px.is_finite() { pad_side_px.max(0.0) } else { 0.0 };
+        let g = if gap_px.is_finite() { gap_px.max(0.0) } else { 0.0 };
+        let mc = if min_cell_px.is_finite() { min_cell_px.max(1.0) } else { 1.0 };
+        if (self.multi_pad_top_px - pt).abs() > 1e-3
+            || (self.multi_pad_bottom_px - pb).abs() > 1e-3
+            || (self.multi_pad_side_px - ps).abs() > 1e-3
+            || (self.multi_gap_px - g).abs() > 1e-3
+            || (self.multi_min_cell_px - mc).abs() > 1e-3
+        {
+            self.multi_pad_top_px = pt;
+            self.multi_pad_bottom_px = pb;
+            self.multi_pad_side_px = ps;
+            self.multi_gap_px = g;
+            self.multi_min_cell_px = mc;
+            self.dirty = true;
+        }
     }
 
     pub fn current(&self) -> Option<usize> {
@@ -811,6 +1068,15 @@ impl ViewerModel {
         }
     }
 
+    pub fn set_mask_overlay_style(&mut self, style: ViewerMaskOverlayStyle, alpha_pct: u8) {
+        let clamped = alpha_pct.min(100);
+        if self.mask_overlay_style != style || self.mask_overlay_alpha_pct != clamped {
+            self.mask_overlay_style = style;
+            self.mask_overlay_alpha_pct = clamped;
+            self.dirty = true;
+        }
+    }
+
     pub fn set_lut_resolver(&mut self, resolver: Option<Arc<dyn LutResolver>>) {
         self.lut_resolver = resolver;
         self.lut_resolver_serial = self.lut_resolver_serial.wrapping_add(1);
@@ -917,12 +1183,8 @@ impl ViewerModel {
             ZoomMode::Fit => (fit, [0.0, 0.0]),
             ZoomMode::Custom { scale, pan } => (scale, pan),
         };
-        let next_scale = (cur_scale * factor).clamp(MIN_ZOOM.min(fit), MAX_ZOOM);
-        // Snap back to Fit when zooming out to or below fit scale.
-        if next_scale <= fit * 1.001 && factor < 1.0 {
-            self.set_fit();
-            return;
-        }
+        let min_scale = (fit * 0.10).clamp(MIN_ZOOM, fit.min(MAX_ZOOM));
+        let next_scale = (cur_scale * factor).clamp(min_scale, MAX_ZOOM);
         let ratio = next_scale / cur_scale.max(1e-6);
         let rel_x = anchor_px[0] - viewport_px[0] * 0.5;
         let rel_y = anchor_px[1] - viewport_px[1] * 0.5;
@@ -1012,6 +1274,14 @@ impl ViewerModel {
         ViewerView {
             items: Arc::clone(&self.items),
             current: self.current,
+            multi_items: Arc::clone(&self.multi_items),
+            multi_edited_ids: Arc::clone(&self.multi_edited_ids),
+            multi_scroll_px: self.multi_scroll_px,
+            multi_pad_top_px: self.multi_pad_top_px,
+            multi_pad_bottom_px: self.multi_pad_bottom_px,
+            multi_pad_side_px: self.multi_pad_side_px,
+            multi_gap_px: self.multi_gap_px,
+            multi_min_cell_px: self.multi_min_cell_px,
             zoom: self.zoom,
             direction: self.direction,
             video_source: self.video_source.clone(),
@@ -1027,6 +1297,8 @@ impl ViewerModel {
             magnifier: self.magnifier,
             active_layer_index: self.active_layer_index,
             mask_overlay_layer: self.mask_overlay_layer,
+            mask_overlay_style: self.mask_overlay_style,
+            mask_overlay_alpha_pct: self.mask_overlay_alpha_pct,
             lut_resolver: self.lut_resolver.clone(),
             lut_resolver_serial: self.lut_resolver_serial,
             external_masks: self.external_masks.clone(),
@@ -1217,6 +1489,57 @@ mod tests {
     }
 
     #[test]
+    fn zoom_out_below_fit_scales_smoothly_and_resets_to_fit() {
+        let mut m = ViewerModel::new();
+        m.set_items(items(1));
+        m.set_current(Some(0));
+        let vp = [1000.0, 800.0];
+        let img = [4000.0, 3000.0]; // fit_scale = 0.25
+        let fit = fit_scale(img[0], img[1], vp[0], vp[1]);
+        let anchor = [500.0, 400.0];
+
+        // Zooming out from Fit must shrink smoothly below Fit instead of snapping back to Fit.
+        m.zoom_by(0.5, anchor, vp, img);
+        match m.zoom() {
+            ZoomMode::Custom { scale, pan } => {
+                assert!((scale - fit * 0.5).abs() < 1e-4, "expected 50% of fit, got {scale}");
+                assert_eq!(pan, [0.0, 0.0]);
+            }
+            ZoomMode::Fit => panic!("zooming out from Fit must allow zoomed-out Custom scale"),
+        }
+
+        // Further zooming out reaches the 10%-of-fit floor (clamped above MIN_ZOOM = 0.01).
+        for _ in 0..20 {
+            m.zoom_by(0.5, anchor, vp, img);
+        }
+        let expected_floor = (fit * 0.10).max(MIN_ZOOM);
+        match m.zoom() {
+            ZoomMode::Custom { scale, pan } => {
+                assert!((scale - expected_floor).abs() < 1e-4, "expected floor {expected_floor}, got {scale}");
+                assert_eq!(pan, [0.0, 0.0]);
+            }
+            ZoomMode::Fit => panic!("must stay at zoomed-out floor"),
+        }
+
+        // Huge 100MP image in a compact pane can also zoom well below legacy 0.05 floor.
+        let huge_img = [10_000.0, 8_000.0]; // fit_scale = 0.10 -> floor = 0.01
+        m.set_fit();
+        for _ in 0..20 {
+            m.zoom_by(0.5, anchor, vp, huge_img);
+        }
+        match m.zoom() {
+            ZoomMode::Custom { scale, .. } => {
+                assert!((scale - MIN_ZOOM).abs() < 1e-4, "expected MIN_ZOOM {MIN_ZOOM}, got {scale}");
+            }
+            ZoomMode::Fit => panic!("huge image must zoom out to MIN_ZOOM"),
+        }
+
+        // Toggling zoom returns cleanly to Fit from any zoomed-out state.
+        m.toggle_fit_or_actual(anchor, vp, img);
+        assert_eq!(m.zoom(), ZoomMode::Fit);
+    }
+
+    #[test]
     fn rendition_key_separates_raw_and_companion_jpeg_with_same_id() {
         let raw = ViewerItem {
             id: 42,
@@ -1348,5 +1671,94 @@ mod tests {
         assert!(!MagnifierRequest { zoom: 0.0, ..keystone }.is_valid());
         assert!(!MagnifierRequest { norm_pos: [f32::NAN, 0.5], ..keystone }.is_valid());
         assert!(!MagnifierRequest { center_px: [100.0, f32::INFINITY], ..keystone }.is_valid());
+    }
+
+    #[test]
+    fn multi_grid_rects_layouts_and_centering() {
+        // 0 items -> empty.
+        let l0 = multi_grid_rects(0, [0.0, 0.0, 1000.0, 800.0], 10.0, 10.0, 10.0, 8.0, 180.0, 0.0);
+        assert!(l0.cells.is_empty());
+        assert_eq!((l0.cols, l0.rows), (0, 0));
+        assert_eq!(l0.max_scroll, 0.0);
+
+        // 1 item -> fills inner area.
+        let l1 = multi_grid_rects(1, [20.0, 30.0, 1000.0, 800.0], 40.0, 20.0, 10.0, 8.0, 180.0, 0.0);
+        assert_eq!((l1.cols, l1.rows), (1, 1));
+        assert_eq!(l1.cells, vec![[30.0, 70.0, 980.0, 740.0]]);
+
+        // 2 items: wide -> 2x1, tall -> 1x2.
+        let l2w = multi_grid_rects(2, [0.0, 0.0, 1000.0, 800.0], 0.0, 0.0, 0.0, 10.0, 180.0, 0.0);
+        assert_eq!((l2w.cols, l2w.rows), (2, 1));
+        assert!((l2w.cells[0][2] - 495.0).abs() < 1e-3);
+        assert!((l2w.cells[1][0] - 505.0).abs() < 1e-3);
+        let l2t = multi_grid_rects(2, [0.0, 0.0, 600.0, 1000.0], 0.0, 0.0, 0.0, 10.0, 180.0, 0.0);
+        assert_eq!((l2t.cols, l2t.rows), (1, 2));
+        assert!((l2t.cells[1][1] - 505.0).abs() < 1e-3);
+
+        // 3 items: ultrawide (>= 1.85) -> 3x1; normal -> 2x2 with 3rd tile centered horizontally.
+        let l3w = multi_grid_rects(3, [0.0, 0.0, 1900.0, 1000.0], 0.0, 0.0, 0.0, 10.0, 180.0, 0.0);
+        assert_eq!((l3w.cols, l3w.rows), (3, 1));
+        let l3s = multi_grid_rects(3, [0.0, 0.0, 1000.0, 800.0], 0.0, 0.0, 0.0, 10.0, 180.0, 0.0);
+        assert_eq!((l3s.cols, l3s.rows), (2, 2));
+        assert!((l3s.cells[2][0] - (1000.0 - l3s.cells[2][2]) * 0.5).abs() < 1e-3);
+
+        // 4 items -> 2x2.
+        let l4 = multi_grid_rects(4, [0.0, 0.0, 1000.0, 800.0], 0.0, 0.0, 0.0, 10.0, 180.0, 0.0);
+        assert_eq!((l4.cols, l4.rows), (2, 2));
+        assert_eq!(l4.cells.len(), 4);
+
+        // 5 items fitting in 1000x800 with min_cell=180 -> 3x2, row 2 centered.
+        let l5 = multi_grid_rects(5, [0.0, 0.0, 1000.0, 800.0], 0.0, 0.0, 0.0, 10.0, 180.0, 0.0);
+        assert_eq!((l5.cols, l5.rows), (3, 2));
+        assert_eq!(l5.max_scroll, 0.0);
+        let row2_left = l5.cells[3][0];
+        let row2_right = l5.cells[4][0] + l5.cells[4][2];
+        assert!(((row2_left + row2_right) * 0.5 - 500.0).abs() < 1e-2);
+
+        // 20 items -> scrollable vertical grid; scroll is clamped to 0..=max_scroll.
+        let l20 = multi_grid_rects(20, [0.0, 0.0, 1000.0, 600.0], 10.0, 10.0, 10.0, 10.0, 200.0, 0.0);
+        assert_eq!(l20.cols, 4);
+        assert_eq!(l20.rows, 5);
+        assert!(l20.max_scroll > 0.0);
+        let l20_scrolled = multi_grid_rects(
+            20,
+            [0.0, 0.0, 1000.0, 600.0],
+            10.0,
+            10.0,
+            10.0,
+            10.0,
+            200.0,
+            l20.max_scroll + 500.0,
+        );
+        assert!((l20.cells[0][1] - l20_scrolled.cells[0][1] - l20.max_scroll).abs() < 1e-2);
+    }
+
+    #[test]
+    fn viewer_model_publishes_multi_image_state() {
+        let mut m = ViewerModel::new();
+        assert!(m.publish());
+        assert!(!m.publish());
+
+        let multi = items(3);
+        m.set_multi_items(Arc::clone(&multi));
+        m.set_multi_edited_ids(Arc::new(HashSet::from([1i64])));
+        m.set_multi_layout_px(24.0, 20.0, 16.0, 14.0, 220.0);
+        m.set_multi_scroll_px(42.5);
+        assert!(m.publish());
+        let v = m.view_slot().latest().unwrap();
+        assert_eq!(v.multi_items.len(), 3);
+        assert!(v.multi_edited_ids.contains(&1));
+        assert_eq!(v.multi_pad_top_px, 24.0);
+        assert_eq!(v.multi_pad_bottom_px, 20.0);
+        assert_eq!(v.multi_pad_side_px, 16.0);
+        assert_eq!(v.multi_gap_px, 14.0);
+        assert_eq!(v.multi_min_cell_px, 220.0);
+        assert_eq!(v.multi_scroll_px, 42.5);
+
+        // Re-setting identical values does not mark dirty.
+        m.set_multi_items(multi);
+        m.set_multi_scroll_px(42.5);
+        m.set_multi_layout_px(24.0, 20.0, 16.0, 14.0, 220.0);
+        assert!(!m.publish());
     }
 }

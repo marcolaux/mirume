@@ -572,7 +572,7 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
         // A frame-rate cap: wait out the rest of the interval (a few hundred
         // microseconds early, so the present still lands on the vsync).
         if !min_interval.is_zero() && let Some(last) = last_present {
-            let due = last + min_interval - Duration::from_micros(1500);
+            let due = last + min_interval.saturating_sub(Duration::from_micros(1500));
             let now = Instant::now();
             if due > now {
                 std::thread::sleep(due - now);
@@ -631,6 +631,8 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
         }
         if has_glass {
             glass.prepare(&gpu.device, &gpu.queue, (config.width, config.height), glass_config, &glass_primitives);
+        } else {
+            glass.release_targets();
         }
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         if use_glass_blur {

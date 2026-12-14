@@ -686,8 +686,26 @@ impl Session {
         let preset = req.preset();
 
         let dest_gate = WriteGate::new();
-        // Protect source card and all existing library roots (except destination if already added).
+        // Protect source card, app data dir, registered export folders, mounted camera cards,
+        // DB-mapped Immich media roots, and all existing library roots (except destination if already added).
         let _ = dest_gate.protect(&source_canon);
+        let _ = dest_gate.forbid_card_root(&source_canon);
+        if let Some(lib_dir) = self.library.path().and_then(|p| p.parent()) {
+            let _ = dest_gate.protect(lib_dir);
+        }
+        for card in self.mounted_camera_cards() {
+            let _ = dest_gate.forbid_card_root(&card.volume.mount_point);
+        }
+        if let Ok(prefixes) = self.library.all_immich_local_prefixes() {
+            for lp in prefixes {
+                let _ = dest_gate.forbid_immich_root(Path::new(&lp));
+            }
+        }
+        if let Ok(exp_paths) = self.library.export_folder_paths() {
+            for exp in exp_paths {
+                let _ = dest_gate.protect(Path::new(&exp));
+            }
+        }
         let dest_canon = req.destination.canonicalize().unwrap_or_else(|_| req.destination.clone());
         for root in &self.roots {
             if !dest_canon.starts_with(root) {
@@ -696,6 +714,10 @@ impl Session {
         }
         dest_gate
             .allow(&req.destination)
+            .map_err(|e| CommandError::Failed(format!("import destination refused: {e}")))?;
+        // Verify destination itself passes WriteGate card/Immich checks even when already existing.
+        dest_gate
+            .check(&req.destination.join(".mirume-import-probe"))
             .map_err(|e| CommandError::Failed(format!("import destination refused: {e}")))?;
         if !req.destination.exists() {
             dest_gate
@@ -977,13 +999,27 @@ impl Session {
             .into_iter()
             .map(|c| c.volume.id)
             .collect();
-        let trash_gate = TrashGate::new(std::iter::empty::<PathBuf>(), card_vols);
+        let mut protected_folders: Vec<PathBuf> = Vec::new();
+        if let Some(lib_dir) = self.library.path().and_then(|p| p.parent()) {
+            protected_folders.push(lib_dir.to_path_buf());
+        }
+        if let Ok(prefixes) = self.library.all_immich_local_prefixes() {
+            for lp in prefixes {
+                protected_folders.push(PathBuf::from(lp));
+            }
+        }
+        let trash_gate = TrashGate::new(protected_folders, card_vols);
         let outcome = match backend {
             Some(b) => trash_gate.move_to_trash_with(&candidates, b),
             None => trash_gate.move_to_trash(&candidates),
         };
 
         if !outcome.forgotten.is_empty() {
+            // Clear `file_bin` entries before marking missing so trashed files do not
+            // remain stuck in both Bin and Missing Files simultaneously.
+            for &fk in &outcome.forgotten {
+                let _ = self.library.set_binned(fk, false);
+            }
             self.library.mark_missing(&outcome.forgotten).map_err(db_error)?;
         }
         if !outcome.moves.is_empty() {
@@ -1166,7 +1202,7 @@ impl Session {
         media_path: &Path,
         recipe: &EditRecipe,
     ) -> Result<PathBuf, CommandError> {
-        if crate::is_under_immich_marker(media_path) {
+        if crate::is_under_immich_marker(media_path) || self.is_in_db_immich_mapping(media_path) {
             return Err(CommandError::Failed(format!(
                 "refused: {} is inside an Immich media root",
                 media_path.display()
@@ -1189,10 +1225,31 @@ impl Session {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(CommandError::Failed(format!("open {}: {e}", sidecar.display()))),
         };
+        // Non-destructive invariant 3: never overwrite foreign `crs:` edits (e.g. Lightroom)
+        // whose canonical hash does not match our own `mirume:crsHash`.
+        if let Some(ref xml_str) = existing
+            && compute_foreign_crs_digest(xml_str.as_bytes()).is_some()
+        {
+            return Err(CommandError::Failed(format!(
+                "refused: {} contains foreign develop settings (not written by Mirume)",
+                sidecar.display()
+            )));
+        }
         let xml = build_develop_crs_xmp_xml(existing.as_deref(), recipe)
             .map_err(|e| CommandError::Failed(format!("serialize XMP crs: {e}")))?;
         gate.write_xmp_sidecar(media_path, &sidecar, xml.as_bytes())
             .map_err(|e| CommandError::Failed(e.to_string()))
+    }
+
+    fn is_in_db_immich_mapping(&self, path: &Path) -> bool {
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.library.all_immich_local_prefixes().ok().is_some_and(|prefixes| {
+            prefixes.into_iter().any(|lp| {
+                let lp_path = PathBuf::from(&lp);
+                let lp_canon = lp_path.canonicalize().unwrap_or(lp_path);
+                resolved.starts_with(&lp_canon) || path.starts_with(&lp)
+            })
+        })
     }
 
     fn is_on_camera_card(&self, path: &Path) -> bool {
@@ -1443,44 +1500,13 @@ fn build_develop_crs_xmp_xml(existing_xml: Option<&str>, recipe: &EditRecipe) ->
         crs_attrs.push(("crs:WhiteBalance", "As Shot".to_owned()));
     }
 
-    let prev_meta = existing_xml.map(mirume_media::xmp::parse_xmp_full).unwrap_or_default();
-
-    let mut attr_lines = String::new();
-    for (k, v) in &crs_attrs {
-        attr_lines.push_str(&format!("\n    {k}=\"{v}\""));
-    }
-
-    let base_doc = format!(
-        "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
-         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
-          <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
-           <rdf:Description rdf:about=\"\"\n\
-             xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"{attr_lines}/>\n\
-          </rdf:RDF>\n\
-         </x:xmpmeta>\n\
-         <?xpacket end=\"w\"?>"
-    );
-
-    let extracted = extract_crs_settings(base_doc.as_bytes()).map_err(|e| e.to_string())?;
+    // Compute canonical `mirume:crsHash` over the serialized `crs:` attributes, then
+    // surgically merge ONLY those attributes + `mirume:crsHash` into `existing_xml`
+    // so every foreign namespace (IPTC, GPS, exif, xmpMM, Bridge, ratings, tags) is preserved verbatim.
+    let probe_doc = mirume_media::xmp::merge_crs_attributes(None, &crs_attrs, "")
+        .map_err(|e| e.to_string())?;
+    let extracted = extract_crs_settings(probe_doc.as_bytes()).map_err(|e| e.to_string())?;
     let own_hash = crs_hash(&canonical_crs(&extracted));
-
-    let rating_patch = match prev_meta.rating {
-        Some(r) if r != 0 => RatingPatch::Set(r),
-        _ => RatingPatch::Keep,
-    };
-    let label_patch = match prev_meta.label {
-        Some(ref l) if !l.trim().is_empty() => LabelPatch::Set(l.clone()),
-        _ => LabelPatch::Keep,
-    };
-    let keywords_patch = (!prev_meta.keywords.is_empty()).then_some(prev_meta.keywords);
-
-    let patch = XmpPatch {
-        rating: rating_patch,
-        label: label_patch,
-        keywords: keywords_patch,
-        crs_hash: CrsHashPatch::Set(own_hash),
-    };
-    Ok(merge_xmp(Some(&base_doc), &patch)
-        .map_err(|e| e.to_string())?
-        .unwrap_or(base_doc))
+    mirume_media::xmp::merge_crs_attributes(existing_xml, &crs_attrs, &own_hash)
+        .map_err(|e| e.to_string())
 }

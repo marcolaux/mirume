@@ -420,6 +420,278 @@ pub fn compute_mask_bounds(mask: &[f32], width: u32, height: u32) -> Option<Mask
     any.then_some(MaskBounds { x0: min_x, y0: min_y, x1: max_x, y1: max_y })
 }
 
+/// Returns `true` if evaluating `mask` depends on image pixel values (`ColorRange`,
+/// `LuminanceRange`, or selective `Linear`/`Radial` gradients).
+pub fn mask_depends_on_image(mask: &SwiftMask) -> bool {
+    mask.components.iter().any(|c| match &c.shape {
+        MaskShape::ColorRange(_) | MaskShape::LuminanceRange(_) => true,
+        MaskShape::Linear(g) => g.is_selective(),
+        MaskShape::Radial(g) => g.is_selective(),
+        _ => false,
+    })
+}
+
+fn union_mask_bounds(a: Option<MaskBounds>, b: Option<MaskBounds>) -> Option<MaskBounds> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(MaskBounds {
+            x0: a.x0.min(b.x0),
+            y0: a.y0.min(b.y0),
+            x1: a.x1.max(b.x1),
+            y1: a.y1.max(b.y1),
+        }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn intersect_mask_bounds(a: Option<MaskBounds>, b: Option<MaskBounds>) -> Option<MaskBounds> {
+    let (a, b) = (a?, b?);
+    let x0 = a.x0.max(b.x0);
+    let y0 = a.y0.max(b.y0);
+    let x1 = a.x1.min(b.x1);
+    let y1 = a.y1.min(b.y1);
+    (x0 < x1 && y0 < y1).then_some(MaskBounds { x0, y0, x1, y1 })
+}
+
+fn expand_mask_bounds(b: MaskBounds, pad: u32, w: u32, h: u32) -> MaskBounds {
+    MaskBounds {
+        x0: b.x0.saturating_sub(pad),
+        y0: b.y0.saturating_sub(pad),
+        x1: b.x1.saturating_add(pad).min(w),
+        y1: b.y1.saturating_add(pad).min(h),
+    }
+}
+
+fn feather_pad_px(feather: f64, long: f64) -> u32 {
+    if feather <= 0.0 {
+        0
+    } else {
+        let sigma = feather_sigma(feather, long);
+        if sigma <= 1e-4 {
+            0
+        } else {
+            ((sigma * 3.0).ceil() as usize).clamp(1, MAX_FEATHER_RADIUS) as u32
+        }
+    }
+}
+
+/// Clips the unit square `[0, 1]^2` against `(x - ex)*dx + (y - ey)*dy <= 0`
+/// and returns its conservative `[min_x, min_y, max_x, max_y]` AABB in `[0, 1]`.
+fn clip_unit_square_halfplane(ex: f64, ey: f64, dx: f64, dy: f64) -> Option<(f64, f64, f64, f64)> {
+    let f = |p: (f64, f64)| (p.0 - ex) * dx + (p.1 - ey) * dy;
+    let poly = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let mut out = Vec::with_capacity(5);
+    for i in 0..4 {
+        let a = poly[i];
+        let b = poly[(i + 1) & 3];
+        let fa = f(a);
+        let fb = f(b);
+        let a_in = fa <= 0.0;
+        let b_in = fb <= 0.0;
+        match (a_in, b_in) {
+            (true, true) => out.push(b),
+            (true, false) => {
+                let t = fa / (fa - fb);
+                out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+            (false, true) => {
+                let t = fa / (fa - fb);
+                out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+                out.push(b);
+            }
+            (false, false) => {}
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let mut min_x = 1.0f64;
+    let mut min_y = 1.0f64;
+    let mut max_x = 0.0f64;
+    let mut max_y = 0.0f64;
+    for (x, y) in out {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    Some((min_x.clamp(0.0, 1.0), min_y.clamp(0.0, 1.0), max_x.clamp(0.0, 1.0), max_y.clamp(0.0, 1.0)))
+}
+
+/// Computes conservative analytical tight pixel bounds `[x0, y0, x1, y1)` directly on CPU
+/// from [`SwiftMask`] geometry without reading back the GPU mask texture.
+///
+/// Guaranteed to cover every pixel where the evaluated mask exceeds [`MASK_BOUNDS_THRESHOLD`].
+pub fn compute_analytical_mask_bounds(
+    mask: &SwiftMask,
+    width: u32,
+    height: u32,
+    external: Option<&ExternalMaskProvider>,
+    invert: bool,
+) -> Option<MaskBounds> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let full = MaskBounds { x0: 0, y0: 0, x1: width, y1: height };
+    if invert {
+        return Some(full);
+    }
+    if mask.components.is_empty() {
+        return None;
+    }
+
+    let wf = f64::from(width);
+    let hf = f64::from(height);
+    let long = wf.max(hf);
+    let mut acc: Option<MaskBounds> = None;
+
+    for (idx, comp) in mask.components.iter().enumerate() {
+        let mut cb: Option<MaskBounds> = if comp.is_inverted {
+            Some(full)
+        } else {
+            match &comp.shape {
+                MaskShape::Full | MaskShape::ColorRange(_) | MaskShape::LuminanceRange(_) => Some(full),
+                MaskShape::Linear(g) => {
+                    let dx_px = (g.end.x - g.start.x) * wf;
+                    let dy_px = (g.end.y - g.start.y) * hf;
+                    let len2 = dx_px * dx_px + dy_px * dy_px;
+                    if len2 <= 1e-6 {
+                        Some(full)
+                    } else {
+                        clip_unit_square_halfplane(g.end.x, g.end.y, dx_px * wf, dy_px * hf).and_then(
+                            |(mx0, my0, mx1, my1)| {
+                                let x0 = ((mx0 * wf).floor() as i64 - 1).clamp(0, i64::from(width)) as u32;
+                                let y0 = ((my0 * hf).floor() as i64 - 1).clamp(0, i64::from(height)) as u32;
+                                let x1 = ((mx1 * wf).ceil() as i64 + 1).clamp(0, i64::from(width)) as u32;
+                                let y1 = ((my1 * hf).ceil() as i64 + 1).clamp(0, i64::from(height)) as u32;
+                                (x0 < x1 && y0 < y1).then_some(MaskBounds { x0, y0, x1, y1 })
+                            },
+                        )
+                    }
+                }
+                MaskShape::Radial(g) => {
+                    let cx = g.center.x * wf;
+                    let cy = g.center.y * hf;
+                    let rx = (g.radius_x * long).max(1.0);
+                    let ry = (g.radius_y * long).max(1.0);
+                    let u_max = match g.falloff {
+                        RadialFalloff::Plain => 1.0,
+                        RadialFalloff::Bell => {
+                            let (a, p) = bell_shape(g.feather);
+                            f64::from(a) * 512.0_f64.powf(1.0 / f64::from(p).max(1e-3))
+                        }
+                    };
+                    let erx = rx * u_max;
+                    let ery = ry * u_max;
+                    let rad = g.angle * std::f64::consts::PI / 180.0;
+                    let (sin_a, cos_a) = rad.sin_cos();
+                    let half_w = (erx * cos_a).hypot(ery * sin_a);
+                    let half_h = (erx * sin_a).hypot(ery * cos_a);
+                    let x0 = ((cx - half_w).floor() as i64 - 1).clamp(0, i64::from(width)) as u32;
+                    let y0 = ((cy - half_h).floor() as i64 - 1).clamp(0, i64::from(height)) as u32;
+                    let x1 = ((cx + half_w).ceil() as i64 + 1).clamp(0, i64::from(width)) as u32;
+                    let y1 = ((cy + half_h).ceil() as i64 + 1).clamp(0, i64::from(height)) as u32;
+                    (x0 < x1 && y0 < y1).then_some(MaskBounds { x0, y0, x1, y1 })
+                }
+                MaskShape::Brush(strokes) => {
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for s in &strokes.strokes {
+                        if s.is_eraser || s.points.is_empty() {
+                            continue;
+                        }
+                        let r = (s.radius * long).max(0.75);
+                        for p in &s.points {
+                            let px = p.x * wf;
+                            let py = p.y * hf;
+                            min_x = min_x.min(px - r);
+                            min_y = min_y.min(py - r);
+                            max_x = max_x.max(px + r);
+                            max_y = max_y.max(py + r);
+                        }
+                    }
+                    if !min_x.is_finite() {
+                        None
+                    } else {
+                        let x0 = (min_x.floor() as i64 - 1).clamp(0, i64::from(width)) as u32;
+                        let y0 = (min_y.floor() as i64 - 1).clamp(0, i64::from(height)) as u32;
+                        let x1 = (max_x.ceil() as i64 + 1).clamp(0, i64::from(width)) as u32;
+                        let y1 = (max_y.ceil() as i64 + 1).clamp(0, i64::from(height)) as u32;
+                        (x0 < x1 && y0 < y1).then_some(MaskBounds { x0, y0, x1, y1 })
+                    }
+                }
+                MaskShape::Subject | MaskShape::People | MaskShape::Select(_) | MaskShape::Face(_) => {
+                    external.and_then(|p| p.lookup(&comp.shape)).and_then(|ext| {
+                        if ext.width == 0 || ext.height == 0 {
+                            return None;
+                        }
+                        let mut ex0 = ext.width;
+                        let mut ey0 = ext.height;
+                        let mut ex1 = 0u32;
+                        let mut ey1 = 0u32;
+                        let mut any = false;
+                        for y in 0..ext.height {
+                            let row = y as usize * ext.width as usize;
+                            for x in 0..ext.width {
+                                if ext.data[row + x as usize] > 0 {
+                                    any = true;
+                                    ex0 = ex0.min(x);
+                                    ey0 = ey0.min(y);
+                                    ex1 = ex1.max(x);
+                                    ey1 = ey1.max(y);
+                                }
+                            }
+                        }
+                        if !any {
+                            return None;
+                        }
+                        let x0 = ((ex0.saturating_sub(1) as f64) * wf / f64::from(ext.width))
+                            .floor()
+                            .clamp(0.0, wf) as u32;
+                        let y0 = ((ey0.saturating_sub(1) as f64) * hf / f64::from(ext.height))
+                            .floor()
+                            .clamp(0.0, hf) as u32;
+                        let x1 = (((ex1 + 2) as f64) * wf / f64::from(ext.width))
+                            .ceil()
+                            .clamp(0.0, wf) as u32;
+                        let y1 = (((ey1 + 2) as f64) * hf / f64::from(ext.height))
+                            .ceil()
+                            .clamp(0.0, hf) as u32;
+                        (x0 < x1 && y0 < y1).then_some(MaskBounds { x0, y0, x1, y1 })
+                    })
+                }
+            }
+        };
+
+        if comp.feather > 0.0
+            && let Some(b) = cb
+        {
+            cb = Some(expand_mask_bounds(b, feather_pad_px(comp.feather, long), width, height));
+        }
+
+        if idx == 0 {
+            acc = if comp.mode == MaskComponentMode::Add { cb } else { None };
+        } else {
+            acc = match comp.mode {
+                MaskComponentMode::Add => union_mask_bounds(acc, cb),
+                MaskComponentMode::Subtract => acc,
+                MaskComponentMode::Intersect => intersect_mask_bounds(acc, cb),
+            };
+        }
+    }
+
+    if mask.feather > 0.0
+        && let Some(b) = acc
+    {
+        acc = Some(expand_mask_bounds(b, feather_pad_px(mask.feather, long), width, height));
+    }
+
+    acc
+}
+
 // ---- CPU MaskEvaluator -----------------------------------------------------------
 
 #[inline]
@@ -481,11 +753,13 @@ pub fn evaluate_shape_cpu(
             out
         }
         MaskShape::Linear(LinearGradient { start, end, tone, color }) => {
-            let sx = start.x as f32;
-            let sy = start.y as f32;
-            let dx = end.x as f32 - sx;
-            let dy = end.y as f32 - sy;
-            let len2 = (dx * dx + dy * dy).max(1e-8);
+            let wf = width as f32;
+            let hf = height as f32;
+            let sx = start.x as f32 * wf;
+            let sy = start.y as f32 * hf;
+            let dx = end.x as f32 * wf - sx;
+            let dy = end.y as f32 * hf - sy;
+            let len2 = (dx * dx + dy * dy).max(1e-6);
             let sel_src = original.or(picture);
             let selective = (*tone > 0.0 || *color > 0.0) && sel_src.is_some();
             let ref_rgb = sel_src
@@ -494,11 +768,11 @@ pub fn evaluate_shape_cpu(
 
             let mut out = vec![0.0f32; n];
             for y in 0..height {
-                let uy = (y as f32 + 0.5) / height as f32;
+                let py = y as f32 + 0.5;
                 let row = y as usize * w;
                 for x in 0..width {
-                    let ux = (x as f32 + 0.5) / width as f32;
-                    let t = (((ux - sx) * dx + (uy - sy) * dy) / len2).clamp(0.0, 1.0);
+                    let px = x as f32 + 0.5;
+                    let t = (((px - sx) * dx + (py - sy) * dy) / len2).clamp(0.0, 1.0);
                     let mut m = 1.0 - t;
                     if selective && let Some(src) = sel_src {
                         let px = src[row + x as usize];
@@ -867,6 +1141,28 @@ struct GuidedUpsampleUniforms {
     params: [f32; 4],
 }
 
+struct MaskScratchTextures {
+    w: u32,
+    h: u32,
+    acc_tex: wgpu::Texture,
+    acc_next: wgpu::Texture,
+    comp_tex: wgpu::Texture,
+    blur_tmp: wgpu::Texture,
+}
+
+impl MaskScratchTextures {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        Self {
+            w,
+            h,
+            acc_tex: make_r32f_tex(device, "mask acc", w, h),
+            acc_next: make_r32f_tex(device, "mask acc next", w, h),
+            comp_tex: make_r32f_tex(device, "mask comp", w, h),
+            blur_tmp: make_r32f_tex(device, "mask blur tmp", w, h),
+        }
+    }
+}
+
 /// GPU `wgpu` compute evaluator for [`SwiftMask`] and joint self-guided mask upsampling.
 pub struct MaskGpuEvaluator {
     eval_shape_pipe: wgpu::ComputePipeline,
@@ -885,6 +1181,7 @@ pub struct MaskGpuEvaluator {
     guided_buf: wgpu::Buffer,
     dummy_rgba: wgpu::Texture,
     brush_raster: BrushGpuRasterizer,
+    scratch: Option<MaskScratchTextures>,
 }
 
 impl MaskGpuEvaluator {
@@ -947,12 +1244,33 @@ impl MaskGpuEvaluator {
             guided_buf,
             dummy_rgba,
             brush_raster,
+            scratch: None,
         }
     }
 
-    /// Evaluates a composable [`SwiftMask`] on GPU into a fresh `R32Float` texture.
+    fn take_or_alloc_scratch(&mut self, device: &wgpu::Device, w: u32, h: u32) -> MaskScratchTextures {
+        match self.scratch.take() {
+            Some(s) if s.w == w && s.h == h => s,
+            _ => MaskScratchTextures::new(device, w, h),
+        }
+    }
+
+    /// Returns a reusable 2D `R32Float` scratch texture sized `(width, height)`.
+    pub(crate) fn ensure_scratch_r32f(&mut self, device: &wgpu::Device, width: u32, height: u32) -> &wgpu::Texture {
+        let w = width.max(1);
+        let h = height.max(1);
+        let need_alloc = self.scratch.as_ref().is_none_or(|s| s.w != w || s.h != h);
+        if need_alloc {
+            self.scratch = Some(MaskScratchTextures::new(device, w, h));
+        }
+        &self.scratch.as_ref().expect("scratch allocated").comp_tex
+    }
+
+    /// Evaluates a composable [`SwiftMask`] on GPU into persistent scratch textures
+    /// (zero allocations when `(width, height)` is unchanged) and returns a borrow of
+    /// the resulting `R32Float` texture.
     #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_mask(
+    pub fn evaluate_mask_ref(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -965,32 +1283,25 @@ impl MaskGpuEvaluator {
         original_cpu_for_ref: Option<&[[f32; 4]]>,
         external: Option<&ExternalMaskProvider>,
         invert: bool,
-    ) -> wgpu::Texture {
+    ) -> &wgpu::Texture {
         let w = width.max(1);
         let h = height.max(1);
         let long = f64::from(w.max(h));
-        let mut acc_tex = make_r32f_tex(device, "mask acc", w, h);
-        let mut acc_next = make_r32f_tex(device, "mask acc next", w, h);
-        let comp_tex = make_r32f_tex(device, "mask comp", w, h);
-        let blur_tmp = make_r32f_tex(device, "mask blur tmp", w, h);
+        let mut scratch = self.take_or_alloc_scratch(device, w, h);
 
         if mask.components.is_empty() {
-            // Clear to 0 (or 1 if inverted).
-            let u = ShapeUniforms { meta: [0.0, w as f32, h as f32, 0.0], ..Default::default() };
-            if invert {
-                self.dispatch_shape(device, queue, &u, None, None, &acc_tex);
-            } else {
-                // Zero-initialized by upload.
-                upload_r32f_texture(queue, &acc_tex, w, h, &vec![0.0f32; w as usize * h as usize]);
-            }
-            return acc_tex;
+            // Clear to 0 (kind = 6 -> m = 0.0) or 1 (kind = 0 -> m = 1.0) on GPU without CPU upload.
+            let kind = if invert { 0.0 } else { 6.0 };
+            let u = ShapeUniforms { meta: [kind, w as f32, h as f32, 0.0], ..Default::default() };
+            self.dispatch_shape(device, queue, &u, None, None, &scratch.acc_tex);
+            self.scratch = Some(scratch);
+            return &self.scratch.as_ref().expect("scratch stored").acc_tex;
         }
 
         let sel_cpu = original_cpu_for_ref.or(picture_cpu_for_ref);
         let orig_opt = original_tex.or(picture_tex);
 
         for (idx, comp) in mask.components.iter().enumerate() {
-            let mut src_comp = &comp_tex;
             self.eval_component_shape(
                 device,
                 queue,
@@ -1001,14 +1312,22 @@ impl MaskGpuEvaluator {
                 orig_opt,
                 sel_cpu,
                 external,
-                &comp_tex,
+                &scratch.comp_tex,
             );
             if comp.feather > 0.0 {
                 let sigma = feather_sigma(comp.feather, long);
-                self.dispatch_gaussian(device, queue, &comp_tex, &blur_tmp, &acc_next, w, h, sigma);
+                self.dispatch_gaussian(
+                    device,
+                    queue,
+                    &scratch.comp_tex,
+                    &scratch.blur_tmp,
+                    &scratch.acc_next,
+                    w,
+                    h,
+                    sigma,
+                );
                 // Copy blurred result back to comp_tex.
-                copy_tex_2d(device, queue, &acc_next, &comp_tex, w, h);
-                src_comp = &comp_tex;
+                copy_tex_2d(device, queue, &scratch.acc_next, &scratch.comp_tex, w, h);
             }
 
             let is_last = idx + 1 == mask.components.len();
@@ -1023,9 +1342,9 @@ impl MaskGpuEvaluator {
                 extra: [h, u32::from(apply_final_invert), 0, 0],
             };
             queue.write_buffer(&self.compose_buf, 0, bytemuck::bytes_of(&cu));
-            let acc_in_v = acc_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let comp_v = src_comp.create_view(&wgpu::TextureViewDescriptor::default());
-            let acc_out_v = acc_next.create_view(&wgpu::TextureViewDescriptor::default());
+            let acc_in_v = scratch.acc_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let comp_v = scratch.comp_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let acc_out_v = scratch.acc_next.create_view(&wgpu::TextureViewDescriptor::default());
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mask compose bg"),
                 layout: &self.compose_pipe.get_bind_group_layout(0),
@@ -1047,18 +1366,27 @@ impl MaskGpuEvaluator {
                 pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             }
             queue.submit([enc.finish()]);
-            std::mem::swap(&mut acc_tex, &mut acc_next);
+            std::mem::swap(&mut scratch.acc_tex, &mut scratch.acc_next);
         }
 
         if mask.feather > 0.0 {
             let sigma = feather_sigma(mask.feather, long);
-            self.dispatch_gaussian(device, queue, &acc_tex, &blur_tmp, &acc_next, w, h, sigma);
-            std::mem::swap(&mut acc_tex, &mut acc_next);
+            self.dispatch_gaussian(
+                device,
+                queue,
+                &scratch.acc_tex,
+                &scratch.blur_tmp,
+                &scratch.acc_next,
+                w,
+                h,
+                sigma,
+            );
+            std::mem::swap(&mut scratch.acc_tex, &mut scratch.acc_next);
             if invert {
                 let cu = ComposeUniforms { cfg: [0, 1, 1, w], extra: [h, 0, 0, 0] };
                 queue.write_buffer(&self.compose_buf, 0, bytemuck::bytes_of(&cu));
-                let in_v = acc_tex.create_view(&wgpu::TextureViewDescriptor::default());
-                let out_v = acc_next.create_view(&wgpu::TextureViewDescriptor::default());
+                let in_v = scratch.acc_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let out_v = scratch.acc_next.create_view(&wgpu::TextureViewDescriptor::default());
                 let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("mask invert bg"),
                     layout: &self.compose_pipe.get_bind_group_layout(0),
@@ -1080,11 +1408,48 @@ impl MaskGpuEvaluator {
                     pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
                 }
                 queue.submit([enc.finish()]);
-                std::mem::swap(&mut acc_tex, &mut acc_next);
+                std::mem::swap(&mut scratch.acc_tex, &mut scratch.acc_next);
             }
         }
 
-        acc_tex
+        self.scratch = Some(scratch);
+        &self.scratch.as_ref().expect("scratch stored").acc_tex
+    }
+
+    /// Evaluates a composable [`SwiftMask`] on GPU into a fresh `R32Float` texture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_mask(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mask: &SwiftMask,
+        width: u32,
+        height: u32,
+        picture_tex: Option<&wgpu::Texture>,
+        picture_cpu_for_ref: Option<&[[f32; 4]]>,
+        original_tex: Option<&wgpu::Texture>,
+        original_cpu_for_ref: Option<&[[f32; 4]]>,
+        external: Option<&ExternalMaskProvider>,
+        invert: bool,
+    ) -> wgpu::Texture {
+        let w = width.max(1);
+        let h = height.max(1);
+        let out = make_r32f_tex(device, "mask out", w, h);
+        let src = self.evaluate_mask_ref(
+            device,
+            queue,
+            mask,
+            w,
+            h,
+            picture_tex,
+            picture_cpu_for_ref,
+            original_tex,
+            original_cpu_for_ref,
+            external,
+            invert,
+        );
+        copy_tex_2d(device, queue, src, &out, w, h);
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1134,7 +1499,8 @@ impl MaskGpuEvaluator {
                     }
                     queue.submit([enc.finish()]);
                 } else {
-                    upload_r32f_texture(queue, dst_tex, w, h, &vec![0.0f32; w as usize * h as usize]);
+                    let u = ShapeUniforms { meta: [6.0, w as f32, h as f32, 0.0], ..Default::default() };
+                    self.dispatch_shape(device, queue, &u, None, None, dst_tex);
                 }
             }
             MaskShape::Full => {
@@ -1142,14 +1508,24 @@ impl MaskGpuEvaluator {
                 self.dispatch_shape(device, queue, &u, picture_tex, original_tex, dst_tex);
             }
             MaskShape::Linear(g) => {
-                let selective = (g.tone > 0.0 || g.color > 0.0) && sel_cpu.is_some();
+                let ref_rgb = if g.tone > 0.0 || g.color > 0.0 {
+                    if let Some(src) = sel_cpu {
+                        Some(sample_reference_patch_rgb(src, w, h, g.start))
+                    } else {
+                        original_tex.or(picture_tex).map(|tex| {
+                            sample_reference_patch_rgb_gpu(device, queue, tex, w, h, g.start)
+                        })
+                    }
+                } else {
+                    None
+                };
+                let selective = ref_rgb.is_some();
                 let mut u = ShapeUniforms {
                     meta: [1.0, w as f32, h as f32, if selective { 1.0 } else { 0.0 }],
                     p0: [g.start.x as f32, g.start.y as f32, g.end.x as f32, g.end.y as f32],
                     ..Default::default()
                 };
-                if selective && let Some(src) = sel_cpu {
-                    let ref_rgb = sample_reference_patch_rgb(src, w, h, g.start);
+                if let Some(ref_rgb) = ref_rgb {
                     let (th, te) = tone_selectivity_params(g.tone);
                     u.sel_ref = [ref_rgb[0], ref_rgb[1], ref_rgb[2], 0.0];
                     u.sel_params = [th, te, color_selectivity_param(g.color), 0.0];
@@ -1158,7 +1534,18 @@ impl MaskGpuEvaluator {
                 self.dispatch_shape(device, queue, &u, picture_tex, original_tex, dst_tex);
             }
             MaskShape::Radial(g) => {
-                let selective = (g.tone > 0.0 || g.color > 0.0) && sel_cpu.is_some();
+                let ref_rgb = if g.tone > 0.0 || g.color > 0.0 {
+                    if let Some(src) = sel_cpu {
+                        Some(sample_reference_patch_rgb(src, w, h, g.center))
+                    } else {
+                        original_tex.or(picture_tex).map(|tex| {
+                            sample_reference_patch_rgb_gpu(device, queue, tex, w, h, g.center)
+                        })
+                    }
+                } else {
+                    None
+                };
+                let selective = ref_rgb.is_some();
                 let cx = (g.center.x * f64::from(w)) as f32;
                 let cy = (g.center.y * f64::from(h)) as f32;
                 let rx = (g.radius_x * long).max(1.0) as f32;
@@ -1179,8 +1566,7 @@ impl MaskGpuEvaluator {
                         u.p1 = [1.0 / rx, 1.0 / ry, a, p];
                     }
                 }
-                if selective && let Some(src) = sel_cpu {
-                    let ref_rgb = sample_reference_patch_rgb(src, w, h, g.center);
+                if let Some(ref_rgb) = ref_rgb {
                     let (th, te) = tone_selectivity_params(g.tone);
                     u.sel_ref = [ref_rgb[0], ref_rgb[1], ref_rgb[2], 0.0];
                     u.sel_params = [th, te, color_selectivity_param(g.color), 0.0];
@@ -1556,6 +1942,106 @@ pub(crate) fn readback_rgba32f_texture(
     drop(mapped);
     staging.unmap();
     out
+}
+
+/// Reads back a tiny `[x0..x0+patch_w, y0..y0+patch_h]` region from an `Rgba32Float` GPU texture
+/// (e.g. a selective gradient reference patch, costing ~1–80 KB instead of 384–1600 MB).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn readback_rgba32f_patch(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    x0: u32,
+    y0: u32,
+    patch_w: u32,
+    patch_h: u32,
+) -> Vec<[f32; 4]> {
+    if patch_w == 0 || patch_h == 0 {
+        return Vec::new();
+    }
+    let unpadded_row = patch_w * 16;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_row = unpadded_row.div_ceil(align) * align;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("rgba32f patch readback"),
+        size: u64::from(padded_row) * u64::from(patch_h),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("rgba32f patch readback"),
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(patch_h),
+            },
+        },
+        wgpu::Extent3d { width: patch_w, height: patch_h, depth_or_array_layers: 1 },
+    );
+    queue.submit([enc.finish()]);
+    let slice = staging.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let mapped = match slice.get_mapped_range() {
+        Ok(m) => m,
+        Err(_) => return vec![[0.0; 4]; patch_w as usize * patch_h as usize],
+    };
+    let mut out = vec![[0.0f32; 4]; patch_w as usize * patch_h as usize];
+    for y in 0..patch_h as usize {
+        let off = y * padded_row as usize;
+        let row: &[[f32; 4]] = bytemuck::cast_slice(&mapped[off..off + patch_w as usize * 16]);
+        out[y * patch_w as usize..(y + 1) * patch_w as usize].copy_from_slice(row);
+    }
+    drop(mapped);
+    staging.unmap();
+    out
+}
+
+/// Samples the exact `0.4% × long_edge` reference patch directly from an `Rgba32Float` GPU texture
+/// (bit-exact with [`sample_reference_patch_rgb`], reading only the tiny reference patch!).
+pub(crate) fn sample_reference_patch_rgb_gpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    point: NormalizedPoint,
+) -> [f32; 3] {
+    if width == 0 || height == 0 {
+        return [0.0; 3];
+    }
+    let long = f64::from(width.max(height));
+    let reach = (0.004 * long).max(1.0);
+    let cx = point.x.clamp(0.0, 1.0) * f64::from(width);
+    let cy = point.y.clamp(0.0, 1.0) * f64::from(height);
+    let x0 = (cx - reach).floor().max(0.0) as u32;
+    let y0 = (cy - reach).floor().max(0.0) as u32;
+    let x1 = ((cx + reach).ceil() as u32).min(width).max(x0 + 1).min(width);
+    let y1 = ((cy + reach).ceil() as u32).min(height).max(y0 + 1).min(height);
+    let pw = x1.saturating_sub(x0);
+    let ph = y1.saturating_sub(y0);
+    if pw == 0 || ph == 0 {
+        return [0.0; 3];
+    }
+    let patch = readback_rgba32f_patch(device, queue, tex, x0, y0, pw, ph);
+    let mut sum = [0.0f64; 3];
+    for p in &patch {
+        sum[0] += f64::from(p[0].max(0.0));
+        sum[1] += f64::from(p[1].max(0.0));
+        sum[2] += f64::from(p[2].max(0.0));
+    }
+    let inv = 1.0 / (patch.len().max(1) as f64);
+    [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
 }
 
 pub(crate) fn copy_tex_2d(

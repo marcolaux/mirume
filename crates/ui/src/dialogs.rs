@@ -25,7 +25,7 @@ use mirume_develop::export_plan::{
 
 use crate::i18n::Language;
 use crate::icons::{self, Icon};
-use crate::state::{Action, Frame, Output, Settings, SettingsTab, SurroundBg, WindowUi};
+use crate::state::{Action, Appearance, Frame, Output, Settings, SettingsTab, SurroundBg, WindowUi};
 use crate::theme::{self, Palette, color_label_rgb, semibold};
 use crate::widgets;
 
@@ -44,13 +44,20 @@ pub fn show_all_dialogs(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>, out
     export_lut_sheet(ctx, st, f, out);
     settings_sheet(ctx, st, f, out);
     activity_sheet(ctx, st, f, out);
+    confirm_bin_selected_dialog(ctx, st, f, out);
 }
 
 fn consume_escape(ctx: &egui::Context) -> bool {
+    if egui::Popup::is_any_open(ctx) {
+        return false;
+    }
     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
 }
 
 fn enter_pressed_outside_multiline(ctx: &egui::Context) -> bool {
+    if egui::Popup::is_any_open(ctx) {
+        return false;
+    }
     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
 }
 
@@ -1483,7 +1490,7 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
                                         ui.label(
                                             RichText::new("KEEPER")
                                                 .font(FontId::new(9.5, semibold()))
-                                                .color(Color32::from_rgb(0x30, 0xd1, 0x58)),
+                                                .color(p.success),
                                         );
                                     } else {
                                         let mut checked = s.selected_trash_keys.contains(&member.key);
@@ -1540,7 +1547,7 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Files moved to Trash remain recoverable in macOS Trash.")
+                    RichText::new("Removing duplicates affects the library list only — original files stay untouched on disk.")
                         .size(11.0)
                         .color(p.secondary),
                 );
@@ -1549,21 +1556,12 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
                     let mut sorted_keys: Vec<i64> = s.selected_trash_keys.iter().copied().collect();
                     sorted_keys.sort_unstable();
 
-                    let trash_btn = egui::Button::new(
-                        RichText::new(format!("{} ({count})", f.tr.t("duplicates-trash-selected")))
-                            .font(FontId::new(12.0, semibold()))
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.danger);
-                    if ui.add_enabled(count > 0, trash_btn).clicked() {
-                        out.actions.push(Action::TrashDuplicates(sorted_keys.clone()));
-                    }
-
                     let rm_btn = egui::Button::new(
                         RichText::new(format!("{} ({count})", f.tr.t("duplicates-remove-library")))
                             .font(FontId::new(12.0, semibold()))
-                            .color(p.text),
-                    );
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent);
                     if ui.add_enabled(count > 0, rm_btn).clicked() {
                         out.actions.push(Action::RemoveDuplicatesFromLibrary(sorted_keys));
                     }
@@ -2002,11 +2000,12 @@ fn render_settings_general_tab(
                 });
             ui.end_row();
 
-            // 120 Hz / 60 Hz cap
-            ui.label(f.tr.t("settings-frame-rate"));
+            // Appearance (System / Light / Dark)
+            ui.label(f.tr.t("settings-appearance"));
             ui.horizontal(|ui| {
-                ui.radio_value(&mut s.cap_60, false, f.tr.t("settings-frame-rate-display"));
-                ui.radio_value(&mut s.cap_60, true, f.tr.t("settings-frame-rate-60"));
+                ui.radio_value(&mut s.appearance, Appearance::System, f.tr.t("settings-appearance-system"));
+                ui.radio_value(&mut s.appearance, Appearance::Light, f.tr.t("settings-appearance-light"));
+                ui.radio_value(&mut s.appearance, Appearance::Dark, f.tr.t("settings-appearance-dark"));
             });
             ui.end_row();
 
@@ -2018,11 +2017,11 @@ fn render_settings_general_tab(
                     let v = bg.srgb_u8();
                     let swatch = Color32::from_rgb(v, v, v);
                     let tip = match bg {
-                        SurroundBg::Black => "Black (0)",
-                        SurroundBg::Dark => "Dark (51)",
-                        SurroundBg::MidGrey => "Mid Grey (128)",
-                        SurroundBg::LightGrey => "Light Grey (204)",
-                        SurroundBg::White => "White (255)",
+                        SurroundBg::Black => f.tr.t("viewer-bg-black"),
+                        SurroundBg::Dark => f.tr.t("viewer-bg-dark"),
+                        SurroundBg::MidGrey => f.tr.t("viewer-bg-grey"),
+                        SurroundBg::LightGrey => f.tr.t("viewer-bg-light-grey"),
+                        SurroundBg::White => f.tr.t("viewer-bg-white"),
                     };
                     let selected = s.default_surround_bg == bg;
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
@@ -2142,7 +2141,7 @@ fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &F
                     .desired_width(220.0),
             );
             if im.has_saved_key {
-                ui.label(RichText::new("Keychain").size(10.5).color(Color32::from_rgb(0x30, 0xd1, 0x58)));
+                ui.label(RichText::new("Keychain").size(10.5).color(p.success));
             }
         });
         ui.end_row();
@@ -2193,7 +2192,7 @@ fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &F
             ui.label(
                 RichText::new(format!("Connected · {} assets", im.asset_count))
                     .size(11.5)
-                    .color(Color32::from_rgb(0x30, 0xd1, 0x58)),
+                    .color(p.success),
             );
         }
     });
@@ -2268,7 +2267,7 @@ fn render_settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fra
 
         ui.horizontal(|ui| {
             let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 4.2, Color32::from_rgb(0x30, 0xd1, 0x58));
+            ui.painter().circle_filled(dot_rect.center(), 4.2, p.success);
             ui.label(
                 RichText::new(format!("{} · {}", f.tr.t("team-connected"), ts.team_name))
                     .font(FontId::new(13.5, semibold()))
@@ -2372,7 +2371,7 @@ fn render_settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fra
                         ui.horizontal(|ui| {
                             let (dr, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                             let dot_col = if person.online {
-                                Color32::from_rgb(0x30, 0xd1, 0x58)
+                                p.success
                             } else {
                                 p.tertiary
                             };
@@ -2443,8 +2442,23 @@ fn render_settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fra
                 out.actions.push(Action::TeamForceReadAgain);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(RichText::new(f.tr.t("team-leave")).color(p.danger)).clicked() {
-                    out.actions.push(Action::TeamLeave);
+                if st.confirm_leave_team {
+                    let leave_btn = egui::Button::new(
+                        RichText::new(f.tr.t("team-leave"))
+                            .font(FontId::new(12.0, semibold()))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.danger);
+                    if ui.add(leave_btn).clicked() {
+                        st.confirm_leave_team = false;
+                        out.actions.push(Action::TeamLeave);
+                    }
+                    if ui.button(f.tr.t("export-cancel")).clicked() {
+                        st.confirm_leave_team = false;
+                    }
+                    ui.label(RichText::new("Leave this team?").size(11.5).color(p.danger));
+                } else if ui.button(RichText::new(f.tr.t("team-leave")).color(p.danger)).clicked() {
+                    st.confirm_leave_team = true;
                 }
             });
         });
@@ -2547,7 +2561,7 @@ pub fn activity_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
                                 ui.horizontal(|ui| {
                                     if entry.finished {
                                         let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                                        icons::paint(ui.painter(), ic_r, Icon::Check, Color32::from_rgb(0x30, 0xd1, 0x58));
+                                        icons::paint(ui.painter(), ic_r, Icon::Check, p.success);
                                     } else if entry.fraction.is_none() {
                                         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
                                     }
@@ -2580,6 +2594,66 @@ pub fn activity_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
         });
 
     st.activity_sheet.open = open;
+}
+
+// ============================================================================
+// 10. Grid Move-to-Bin Confirmation Dialog
+// ============================================================================
+
+/// Confirmation modal before moving selected Grid item(s) to the Bin via keyboard shortcut.
+pub fn confirm_bin_selected_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let Some(pending) = st.confirm_bin_selected.clone() else {
+        return;
+    };
+    let p = f.palette;
+    let mut close = consume_escape(ctx);
+    let mut confirm = !close && enter_pressed_outside_multiline(ctx);
+
+    let title = if pending.count == 1
+        && let Some(name) = pending.single_name.as_deref()
+    {
+        f.tr.t_args("confirm-bin-title-named", &[("name", fluent_bundle::FluentValue::from(name))])
+    } else {
+        f.tr.count("confirm-bin-title-count", pending.count.max(1))
+    };
+
+    egui::Window::new(&title)
+        .id(egui::Id::unique("confirm-bin-selected-dialog"))
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
+        .fixed_size([344.0, 0.0])
+        .show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(&title).font(FontId::new(14.0, semibold())).color(p.text));
+            ui.add_space(6.0);
+            ui.label(RichText::new(f.tr.t("confirm-bin-body")).size(12.5).color(p.secondary));
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let bin_btn = egui::Button::new(
+                    RichText::new(f.tr.t("ctx-move-to-bin"))
+                        .font(FontId::new(12.5, semibold()))
+                        .color(Color32::WHITE),
+                )
+                .fill(p.danger);
+                if ui.add(bin_btn).clicked() {
+                    confirm = true;
+                }
+                if ui.button(f.tr.t("export-cancel")).clicked() {
+                    close = true;
+                }
+            });
+            ui.add_space(2.0);
+        });
+
+    if confirm {
+        out.actions.push(Action::ToggleBin);
+        st.confirm_bin_selected = None;
+    } else if close {
+        st.confirm_bin_selected = None;
+    }
 }
 
 #[cfg(test)]
@@ -2895,5 +2969,66 @@ mod tests {
             });
             d_s.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn confirm_bin_selected_dialog_confirms_on_enter_and_cancels_on_escape() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let data = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let f = make_test_frame(&tr, &palette, &data, &scope, &filter, &thumbs, &thumb_sizes, None);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // 1. Escape closes the dialog without emitting ToggleBin.
+        let ctx_esc = egui::Context::default();
+        let mut st_esc = WindowUi {
+            confirm_bin_selected: Some(crate::state::ConfirmBinState {
+                count: 1,
+                single_name: Some("DSCF0001.RAF".to_owned()),
+            }),
+            ..WindowUi::default()
+        };
+        assert!(st_esc.has_open_modal());
+        let mut raw_esc = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        raw_esc.events.push(egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_esc = Output::default();
+        let mut full_esc = ctx_esc.run_ui(raw_esc, |ui| {
+            show_all_dialogs(ui, &mut st_esc, &f, &mut out_esc);
+        });
+        full_esc.textures_delta.clear();
+        assert!(st_esc.confirm_bin_selected.is_none());
+        assert!(!out_esc.actions.contains(&Action::ToggleBin));
+
+        // 2. Enter confirms and emits Action::ToggleBin.
+        let ctx_ok = egui::Context::default();
+        let mut st_ok = WindowUi {
+            confirm_bin_selected: Some(crate::state::ConfirmBinState { count: 3, single_name: None }),
+            ..WindowUi::default()
+        };
+        let mut raw_ok = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        raw_ok.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_ok = Output::default();
+        let mut full_ok = ctx_ok.run_ui(raw_ok, |ui| {
+            show_all_dialogs(ui, &mut st_ok, &f, &mut out_ok);
+        });
+        full_ok.textures_delta.clear();
+        assert!(st_ok.confirm_bin_selected.is_none());
+        assert!(out_ok.actions.contains(&Action::ToggleBin));
     }
 }

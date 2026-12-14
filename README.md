@@ -2,7 +2,7 @@
 
 **Mirume** is a fast, non-destructive RAW/video viewer, culler, and developer for photographers and videographers.
 
-> **Branch note (`rust-rewrite`):** This branch hosts the 17-crate **Rust + `wgpu 30` + `egui 0.38`** rewrite (`crates/*`), with **100% macOS Swift v0.1.4 feature & UX parity (`M0–M7` + Waves A–E deep parity polish + interactive polish & atomic 120 Hz sync), 120 Hz Liquid Glass + behind-window vibrancy, and self-contained `.app` bundling** complete and verified (**390 passing workspace tests** + **18 `libraw` RAW pipeline tests**, 546/546 EN/DE Fluent keys). See [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md), [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md), and [`docs/RUST-REWRITE-PLAN.md`](docs/RUST-REWRITE-PLAN.md).
+> **Active codebase (`rust-rewrite`):** As of 2026-12-14, the Swift app on `main` (`v0.1.4`) is frozen and **Rust (`crates/*`, `wgpu 30` + `egui 0.38`) is the sole active codebase**. Milestones `M0–M7.5` (full macOS feature parity, `M7.5a–M7.5e` production hardening, strictly lazy look/B&W previews, Swift-measured B&W preset parity, 120 Hz Liquid Glass + behind-window vibrancy, and self-contained `.app` bundling) are built and verified across all 17 crates (**428 workspace tests + 18 `libraw` tests**, **565/565 EN/DE Fluent keys**, 0 Clippy warnings) ahead of `M8` (Windows & Linux beta). See [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md), [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md), and [`docs/RUST-REWRITE-PLAN.md`](docs/RUST-REWRITE-PLAN.md).
 
 Website: [mirume.miniml.net](https://mirume.miniml.net)
 
@@ -69,7 +69,7 @@ build/target/release/mirume-cli develop-bench --size 100mp --frames 60
 
 ---
 
-## Building the Legacy Swift Baseline (`main`)
+## Frozen Swift Reference (`main` — no further development)
 
 If you prefer to build Mirume locally, you need Xcode (Swift 6.2 toolchain) and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
 

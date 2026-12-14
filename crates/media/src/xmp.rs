@@ -434,6 +434,184 @@ pub fn merge_metadata(existing_xml: Option<&str>, patch: &XmpPatch) -> Result<Op
     merge_xmp(existing_xml, patch)
 }
 
+/// Surgically merges `crs:` develop attributes + `mirume:crsHash` into an existing
+/// `.xmp` sidecar (or creates a minimal valid XMP packet if `existing_xml` is `None`),
+/// preserving EVERY foreign namespace, attribute, and child element (`iptc`, `exif`,
+/// `tiff`, `xmpMM`, `dc:subject`, `xmp:Rating`, `xmp:Label`, Bridge metadata, etc.).
+pub fn merge_crs_attributes(
+    existing_xml: Option<&str>,
+    crs_attrs: &[(&str, String)],
+    crs_hash: &str,
+) -> Result<String, XmpError> {
+    let Some(xml) = existing_xml else {
+        let mut attr_lines = String::new();
+        for (k, v) in crs_attrs {
+            attr_lines.push_str(&format!("\n    {k}=\"{}\"", escape_xml_attr(v)));
+        }
+        attr_lines.push_str(&format!("\n    mirume:crsHash=\"{}\"", escape_xml_attr(crs_hash)));
+        return Ok(format!(
+            "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+             <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+              <rdf:RDF xmlns:rdf=\"{RDF_NAMESPACE}\">\n\
+               <rdf:Description rdf:about=\"\"\n\
+                 xmlns:crs=\"{CRS_NAMESPACE}\"\n\
+                 xmlns:mirume=\"{MIRUME_NAMESPACE}\"{attr_lines}/>\n\
+              </rdf:RDF>\n\
+             </x:xmpmeta>\n\
+             <?xpacket end=\"w\"?>"
+        ));
+    };
+
+    let managed_keys: HashSet<&str> = crs_attrs.iter().map(|(k, _)| *k).collect();
+    let mut reader = Reader::from_str(xml);
+    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(xml.len() + 512)));
+    let mut found_desc = false;
+    let mut desc_depth: usize = 0;
+    let mut in_primary_desc = false;
+    let mut skip_depth: usize = 0;
+    let mut has_xmlns_crs = false;
+    let mut has_xmlns_mirume = false;
+
+    loop {
+        let ev = reader.read_event().map_err(|_| XmpError::Unreadable)?;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if skip_depth > 0 {
+                    skip_depth += 1;
+                    continue;
+                }
+                let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        b"xmlns:crs" => has_xmlns_crs = true,
+                        b"xmlns:mirume" => has_xmlns_mirume = true,
+                        _ => {}
+                    }
+                }
+                if !found_desc && qname == "rdf:Description" {
+                    found_desc = true;
+                    in_primary_desc = true;
+                    desc_depth = 1;
+                    let elem = build_crs_description_tag(
+                        e,
+                        &managed_keys,
+                        crs_attrs,
+                        crs_hash,
+                        has_xmlns_crs,
+                        has_xmlns_mirume,
+                    );
+                    writer.write_event(Event::Start(elem)).map_err(|_| XmpError::Unreadable)?;
+                    continue;
+                }
+                if in_primary_desc {
+                    if desc_depth == 1
+                        && (managed_keys.contains(qname.as_str()) || qname == "mirume:crsHash")
+                    {
+                        skip_depth = 1;
+                        continue;
+                    }
+                    desc_depth += 1;
+                }
+                writer.write_event(ev).map_err(|_| XmpError::Unreadable)?;
+            }
+            Event::Empty(ref e) => {
+                if skip_depth > 0 {
+                    continue;
+                }
+                let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        b"xmlns:crs" => has_xmlns_crs = true,
+                        b"xmlns:mirume" => has_xmlns_mirume = true,
+                        _ => {}
+                    }
+                }
+                if !found_desc && qname == "rdf:Description" {
+                    found_desc = true;
+                    let elem = build_crs_description_tag(
+                        e,
+                        &managed_keys,
+                        crs_attrs,
+                        crs_hash,
+                        has_xmlns_crs,
+                        has_xmlns_mirume,
+                    );
+                    writer.write_event(Event::Empty(elem)).map_err(|_| XmpError::Unreadable)?;
+                    continue;
+                }
+                if in_primary_desc
+                    && desc_depth == 1
+                    && (managed_keys.contains(qname.as_str()) || qname == "mirume:crsHash")
+                {
+                    continue;
+                }
+                writer.write_event(ev).map_err(|_| XmpError::Unreadable)?;
+            }
+            Event::End(_) => {
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                    continue;
+                }
+                if in_primary_desc {
+                    desc_depth -= 1;
+                    if desc_depth == 0 {
+                        in_primary_desc = false;
+                    }
+                }
+                writer.write_event(ev).map_err(|_| XmpError::Unreadable)?;
+            }
+            other => {
+                if skip_depth == 0 {
+                    writer.write_event(other).map_err(|_| XmpError::Unreadable)?;
+                }
+            }
+        }
+    }
+    if !found_desc {
+        return Err(XmpError::Unreadable);
+    }
+    let bytes = writer.into_inner().into_inner();
+    String::from_utf8(bytes).map_err(|_| XmpError::Unreadable)
+}
+
+fn build_crs_description_tag(
+    orig: &BytesStart<'_>,
+    managed_keys: &HashSet<&str>,
+    crs_attrs: &[(&str, String)],
+    crs_hash: &str,
+    has_xmlns_crs: bool,
+    has_xmlns_mirume: bool,
+) -> BytesStart<'static> {
+    let mut elem = BytesStart::new("rdf:Description");
+    for attr in orig.attributes().flatten() {
+        let k = attr.key.as_ref();
+        let k_str = String::from_utf8_lossy(k);
+        if managed_keys.contains(k_str.as_ref()) || k == b"mirume:crsHash" {
+            continue;
+        }
+        elem.push_attribute((k, attr.value.as_ref()));
+    }
+    if !has_xmlns_crs {
+        elem.push_attribute(("xmlns:crs", CRS_NAMESPACE));
+    }
+    if !has_xmlns_mirume {
+        elem.push_attribute(("xmlns:mirume", MIRUME_NAMESPACE));
+    }
+    for (k, v) in crs_attrs {
+        elem.push_attribute((*k, v.as_str()));
+    }
+    elem.push_attribute(("mirume:crsHash", crs_hash));
+    elem
+}
+
+fn escape_xml_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Non-destructively merges `patch` into `existing_xml` via `quick-xml`,
 /// preserving every foreign namespace, attribute, and element verbatim.
 ///

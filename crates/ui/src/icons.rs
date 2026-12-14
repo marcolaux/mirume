@@ -77,6 +77,7 @@ pub enum Icon {
     SplitVertical,
     Activity,
     Film,
+    Grip,
 }
 
 impl Icon {
@@ -147,6 +148,7 @@ impl Icon {
         Icon::SplitVertical,
         Icon::Activity,
         Icon::Film,
+        Icon::Grip,
     ];
 }
 
@@ -226,6 +228,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::SplitVertical => paint_split_vertical(&c),
         Icon::Activity => paint_activity(&c),
         Icon::Film => paint_film(&c),
+        Icon::Grip => paint_grip(&c),
     }
 }
 
@@ -784,6 +787,15 @@ fn paint_film(c: &Canvas<'_>) {
     c.thin_line(0.16, 0.50, 0.84, 0.50);
 }
 
+fn paint_grip(c: &Canvas<'_>) {
+    let r = 0.075;
+    for &u in &[0.36, 0.64] {
+        for &v in &[0.24, 0.50, 0.76] {
+            c.circle_fill(u, v, r);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,6 +812,6 @@ mod tests {
             }
         });
         out.textures_delta.clear();
-        assert_eq!(Icon::ALL.len(), 65);
+        assert_eq!(Icon::ALL.len(), 66);
     }
 }

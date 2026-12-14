@@ -25,6 +25,11 @@ struct Uniforms {
     mag_circle: vec4<f32>,
     // [mag_norm_u, mag_norm_v, mag_uv_step_x, mag_uv_step_y]
     mag_sample: vec4<f32>,
+    // Interactive crop / straighten silhouette preview:
+    // [cos(-angle), sin(-angle), active (0/1), outside_crop_dim]
+    crop_rot: vec4<f32>,
+    // Effective crop bounds in unrotated image UV space: [x0, y0, x1, y1]
+    crop_rect_uv: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -99,26 +104,6 @@ fn sample_disp_luma(uv: vec2<f32>, orient: u32) -> f32 {
     return display_luma(textureSampleLevel(preview_tex, preview_samp, suv, 0.0).rgb);
 }
 
-fn focus_band_energy(uv: vec2<f32>, step_uv: vec2<f32>, orient: u32) -> vec2<f32> {
-    let y0 = sample_disp_luma(uv, orient);
-    let y_fine = (
-        y0 * 4.0
-        + sample_disp_luma(uv + vec2<f32>(-step_uv.x, 0.0), orient)
-        + sample_disp_luma(uv + vec2<f32>( step_uv.x, 0.0), orient)
-        + sample_disp_luma(uv + vec2<f32>(0.0, -step_uv.y), orient)
-        + sample_disp_luma(uv + vec2<f32>(0.0,  step_uv.y), orient)
-    ) * 0.125;
-    let s3 = step_uv * 3.0;
-    let y_coarse = (
-        y0 * 2.0
-        + (sample_disp_luma(uv + vec2<f32>(-s3.x, 0.0), orient)
-         + sample_disp_luma(uv + vec2<f32>( s3.x, 0.0), orient)
-         + sample_disp_luma(uv + vec2<f32>(0.0, -s3.y), orient)
-         + sample_disp_luma(uv + vec2<f32>(0.0,  s3.y), orient)) * 1.5
-    ) * 0.125;
-    return vec2<f32>(abs(y0 - y_fine), abs(y_fine - y_coarse));
-}
-
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let backdrop_alpha = clamp(u.diag_params.w, 0.0, 1.0);
@@ -190,15 +175,42 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let rel = in.px - u.rect.xy;
     let size = max(u.rect.zw, vec2<f32>(1.0));
     let uv = rel / size;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return vec4<f32>(u.background.rgb * backdrop_alpha, u.background.a * backdrop_alpha);
-    }
     if (mode < 1.5) {
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+            return vec4<f32>(u.background.rgb * backdrop_alpha, u.background.a * backdrop_alpha);
+        }
         return vec4<f32>(u.placeholder.rgb * backdrop_alpha, u.placeholder.a * backdrop_alpha);
     }
 
+    var sample_coord = uv;
+    var outside_crop = false;
+    var edge_cov = 1.0;
+    if (u.crop_rot.z > 0.5) {
+        let c = size * 0.5;
+        let d = rel - c;
+        let cos_t = u.crop_rot.x;
+        let sin_t = u.crop_rot.y;
+        sample_coord = vec2<f32>(
+            (d.x * cos_t - d.y * sin_t + c.x) / size.x,
+            (d.x * sin_t + d.y * cos_t + c.y) / size.y,
+        );
+        let dist_px = min(
+            min(sample_coord.x, 1.0 - sample_coord.x) * size.x,
+            min(sample_coord.y, 1.0 - sample_coord.y) * size.y,
+        );
+        if (dist_px < -0.5) {
+            return vec4<f32>(u.background.rgb * backdrop_alpha, u.background.a * backdrop_alpha);
+        }
+        edge_cov = smoothstep(-0.5, 0.5, dist_px);
+        sample_coord = clamp(sample_coord, vec2<f32>(0.0), vec2<f32>(1.0));
+        outside_crop = uv.x < u.crop_rect_uv.x || uv.x > u.crop_rect_uv.z
+            || uv.y < u.crop_rect_uv.y || uv.y > u.crop_rect_uv.w;
+    } else if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return vec4<f32>(u.background.rgb * backdrop_alpha, u.background.a * backdrop_alpha);
+    }
+
     let orient = u32(round(u.viewport_mode.w));
-    let sample_uv = orient_uv(uv, orient);
+    let sample_uv = orient_uv(sample_coord, orient);
     let tex_dims_i = vec2<i32>(textureDimensions(preview_tex));
     let tex_dims = max(vec2<f32>(tex_dims_i), vec2<f32>(1.0));
     let zoom_scale = u.diag_params.x;
@@ -250,21 +262,27 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Focus Peaking (P): multi-band high-frequency energy ratio on display luminance.
+    // Focus Peaking (P): 9-fetch 3×3 Laplacian / local-variance high-frequency detector
+    // (5× fewer texture fetches than the prior 45-fetch 5-point multi-band kernel).
     if ((flags & 1u) != 0u) {
         let s = clamp(u.diag_params.y, 0.0, 1.0);
         let oriented_dims = select(tex_dims, tex_dims.yx, orient >= 5u && orient <= 8u);
         let step_uv = max(vec2<f32>(1.0) / size, vec2<f32>(1.0) / oriented_dims);
-        let e0 = focus_band_energy(uv, step_uv, orient);
-        let e_smooth = (
-            e0 * 4.0
-            + focus_band_energy(uv + vec2<f32>(-step_uv.x, 0.0), step_uv, orient)
-            + focus_band_energy(uv + vec2<f32>( step_uv.x, 0.0), step_uv, orient)
-            + focus_band_energy(uv + vec2<f32>(0.0, -step_uv.y), step_uv, orient)
-            + focus_band_energy(uv + vec2<f32>(0.0,  step_uv.y), step_uv, orient)
-        ) * 0.125;
-        let fine = e_smooth.x;
-        let ratio = fine / (e_smooth.y + 1e-3);
+        let c = display_luma(base_rgb);
+        let l = sample_disp_luma(sample_coord + vec2<f32>(-step_uv.x, 0.0), orient);
+        let r = sample_disp_luma(sample_coord + vec2<f32>( step_uv.x, 0.0), orient);
+        let t = sample_disp_luma(sample_coord + vec2<f32>(0.0, -step_uv.y), orient);
+        let b = sample_disp_luma(sample_coord + vec2<f32>(0.0,  step_uv.y), orient);
+        let tl = sample_disp_luma(sample_coord + vec2<f32>(-step_uv.x, -step_uv.y), orient);
+        let tr = sample_disp_luma(sample_coord + vec2<f32>( step_uv.x, -step_uv.y), orient);
+        let bl = sample_disp_luma(sample_coord + vec2<f32>(-step_uv.x,  step_uv.y), orient);
+        let br = sample_disp_luma(sample_coord + vec2<f32>( step_uv.x,  step_uv.y), orient);
+
+        let mean_4 = (l + r + t + b) * 0.25;
+        let mean_diag = (tl + tr + bl + br) * 0.25;
+        let fine = abs(c - mean_4);
+        let coarse = abs(mean_4 - mean_diag);
+        let ratio = fine / (coarse + 0.01);
         let floor_th = 0.020 - 0.014 * s;
         let ratio_th = 0.70 - 0.40 * s;
         let level = smoothstep(floor_th, floor_th * 1.5, fine);
@@ -283,6 +301,15 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         } else if (hi <= 0.002 && lo <= 0.002) {
             out_rgb = vec3<f32>(0.0, 0.0, 1.0);
         }
+    }
+
+    // Dimmed silhouette for rotated / out-of-crop regions while crop/straighten editing is active.
+    if (outside_crop) {
+        let dim = clamp(u.crop_rot.w, 0.0, 1.0);
+        out_rgb = out_rgb * dim;
+    }
+    if (edge_cov < 1.0) {
+        out_rgb = mix(u.background.rgb, out_rgb, edge_cov);
     }
 
     // Crisp 1 px hairline frame on picture-in-picture 100% Loupe inset (`diag_flags.z == 1u`).

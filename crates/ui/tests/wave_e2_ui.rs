@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use egui::epaint::Shape;
-use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
 use mirume_core::MediaKind;
 use mirume_develop::{
     BlackAndWhite, EditRecipe, Geometry, MaskComponent, MaskLayer, MaskShape, NormalizedPoint, NormalizedRect,
@@ -28,8 +28,8 @@ use mirume_ui::inspector;
 use mirume_ui::overlays;
 use mirume_ui::state::{
     Action, AdvancedEditTab, CompareChoice, CopyRailRole, EditMode, FilmstripEdge, Frame, GridFilter, InspectorFace,
-    Output, OverlayTool, PaneContentKind, Settings, SidebarData, SidebarScope, SurroundBg, TabHeader, VisibleTile,
-    WindowUi, WorkspaceLeafTab, WorkspaceSplitAxis,
+    Output, OverlayTool, PaneContentKind, Settings, SidebarData, SidebarScope, SurroundBg, TabHeader, TabKind,
+    VisibleTile, WindowUi, WorkspaceLeafTab, WorkspaceNodeUi, WorkspaceSplitAxis, WorkspaceTreeUi,
 };
 use mirume_ui::theme::{self, Palette, SystemLook};
 use mirume_ui::workspace_ui;
@@ -309,9 +309,9 @@ fn date_timeline_scroller_uses_true_document_fraction_math_and_tile_overlay_drop
     });
     assert!(!has_duplicate_rail, "egui must not paint duplicate offset virtual-copy top accent rail");
 
-    // Copy badges ("1", "2", "C") remain intact.
+    // Copy badges use dynamic 1-based numbering ("1", "2", "3").
     let texts: Vec<String> = collect_all_texts(&full_grid.shapes).into_iter().map(|(t, _)| t).collect();
-    assert!(texts.iter().any(|t| t == "1") && texts.iter().any(|t| t == "2") && texts.iter().any(|t| t == "C"));
+    assert!(texts.iter().any(|t| t == "1") && texts.iter().any(|t| t == "2") && texts.iter().any(|t| t == "3"));
 }
 
 #[test]
@@ -391,34 +391,36 @@ fn multi_pane_split_isolates_ids_focuses_on_click_and_positions_clickable_link_p
 
     assert_eq!(out0.panes.len(), 2);
     let viewer_pane = out0.panes.iter().find(|p| p.pane_id == 2).expect("viewer pane");
-    // Viewer photo_rect must be inset by the 120 pt pinned left filmstrip.
+    // Single-tab Viewer pane renders the 54x24 combined `[Grip | Link]` GlassPill at the upper-right
+    // of `photo_rect`, cleanly to the right of `StatusStrip` (zero collision with left filmstrip).
     let link_prim = out0
         .glass_primitives
         .iter()
-        .find(|g| (g.rect_px[2] - 28.0).abs() < 1.0 && (g.rect_px[3] - 24.0).abs() < 1.0)
-        .expect("expected 28x24 Link GlassPill on Viewer pane");
+        .find(|g| (g.rect_px[2] - 54.0).abs() < 1.0 && (g.rect_px[3] - 24.0).abs() < 1.0)
+        .expect("expected 54x24 [Grip | Link] GlassPill on single-tab Viewer pane");
     assert!(
-        link_prim.rect_px[0] >= viewer_pane.rect.min.x + 9.0,
-        "Link pill ({}) must sit inside photo_rect (min.x = {}), clear of pinned left filmstrip",
-        link_prim.rect_px[0],
-        viewer_pane.rect.min.x
+        link_prim.rect_px[0] + link_prim.rect_px[2] <= viewer_pane.rect.max.x - 9.0,
+        "Viewer controls pill right ({}) must sit inside photo_rect (max.x = {})",
+        link_prim.rect_px[0] + link_prim.rect_px[2],
+        viewer_pane.rect.max.x
     );
     let status_prim = out0
         .glass_primitives
         .iter()
         .find(|g| g.rect_px[2] > 100.0 && (g.rect_px[1] - 5.0).abs() < 30.0)
         .expect("expected StatusStrip GlassPill on Viewer pane");
-    let link_right = link_prim.rect_px[0] + link_prim.rect_px[2];
+    let status_right = status_prim.rect_px[0] + status_prim.rect_px[2];
     assert!(
-        status_prim.rect_px[0] > link_right + 12.0,
-        "StatusStrip left ({}) must not overlap Link pill right ({})",
-        status_prim.rect_px[0],
-        link_right
+        link_prim.rect_px[0] >= status_right + 4.0,
+        "Viewer controls pill left ({}) must sit cleanly to the right of StatusStrip right ({})",
+        link_prim.rect_px[0],
+        status_right
     );
 
-    // Clicking the Link pill on unfocused Pane 2 focuses Pane 2 AND emits `ToggleLinkPanes(2)`!
+    // Clicking the Link half of the pill on unfocused Pane 2 emits `ToggleLinkPanes(2)`
+    // WITHOUT stealing focus from Grid Pane 1!
     let link_center = Pos2::new(
-        link_prim.rect_px[0] + link_prim.rect_px[2] * 0.5,
+        link_prim.rect_px[0] + 26.0 + 14.0,
         link_prim.rect_px[1] + link_prim.rect_px[3] * 0.5,
     );
     let mut saw_focus_pane_2 = false;
@@ -465,8 +467,92 @@ fn multi_pane_split_isolates_ids_focuses_on_click_and_positions_clickable_link_p
         saw_focus_pane_2 |= out_click.actions.contains(&Action::FocusPane(2));
         saw_toggle_link_2 |= out_click.actions.contains(&Action::ToggleLinkPanes(2));
     }
-    assert!(saw_focus_pane_2, "clicking inside unfocused Viewer split pane must emit Action::FocusPane(2)");
+    assert!(
+        !saw_focus_pane_2,
+        "clicking Link pill on unfocused Viewer pane must NOT steal focus from Grid"
+    );
     assert!(saw_toggle_link_2, "clicking Link pill must emit Action::ToggleLinkPanes(2)");
+
+    // Clicking inside unfocused Pane 2's Viewer canvas body DOES emit `Action::FocusPane(2)`.
+    let viewer_body = viewer_pane.rect.center();
+    let mut out_viewer_focus = Output::default();
+    let mut full_vf = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.12),
+            events: vec![
+                Event::PointerMoved(viewer_body),
+                Event::PointerButton {
+                    pos: viewer_body,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ui| {
+            let f = base_frame(
+                &tr,
+                &palette,
+                &roots,
+                &sd,
+                &scope,
+                &filter,
+                &[],
+                &items,
+                &[],
+                &thumbs,
+                &sizes,
+                None,
+                false,
+                true,
+                Settings::default(),
+            );
+            out_viewer_focus = chrome::show(ui, &mut st, f);
+        },
+    );
+    full_vf.textures_delta.clear();
+    assert!(
+        out_viewer_focus.actions.contains(&Action::FocusPane(2)),
+        "clicking inside unfocused Viewer split pane body must emit Action::FocusPane(2)"
+    );
+
+    // Release pointer before next focus test.
+    let mut full_rel = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.13),
+            events: vec![Event::PointerButton {
+                pos: viewer_body,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            let f = base_frame(
+                &tr,
+                &palette,
+                &roots,
+                &sd,
+                &scope,
+                &filter,
+                &[],
+                &items,
+                &[],
+                &thumbs,
+                &sizes,
+                None,
+                false,
+                true,
+                Settings::default(),
+            );
+            let _ = chrome::show(ui, &mut st, f);
+        },
+    );
+    full_rel.textures_delta.clear();
 
     // Clicking inside unfocused Pane 1's Grid canvas when Pane 2 is focused emits `Action::FocusPane(1)`.
     st.extra.workspace_tree.focused_pane_id = 2;
@@ -513,6 +599,154 @@ fn multi_pane_split_isolates_ids_focuses_on_click_and_positions_clickable_link_p
         out_grid_focus.actions.contains(&Action::FocusPane(1)),
         "clicking inside unfocused Grid split pane must emit Action::FocusPane(1)"
     );
+}
+
+#[test]
+fn split_divider_drag_resizes_panes_above_leaf_widgets_without_stealing_focus() {
+    let tr = Tr::new(Language::English);
+    let palette = Palette::new(SystemLook { dark: true, accent: None });
+    let roots = vec![PathBuf::from("/photos")];
+    let sd = SidebarData::default();
+    let scope = SidebarScope::AllMedia;
+    let filter = GridFilter::default();
+    let items = vec![sample_item(1, "DSCF0001.RAF")];
+    let thumbs = HashMap::new();
+    let sizes = HashMap::new();
+
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, &palette);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+    let mut st = WindowUi {
+        sidebar: false,
+        inspector: false,
+        ..WindowUi::default()
+    };
+    st.extra.reduce_motion = true;
+    workspace_ui::split_leaf(
+        &mut st.extra.workspace_tree,
+        1,
+        WorkspaceSplitAxis::Horizontal,
+        false,
+        2,
+        10,
+        WorkspaceLeafTab {
+            id: 2,
+            title: "DSCF0001.RAF".into(),
+            kind: PaneContentKind::Viewer,
+            scope: SidebarScope::AllMedia,
+            filtered: false,
+        },
+        0.5,
+    );
+    st.extra.workspace_tree.focused_pane_id = 1;
+
+    // Warm-up layout frame.
+    let mut out0 = Output::default();
+    let mut full0 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.0),
+            ..Default::default()
+        },
+        |ui| {
+            let f = base_frame(
+                &tr,
+                &palette,
+                &roots,
+                &sd,
+                &scope,
+                &filter,
+                &[],
+                &items,
+                &[],
+                &thumbs,
+                &sizes,
+                None,
+                false,
+                true,
+                Settings::default(),
+            );
+            out0 = chrome::show(ui, &mut st, f);
+        },
+    );
+    full0.textures_delta.clear();
+
+    // Divider sits at x = 640.0 (50% of 1280.0). Dragging it right to x = 800.0
+    // must NOT be shadowed by Grid or Viewer leaf widgets and must emit `SetSplitRatio`.
+    let div_start = Pos2::new(640.0, 400.0);
+    let div_end = Pos2::new(800.0, 400.0);
+    let mut resized_ratio: Option<f32> = None;
+    let mut stole_focus = false;
+    for (t, events) in [
+        (
+            0.05,
+            vec![
+                Event::PointerMoved(div_start),
+                Event::PointerButton {
+                    pos: div_start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ),
+        (0.08, vec![Event::PointerMoved(div_end)]),
+        (
+            0.12,
+            vec![Event::PointerButton {
+                pos: div_end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+    ] {
+        let mut out_step = Output::default();
+        let mut full_step = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let f = base_frame(
+                    &tr,
+                    &palette,
+                    &roots,
+                    &sd,
+                    &scope,
+                    &filter,
+                    &[],
+                    &items,
+                    &[],
+                    &thumbs,
+                    &sizes,
+                    None,
+                    false,
+                    true,
+                    Settings::default(),
+                );
+                out_step = chrome::show(ui, &mut st, f);
+            },
+        );
+        full_step.textures_delta.clear();
+        for act in out_step.actions {
+            if let Action::SetSplitRatio { split_id: 10, ratio } = act {
+                resized_ratio = Some(ratio);
+            }
+            if matches!(act, Action::FocusPane(2)) {
+                stole_focus = true;
+            }
+        }
+    }
+    let ratio = resized_ratio.expect("dragging split divider through chrome::show must emit Action::SetSplitRatio");
+    assert!(
+        (ratio - 800.0 / 1280.0).abs() < 0.03,
+        "expected dragged split ratio near 0.625, got {ratio}"
+    );
+    assert!(!stole_focus, "dragging split divider must not steal focus to unfocused pane 2");
 }
 
 #[test]
@@ -916,8 +1150,63 @@ fn bw_split_toning_omits_spurious_balance_and_local_layer_wb_uses_neutral_6500k_
     );
     full_g2.textures_delta.clear();
 
-    let global_texts: Vec<String> = collect_all_texts(&full_g2.shapes).into_iter().map(|(t, _)| t).collect();
-    assert!(global_texts.iter().any(|t| t == "Split Toning"), "Black & White Split Toning must be open");
+    let mut global_texts: Vec<String> = collect_all_texts(&full_g2.shapes).into_iter().map(|(t, _)| t).collect();
+    assert!(global_texts.iter().any(|t| t == "Split Toning"), "Black & White Split Toning sub-tab must be present");
+
+    // Click the "Split Toning" segmented sub-tab so its sliders render.
+    let split_pos = full_g2
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            Shape::Text(ts) if ts.galley.text() == "Split Toning" => {
+                Some(Pos2::new(ts.pos.x + ts.galley.size().x * 0.5, ts.pos.y + ts.galley.size().y * 0.5))
+            }
+            _ => None,
+        })
+        .expect("Split Toning sub-tab button");
+    for (pressed, t) in [(true, 0.20), (false, 0.25)] {
+        let mut out_s = Output::default();
+        let mut full_s = ctx_global.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events: vec![
+                    Event::PointerMoved(split_pos),
+                    Event::PointerButton {
+                        pos: split_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let fg = base_frame(
+                    &tr,
+                    &palette,
+                    &roots,
+                    &sd,
+                    &scope,
+                    &filter,
+                    &[],
+                    &items,
+                    &[],
+                    &thumbs,
+                    &sizes,
+                    Some(&recipe),
+                    true,
+                    false,
+                    Settings::default(),
+                );
+                inspector::show(ui, &mut st_global, &fg, &mut out_s);
+            },
+        );
+        full_s.textures_delta.clear();
+        if !pressed {
+            global_texts = collect_all_texts(&full_s.shapes).into_iter().map(|(t, _)| t).collect();
+        }
+    }
     assert!(global_texts.iter().any(|t| t == "Shadow Sat"));
     assert!(
         !global_texts.iter().any(|t| t == "Balance"),
@@ -966,8 +1255,30 @@ fn radial_mask_control_point_projects_isotropic_long_edge_ellipse_and_brush_reto
 
     let ctx = egui::Context::default();
     theme::apply(&ctx, &palette);
+    let recipe_cp = EditRecipe {
+        mask_layers: Some(vec![MaskLayer::new(
+            "Control Point",
+            SwiftMask {
+                components: vec![MaskComponent::new(MaskShape::Radial(RadialGradient {
+                    center: NormalizedPoint::new(0.5, 0.5),
+                    radius_x: 0.16,
+                    radius_y: 0.16,
+                    angle: 0.0,
+                    feather: 50.0,
+                    falloff: RadialFalloff::Bell,
+                    tone: 50.0,
+                    color: 50.0,
+                }))],
+                feather: 0.0,
+            },
+            EditRecipe::default(),
+        )]),
+        ..EditRecipe::default()
+    };
     let mut st_cp = WindowUi {
         overlay_tool: OverlayTool::MaskControlPoint,
+        active_layer_idx: Some(0),
+        active_component_idx: 0,
         ..WindowUi::default()
     };
     let f_cp = base_frame(
@@ -982,7 +1293,7 @@ fn radial_mask_control_point_projects_isotropic_long_edge_ellipse_and_brush_reto
         &[],
         &thumbs,
         &sizes,
-        None,
+        Some(&recipe_cp),
         true,
         false,
         Settings::default(),
@@ -1058,6 +1369,7 @@ fn radial_mask_control_point_projects_isotropic_long_edge_ellipse_and_brush_reto
         active_component_idx: 0,
         ..WindowUi::default()
     };
+    let mut saw_fast_drag_preview = false;
     let mut committed_grad: Option<RadialGradient> = None;
     for (t, events) in [
         (0.2, vec![]),
@@ -1117,6 +1429,10 @@ fn radial_mask_control_point_projects_isotropic_long_edge_ellipse_and_brush_reto
         );
         full_d.textures_delta.clear();
         for act in out_d.actions {
+            if let Action::DevelopPreview { wb_dragging, .. } = &act {
+                assert!(*wb_dragging, "radial handle drag preview must enable fast-path (wb_dragging = true)");
+                saw_fast_drag_preview = true;
+            }
             if let Action::DevelopCommit(r) | Action::DevelopPreview { recipe: r, .. } = act
                 && let Some(layers) = r.mask_layers
                 && let MaskShape::Radial(g) = &layers[0].mask.components[0].shape
@@ -1125,6 +1441,7 @@ fn radial_mask_control_point_projects_isotropic_long_edge_ellipse_and_brush_reto
             }
         }
     }
+    assert!(saw_fast_drag_preview, "expected interactive drag preview with wb_dragging = true");
     let g = committed_grad.expect("expected radial handle drag to update recipe");
     assert!((g.radius_x - 0.10).abs() < 0.005, "expected radius_x ~ 0.10 under 2x crop, got {}", g.radius_x);
     assert!((g.radius_y - 0.10).abs() < 0.005, "expected radius_y ~ 0.10 under 2x crop, got {}", g.radius_y);
@@ -1160,4 +1477,224 @@ fn radial_mask_control_point_projects_isotropic_long_edge_ellipse_and_brush_reto
         });
         assert!(has_45pt_ring, "{tool:?} cursor ring must use 45.0 pt long-edge radius (not 30.0 pt short-side)");
     }
+}
+
+#[test]
+fn multi_tab_viewer_keeps_leaf_tab_bar_visible_clickable_and_without_duplicate_inspector_btn() {
+    let tr = Tr::new(Language::English);
+    let palette = Palette::new(SystemLook { dark: true, accent: None });
+    let roots = vec![PathBuf::from("/photos")];
+    let sd = SidebarData::default();
+    let scope = SidebarScope::default();
+    let filter = GridFilter::default();
+    let items = vec![sample_item(1, "DSCF0001.RAF"), sample_item(2, "DSCF0002.RAF")];
+    let thumbs = HashMap::new();
+    let sizes = HashMap::new();
+    let tab_headers = vec![
+        TabHeader { id: 1, title: "All Media".into(), kind: TabKind::Grid, active: false, filtered: false },
+        TabHeader { id: 2, title: "DSCF0001.RAF".into(), kind: TabKind::Viewer, active: true, filtered: false },
+    ];
+
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, &palette);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+    // Single pane with 2 tabs: Tab 1 = Grid, Tab 2 = Viewer (active), focus_mode = false, inspector = false.
+    let mut st = WindowUi {
+        sidebar: false,
+        inspector: false,
+        focus_mode: false,
+        ..WindowUi::default()
+    };
+    st.extra.reduce_motion = true;
+    st.extra.workspace_tree = WorkspaceTreeUi {
+        root: WorkspaceNodeUi::Leaf {
+            pane_id: 1,
+            tabs: vec![
+                WorkspaceLeafTab {
+                    id: 1,
+                    title: "All Media".into(),
+                    kind: PaneContentKind::Grid,
+                    scope: SidebarScope::AllMedia,
+                    filtered: false,
+                },
+                WorkspaceLeafTab {
+                    id: 2,
+                    title: "DSCF0001.RAF".into(),
+                    kind: PaneContentKind::Viewer,
+                    scope: SidebarScope::AllMedia,
+                    filtered: false,
+                },
+            ],
+            active_tab_id: 2,
+            linked_peer: None,
+        },
+        focused_pane_id: 1,
+        ..WorkspaceTreeUi::default()
+    };
+
+    // 1. Warm-up pass: Full View content must sit strictly below the 29 pt LeafTabBar,
+    //    and the viewer's top-right floating capsule must render ONLY [Info][Edit] (72x26),
+    //    NOT a duplicate [Inspector] button (104x26), because the window's floating [Inspector]
+    //    pill already sits at the top-right corner.
+    let mut out0 = Output::default();
+    let mut full0 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.0),
+            ..Default::default()
+        },
+        |ui| {
+            let f = base_frame(
+                &tr,
+                &palette,
+                &roots,
+                &sd,
+                &scope,
+                &filter,
+                &tab_headers,
+                &items,
+                &[],
+                &thumbs,
+                &sizes,
+                None,
+                true,
+                false,
+                Settings::default(),
+            );
+            out0 = chrome::show(ui, &mut st, f);
+        },
+    );
+    full0.textures_delta.clear();
+
+    let content_rect = out0.content.expect("expected viewer content rect");
+    assert!(
+        content_rect.min.y >= workspace_ui::LEAF_TAB_BAR_HEIGHT,
+        "Full View content min.y ({}) must sit strictly below LeafTabBar ({})",
+        content_rect.min.y,
+        workspace_ui::LEAF_TAB_BAR_HEIGHT
+    );
+
+    let has_two_btn_capsule = out0.glass_primitives.iter().any(|g| {
+        (g.rect_px[2] - 72.0).abs() < 1.0
+            && (g.rect_px[3] - 26.0).abs() < 1.0
+            && g.rect_px[1] >= workspace_ui::LEAF_TAB_BAR_HEIGHT
+    });
+    let has_three_btn_capsule = out0.glass_primitives.iter().any(|g| {
+        (g.rect_px[2] - 104.0).abs() < 1.0
+            && (g.rect_px[3] - 26.0).abs() < 1.0
+            && g.rect_px[1] >= workspace_ui::LEAF_TAB_BAR_HEIGHT
+    });
+    assert!(
+        has_two_btn_capsule && !has_three_btn_capsule,
+        "expected 72x26 [Info][Edit] viewer capsule without duplicate [Inspector] button; glass_primitives={:?}",
+        out0.glass_primitives
+    );
+
+    // 2. Click Tab 1's pill ("All Media") in the top LeafTabBar -> must emit Action::SelectTab(1).
+    let tab1_pos = Pos2::new(84.0 + 64.0 + 48.0, workspace_ui::LEAF_TAB_BAR_HEIGHT * 0.5);
+    let mut emitted_select_tab_1 = false;
+    for (t, events) in [
+        (
+            0.05,
+            vec![
+                Event::PointerMoved(tab1_pos),
+                Event::PointerButton {
+                    pos: tab1_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ),
+        (
+            0.10,
+            vec![Event::PointerButton {
+                pos: tab1_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+    ] {
+        let mut out_click = Output::default();
+        let mut full_c = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let f = base_frame(
+                    &tr,
+                    &palette,
+                    &roots,
+                    &sd,
+                    &scope,
+                    &filter,
+                    &tab_headers,
+                    &items,
+                    &[],
+                    &thumbs,
+                    &sizes,
+                    None,
+                    true,
+                    false,
+                    Settings::default(),
+                );
+                out_click = chrome::show(ui, &mut st, f);
+            },
+        );
+        full_c.textures_delta.clear();
+        if out_click.actions.contains(&Action::SelectTab(1)) {
+            emitted_select_tab_1 = true;
+        }
+    }
+    assert!(emitted_select_tab_1, "clicking Tab 1 pill in LeafTabBar must emit Action::SelectTab(1)");
+
+    // 3. Centralized Cmd+1..9 fallback in chrome::show works even on an empty Grid tab!
+    if let WorkspaceNodeUi::Leaf { active_tab_id, .. } = &mut st.extra.workspace_tree.root {
+        *active_tab_id = 1;
+    }
+    let mut out_empty_key = Output::default();
+    let mut full_k = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.15),
+            events: vec![Event::Key {
+                key: Key::Num2,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers { command: true, ..Modifiers::NONE },
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            let f = base_frame(
+                &tr,
+                &palette,
+                &roots,
+                &sd,
+                &scope,
+                &filter,
+                &tab_headers,
+                &[],
+                &[],
+                &thumbs,
+                &sizes,
+                None,
+                false,
+                false,
+                Settings::default(),
+            );
+            out_empty_key = chrome::show(ui, &mut st, f);
+        },
+    );
+    full_k.textures_delta.clear();
+    assert!(
+        out_empty_key.actions.contains(&Action::SelectTabByIndex(1)),
+        "Cmd+2 on an empty Grid tab must emit Action::SelectTabByIndex(1)"
+    );
 }

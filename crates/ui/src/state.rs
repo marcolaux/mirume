@@ -11,7 +11,7 @@ use mirume_core::{CommandId, FileMetadata};
 use mirume_develop::export_plan::ExportPresetLibrary;
 use mirume_develop::look_match::LookMatchTake;
 use mirume_develop::portrait::PortraitSliders;
-use mirume_develop::{EditRecipe, FacePart, Histogram, NormalizedPoint};
+use mirume_develop::{BwFilmStock, EditRecipe, FacePart, Histogram, MonochromeStyle, NormalizedPoint, ToningPreset};
 use mirume_gpu::liquid_glass::GlassPrimitive;
 use mirume_session::{Item as SessionItem, ScanStats};
 use serde::{Deserialize, Serialize};
@@ -270,6 +270,7 @@ pub enum OverlayTool {
     Clone,
     EyedropperWb,
     EyedropperColorRange,
+    EyedropperLuminanceRange,
     EyedropperSkinTone,
 }
 
@@ -372,6 +373,15 @@ pub enum CompareChoice {
     Before,
     Split(f32),
     SideBySide,
+}
+
+/// App appearance preference (`System` follows macOS / Windows / Linux OS theme).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 /// 5-step neutral viewer surround matching Swift `ViewerBackground` (`0, 51, 128, 204, 255`).
@@ -515,6 +525,50 @@ impl Default for WorkspaceTreeUi {
             closed_tabs_count: 0,
         }
     }
+}
+
+impl WorkspaceTreeUi {
+    /// Returns the active tab's content kind (`Grid` or `Viewer`) for the currently focused pane.
+    pub fn focused_pane_kind(&self) -> Option<PaneContentKind> {
+        fn find(node: &WorkspaceNodeUi, target: u64) -> Option<PaneContentKind> {
+            match node {
+                WorkspaceNodeUi::Leaf { pane_id, tabs, active_tab_id, .. } => {
+                    if *pane_id == target {
+                        tabs.iter()
+                            .find(|t| t.id == *active_tab_id)
+                            .or_else(|| tabs.first())
+                            .map(|t| t.kind)
+                    } else {
+                        None
+                    }
+                }
+                WorkspaceNodeUi::Split { first, second, .. } => {
+                    find(first, target).or_else(|| find(second, target))
+                }
+            }
+        }
+        find(&self.root, self.focused_pane_id)
+    }
+}
+
+/// Major UI region inside a window that currently owns keyboard focus.
+///
+/// Used so Grid-only shortcuts (such as removing/binning images) never fire
+/// while focus is in the Sidebar, Inspector, or Viewer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyboardFocusArea {
+    #[default]
+    Grid,
+    Viewer,
+    Sidebar,
+    Inspector,
+}
+
+/// Pending confirmation prompt before moving selected Grid item(s) to the Bin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmBinState {
+    pub count: usize,
+    pub single_name: Option<String>,
 }
 
 /// GPU content viewport emitted per leaf pane by `workspace_ui` / `chrome`.
@@ -1232,10 +1286,14 @@ pub struct PaneSnapshotUi {
     pub pane_id: u64,
     pub scope: SidebarScope,
     pub filter: GridFilter,
-    pub items: Vec<SessionItem>,
+    pub items: Arc<[SessionItem]>,
     pub total_items: usize,
     pub selected_index: Option<usize>,
     pub selected_count: usize,
+    /// Full set of selected indices in this pane (preserved across unfocused splits).
+    pub selected_indices: Vec<usize>,
+    /// Selected items displayed when this pane is a locked/linked multi-image full view.
+    pub multi_viewer_items: Vec<SessionItem>,
     pub grid_headers: Vec<GridHeader>,
     pub visible_tiles: Vec<VisibleTile>,
     pub day_bands: Vec<DayBand>,
@@ -1354,6 +1412,21 @@ pub struct WindowSnapshotExtra {
     pub team_reviews: Vec<TeamReviewUi>,
     /// Active Team review claims keyed by scope string (e.g. `root:1`, `folder:1:Day1`, `album:3`).
     pub team_scope_claims: HashMap<String, String>,
+    /// True when a locked/linked full-view pane is displaying multiple selected images
+    /// (Edit mode is disabled; only the Info sidebar remains available).
+    pub edit_mode_disabled: bool,
+    /// Multi-selected items displayed in the focused viewer pane when locked to a grid multi-selection.
+    pub focused_multi_viewer_items: Vec<SessionItem>,
+    /// Lazily rendered live preview textures for Monochrome Styles (empty whenever module is closed).
+    pub bw_style_previews: HashMap<MonochromeStyle, egui::TextureId>,
+    /// Lazily rendered live preview textures for B&W Film Stocks (empty whenever Looks B&W is closed).
+    pub bw_film_previews: HashMap<BwFilmStock, egui::TextureId>,
+    /// Lazily rendered live preview textures for visible 3D LUTs keyed by `lut.id` (empty when closed).
+    pub lut_previews: HashMap<String, egui::TextureId>,
+    /// Lazily rendered kernel-exact Darkroom Toning ramp swatches (empty when module is closed).
+    pub toning_swatch_textures: HashMap<ToningPreset, egui::TextureId>,
+    /// Aspect ratio (`width / height`) of the active photo for lazy preview thumbnail cards (`0.0` → default `1.5`).
+    pub lazy_preview_aspect: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1435,7 +1508,7 @@ pub enum GridKey {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub language: Option<Language>,
-    pub cap_60: bool,
+    pub appearance: Appearance,
     pub animate: bool,
     pub auto_check_updates: bool,
     /// Opt-in sidecar rating/label write (`false` by default — CLAUDE.md Invariant 3).
@@ -1455,7 +1528,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: None,
-            cap_60: false,
+            appearance: Appearance::System,
             animate: false,
             auto_check_updates: false,
             write_xmp_ratings: false,
@@ -1491,6 +1564,9 @@ pub struct WindowUi {
     pub active_color_band_idx: usize,
     pub crop_aspect_locked: bool,
     pub crop_aspect_preset: Option<(u32, u32)>,
+    /// True while the user is actively dragging a Straighten / Angle slider in the
+    /// Inspector (unveils the full rotated photograph + out-of-crop silhouette & grid).
+    pub straighten_dragging: bool,
     pub film_lut_search: String,
     pub film_lut_category: String,
     pub selected_face_idx: Option<usize>,
@@ -1499,6 +1575,22 @@ pub struct WindowUi {
     pub brush_hardness: f32,
     pub brush_flow: f32,
     pub brush_erase: bool,
+    pub brush_pressure_sizes: bool,
+    pub brush_pressure_flows: bool,
+    /// True while actively dragging a linear/radial mask handle or painting a brush stroke
+    /// (auto-shows GPU mask at 30% alpha and temporarily hides floating `LayerSliderStack`).
+    pub is_mask_dragging: bool,
+    /// True while actively dragging any slider in the floating on-canvas `LayerSliderStack`
+    /// (Bare-Photo Judge Rule: hides canvas handles and GPU mask overlay).
+    pub bare_photo_judging: bool,
+    /// User-pinned extra slider keys for the on-canvas `LayerSliderStack` ("Keep on the Picture").
+    pub layer_slider_pins_added: Vec<String>,
+    /// User-unpinned default slider keys for the on-canvas `LayerSliderStack`.
+    pub layer_slider_pins_removed: Vec<String>,
+    /// Layer ID for which `layer_slider_sticky_keys` applies (cleared on layer switch).
+    pub layer_slider_sticky_layer_id: Option<String>,
+    /// Extra non-zero slider keys kept visible on `LayerSliderStack` until switching layers.
+    pub layer_slider_sticky_keys: Vec<String>,
     pub diagnostics: DiagnosticsState,
     pub focus_peaking_popover_open: bool,
     pub histogram_open: bool,
@@ -1508,6 +1600,9 @@ pub struct WindowUi {
     pub history_open: bool,
     pub active_layer_idx: Option<usize>,
     pub active_component_idx: usize,
+    /// True when the user specifically selected a mask component row under a layer
+    /// (so Backspace/Delete removes that mask component when the layer has multiple components).
+    pub layer_component_selected: bool,
     pub renaming_layer_idx: Option<usize>,
     pub layer_rename_draft: String,
     pub show_mask_overlay: bool,
@@ -1521,9 +1616,13 @@ pub struct WindowUi {
     pub renaming_album: Option<(i64, String)>,
     pub renaming_album_group: Option<(i64, String)>,
     pub confirm_delete_album: Option<(i64, String)>,
+    pub confirm_delete_smart_album: Option<(i64, String)>,
+    pub confirm_delete_album_group: Option<(i64, String)>,
+    pub confirm_leave_team: bool,
     pub confirm_remove_root: Option<(i64, String)>,
     pub confirm_clear_cache: bool,
     pub confirm_empty_bin: bool,
+    pub confirm_bin_selected: Option<ConfirmBinState>,
     pub renaming_snapshot: Option<(String, String)>,
     pub new_snapshot_name: String,
     pub new_style_name: String,
@@ -1553,8 +1652,14 @@ pub struct WindowUi {
     pub paste_sheet: PasteEditsState,
     /// Active rubber-band marquee start point in Grid content space.
     pub grid_marquee_origin: Option<egui::Pos2>,
+    /// Pane ID that owns the active rubber-band marquee (prevents 2-Grid split crosstalk).
+    pub grid_marquee_pane_id: Option<u64>,
     /// Grid scroll offset (points) captured when the rubber-band marquee started.
     pub grid_marquee_origin_scroll: f32,
+    /// True when the Grid "New Album with Selection" modal dialog is open.
+    pub new_album_with_selection_open: bool,
+    /// Per-pane vertical scroll offset (logical pts) when a locked full view displays many selected images.
+    pub viewer_multi_scroll_pts: HashMap<u64, f32>,
     /// Active internal Grid drag payload (for dropping onto Sidebar Albums, Workspace split/tab zones, or Finder).
     pub grid_drag_paths: Vec<PathBuf>,
     pub grid_drag_keys: Vec<i64>,
@@ -1564,6 +1669,8 @@ pub struct WindowUi {
     pub color_range_preview: bool,
     /// True while AI Select overlay tool is in `- Exclude` pin placement mode.
     pub ai_select_exclude: bool,
+    /// Major UI region that currently owns keyboard focus (`Grid`, `Viewer`, `Sidebar`, or `Inspector`).
+    pub focus_area: KeyboardFocusArea,
     /// Set by `chrome.rs` while rendering each workspace leaf pane so `grid_ui` and `viewer_ui`
     /// only consume keyboard shortcuts when the pane is focused.
     pub rendering_pane_focused: bool,
@@ -1616,14 +1723,23 @@ impl Default for WindowUi {
             active_color_band_idx: 0,
             crop_aspect_locked: false,
             crop_aspect_preset: None,
+            straighten_dragging: false,
             film_lut_search: String::new(),
             film_lut_category: "All".to_owned(),
             selected_face_idx: None,
             overlay_tool: OverlayTool::None,
             brush_radius_norm: 0.04,
-            brush_hardness: 0.55,
-            brush_flow: 0.80,
+            brush_hardness: 0.50,
+            brush_flow: 1.0,
             brush_erase: false,
+            brush_pressure_sizes: true,
+            brush_pressure_flows: true,
+            is_mask_dragging: false,
+            bare_photo_judging: false,
+            layer_slider_pins_added: Vec::new(),
+            layer_slider_pins_removed: Vec::new(),
+            layer_slider_sticky_layer_id: None,
+            layer_slider_sticky_keys: Vec::new(),
             diagnostics: DiagnosticsState::default(),
             focus_peaking_popover_open: false,
             histogram_open: true,
@@ -1633,6 +1749,7 @@ impl Default for WindowUi {
             history_open: false,
             active_layer_idx: None,
             active_component_idx: 0,
+            layer_component_selected: false,
             renaming_layer_idx: None,
             layer_rename_draft: String::new(),
             show_mask_overlay: false,
@@ -1646,9 +1763,13 @@ impl Default for WindowUi {
             renaming_album: None,
             renaming_album_group: None,
             confirm_delete_album: None,
+            confirm_delete_smart_album: None,
+            confirm_delete_album_group: None,
+            confirm_leave_team: false,
             confirm_remove_root: None,
             confirm_clear_cache: false,
             confirm_empty_bin: false,
+            confirm_bin_selected: None,
             renaming_snapshot: None,
             new_snapshot_name: String::new(),
             new_style_name: String::new(),
@@ -1677,12 +1798,16 @@ impl Default for WindowUi {
             activity_sheet: ActivitySheetState::default(),
             paste_sheet: PasteEditsState::default(),
             grid_marquee_origin: None,
+            grid_marquee_pane_id: None,
             grid_marquee_origin_scroll: 0.0,
+            new_album_with_selection_open: false,
+            viewer_multi_scroll_pts: HashMap::new(),
             grid_drag_paths: Vec::new(),
             grid_drag_keys: Vec::new(),
             filmstrip_drag_keys: Vec::new(),
             color_range_preview: false,
             ai_select_exclude: false,
+            focus_area: KeyboardFocusArea::Grid,
             rendering_pane_focused: true,
             rendering_pane_id: None,
             filmstrip_pinned: false,
@@ -1726,11 +1851,16 @@ impl WindowUi {
             || self.paste_sheet.open
             || self.note_popover_open
             || self.confirm_delete_album.is_some()
+            || self.confirm_delete_smart_album.is_some()
+            || self.confirm_delete_album_group.is_some()
+            || self.confirm_leave_team
             || self.confirm_remove_root.is_some()
             || self.confirm_clear_cache
             || self.confirm_empty_bin
+            || self.confirm_bin_selected.is_some()
             || self.easy_customize_open
             || self.focus_peaking_popover_open
+            || self.new_album_with_selection_open
     }
 }
 
@@ -1907,6 +2037,7 @@ pub enum Action {
     VideoToggleMute,
     VideoSetVolume(f32),
     CycleLogProfile,
+    SetLogCorrection(bool),
     // Develop, Solvers, AI Masks, LookMatch, LUTs & Styles
     DevelopPreview { recipe: EditRecipe, wb_dragging: bool },
     DevelopCommit(EditRecipe),
@@ -1920,8 +2051,10 @@ pub enum Action {
     AutoStraighten,
     PickWhiteBalanceAt(NormalizedPoint),
     SampleColorRangeAt { layer_idx: usize, component_idx: usize, point: NormalizedPoint },
+    SampleLuminanceRangeAt { layer_idx: usize, component_idx: usize, point: NormalizedPoint },
     RequestAiMask {
         layer_idx: usize,
+        component_idx: usize,
         kind: AiMaskRequestKind,
     },
     SetPortraitSliders { sliders: PortraitSliders, commit: bool },
@@ -1938,6 +2071,10 @@ pub enum Action {
     },
     PickLutFile { slot_idx: usize },
     ApplyBundledFilmLut { slot_idx: usize, lut_id: String },
+    /// Non-destructive hover preview on the live canvas (`None` reverts to the committed recipe).
+    HoverPreviewRecipe(Option<EditRecipe>),
+    /// Non-destructive hover preview for a catalog LUT on `slot_idx` (`None` reverts).
+    HoverPreviewBundledLut { slot_idx: usize, lut_id: Option<String> },
     OpenExportLutSheet,
     RunExportLut {
         cube_size: u32,
@@ -2109,6 +2246,8 @@ pub enum Action {
     SetColorRangePreview(bool),
     /// Request opening the sidebar's inline New Album input (`⇧⌘N` or menu).
     OpenNewAlbumPrompt,
+    /// Clicked a tile inside a locked multi-image full-view pane.
+    ViewerMultiClick { pane_id: u64, file_key: i64, double: bool, toggle: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2117,6 +2256,29 @@ pub enum AiMaskRequestKind {
     People,
     Select { positive: Vec<NormalizedPoint>, negative: Vec<NormalizedPoint> },
     Face(FacePart),
+}
+
+/// Strictly lazy preview demand emitted by Develop modules ONLY while expanded
+/// and visible on screen. When empty, `mirume-app` drops all preview textures
+/// immediately and performs zero decode/render work.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LazyPreviewDemand {
+    pub bw_styles: bool,
+    pub bw_film_stocks: bool,
+    pub toning_swatches: bool,
+    /// LUT catalog IDs currently visible inside the Looks LUT browser viewport.
+    pub visible_lut_ids: Vec<String>,
+    /// Target LUT slot index for live LUT preview compositing.
+    pub target_lut_slot: usize,
+}
+
+impl LazyPreviewDemand {
+    pub fn is_empty(&self) -> bool {
+        !self.bw_styles
+            && !self.bw_film_stocks
+            && !self.toning_swatches
+            && self.visible_lut_ids.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -2132,5 +2294,7 @@ pub struct Output {
     pub glass_primitives: Vec<GlassPrimitive>,
     /// Optional live GPU-sampled circular pixel magnifier requested by Keystone or Eyedropper overlays.
     pub gpu_magnifier: Option<ActiveMagnifierUi>,
+    /// Strictly lazy preview demand for B&W styles, B&W film stocks, toning swatches, and visible LUTs.
+    pub preview_demand: LazyPreviewDemand,
     pub actions: Vec<Action>,
 }

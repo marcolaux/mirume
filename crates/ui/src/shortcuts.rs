@@ -21,6 +21,7 @@ pub struct ShortcutContext {
     pub compare_active: bool,
     pub brush_tool_active: bool,
     pub has_active_layer: bool,
+    pub edit_disabled: bool,
 }
 
 fn egui_key(key: Key) -> Option<egui::Key> {
@@ -86,6 +87,23 @@ fn push_unique(out: &mut Vec<CommandId>, id: CommandId) {
     }
 }
 
+fn is_edit_or_diagnostic_command(id: CommandId) -> bool {
+    matches!(
+        id,
+        catalog::VIEW_TOGGLE_EDIT
+            | catalog::TOOL_CROP
+            | catalog::TOOL_BRUSH
+            | catalog::TOOL_HEAL
+            | catalog::VIEW_MASK_OVERLAY
+            | catalog::TOOL_BRUSH_SIZE_DEC
+            | catalog::TOOL_BRUSH_SIZE_INC
+            | catalog::VIEW_TOGGLE_COMPARE
+            | catalog::VIEW_BEFORE_TOGGLE
+            | catalog::VIEW_FOCUS_PEAKING
+            | catalog::VIEW_CLIPPING_WARNING
+    )
+}
+
 /// Backwards-compatible entry point delegating to [`collect_with_context`].
 pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> Vec<CommandId> {
     collect_with_context(
@@ -101,6 +119,7 @@ pub fn collect(ctx: &egui::Context, menus_own_modified: bool, viewing: bool) -> 
             compare_active: false,
             brush_tool_active: false,
             has_active_layer: true,
+            edit_disabled: false,
         },
     )
 }
@@ -112,6 +131,7 @@ pub fn collect_with_context(
     sc: ShortcutContext,
 ) -> Vec<CommandId> {
     let typing = ctx.egui_wants_keyboard_input();
+    let popup_open = egui::Popup::is_any_open(ctx);
     let mut out = Vec::new();
     ctx.input_mut(|input| {
         // Match shortcuts with more modifiers first so e.g. `⇧⌘T` / `⌥⇧⌘V` / `⇧⌘W`
@@ -143,8 +163,9 @@ pub fn collect_with_context(
                         | catalog::COPY_CREATE
                 );
             if (suppress_while_typing && typing)
-                || (!menu_owned && sc.modal_open)
+                || (!menu_owned && (sc.modal_open || popup_open))
                 || (menu_owned && menus_own_modified)
+                || (sc.edit_disabled && is_edit_or_diagnostic_command(spec.id))
             {
                 continue;
             }
@@ -175,15 +196,21 @@ pub fn collect_with_context(
             } else if input.consume_key(ctrl_only, egui::Key::Tab) {
                 push_unique(&mut out, catalog::TAB_NEXT);
             }
-            if input.consume_key(cmd_only, egui::Key::Backspace) {
-                push_unique(&mut out, catalog::ITEM_BIN);
-            }
+            // Note: `⌘⌫` (macOS) / `⌫` / `Del` (non-macOS) image removal is handled
+            // exclusively in `grid_ui` when the Grid owns focus, with a confirmation dialog,
+            // so it never removes images while focus is in the Viewer, Inspector, or Sidebar.
             // Note: Wave 2B (`main.rs`) intercepts empty-args `ALBUM_CREATE` to open the inline New Album prompt.
             if input.consume_key(cmd_shift, egui::Key::N) {
                 push_unique(&mut out, catalog::ALBUM_CREATE);
             }
-            if input.consume_key(cmd_only, egui::Key::Y) {
+            if !sc.edit_disabled && input.consume_key(cmd_only, egui::Key::Y) {
                 push_unique(&mut out, catalog::VIEW_TOGGLE_COMPARE);
+            }
+
+            // Gate all bare-key shortcuts and `Esc` when any context menu / dropdown popup is open
+            // so the popup owns `Esc` and keys never mutate the grid or viewer underneath.
+            if popup_open {
+                return;
             }
 
             // Cross-platform pane focus cycle fallback (`F6` / `⇧F6`).
@@ -216,7 +243,7 @@ pub fn collect_with_context(
             if input.consume_key(egui::Modifiers::NONE, egui::Key::I) {
                 push_unique(&mut out, catalog::VIEW_TOGGLE_INSPECTOR);
             }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::E) {
+            if !sc.edit_disabled && input.consume_key(egui::Modifiers::NONE, egui::Key::E) {
                 push_unique(&mut out, catalog::VIEW_TOGGLE_EDIT);
             }
             if input.consume_key(egui::Modifiers::NONE, egui::Key::T) {
@@ -231,52 +258,57 @@ pub fn collect_with_context(
             }
 
             // `\` toggles Original preview in Grid and Before/After in Viewer.
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::Backslash)
-                || consume_text_char(input, &['\\'])
+            if !sc.edit_disabled
+                && (input.consume_key(egui::Modifiers::NONE, egui::Key::Backslash)
+                    || consume_text_char(input, &['\\']))
             {
                 push_unique(&mut out, catalog::VIEW_BEFORE_TOGGLE);
             }
 
             if sc.viewer {
-                // Viewer-only develop & diagnostic tool keys (gated on `sc.viewer` so pressing
-                // `C`/`B`/`H`/`P`/`W`/`M` in Grid browse mode never toggles hidden viewer state).
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::P) {
-                    push_unique(&mut out, catalog::VIEW_FOCUS_PEAKING);
-                }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::W) {
-                    push_unique(&mut out, catalog::VIEW_CLIPPING_WARNING);
-                }
-                // On Video, leave `M` unconsumed so `viewer_ui` toggles `Action::VideoToggleMute`.
-                // On stills, gate `M` on an active mask layer (or shown mask overlay).
-                if !sc.is_video && sc.has_active_layer && input.consume_key(egui::Modifiers::NONE, egui::Key::M) {
-                    push_unique(&mut out, catalog::VIEW_MASK_OVERLAY);
-                }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::C) {
-                    push_unique(&mut out, catalog::TOOL_CROP);
-                }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::B) {
-                    push_unique(&mut out, catalog::TOOL_BRUSH);
-                }
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::H) {
-                    push_unique(&mut out, catalog::TOOL_HEAL);
-                }
-                if sc.brush_tool_active {
-                    if input.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket)
-                        || consume_text_char(input, &['['])
-                    {
-                        push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_DEC);
+                // Viewer-only develop & diagnostic tool keys (gated on `sc.viewer` and `!sc.edit_disabled`
+                // so pressing `C`/`B`/`H`/`P`/`W`/`M` in Grid browse mode or multi-image full view never
+                // toggles hidden viewer edit state).
+                if !sc.edit_disabled {
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::P) {
+                        push_unique(&mut out, catalog::VIEW_FOCUS_PEAKING);
                     }
-                    if input.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket)
-                        || consume_text_char(input, &[']'])
-                    {
-                        push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_INC);
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::W) {
+                        push_unique(&mut out, catalog::VIEW_CLIPPING_WARNING);
+                    }
+                    // On Video, leave `M` unconsumed so `viewer_ui` toggles `Action::VideoToggleMute`.
+                    // On stills, gate `M` on an active mask layer (or shown mask overlay).
+                    if !sc.is_video && sc.has_active_layer && input.consume_key(egui::Modifiers::NONE, egui::Key::M) {
+                        push_unique(&mut out, catalog::VIEW_MASK_OVERLAY);
+                    }
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::C) {
+                        push_unique(&mut out, catalog::TOOL_CROP);
+                    }
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::B) {
+                        push_unique(&mut out, catalog::TOOL_BRUSH);
+                    }
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::H) {
+                        push_unique(&mut out, catalog::TOOL_HEAL);
+                    }
+                    if sc.brush_tool_active {
+                        let dec_key = input.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket);
+                        let dec_txt = consume_text_char(input, &['[']);
+                        if dec_key || dec_txt {
+                            push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_DEC);
+                        }
+                        let inc_key = input.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket);
+                        let inc_txt = consume_text_char(input, &[']']);
+                        if inc_key || inc_txt {
+                            push_unique(&mut out, catalog::TOOL_BRUSH_SIZE_INC);
+                        }
                     }
                 }
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::Z) {
                     push_unique(&mut out, catalog::VIEW_ZOOM_TOGGLE);
                 }
-                // Gate `Y` (Split/Compare toggle) when neither edited nor already comparing.
-                if (sc.selected_has_edit || sc.compare_active)
+                // Gate `Y` (Split/Compare toggle) when edit is disabled or neither edited nor already comparing.
+                if !sc.edit_disabled
+                    && (sc.selected_has_edit || sc.compare_active)
                     && input.consume_key(egui::Modifiers::NONE, egui::Key::Y)
                 {
                     push_unique(&mut out, catalog::VIEW_TOGGLE_COMPARE);
@@ -394,13 +426,15 @@ mod tests {
         assert_eq!(press(&ctx, egui::Key::F, shift, true, false), vec![catalog::VIEW_TOGGLE_FOCUS]);
         assert_eq!(press(&ctx, egui::Key::F, shift, false, false), vec![catalog::VIEW_TOGGLE_FOCUS]);
 
-        // Swift parity chords (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Cmd+Backspace`, `Shift+Cmd+N`, `Cmd+Y`;
-        // `Alt+Up/Down` is left to `grid_ui`/`viewer_ui` for `Action::NavigateDay`).
+        // Swift parity chords (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Shift+Cmd+N`, `Cmd+Y`;
+        // `Alt+Up/Down` is left to `grid_ui`/`viewer_ui` for `Action::NavigateDay`,
+        // and `Cmd+Backspace` is left to `grid_ui` so it is strictly Grid-focus-gated
+        // and opens the confirmation dialog).
         assert_eq!(press(&ctx, egui::Key::Tab, ctrl, true, false), vec![catalog::TAB_NEXT]);
         assert_eq!(press(&ctx, egui::Key::Tab, ctrl_shift, true, false), vec![catalog::TAB_PREVIOUS]);
         assert!(press(&ctx, egui::Key::ArrowUp, alt, true, false).is_empty());
         assert!(press(&ctx, egui::Key::ArrowDown, alt, true, false).is_empty());
-        assert_eq!(press(&ctx, egui::Key::Backspace, cmd, true, false), vec![catalog::ITEM_BIN]);
+        assert!(press(&ctx, egui::Key::Backspace, cmd, true, false).is_empty());
         assert_eq!(press(&ctx, egui::Key::N, cmd_shift, true, false), vec![catalog::ALBUM_CREATE]);
         assert_eq!(press(&ctx, egui::Key::Y, cmd, true, false), vec![catalog::VIEW_TOGGLE_COMPARE]);
 
@@ -691,5 +725,112 @@ mod tests {
         assert_eq!(press_ctx(&ctx, egui::Key::OpenBracket, none, true, brush_and_layer), vec![catalog::TOOL_BRUSH_SIZE_DEC]);
         assert_eq!(press_ctx(&ctx, egui::Key::CloseBracket, none, true, brush_and_layer), vec![catalog::TOOL_BRUSH_SIZE_INC]);
         assert_eq!(press_ctx(&ctx, egui::Key::M, none, true, brush_and_layer), vec![catalog::VIEW_MASK_OVERLAY]);
+    }
+
+    #[test]
+    fn edit_disabled_blocks_edit_and_diagnostic_keys_while_allowing_info_triage_and_draining_brackets() {
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let cmd = egui::Modifiers { command: true, ..Default::default() };
+
+        let multi_sc = ShortcutContext {
+            viewer: true,
+            is_video: false,
+            focus_mode: false,
+            has_active_overlay: false,
+            selected_has_edit: true,
+            modal_open: false,
+            compare_active: true,
+            brush_tool_active: true,
+            has_active_layer: true,
+            edit_disabled: true,
+        };
+
+        // Blocked edit/diagnostic shortcuts when `edit_disabled` is true.
+        for key in [
+            egui::Key::E,
+            egui::Key::C,
+            egui::Key::B,
+            egui::Key::H,
+            egui::Key::M,
+            egui::Key::OpenBracket,
+            egui::Key::CloseBracket,
+            egui::Key::Y,
+            egui::Key::Backslash,
+            egui::Key::P,
+            egui::Key::W,
+        ] {
+            assert!(
+                press_ctx(&ctx, key, none, true, multi_sc).is_empty(),
+                "{key:?} must be blocked when edit_disabled is true"
+            );
+        }
+        assert!(press_ctx(&ctx, egui::Key::Y, cmd, true, multi_sc).is_empty());
+
+        // Allowed Info, Focus Mode, Esc, and rating keys (`0..=5` remain unconsumed for viewer/grid triage).
+        assert_eq!(press_ctx(&ctx, egui::Key::I, none, true, multi_sc), vec![catalog::VIEW_TOGGLE_INSPECTOR]);
+        assert_eq!(press_ctx(&ctx, egui::Key::F, shift, true, multi_sc), vec![catalog::VIEW_TOGGLE_FOCUS]);
+        assert_eq!(press_ctx(&ctx, egui::Key::Escape, none, true, multi_sc), vec![catalog::VIEW_OPEN_SELECTED]);
+
+        for rating_key in [
+            egui::Key::Num0,
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+        ] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Key {
+                key: rating_key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: none,
+            });
+            let mut remaining = false;
+            let mut got = Vec::new();
+            let mut full = ctx.run_ui(raw, |ui| {
+                got = collect_with_context(ui.ctx(), true, multi_sc);
+                remaining = ui.ctx().input_mut(|i| i.consume_key(none, rating_key));
+            });
+            full.textures_delta.clear();
+            assert!(got.is_empty());
+            assert!(remaining, "rating key {rating_key:?} must stay available when edit_disabled is true");
+        }
+
+        // Consuming `[` / `]` in `shortcuts.rs` also drains matching `Event::Text` so nothing double-fires.
+        let brush_sc = ShortcutContext {
+            viewer: true,
+            brush_tool_active: true,
+            edit_disabled: false,
+            ..Default::default()
+        };
+        for (key, ch, expected) in [
+            (egui::Key::OpenBracket, "[", catalog::TOOL_BRUSH_SIZE_DEC),
+            (egui::Key::CloseBracket, "]", catalog::TOOL_BRUSH_SIZE_INC),
+        ] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: none,
+            });
+            raw.events.push(egui::Event::Text(ch.to_owned()));
+            let mut got = Vec::new();
+            let mut leftover_text = false;
+            let mut full = ctx.run_ui(raw, |ui| {
+                got = collect_with_context(ui.ctx(), true, brush_sc);
+                leftover_text = ui.ctx().input(|i| {
+                    i.events.iter().any(|ev| matches!(ev, egui::Event::Text(t) if t == ch))
+                });
+            });
+            full.textures_delta.clear();
+            assert_eq!(got, vec![expected]);
+            assert!(!leftover_text, "Event::Text({ch:?}) must be drained alongside {key:?}");
+        }
     }
 }

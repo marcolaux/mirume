@@ -292,36 +292,46 @@ impl Session {
     }
 
     fn add_folder(&mut self, folder: &Path) -> Result<bool, CommandError> {
-        let folder = folder.canonicalize().map_err(|e| CommandError::Failed(format!("{}: {e}", folder.display())))?;
-        if !folder.is_dir() {
+        let canon = folder.canonicalize().map_err(|e| CommandError::Failed(format!("{}: {e}", folder.display())))?;
+        if !canon.is_dir() {
             return Err(CommandError::BadArguments(format!("{} is not a folder", folder.display())));
         }
-        if self.roots.iter().any(|r| folder.starts_with(r)) {
+        // Preserve symlinked NAS share spellings (v0.1.4 `LibrarySpelling` / Immich mapping
+        // compatibility) by keeping the user's absolute lexical path rather than collapsing
+        // symlinks, while comparing canonical paths for duplicate/library safety guards.
+        let preserved = normalize_lexical_absolute(folder).unwrap_or_else(|_| canon.clone());
+        if self.roots.iter().any(|r| {
+            let r_canon = r.canonicalize().unwrap_or_else(|_| r.clone());
+            canon.starts_with(&r_canon) || preserved.starts_with(r)
+        }) {
             return Ok(false);
         }
         if let Some(lib) = self.library.path() {
             let lib_dir = lib.parent().unwrap_or(lib);
-            if lib.starts_with(&folder) || folder.starts_with(lib_dir) {
+            let lib_canon = lib.canonicalize().unwrap_or_else(|_| lib.to_path_buf());
+            let lib_dir_canon = lib_dir.canonicalize().unwrap_or_else(|_| lib_dir.to_path_buf());
+            if lib_canon.starts_with(&canon) || canon.starts_with(&lib_dir_canon) {
                 return Err(CommandError::BadArguments(format!(
                     "{} holds the library, or lies inside its folder; pick another folder",
-                    folder.display()
+                    preserved.display()
                 )));
             }
         }
-        let path_text = folder
+        let path_text = preserved
             .to_str()
-            .ok_or_else(|| CommandError::BadArguments(format!("{} is not a Unicode path", folder.display())))?
+            .ok_or_else(|| CommandError::BadArguments(format!("{} is not a Unicode path", preserved.display())))?
             .to_owned();
         // Protect before anything else touches it: nothing below may be written.
-        self.gate.protect(&folder).map_err(|e| CommandError::Failed(e.to_string()))?;
-        let volume = mirume_fsio::probe(&folder).map_err(|e| CommandError::Failed(e.to_string()))?;
+        self.gate.protect(&preserved).map_err(|e| CommandError::Failed(e.to_string()))?;
+        let volume = mirume_fsio::probe(&preserved).map_err(|e| CommandError::Failed(e.to_string()))?;
         self.library.add_root(&path_text, &volume).map_err(db_error)?;
         if let Some(doc) = self.project.as_ref()
             && !doc.is_read_only()
         {
-            let dn = folder.file_name().and_then(|n| n.to_str());
+            let dn = preserved.file_name().and_then(|n| n.to_str());
             let _ = doc.upsert_root_by_path(&path_text, dn);
         }
+        let folder = preserved;
         // Roots inside the new one stay roots of their own (their files keep
         // their rows); the new root's listing skips them.
         self.roots.push(folder);
@@ -634,12 +644,20 @@ impl Session {
             if token.is_cancelled() {
                 break;
             }
-            if listing.sidecars > 0 && !xmp_candidates.is_empty() {
-                let xmp_entries = read_xmp_sidecars_for_candidates(&*self.fs, &xmp_candidates, Some(&token));
+            if !listing.xmp_rel_paths.is_empty() && !xmp_candidates.is_empty() {
+                let xmp_entries = read_xmp_sidecars_for_candidates(
+                    &*self.fs,
+                    &root_path,
+                    &listing.xmp_rel_paths,
+                    &xmp_candidates,
+                    Some(&token),
+                );
                 if token.is_cancelled() {
                     break;
                 }
-                let _ = self.library.import_xmp_sidecar_metadata(&xmp_entries);
+                if !xmp_entries.is_empty() {
+                    let _ = self.library.import_xmp_sidecar_metadata(&xmp_entries);
+                }
             }
             if token.is_cancelled() {
                 break;
@@ -979,27 +997,65 @@ fn is_inside_export_prefix(rel: &str, prefixes: &[String]) -> bool {
     })
 }
 
+fn normalize_lexical_absolute(path: &Path) -> std::io::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
 fn read_xmp_sidecars_for_candidates(
     fs: &dyn SourceFs,
+    root_path: &Path,
+    observed_xmp_rels: &[String],
     candidates: &[(i64, PathBuf)],
     token: Option<&CancelToken>,
 ) -> Vec<XmpIngestEntry> {
+    // Build a lookup from lowercase observed `.xmp` relative path -> actual relative path
+    // so we ONLY open sidecars that Pass A actually saw on disk (zero wasted NAS round trips)
+    // and prefer Adobe `<stem>.xmp` over `<file>.xmp` (matching `sidecar_path_for` & Swift).
+    let mut observed: HashMap<String, &str> = HashMap::with_capacity(observed_xmp_rels.len());
+    for rel in observed_xmp_rels {
+        observed.insert(rel.to_lowercase(), rel.as_str());
+    }
     let mut out = Vec::new();
     for (file_key, media_path) in candidates {
         if token.is_some_and(CancelToken::is_cancelled) {
             break;
         }
-        let mut full_os = media_path.as_os_str().to_os_string();
-        full_os.push(".xmp");
-        let full_xmp = PathBuf::from(full_os);
-        let stem_xmp = media_path.with_extension("xmp");
+        let Ok(rel_path) = media_path.strip_prefix(root_path) else { continue };
+        let Some(rel_str) = rel_path.to_str() else { continue };
+        let rel_norm = rel_str.replace('\\', "/");
 
-        let meta_opt = match mirume_media::xmp::read_sidecar(fs, &full_xmp) {
-            Ok(Some(m)) => Some(m),
-            _ if stem_xmp != *media_path => mirume_media::xmp::read_sidecar(fs, &stem_xmp).ok().flatten(),
-            _ => None,
+        let stem_xmp_lower = rel_path
+            .with_extension("xmp")
+            .to_str()
+            .map(|s| s.replace('\\', "/").to_lowercase());
+        let full_xmp_lower = format!("{}.xmp", rel_norm.to_lowercase());
+
+        let matched_rel = stem_xmp_lower
+            .as_deref()
+            .filter(|s| *s != rel_norm.to_lowercase())
+            .and_then(|s| observed.get(s).copied())
+            .or_else(|| observed.get(&full_xmp_lower).copied());
+
+        let Some(actual_xmp_rel) = matched_rel else { continue };
+        let xmp_full = root_path.join(actual_xmp_rel);
+        let Some(meta) = mirume_media::xmp::read_sidecar(fs, &xmp_full).ok().flatten() else {
+            continue;
         };
-        let Some(meta) = meta_opt else { continue };
         let (stars, is_rejected) = match meta.rating {
             Some(-1) => (None, true),
             Some(s @ 1..=5) => (Some(s as u8), false),

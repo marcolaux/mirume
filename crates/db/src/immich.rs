@@ -206,6 +206,18 @@ impl Library {
         })
     }
 
+    /// Returns every local prefix across all configured Immich accounts so
+    /// [`WriteGate`] / [`TrashGate`] never write or trash inside Immich media roots.
+    pub fn all_immich_local_prefixes(&self) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT DISTINCT local_prefix FROM immich_path_mapping WHERE local_prefix <> ''",
+            )?;
+            let rows = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn delete_immich_path_mapping(&self, account_id: &str, server_prefix: &str) -> Result<bool> {
         self.write(|tx| {
             Ok(tx.execute(
@@ -344,24 +356,62 @@ impl Library {
     }
 
     /// Links unlinked `immich_asset` rows whose `local_path` matches a scanned
-    /// `root.path || '/' || file.relative_path`. Returns the number of linked rows.
+    /// `(root_key, relative_path)` via the indexed unique key (stripping root prefixes
+    /// in Rust instead of an unindexed `r.path || '/' || f.relative_path` table scan).
     pub fn link_immich_assets(&self) -> Result<usize> {
         self.write(|tx| {
-            let changed = tx.execute(
-                "UPDATE immich_asset
-                 SET file_key = (
-                     SELECT f.key FROM file f JOIN root r ON r.key = f.root_key
-                     WHERE r.path || '/' || f.relative_path = immich_asset.local_path
-                     LIMIT 1
-                 )
-                 WHERE file_key IS NULL AND local_path IS NOT NULL
-                   AND EXISTS (
-                       SELECT 1 FROM file f JOIN root r ON r.key = f.root_key
-                       WHERE r.path || '/' || f.relative_path = immich_asset.local_path
-                   )",
-                [],
+            // Load roots once (longest prefix first so nested roots match the most specific root).
+            let mut roots: Vec<(i64, String)> = {
+                let mut st = tx.prepare("SELECT key, path FROM root")?;
+                let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            if roots.is_empty() {
+                return Ok(0);
+            }
+            for (_, p) in &mut roots {
+                while p.len() > 1 && p.ends_with('/') {
+                    p.pop();
+                }
+            }
+            roots.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
+
+            // Fetch unlinked Immich assets that have a mapped `local_path`.
+            let unlinked: Vec<(String, String)> = {
+                let mut st = tx.prepare(
+                    "SELECT asset_id, local_path FROM immich_asset
+                     WHERE file_key IS NULL AND local_path IS NOT NULL",
+                )?;
+                let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            if unlinked.is_empty() {
+                return Ok(0);
+            }
+
+            let mut lookup = tx.prepare_cached(
+                "SELECT key FROM file WHERE root_key = ?1 AND relative_path = ?2 LIMIT 1",
             )?;
-            Ok(changed)
+            let mut update = tx.prepare_cached(
+                "UPDATE immich_asset SET file_key = ?1 WHERE asset_id = ?2",
+            )?;
+
+            let mut linked = 0usize;
+            for (asset_id, local_path) in unlinked {
+                for (root_key, root_path) in &roots {
+                    let Some(rest) = local_path.strip_prefix(root_path.as_str()) else {
+                        continue;
+                    };
+                    let Some(rel) = rest.strip_prefix('/') else {
+                        continue;
+                    };
+                    if let Some(fk) = lookup.query_row(params![root_key, rel], |r| r.get::<_, i64>(0)).optional()? {
+                        linked += update.execute(params![fk, asset_id])?;
+                        break;
+                    }
+                }
+            }
+            Ok(linked)
         })
     }
 

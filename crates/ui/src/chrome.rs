@@ -52,6 +52,44 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     let window_rect = ui.max_rect();
     let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
     crate::theme::set_liquid_glass_active(ui.ctx(), glass_active);
+    // Reset per-frame inspector straighten-drag flag before Inspector widgets run.
+    st.straighten_dragging = false;
+
+    // Keep `st.focus_area` consistent when panels hide or the active workspace pane
+    // switches between Grid and Viewer.
+    let focused_is_viewer = if st.force_viewer {
+        true
+    } else if st.focus_mode {
+        f.viewing && f.selected_item.is_some()
+    } else {
+        effective_workspace_tree(st, &f)
+            .focused_pane_kind()
+            .map_or(f.viewing, |k| k == PaneContentKind::Viewer)
+    };
+    let active_content_focus = if focused_is_viewer {
+        KeyboardFocusArea::Viewer
+    } else {
+        KeyboardFocusArea::Grid
+    };
+    match st.focus_area {
+        KeyboardFocusArea::Grid if focused_is_viewer => st.focus_area = KeyboardFocusArea::Viewer,
+        KeyboardFocusArea::Viewer if !focused_is_viewer => st.focus_area = KeyboardFocusArea::Grid,
+        KeyboardFocusArea::Sidebar if st.focus_mode || !st.sidebar => st.focus_area = active_content_focus,
+        KeyboardFocusArea::Inspector if !st.inspector && !st.inspector_peeked => st.focus_area = active_content_focus,
+        _ => {}
+    }
+
+    // When zoomed in inside the Viewer, clear non-text keyboard focus on Space so
+    // holding Space to pan never accidentally activates a Sidebar or Inspector button.
+    if focused_is_viewer
+        && f.viewer_zoom_pct.is_some()
+        && !ui.ctx().text_edit_focused()
+        && !st.has_open_modal()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.ctx().input(|i| i.key_down(egui::Key::Space) && !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt)
+    {
+        ui.ctx().memory_mut(|mem| mem.move_focus(egui::FocusDirection::None));
+    }
 
     // Borderless Swift-exact layout with silky 120 Hz slide animations (0% idle CPU):
     // - Sidebar glides edge-to-edge on the left (owning top-left traffic lights + `+` + toggle).
@@ -102,6 +140,20 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
         } else if st.focus_mode {
             st.rendering_pane_focused = true;
             st.rendering_pane_id = None;
+            let modal_or_popup_open = st.has_open_modal() || egui::Popup::is_any_open(ui.ctx());
+            if !modal_or_popup_open
+                && ui.ctx().input(|i| {
+                    (i.pointer.button_pressed(egui::PointerButton::Primary)
+                        || i.pointer.button_pressed(egui::PointerButton::Secondary))
+                        && i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
+                })
+            {
+                st.focus_area = if f.viewing && f.selected_item.is_some() {
+                    KeyboardFocusArea::Viewer
+                } else {
+                    KeyboardFocusArea::Grid
+                };
+            }
             if f.viewing && f.selected_item.is_some() {
                 let photo = viewer_ui::viewer_area(ui, rect, st, &f, &mut out);
                 out.content = Some(photo);
@@ -110,16 +162,18 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
                 out.content = Some(grid_rect);
             }
         } else {
-            // Unified N-Pane & Single-Pane Workspace Tree: renders per-leaf `LeafTabBar`s
-            // (hidden automatically for 1-tab single-pane), draggable dividers, `SplitDropGeometry`
-            // tab/asset drop & tear-off zones, cross-window previews, and Link pills, then
-            // populates each leaf's inner Grid / Viewer chrome & GPU viewport.
+            // Unified N-Pane & Single-Pane Workspace Tree (two-pass):
+            // 1. `show_workspace_tree_base` lays out leaf rects & renders per-leaf `LeafTabBar`s.
+            // 2. Each leaf renders its inner Grid / Viewer chrome & GPU viewport.
+            // 3. `show_workspace_post_leaf_overlays` renders split dividers (`Order::Middle`),
+            //    active-pane focus accents, floating Viewer pane controls (`Order::Foreground`),
+            //    and drag-to-split / tear-off overlays AFTER leaves so nothing shadows them.
             let effective_tree = effective_workspace_tree(st, &f);
-            workspace_ui::show_workspace_tree_with(ui, rect, &effective_tree, st, &f, &mut out);
+            workspace_ui::show_workspace_tree_base(ui, rect, &effective_tree, st, &f, &mut out);
 
-            let primary_press_pos = ui.ctx().input(|i| {
-                i.pointer
-                    .button_pressed(egui::PointerButton::Primary)
+            let focus_press_pos = ui.ctx().input(|i| {
+                (i.pointer.button_pressed(egui::PointerButton::Primary)
+                    || i.pointer.button_pressed(egui::PointerButton::Secondary))
                     .then(|| i.pointer.interact_pos())
                     .flatten()
             });
@@ -144,19 +198,26 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
                 .then(|| floating_leading_hit_rect(window_rect, &f, leading_viewer_touches_top));
             let trail_hit = (inspector_t < 0.98)
                 .then(|| floating_trailing_hit_rect(window_rect, trailing_viewer_touches_top));
+            let press_on_overlay = focus_press_pos.is_some_and(|pos| {
+                lead_hit.is_some_and(|r| r.contains(pos))
+                    || trail_hit.is_some_and(|r| r.contains(pos))
+                    || workspace_ui::point_hits_split_divider(&effective_tree.root, rect, pos)
+                    || workspace_ui::point_hits_viewer_pane_controls(&effective_tree.root, rect, st, &f, pos)
+            });
 
             let mut updated_panes = Vec::with_capacity(leaf_panes.len());
             for mut pane in leaf_panes {
-                let press_in_corner = primary_press_pos.is_some_and(|pos| {
-                    lead_hit.is_some_and(|r| r.contains(pos)) || trail_hit.is_some_and(|r| r.contains(pos))
-                });
-                if !pane.focused
-                    && !modal_or_popup_open
-                    && !press_in_corner
-                    && primary_press_pos.is_some_and(|pos| pane.rect.contains(pos))
-                    && !out.actions.contains(&Action::FocusPane(pane.pane_id))
+                if !modal_or_popup_open
+                    && !press_on_overlay
+                    && focus_press_pos.is_some_and(|pos| pane.rect.contains(pos))
                 {
-                    out.actions.push(Action::FocusPane(pane.pane_id));
+                    st.focus_area = match pane.kind {
+                        PaneContentKind::Grid => KeyboardFocusArea::Grid,
+                        PaneContentKind::Viewer => KeyboardFocusArea::Viewer,
+                    };
+                    if !pane.focused && !out.actions.contains(&Action::FocusPane(pane.pane_id)) {
+                        out.actions.push(Action::FocusPane(pane.pane_id));
+                    }
                 }
 
                 st.rendering_pane_focused = pane.focused;
@@ -170,20 +231,30 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
 
                 pane.rect = if let Some(snap) = snap_opt {
                     let snap_selected_item = snap.selected_index.and_then(|idx| snap.items.get(idx));
-                    let snap_selected_items: &[mirume_session::Item] = match snap.selected_index {
-                        Some(idx) if idx < snap.items.len() => &snap.items[idx..=idx],
-                        _ => &[],
+                    let snap_selected_items_vec: Vec<mirume_session::Item> = if !snap.selected_indices.is_empty() {
+                        snap.selected_indices
+                            .iter()
+                            .filter_map(|&idx| snap.items.get(idx).cloned())
+                            .collect()
+                    } else if let Some(idx) = snap.selected_index
+                        && let Some(item) = snap.items.get(idx)
+                    {
+                        vec![item.clone()]
+                    } else {
+                        Vec::new()
                     };
+                    let snap_selected_total_bytes: u64 = snap_selected_items_vec.iter().map(|it| it.size).sum();
                     let mut local_f = f;
                     local_f.scope = &snap.scope;
                     local_f.filter = &snap.filter;
                     local_f.items = &snap.items;
                     local_f.total_items = snap.total_items;
                     local_f.selected_index = snap.selected_index;
-                    local_f.selected_count = snap.selected_count;
+                    local_f.selected_count = snap.selected_count.max(snap_selected_items_vec.len());
                     local_f.selected_item = snap_selected_item;
-                    local_f.selected_items = snap_selected_items;
-                    local_f.selected_total_bytes = snap_selected_item.map_or(0, |it| it.size);
+                    local_f.selected_items = &snap_selected_items_vec;
+                    local_f.selected_total_bytes = snap_selected_total_bytes;
+                    local_f.recipe = None;
                     local_f.grid_headers = &snap.grid_headers;
                     local_f.visible_tiles = &snap.visible_tiles;
                     local_f.day_bands = &snap.day_bands;
@@ -246,6 +317,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
                 out.split_secondary = Some(second_pane.rect);
             }
             out.panes = updated_panes;
+
+            workspace_ui::show_workspace_post_leaf_overlays(ui, rect, &effective_tree, st, &f, &mut out);
         }
 
         if st.hovered_files > 0 {
@@ -300,6 +373,30 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     dialogs::show_all_dialogs(ui, st, &f, &mut out);
     shortcuts_window(ui.ctx(), st, &f);
     about_window(ui.ctx(), st, &f);
+
+    // Fallback `⌘1`–`⌘9` tab switching (`⌘9` = last tab) for empty Grid tabs / empty states
+    // where neither `grid_ui` nor `viewer_ui` consumed the key.
+    if !st.has_open_modal() && !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
+        ui.ctx().input_mut(|input| {
+            let cmd_only = Modifiers { command: true, ..Default::default() };
+            for (key, idx) in [
+                (Key::Num1, 0usize),
+                (Key::Num2, 1),
+                (Key::Num3, 2),
+                (Key::Num4, 3),
+                (Key::Num5, 4),
+                (Key::Num6, 5),
+                (Key::Num7, 6),
+                (Key::Num8, 7),
+                (Key::Num9, usize::MAX),
+            ] {
+                if input.consume_key(cmd_only, key) {
+                    out.actions.push(Action::SelectTabByIndex(idx));
+                }
+            }
+        });
+    }
+
     out
 }
 
@@ -904,7 +1001,7 @@ fn shortcuts_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
     let de = f.tr.language() == Language::German;
     let l = |en: &str, ger: &str| -> String { if de { ger.to_owned() } else { en.to_owned() } };
 
-    let win_h = (ctx.content_rect().height() - 48.0).clamp(360.0, 660.0);
+    let win_h = (ctx.content_rect().height() - 48.0).clamp(360.0, 690.0);
     egui::Window::new(f.tr.t("shortcuts-title"))
         .id(egui::Id::unique("mirume-shortcuts-window"))
         .open(&mut open)
@@ -941,7 +1038,10 @@ fn shortcuts_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
                         (l("RAW/JPG or LOG Profile", "RAW/JPG oder LOG-Profil"), &["↓"][..]),
                         (f.tr.t("cmd-item-reject"), &["X"][..]),
                         (f.tr.t("cmd-item-label"), &["6–9"][..]),
-                        (f.tr.t("cmd-item-bin"), &["⌫"][..]),
+                        (
+                            f.tr.t("cmd-item-bin"),
+                            if f.mac { &["⌘⌫"][..] } else { &["⌫", "Del"][..] },
+                        ),
                         (f.tr.t("cmd-copy-create"), &["⌘'"][..]),
                     ];
                     shortcut_section_card(&mut cols[0], p, Icon::StarFilled, &f.tr.t("shortcuts-cull"), &cull_rows);
@@ -960,6 +1060,7 @@ fn shortcuts_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
                             &["P", "W"][..],
                         ),
                         (f.tr.t("cmd-view-mask-overlay"), &["M"][..]),
+                        (l("Delete Layer / Mask", "Ebene / Maske löschen"), &["⌫", "Del"][..]),
                         (l("Crop / Brush / Heal", "Freistellen / Pinsel / Retusche"), &["C", "B", "H"][..]),
                         (l("Brush Size", "Pinselgröße"), &["[", "]"][..]),
                         (
@@ -1060,8 +1161,11 @@ fn paint_keycap(ui: &mut Ui, p: &Palette, text: &str) {
 // ---- About window ----------------------------------------------------------------
 
 fn about_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
+    if !st.about_open {
+        return;
+    }
     let mut open = st.about_open;
-    let mut close = false;
+    let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     egui::Window::new(f.tr.t("about-title"))
         .open(&mut open)
         .collapsible(false)
@@ -1489,10 +1593,12 @@ mod tests {
                 pane_id: 2,
                 scope: SidebarScope::Bin,
                 filter: GridFilter::default(),
-                items: vec![item2],
+                items: std::sync::Arc::from([item2]),
                 total_items: 1,
                 selected_index: Some(0),
                 selected_count: 1,
+                selected_indices: vec![0],
+                multi_viewer_items: Vec::new(),
                 grid_headers: Vec::new(),
                 visible_tiles: Vec::new(),
                 day_bands: Vec::new(),

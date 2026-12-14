@@ -6,8 +6,8 @@
 //! Contextual Empty States, and Full Swift Grid Context Menu.
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, LayerId, Layout, Order, Popup, PopupCloseBehavior,
-    Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Key, LayerId, Layout, Order, Popup,
+    PopupCloseBehavior, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use mirume_core::{MediaKind, catalog};
 use mirume_session::Item as SessionItem;
@@ -15,11 +15,12 @@ use mirume_session::Item as SessionItem;
 use crate::i18n::Language;
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, CopyRailRole, Frame, GridFilter, GridKey, KindFilter, Output, RatingFilter, SidebarScope, SortMode,
-    WindowUi,
+    Action, ConfirmBinState, CopyRailRole, Frame, GridFilter, GridKey, KeyboardFocusArea, KindFilter, Output,
+    RatingFilter, SidebarScope, SortMode, WindowUi,
 };
 use crate::theme::{self, ChromeTiming, Palette, color_label_rgb, semibold};
 use crate::widgets;
+use crate::workspace_ui;
 
 pub const GRID_HEADER_HEIGHT: f32 = 34.0;
 const SCOPE_CHIP_HEIGHT: f32 = 26.0;
@@ -358,6 +359,10 @@ pub fn header_bar_with_insets(
     let mut interactive_rects: Vec<Rect> = Vec::new();
 
     let mut next_filter = f.filter.clone();
+    let pane_id = st.rendering_pane_id.unwrap_or(st.extra.workspace_tree.focused_pane_id);
+    let show_drag_handle =
+        !st.focus_mode && workspace_ui::pane_needs_drag_handle(&st.extra.workspace_tree, pane_id);
+    let grip_reserve = if show_drag_handle { 24.0 } else { 0.0 };
     let lead = leading_inset.max(0.0);
     let trail = trailing_inset.max(0.0);
     let leading_pad = lead + 10.0;
@@ -366,7 +371,7 @@ pub fn header_bar_with_insets(
         Pos2::new((rect.min.x + leading_pad).min(rect.max.x), rect.min.y),
         Pos2::new((rect.max.x - trailing_pad).max(rect.min.x), rect.max.y),
     );
-    let layout = GridToolbarLayout::resolve_with_insets(rect.width(), lead, trail);
+    let layout = GridToolbarLayout::resolve_with_insets(rect.width(), lead + grip_reserve, trail);
     let lang = f.tr.language();
 
     let non_search_filters_active = next_filter.rating != RatingFilter::Any
@@ -383,6 +388,35 @@ pub fn header_bar_with_insets(
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             ui.spacing_mut().item_spacing.x = 4.0;
+
+            if show_drag_handle {
+                let (grip_rect, grip_resp) = ui.allocate_exact_size(Vec2::new(20.0, 24.0), Sense::click_and_drag());
+                interactive_rects.push(grip_rect);
+                if ui.is_rect_visible(grip_rect) {
+                    let hovered = grip_resp.hovered() || grip_resp.dragged();
+                    if hovered {
+                        ui.painter().rect_filled(grip_rect, CornerRadius::same(6), p.hover);
+                    }
+                    icons::paint(
+                        ui.painter(),
+                        Rect::from_center_size(grip_rect.center(), Vec2::splat(13.0)),
+                        Icon::Grip,
+                        if hovered { p.text } else { p.secondary },
+                    );
+                }
+                let grip_resp = grip_resp
+                    .on_hover_cursor(CursorIcon::Grab)
+                    .on_hover_text(f.tr.t("pane-drag-handle-tooltip"));
+                if grip_resp.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                }
+                if grip_resp.drag_started()
+                    && let Some((tab_id, tab_index, pane_tab_count, title)) =
+                        workspace_ui::active_tab_info_for_pane(&st.extra.workspace_tree, pane_id)
+                {
+                    workspace_ui::begin_pane_drag(ui.ctx(), pane_id, tab_id, pane_tab_count, tab_index, title);
+                }
+            }
 
             if layout.shows_separate_filter_menus {
                 // Separate Rating, Type, Color, Tags popovers (Tiers >= 390 pt)
@@ -1166,11 +1200,16 @@ pub fn paint_date_timeline_with_spans(
 
     let p = f.palette;
     let lang = f.tr.language();
-    let resp = ui.interact(
-        scrubber_rect,
-        ui.make_persistent_id("date-timeline-scrubber"),
-        Sense::click_and_drag(),
-    );
+    let resp = ui
+        .interact(
+            scrubber_rect,
+            ui.make_persistent_id("date-timeline-scrubber"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(CursorIcon::Grab);
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    }
 
     // Flat `.bar` / `p.panel` left track + crisp 1 pt right vertical hairline divider.
     if ui.is_rect_visible(scrubber_rect) {
@@ -1208,37 +1247,51 @@ pub fn paint_date_timeline_with_spans(
     let odd_fill = if p.dark { Color32::from_white_alpha(7) } else { Color32::from_black_alpha(5) };
 
     let mut band_spans: Vec<(f32, f32, i32)> = Vec::new();
+    let mut last_painted_y = f32::NEG_INFINITY;
+    let mut band_parity = 0usize;
     if !day_spans.is_empty() {
         band_spans.reserve(day_spans.len());
-        for (idx, &(day, s, e)) in day_spans.iter().enumerate() {
+        for &(day, s, e) in day_spans {
             let start_f = s.clamp(0.0, 1.0);
             let end_f = e.clamp(start_f, 1.0);
             let y0 = scrubber_rect.top() + start_f * track_h;
             let y1 = (scrubber_rect.top() + end_f * track_h).max(y0 + 1.0);
-            let fill = if idx % 2 == 0 { even_fill } else { odd_fill };
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(scrubber_rect.left(), y0), Pos2::new(scrubber_rect.right() - 1.0, y1)),
-                CornerRadius::ZERO,
-                fill,
-            );
+            // Coalesce sub-pixel bands on multi-year libraries so we never emit
+            // thousands of overlapping 1 px rects per frame.
+            if y1 - last_painted_y >= 1.5 {
+                let draw_y0 = y0.max(last_painted_y);
+                let fill = if band_parity.is_multiple_of(2) { even_fill } else { odd_fill };
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(scrubber_rect.left(), draw_y0), Pos2::new(scrubber_rect.right() - 1.0, y1)),
+                    CornerRadius::ZERO,
+                    fill,
+                );
+                last_painted_y = y1;
+                band_parity += 1;
+            }
             band_spans.push((start_f, end_f, day));
         }
     } else {
         let total_weight: f32 = f.day_bands.iter().map(|b| b.count.max(1) as f32).sum::<f32>().max(1.0);
         band_spans.reserve(f.day_bands.len());
         let mut acc = 0.0f32;
-        for (idx, band) in f.day_bands.iter().enumerate() {
+        for band in f.day_bands {
             let start_f = acc / total_weight;
             acc += band.count.max(1) as f32;
             let end_f = (acc / total_weight).min(1.0);
             let y0 = scrubber_rect.top() + start_f * track_h;
             let y1 = (scrubber_rect.top() + end_f * track_h).max(y0 + 1.0);
-            let fill = if idx % 2 == 0 { even_fill } else { odd_fill };
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(scrubber_rect.left(), y0), Pos2::new(scrubber_rect.right() - 1.0, y1)),
-                CornerRadius::ZERO,
-                fill,
-            );
+            if y1 - last_painted_y >= 1.5 {
+                let draw_y0 = y0.max(last_painted_y);
+                let fill = if band_parity.is_multiple_of(2) { even_fill } else { odd_fill };
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(scrubber_rect.left(), draw_y0), Pos2::new(scrubber_rect.right() - 1.0, y1)),
+                    CornerRadius::ZERO,
+                    fill,
+                );
+                last_painted_y = y1;
+                band_parity += 1;
+            }
             band_spans.push((start_f, end_f, band.day));
         }
     }
@@ -1433,7 +1486,7 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         if clipped_cell.width() < 16.0 || clipped_cell.height() < 16.0 {
             continue;
         }
-        paint_tile_overlay(ui, p, st, cell, clipped_cell, item, vt.aspect, vt.selected);
+        paint_tile_overlay(ui, p, st, f.items, vt.index, cell, clipped_cell, item, vt.aspect, vt.selected);
     }
 
     // `\` Original Grid Mode floating pill badge at top-right of grid when active
@@ -1490,6 +1543,7 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
 
     let tile_drag_id = grid_id.with("active_tile_drag");
     let mut tile_drag = ui.ctx().data(|d| d.get_temp::<ActiveTileDrag>(tile_drag_id)).unwrap_or_default();
+    let this_pane_id = st.rendering_pane_id.unwrap_or(st.extra.workspace_tree.focused_pane_id);
 
     if resp.drag_started()
         && let Some(pos) = resp.interact_pointer_pos()
@@ -1499,6 +1553,7 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         if hit.is_none() || modifiers.alt {
             // Start 120 Hz rubber-band marquee from empty gutter space or with ⌥ held.
             st.grid_marquee_origin = Some(pos);
+            st.grid_marquee_pane_id = Some(this_pane_id);
             st.grid_marquee_origin_scroll = st.extra.grid_scroll_pts;
             st.grid_drag_keys.clear();
             st.grid_drag_paths.clear();
@@ -1509,6 +1564,7 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
             // so Sidebar Album rows & Workspace drop zones can accept drops, and only fire Finder
             // `DragOut` at the outer window boundary when Option or Cmd is held.
             st.grid_marquee_origin = None;
+            st.grid_marquee_pane_id = None;
             st.grid_marquee_origin_scroll = 0.0;
             st.grid_drag_keys.clear();
             st.grid_drag_paths.clear();
@@ -1524,7 +1580,8 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         }
     }
 
-    if let Some(origin) = st.grid_marquee_origin {
+    let marquee_belongs_here = st.grid_marquee_pane_id.is_none_or(|pid| pid == this_pane_id);
+    if marquee_belongs_here && let Some(origin) = st.grid_marquee_origin {
         let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
         if let Some(cur_pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().input(|i| i.pointer.latest_pos())) {
             let scroll_dy = st.extra.grid_scroll_pts - st.grid_marquee_origin_scroll;
@@ -1566,6 +1623,7 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         }
         if !pointer_down || resp.drag_stopped() {
             st.grid_marquee_origin = None;
+            st.grid_marquee_pane_id = None;
             st.grid_marquee_origin_scroll = 0.0;
         }
     } else if tile_drag.started_on_tile {
@@ -1599,12 +1657,9 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
                     tile_drag.keys_populated = true;
                 }
                 if tile_drag.keys_populated {
-                    // Paint subtle floating drag count badge near cursor while dragging inside window.
-                    if !st.grid_drag_keys.is_empty() && !tile_drag.drag_out_emitted {
-                        paint_grid_drag_cursor_badge(ui.ctx(), p, ptr, st.grid_drag_keys.len());
-                    }
                     // Finder DragOut triggers only outside the outer window rect when Option or Cmd is held,
                     // leaving regular outside-window drags available for cross-window drop / tear-off.
+                    // (The unified cursor drag ghost badge is painted once by `workspace_ui`.)
                     if !tile_drag.drag_out_emitted
                         && !win_rect.contains(ptr)
                         && (modifiers.alt || modifiers.command)
@@ -1640,7 +1695,7 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         }
     }
     let stored_ctx_pos: Option<[f32; 2]> = ui.ctx().data(|d| d.get_temp(ctx_pos_id));
-    let new_album_modal_id = grid_id.with("new_album_selection_modal");
+    let new_album_modal_id = egui::Id::unique("grid-new-album-selection-modal");
 
     resp.context_menu(|ui| {
         let target_item = stored_ctx_pos
@@ -1649,7 +1704,7 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         grid_context_menu(ui, st, f, target_item, stored_ctx_pos, new_album_modal_id, out);
     });
 
-    new_album_with_selection_modal(ui.ctx(), new_album_modal_id, f, out);
+    new_album_with_selection_modal(ui.ctx(), new_album_modal_id, st, f, out);
 
     // Scroll wheel / trackpad scroll & pinch / Cmd+scroll zoom
     if resp.hovered() {
@@ -1662,9 +1717,14 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         }
     }
 
-    // 2D keyboard navigation & culling shortcuts ONLY when this pane has focus, no modal is open, and not typing
-    if st.rendering_pane_focused && !st.has_open_modal() && !ui.ctx().egui_wants_keyboard_input() {
+    // 2D keyboard navigation & culling shortcuts ONLY when this pane has focus, no modal/popup is open, and not typing
+    if st.rendering_pane_focused
+        && !st.has_open_modal()
+        && !Popup::is_any_open(ui.ctx())
+        && !ui.ctx().egui_wants_keyboard_input()
+    {
         let cur_label = f.selected_item.and_then(|it| it.label.as_deref());
+        let mut grid_bin_requested = false;
         ui.ctx().input_mut(|input| {
             let alt_only = egui::Modifiers { alt: true, ..Default::default() };
             if input.consume_key(alt_only, Key::ArrowUp) {
@@ -1688,6 +1748,22 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
             ] {
                 if input.consume_key(cmd_only, k) {
                     out.actions.push(Action::SelectTabByIndex(idx));
+                }
+            }
+
+            // Image removal / Move to Bin ONLY when the Grid itself owns keyboard focus:
+            // - macOS: Cmd+Backspace (Finder convention; also accepts Cmd+Delete)
+            // - Windows / Linux: Backspace or Delete
+            if st.focus_area == KeyboardFocusArea::Grid {
+                let remove_pressed = if f.mac {
+                    input.consume_key(cmd_only, Key::Backspace)
+                        || input.consume_key(cmd_only, Key::Delete)
+                } else {
+                    input.consume_key(egui::Modifiers::NONE, Key::Backspace)
+                        || input.consume_key(egui::Modifiers::NONE, Key::Delete)
+                };
+                if remove_pressed {
+                    grid_bin_requested = true;
                 }
             }
 
@@ -1746,14 +1822,43 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
                 if input.consume_key(egui::Modifiers::NONE, Key::Backslash) {
                     out.actions.push(Action::ToggleGridShowOriginal);
                 }
-                if input.consume_key(egui::Modifiers::NONE, Key::Backspace)
-                    || input.consume_key(egui::Modifiers::NONE, Key::Delete)
-                {
-                    out.actions.push(Action::ToggleBin);
-                }
             }
         });
+        if grid_bin_requested {
+            request_grid_bin_selected(st, f, out);
+        }
     }
+}
+
+fn request_grid_bin_selected(st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let selected_count = f
+        .selected_count
+        .max(f.selected_items.len())
+        .max(usize::from(f.selected_item.is_some()));
+    if selected_count == 0 {
+        return;
+    }
+    let any_unbinned = if !f.selected_items.is_empty() {
+        f.selected_items.iter().any(|it| !it.is_binned)
+    } else if let Some(it) = f.selected_item {
+        !it.is_binned
+    } else {
+        *f.scope != SidebarScope::Bin
+    };
+    if !any_unbinned {
+        // Restoring already-binned items is non-destructive.
+        out.actions.push(Action::ToggleBin);
+        return;
+    }
+    let single_name = if selected_count == 1 {
+        f.selected_item
+            .or_else(|| f.selected_items.first())
+            .and_then(|it| it.path.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    st.confirm_bin_selected = Some(ConfirmBinState { count: selected_count, single_name });
 }
 
 /// Contextual empty collection states for Bin and filtered/scoped views.
@@ -1833,6 +1938,8 @@ fn paint_tile_overlay(
     ui: &Ui,
     p: &Palette,
     st: &WindowUi,
+    all_items: &[SessionItem],
+    item_idx: usize,
     cell: Rect,
     clipped_cell: Rect,
     item: &SessionItem,
@@ -1900,7 +2007,8 @@ fn paint_tile_overlay(
 
     // Top-right `RAW+JPG` companion pill badge (shows `JPG` only on the selected tile when showing companion)
     let mut top_right_x = img.right() - 5.0;
-    if st.extra.raw_jpg_paired_keys.contains(&item.key) {
+    let is_raw_jpg_paired = st.extra.raw_jpg_paired_keys.contains(&item.key);
+    if is_raw_jpg_paired {
         let lbl = if st.extra.showing_jpeg_companion && selected {
             "JPG"
         } else {
@@ -1914,17 +2022,30 @@ fn paint_tile_overlay(
         top_right_x = r.left() - 4.0;
     }
 
-    // Top-right Virtual-Copy group pill badge
+    // Top-right Virtual-Copy group pill badge with dynamic 1-based position (1, 2, 3, …)
     if let Some(&role) = st.extra.copy_group_positions.get(&item.key)
         && role != CopyRailRole::Solo
     {
-        let label = match role {
-            CopyRailRole::Leading => "1",
-            CopyRailRole::Middle => "2",
-            CopyRailRole::Trailing => "C",
-            CopyRailRole::Solo => "",
-        };
-        let g = painter.layout_no_wrap(label.to_owned(), FontId::new(8.5, semibold()), Color32::WHITE);
+        let mut copy_num = 1usize;
+        if role != CopyRailRole::Leading && item_idx < all_items.len() {
+            let mut cursor = item_idx;
+            while cursor > 0 {
+                cursor -= 1;
+                let prev_role = st.extra.copy_group_positions.get(&all_items[cursor].key).copied();
+                match prev_role {
+                    Some(CopyRailRole::Leading) => {
+                        copy_num += 1;
+                        break;
+                    }
+                    Some(CopyRailRole::Middle) => {
+                        copy_num += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let label = copy_num.to_string();
+        let g = painter.layout_no_wrap(label, FontId::new(8.5, semibold()), Color32::WHITE);
         let bw = 11.0 + g.size().x + 6.0;
         let r = Rect::from_min_size(Pos2::new(top_right_x - bw, img.top() + 5.0), Vec2::new(bw, badge_h));
         painter.rect_filled(r, CornerRadius::same(3), p.accent.gamma_multiply(0.82));
@@ -1949,9 +2070,11 @@ fn paint_tile_overlay(
     let badge_bottom = img.bottom() - 5.0;
     let badge_top = badge_bottom - badge_h;
 
-    // Bottom-right format badge
+    // Bottom-right format badge (omit redundant `RAW` when top-right `RAW+JPG` / `JPG` companion pill is already shown)
     let mut format_left = img.right() - 5.0;
-    if let Some(fmt_label) = format_badge_label(item) {
+    if !is_raw_jpg_paired
+        && let Some(fmt_label) = format_badge_label(item)
+    {
         let galley = painter.layout_no_wrap(fmt_label, FontId::new(9.0, semibold()), Color32::WHITE);
         let bw = galley.size().x + 8.0;
         let badge_rect = Rect::from_min_size(Pos2::new(img.right() - 5.0 - bw, badge_top), Vec2::new(bw, badge_h));
@@ -2113,25 +2236,6 @@ fn tile_hit_at(f: &Frame<'_>, local: [f32; 2]) -> Option<(usize, bool)> {
     None
 }
 
-fn paint_grid_drag_cursor_badge(ctx: &egui::Context, p: &Palette, ptr: Pos2, count: usize) {
-    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, egui::Id::unique("grid-drag-cursor-badge")));
-    let label = if count == 1 { "1 item".to_owned() } else { format!("{count} items") };
-    let galley = painter.layout_no_wrap(label, FontId::new(11.0, semibold()), p.on_accent);
-    let badge_rect = Rect::from_min_size(
-        Pos2::new(ptr.x + 14.0, ptr.y + 10.0),
-        Vec2::new(galley.size().x + 14.0, 20.0),
-    );
-    painter.rect_filled(badge_rect, CornerRadius::same(10), p.accent);
-    painter.galley(
-        Pos2::new(
-            badge_rect.center().x - galley.size().x * 0.5,
-            badge_rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        p.on_accent,
-    );
-}
-
 fn grid_context_menu(
     ui: &mut Ui,
     st: &mut WindowUi,
@@ -2151,6 +2255,10 @@ fn grid_context_menu(
     ui.set_min_width(204.0);
 
     if let Some(item) = target {
+        if ui.button(f.tr.t("grid-open-full-view")).clicked() {
+            out.actions.push(Action::Command(catalog::VIEW_OPEN_SELECTED, Vec::new()));
+            ui.close();
+        }
         if ui.button(f.tr.t("sidebar-open-new-tab")).clicked() {
             out.actions.push(Action::OpenItemInNewTab(item.key));
             ui.close();
@@ -2222,6 +2330,7 @@ fn grid_context_menu(
         }
         ui.separator();
         if ui.button(f.tr.t("ctx-new-album-selection")).clicked() {
+            st.new_album_with_selection_open = true;
             ui.ctx().data_mut(|d| {
                 d.insert_temp(
                     new_album_modal_id,
@@ -2299,30 +2408,28 @@ fn grid_context_menu(
             st.confirm_empty_bin = true;
             ui.close();
         }
-    } else {
-        if ui.button(f.tr.t("ctx-move-to-bin")).clicked() {
-            out.actions.push(Action::ToggleBin);
-            ui.close();
-        }
-        if ui.button("Move Selected to Trash…").clicked() {
-            out.actions.push(Action::MoveSelectedToOsTrash);
-            ui.close();
-        }
+    } else if ui.button(f.tr.t("ctx-move-to-bin")).clicked() {
+        out.actions.push(Action::ToggleBin);
+        ui.close();
     }
 }
 
 fn new_album_with_selection_modal(
     ctx: &egui::Context,
     modal_id: egui::Id,
+    st: &mut WindowUi,
     f: &Frame<'_>,
     out: &mut Output,
 ) {
     let Some(mut modal) = ctx.data(|d| d.get_temp::<NewAlbumSelectionModal>(modal_id)) else {
+        st.new_album_with_selection_open = false;
         return;
     };
     if !modal.open {
+        st.new_album_with_selection_open = false;
         return;
     }
+    st.new_album_with_selection_open = true;
 
     let p = f.palette;
     let mut commit = false;
@@ -2373,14 +2480,16 @@ fn new_album_with_selection_modal(
             ui.add_space(2.0);
         });
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         cancel = true;
     }
 
     if commit && !modal.name.trim().is_empty() {
         out.actions.push(Action::NewAlbumWithSelected(modal.name.trim().to_owned()));
+        st.new_album_with_selection_open = false;
         ctx.data_mut(|d| d.remove_temp::<NewAlbumSelectionModal>(modal_id));
     } else if cancel {
+        st.new_album_with_selection_open = false;
         ctx.data_mut(|d| d.remove_temp::<NewAlbumSelectionModal>(modal_id));
     } else {
         ctx.data_mut(|d| d.insert_temp(modal_id, modal));
@@ -2609,9 +2718,10 @@ fn header_search_field(
     let radius = CornerRadius::same(11);
     let fill = if p.dark { Color32::from_rgb(0x1c, 0x1c, 0x1f) } else { Color32::WHITE };
 
+    let right_pad = if text.is_empty() { 8.0 } else { 20.0 };
     let input_rect = Rect::from_min_max(
         Pos2::new(rect.left() + 24.0, rect.top() + 2.0),
-        Pos2::new((rect.right() - 20.0).max(rect.left() + 30.0), rect.bottom() - 2.0),
+        Pos2::new((rect.right() - right_pad).max(rect.left() + 30.0), rect.bottom() - 2.0),
     );
 
     let bg_idx = ui.painter().add(Shape::Noop);
@@ -2656,24 +2766,26 @@ fn header_search_field(
         dismissed = true;
     }
 
-    let clear_rect = Rect::from_center_size(Pos2::new(rect.right() - 11.0, rect.center().y), Vec2::splat(16.0));
-    let clear_resp = ui.interact(
-        clear_rect,
-        ui.make_persistent_id("grid-header-search-clear"),
-        Sense::click_and_drag(),
-    );
-    if clear_resp.hovered() {
-        ui.painter().circle_filled(clear_rect.center(), 6.5, p.hover);
-    }
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(clear_rect.center(), Vec2::splat(8.5)),
-        Icon::Close,
-        if clear_resp.hovered() { p.text } else { p.secondary },
-    );
-    if clear_resp.clicked() {
-        text.clear();
-        dismissed = true;
+    if !text.is_empty() {
+        let clear_rect = Rect::from_center_size(Pos2::new(rect.right() - 11.0, rect.center().y), Vec2::splat(16.0));
+        let clear_resp = ui.interact(
+            clear_rect,
+            ui.make_persistent_id("grid-header-search-clear"),
+            Sense::click_and_drag(),
+        );
+        if clear_resp.hovered() {
+            ui.painter().circle_filled(clear_rect.center(), 6.5, p.hover);
+        }
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(clear_rect.center(), Vec2::splat(8.5)),
+            Icon::Close,
+            if clear_resp.hovered() { p.text } else { p.secondary },
+        );
+        if clear_resp.clicked() {
+            text.clear();
+            dismissed = true;
+        }
     }
 
     (dismissed, rect)
@@ -2841,42 +2953,77 @@ pub(crate) fn format_duration(secs: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
+#[derive(Clone, Default)]
+struct MiddleTruncateCache {
+    map: std::collections::HashMap<(u16, u16, String), String>,
+}
+
 fn middle_truncate_to_width(painter: &egui::Painter, text: &str, font: &FontId, max_width: f32) -> String {
-    if painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x <= max_width {
-        return text.to_owned();
+    let w_bucket = (max_width.max(0.0).round() as u32).min(u16::MAX as u32) as u16;
+    let font_bucket = ((font.size * 10.0).round() as u32).min(u16::MAX as u32) as u16;
+    let cache_id = egui::Id::unique("grid-middle-truncate-cache");
+    let key = (w_bucket, font_bucket, text.to_owned());
+
+    let cached = painter.ctx().data(|d| {
+        d.get_temp::<std::sync::Arc<std::sync::Mutex<MiddleTruncateCache>>>(cache_id)
+            .and_then(|c| c.lock().ok().and_then(|g| g.map.get(&key).cloned()))
+    });
+    if let Some(hit) = cached {
+        return hit;
     }
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= 3 {
-        return text.to_owned();
-    }
-    let mut lo = 1usize;
-    let mut hi = chars.len() - 1;
-    let mut best = "…".to_owned();
-    while lo <= hi {
-        let mid = (lo + hi) / 2;
-        let head = mid.div_ceil(2);
-        let tail = mid / 2;
-        let mut candidate = String::with_capacity(mid + 3);
-        for &c in &chars[..head] {
-            candidate.push(c);
-        }
-        candidate.push('…');
-        if tail > 0 {
-            for &c in &chars[chars.len() - tail..] {
-                candidate.push(c);
-            }
-        }
-        let w = painter.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE).size().x;
-        if w <= max_width {
-            best = candidate;
-            lo = mid + 1;
-        } else if mid == 1 {
-            break;
+
+    let computed = if painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x <= max_width {
+        text.to_owned()
+    } else {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= 3 {
+            text.to_owned()
         } else {
-            hi = mid - 1;
+            let mut lo = 1usize;
+            let mut hi = chars.len() - 1;
+            let mut best = "…".to_owned();
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                let head = mid.div_ceil(2);
+                let tail = mid / 2;
+                let mut candidate = String::with_capacity(mid + 3);
+                for &c in &chars[..head] {
+                    candidate.push(c);
+                }
+                candidate.push('…');
+                if tail > 0 {
+                    for &c in &chars[chars.len() - tail..] {
+                        candidate.push(c);
+                    }
+                }
+                let w = painter.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE).size().x;
+                if w <= max_width {
+                    best = candidate;
+                    lo = mid + 1;
+                } else if mid == 1 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            best
         }
-    }
-    best
+    };
+
+    painter.ctx().data_mut(|d| {
+        let cache = d
+            .get_temp_mut_or_insert_with(cache_id, || {
+                std::sync::Arc::new(std::sync::Mutex::new(MiddleTruncateCache::default()))
+            })
+            .clone();
+        if let Ok(mut g) = cache.lock() {
+            if g.map.len() > 4096 {
+                g.map.clear();
+            }
+            g.map.insert(key, computed.clone());
+        }
+    });
+    computed
 }
 
 #[cfg(test)]
@@ -3488,5 +3635,102 @@ mod tests {
             find_marquee_top(&cs.shape, &mut marquee_top);
         }
         assert_eq!(marquee_top, Some(140.0), "marquee visual top must shift by -(scroll - origin_scroll)");
+    }
+
+    #[test]
+    fn grid_bin_requires_grid_focus_cmd_backspace_on_mac_and_opens_confirmation_dialog() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let data = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let items = sample_items();
+        let tiles = [
+            VisibleTile { index: 0, rect: [10.0, 20.0, 160.0, 160.0], selected: true, aspect: Some(1.5) },
+            VisibleTile { index: 1, rect: [180.0, 20.0, 160.0, 160.0], selected: false, aspect: Some(1.5) },
+        ];
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+
+        let run_key = |mac: bool, focus_area: KeyboardFocusArea, key: Key, modifiers: egui::Modifiers, binned: bool| {
+            let mut items_local = items.clone();
+            if binned {
+                for it in &mut items_local {
+                    it.is_binned = true;
+                }
+            }
+            let mut f = make_test_frame(&tr, &palette, &data, &scope, &filter, &items_local, &tiles, &thumbs, &thumb_sizes);
+            f.mac = mac;
+            let ctx = egui::Context::default();
+            let mut st = WindowUi {
+                rendering_pane_focused: true,
+                focus_area,
+                ..WindowUi::default()
+            };
+            let mut raw = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let mut out = Output::default();
+            let mut full = ctx.run_ui(raw, |ui| {
+                grid_overlay_with_state(ui, rect, &mut st, &f, &mut out);
+            });
+            full.textures_delta.clear();
+            (st, out)
+        };
+
+        let none = egui::Modifiers::NONE;
+        let cmd = egui::Modifiers { command: true, ..Default::default() };
+
+        // 1. macOS in Grid: bare Backspace and Delete do NOT remove images or open dialog.
+        for key in [Key::Backspace, Key::Delete] {
+            let (st, out) = run_key(true, KeyboardFocusArea::Grid, key, none, false);
+            assert!(st.confirm_bin_selected.is_none(), "macOS bare {key:?} must not prompt to bin");
+            assert!(!out.actions.contains(&Action::ToggleBin), "macOS bare {key:?} must not bin");
+        }
+
+        // 2. macOS in Grid: Cmd+Backspace opens confirmation dialog (does not silently bin).
+        let (st_mac, out_mac) = run_key(true, KeyboardFocusArea::Grid, Key::Backspace, cmd, false);
+        assert_eq!(
+            st_mac.confirm_bin_selected,
+            Some(ConfirmBinState { count: 1, single_name: Some("DSC_0042_Kyoto_Night.RAF".to_owned()) })
+        );
+        assert!(st_mac.has_open_modal());
+        assert!(!out_mac.actions.contains(&Action::ToggleBin));
+
+        // 3. Non-macOS in Grid: bare Backspace and Delete both open confirmation dialog.
+        for key in [Key::Backspace, Key::Delete] {
+            let (st_win, out_win) = run_key(false, KeyboardFocusArea::Grid, key, none, false);
+            assert_eq!(
+                st_win.confirm_bin_selected,
+                Some(ConfirmBinState { count: 1, single_name: Some("DSC_0042_Kyoto_Night.RAF".to_owned()) }),
+                "non-macOS {key:?} in Grid must open confirmation dialog"
+            );
+            assert!(!out_win.actions.contains(&Action::ToggleBin));
+        }
+
+        // 4. Focus outside Grid (Sidebar, Inspector, Viewer): neither Backspace/Delete nor Cmd+Backspace removes images.
+        for area in [KeyboardFocusArea::Sidebar, KeyboardFocusArea::Inspector, KeyboardFocusArea::Viewer] {
+            let (st_m, out_m) = run_key(true, area, Key::Backspace, cmd, false);
+            assert!(st_m.confirm_bin_selected.is_none(), "macOS Cmd+Backspace must be ignored in {area:?}");
+            assert!(!out_m.actions.contains(&Action::ToggleBin));
+
+            let (st_w, out_w) = run_key(false, area, Key::Backspace, none, false);
+            assert!(st_w.confirm_bin_selected.is_none(), "non-macOS Backspace must be ignored in {area:?}");
+            assert!(!out_w.actions.contains(&Action::ToggleBin));
+        }
+
+        // 5. Already-binned item restores directly without destructive confirmation.
+        let (st_restore, out_restore) = run_key(true, KeyboardFocusArea::Grid, Key::Backspace, cmd, true);
+        assert!(st_restore.confirm_bin_selected.is_none());
+        assert!(out_restore.actions.contains(&Action::ToggleBin));
     }
 }

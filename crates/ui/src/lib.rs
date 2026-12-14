@@ -11,12 +11,14 @@ pub mod i18n;
 pub mod icons;
 pub mod inspector;
 pub mod inspector_tabs;
+pub mod layer_sliders;
 #[cfg(target_os = "macos")]
 pub mod menu;
 pub mod overlays;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod state;
+pub mod status_strip;
 pub mod theme;
 pub mod viewer_ui;
 pub mod widgets;

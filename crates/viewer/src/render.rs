@@ -23,9 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytemuck::{Pod, Zeroable};
 use mirume_core::MediaKind;
 use mirume_develop::optics::GeometryMath;
+use mirume_develop::params::StageFlags;
 use mirume_develop::{
     DevelopEngine, DevelopPlan, DevelopView, EditRecipe, LogInterpretation, MomentsQuality,
-    NormalizedRect,
 };
 use mirume_media::log_color::LogProfile;
 use mirume_raw::{CfaPattern, RawGpuPipeline, RawMeta, RawRenderParams};
@@ -36,7 +36,7 @@ use crate::model::{
     AsShotWbSlot, CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MIN_COMPARE_SPLIT,
     MagnifierRequest, PointerSample, PointerSampleSlot, RenditionKey, ViewSlot, ViewerDiagnostics,
     ViewerItem, ViewerView, ZoomMode, image_rect, interpolate_hero_transition, loupe_rect,
-    loupe_zoom,
+    loupe_zoom, multi_grid_rects,
 };
 use crate::raw_loader::{RawLoader, RawProvider};
 
@@ -66,6 +66,13 @@ impl Default for ViewerColors {
 /// [`ViewerItem`] while its full viewer preview or RAW decode is loading.
 pub trait ThumbStandInProvider: Send + Sync {
     fn load_thumb(&self, item: &ViewerItem) -> Option<mirume_media::DecodedImage>;
+
+    /// Returns `Some(img)` only when an edited thumbnail exists for `item`.
+    /// Multi-image comparison prefers this over unedited embedded previews
+    /// from [`PreviewLoader`]. Default returns `None`.
+    fn load_edited_thumb(&self, _item: &ViewerItem) -> Option<mirume_media::DecodedImage> {
+        None
+    }
 }
 
 impl<F> ThumbStandInProvider for F
@@ -197,6 +204,11 @@ struct Uniforms {
     mag_circle: [f32; 4],
     /// `[mag_norm_u, mag_norm_v, mag_uv_step_x, mag_uv_step_y]`
     mag_sample: [f32; 4],
+    /// Interactive crop / straighten silhouette preview:
+    /// `[cos(-angle), sin(-angle), active (0/1), outside_crop_dim]`.
+    crop_rot: [f32; 4],
+    /// Effective crop bounds `[x0, y0, x1, y1]` in unrotated image UV space.
+    crop_rect_uv: [f32; 4],
 }
 
 impl Uniforms {
@@ -227,6 +239,8 @@ impl Uniforms {
             diag_flags: [flags, u32::from(diag.active_zones_mask & 0x07FF), 0, 0],
             mag_circle: [0.0; 4],
             mag_sample: [0.0; 4],
+            crop_rot: [1.0, 0.0, 0.0, 1.0],
+            crop_rect_uv: [0.0, 0.0, 1.0, 1.0],
         }
     }
 
@@ -251,6 +265,14 @@ impl Uniforms {
         self.diag_params[3] = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
         self
     }
+
+    fn with_crop_preview(mut self, preview: Option<([f32; 4], [f32; 4])>) -> Self {
+        if let Some((rot, rect_uv)) = preview {
+            self.crop_rot = rot;
+            self.crop_rect_uv = rect_uv;
+        }
+        self
+    }
 }
 
 struct GpuEntry {
@@ -268,6 +290,8 @@ struct GpuEntry {
 struct StandInEntry {
     width: u32,
     height: u32,
+    is_edited: bool,
+    edited_from_flag: bool,
     texture: wgpu::Texture,
     touch: u64,
 }
@@ -313,6 +337,7 @@ struct PaneSlot {
     loupe_uniforms: wgpu::Buffer,
     bg_uniforms: wgpu::Buffer,
     bg_bind: wgpu::BindGroup,
+    multi_uniforms: Vec<wgpu::Buffer>,
     prepared: Option<PreparedPane>,
 }
 
@@ -321,14 +346,23 @@ struct PreparedLoupe {
     bind: wgpu::BindGroup,
 }
 
+struct PreparedMultiTile {
+    sub_rect: [f32; 4],
+    bind: wgpu::BindGroup,
+}
+
 struct PreparedPane {
     viewport_rect: [f32; 4],
     compare: CompareMode,
+    /// Image-space split divider X coordinate (relative to viewport_rect[0]) for
+    /// `CompareMode::Split`, keeping the wipe glued to the image during pan/zoom.
+    split_x_local_px: Option<f32>,
     primary_bind: wgpu::BindGroup,
     after_bind: Option<wgpu::BindGroup>,
     video_bind: Option<wgpu::BindGroup>,
     side_by_side_rects: Option<([f32; 4], [f32; 4])>,
     loupe: Option<PreparedLoupe>,
+    multi_tiles: Vec<PreparedMultiTile>,
 }
 
 const READBACK_ROW_BYTES: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256 bytes >= 3 * 8 bytes
@@ -364,6 +398,7 @@ pub struct ViewerRenderer {
     develop: Option<DevelopEngine>,
     develop_loaded: Option<DevelopSourceKey>,
     developed_cache: Option<DevelopedOutput>,
+    raw_base_cache: Option<DevelopedOutput>,
     develop_renders: u64,
 
     histogram: HistogramSlot,
@@ -390,6 +425,7 @@ pub struct ViewerRenderer {
     gpu_cache: HashMap<RenditionKey, GpuEntry>,
     standin_cache: HashMap<RenditionKey, StandInEntry>,
     standin_misses: HashSet<RenditionKey>,
+    edited_thumb_checked: HashSet<RenditionKey>,
     clock: u64,
     items_seen: Option<Arc<Vec<ViewerItem>>>,
     active_id: Option<i64>,
@@ -488,6 +524,7 @@ impl ViewerRenderer {
             develop: None,
             develop_loaded: None,
             developed_cache: None,
+            raw_base_cache: None,
             develop_renders: 0,
             histogram,
             image_size_slot,
@@ -511,6 +548,7 @@ impl ViewerRenderer {
             gpu_cache: HashMap::new(),
             standin_cache: HashMap::new(),
             standin_misses: HashSet::new(),
+            edited_thumb_checked: HashSet::new(),
             clock: 0,
             items_seen: None,
             active_id: None,
@@ -562,6 +600,19 @@ impl ViewerRenderer {
     /// Number of times `DevelopEngine` rendered into the shared `Rgba16Float` cache.
     pub fn develop_renders(&self) -> u64 {
         self.develop_renders
+    }
+
+    /// Invalidates cached stand-in thumbnails for `ids` so newly rendered edited
+    /// thumbnails are picked up immediately on the next frame (e.g. in multi-image
+    /// comparison mode).
+    pub fn invalidate_standins(&mut self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.standin_cache.retain(|k, _| !ids.contains(&k.id));
+        self.standin_misses.retain(|k| !ids.contains(&k.id));
+        self.edited_thumb_checked.retain(|k| !ids.contains(&k.id));
+        self.pending = true;
     }
 
     /// Injects a decoded GPU video frame for `item_id` (useful for custom video
@@ -680,7 +731,13 @@ impl ViewerRenderer {
                 rl.clear_failed();
             }
             self.standin_misses.clear();
+            self.edited_thumb_checked.clear();
             self.items_seen = Some(Arc::clone(&view.items));
+        }
+
+        // Multi-image comparison mode when 2+ items are supplied.
+        if view.multi_items.len() >= 2 {
+            return self.prepare_multi_pane(pane_id, view, viewport_rect, is_primary, bg);
         }
 
         let Some(cur_idx) = view.current.filter(|&i| i < view.items.len()) else {
@@ -777,6 +834,7 @@ impl ViewerRenderer {
                 let need_develop = (!eff_recipe.is_visually_neutral() || view.mask_overlay_layer.is_some())
                     && compare != CompareMode::Before;
                 let need_linear = need_develop
+                    || view.crop_editing
                     || transition.is_some()
                     || diag.any_overlay_active()
                     || diag.loupe_enabled
@@ -1020,10 +1078,16 @@ impl ViewerRenderer {
                 (entry.width, entry.height)
             };
             let is_full = entry.full_raw;
+            let has_dng = entry.dng_warp.is_some() || entry.dng_vignette.is_some();
             let (ew, eh) = (entry.width, entry.height);
 
             let eff_recipe = effective_still_recipe(view);
-            let need_develop = (!eff_recipe.is_visually_neutral() || view.mask_overlay_layer.is_some())
+            // Scene-linear full RAW frames always run through `DevelopEngine` when
+            // `BaseCharacteristics` (default `BaseToneCurve::Auto`) or DNG optics apply,
+            // matching export parity and avoiding a sudden jump on the first slider move.
+            let raw_needs_base = is_full
+                && StageFlags::from_recipe_with_source(&eff_recipe, has_dng, true).uses_extended_pipeline();
+            let need_develop = (!eff_recipe.is_visually_neutral() || raw_needs_base || view.mask_overlay_layer.is_some())
                 && compare != CompareMode::Before;
             let source_key = DevelopSourceKey {
                 item_id: active_id,
@@ -1045,6 +1109,18 @@ impl ViewerRenderer {
                 need_develop,
             );
             let use_dev = need_develop && has_dev;
+            // In Before / Split / Side-by-Side compare modes on a full RAW, render the
+            // unedited default base (`BaseToneCurve::Auto` + DNG optics) once so "Before"
+            // shows the unedited developed RAW rather than un-curved raw sensor linear data.
+            let need_raw_before = is_full
+                && matches!(compare, CompareMode::Before | CompareMode::Split { .. } | CompareMode::SideBySide);
+            let use_raw_before = need_raw_before
+                && self.ensure_raw_base_for_still(source_key, active_rkey, ew, eh, orient, view);
+            let (before_origin, before_orient) = if use_raw_before {
+                (TextureOrigin::RawBase, 1)
+            } else {
+                (TextureOrigin::Still(active_rkey), orient)
+            };
             let after_dims = if use_dev {
                 GeometryMath::output_size(eff_recipe.geometry.as_ref(), (dw, dh))
             } else {
@@ -1076,12 +1152,12 @@ impl ViewerRenderer {
                 viewport_rect,
                 (dw, dh),
                 after_dims,
-                orient,
+                before_orient,
                 view,
                 pane_compare,
                 bg,
                 pane_diag,
-                TextureOrigin::Still(active_rkey),
+                before_origin,
                 use_dev,
                 backdrop_alpha,
                 hero_rect_local,
@@ -1092,8 +1168,8 @@ impl ViewerRenderer {
                 if let Some(puv) = view.pointer_uv {
                     self.enqueue_pointer_sample(
                         puv,
-                        orient,
-                        TextureOrigin::Still(active_rkey),
+                        before_orient,
+                        before_origin,
                         use_dev && compare != CompareMode::Before,
                     );
                 } else {
@@ -1180,6 +1256,331 @@ impl ViewerRenderer {
         st
     }
 
+    fn prepare_multi_pane(
+        &mut self,
+        pane_id: u64,
+        view: &ViewerView,
+        viewport_rect: [f32; 4],
+        is_primary: bool,
+        bg: [f32; 4],
+    ) -> ViewerFrameStats {
+        const MAX_MULTI_UPLOADS_PER_FRAME: usize = 4;
+        const MAX_MULTI_STANDINS_PER_FRAME: usize = 8;
+
+        let vp_w = viewport_rect[2].max(1.0);
+        let vp_h = viewport_rect[3].max(1.0);
+        let pane_x0 = viewport_rect[0];
+        let pane_y0 = viewport_rect[1];
+        let pane_x1 = pane_x0 + vp_w;
+        let pane_y1 = pane_y0 + vp_h;
+
+        let layout = multi_grid_rects(
+            view.multi_items.len(),
+            viewport_rect,
+            view.multi_pad_top_px,
+            view.multi_pad_bottom_px,
+            view.multi_pad_side_px,
+            view.multi_gap_px,
+            view.multi_min_cell_px,
+            view.multi_scroll_px,
+        );
+
+        let mut visible: Vec<(usize, [f32; 4], [f32; 4])> = Vec::new();
+        for (idx, &cell) in layout.cells.iter().enumerate() {
+            if cell[1] + cell[3] <= pane_y0
+                || cell[1] >= pane_y1
+                || cell[0] + cell[2] <= pane_x0
+                || cell[0] >= pane_x1
+            {
+                continue;
+            }
+            let vx0 = cell[0].max(pane_x0).floor();
+            let vy0 = cell[1].max(pane_y0).floor();
+            let vx1 = (cell[0] + cell[2]).min(pane_x1).ceil();
+            let vy1 = (cell[1] + cell[3]).min(pane_y1).ceil();
+            let vw = (vx1 - vx0).max(0.0);
+            let vh = (vy1 - vy0).max(0.0);
+            if vw < 1.0 || vh < 1.0 {
+                continue;
+            }
+            visible.push((idx, cell, [vx0, vy0, vw, vh]));
+        }
+
+        let mut protected_rkeys: HashSet<RenditionKey> = HashSet::with_capacity(visible.len());
+        for &(idx, _, _) in &visible {
+            let rkey = view.multi_items[idx].rendition_key();
+            protected_rkeys.insert(rkey);
+            if let Some(e) = self.gpu_cache.get_mut(&rkey) {
+                e.touch = self.clock;
+            }
+            if let Some(s) = self.standin_cache.get_mut(&rkey) {
+                s.touch = self.clock;
+            }
+        }
+        let gpu_floor = visible.len().min(32).max(self.options.gpu_cache_slots);
+        let standin_floor = 8usize.max(visible.len().min(64));
+
+        if is_primary {
+            self.active_id = view.multi_items.first().map(|i| i.id);
+            self.active_rkey = view.multi_items.first().map(ViewerItem::rendition_key);
+            self.active_video_id = None;
+            self.active_video_frame = None;
+            self.video_linear_cache = None;
+            self.video_playing = false;
+            if self.histogram_key.take().is_some() {
+                self.histogram.set(None);
+            }
+            if let Some(rl) = &self.raw_loader {
+                rl.set_active(None);
+            }
+            self.image_size_slot.set(None);
+            self.pointer_sample_slot.set(None);
+            self.as_shot_wb_slot.set(None);
+        }
+
+        let mut wanted_for_loader: Vec<ViewerItem> = Vec::new();
+        let mut preview_uploads = 0usize;
+        let mut standin_uploads = 0usize;
+        let mut gpu_eligible_used = 0usize;
+        let mut any_waiting_preview = false;
+        let mut any_more_standins = false;
+        let mut ready_count = 0usize;
+
+        for &(idx, _, _) in &visible {
+            let item = &view.multi_items[idx];
+            let rkey = item.rendition_key();
+            let flagged_edited = view.multi_edited_ids.contains(&item.id);
+
+            // If an entry was cached as edited solely via `multi_edited_ids` and that flag
+            // was cleared (e.g. edits reset), drop it so the unedited preview takes over.
+            if !flagged_edited
+                && self
+                    .standin_cache
+                    .get(&rkey)
+                    .is_some_and(|s| s.is_edited && s.edited_from_flag)
+            {
+                self.standin_cache.remove(&rkey);
+            }
+
+            let mut has_edited_standin = self.standin_cache.get(&rkey).is_some_and(|s| s.is_edited);
+            if !has_edited_standin && let Some(provider) = self.standin_provider.clone() {
+                if flagged_edited {
+                    if !self.standin_misses.contains(&rkey) {
+                        if standin_uploads < MAX_MULTI_STANDINS_PER_FRAME {
+                            let img = provider.load_edited_thumb(item).or_else(|| provider.load_thumb(item));
+                            if let Some(thumb) = img {
+                                self.upload_standin_protected(
+                                    rkey,
+                                    &thumb,
+                                    true,
+                                    true,
+                                    &protected_rkeys,
+                                    standin_floor,
+                                );
+                                standin_uploads += 1;
+                                has_edited_standin =
+                                    self.standin_cache.get(&rkey).is_some_and(|s| s.is_edited);
+                            } else {
+                                if self.standin_misses.len() >= 256 {
+                                    self.standin_misses.clear();
+                                }
+                                self.standin_misses.insert(rkey);
+                            }
+                        } else {
+                            any_more_standins = true;
+                        }
+                    }
+                } else if !self.edited_thumb_checked.contains(&rkey) {
+                    if standin_uploads < MAX_MULTI_STANDINS_PER_FRAME {
+                        if let Some(thumb) = provider.load_edited_thumb(item) {
+                            self.upload_standin_protected(
+                                rkey,
+                                &thumb,
+                                true,
+                                false,
+                                &protected_rkeys,
+                                standin_floor,
+                            );
+                            standin_uploads += 1;
+                            has_edited_standin =
+                                self.standin_cache.get(&rkey).is_some_and(|s| s.is_edited);
+                        }
+                        if self.edited_thumb_checked.len() >= 512 {
+                            self.edited_thumb_checked.clear();
+                        }
+                        self.edited_thumb_checked.insert(rkey);
+                    } else {
+                        any_more_standins = true;
+                    }
+                }
+            }
+
+            if has_edited_standin {
+                ready_count += 1;
+                continue;
+            }
+
+            if self.gpu_cache.contains_key(&rkey) {
+                gpu_eligible_used += 1;
+                ready_count += 1;
+                continue;
+            }
+
+            if gpu_eligible_used < gpu_floor {
+                gpu_eligible_used += 1;
+                if let Some(loaded) = self.loader.get_rendition(rkey) {
+                    if preview_uploads < MAX_MULTI_UPLOADS_PER_FRAME {
+                        self.upload_entry_protected(rkey, &loaded.image, &protected_rkeys, gpu_floor);
+                        self.standin_cache.remove(&rkey);
+                        preview_uploads += 1;
+                        ready_count += 1;
+                        continue;
+                    }
+                    any_waiting_preview = true;
+                } else if !self.loader.is_failed_rendition(rkey) {
+                    wanted_for_loader.push(item.clone());
+                    any_waiting_preview = true;
+                }
+            }
+
+            // Fast stand-in thumbnail while PreviewLoader decodes (or beyond gpu_floor).
+            if !self.standin_cache.contains_key(&rkey)
+                && !self.standin_misses.contains(&rkey)
+                && let Some(provider) = self.standin_provider.clone()
+            {
+                if standin_uploads < MAX_MULTI_STANDINS_PER_FRAME {
+                    if let Some(thumb) = provider.load_thumb(item) {
+                        self.upload_standin_protected(
+                            rkey,
+                            &thumb,
+                            false,
+                            false,
+                            &protected_rkeys,
+                            standin_floor,
+                        );
+                        standin_uploads += 1;
+                    } else {
+                        if self.standin_misses.len() >= 256 {
+                            self.standin_misses.clear();
+                        }
+                        self.standin_misses.insert(rkey);
+                    }
+                } else {
+                    any_more_standins = true;
+                }
+            }
+        }
+
+        if is_primary {
+            self.loader.set_wanted(&wanted_for_loader);
+        }
+
+        self.write_pane_bg(pane_id, vp_w, vp_h, bg, 1.0);
+        let placeholder_col = self.options.colors.placeholder;
+
+        let slot = self.panes.get_mut(&pane_id).expect("pane allocated");
+        while slot.multi_uniforms.len() < visible.len() {
+            slot.multi_uniforms.push(make_uniform_buffer(&self.device, "viewer multi tile uniforms"));
+        }
+
+        let mut multi_tiles = Vec::with_capacity(visible.len());
+        for (tile_i, &(idx, cell, vis_rect)) in visible.iter().enumerate() {
+            let rkey = view.multi_items[idx].rendition_key();
+            let (tex, img_w, img_h, orient, mode) =
+                if let Some(s) = self.standin_cache.get(&rkey).filter(|s| s.is_edited) {
+                    (&s.texture, s.width.max(1) as f32, s.height.max(1) as f32, 1u16, 2.0f32)
+                } else if let Some(e) = self.gpu_cache.get(&rkey) {
+                    let (dw, dh) = if matches!(e.orientation, 5..=8) {
+                        (e.height, e.width)
+                    } else {
+                        (e.width, e.height)
+                    };
+                    (&e.texture, dw.max(1) as f32, dh.max(1) as f32, e.orientation, 2.0f32)
+                } else if let Some(s) = self.standin_cache.get(&rkey) {
+                    (&s.texture, s.width.max(1) as f32, s.height.max(1) as f32, 1u16, 2.0f32)
+                } else {
+                    (&self.fallback_tex, 3.0f32, 2.0f32, 1u16, 1.0f32)
+                };
+
+            let local_img = image_rect(img_w, img_h, cell[2], cell[3], ZoomMode::Fit);
+            let rect_in_vis = [
+                cell[0] + local_img[0] - vis_rect[0],
+                cell[1] + local_img[1] - vis_rect[1],
+                local_img[2],
+                local_img[3],
+            ];
+            let zoom_scale = (local_img[2] / img_w).min(0.5);
+            let u = Uniforms::from_diag(
+                rect_in_vis,
+                vis_rect[2],
+                vis_rect[3],
+                mode,
+                orient,
+                bg,
+                placeholder_col,
+                zoom_scale,
+                ViewerDiagnostics::default(),
+            );
+            let ubuf = &slot.multi_uniforms[tile_i];
+            self.queue.write_buffer(ubuf, 0, bytemuck::bytes_of(&u));
+            let bind = make_bind_group(&self.device, &self.pipeline, ubuf, &self.sampler, tex);
+            multi_tiles.push(PreparedMultiTile { sub_rect: vis_rect, bind });
+        }
+
+        // Fallback background uniform if `visible` was empty.
+        let u_bg = Uniforms::from_diag(
+            [0.0; 4],
+            vp_w,
+            vp_h,
+            0.0,
+            1,
+            bg,
+            placeholder_col,
+            1.0,
+            ViewerDiagnostics::default(),
+        );
+        self.queue.write_buffer(&slot.primary_uniforms, 0, bytemuck::bytes_of(&u_bg));
+        let primary_bind = make_bind_group(
+            &self.device,
+            &self.pipeline,
+            &slot.primary_uniforms,
+            &self.sampler,
+            &self.fallback_tex,
+        );
+        slot.prepared = Some(PreparedPane {
+            viewport_rect,
+            compare: CompareMode::Off,
+            split_x_local_px: None,
+            primary_bind,
+            after_bind: None,
+            video_bind: None,
+            side_by_side_rects: None,
+            loupe: None,
+            multi_tiles,
+        });
+
+        let still_loading = any_waiting_preview || any_more_standins;
+        if is_primary {
+            self.pending = still_loading;
+        } else if still_loading {
+            self.pending = true;
+        }
+        let st = ViewerFrameStats {
+            active_id: view.multi_items.first().map(|i| i.id),
+            ready: !visible.is_empty() && ready_count == visible.len(),
+            full_raw: false,
+            video_active: false,
+            image_size: None,
+            gpu_cached: self.gpu_cache.len(),
+            uploads: self.uploads,
+            histogram_computes: self.histogram_computes,
+        };
+        if is_primary {
+            self.stats = st;
+        }
+        st
+    }
+
     fn ensure_video_linear_texture(&mut self, item_id: i64, log_profile: Option<LogProfile>) {
         let up_to_date = self.video_linear_cache.as_ref().is_some_and(|c| {
             c.item_id == item_id && c.seq == self.video_frame_seq && c.log_profile == log_profile
@@ -1249,12 +1650,13 @@ impl ViewerRenderer {
         need_develop: bool,
     ) -> bool {
         let rhash = view_develop_hash(view, eff_recipe);
+        let hhash = view_histogram_hash(view, eff_recipe);
         let hist_key = if view.want_histogram && !view.wb_dragging {
-            Some((source_key, rhash))
+            Some((source_key, hhash))
         } else {
             None
         };
-        let need_histogram = hist_key.is_some() && hist_key != self.histogram_key;
+        let need_histogram = hist_key.is_some() && (hist_key != self.histogram_key || self.histogram.latest().is_none());
         let dev_key = DevelopedKey { source: source_key, recipe_hash: rhash, wb_dragging: view.wb_dragging };
         let cache_hit = self.developed_cache.as_ref().is_some_and(|d| d.key == dev_key);
         if (!need_develop || cache_hit) && !need_histogram {
@@ -1278,11 +1680,16 @@ impl ViewerRenderer {
         }
         if need_histogram
             && let Some(key) = hist_key
-            && let Some(hist) = eng.compute_histogram(eff_recipe)
         {
-            self.histogram.set(Some(Arc::new(hist)));
-            self.histogram_key = Some(key);
-            self.histogram_computes += 1;
+            // Compute histogram on the clean developed photo without baking mask overlay pixels.
+            eng.set_mask_overlay(mirume_develop::compositor::MaskOverlayConfig::default());
+            let hist_opt = eng.compute_histogram(eff_recipe);
+            eng.set_mask_overlay(mask_overlay_config_for_view(view));
+            if let Some(hist) = hist_opt {
+                self.histogram.set(Some(Arc::new(hist)));
+                self.histogram_key = Some(key);
+                self.histogram_computes += 1;
+            }
         }
         if need_develop && !cache_hit {
             let (out_w, out_h) = GeometryMath::output_size(eff_recipe.geometry.as_ref(), (tw, th));
@@ -1305,12 +1712,13 @@ impl ViewerRenderer {
         need_develop: bool,
     ) -> (bool, bool) {
         let rhash = view_develop_hash(view, eff_recipe);
+        let hhash = view_histogram_hash(view, eff_recipe);
         let hist_key = if view.want_histogram && !view.wb_dragging {
-            Some((source_key, rhash))
+            Some((source_key, hhash))
         } else {
             None
         };
-        let need_histogram = hist_key.is_some() && hist_key != self.histogram_key;
+        let need_histogram = hist_key.is_some() && (hist_key != self.histogram_key || self.histogram.latest().is_none());
         let dev_key = DevelopedKey { source: source_key, recipe_hash: rhash, wb_dragging: view.wb_dragging };
         let cache_hit = self.developed_cache.as_ref().is_some_and(|d| d.key == dev_key);
         if (!need_develop || cache_hit) && !need_histogram {
@@ -1350,11 +1758,16 @@ impl ViewerRenderer {
         }
         if need_histogram
             && let Some(key) = hist_key
-            && let Some(hist) = eng.compute_histogram(eff_recipe)
         {
-            self.histogram.set(Some(Arc::new(hist)));
-            self.histogram_key = Some(key);
-            self.histogram_computes += 1;
+            // Compute histogram on the clean developed photo without baking mask overlay pixels.
+            eng.set_mask_overlay(mirume_develop::compositor::MaskOverlayConfig::default());
+            let hist_opt = eng.compute_histogram(eff_recipe);
+            eng.set_mask_overlay(mask_overlay_config_for_view(view));
+            if let Some(hist) = hist_opt {
+                self.histogram.set(Some(Arc::new(hist)));
+                self.histogram_key = Some(key);
+                self.histogram_computes += 1;
+            }
         }
         if need_develop && !cache_hit {
             let (dw, dh) = if matches!(orient, 5..=8) { (eh, ew) } else { (ew, eh) };
@@ -1412,6 +1825,87 @@ impl ViewerRenderer {
         self.developed_cache = Some(DevelopedOutput { key: dev_key, width: tw, height: th, texture: tex });
     }
 
+    fn ensure_raw_base_for_still(
+        &mut self,
+        source_key: DevelopSourceKey,
+        rkey: RenditionKey,
+        ew: u32,
+        eh: u32,
+        orient: u16,
+        view: &ViewerView,
+    ) -> bool {
+        let base_key = DevelopedKey { source: source_key, recipe_hash: 0, wb_dragging: false };
+        if self.raw_base_cache.as_ref().is_some_and(|d| d.key == base_key) {
+            return true;
+        }
+        let eng = self
+            .develop
+            .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
+        let (dng_warp, dng_vig, as_shot_wb) = self
+            .gpu_cache
+            .get(&rkey)
+            .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone(), e.as_shot_wb))
+            .unwrap_or((None, None, None));
+        eng.set_is_raw(true);
+        eng.set_as_shot_wb(as_shot_wb);
+        if self.develop_loaded != Some(source_key)
+            && let Some(entry) = self.gpu_cache.get(&rkey)
+        {
+            eng.load_from_rgba16f_texture(&entry.texture, ew, eh, orient);
+            eng.set_dng_opcodes(dng_warp, dng_vig);
+            self.develop_loaded = Some(source_key);
+        }
+        if !eng.has_image() || self.develop_loaded != Some(source_key) {
+            return false;
+        }
+        let (dw, dh) = if matches!(orient, 5..=8) { (eh, ew) } else { (ew, eh) };
+        let max_dim = self.device.limits().max_texture_dimension_2d.min(4096);
+        let long = dw.max(dh).max(1);
+        let (tw, th) = if long > max_dim {
+            let s = f64::from(max_dim) / f64::from(long);
+            (
+                ((f64::from(dw) * s).round() as u32).clamp(1, max_dim),
+                ((f64::from(dh) * s).round() as u32).clamp(1, max_dim),
+            )
+        } else {
+            (dw.max(1), dh.max(1))
+        };
+        let reuse = self
+            .raw_base_cache
+            .as_ref()
+            .is_some_and(|d| d.width == tw && d.height == th);
+        let tex = if reuse {
+            self.raw_base_cache.take().expect("checked reuse").texture
+        } else {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewer raw base rgba16f"),
+                size: wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let tv = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let base_recipe = EditRecipe::default();
+        eng.set_mask_overlay(mirume_develop::compositor::MaskOverlayConfig::default());
+        eng.render_into_view(
+            &tv,
+            wgpu::TextureFormat::Rgba16Float,
+            (tw, th),
+            DevelopView::Fit,
+            &base_recipe,
+            MomentsQuality::Full,
+        );
+        eng.set_mask_overlay(mask_overlay_config_for_view(view));
+        self.raw_base_cache = Some(DevelopedOutput { key: base_key, width: tw, height: th, texture: tex });
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_textured_pane(
         &mut self,
@@ -1445,6 +1939,9 @@ impl ViewerRenderer {
             TextureOrigin::Still(rkey) => self.gpu_cache.get(&rkey).map(|e| &e.texture).unwrap_or(&self.fallback_tex),
             TextureOrigin::StandIn(rkey) => {
                 self.standin_cache.get(&rkey).map(|e| &e.texture).unwrap_or(&self.fallback_tex)
+            }
+            TextureOrigin::RawBase => {
+                self.raw_base_cache.as_ref().map(|d| &d.texture).unwrap_or(&self.fallback_tex)
             }
             TextureOrigin::VideoLinear => {
                 self.video_linear_cache.as_ref().map(|c| &c.texture).unwrap_or(&self.fallback_tex)
@@ -1576,6 +2073,24 @@ impl ViewerRenderer {
             })
         };
 
+        let crop_preview = if view.crop_editing {
+            let g = view.recipe.geometry.unwrap_or_default();
+            let turned = (f64::from(after_dims.0.max(1)), f64::from(after_dims.1.max(1)));
+            let crop = GeometryMath::effective_crop(&g, turned);
+            let theta = (-g.angle).to_radians();
+            Some((
+                [theta.cos() as f32, theta.sin() as f32, 1.0, 0.28],
+                [
+                    crop.x as f32,
+                    crop.y as f32,
+                    (crop.x + crop.width) as f32,
+                    (crop.y + crop.height) as f32,
+                ],
+            ))
+        } else {
+            None
+        };
+
         match compare {
             CompareMode::SideBySide => {
                 let gap = if vp_w >= 8.0 { 2.0 } else { 0.0 };
@@ -1586,6 +2101,7 @@ impl ViewerRenderer {
                 let left_scale = if is_standin { (left_rect[2] / bw).min(0.5) } else { left_rect[2] / bw };
                 let right_scale = if is_standin { (right_rect[2] / aw).min(0.5) } else { right_rect[2] / aw };
 
+                // Diagnostics (Peaking, Clipping, Zones) annotate After only, never Before.
                 let u_left = Uniforms::from_diag(
                     left_rect,
                     left_w,
@@ -1595,7 +2111,7 @@ impl ViewerRenderer {
                     bg,
                     placeholder,
                     left_scale,
-                    diag,
+                    ViewerDiagnostics::default(),
                 )
                 .with_backdrop_alpha(backdrop_alpha);
                 let u_right = Uniforms::from_diag(
@@ -1609,7 +2125,8 @@ impl ViewerRenderer {
                     right_scale,
                     diag,
                 )
-                .with_backdrop_alpha(backdrop_alpha);
+                .with_backdrop_alpha(backdrop_alpha)
+                .with_crop_preview(crop_preview);
                 self.queue.write_buffer(&slot.primary_uniforms, 0, bytemuck::bytes_of(&u_left));
                 self.queue.write_buffer(&slot.after_uniforms, 0, bytemuck::bytes_of(&u_right));
 
@@ -1654,11 +2171,13 @@ impl ViewerRenderer {
                 slot.prepared = Some(PreparedPane {
                     viewport_rect,
                     compare,
+                    split_x_local_px: None,
                     primary_bind,
                     after_bind: Some(after_bind),
                     video_bind: None,
                     side_by_side_rects: Some((sub_left, sub_right)),
                     loupe,
+                    multi_tiles: Vec::new(),
                 });
             }
             CompareMode::Split { position } => {
@@ -1666,6 +2185,7 @@ impl ViewerRenderer {
                 let after_rect = hero_rect_local.unwrap_or_else(|| image_rect(aw, ah, vp_w, vp_h, view.zoom));
                 let before_scale = if is_standin { (before_rect[2] / bw).min(0.5) } else { before_rect[2] / bw };
                 let after_scale = if is_standin { (after_rect[2] / aw).min(0.5) } else { after_rect[2] / aw };
+                // Diagnostics (Peaking, Clipping, Zones) annotate After only, never Before.
                 let u_before = Uniforms::from_diag(
                     before_rect,
                     vp_w,
@@ -1675,7 +2195,7 @@ impl ViewerRenderer {
                     bg,
                     placeholder,
                     before_scale,
-                    diag,
+                    ViewerDiagnostics::default(),
                 )
                 .with_backdrop_alpha(backdrop_alpha);
                 let u_after = Uniforms::from_diag(
@@ -1689,7 +2209,8 @@ impl ViewerRenderer {
                     after_scale,
                     diag,
                 )
-                .with_backdrop_alpha(backdrop_alpha);
+                .with_backdrop_alpha(backdrop_alpha)
+                .with_crop_preview(crop_preview);
                 self.queue.write_buffer(&slot.primary_uniforms, 0, bytemuck::bytes_of(&u_before));
                 self.queue.write_buffer(&slot.after_uniforms, 0, bytemuck::bytes_of(&u_after));
                 let primary_bind = make_bind_group(
@@ -1706,7 +2227,9 @@ impl ViewerRenderer {
                     &self.sampler,
                     after_tex,
                 );
-                let split_x = viewport_rect[0] + vp_w * position.clamp(MIN_COMPARE_SPLIT, MAX_COMPARE_SPLIT);
+                // Split in image space so panning/zooming keeps the divider glued to the photo.
+                let split_x_local = after_rect[0] + after_rect[2] * position.clamp(MIN_COMPARE_SPLIT, MAX_COMPARE_SPLIT);
+                let split_x = viewport_rect[0] + split_x_local;
                 let mag_on_before = view.magnifier.is_some_and(|m| m.center_px[0] < split_x);
                 let loupe = if mag_on_before {
                     build_loupe(
@@ -1732,18 +2255,30 @@ impl ViewerRenderer {
                 slot.prepared = Some(PreparedPane {
                     viewport_rect,
                     compare,
+                    split_x_local_px: Some(split_x_local),
                     primary_bind,
                     after_bind: Some(after_bind),
                     video_bind: None,
                     side_by_side_rects: None,
                     loupe,
+                    multi_tiles: Vec::new(),
                 });
             }
             CompareMode::Before => {
                 let rect = hero_rect_local.unwrap_or_else(|| image_rect(bw, bh, vp_w, vp_h, view.zoom));
                 let zoom_scale = if is_standin { (rect[2] / bw).min(0.5) } else { rect[2] / bw };
-                let u = Uniforms::from_diag(rect, vp_w, vp_h, 2.0, before_orient, bg, placeholder, zoom_scale, diag)
-                    .with_backdrop_alpha(backdrop_alpha);
+                let u = Uniforms::from_diag(
+                    rect,
+                    vp_w,
+                    vp_h,
+                    2.0,
+                    before_orient,
+                    bg,
+                    placeholder,
+                    zoom_scale,
+                    ViewerDiagnostics::default(),
+                )
+                .with_backdrop_alpha(backdrop_alpha);
                 self.queue.write_buffer(&slot.primary_uniforms, 0, bytemuck::bytes_of(&u));
                 let primary_bind = make_bind_group(
                     &self.device,
@@ -1764,18 +2299,21 @@ impl ViewerRenderer {
                 slot.prepared = Some(PreparedPane {
                     viewport_rect,
                     compare,
+                    split_x_local_px: None,
                     primary_bind,
                     after_bind: None,
                     video_bind: None,
                     side_by_side_rects: None,
                     loupe,
+                    multi_tiles: Vec::new(),
                 });
             }
             CompareMode::Off => {
                 let rect = hero_rect_local.unwrap_or_else(|| image_rect(aw, ah, vp_w, vp_h, view.zoom));
                 let zoom_scale = if is_standin { (rect[2] / aw).min(0.5) } else { rect[2] / aw };
                 let u = Uniforms::from_diag(rect, vp_w, vp_h, 2.0, after_orient, bg, placeholder, zoom_scale, diag)
-                    .with_backdrop_alpha(backdrop_alpha);
+                    .with_backdrop_alpha(backdrop_alpha)
+                    .with_crop_preview(crop_preview);
                 self.queue.write_buffer(&slot.primary_uniforms, 0, bytemuck::bytes_of(&u));
                 let primary_bind = make_bind_group(
                     &self.device,
@@ -1796,11 +2334,13 @@ impl ViewerRenderer {
                 slot.prepared = Some(PreparedPane {
                     viewport_rect,
                     compare,
+                    split_x_local_px: None,
                     primary_bind,
                     after_bind: None,
                     video_bind: None,
                     side_by_side_rects: None,
                     loupe,
+                    multi_tiles: Vec::new(),
                 });
             }
         }
@@ -1827,11 +2367,13 @@ impl ViewerRenderer {
         slot.prepared = Some(PreparedPane {
             viewport_rect,
             compare,
+            split_x_local_px: None,
             primary_bind,
             after_bind: None,
             video_bind,
             side_by_side_rects: None,
             loupe: None,
+            multi_tiles: Vec::new(),
         });
     }
 
@@ -1870,13 +2412,44 @@ impl ViewerRenderer {
             pass.set_scissor_rect(x0, y0, w, h);
         }
 
-        if let Some(vbind) = &prep.video_bind {
+        if !prep.multi_tiles.is_empty() {
+            // Fill the full pane surround background once, then draw each visible tile.
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &slot.bg_bind, &[]);
+            pass.draw(0..3, 0..1);
+
+            let bound_x1 = full_size.map_or(vp.0.saturating_add(vp.2), |(fw, _)| (vp.0 + vp.2).min(fw));
+            let bound_y1 = full_size.map_or(vp.1.saturating_add(vp.3), |(_, fh)| (vp.1 + vp.3).min(fh));
+            for tile in &prep.multi_tiles {
+                let ts = viewport_scissor(tile.sub_rect);
+                let x0 = ts.0.max(vp.0).min(bound_x1);
+                let y0 = ts.1.max(vp.1).min(bound_y1);
+                let x1 = ts.0.saturating_add(ts.2).min(bound_x1);
+                let y1 = ts.1.saturating_add(ts.3).min(bound_y1);
+                let tw = ts.2.min(bound_x1.saturating_sub(ts.0));
+                let th = ts.3.min(bound_y1.saturating_sub(ts.1));
+                if x1 > x0 && y1 > y0 && tw > 0 && th > 0 {
+                    pass.set_viewport(ts.0 as f32, ts.1 as f32, tw as f32, th as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &tile.bind, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+            let restore_w = bound_x1.saturating_sub(vp.0);
+            let restore_h = bound_y1.saturating_sub(vp.1);
+            if restore_w > 0 && restore_h > 0 {
+                pass.set_viewport(vp.0 as f32, vp.1 as f32, restore_w as f32, restore_h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(vp.0, vp.1, restore_w, restore_h);
+            }
+        } else if let Some(vbind) = &prep.video_bind {
             self.video.draw(pass, vbind);
         } else {
             match prep.compare {
                 CompareMode::Split { position } => {
                     let pos = position.clamp(MIN_COMPARE_SPLIT, MAX_COMPARE_SPLIT);
-                    let split_w = ((vp.2 as f32) * pos).round().clamp(0.0, vp.2 as f32) as u32;
+                    let raw_split = prep.split_x_local_px.unwrap_or((vp.2 as f32) * pos);
+                    let split_w = raw_split.round().clamp(0.0, vp.2 as f32) as u32;
                     let right_w = vp.2.saturating_sub(split_w);
                     if split_w > 0 {
                         pass.set_scissor_rect(vp.0, vp.1, split_w, vp.3);
@@ -1971,6 +2544,10 @@ impl ViewerRenderer {
                 TextureOrigin::StandIn(rkey) => {
                     let Some(e) = self.standin_cache.get(&rkey) else { return };
                     (&e.texture, orient)
+                }
+                TextureOrigin::RawBase => {
+                    let Some(b) = self.raw_base_cache.as_ref() else { return };
+                    (&b.texture, 1u16)
                 }
                 TextureOrigin::VideoLinear => {
                     let Some(v) = self.video_linear_cache.as_ref() else { return };
@@ -2070,6 +2647,16 @@ impl ViewerRenderer {
     }
 
     fn upload_entry(&mut self, rkey: RenditionKey, img: &mirume_media::DecodedImage) {
+        self.upload_entry_protected(rkey, img, &HashSet::new(), 0);
+    }
+
+    fn upload_entry_protected(
+        &mut self,
+        rkey: RenditionKey,
+        img: &mirume_media::DecodedImage,
+        protected: &HashSet<RenditionKey>,
+        min_cap: usize,
+    ) {
         let max_dim = self.device.limits().max_texture_dimension_2d;
         if img.width == 0 || img.height == 0 || img.width > max_dim || img.height > max_dim {
             return;
@@ -2090,10 +2677,22 @@ impl ViewerRenderer {
             },
         );
         self.uploads += 1;
-        self.evict_gpu_cache(rkey);
+        self.evict_gpu_cache_with_protected(rkey, protected, min_cap);
     }
 
     fn upload_standin(&mut self, rkey: RenditionKey, img: &mirume_media::DecodedImage) {
+        self.upload_standin_protected(rkey, img, false, false, &HashSet::new(), 0);
+    }
+
+    fn upload_standin_protected(
+        &mut self,
+        rkey: RenditionKey,
+        img: &mirume_media::DecodedImage,
+        is_edited: bool,
+        edited_from_flag: bool,
+        protected: &HashSet<RenditionKey>,
+        min_cap: usize,
+    ) {
         let max_dim = self.device.limits().max_texture_dimension_2d;
         if img.width == 0
             || img.height == 0
@@ -2109,20 +2708,31 @@ impl ViewerRenderer {
             StandInEntry {
                 width: img.width,
                 height: img.height,
+                is_edited,
+                edited_from_flag,
                 texture: tex,
                 touch: self.clock,
             },
         );
-        self.evict_standin_cache(rkey);
+        self.evict_standin_cache_with_protected(rkey, protected, min_cap);
     }
 
     fn evict_gpu_cache(&mut self, keep_key: RenditionKey) {
-        let cap = self.options.gpu_cache_slots.max(1);
+        self.evict_gpu_cache_with_protected(keep_key, &HashSet::new(), 0);
+    }
+
+    fn evict_gpu_cache_with_protected(
+        &mut self,
+        keep_key: RenditionKey,
+        protected: &HashSet<RenditionKey>,
+        min_cap: usize,
+    ) {
+        let cap = self.options.gpu_cache_slots.max(1).max(min_cap);
         while self.gpu_cache.len() > cap {
             let victim = self
                 .gpu_cache
                 .iter()
-                .filter(|&(&k, _)| Some(k) != self.active_rkey && k != keep_key)
+                .filter(|&(&k, _)| Some(k) != self.active_rkey && k != keep_key && !protected.contains(&k))
                 .min_by_key(|(_, e)| e.touch)
                 .map(|(&k, _)| k);
             let Some(k) = victim else { break };
@@ -2130,13 +2740,19 @@ impl ViewerRenderer {
         }
     }
 
-    fn evict_standin_cache(&mut self, keep_key: RenditionKey) {
+    fn evict_standin_cache_with_protected(
+        &mut self,
+        keep_key: RenditionKey,
+        protected: &HashSet<RenditionKey>,
+        min_cap: usize,
+    ) {
         const STANDIN_CAP: usize = 8;
-        while self.standin_cache.len() > STANDIN_CAP {
+        let cap = STANDIN_CAP.max(min_cap);
+        while self.standin_cache.len() > cap {
             let victim = self
                 .standin_cache
                 .iter()
-                .filter(|&(&k, _)| Some(k) != self.active_rkey && k != keep_key)
+                .filter(|&(&k, _)| Some(k) != self.active_rkey && k != keep_key && !protected.contains(&k))
                 .min_by_key(|(_, e)| e.touch)
                 .map(|(&k, _)| k);
             let Some(k) = victim else { break };
@@ -2210,6 +2826,7 @@ fn resolve_transition(
 enum TextureOrigin {
     Still(RenditionKey),
     StandIn(RenditionKey),
+    RawBase,
     VideoLinear,
 }
 
@@ -2237,13 +2854,13 @@ fn effective_still_recipe(view: &ViewerView) -> EditRecipe {
     if view.crop_editing
         && let Some(mut geom) = r.geometry
     {
-        if geom.angle.abs() > 1e-9 {
-            geom.crop = Some(NormalizedRect::FULL);
-            r.geometry = Some(geom);
-        } else {
-            geom.crop = None;
-            r.geometry = if geom.is_default() { None } else { Some(geom) };
-        }
+        // While crop/straighten editing is active, render the full uncropped,
+        // un-straightened (but EXIF-oriented, quarter-turned, flipped, keystone-corrected)
+        // frame and let `viewer.wgsl` apply live rotation + dimmed out-of-crop silhouette
+        // at 120 Hz without clipping rotated corners or re-developing per angle tick.
+        geom.crop = None;
+        geom.angle = 0.0;
+        r.geometry = if geom.is_default() { None } else { Some(geom) };
     }
     r
 }
@@ -2273,7 +2890,7 @@ fn raw_as_shot_kelvin_tint(meta: &RawMeta) -> Option<(f64, f64)> {
         .map(|(k, t)| (f64::from(k), f64::from(t)))
 }
 
-fn view_develop_hash(view: &ViewerView, eff_recipe: &EditRecipe) -> u64 {
+fn view_histogram_hash(view: &ViewerView, eff_recipe: &EditRecipe) -> u64 {
     let mut h = DefaultHasher::new();
     eff_recipe.content_hash().hash(&mut h);
     view.crop_editing.hash(&mut h);
@@ -2283,10 +2900,41 @@ fn view_develop_hash(view: &ViewerView, eff_recipe: &EditRecipe) -> u64 {
     plan.llap_key().hash(&mut h);
     plan.llap_active.hash(&mut h);
     bytemuck::bytes_of(&plan.uniforms).hash(&mut h);
-    view.mask_overlay_layer.hash(&mut h);
     view.external_masks_serial.hash(&mut h);
     view.lut_resolver_serial.hash(&mut h);
     h.finish()
+}
+
+fn view_develop_hash(view: &ViewerView, eff_recipe: &EditRecipe) -> u64 {
+    let mut h = DefaultHasher::new();
+    view_histogram_hash(view, eff_recipe).hash(&mut h);
+    view.mask_overlay_layer.hash(&mut h);
+    view.mask_overlay_style.hash(&mut h);
+    view.mask_overlay_alpha_pct.hash(&mut h);
+    h.finish()
+}
+
+fn mask_overlay_config_for_view(view: &ViewerView) -> mirume_develop::compositor::MaskOverlayConfig {
+    let alpha = (f32::from(view.mask_overlay_alpha_pct) / 100.0).clamp(0.0, 1.0);
+    let (color, display) = match view.mask_overlay_style {
+        crate::model::ViewerMaskOverlayStyle::Red => (
+            [1.0, 0.15, 0.10, alpha],
+            mirume_develop::compositor::MaskOverlayDisplay::Tint,
+        ),
+        crate::model::ViewerMaskOverlayStyle::Green => (
+            [0.15, 0.90, 0.32, alpha],
+            mirume_develop::compositor::MaskOverlayDisplay::Tint,
+        ),
+        crate::model::ViewerMaskOverlayStyle::BlackAndWhite => (
+            [1.0, 1.0, 1.0, 1.0],
+            mirume_develop::compositor::MaskOverlayDisplay::BlackAndWhite,
+        ),
+    };
+    mirume_develop::compositor::MaskOverlayConfig {
+        active_layer_index: view.mask_overlay_layer,
+        color,
+        display,
+    }
 }
 
 fn sync_engine_view_context(
@@ -2296,10 +2944,7 @@ fn sync_engine_view_context(
     last_masks_serial: &mut u64,
 ) {
     eng.set_active_layer_index(view.active_layer_index);
-    eng.set_mask_overlay(mirume_develop::compositor::MaskOverlayConfig {
-        active_layer_index: view.mask_overlay_layer,
-        ..Default::default()
-    });
+    eng.set_mask_overlay(mask_overlay_config_for_view(view));
     if view.lut_resolver_serial != *last_lut_serial {
         eng.set_lut_resolver(view.lut_resolver.clone());
         *last_lut_serial = view.lut_resolver_serial;
@@ -2344,6 +2989,7 @@ fn make_pane_slot(
         loupe_uniforms,
         bg_uniforms,
         bg_bind,
+        multi_uniforms: Vec::new(),
         prepared: None,
     }
 }
@@ -2449,6 +3095,10 @@ impl ViewerLayer {
 
     pub fn renderer_mut(&mut self) -> &mut ViewerRenderer {
         &mut self.renderer
+    }
+
+    pub fn invalidate_standins(&mut self, ids: &[i64]) {
+        self.renderer.invalidate_standins(ids);
     }
 
     pub fn histogram_slot(&self) -> HistogramSlot {
@@ -3200,5 +3850,134 @@ mod tests {
         let cleared_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| layer.draw(pass));
         let cleared_center = px_f32(&cleared_px, tgt.row_bytes, 220, 220);
         assert!(cleared_center[2] > cleared_center[0] * 3.0, "cleared override must restore dark blue canvas: {cleared_center:?}");
+    }
+
+    #[test]
+    fn multi_image_grid_renders_distinct_tiles_preserves_edited_standin_and_scrolls() {
+        let Ok(gpu) = GpuContext::new_headless() else { return };
+
+        // 12 items with distinct preview colors; item 2 has an edited cyan stand-in
+        // that must NOT be overwritten by its green unedited preview.
+        let mut previews = HashMap::new();
+        previews.insert(1, solid_img(64, 64, [240, 20, 20, 255])); // red
+        previews.insert(2, solid_img(64, 64, [20, 240, 20, 255])); // green (unedited preview)
+        previews.insert(3, solid_img(64, 64, [20, 40, 240, 255])); // blue
+        previews.insert(4, solid_img(64, 64, [240, 230, 20, 255])); // yellow
+        for id in 5..=12i64 {
+            previews.insert(id, solid_img(64, 64, [200, 80, 200, 255])); // magenta
+        }
+
+        struct EditedProvider(Arc<std::sync::Mutex<HashMap<i64, DecodedImage>>>);
+        impl ThumbStandInProvider for EditedProvider {
+            fn load_thumb(&self, item: &ViewerItem) -> Option<DecodedImage> {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&item.id).cloned()
+            }
+
+            fn load_edited_thumb(&self, item: &ViewerItem) -> Option<DecodedImage> {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&item.id).cloned()
+            }
+        }
+
+        let edited_map = Arc::new(std::sync::Mutex::new(HashMap::from([(
+            2i64,
+            solid_img(48, 48, [10, 230, 240, 255]), // cyan edited stand-in
+        )])));
+
+        let tgt = make_target(&gpu, 240, 240);
+        let mut renderer = ViewerRenderer::new_with_raw(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba16Float,
+            Arc::new(crate::loader::MemoryPreviews(Arc::new(previews))),
+            None,
+            ViewerOptions {
+                gpu_cache_slots: 4,
+                standin_provider: Some(Arc::new(EditedProvider(Arc::clone(&edited_map)))),
+                ..Default::default()
+            },
+        );
+
+        let mk_item = |id: i64| ViewerItem {
+            id,
+            path: PathBuf::from(format!("{id}.jpg")),
+            kind: MediaKind::Image,
+            orientation: Some(1),
+        };
+
+        // 1) 4-item 2x2 grid with explicit layout matching 240x240 target.
+        let mut model = ViewerModel::new();
+        model.set_background(ViewerBackground::Black);
+        model.set_multi_layout_px(10.0, 10.0, 10.0, 20.0, 80.0);
+        model.set_multi_items(Arc::new((1..=4).map(mk_item).collect()));
+        model.publish();
+        let v4 = model.view_slot().latest().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = renderer.prepare(&v4, (240.0, 240.0));
+            if st.ready && !renderer.needs_frame() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "4-item multi view never settled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let bytes = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));
+        let layout4 = multi_grid_rects(4, [0.0, 0.0, 240.0, 240.0], 10.0, 10.0, 10.0, 20.0, 80.0, 0.0);
+        let center_of = |c: [f32; 4]| ((c[0] + c[2] * 0.5) as u32, (c[1] + c[3] * 0.5) as u32);
+        let (x0, y0) = center_of(layout4.cells[0]);
+        let (x1, y1) = center_of(layout4.cells[1]);
+        let (x2, y2) = center_of(layout4.cells[2]);
+        let (x3, y3) = center_of(layout4.cells[3]);
+        let p0 = px_f32(&bytes, tgt.row_bytes, x0, y0);
+        let p1 = px_f32(&bytes, tgt.row_bytes, x1, y1);
+        let p2 = px_f32(&bytes, tgt.row_bytes, x2, y2);
+        let p3 = px_f32(&bytes, tgt.row_bytes, x3, y3);
+        let gap_px = px_f32(&bytes, tgt.row_bytes, 120, 120);
+
+        assert!(p0[0] > 0.7 && p0[1] < 0.05 && p0[2] < 0.05, "tile 0 must be red: {p0:?}");
+        assert!(p1[1] > 0.7 && p1[2] > 0.7 && p1[0] < 0.05, "tile 1 must keep cyan edited stand-in: {p1:?}");
+        assert!(p2[2] > 0.7 && p2[0] < 0.05 && p2[1] < 0.1, "tile 2 must be blue: {p2:?}");
+        assert!(p3[0] > 0.7 && p3[1] > 0.6 && p3[2] < 0.05, "tile 3 must be yellow: {p3:?}");
+        assert!(gap_px[0] < 0.02 && gap_px[1] < 0.02 && gap_px[2] < 0.02, "center gap must show black bg: {gap_px:?}");
+
+        // 2) invalidate_standins refreshes edited tile 2 to orange without touching others.
+        edited_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(2, solid_img(48, 48, [250, 120, 10, 255]));
+        renderer.invalidate_standins(&[2]);
+        assert!(renderer.needs_frame());
+        renderer.prepare(&v4, (240.0, 240.0));
+        let bytes_inv = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));
+        let p1_new = px_f32(&bytes_inv, tgt.row_bytes, x1, y1);
+        assert!(p1_new[0] > 0.8 && p1_new[1] > 0.15 && p1_new[2] < 0.05, "invalidated edited tile must show orange: {p1_new:?}");
+
+        // 3) 12-item scrollable multi-image grid with partial top/bottom clipping + dynamic cache floor > 4.
+        model.set_multi_layout_px(8.0, 8.0, 8.0, 8.0, 64.0);
+        model.set_multi_items(Arc::new((1..=12).map(mk_item).collect()));
+        model.set_multi_scroll_px(30.0);
+        model.publish();
+        let v12 = model.view_slot().latest().unwrap();
+
+        loop {
+            let st = renderer.prepare(&v12, (240.0, 240.0));
+            if st.ready && !renderer.needs_frame() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "12-item scrolled multi view never settled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            renderer.last_stats().gpu_cached >= 6,
+            "dynamic cache floor must retain all visible tiles without thrashing: {}",
+            renderer.last_stats().gpu_cached
+        );
+        let scrolled_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| {
+            renderer.draw_viewport(pass, 0, (240, 240));
+        });
+        // Tile 5+ (magenta) should now be visible in the lower half of the 240x240 target.
+        let p_lower = px_f32(&scrolled_px, tgt.row_bytes, 120, 200);
+        assert!(p_lower[0] > 0.4 && p_lower[2] > 0.4, "scrolled lower tile must render magenta: {p_lower:?}");
     }
 }

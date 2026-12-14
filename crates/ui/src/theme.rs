@@ -275,6 +275,8 @@ pub struct Palette {
     pub danger: Color32,
     /// Amber accent for Missing files and Conflict warnings.
     pub warning: Color32,
+    /// Adaptive green for positive status badges ("Online", "Connected", "Keep", "Synced").
+    pub success: Color32,
     /// Thin 3 px macOS slider groove colour.
     pub slider_track: Color32,
 }
@@ -313,6 +315,7 @@ impl Palette {
                 star_gold: Color32::from_rgb(0xf5, 0xb8, 0x2e),
                 danger: Color32::from_rgb(0xff, 0x45, 0x3a),
                 warning: Color32::from_rgb(0xff, 0x9f, 0x0a),
+                success: Color32::from_rgb(0x30, 0xd1, 0x58),
                 slider_track: Color32::from_white_alpha(38),
             }
         } else {
@@ -344,6 +347,7 @@ impl Palette {
                 star_gold: Color32::from_rgb(0xe0, 0x9b, 0x0f),
                 danger: Color32::from_rgb(0xd7, 0x00, 0x15),
                 warning: Color32::from_rgb(0xc9, 0x69, 0x00),
+                success: Color32::from_rgb(0x1c, 0x8a, 0x3b),
                 slider_track: Color32::from_black_alpha(32),
             }
         }

@@ -2,7 +2,7 @@
 
 Native macOS image/video viewer for photographers and videographers. Drag folders in, see everything sorted by capture date, fast — 10,000+ files, often on a 100 Mbit NAS.
 
-**`PLAN.md` and `docs/RUST-REWRITE-PLAN.md` are the authoritative design documents.** On this branch (`rust-rewrite`, worktree `/Users/marco/Projects/mirume-rust`), Milestones M0–M7 (100% macOS Swift feature parity + 120 Hz Liquid Glass) are implemented across the 17-crate Rust workspace (`crates/*`). Read [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md) and [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md) before editing any crate.
+**`PLAN.md` and `docs/RUST-REWRITE-PLAN.md` are the authoritative design documents.** **As of 2026-12-14, Swift development is frozen; Rust (`crates/*`) is the sole active codebase going forward** (the Swift app on `main` / `v0.1.4` is read-only historical/wire-format reference only). On this branch (`rust-rewrite`, worktree `/Users/marco/Projects/mirume-rust`), Milestones `M0–M7.5` (`M7.5a–M7.5e` production hardening, B&W preset Swift-parity verification, strictly lazy previews, GPU/VRAM/120 Hz/DB optimizations, and UI/UX polish) are built and verified across the 17-crate Rust workspace ahead of `M8` (Windows & Linux beta). Read [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md) and [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md) before editing any crate.
 
 Target: macOS 27+ (retargeted 2026-10-11 so 27-only APIs need no availability checks), Xcode 27.0 (the machine's `/Applications/Xcode.app` since 2026-10; it was 26.6 and some comments still say so), Swift 6.3, strict concurrency. Non-sandboxed, Developer ID distribution.
 
@@ -81,7 +81,7 @@ cargo test -p mirume-raw --features libraw --locked
 build/target/release/mirume-cli scan <path>              # NAS/local read-only measurement (numbers only)
 ```
 
-### Legacy Swift baseline (`main`, read-only reference)
+### Frozen Swift reference (`main`, no further development — read-only)
 
 ```sh
 swift build
@@ -100,9 +100,9 @@ Message `mirume-48` for anything crossing a module boundary, and before changing
 ## Where to start
 
 Rust rewrite (this branch, `rust-rewrite`):
-- [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md) — current milestone status (`M0–M7` complete, `M8` next), commit log, NAS & confidentiality rules, benchmark evidence, and lessons learned.
+- [`docs/RUST-REWRITE-HANDOVER.md`](docs/RUST-REWRITE-HANDOVER.md) — current milestone status (`M0–M7.5` complete & Swift-measured B&W parity verified, `M8` next), commit log, NAS & confidentiality rules, benchmark evidence, and lessons learned.
 - [`docs/RUST-ARCHITECTURE.md`](docs/RUST-ARCHITECTURE.md) — 17-crate DAG, `SourceFs`/`WriteGate`/`TrashGate` invariants, 5-stage 16-bit float RAW & Develop pipeline, 120 Hz `LiquidGlassPass` & behind-window vibrancy guardrail, and M8 Windows/Linux porting seams.
-- [`docs/RUST-REWRITE-PLAN.md`](docs/RUST-REWRITE-PLAN.md) — toolkit & engine decisions, design rules, and Milestones `M0–M8`.
+- [`docs/RUST-REWRITE-PLAN.md`](docs/RUST-REWRITE-PLAN.md) — toolkit & engine decisions, design rules, and Milestones `M0–M8` (incl. `M7.5a–M7.5e`).
 
 Building the app: read `docs/APP-BRIEF.md` — current state, verified API signatures, settled design decisions, and suggested build order.
 

@@ -109,7 +109,7 @@ fn sp_ok_hue(lab: vec3<f32>) -> f32 {
 fn mirror_idx(i: i32, n: i32) -> i32 {
     if (n <= 1) { return 0; }
     var x = i;
-    if (x < 0) { x = -x; }
+    if (x < 0) { x = -1 - x; }
     if (x >= n) { x = 2 * n - 1 - x; }
     return clamp(x, 0, n - 1);
 }
@@ -520,7 +520,9 @@ fn structure_smooth(@builtin(global_invocation_id) id: vec3<u32>) {
     let wide = textureLoad(tex1, vec2<i32>(id.xy), 0).x;
     let ab = textureLoad(tex2, vec2<i32>(id.xy), 0).xy;
     let v = wide + ab.x * (y - wide) + ab.y;
-    textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(v, v, v, 1.0));
+    // Pack smoothed base (.x = top) and frame-unit luma (.y = w_luma) together so
+    // `monochrome_structure_apply` can bind `before` (pre-AdaptiveTone origin) in `tex1`.
+    textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(v, y, 0.0, 1.0));
 }
 
 @compute @workgroup_size(16, 16)
@@ -528,7 +530,8 @@ fn monochrome_structure_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = u32(su.dims.x + 0.5);
     let h = u32(su.dims.y + 0.5);
     if (id.x >= w || id.y >= h) { return; }
-    // tex0 = image, tex1 = broad_luma, tex2 = broad_top, tex3 = fine_f0, tex4 = fine_f1
+    // tex0 = image (post-AdaptiveTone), tex1 = before (pre-AdaptiveTone origin),
+    // tex2 = broad_packed (.x = top, .y = w_luma), tex3 = fine_f0, tex4 = fine_f1
     // p0 = [shadows, midtones, highlights, master], p1 = [fine, has_broad, has_fine, 0]
     let px = textureLoad(tex0, vec2<i32>(id.xy), 0);
     let l = dot(px.rgb, SP_LUMA);
@@ -540,9 +543,12 @@ fn monochrome_structure_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     let y = sp_encode_disp(l);
     var delta = 0.0;
     if (su.p1.y > 0.5) {
-        let w_luma = sample_bilin(tex1, pos, su.dims.xy).x;
-        let top = sample_bilin(tex2, pos, su.dims.xy).x;
-        let sub = y - w_luma;
+        let before_px = textureLoad(tex1, vec2<i32>(id.xy), 0);
+        let y_before = sp_encode_disp(max(dot(before_px.rgb, SP_LUMA), 0.0));
+        let bt = sample_bilin(tex2, pos, su.dims.xy);
+        let top = bt.x;
+        let w_luma = bt.y;
+        let sub = y_before - w_luma;
         let e = sub / 0.08;
         let detail = sub / (1.0 + e * e) + (w_luma - top);
         let zone = clamp(top, 0.0, 1.0);

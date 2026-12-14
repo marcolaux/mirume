@@ -52,6 +52,9 @@ pub struct ListStats {
     pub packages_skipped: u64,
     pub unrepresentable: u64,
     pub unreadable_dirs: u64,
+    /// NFC-normalized relative paths of `.xmp` sidecar files observed during Pass A,
+    /// so callers only open sidecars that actually exist (no O(N) NAS probes).
+    pub xmp_rel_paths: Vec<String>,
 }
 
 /// Folder extensions that are bundles (an app's own document), never entered.
@@ -102,6 +105,13 @@ pub fn list_root_cancellable(
         Condvar::new(),
     ));
     let (tx, rx) = mpsc::sync_channel::<(Vec<ObservedFile>, ListStats)>(64);
+    let excluded_nfc: Arc<Vec<String>> = Arc::new(
+        options
+            .excluded
+            .iter()
+            .map(|p| p.to_string_lossy().nfc().collect::<String>())
+            .collect(),
+    );
     let threads = options.threads.max(1);
     let mut handles = Vec::with_capacity(threads);
     for _ in 0..threads {
@@ -109,17 +119,18 @@ pub fn list_root_cancellable(
         let fs = Arc::clone(&fs);
         let tx = tx.clone();
         let excluded = options.excluded.clone();
+        let excluded_nfc = Arc::clone(&excluded_nfc);
         let batch = options.batch.max(1);
         let root = root.to_path_buf();
         let worker_token = token.cloned();
         handles.push(std::thread::spawn(move || {
-            worker(&*fs, &root, &shared, &tx, &excluded, batch, worker_token.as_ref());
+            worker(&*fs, &root, &shared, &tx, &excluded, &excluded_nfc, batch, worker_token.as_ref());
         }));
     }
     drop(tx);
     let mut stats = ListStats::default();
     for (files, s) in rx {
-        add(&mut stats, &s);
+        add(&mut stats, s);
         if !files.is_empty() && !token.is_some_and(CancelToken::is_cancelled) {
             sink(files);
         }
@@ -136,7 +147,7 @@ pub fn list_root_cancellable(
     Ok((stats, cancelled))
 }
 
-fn add(a: &mut ListStats, b: &ListStats) {
+fn add(a: &mut ListStats, b: ListStats) {
     a.dirs += b.dirs;
     a.files_seen += b.files_seen;
     a.items += b.items;
@@ -147,14 +158,17 @@ fn add(a: &mut ListStats, b: &ListStats) {
     a.packages_skipped += b.packages_skipped;
     a.unrepresentable += b.unrepresentable;
     a.unreadable_dirs += b.unreadable_dirs;
+    a.xmp_rel_paths.extend(b.xmp_rel_paths);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker(
     fs: &dyn SourceFs,
     root: &Path,
     shared: &(Mutex<Queue>, Condvar),
     tx: &mpsc::SyncSender<(Vec<ObservedFile>, ListStats)>,
     excluded: &[PathBuf],
+    excluded_nfc: &[String],
     batch: usize,
     token: Option<&CancelToken>,
 ) {
@@ -215,14 +229,26 @@ fn worker(
                             let path = dir.join(&e.name);
                             if is_package(&name) {
                                 stats.packages_skipped += 1;
-                            } else if !excluded.contains(&path) {
-                                subdirs.push((path, child_rel));
+                            } else {
+                                let is_excl = excluded.contains(&path)
+                                    || (!excluded_nfc.is_empty() && {
+                                        let nfc_path: String = path.to_string_lossy().nfc().collect();
+                                        excluded_nfc.contains(&nfc_path)
+                                    });
+                                if !is_excl {
+                                    subdirs.push((path, child_rel));
+                                }
                             }
                         }
                         EntryKind::File => {
                             stats.files_seen += 1;
                             match MediaKind::from_name(&name) {
-                                Some(MediaKind::Sidecar) => stats.sidecars += 1,
+                                Some(MediaKind::Sidecar) => {
+                                    stats.sidecars += 1;
+                                    if name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xmp")) {
+                                        stats.xmp_rel_paths.push(child_rel);
+                                    }
+                                }
                                 Some(kind) => {
                                     stats.items += 1;
                                     out.push(ObservedFile { rel: child_rel, kind, size: e.size, modified: e.modified.map(epoch) });

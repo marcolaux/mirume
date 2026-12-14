@@ -9,26 +9,48 @@ use mirume_db::Library;
 use mirume_fsio::write::WriteGate;
 use mirume_media::ThumbnailStore;
 
-/// Default data folder for the Rust preview app, separate from the Swift app's
-/// `Mirume` folder so Swift-era libraries are never touched before M3.
+/// Default data folder: uses `Mirume` when running from the release-channel bundle
+/// (`wtf.laux.Mirume` / `Mirume.app`), and `Mirume Rust Preview` for preview/dev runs
+/// so development builds never touch production libraries unexpectedly.
 pub fn default_data_dir() -> Option<PathBuf> {
+    let is_release_bundle = is_release_channel_bundle();
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var_os("HOME")?;
-        Some(PathBuf::from(home).join("Library/Application Support/Mirume Rust Preview"))
+        let folder = if is_release_bundle { "Mirume" } else { "Mirume Rust Preview" };
+        Some(PathBuf::from(home).join("Library/Application Support").join(folder))
     }
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var_os("LOCALAPPDATA")?;
-        Some(PathBuf::from(base).join("Mirume Rust Preview"))
+        let folder = if is_release_bundle { "Mirume" } else { "Mirume Rust Preview" };
+        Some(PathBuf::from(base).join(folder))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let folder = if is_release_bundle { "mirume" } else { "mirume-rust-preview" };
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|s| !s.is_empty()) {
-            return Some(PathBuf::from(xdg).join("mirume-rust-preview"));
+            return Some(PathBuf::from(xdg).join(folder));
         }
         let home = std::env::var_os("HOME")?;
-        Some(PathBuf::from(home).join(".local/share/mirume-rust-preview"))
+        Some(PathBuf::from(home).join(".local/share").join(folder))
+    }
+}
+
+fn is_release_channel_bundle() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(contents) = exe.parent().and_then(|p| p.parent())
+            && let Ok(plist) = std::fs::read_to_string(contents.join("Info.plist"))
+        {
+            return plist.contains("<string>wtf.laux.Mirume</string>");
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        !cfg!(debug_assertions)
     }
 }
 

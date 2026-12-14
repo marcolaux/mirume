@@ -116,7 +116,7 @@ fn pq_eotf_scalar(c: f32) -> f32 {
     return nits / 203.0;
 }
 
-fn hlg_eotf_scalar(c: f32) -> f32 {
+fn hlg_inv_oetf_scalar(c: f32) -> f32 {
     let a = 0.17883277;
     let b = 0.28466892;
     let k = 0.55991073;
@@ -127,12 +127,22 @@ fn hlg_eotf_scalar(c: f32) -> f32 {
     return (exp((x - k) / a) + b) / 12.0;
 }
 
+fn hlg_eotf_rgb(rgb: vec3<f32>) -> vec3<f32> {
+    // ITU-R BT.2100 HLG inverse-OETF + OOTF (gamma = 1.2 for 1000-nit reference display),
+    // normalized so SDR diffuse white (203 nits) = 1.0 (EDR headroom up to ~4.93).
+    let e = vec3<f32>(hlg_inv_oetf_scalar(rgb.r), hlg_inv_oetf_scalar(rgb.g), hlg_inv_oetf_scalar(rgb.b));
+    let ys = max(dot(e, vec3<f32>(0.2627, 0.6780, 0.0593)), 1e-6);
+    let ootf_gain = pow(ys, 0.2); // gamma - 1 = 1.2 - 1.0 = 0.2
+    let peak_scale = 1000.0 / 203.0;
+    return e * (ootf_gain * peak_scale);
+}
+
 fn to_linear(rgb: vec3<f32>, transfer: u32) -> vec3<f32> {
     if transfer == 1u {
         return vec3<f32>(pq_eotf_scalar(rgb.r), pq_eotf_scalar(rgb.g), pq_eotf_scalar(rgb.b));
     }
     if transfer == 2u {
-        return vec3<f32>(hlg_eotf_scalar(rgb.r), hlg_eotf_scalar(rgb.g), hlg_eotf_scalar(rgb.b));
+        return hlg_eotf_rgb(rgb);
     }
     return vec3<f32>(srgb_eotf_scalar(rgb.r), srgb_eotf_scalar(rgb.g), srgb_eotf_scalar(rgb.b));
 }
@@ -179,18 +189,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var rgb_prime: vec3<f32>;
 
     if plane_layout == 2u {
-        rgb_prime = textureSample(tex_y, samp, sample_uv).rgb;
+        rgb_prime = textureSampleLevel(tex_y, samp, sample_uv, 0.0).rgb;
     } else {
-        let y_raw = textureSample(tex_y, samp, sample_uv).r;
+        let y_raw = textureSampleLevel(tex_y, samp, sample_uv, 0.0).r;
         var cb_raw: f32;
         var cr_raw: f32;
         if plane_layout == 0u {
-            let cbcr = textureSample(tex_u, samp, sample_uv).rg;
+            let cbcr = textureSampleLevel(tex_u, samp, sample_uv, 0.0).rg;
             cb_raw = cbcr.x;
             cr_raw = cbcr.y;
         } else {
-            cb_raw = textureSample(tex_u, samp, sample_uv).r;
-            cr_raw = textureSample(tex_v, samp, sample_uv).r;
+            cb_raw = textureSampleLevel(tex_u, samp, sample_uv, 0.0).r;
+            cr_raw = textureSampleLevel(tex_v, samp, sample_uv, 0.0).r;
         }
         let ycc = decode_ycbcr(vec3<f32>(y_raw, cb_raw, cr_raw), u.format.z, u.format.w);
         rgb_prime = ycbcr_to_rgb(ycc, u.format.y);
@@ -202,7 +212,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Half-texel inset maps [0, 1] exactly to LUT lattice centres [0, N-1].
         let n = f32(u.color.w);
         let coord = (clamp(rgb_prime, vec3<f32>(0.0), vec3<f32>(1.0)) * (n - 1.0) + 0.5) / n;
-        lin = textureSample(log_lut, samp, coord).rgb;
+        lin = textureSampleLevel(log_lut, samp, coord, 0.0).rgb;
     } else {
         lin = to_linear(rgb_prime, u.color.x);
         if u.color.y == 1u {

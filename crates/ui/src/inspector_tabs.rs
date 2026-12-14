@@ -18,7 +18,7 @@ use mirume_develop::look_match::LookMatchTake;
 use mirume_develop::params::bake_curve_lut;
 use mirume_develop::portrait::PortraitSliders;
 use mirume_develop::{
-    AdaptiveTone, BaseToneCurve, BlackAndWhite, BurnEdges, Clarity, ClarityMethod,
+    AdaptiveTone, BaseToneCurve, BlackAndWhite, BurnEdges, BwFilmStock, Clarity, ClarityMethod,
     ColorAdjustment, ColorBalanceZone, ColorBand, ColorEditor, ColorEditorRange, ColorFilter,
     CurvePoint, Dehaze, EditRecipe, Exposure, GrainKind, HighDynamicRange, Histogram, Keystone, LensCorrection,
     LevelsChannel, LogInterpretation, LutDomain, LutEntry, Moire, Monochrome, MonochromeStyle, NoiseReduction,
@@ -46,11 +46,11 @@ pub struct EditDelta {
 }
 
 impl EditDelta {
-    pub fn record(&mut self, out: PrecisionSliderOut, is_wb: bool) {
+    pub fn record(&mut self, out: PrecisionSliderOut, _is_wb: bool) {
         if out.changed {
             self.preview = true;
         }
-        if is_wb && out.dragging {
+        if out.dragging {
             self.wb_dragging = true;
         }
         if out.stopped {
@@ -353,20 +353,168 @@ const ALL_LUT_DOMAINS: [LutDomain; 9] = [
 ];
 
 fn monochrome_style_label(s: MonochromeStyle) -> &'static str {
-    match s {
-        MonochromeStyle::Neutral => "Neutral",
-        MonochromeStyle::Fine => "Fine",
-        MonochromeStyle::Classic => "Classic",
-        MonochromeStyle::Pushed => "Pushed",
-        MonochromeStyle::SoftPortrait => "Soft Portrait",
-        MonochromeStyle::Dramatic => "Dramatic",
-        MonochromeStyle::LowKey => "Low Key",
-        MonochromeStyle::HighKey => "High Key",
-        MonochromeStyle::RedFilter => "Red Filter",
-        MonochromeStyle::Selenium => "Selenium",
-        MonochromeStyle::Sepia => "Sepia",
-        MonochromeStyle::Cyanotype => "Cyanotype",
+    s.display_name()
+}
+
+fn color_filter_tooltip(f: ColorFilter) -> &'static str {
+    match f {
+        ColorFilter::Neutral => "Neutral monochrome luminance without optical colour filtration",
+        ColorFilter::Red => "Red filter (#25): darkens blue skies dramatically, cuts haze, brightens reds & skin",
+        ColorFilter::Orange => "Orange filter (#21): flattering warm portrait skin, rich cloud separation",
+        ColorFilter::Yellow => "Yellow filter (#8): classic natural sky & foliage contrast for street & landscapes",
+        ColorFilter::Green => "Green filter (#11): separates lush foliage & deepens skies while smoothing warm tones",
+        ColorFilter::Blue => "Blue filter (#47): atmospheric haze, deep reds & lips, vintage orthochromatic feel",
     }
+}
+
+fn bw_channel_gradient(tint: Color32, dark: bool) -> SliderGradient {
+    let mid = if dark { Color32::from_rgb(0x4e, 0x4e, 0x56) } else { Color32::from_rgb(0xb8, 0xb8, 0xc0) };
+    let lo = lerp_color(Color32::from_rgb(0x1e, 0x1e, 0x22), tint, 0.28);
+    let hi = lerp_color(Color32::from_rgb(0xf4, 0xf4, 0xf6), tint, 0.42);
+    SliderGradient::Stops([lo, mid, hi])
+}
+
+/// Renders one live-preview thumbnail card in a 3-column Develop browser (Monochrome Styles,
+/// B&W Film Stocks, or 3D LUT Library). Returns `(card_rect, click_response, pin_clicked)`.
+#[allow(clippy::too_many_arguments)]
+fn show_preview_thumb_card(
+    ui: &mut Ui,
+    p: &Palette,
+    width: f32,
+    aspect: f32,
+    label: &str,
+    tooltip: Option<&str>,
+    tex_id: Option<egui::TextureId>,
+    active: bool,
+    pin_state: Option<bool>,
+    is_none_tile: bool,
+) -> (Rect, Response, bool) {
+    let thumb_h = (width / aspect.clamp(0.75, 2.0)).clamp(38.0, 68.0);
+    let label_h = 15.0;
+    let total_h = thumb_h + label_h + 2.0;
+    let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::click());
+    let thumb_rect = Rect::from_min_size(card_rect.min, Vec2::new(width, thumb_h));
+    let label_rect = Rect::from_min_size(
+        Pos2::new(card_rect.left(), thumb_rect.bottom() + 2.0),
+        Vec2::new(width, label_h),
+    );
+
+    let mut pin_clicked = false;
+    let mut pin_hovered = false;
+    if let Some(pinned) = pin_state {
+        let pin_rect = Rect::from_min_size(
+            Pos2::new(thumb_rect.right() - 18.0, thumb_rect.top() + 2.0),
+            Vec2::splat(16.0),
+        );
+        let pin_resp = ui.interact(pin_rect, ui.make_persistent_id(("lut-pin", label, card_rect.min.x as i32, card_rect.min.y as i32)), Sense::click());
+        pin_hovered = pin_resp.hovered();
+        if pin_resp.clicked() {
+            pin_clicked = true;
+        }
+        if ui.is_rect_visible(thumb_rect) {
+            let show_pin = pinned || resp.hovered() || pin_hovered;
+            if show_pin {
+                let bg = Color32::from_black_alpha(if pinned { 145 } else { 110 });
+                ui.painter().circle_filled(pin_rect.center(), 7.5, bg);
+                let icon_col = if pinned { Color32::from_rgb(0xff, 0xc8, 0x3d) } else { Color32::from_white_alpha(220) };
+                icons::paint(
+                    ui.painter(),
+                    pin_rect.shrink(3.2),
+                    if pinned { Icon::StarFilled } else { Icon::StarOutline },
+                    icon_col,
+                );
+            }
+        }
+    }
+
+    if ui.is_rect_visible(card_rect) {
+        let painter = ui.painter();
+        let radius = CornerRadius::same(5);
+        let bg = if is_none_tile {
+            p.surface_elevated
+        } else if p.dark {
+            Color32::from_rgb(0x1f, 0x1f, 0x24)
+        } else {
+            Color32::from_rgb(0xe4, 0xe4, 0xe8)
+        };
+        painter.rect_filled(thumb_rect, radius, bg);
+
+        if let Some(tid) = tex_id {
+            painter.image(
+                tid,
+                thumb_rect.shrink(1.0),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else if is_none_tile {
+            icons::paint(painter, Rect::from_center_size(thumb_rect.center(), Vec2::splat(16.0)), Icon::Close, p.tertiary);
+        } else {
+            // Subtle shimmer placeholder while lazy worker decodes the single shared proxy.
+            let shimmer = if p.dark { Color32::from_white_alpha(14) } else { Color32::from_black_alpha(12) };
+            painter.rect_filled(thumb_rect.shrink(1.0), radius, shimmer);
+        }
+
+        // Re-paint pin overlay above image if visible.
+        if let Some(pinned) = pin_state
+            && (pinned || resp.hovered() || pin_hovered)
+        {
+            let pin_rect = Rect::from_min_size(
+                Pos2::new(thumb_rect.right() - 18.0, thumb_rect.top() + 2.0),
+                Vec2::splat(16.0),
+            );
+            let bg_pin = Color32::from_black_alpha(if pinned { 155 } else { 115 });
+            painter.circle_filled(pin_rect.center(), 7.5, bg_pin);
+            let icon_col = if pinned { Color32::from_rgb(0xff, 0xc8, 0x3d) } else { Color32::from_white_alpha(230) };
+            icons::paint(
+                painter,
+                pin_rect.shrink(3.2),
+                if pinned { Icon::StarFilled } else { Icon::StarOutline },
+                icon_col,
+            );
+        }
+
+        let stroke = if active {
+            Stroke::new(2.0, p.accent)
+        } else if resp.hovered() {
+            Stroke::new(1.2, p.accent.gamma_multiply(0.65))
+        } else {
+            Stroke::new(1.0, p.hairline)
+        };
+        painter.rect_stroke(thumb_rect, radius, stroke, StrokeKind::Inside);
+
+        let fg = if active { p.accent } else if resp.hovered() { p.text } else { p.secondary };
+        let mut job = LayoutJob::single_section(
+            label.to_owned(),
+            TextFormat {
+                font_id: FontId::new(10.0, if active { semibold() } else { FontFamily::Proportional }),
+                color: fg,
+                ..Default::default()
+            },
+        );
+        job.wrap = TextWrapping {
+            max_width: width,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let galley = painter.layout_job(job);
+        painter.galley(
+            Pos2::new(
+                label_rect.center().x - galley.size().x * 0.5,
+                label_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
+
+    if resp.hovered() && !pin_hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if let Some(tip) = tooltip {
+        let _ = resp.clone().on_hover_text(tip);
+    }
+    (card_rect, resp, pin_clicked)
 }
 
 fn toning_preset_label(t: ToningPreset) -> &'static str {
@@ -501,7 +649,7 @@ pub(crate) fn show_advanced_tabs(
 ) {
     let is_layer = scoped_layer_name.is_some();
     if let Some(layer_name) = scoped_layer_name {
-        show_editing_layer_banner(ui, p, layer_name, st);
+        show_editing_layer_banner(ui, p, layer_name, st, out);
         ui.add_space(4.0);
     }
 
@@ -524,7 +672,7 @@ pub(crate) fn show_advanced_tabs(
             show_tab_tone(ui, p, st, f, recipe, is_layer, delta, out);
         }
         AdvancedEditTab::Color => {
-            show_tab_color(ui, p, st, recipe, is_layer, delta, out);
+            show_tab_color(ui, p, st, f, recipe, is_layer, delta, out);
         }
         AdvancedEditTab::Looks => {
             if is_layer {
@@ -534,7 +682,7 @@ pub(crate) fn show_advanced_tabs(
             }
         }
         AdvancedEditTab::Portrait => {
-            show_tab_portrait(ui, p, st, recipe, is_layer, delta, out);
+            show_tab_portrait(ui, p, st, f, recipe, is_layer, delta, out);
         }
         AdvancedEditTab::Detail => {
             show_tab_detail(ui, p, st, recipe, is_layer, delta);
@@ -542,7 +690,7 @@ pub(crate) fn show_advanced_tabs(
     }
 }
 
-fn show_editing_layer_banner(ui: &mut Ui, p: &Palette, layer_name: &str, st: &mut WindowUi) {
+fn show_editing_layer_banner(ui: &mut Ui, p: &Palette, layer_name: &str, st: &mut WindowUi, out: &mut Output) {
     egui::Frame::NONE
         .fill(p.accent.gamma_multiply(if p.dark { 0.18 } else { 0.11 }))
         .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.45)))
@@ -560,6 +708,9 @@ fn show_editing_layer_banner(ui: &mut Ui, p: &Palette, layer_name: &str, st: &mu
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if compact_pill(ui, p, None, "Master", false).clicked() {
                         st.active_layer_idx = None;
+                        st.brush_erase = false;
+                        st.overlay_tool = OverlayTool::None;
+                        out.actions.push(Action::SetOverlayTool(OverlayTool::None));
                     }
                 });
             });
@@ -817,6 +968,9 @@ fn show_tab_crop_optics(
         );
         if r.changed {
             recipe.geometry.get_or_insert_with(Default::default).angle = f64::from(angle);
+        }
+        if r.dragging {
+            st.straighten_dragging = true;
         }
         delta.record(r, false);
 
@@ -1517,6 +1671,7 @@ pub fn show_levels_editor(
             delta.commit = true;
         } else {
             delta.preview = true;
+            delta.wb_dragging = true;
         }
     }
 }
@@ -1713,18 +1868,49 @@ pub(crate) fn show_5ch_curve_editor(
     recipe: &mut EditRecipe,
     delta: &mut EditDelta,
 ) {
+    let mut all_curves = recipe.curves_all().unwrap_or_default();
+    let ch_is_mod = |pts: &[CurvePoint]| -> bool {
+        if pts.len() < 2 {
+            return false;
+        }
+        pts.len() != 2
+            || (pts[0].x - 0.0).abs() > 1e-4
+            || (pts[0].y - 0.0).abs() > 1e-4
+            || (pts[1].x - 1.0).abs() > 1e-4
+            || (pts[1].y - 1.0).abs() > 1e-4
+    };
+    let cur_ch_mod = match st.curve_channel {
+        CurveChannel::Rgb => ch_is_mod(&all_curves.rgb),
+        CurveChannel::Luma => ch_is_mod(&all_curves.luma),
+        CurveChannel::Red => ch_is_mod(&all_curves.red),
+        CurveChannel::Green => ch_is_mod(&all_curves.green),
+        CurveChannel::Blue => ch_is_mod(&all_curves.blue),
+    };
+    let mut reset_channel = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        for (ch, lbl) in [
-            (CurveChannel::Rgb, "RGB"),
-            (CurveChannel::Luma, "Luma"),
-            (CurveChannel::Red, "R"),
-            (CurveChannel::Green, "G"),
-            (CurveChannel::Blue, "B"),
+        for (ch, lbl, modified) in [
+            (CurveChannel::Rgb, "RGB", ch_is_mod(&all_curves.rgb)),
+            (CurveChannel::Luma, "Luma", ch_is_mod(&all_curves.luma)),
+            (CurveChannel::Red, "R", ch_is_mod(&all_curves.red)),
+            (CurveChannel::Green, "G", ch_is_mod(&all_curves.green)),
+            (CurveChannel::Blue, "B", ch_is_mod(&all_curves.blue)),
         ] {
-            if compact_pill(ui, p, None, lbl, st.curve_channel == ch).clicked() {
+            let resp = compact_pill(ui, p, None, lbl, st.curve_channel == ch);
+            if modified && ui.is_rect_visible(resp.rect) {
+                let dot_col = curve_channel_color(ch);
+                ui.painter().circle_filled(Pos2::new(resp.rect.right() - 4.0, resp.rect.top() + 4.0), 2.0, dot_col);
+            }
+            if resp.clicked() {
                 st.curve_channel = ch;
             }
+        }
+        if cur_ch_mod {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::chrome_icon_button(ui, p, Icon::Reset, false, "Reset active curve channel").clicked() {
+                    reset_channel = true;
+                }
+            });
         }
     });
     ui.add_space(4.0);
@@ -1734,8 +1920,8 @@ pub(crate) fn show_5ch_curve_editor(
     let plot = rect.shrink(8.0);
     let curve_id = ui.make_persistent_id(("inspector-5ch-curve-canvas", st.curve_channel as u8));
     let drag_key = curve_id.with("drag_idx");
+    let sel_key = curve_id.with("sel_idx");
 
-    let mut all_curves = recipe.curves_all().unwrap_or_default();
     let pts: &mut Vec<CurvePoint> = match st.curve_channel {
         CurveChannel::Rgb => &mut all_curves.rgb,
         CurveChannel::Luma => &mut all_curves.luma,
@@ -1743,7 +1929,7 @@ pub(crate) fn show_5ch_curve_editor(
         CurveChannel::Green => &mut all_curves.green,
         CurveChannel::Blue => &mut all_curves.blue,
     };
-    if pts.len() < 2 {
+    if pts.len() < 2 || reset_channel {
         *pts = ToneCurve::default().points;
     }
 
@@ -1761,8 +1947,23 @@ pub(crate) fn show_5ch_curve_editor(
     };
 
     let mut active_drag: Option<usize> = ui.ctx().data(|d| d.get_temp(drag_key));
-    let mut curve_modified = false;
-    let mut curve_committed = false;
+    let mut selected_pt: Option<usize> = ui.ctx().data(|d| d.get_temp(sel_key));
+    let mut curve_modified = reset_channel;
+    let mut curve_committed = reset_channel;
+
+    // Delete/Backspace removes the selected interior curve point when not typing in a text field.
+    if !ui.ctx().egui_wants_keyboard_input()
+        && let Some(idx) = selected_pt
+        && idx > 0
+        && idx + 1 < pts.len()
+        && ui.input(|i| i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete))
+    {
+        pts.remove(idx);
+        selected_pt = None;
+        ui.ctx().data_mut(|d| d.remove_temp::<usize>(sel_key));
+        curve_modified = true;
+        curve_committed = true;
+    }
 
     if resp.double_clicked()
         && let Some(pos) = resp.interact_pointer_pos()
@@ -1783,7 +1984,11 @@ pub(crate) fn show_5ch_curve_editor(
         curve_modified = true;
         curve_committed = true;
         active_drag = None;
-        ui.ctx().data_mut(|d| d.remove_temp::<usize>(drag_key));
+        selected_pt = None;
+        ui.ctx().data_mut(|d| {
+            d.remove_temp::<usize>(drag_key);
+            d.remove_temp::<usize>(sel_key);
+        });
     } else if resp.drag_started()
         && let Some(pos) = resp.interact_pointer_pos()
     {
@@ -1795,13 +2000,25 @@ pub(crate) fn show_5ch_curve_editor(
             .map(|(i, _)| i);
         if let Some(i) = hit {
             active_drag = Some(i);
-            ui.ctx().data_mut(|d| d.insert_temp(drag_key, i));
+            selected_pt = Some(i);
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(drag_key, i);
+                d.insert_temp(sel_key, i);
+            });
         } else if plot.expand(4.0).contains(pos) && pts.len() < 16 {
-            let np = from_screen(pos);
+            // Snap new point cleanly onto the existing spline before dragging (zero jump!).
+            let click_p = from_screen(pos);
+            let existing_lut = bake_curve_lut(pts);
+            let lut_idx = ((click_p.x * 255.0).round() as usize).clamp(0, 255);
+            let np = CurvePoint::new(click_p.x, f64::from(existing_lut[lut_idx].clamp(0.0, 1.0)));
             let insert_at = pts.partition_point(|pt| pt.x < np.x).clamp(1, pts.len() - 1);
             pts.insert(insert_at, np);
             active_drag = Some(insert_at);
-            ui.ctx().data_mut(|d| d.insert_temp(drag_key, insert_at));
+            selected_pt = Some(insert_at);
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(drag_key, insert_at);
+                d.insert_temp(sel_key, insert_at);
+            });
             curve_modified = true;
         }
     }
@@ -1811,7 +2028,17 @@ pub(crate) fn show_5ch_curve_editor(
         && idx < pts.len()
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        let np = from_screen(pos);
+        let alt = ui.input(|i| i.modifiers.alt);
+        let delta_px = resp.drag_delta();
+        let np = if alt {
+            let scale = 0.2;
+            CurvePoint {
+                x: (pts[idx].x + f64::from(delta_px.x / plot.width().max(1.0)) * scale).clamp(0.0, 1.0),
+                y: (pts[idx].y - f64::from(delta_px.y / plot.height().max(1.0)) * scale).clamp(0.0, 1.0),
+            }
+        } else {
+            from_screen(pos)
+        };
         let last = pts.len() - 1;
         if idx == 0 {
             let hi = (pts[1].x - 0.01).clamp(0.0, 0.99);
@@ -1844,14 +2071,19 @@ pub(crate) fn show_5ch_curve_editor(
         let bg = if p.dark { Color32::from_rgb(0x14, 0x14, 0x17) } else { Color32::from_rgb(0x1e, 0x1e, 0x22) };
         painter.rect_filled(rect, CornerRadius::same(6), bg);
 
-        // Sqrt-normalized backdrop histogram excluding extreme clipping bins 0 and 255
+        // Per-channel sqrt-normalized backdrop histogram excluding extreme clipping bins 0 and 255
         if let Some(hist) = f.histogram {
-            let interior_max = hist.luma[1..255].iter().copied().max().unwrap_or(0);
-            let fallback_max = hist.luma.iter().copied().max().unwrap_or(1).max(1);
+            let (bins, fill) = match st.curve_channel {
+                CurveChannel::Red => (&hist.r, Color32::from_rgba_unmultiplied(0xff, 0x5c, 0x52, 34)),
+                CurveChannel::Green => (&hist.g, Color32::from_rgba_unmultiplied(0x4c, 0xd9, 0x7b, 34)),
+                CurveChannel::Blue => (&hist.b, Color32::from_rgba_unmultiplied(0x52, 0xa2, 0xff, 34)),
+                CurveChannel::Rgb | CurveChannel::Luma => (&hist.luma, Color32::from_white_alpha(22)),
+            };
+            let interior_max = bins[1..255].iter().copied().max().unwrap_or(0);
+            let fallback_max = bins.iter().copied().max().unwrap_or(1).max(1);
             let peak = ((if interior_max > 0 { interior_max } else { fallback_max }) as f32).sqrt().max(1.0);
             let mut mesh = Mesh::default();
-            let fill = Color32::from_white_alpha(22);
-            for (i, &bin) in hist.luma.iter().enumerate() {
+            for (i, &bin) in bins.iter().enumerate() {
                 let x = plot.left() + (i as f32 / 255.0) * plot.width();
                 let y = plot.bottom() - ((bin as f32).sqrt() / peak).clamp(0.0, 1.0) * plot.height() * 0.85;
                 mesh.vertices.push(Vertex { pos: Pos2::new(x, y), uv: egui::epaint::WHITE_UV, color: fill });
@@ -1894,8 +2126,8 @@ pub(crate) fn show_5ch_curve_editor(
         // Control handles
         for (i, pt) in pts.iter().enumerate() {
             let sp = to_screen(*pt);
-            let is_active = active_drag == Some(i);
-            let r = if is_active { 4.8 } else { 3.6 };
+            let is_active = active_drag == Some(i) || selected_pt == Some(i);
+            let r = if active_drag == Some(i) { 4.8 } else if is_active { 4.2 } else { 3.6 };
             painter.circle_filled(sp, r, if is_active { p.accent } else { Color32::WHITE });
             painter.circle_stroke(sp, r, Stroke::new(1.0, Color32::from_black_alpha(160)));
         }
@@ -1925,6 +2157,7 @@ pub(crate) fn show_5ch_curve_editor(
             delta.commit = true;
         } else {
             delta.preview = true;
+            delta.wb_dragging = true;
         }
     }
 }
@@ -2909,20 +3142,26 @@ fn show_hue_range_wheel(
     (changed, committed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_tab_color(
     ui: &mut Ui,
     p: &Palette,
     st: &mut WindowUi,
+    f: &Frame<'_>,
     recipe: &mut EditRecipe,
     is_layer: bool,
     delta: &mut EditDelta,
     out: &mut Output,
 ) {
+    let is_video = f.selected_item.is_some_and(|it| it.kind == MediaKind::Video);
+
     // Monochrome sensor guard (matching Swift EditColorTools.swift:14-22):
     // Hide chromatic Color Balance / Color Editor / B&W filter mixer and show Monochrome + sensor notice!
     if st.extra.is_monochrome_sensor {
-        show_monochrome_section(ui, p, st, recipe, is_layer, delta);
-        ui.add_space(4.0);
+        if !is_video {
+            show_monochrome_section(ui, p, st, recipe, is_layer, delta, out);
+            ui.add_space(4.0);
+        }
         show_layer_global_only_notice(
             ui,
             p,
@@ -3064,6 +3303,7 @@ fn show_tab_color(
                 delta.commit = true;
             } else if changed {
                 delta.preview = true;
+                delta.wb_dragging = true;
             }
         }
     }) {
@@ -3288,6 +3528,7 @@ fn show_tab_color(
                             delta.commit = true;
                         } else if wc {
                             delta.preview = true;
+                            delta.wb_dragging = true;
                         }
                     }
 
@@ -3449,6 +3690,7 @@ fn show_tab_color(
                     delta.commit = true;
                 } else if wc {
                     delta.preview = true;
+                    delta.wb_dragging = true;
                 }
 
                 let mut sm = skin.range.smoothness as f32;
@@ -3519,7 +3761,7 @@ fn show_tab_color(
         delta.commit = true;
     }
 
-    // 3. Black & White (Global only: Enable, 6 Optical Color Filters, 6-Channel Mixer, Split Toning)
+    // 3. Black & White (Global only: Enable, 6 Optical Color Filters, Color Sensitivity | Split Tone sub-tabs)
     if !is_layer {
         let bw_mod = recipe.black_and_white.is_some_and(|b| !b.is_default());
         if widgets::collapsible_section_reset(ui, p, "adv-color-bw", "Black & White", false, bw_mod, |ui| {
@@ -3571,85 +3813,122 @@ fn show_tab_color(
                             fg,
                         );
                     }
+                    let _ = resp.on_hover_text(color_filter_tooltip(filter));
                 }
             });
 
-            // 6-Channel Sensitivity Mixer
-            for (id, lbl, field) in [
-                ("adv-bw-r", "Red", &mut bw.red),
-                ("adv-bw-y", "Yellow", &mut bw.yellow),
-                ("adv-bw-g", "Green", &mut bw.green),
-                ("adv-bw-c", "Cyan", &mut bw.cyan),
-                ("adv-bw-b", "Blue", &mut bw.blue),
-                ("adv-bw-m", "Magenta", &mut bw.magenta),
-            ] {
-                let mut v = *field as f32;
-                let r = widgets::precision_slider(ui, p, id, lbl, &mut v, -100.0..=100.0, 0.0, 0, "");
-                if r.changed {
-                    *field = f64::from(v);
-                    bw_changed = true;
+            // Segmented sub-tabs: Color Sensitivity | Split Tone
+            let subtab_id = ui.make_persistent_id("adv-bw-subtab");
+            let mut subtab: u8 = ui.ctx().data(|d| d.get_temp::<u8>(subtab_id)).unwrap_or(0);
+            let sens_mod = bw.red.abs() > 1e-4
+                || bw.yellow.abs() > 1e-4
+                || bw.green.abs() > 1e-4
+                || bw.cyan.abs() > 1e-4
+                || bw.blue.abs() > 1e-4
+                || bw.magenta.abs() > 1e-4;
+            let split_mod = bw.highlight_saturation > 1e-4 || bw.shadow_saturation > 1e-4;
+            compact_segmented_row_marked(
+                ui,
+                p,
+                "adv-bw-subtab-seg",
+                &mut subtab,
+                &[
+                    (0u8, "Color Sensitivity", "6-channel spectral sensitivity mixer", sens_mod),
+                    (1u8, "Split Toning", "Highlight & shadow split toning", split_mod),
+                ],
+            );
+            ui.ctx().data_mut(|d| d.insert_temp(subtab_id, subtab));
+
+            ui.add_enabled_ui(bw.enabled, |ui| {
+                if subtab == 0 {
+                    // 6-Channel Sensitivity Mixer with hue-tinted track gradients
+                    for (id, lbl, tint, field) in [
+                        ("adv-bw-r", "Red", Color32::from_rgb(0xe8, 0x45, 0x3c), &mut bw.red),
+                        ("adv-bw-y", "Yellow", Color32::from_rgb(0xe8, 0xc8, 0x38), &mut bw.yellow),
+                        ("adv-bw-g", "Green", Color32::from_rgb(0x3e, 0xb8, 0x5c), &mut bw.green),
+                        ("adv-bw-c", "Cyan", Color32::from_rgb(0x3a, 0xb8, 0xd4), &mut bw.cyan),
+                        ("adv-bw-b", "Blue", Color32::from_rgb(0x42, 0x7c, 0xf0), &mut bw.blue),
+                        ("adv-bw-m", "Magenta", Color32::from_rgb(0xd4, 0x4e, 0xb8), &mut bw.magenta),
+                    ] {
+                        let mut v = *field as f32;
+                        let r = widgets::edit_slider_v2(
+                            ui,
+                            p,
+                            id,
+                            lbl,
+                            &mut v,
+                            -100.0..=100.0,
+                            0.0,
+                            0,
+                            "",
+                            bw_channel_gradient(tint, p.dark),
+                            SliderScale::Linear,
+                        );
+                        if r.changed {
+                            *field = f64::from(v);
+                            bw_changed = true;
+                        }
+                        delta.record(r, false);
+                    }
+                } else {
+                    // Split Toning (Highlight Hue/Sat, Shadow Hue/Sat)
+                    let mut hh = bw.highlight_hue as f32;
+                    let r = widgets::edit_slider_v2(
+                        ui,
+                        p,
+                        "adv-bw-hh",
+                        "Highlight Hue",
+                        &mut hh,
+                        0.0..=360.0,
+                        50.0,
+                        0,
+                        "°",
+                        SliderGradient::Hue,
+                        SliderScale::Linear,
+                    );
+                    if r.changed {
+                        bw.highlight_hue = f64::from(hh);
+                        bw_changed = true;
+                    }
+                    delta.record(r, false);
+
+                    let mut hs = bw.highlight_saturation as f32;
+                    let r = widgets::precision_slider(ui, p, "adv-bw-hs", "Highlight Sat", &mut hs, 0.0..=100.0, 0.0, 0, "");
+                    if r.changed {
+                        bw.highlight_saturation = f64::from(hs);
+                        bw_changed = true;
+                    }
+                    delta.record(r, false);
+
+                    let mut sh = bw.shadow_hue as f32;
+                    let r = widgets::edit_slider_v2(
+                        ui,
+                        p,
+                        "adv-bw-sh",
+                        "Shadow Hue",
+                        &mut sh,
+                        0.0..=360.0,
+                        230.0,
+                        0,
+                        "°",
+                        SliderGradient::Hue,
+                        SliderScale::Linear,
+                    );
+                    if r.changed {
+                        bw.shadow_hue = f64::from(sh);
+                        bw_changed = true;
+                    }
+                    delta.record(r, false);
+
+                    let mut ss = bw.shadow_saturation as f32;
+                    let r = widgets::precision_slider(ui, p, "adv-bw-ss", "Shadow Sat", &mut ss, 0.0..=100.0, 0.0, 0, "");
+                    if r.changed {
+                        bw.shadow_saturation = f64::from(ss);
+                        bw_changed = true;
+                    }
+                    delta.record(r, false);
                 }
-                delta.record(r, false);
-            }
-
-            // Split Toning (Highlight Hue/Sat, Shadow Hue/Sat, Balance)
-            ui.add_space(2.0);
-            ui.label(RichText::new("Split Toning").font(FontId::new(11.0, semibold())).color(p.secondary));
-            let mut hh = bw.highlight_hue as f32;
-            let r = widgets::edit_slider_v2(
-                ui,
-                p,
-                "adv-bw-hh",
-                "Highlight Hue",
-                &mut hh,
-                0.0..=360.0,
-                50.0,
-                0,
-                "°",
-                SliderGradient::Hue,
-                SliderScale::Linear,
-            );
-            if r.changed {
-                bw.highlight_hue = f64::from(hh);
-                bw_changed = true;
-            }
-            delta.record(r, false);
-
-            let mut hs = bw.highlight_saturation as f32;
-            let r = widgets::precision_slider(ui, p, "adv-bw-hs", "Highlight Sat", &mut hs, 0.0..=100.0, 0.0, 0, "");
-            if r.changed {
-                bw.highlight_saturation = f64::from(hs);
-                bw_changed = true;
-            }
-            delta.record(r, false);
-
-            let mut sh = bw.shadow_hue as f32;
-            let r = widgets::edit_slider_v2(
-                ui,
-                p,
-                "adv-bw-sh",
-                "Shadow Hue",
-                &mut sh,
-                0.0..=360.0,
-                230.0,
-                0,
-                "°",
-                SliderGradient::Hue,
-                SliderScale::Linear,
-            );
-            if r.changed {
-                bw.shadow_hue = f64::from(sh);
-                bw_changed = true;
-            }
-            delta.record(r, false);
-
-            let mut ss = bw.shadow_saturation as f32;
-            let r = widgets::precision_slider(ui, p, "adv-bw-ss", "Shadow Sat", &mut ss, 0.0..=100.0, 0.0, 0, "");
-            if r.changed {
-                bw.shadow_saturation = f64::from(ss);
-                bw_changed = true;
-            }
-            delta.record(r, false);
+            });
 
             if bw_changed {
                 recipe.black_and_white = if bw.is_default() { None } else { Some(bw) };
@@ -3660,18 +3939,20 @@ fn show_tab_color(
         }
     }
 
-    // 4. Monochrome (Styles, 5-Band Structure, Darkroom Toning Swatches, RAW-aware hints)
-    show_monochrome_section(ui, p, st, recipe, is_layer, delta);
+    // 4. Monochrome (Still photos only: Lazy Live-Preview Styles, 5-Band Structure, Darkroom Toning)
+    if !is_video {
+        show_monochrome_section(ui, p, st, recipe, is_layer, delta, out);
+    }
 }
 
 fn paint_toning_swatch(painter: &egui::Painter, rect: Rect, toning: Toning, selected: bool, p: &Palette) {
-    let steps = 12usize;
+    let steps = 16usize;
     let mut mesh = Mesh::default();
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
         let x = rect.left() + t * rect.width();
-        let silver_c = oklch_to_srgb(0.28, (toning.silver_strength as f32 / 100.0) * 0.14, toning.silver_hue as f32);
-        let paper_c = oklch_to_srgb(0.88, (toning.paper_strength as f32 / 100.0) * 0.12, toning.paper_hue as f32);
+        let silver_c = oklch_to_srgb(0.24, (toning.silver_strength as f32 / 100.0) * 0.14, toning.silver_hue as f32);
+        let paper_c = oklch_to_srgb(0.90, (toning.paper_strength as f32 / 100.0) * 0.11, toning.paper_hue as f32);
         let bias = ((toning.balance as f32) / 200.0).clamp(-0.35, 0.35);
         let mix_t = (t - bias).clamp(0.0, 1.0);
         let col = lerp_color(silver_c, paper_c, mix_t);
@@ -3684,11 +3965,115 @@ fn paint_toning_swatch(painter: &egui::Painter, rect: Rect, toning: Toning, sele
     }
     painter.add(Shape::mesh(mesh));
     let stroke = if selected {
-        Stroke::new(1.8, p.accent)
+        Stroke::new(2.0, p.accent)
     } else {
         Stroke::new(1.0, p.pill_stroke)
     };
-    painter.rect_stroke(rect, CornerRadius::same(3), stroke, StrokeKind::Inside);
+    painter.rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
+}
+
+fn show_darkroom_toning_swatches(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &WindowUi,
+    recipe: &mut EditRecipe,
+    delta: &mut EditDelta,
+    out: &mut Output,
+) {
+    // Strictly lazy: only request toning swatch textures while this swatch grid is actually rendered.
+    out.preview_demand.toning_swatches = true;
+
+    let cur_toning = recipe.monochrome.map_or_else(Toning::default, |m| m.toning);
+    let avail_w = ui.available_width().max(140.0);
+    let sw_gap = 5.0;
+    let sw_w = ((avail_w - sw_gap * 3.0) / 4.0).max(28.0);
+    for row_presets in ToningPreset::ALL.chunks(4) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = sw_gap;
+            for &preset in row_presets {
+                let p_toning = preset.toning();
+                let active = cur_toning == p_toning;
+                let (sw_rect, sw_resp) = ui.allocate_exact_size(Vec2::new(sw_w, 20.0), Sense::click());
+                if sw_resp.clicked() {
+                    recipe.monochrome.get_or_insert_with(Monochrome::default).toning = p_toning;
+                    delta.commit = true;
+                }
+                if sw_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    let mut preview = recipe.clone();
+                    preview.monochrome.get_or_insert_with(Monochrome::default).toning = p_toning;
+                    out.actions.push(Action::HoverPreviewRecipe(Some(preview)));
+                }
+                if ui.is_rect_visible(sw_rect) {
+                    if let Some(&tid) = st.extra.toning_swatch_textures.get(&preset) {
+                        ui.painter().image(
+                            tid,
+                            sw_rect.shrink(1.0),
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        let stroke = if active {
+                            Stroke::new(2.0, p.accent)
+                        } else if sw_resp.hovered() {
+                            Stroke::new(1.2, p.accent.gamma_multiply(0.65))
+                        } else {
+                            Stroke::new(1.0, p.pill_stroke)
+                        };
+                        ui.painter().rect_stroke(sw_rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
+                    } else {
+                        paint_toning_swatch(ui.painter(), sw_rect, p_toning, active, p);
+                    }
+                }
+                let _ = sw_resp.on_hover_text(toning_preset_label(preset));
+            }
+        });
+    }
+}
+
+fn show_monochrome_styles_grid(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &WindowUi,
+    recipe: &mut EditRecipe,
+    delta: &mut EditDelta,
+    out: &mut Output,
+    cols: usize,
+) {
+    // Strictly lazy: demand B&W style previews ONLY while this grid is open & rendered.
+    out.preview_demand.bw_styles = true;
+    let aspect = if st.extra.lazy_preview_aspect > 0.2 { st.extra.lazy_preview_aspect } else { 1.5 };
+    let gap = 6.0;
+    let avail_w = ui.available_width().max(150.0);
+    let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(46.0);
+
+    for row in MonochromeStyle::ALL.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &style in row {
+                let active = style.matches_recipe(recipe, st.extra.is_monochrome_sensor);
+                let tex = st.extra.bw_style_previews.get(&style).copied();
+                let (_rect, resp, _) = show_preview_thumb_card(
+                    ui,
+                    p,
+                    card_w,
+                    aspect,
+                    monochrome_style_label(style),
+                    Some(style.description()),
+                    tex,
+                    active,
+                    None,
+                    false,
+                );
+                if resp.clicked() {
+                    *recipe = style.applied_clean(recipe, st.extra.is_monochrome_sensor);
+                    delta.commit = true;
+                } else if resp.hovered() {
+                    let preview = style.applied_clean(recipe, st.extra.is_monochrome_sensor);
+                    out.actions.push(Action::HoverPreviewRecipe(Some(preview)));
+                }
+            }
+        });
+    }
 }
 
 fn show_monochrome_section(
@@ -3698,11 +4083,12 @@ fn show_monochrome_section(
     recipe: &mut EditRecipe,
     is_layer: bool,
     delta: &mut EditDelta,
+    out: &mut Output,
 ) {
     let mono_mod = recipe.monochrome.is_some_and(|m| !m.is_identity());
     let default_open = st.extra.is_monochrome_sensor || mono_mod;
     if widgets::collapsible_section_reset(ui, p, "adv-color-monochrome", "Monochrome", default_open, mono_mod, |ui| {
-        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.spacing_mut().item_spacing.y = 6.0;
 
         let raw_hint = if st.extra.is_monochrome_sensor {
             "Direct monochrome sensor luminance · Pure 5-band structure & darkroom toning"
@@ -3713,149 +4099,172 @@ fn show_monochrome_section(
         };
         ui.label(RichText::new(raw_hint).size(10.0).color(p.tertiary));
 
+        // 4a. Monochrome Styles (3-column lazy live-preview grid, global only)
         if !is_layer {
-            ui.label(RichText::new("Monochrome Styles").size(10.5).color(p.secondary));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for style in MonochromeStyle::ALL {
-                    if compact_pill(ui, p, None, monochrome_style_label(style), false).clicked() {
-                        *recipe = style.applied(recipe, st.extra.is_monochrome_sensor);
-                        delta.commit = true;
+            let any_style_active = MonochromeStyle::ALL
+                .iter()
+                .any(|s| *s != MonochromeStyle::Neutral && s.matches_recipe(recipe, st.extra.is_monochrome_sensor));
+            if widgets::collapsible_section_reset(
+                ui,
+                p,
+                "adv-mono-styles",
+                "Monochrome Styles",
+                true,
+                any_style_active,
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    show_monochrome_styles_grid(ui, p, st, recipe, delta, out, 3);
+                },
+            ) {
+                *recipe = MonochromeStyle::Neutral.applied_clean(recipe, st.extra.is_monochrome_sensor);
+                delta.commit = true;
+            }
+        }
+
+        // 4b. 5-Band Tonal Structure (separate collapsible with independent Reset, layer-capable)
+        let struct_mod = recipe.monochrome.is_some_and(|m| m.has_structure());
+        if widgets::collapsible_section_reset(
+            ui,
+            p,
+            "adv-mono-structure",
+            "5-Band Tonal Structure",
+            true,
+            struct_mod,
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                {
+                    let mono = recipe.monochrome.get_or_insert_with(Monochrome::default);
+                    for (id, lbl, field) in [
+                        ("adv-m-str", "Structure", &mut mono.structure),
+                        ("adv-m-sh", "Shadows", &mut mono.structure_shadows),
+                        ("adv-m-mid", "Midtones", &mut mono.structure_midtones),
+                        ("adv-m-hi", "Highlights", &mut mono.structure_highlights),
+                        ("adv-m-fine", "Fine Structure", &mut mono.fine_structure),
+                    ] {
+                        let mut v = *field as f32;
+                        let r = widgets::precision_slider(ui, p, id, lbl, &mut v, -100.0..=100.0, 0.0, 0, "");
+                        if r.changed {
+                            *field = f64::from(v);
+                        }
+                        delta.record(r, false);
                     }
                 }
-            });
-        }
+                if !is_layer {
+                    let mut con = recipe.exposure.map_or(0.0, |e| e.contrast) as f32;
+                    let r_con = widgets::precision_slider(ui, p, "adv-m-con", "Contrast", &mut con, -100.0..=100.0, 0.0, 0, "");
+                    if r_con.changed {
+                        recipe.exposure.get_or_insert_with(Exposure::default).contrast = f64::from(con);
+                    }
+                    delta.record(r_con, false);
 
-        // 5-Band Tonal Structure (layer-capable)
-        ui.label(RichText::new("5-Band Tonal Structure").size(10.5).color(p.secondary));
-        {
-            let mono = recipe.monochrome.get_or_insert_with(Monochrome::default);
-            for (id, lbl, field) in [
-                ("adv-m-str", "Structure", &mut mono.structure),
-                ("adv-m-sh", "Shadows", &mut mono.structure_shadows),
-                ("adv-m-mid", "Midtones", &mut mono.structure_midtones),
-                ("adv-m-hi", "Highlights", &mut mono.structure_highlights),
-                ("adv-m-fine", "Fine Structure", &mut mono.fine_structure),
-            ] {
-                let mut v = *field as f32;
-                let r = widgets::precision_slider(ui, p, id, lbl, &mut v, -100.0..=100.0, 0.0, 0, "");
-                if r.changed {
-                    *field = f64::from(v);
+                    let mut gr = recipe.grain.map_or(0.0, |g| g.amount) as f32;
+                    let r_gr = widgets::precision_slider(ui, p, "adv-m-grain", "Film Grain", &mut gr, 0.0..=100.0, 0.0, 0, "");
+                    if r_gr.changed {
+                        let mut gf = recipe.grain_full().unwrap_or_default();
+                        gf.amount = f64::from(gr);
+                        recipe.set_grain_full(Some(gf));
+                    }
+                    delta.record(r_gr, false);
                 }
-                delta.record(r, false);
+            },
+        ) {
+            if let Some(m) = recipe.monochrome.as_mut() {
+                m.reset_structure();
             }
+            delta.commit = true;
         }
 
+        // 4c. Darkroom Toning (separate collapsible with independent Reset, kernel-rendered swatches)
         if !is_layer {
-            // Quick Contrast & Grain companions for Monochrome workflow
-            let mut con = recipe.exposure.map_or(0.0, |e| e.contrast) as f32;
-            let r_con = widgets::precision_slider(ui, p, "adv-m-con", "Contrast", &mut con, -100.0..=100.0, 0.0, 0, "");
-            if r_con.changed {
-                recipe.exposure.get_or_insert_with(Exposure::default).contrast = f64::from(con);
-            }
-            delta.record(r_con, false);
-
-            let mut gr = recipe.grain.map_or(0.0, |g| g.amount) as f32;
-            let r_gr = widgets::precision_slider(ui, p, "adv-m-grain", "Film Grain", &mut gr, 0.0..=100.0, 0.0, 0, "");
-            if r_gr.changed {
-                let mut gf = recipe.grain_full().unwrap_or_default();
-                gf.amount = f64::from(gr);
-                recipe.set_grain_full(Some(gf));
-            }
-            delta.record(r_gr, false);
-
-            // 8 Darkroom Toning Swatches + Silver / Paper Sliders
-            ui.add_space(2.0);
-            ui.label(RichText::new("Darkroom Toning").size(10.5).color(p.secondary));
             let cur_toning = recipe.monochrome.map_or_else(Toning::default, |m| m.toning);
-            let avail_w = ui.available_width().max(140.0);
-            let sw_gap = 5.0;
-            let sw_w = ((avail_w - sw_gap * 3.0) / 4.0).max(28.0);
-            for row_presets in ToningPreset::ALL.chunks(4) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = sw_gap;
-                    for &preset in row_presets {
-                        let p_toning = preset.toning();
-                        let active = cur_toning == p_toning;
-                        let (sw_rect, sw_resp) = ui.allocate_exact_size(Vec2::new(sw_w, 18.0), Sense::click());
-                        if sw_resp.clicked() {
-                            recipe.monochrome.get_or_insert_with(Monochrome::default).toning = p_toning;
-                            delta.commit = true;
-                        }
-                        if ui.is_rect_visible(sw_rect) {
-                            paint_toning_swatch(ui.painter(), sw_rect, p_toning, active, p);
-                            ui.painter().text(
-                                sw_rect.center(),
-                                Align2::CENTER_CENTER,
-                                toning_preset_label(preset),
-                                FontId::new(9.0, if active { semibold() } else { FontFamily::Proportional }),
-                                Color32::WHITE,
-                            );
-                        }
-                        let _ = sw_resp.on_hover_text(toning_preset_label(preset));
+            let toning_mod = !cur_toning.is_identity();
+            let active_preset_name = ToningPreset::ALL
+                .iter()
+                .copied()
+                .find(|pr| pr.toning() == cur_toning)
+                .map(toning_preset_label);
+            let toning_title = match active_preset_name {
+                Some(name) if toning_mod => format!("Darkroom Toning · {name}"),
+                _ if toning_mod => "Darkroom Toning · Custom".to_owned(),
+                _ => "Darkroom Toning".to_owned(),
+            };
+            if widgets::collapsible_section_reset(
+                ui,
+                p,
+                "adv-mono-toning",
+                &toning_title,
+                toning_mod,
+                toning_mod,
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    show_darkroom_toning_swatches(ui, p, st, recipe, delta, out);
+
+                    let mono = recipe.monochrome.get_or_insert_with(Monochrome::default);
+                    let mut sh = mono.toning.silver_hue as f32;
+                    let r = widgets::edit_slider_v2(
+                        ui,
+                        p,
+                        "adv-tone-sh",
+                        "Silver Hue",
+                        &mut sh,
+                        0.0..=360.0,
+                        60.0,
+                        0,
+                        "°",
+                        SliderGradient::Hue,
+                        SliderScale::Linear,
+                    );
+                    if r.changed {
+                        mono.toning.silver_hue = f64::from(sh);
                     }
-                });
-            }
+                    delta.record(r, false);
 
-            let mono = recipe.monochrome.get_or_insert_with(Monochrome::default);
-            let mut sh = mono.toning.silver_hue as f32;
-            let r = widgets::edit_slider_v2(
-                ui,
-                p,
-                "adv-tone-sh",
-                "Silver Hue",
-                &mut sh,
-                0.0..=360.0,
-                60.0,
-                0,
-                "°",
-                SliderGradient::Hue,
-                SliderScale::Linear,
-            );
-            if r.changed {
-                mono.toning.silver_hue = f64::from(sh);
-            }
-            delta.record(r, false);
+                    let mut ss = mono.toning.silver_strength as f32;
+                    let r = widgets::precision_slider(ui, p, "adv-tone-ss", "Silver Strength", &mut ss, 0.0..=100.0, 0.0, 0, "");
+                    if r.changed {
+                        mono.toning.silver_strength = f64::from(ss);
+                    }
+                    delta.record(r, false);
 
-            let mut ss = mono.toning.silver_strength as f32;
-            let r = widgets::precision_slider(ui, p, "adv-tone-ss", "Silver Strength", &mut ss, 0.0..=100.0, 0.0, 0, "");
-            if r.changed {
-                mono.toning.silver_strength = f64::from(ss);
-            }
-            delta.record(r, false);
+                    let mut ph = mono.toning.paper_hue as f32;
+                    let r = widgets::edit_slider_v2(
+                        ui,
+                        p,
+                        "adv-tone-ph",
+                        "Paper Hue",
+                        &mut ph,
+                        0.0..=360.0,
+                        85.0,
+                        0,
+                        "°",
+                        SliderGradient::Hue,
+                        SliderScale::Linear,
+                    );
+                    if r.changed {
+                        mono.toning.paper_hue = f64::from(ph);
+                    }
+                    delta.record(r, false);
 
-            let mut ph = mono.toning.paper_hue as f32;
-            let r = widgets::edit_slider_v2(
-                ui,
-                p,
-                "adv-tone-ph",
-                "Paper Hue",
-                &mut ph,
-                0.0..=360.0,
-                85.0,
-                0,
-                "°",
-                SliderGradient::Hue,
-                SliderScale::Linear,
-            );
-            if r.changed {
-                mono.toning.paper_hue = f64::from(ph);
-            }
-            delta.record(r, false);
+                    let mut ps = mono.toning.paper_strength as f32;
+                    let r = widgets::precision_slider(ui, p, "adv-tone-ps", "Paper Strength", &mut ps, 0.0..=100.0, 0.0, 0, "");
+                    if r.changed {
+                        mono.toning.paper_strength = f64::from(ps);
+                    }
+                    delta.record(r, false);
 
-            let mut ps = mono.toning.paper_strength as f32;
-            let r = widgets::precision_slider(ui, p, "adv-tone-ps", "Paper Strength", &mut ps, 0.0..=100.0, 0.0, 0, "");
-            if r.changed {
-                mono.toning.paper_strength = f64::from(ps);
+                    let mut bal = mono.toning.balance as f32;
+                    let r = widgets::precision_slider(ui, p, "adv-tone-bal", "Balance", &mut bal, -100.0..=100.0, 0.0, 0, "");
+                    if r.changed {
+                        mono.toning.balance = f64::from(bal);
+                    }
+                    delta.record(r, false);
+                },
+            ) {
+                if let Some(m) = recipe.monochrome.as_mut() {
+                    m.toning = Toning::default();
+                }
+                delta.commit = true;
             }
-            delta.record(r, false);
-
-            let mut bal = mono.toning.balance as f32;
-            let r = widgets::precision_slider(ui, p, "adv-tone-bal", "Balance", &mut bal, -100.0..=100.0, 0.0, 0, "");
-            if r.changed {
-                mono.toning.balance = f64::from(bal);
-            }
-            delta.record(r, false);
         }
 
         if recipe.monochrome.is_some_and(|m| m.is_identity()) {
@@ -3985,19 +4394,19 @@ fn show_tab_looks(
     delta: &mut EditDelta,
     out: &mut Output,
 ) {
-    // 1. 4-Slot .cube LUT Stack + Film Stock Browser (Search, Categories, Pinning & Stock Notes)
+    // 1. 4-Slot .cube LUT Stack + Lazy Live-Preview Film Stock & B&W Browser
+    let is_video = f.selected_item.is_some_and(|it| it.kind == MediaKind::Video);
     let luts_mod = recipe.luts.as_ref().is_some_and(|v| !v.is_empty());
     if widgets::collapsible_section_reset(ui, p, "adv-looks-luts", "3D LUT Stack & Film Stocks", true, luts_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         let existing_count = recipe.luts.as_ref().map_or(0, Vec::len);
-        let visible_slots = (existing_count + 1).min(LutEntry::MAX_STACK);
-
         let target_slot_id = ui.make_persistent_id("adv-looks-active-slot");
+        let max_slot = existing_count.min(LutEntry::MAX_STACK.saturating_sub(1));
         let mut active_slot: usize = ui
             .ctx()
             .data(|d| d.get_temp::<usize>(target_slot_id))
             .unwrap_or(0)
-            .min(visible_slots.saturating_sub(1));
+            .min(max_slot);
 
         // Collect & sort merged catalog (bundled spektrafilm + user LUTs, pinned first)
         let mut catalog: Vec<(FilmLutUi, bool, bool)> = Vec::with_capacity(
@@ -4015,15 +4424,18 @@ fn show_tab_looks(
         }
         catalog.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.name.cmp(&b.0.name)));
 
-        for slot_idx in 0..visible_slots {
-            let entry_opt = recipe.luts.as_ref().and_then(|v| v.get(slot_idx)).cloned();
+        // Compact active LUT stack (no empty slot card bloat when stack is empty)
+        for slot_idx in 0..existing_count {
+            let Some(e) = recipe.luts.as_ref().and_then(|v| v.get(slot_idx)).cloned() else {
+                continue;
+            };
             let is_target_slot = slot_idx == active_slot;
             egui::Frame::NONE
                 .fill(p.surface_elevated)
                 .stroke(Stroke::new(
                     1.0,
-                    if is_target_slot && visible_slots > 1 {
-                        p.accent.gamma_multiply(0.45)
+                    if is_target_slot && existing_count > 1 {
+                        p.accent.gamma_multiply(0.55)
                     } else {
                         p.hairline
                     },
@@ -4033,23 +4445,22 @@ fn show_tab_looks(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.horizontal(|ui| {
-                        let slot_title = entry_opt
-                            .as_ref()
-                            .filter(|e| !e.name.is_empty())
-                            .map_or_else(|| format!("Slot {} — Empty", slot_idx + 1), |e| e.name.clone());
-                        if let Some(ref e) = entry_opt {
-                            let mut en = e.is_enabled;
-                            if ui.checkbox(&mut en, "").changed()
-                                && let Some(list) = recipe.luts.as_mut()
-                                && let Some(item) = list.get_mut(slot_idx)
-                            {
-                                item.is_enabled = en;
-                                delta.commit = true;
-                            }
+                        let mut en = e.is_enabled;
+                        if ui.checkbox(&mut en, "").changed()
+                            && let Some(list) = recipe.luts.as_mut()
+                            && let Some(item) = list.get_mut(slot_idx)
+                        {
+                            item.is_enabled = en;
+                            delta.commit = true;
                         }
+                        let slot_title = if e.name.is_empty() {
+                            format!("Slot {}", slot_idx + 1)
+                        } else {
+                            e.name.clone()
+                        };
                         if ui
                             .selectable_label(
-                                is_target_slot && visible_slots > 1,
+                                is_target_slot && existing_count > 1,
                                 RichText::new(slot_title).font(FontId::new(11.5, semibold())).color(p.text),
                             )
                             .clicked()
@@ -4058,110 +4469,113 @@ fn show_tab_looks(
                             ui.ctx().data_mut(|d| d.insert_temp(target_slot_id, active_slot));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if entry_opt.is_some()
-                                && widgets::chrome_icon_button(ui, p, Icon::Close, false, "Remove LUT").clicked()
+                            if widgets::chrome_icon_button(ui, p, Icon::Close, false, "Remove LUT").clicked()
                                 && let Some(list) = recipe.luts.as_mut()
                                 && slot_idx < list.len()
                             {
                                 list.remove(slot_idx);
-                                if list.is_empty() {
+                                let new_len = list.len();
+                                if new_len == 0 {
                                     recipe.luts = None;
                                 }
+                                active_slot = active_slot.min(new_len.saturating_sub(1));
+                                ui.ctx().data_mut(|d| d.insert_temp(target_slot_id, active_slot));
                                 delta.commit = true;
                             }
                         });
                     });
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        if compact_pill(ui, p, Some(Icon::Folder), "Load .cube…", false).clicked() {
-                            active_slot = slot_idx;
-                            ui.ctx().data_mut(|d| d.insert_temp(target_slot_id, active_slot));
-                            out.actions.push(Action::PickLutFile { slot_idx });
-                        }
-                        let film_btn = compact_pill(ui, p, Some(Icon::Film), "Film Stock ▾", false);
-                        Popup::menu(&film_btn)
-                            .id(ui.make_persistent_id(("adv-lut-film-menu", slot_idx)))
-                            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                            .show(|ui| {
-                                ui.set_min_width(200.0);
-                                if catalog.is_empty() {
-                                    ui.label(RichText::new("No film LUTs available").size(11.0).color(p.tertiary));
-                                } else {
-                                    for (film, is_user, pinned) in &catalog {
-                                        let prefix = if *pinned { "★ " } else { "" };
-                                        let cat_lbl = if *is_user && film.category.is_empty() {
-                                            "Custom"
-                                        } else {
-                                            film.category.as_str()
-                                        };
-                                        let lbl = if cat_lbl.is_empty() {
-                                            format!("{prefix}{}", film.name)
-                                        } else {
-                                            format!("{prefix}{} · {cat_lbl}", film.name)
-                                        };
-                                        if ui.button(lbl).clicked() {
-                                            out.actions.push(Action::ApplyBundledFilmLut {
-                                                slot_idx,
-                                                lut_id: film.id.clone(),
-                                            });
-                                            ui.close();
+                    // Intensity 0..=100%
+                    let mut intensity = e.intensity as f32;
+                    let r = widgets::precision_slider(
+                        ui,
+                        p,
+                        ("adv-lut-int", slot_idx),
+                        "Intensity",
+                        &mut intensity,
+                        0.0..=100.0,
+                        100.0,
+                        0,
+                        "%",
+                    );
+                    if r.changed
+                        && let Some(list) = recipe.luts.as_mut()
+                        && let Some(item) = list.get_mut(slot_idx)
+                    {
+                        item.intensity = f64::from(intensity);
+                    }
+                    delta.record(r, false);
+
+                    // Folded Domain & Notes disclosure to keep active slot cards compact
+                    let domain_label = lut_domain_label(e.input_domain);
+                    let notes_opt = find_lut_notes(st, &e);
+                    let disc_title = if notes_opt.is_some() {
+                        format!("Domain: {domain_label} · Notes")
+                    } else {
+                        format!("Input Domain: {domain_label}")
+                    };
+                    egui::CollapsingHeader::new(RichText::new(disc_title).size(10.0).color(p.secondary))
+                        .id_salt(("adv-lut-meta", slot_idx))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let mut domain = e.input_domain;
+                            egui::ComboBox::from_id_salt(("adv-lut-domain", slot_idx))
+                                .selected_text(lut_domain_label(domain))
+                                .width(155.0)
+                                .show_ui(ui, |ui| {
+                                    for d in ALL_LUT_DOMAINS {
+                                        if ui.selectable_value(&mut domain, d, lut_domain_label(d)).changed()
+                                            && let Some(list) = recipe.luts.as_mut()
+                                            && let Some(item) = list.get_mut(slot_idx)
+                                        {
+                                            item.input_domain = domain;
+                                            delta.commit = true;
                                         }
                                     }
-                                }
-                            });
-                    });
-
-                    if let Some(ref e) = entry_opt {
-                        // 9-Domain Input Selector
-                        let mut domain = e.input_domain;
-                        egui::ComboBox::from_id_salt(("adv-lut-domain", slot_idx))
-                            .selected_text(lut_domain_label(domain))
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                for d in ALL_LUT_DOMAINS {
-                                    if ui.selectable_value(&mut domain, d, lut_domain_label(d)).changed()
-                                        && let Some(list) = recipe.luts.as_mut()
-                                        && let Some(item) = list.get_mut(slot_idx)
-                                    {
-                                        item.input_domain = domain;
-                                        delta.commit = true;
-                                    }
-                                }
-                            });
-
-                        // Intensity 0..=100%
-                        let mut intensity = e.intensity as f32;
-                        let r = widgets::precision_slider(
-                            ui,
-                            p,
-                            ("adv-lut-int", slot_idx),
-                            "Intensity",
-                            &mut intensity,
-                            0.0..=100.0,
-                            100.0,
-                            0,
-                            "%",
-                        );
-                        if r.changed
-                            && let Some(list) = recipe.luts.as_mut()
-                            && let Some(item) = list.get_mut(slot_idx)
-                        {
-                            item.intensity = f64::from(intensity);
-                        }
-                        delta.record(r, false);
-
-                        if let Some(notes) = find_lut_notes(st, e) {
-                            show_film_lut_notes_card(ui, p, if e.name.is_empty() { "Film Stock" } else { &e.name }, notes);
-                        }
-                    }
+                                });
+                            if let Some(notes) = notes_opt {
+                                show_film_lut_notes_card(
+                                    ui,
+                                    p,
+                                    if e.name.is_empty() { "Film Stock" } else { &e.name },
+                                    notes,
+                                );
+                            }
+                        });
                 });
         }
 
-        // Film Stock & Custom LUT Library Browser (Search + Category Filter + Pin Stars)
+        // Compact stack action row: Load .cube…, + Add Slot (when 1..3 slots active), Export .cube
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            if compact_pill(ui, p, Some(Icon::Folder), "Load .cube…", false).clicked() {
+                out.actions.push(Action::PickLutFile { slot_idx: active_slot });
+            }
+            if existing_count > 0 && existing_count < LutEntry::MAX_STACK {
+                let adding_new = active_slot == existing_count;
+                if compact_pill(
+                    ui,
+                    p,
+                    Some(Icon::Plus),
+                    &format!("Stack Slot {}", existing_count + 1),
+                    adding_new,
+                )
+                .on_hover_text("Target a new LUT slot to stack on top of existing LUTs")
+                .clicked()
+                {
+                    active_slot = if adding_new { existing_count.saturating_sub(1) } else { existing_count };
+                    ui.ctx().data_mut(|d| d.insert_temp(target_slot_id, active_slot));
+                }
+            }
+            if compact_pill(ui, p, Some(Icon::Export), "Export .cube…", false).clicked() {
+                out.actions.push(Action::OpenExportLutSheet);
+            }
+        });
+
+        // Film Stock & Custom LUT Visual Browser (Search + Category Filter + Lazy 3-Column Preview Grid)
         ui.add_space(2.0);
         ui.label(
-            RichText::new(if visible_slots > 1 {
+            RichText::new(if existing_count > 0 {
                 format!("Film Stock Library (applies to Slot {})", active_slot + 1)
             } else {
                 "Film Stock Library".to_owned()
@@ -4177,7 +4591,7 @@ fn show_tab_looks(
             ui.add(
                 egui::TextEdit::singleline(&mut st.film_lut_search)
                     .id_salt("adv-film-lut-search")
-                    .hint_text("Search film stocks & LUTs…")
+                    .hint_text("Search film stocks, B&W & LUTs…")
                     .desired_width((ui.available_width() - clear_w - 6.0).max(80.0)),
             );
             if !st.film_lut_search.is_empty()
@@ -4203,7 +4617,8 @@ fn show_tab_looks(
         });
 
         let query = st.film_lut_search.trim().to_ascii_lowercase();
-        let filtered: Vec<&(FilmLutUi, bool, bool)> = catalog
+        let is_bw_cat = cur_cat.eq_ignore_ascii_case("B&W");
+        let filtered_luts: Vec<&(FilmLutUi, bool, bool)> = catalog
             .iter()
             .filter(|(lut, is_user, _)| {
                 film_lut_matches_category(lut, *is_user, &st.film_lut_category)
@@ -4214,75 +4629,228 @@ fn show_tab_looks(
             })
             .collect();
 
-        if !catalog.is_empty() {
-            if filtered.is_empty() {
+        let aspect = if st.extra.lazy_preview_aspect > 0.2 { st.extra.lazy_preview_aspect } else { 1.5 };
+        let cols = 3usize;
+        let gap = 6.0;
+
+        // When `B&W` filter is active (or query matches B&W stocks/styles), show B&W Film Stocks + Monochrome Styles!
+        if is_bw_cat && !is_video {
+            let matching_stocks: Vec<BwFilmStock> = BwFilmStock::ALL
+                .into_iter()
+                .filter(|s| {
+                    query.is_empty()
+                        || s.display_name().to_ascii_lowercase().contains(&query)
+                        || s.description().to_ascii_lowercase().contains(&query)
+                })
+                .collect();
+            let matching_styles: Vec<MonochromeStyle> = MonochromeStyle::ALL
+                .into_iter()
+                .filter(|s| {
+                    query.is_empty()
+                        || s.display_name().to_ascii_lowercase().contains(&query)
+                        || s.description().to_ascii_lowercase().contains(&query)
+                })
+                .collect();
+
+            if !matching_stocks.is_empty() {
+                // Strictly lazy: only demand B&W film stock previews while visible in Looks B&W tab.
+                out.preview_demand.bw_film_stocks = true;
+                ui.label(RichText::new("B&W Film Stocks").size(10.0).color(p.tertiary));
+                let avail_w = ui.available_width().max(150.0);
+                let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(46.0);
+                for row in matching_stocks.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &stock in row {
+                            let active = stock.matches_recipe(recipe, st.extra.is_monochrome_sensor);
+                            let tex = st.extra.bw_film_previews.get(&stock).copied();
+                            let (_rect, resp, _) = show_preview_thumb_card(
+                                ui,
+                                p,
+                                card_w,
+                                aspect,
+                                stock.display_name(),
+                                Some(stock.description()),
+                                tex,
+                                active,
+                                None,
+                                false,
+                            );
+                            if resp.clicked() {
+                                *recipe = stock.applied_clean(recipe, st.extra.is_monochrome_sensor);
+                                delta.commit = true;
+                            } else if resp.hovered() {
+                                let preview = stock.applied_clean(recipe, st.extra.is_monochrome_sensor);
+                                out.actions.push(Action::HoverPreviewRecipe(Some(preview)));
+                            }
+                        }
+                    });
+                }
+            }
+
+            if !matching_styles.is_empty() {
+                out.preview_demand.bw_styles = true;
+                ui.add_space(2.0);
+                ui.label(RichText::new("Monochrome Styles").size(10.0).color(p.tertiary));
+                let avail_w = ui.available_width().max(150.0);
+                let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(46.0);
+                for row in matching_styles.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &style in row {
+                            let active = style.matches_recipe(recipe, st.extra.is_monochrome_sensor);
+                            let tex = st.extra.bw_style_previews.get(&style).copied();
+                            let (_rect, resp, _) = show_preview_thumb_card(
+                                ui,
+                                p,
+                                card_w,
+                                aspect,
+                                monochrome_style_label(style),
+                                Some(style.description()),
+                                tex,
+                                active,
+                                None,
+                                false,
+                            );
+                            if resp.clicked() {
+                                *recipe = style.applied_clean(recipe, st.extra.is_monochrome_sensor);
+                                delta.commit = true;
+                            } else if resp.hovered() {
+                                let preview = style.applied_clean(recipe, st.extra.is_monochrome_sensor);
+                                out.actions.push(Action::HoverPreviewRecipe(Some(preview)));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        // 3D LUT visual preview grid (strictly lazy: demands previews ONLY for cards inside visible viewport!)
+        if !filtered_luts.is_empty() || (!is_bw_cat && !catalog.is_empty()) {
+            if filtered_luts.is_empty() {
                 ui.label(RichText::new("No matching film LUTs").size(10.5).color(p.tertiary));
             } else {
+                if is_bw_cat {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("B&W 3D LUTs").size(10.0).color(p.tertiary));
+                }
+                out.preview_demand.target_lut_slot = active_slot;
+                let has_slot_lut = recipe.luts.as_ref().and_then(|v| v.get(active_slot)).is_some();
+
                 egui::ScrollArea::vertical()
                     .id_salt("adv-film-lut-catalog-scroll")
-                    .max_height(156.0)
+                    .max_height(248.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        for (lut, is_user, pinned) in filtered {
-                            let is_active_in_slot = recipe
-                                .luts
-                                .as_ref()
-                                .and_then(|v| v.get(active_slot))
-                                .is_some_and(|e| {
-                                    (!e.digest.is_empty() && e.digest == lut.id)
-                                        || (!e.name.is_empty() && e.name.eq_ignore_ascii_case(&lut.name))
-                                });
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let avail_w = ui.available_width().max(150.0);
+                        let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(46.0);
+
+                        // Build visual tiles: optional "None" cell first (clears active slot) + filtered LUTs
+                        let total_cells = 1 + filtered_luts.len();
+                        let row_count = total_cells.div_ceil(cols);
+                        for row_idx in 0..row_count {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let star_icon = if *pinned { Icon::StarFilled } else { Icon::StarOutline };
-                                if widgets::chrome_icon_button(
-                                    ui,
-                                    p,
-                                    star_icon,
-                                    *pinned,
-                                    if *pinned { "Unpin LUT" } else { "Pin LUT to top" },
-                                )
-                                .clicked()
-                                {
-                                    out.actions.push(Action::TogglePinLut(lut.id.clone()));
-                                }
-                                let badge = if *is_user && lut.category.is_empty() {
-                                    "Custom"
-                                } else {
-                                    lut.category.as_str()
-                                };
-                                let lbl = if badge.is_empty() {
-                                    lut.name.clone()
-                                } else {
-                                    format!("{} · {badge}", lut.name)
-                                };
-                                let btn = compact_pill(ui, p, None, &lbl, is_active_in_slot);
-                                if let Some(notes) = st.extra.film_lut_notes.get(&lut.id)
-                                    && !notes.stock_summary.is_empty()
-                                {
-                                    let tip = if notes.best_for.is_empty() {
-                                        notes.stock_summary.clone()
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for col_idx in 0..cols {
+                                    let cell_idx = row_idx * cols + col_idx;
+                                    if cell_idx >= total_cells {
+                                        break;
+                                    }
+                                    if cell_idx == 0 {
+                                        let (_rect, resp, _) = show_preview_thumb_card(
+                                            ui,
+                                            p,
+                                            card_w,
+                                            aspect,
+                                            "None",
+                                            Some("Clear LUT from the active slot"),
+                                            None,
+                                            !has_slot_lut,
+                                            None,
+                                            true,
+                                        );
+                                        if resp.clicked()
+                                            && has_slot_lut
+                                            && let Some(list) = recipe.luts.as_mut()
+                                            && active_slot < list.len()
+                                        {
+                                            list.remove(active_slot);
+                                            if list.is_empty() {
+                                                recipe.luts = None;
+                                            }
+                                            delta.commit = true;
+                                        }
                                     } else {
-                                        format!("{}\nBest for: {}", notes.stock_summary, notes.best_for)
-                                    };
-                                    let _ = btn.clone().on_hover_text(tip);
-                                }
-                                if btn.clicked() {
-                                    out.actions.push(Action::ApplyBundledFilmLut {
-                                        slot_idx: active_slot,
-                                        lut_id: lut.id.clone(),
-                                    });
+                                        let (lut, is_user, pinned) = filtered_luts[cell_idx - 1];
+                                        let is_active_in_slot = recipe
+                                            .luts
+                                            .as_ref()
+                                            .and_then(|v| v.get(active_slot))
+                                            .is_some_and(|e| {
+                                                (!e.digest.is_empty() && e.digest == lut.id)
+                                                    || (!e.name.is_empty() && e.name.eq_ignore_ascii_case(&lut.name))
+                                            });
+                                        let tip = st
+                                            .extra
+                                            .film_lut_notes
+                                            .get(&lut.id)
+                                            .filter(|n| !n.stock_summary.is_empty())
+                                            .map(|notes| {
+                                                if notes.best_for.is_empty() {
+                                                    notes.stock_summary.clone()
+                                                } else {
+                                                    format!("{}\nBest for: {}", notes.stock_summary, notes.best_for)
+                                                }
+                                            })
+                                            .or_else(|| {
+                                                let badge = if *is_user && lut.category.is_empty() {
+                                                    "Custom"
+                                                } else {
+                                                    lut.category.as_str()
+                                                };
+                                                if badge.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(format!("{} · {badge}", lut.name))
+                                                }
+                                            });
+                                        let tex = st.extra.lut_previews.get(&lut.id).copied();
+                                        let (card_rect, resp, pin_clicked) = show_preview_thumb_card(
+                                            ui,
+                                            p,
+                                            card_w,
+                                            aspect,
+                                            &lut.name,
+                                            tip.as_deref(),
+                                            tex,
+                                            is_active_in_slot,
+                                            Some(*pinned),
+                                            false,
+                                        );
+                                        // Strictly lazy: only request preview decode/render for visible cards!
+                                        if ui.is_rect_visible(card_rect) {
+                                            out.preview_demand.visible_lut_ids.push(lut.id.clone());
+                                        }
+                                        if pin_clicked {
+                                            out.actions.push(Action::TogglePinLut(lut.id.clone()));
+                                        } else if resp.clicked() {
+                                            out.actions.push(Action::ApplyBundledFilmLut {
+                                                slot_idx: active_slot,
+                                                lut_id: lut.id.clone(),
+                                            });
+                                        } else if resp.hovered() {
+                                            out.actions.push(Action::HoverPreviewBundledLut {
+                                                slot_idx: active_slot,
+                                                lut_id: Some(lut.id.clone()),
+                                            });
+                                        }
+                                    }
                                 }
                             });
                         }
                     });
             }
-        }
-
-        ui.add_space(2.0);
-        if compact_pill(ui, p, Some(Icon::Export), "Export .cube / #LUMIXPHOTOSTYLE…", false).clicked() {
-            out.actions.push(Action::OpenExportLutSheet);
         }
     }) {
         recipe.luts = None;
@@ -4389,20 +4957,25 @@ fn show_tab_looks(
             delta.record(r, false);
         }
 
-        // Save Reference Look + Saved Reference Looks list
+        // Save Reference Look (uses isolated draft state — never collides with Save Style) + two-step delete confirmation
+        let ref_draft_id = ui.make_persistent_id("adv-ref-look-draft");
+        let mut ref_draft: String = ui.ctx().data(|d| d.get_temp::<String>(ref_draft_id)).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut st.new_style_name)
+                egui::TextEdit::singleline(&mut ref_draft)
                     .id_salt("adv-ref-look-name")
                     .hint_text("Save reference look…")
                     .desired_width((ui.available_width() - 56.0).max(60.0)),
             );
-            if compact_pill(ui, p, None, "Save", false).clicked() && !st.new_style_name.trim().is_empty() {
-                out.actions.push(Action::SaveReferenceLook(st.new_style_name.trim().to_owned()));
-                st.new_style_name.clear();
+            if compact_pill(ui, p, None, "Save", false).clicked() && !ref_draft.trim().is_empty() {
+                out.actions.push(Action::SaveReferenceLook(ref_draft.trim().to_owned()));
+                ref_draft.clear();
             }
         });
+        ui.ctx().data_mut(|d| d.insert_temp(ref_draft_id, ref_draft));
 
+        let ref_del_id = ui.make_persistent_id("adv-ref-look-confirm-del");
+        let mut confirm_del_ref: Option<String> = ui.ctx().data(|d| d.get_temp(ref_del_id));
         for look in &st.extra.reference_looks {
             ui.horizontal(|ui| {
                 if compact_pill(ui, p, Some(Icon::Sparkles), &look.name, false).clicked() {
@@ -4412,27 +4985,51 @@ fn show_tab_looks(
                     });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::chrome_icon_button(ui, p, Icon::Close, false, "Delete Look").clicked() {
-                        out.actions.push(Action::DeleteSavedReferenceLook(look.id.clone()));
+                    if confirm_del_ref.as_deref() == Some(look.id.as_str()) {
+                        if compact_pill(ui, p, None, "Cancel", false).clicked() {
+                            confirm_del_ref = None;
+                        }
+                        if compact_pill(ui, p, None, "Delete?", true).clicked() {
+                            out.actions.push(Action::DeleteSavedReferenceLook(look.id.clone()));
+                            confirm_del_ref = None;
+                        }
+                    } else if widgets::chrome_icon_button(ui, p, Icon::Close, false, "Delete Look").clicked() {
+                        confirm_del_ref = Some(look.id.clone());
                     }
                 });
             });
         }
+        ui.ctx().data_mut(|d| d.insert_temp(ref_del_id, confirm_del_ref));
     }) {
         recipe.look_match = None;
         recipe.look_match_provenance = None;
         delta.commit = true;
     }
 
-    // 3. Styles & .mirumestyle Import/Export
+    // 3. Styles & .mirumestyle Import/Export (with reachable Save Style… + safe delete confirmation)
     widgets::collapsible_section(ui, p, "adv-looks-styles", "Styles & .mirumestyle", true, None, |ui| {
         ui.spacing_mut().item_spacing.y = 5.0;
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut st.new_style_name)
+                    .id_salt("adv-save-style-name")
+                    .hint_text("Save current edits as Style…")
+                    .desired_width((ui.available_width() - 62.0).max(60.0)),
+            );
+            let can_save = !st.new_style_name.trim().is_empty();
+            if compact_pill(ui, p, None, "Save", can_save).clicked() && can_save {
+                out.actions.push(Action::SaveStyle(st.new_style_name.trim().to_owned()));
+                st.new_style_name.clear();
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
             if compact_pill(ui, p, Some(Icon::FolderOpen), "Import .mirumestyle…", false).clicked() {
                 out.actions.push(Action::ImportStyleFile);
             }
         });
+        let style_del_id = ui.make_persistent_id("adv-style-confirm-del");
+        let mut confirm_del_style: Option<String> = ui.ctx().data(|d| d.get_temp(style_del_id));
         for style in f.styles {
             ui.horizontal(|ui| {
                 if compact_pill(ui, p, None, &style.name, false).clicked() {
@@ -4440,29 +5037,46 @@ fn show_tab_looks(
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if widgets::chrome_icon_button(ui, p, Icon::Close, false, "Delete Style").clicked() {
-                        out.actions.push(Action::DeleteStyle(style.id.clone()));
-                    }
-                    if widgets::chrome_icon_button(ui, p, Icon::Export, false, "Export .mirumestyle").clicked() {
-                        out.actions.push(Action::ExportStyleFile(style.id.clone()));
+                    if confirm_del_style.as_deref() == Some(style.id.as_str()) {
+                        if compact_pill(ui, p, None, "Cancel", false).clicked() {
+                            confirm_del_style = None;
+                        }
+                        if compact_pill(ui, p, None, "Delete?", true).clicked() {
+                            out.actions.push(Action::DeleteStyle(style.id.clone()));
+                            confirm_del_style = None;
+                        }
+                    } else {
+                        if widgets::chrome_icon_button(ui, p, Icon::Close, false, "Delete Style").clicked() {
+                            confirm_del_style = Some(style.id.clone());
+                        }
+                        if widgets::chrome_icon_button(ui, p, Icon::Export, false, "Export .mirumestyle").clicked() {
+                            out.actions.push(Action::ExportStyleFile(style.id.clone()));
+                        }
                     }
                 });
             });
         }
+        ui.ctx().data_mut(|d| d.insert_temp(style_del_id, confirm_del_style));
     });
 }
 
 // ---- Tab 6: Portrait --------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn show_tab_portrait(
     ui: &mut Ui,
     p: &Palette,
     st: &mut WindowUi,
+    f: &Frame<'_>,
     recipe: &mut EditRecipe,
     is_layer: bool,
     delta: &mut EditDelta,
     out: &mut Output,
 ) {
+    if f.selected_item.is_some_and(|it| it.kind == MediaKind::Video) {
+        show_layer_global_only_notice(ui, p, "Portrait AI Face Masks are available for still photographs.");
+        return;
+    }
     if !is_layer {
         let face_count = if st.extra.detected_face_count > 0 {
             st.extra.detected_face_count
@@ -4477,7 +5091,7 @@ fn show_tab_portrait(
             st.selected_face_idx = None;
         }
 
-        // Face detection status card + Find Faces action + Multi-Face selector pills
+        // Face detection status card + always-reachable Find/Re-scan Faces action + Multi-Face selector pills
         egui::Frame::NONE
             .fill(p.surface_elevated)
             .stroke(Stroke::new(1.0, p.hairline))
@@ -4493,11 +5107,19 @@ fn show_tab_portrait(
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                         icons::paint(ui.painter(), ir, Icon::Person, p.accent);
                         let msg = if face_count > 1 {
-                            format!("{face_count} faces detected · Non-destructive Face Masks")
+                            format!("{face_count} faces detected")
                         } else {
-                            "Face detected · Non-destructive Face Masks".to_owned()
+                            "1 face detected".to_owned()
                         };
                         ui.label(RichText::new(msg).size(11.0).color(p.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if compact_pill(ui, p, Some(Icon::Sparkles), "Re-scan", false)
+                                .on_hover_text("Re-run face detection after crop or rotation")
+                                .clicked()
+                            {
+                                out.actions.push(Action::DetectFacesNow);
+                            }
+                        });
                     } else {
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                         icons::paint(ui.painter(), ir, Icon::Person, p.tertiary);
@@ -4509,6 +5131,13 @@ fn show_tab_portrait(
                         });
                     }
                 });
+                if face_count == 0 && st.extra.ai_busy_label.is_none() {
+                    ui.label(
+                        RichText::new("Run Find Faces to generate non-destructive skin, eye, teeth, and lip masks.")
+                            .size(10.0)
+                            .color(p.tertiary),
+                    );
+                }
 
                 if st.extra.detected_face_count > 1 {
                     ui.horizontal_wrapped(|ui| {
@@ -4693,11 +5322,9 @@ fn show_tab_detail(
         delta.commit = true;
     }
 
-    // 4. Noise Reduction, Moiré & Purple Fringe
-    let nr_mod = recipe.noise_reduction.is_some_and(|n| !n.is_default())
-        || recipe.moire.is_some_and(|m| !m.is_default())
-        || recipe.purple_fringe.is_some_and(|pf| !pf.is_identity());
-    if widgets::collapsible_section_reset(ui, p, "adv-det-nr", "Noise, Moiré & Fringe", false, nr_mod, |ui| {
+    // 4a. Noise Reduction (independent Reset)
+    let nr_mod = recipe.noise_reduction.is_some_and(|n| !n.is_default());
+    if widgets::collapsible_section_reset(ui, p, "adv-det-nr", "Noise Reduction", false, nr_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         let mut lum = recipe.noise_reduction.and_then(|n| n.luminance).unwrap_or(0.0) as f32;
         let r = widgets::precision_slider(ui, p, "adv-nr-lum", "Luminance NR", &mut lum, 0.0..=100.0, 0.0, 0, "");
@@ -4715,8 +5342,17 @@ fn show_tab_detail(
         let r = widgets::precision_slider(ui, p, "adv-nr-det", "NR Detail", &mut det, 0.0..=100.0, 50.0, 0, "");
         if r.changed { recipe.noise_reduction.get_or_insert_with(NoiseReduction::default).detail = Some(f64::from(det)); }
         delta.record(r, false);
+    }) {
+        recipe.noise_reduction = None;
+        delta.commit = true;
+    }
 
-        if !st.extra.is_monochrome_sensor {
+    // 4b. Moiré & Purple Fringe (independent Reset, hidden on monochrome sensors)
+    if !st.extra.is_monochrome_sensor {
+        let mf_mod = recipe.moire.is_some_and(|m| !m.is_default())
+            || recipe.purple_fringe.is_some_and(|pf| !pf.is_identity());
+        if widgets::collapsible_section_reset(ui, p, "adv-det-mf", "Moiré & Purple Fringe", false, mf_mod, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             let mut moi = recipe.moire.and_then(|m| m.amount).unwrap_or(0.0) as f32;
             let r = widgets::precision_slider(ui, p, "adv-det-moire", "Moiré", &mut moi, 0.0..=100.0, 0.0, 0, "");
             if r.changed { recipe.moire.get_or_insert_with(Moire::default).amount = Some(f64::from(moi)); }
@@ -4726,12 +5362,11 @@ fn show_tab_detail(
             let r = widgets::precision_slider(ui, p, "adv-det-pf", "Purple Fringe", &mut pf, 0.0..=100.0, 0.0, 0, "");
             if r.changed { recipe.purple_fringe.get_or_insert_with(PurpleFringe::default).amount = f64::from(pf); }
             delta.record(r, false);
+        }) {
+            recipe.moire = None;
+            recipe.purple_fringe = None;
+            delta.commit = true;
         }
-    }) {
-        recipe.noise_reduction = None;
-        recipe.moire = None;
-        recipe.purple_fringe = None;
-        delta.commit = true;
     }
 
     // 5. VignetteFull (all 6 fields)
@@ -4921,10 +5556,12 @@ fn show_tab_detail(
         if r.changed { gf.granularity = f64::from(gran); changed = true; }
         delta.record(r, false);
 
-        let mut hard = gf.hardness as f32;
-        let r = widgets::precision_slider(ui, p, "adv-gf-hard", "Hardness", &mut hard, -100.0..=100.0, 0.0, 0, "");
-        if r.changed { gf.hardness = f64::from(hard); changed = true; }
-        delta.record(r, false);
+        if gf.kind == GrainKind::Film {
+            let mut hard = gf.hardness as f32;
+            let r = widgets::precision_slider(ui, p, "adv-gf-hard", "Hardness", &mut hard, -100.0..=100.0, 0.0, 0, "");
+            if r.changed { gf.hardness = f64::from(hard); changed = true; }
+            delta.record(r, false);
+        }
 
         if changed {
             recipe.set_grain_full(Some(gf));
@@ -5088,6 +5725,9 @@ pub(crate) fn show_easy_mode_6(
                             "Sharpening" | "Noise Reduction" => AdvancedEditTab::Detail,
                             _ => AdvancedEditTab::Tone,
                         };
+                    }
+                    if adv_tools.contains(&"Layers") {
+                        st.layers_open = true;
                     }
                     st.edit_mode = EditMode::Advanced;
                 }
@@ -5327,22 +5967,37 @@ pub(crate) fn show_easy_mode_6(
                         let mut ang = recipe.geometry.map_or(0.0, |g| g.angle) as f32;
                         let r = widgets::precision_slider(ui, p, "e6-angle", "Straighten", &mut ang, -45.0..=45.0, 0.0, 1, "°");
                         if r.changed { recipe.geometry.get_or_insert_with(Default::default).angle = f64::from(ang); }
+                        if r.dragging { st.straighten_dragging = true; }
                         delta.record(r, false);
                     }
                     EasySection::Presets => {
+                        let is_video = f.selected_item.is_some_and(|it| it.kind == MediaKind::Video);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                            if compact_pill(ui, p, Some(Icon::Sparkles), "Match Look…", false).clicked() {
+                            if !is_video && compact_pill(ui, p, Some(Icon::Sparkles), "Match Look…", false).clicked() {
                                 out.actions.push(Action::PickLookMatchReferenceImage);
                             }
                             if compact_pill(ui, p, Some(Icon::Film), "Load LUT…", false).clicked() {
                                 out.actions.push(Action::PickLutFile { slot_idx: 0 });
                             }
                         });
-                        for style in f.styles.iter().take(6) {
-                            if compact_pill(ui, p, None, &style.name, false).clicked() {
-                                out.actions.push(Action::ApplyStyle(style.id.clone()));
-                            }
+                        if !f.styles.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                for style in f.styles.iter().take(6) {
+                                    if compact_pill(ui, p, None, &style.name, false).clicked() {
+                                        out.actions.push(Action::ApplyStyle(style.id.clone()));
+                                    }
+                                }
+                            });
+                        }
+                        if !is_video {
+                            ui.add_space(3.0);
+                            ui.label(RichText::new("Black & White Presets").size(10.5).color(p.secondary));
+                            show_monochrome_styles_grid(ui, p, st, recipe, delta, out, 3);
+                            ui.add_space(3.0);
+                            ui.label(RichText::new("Darkroom Toning").size(10.5).color(p.secondary));
+                            show_darkroom_toning_swatches(ui, p, st, recipe, delta, out);
                         }
                     }
                 }

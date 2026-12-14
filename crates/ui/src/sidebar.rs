@@ -20,8 +20,8 @@ use mirume_core::catalog;
 
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, AlbumEntry, AlbumGroupEntry, CameraCardUi, FolderNode, Frame, ImmichAlbumUi, Output, SidebarScope,
-    SmartAlbumEntry, WindowUi,
+    Action, AlbumEntry, AlbumGroupEntry, CameraCardUi, FolderNode, Frame, ImmichAlbumUi, KeyboardFocusArea, Output,
+    SidebarScope, SmartAlbumEntry, WindowUi,
 };
 use crate::theme::{self, Palette, semibold};
 use crate::widgets;
@@ -49,6 +49,7 @@ pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
     let t = open_t.clamp(0.0, 1.0);
     if t <= 0.001 {
         delete_album_confirmation_dialog(ui.ctx(), st, f, out);
+        delete_smart_or_group_confirmation_dialogs(ui.ctx(), st, f, out);
         remove_root_confirmation_dialog(ui.ctx(), st, f, out);
         return;
     }
@@ -64,6 +65,16 @@ pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
             .show(ui, |ui| {
                 let panel_rect = ui.max_rect();
                 st.sidebar_width = panel_rect.width().clamp(180.0, 340.0);
+                if !st.has_open_modal()
+                    && !Popup::is_any_open(ui.ctx())
+                    && ui.ctx().input(|i| {
+                        (i.pointer.button_pressed(egui::PointerButton::Primary)
+                            || i.pointer.button_pressed(egui::PointerButton::Secondary))
+                            && i.pointer.interact_pos().is_some_and(|pos| panel_rect.contains(pos))
+                    })
+                {
+                    st.focus_area = KeyboardFocusArea::Sidebar;
+                }
                 show_sidebar_contents(ui, st, f, out, panel_rect);
             });
     } else {
@@ -1254,7 +1265,7 @@ fn render_folder_node(
 
 fn render_smart_album_row(
     ui: &mut Ui,
-    st: &WindowUi,
+    st: &mut WindowUi,
     f: &Frame<'_>,
     out: &mut Output,
     smart: &SmartAlbumEntry,
@@ -1289,8 +1300,8 @@ fn render_smart_album_row(
         ui.separator();
         open_elsewhere_menu(ui, f, scope.clone(), out);
         ui.separator();
-        if ui.button("Delete Smart Album").clicked() {
-            out.actions.push(Action::DeleteSmartAlbum(smart.key));
+        if ui.button("Delete Smart Album…").clicked() {
+            st.confirm_delete_smart_album = Some((smart.key, smart.name.clone()));
             ui.close();
         }
     });
@@ -1391,8 +1402,8 @@ fn render_album_group(
                 ui.ctx().data_mut(|d| d.insert_temp(focus_id, true));
                 ui.close();
             }
-            if ui.button("Delete Group").clicked() {
-                out.actions.push(Action::DeleteAlbumGroup(group.key));
+            if ui.button("Delete Group…").clicked() {
+                st.confirm_delete_album_group = Some((group.key, group.name.clone()));
                 ui.close();
             }
         });
@@ -1463,8 +1474,9 @@ fn render_album_row(
     let row_rect = row.response.rect;
     paint_team_claim_pill(ui, f.palette, row_rect, f, st, &scope);
 
-    // Accept internal Grid tile drag drops (`st.grid_drag_keys`) onto this Album row!
-    if !st.grid_drag_keys.is_empty() {
+    // Accept internal Grid (`st.grid_drag_keys`) or Filmstrip (`st.filmstrip_drag_keys`)
+    // tile drag drops onto this Album row!
+    if !st.grid_drag_keys.is_empty() || !st.filmstrip_drag_keys.is_empty() {
         let ptr = ui
             .ctx()
             .input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()));
@@ -1483,8 +1495,12 @@ fn render_album_row(
                     StrokeKind::Inside,
                 );
             } else {
-                let item_keys = std::mem::take(&mut st.grid_drag_keys);
-                st.grid_drag_paths.clear();
+                let item_keys = if !st.grid_drag_keys.is_empty() {
+                    st.grid_drag_paths.clear();
+                    std::mem::take(&mut st.grid_drag_keys)
+                } else {
+                    std::mem::take(&mut st.filmstrip_drag_keys)
+                };
                 out.actions.push(Action::AddItemsToAlbum {
                     album_key: album.key,
                     item_keys,
@@ -1689,6 +1705,113 @@ fn delete_album_confirmation_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &
         st.confirm_delete_album = None;
     } else if close {
         st.confirm_delete_album = None;
+    }
+}
+
+fn delete_smart_or_group_confirmation_dialogs(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let p = f.palette;
+    if let Some((key, name)) = st.confirm_delete_smart_album.clone() {
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Delete Smart Album")
+            .id(egui::Id::unique("confirm-delete-smart-album-dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
+            .fixed_size([320.0, 0.0])
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Delete Smart Album “{name}”?"))
+                        .font(FontId::new(14.0, semibold()))
+                        .color(p.text),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Only the smart album definition is removed. Your photos are untouched.")
+                        .size(12.5)
+                        .color(p.secondary),
+                );
+                ui.add_space(14.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let btn = egui::Button::new(
+                        RichText::new("Delete")
+                            .font(FontId::new(12.5, semibold()))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.danger);
+                    if ui.add(btn).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button(f.tr.t("export-cancel")).clicked() {
+                        close = true;
+                    }
+                });
+                ui.add_space(2.0);
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            close = true;
+        }
+        if confirm {
+            out.actions.push(Action::DeleteSmartAlbum(key));
+            st.confirm_delete_smart_album = None;
+        } else if close {
+            st.confirm_delete_smart_album = None;
+        }
+    }
+
+    if let Some((key, name)) = st.confirm_delete_album_group.clone() {
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Delete Group")
+            .id(egui::Id::unique("confirm-delete-album-group-dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
+            .fixed_size([320.0, 0.0])
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Delete Group “{name}”?"))
+                        .font(FontId::new(14.0, semibold()))
+                        .color(p.text),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Albums inside the group will be moved to the top level. Your photos are untouched.")
+                        .size(12.5)
+                        .color(p.secondary),
+                );
+                ui.add_space(14.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let btn = egui::Button::new(
+                        RichText::new("Delete")
+                            .font(FontId::new(12.5, semibold()))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.danger);
+                    if ui.add(btn).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button(f.tr.t("export-cancel")).clicked() {
+                        close = true;
+                    }
+                });
+                ui.add_space(2.0);
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            close = true;
+        }
+        if confirm {
+            out.actions.push(Action::DeleteAlbumGroup(key));
+            st.confirm_delete_album_group = None;
+        } else if close {
+            st.confirm_delete_album_group = None;
+        }
     }
 }
 

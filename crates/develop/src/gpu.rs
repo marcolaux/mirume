@@ -19,7 +19,7 @@ use mirume_gpu::wgpu;
 use mirume_raw::{DngFixVignetteRadial, DngWarpRectilinear};
 use sha2::{Digest, Sha256};
 
-use crate::compositor::{LayerCompositor, MaskOverlayConfig};
+use crate::compositor::{CompositorStats, LayerCompositor, MaskOverlayConfig};
 use crate::cpu::{
     Histogram, MomentsQuality, choose_proxy_level, llap_levels, mip_level_count, mip_size,
 };
@@ -64,11 +64,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 /// Pure-GPU 2-pass TonalityProtection extremes reduction (eliminates blocking CPU readback
 /// in `prepare_view`, matching `pointwise::compute_tonality_extremes_cpu` exactly).
+/// Expects `src_tex` to be the `(pw, ph)` proxy already evaluated through pre-protection
+/// Stage 3 (`BaseCurve` + `ToneLUT` + `ColorEditor` + `SkinTone` + `ColorBalance` + `B&W`).
 pub(crate) const TONALITY_REDUCE_WGSL: &str = r#"
 struct TonalityReduceUniforms {
     // [src_w, src_h, pw, ph]
     dims: vec4<u32>,
-    // [step, base_mode (0=off, 1=AutoSDR, 2=AutoHDR), tone_rgb_active, tone_luma_active]
+    // [step, 0, 0, 0]
     cfg: vec4<f32>,
     // [knee_low, knee_high, 0.0, 0.0]
     knees: vec4<f32>,
@@ -76,7 +78,6 @@ struct TonalityReduceUniforms {
 
 @group(0) @binding(0) var<uniform> tr: TonalityReduceUniforms;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
-@group(0) @binding(2) var<storage, read> tone_lut: array<vec4<f32>, 1024>;
 @group(0) @binding(3) var<storage, read_write> proxy_luma: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out_protection: array<vec4<f32>, 1>;
 
@@ -91,60 +92,6 @@ fn encode_display_scalar(v: f32) -> f32 {
     return s * (1.055 * pow(a, 1.0 / 2.4) - 0.055);
 }
 
-fn decode_display_scalar(v: f32) -> f32 {
-    let a = abs(v);
-    let s = select(-1.0, 1.0, v >= 0.0);
-    if (a <= 0.04045) {
-        return s * (a / 12.92);
-    }
-    return s * pow((a + 0.055) / 1.055, 2.4);
-}
-
-fn encode_display3(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(encode_display_scalar(c.r), encode_display_scalar(c.g), encode_display_scalar(c.b));
-}
-
-fn decode_display3(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(decode_display_scalar(c.r), decode_display_scalar(c.g), decode_display_scalar(c.b));
-}
-
-fn filmic_curve(x: f32, ceiling: f32) -> f32 {
-    let v = max(x, 0.0);
-    if (v <= 0.18) {
-        return 0.18 * pow(v / 0.18, 1.06);
-    }
-    let t = v - 0.18;
-    let span = ceiling - 0.18;
-    let s0 = 1.06;
-    return 0.18 + span * (s0 * t) / (span + s0 * t);
-}
-
-fn apply_base_curve(rgb: vec3<f32>, mode: f32) -> vec3<f32> {
-    if (mode < 0.5) {
-        return rgb;
-    }
-    let ceiling = select(1.0, 4.0, mode > 1.5);
-    return vec3<f32>(
-        filmic_curve(rgb.r, ceiling),
-        filmic_curve(rgb.g, ceiling),
-        filmic_curve(rgb.b, ceiling),
-    );
-}
-
-fn sample_tone_lut_1024(x: f32, ch: u32) -> f32 {
-    let clamped = clamp(x, 0.0, 1.0);
-    let t = clamped * 1023.0;
-    let i0 = min(u32(floor(t)), 1023u);
-    let i1 = min(i0 + 1u, 1023u);
-    let frac = t - floor(t);
-    let v = mix(tone_lut[i0], tone_lut[i1], frac);
-    var y = v.r;
-    if (ch == 1u) { y = v.g; }
-    else if (ch == 2u) { y = v.b; }
-    else if (ch == 3u) { y = v.a; }
-    return y + (x - clamped);
-}
-
 @compute @workgroup_size(16, 16)
 fn luma_proxy(@builtin(global_invocation_id) id: vec3<u32>) {
     let pw = tr.dims.z;
@@ -152,29 +99,8 @@ fn luma_proxy(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= pw || id.y >= ph) {
         return;
     }
-    let step = max(u32(tr.cfg.x + 0.5), 1u);
-    let sx = min(id.x * step, tr.dims.x - 1u);
-    let sy = min(id.y * step, tr.dims.y - 1u);
-    let p = textureLoad(src_tex, vec2<i32>(i32(sx), i32(sy)), 0);
-    var c = apply_base_curve(p.rgb, tr.cfg.y);
-    if (tr.cfg.z > 0.5 || tr.cfg.w > 0.5) {
-        var d = encode_display3(c);
-        if (tr.cfg.z > 0.5) {
-            d = vec3<f32>(
-                sample_tone_lut_1024(d.r, 0u),
-                sample_tone_lut_1024(d.g, 1u),
-                sample_tone_lut_1024(d.b, 2u),
-            );
-        }
-        if (tr.cfg.w > 0.5) {
-            let y = dot(d, TR_LUMA);
-            if (y > 1e-5) {
-                d = d * (sample_tone_lut_1024(y, 3u) / y);
-            }
-        }
-        c = decode_display3(d);
-    }
-    proxy_luma[id.y * pw + id.x] = dot(c, TR_LUMA);
+    let p = textureLoad(src_tex, vec2<i32>(id.xy), 0);
+    proxy_luma[id.y * pw + id.x] = dot(p.rgb, TR_LUMA);
 }
 
 var<workgroup> smax: array<f32, 256>;
@@ -264,6 +190,7 @@ pub struct StageCacheStats {
     pub stage2a_nr_moire_hits: u64,
     pub stage2b_pre_core_hits: u64,
     pub stage2c_core_hits: u64,
+    pub stage3b_pre_compositor_hits: u64,
     pub stage4c_pre_finish_hits: u64,
 }
 
@@ -325,7 +252,9 @@ impl TexturePool {
 
     fn release(&mut self, tex: wgpu::Texture) {
         let usage = tex.usage();
-        if !usage.contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING) {
+        if tex.mip_level_count() != 1
+            || !usage.contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
+        {
             return;
         }
         let key = PoolKey { width: tex.width(), height: tex.height(), format: tex.format() };
@@ -644,6 +573,7 @@ struct LaplacianResources {
 struct ExtendedCache {
     recipe_hash: String,
     out_size: (u32, u32),
+    mip_levels: u32,
     texture: wgpu::Texture,
     view_binds: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
 }
@@ -668,6 +598,7 @@ enum StageCacheSlot {
     Stage2aNrMoire,
     Stage2bPreCore,
     Stage2cCore,
+    Stage3bPreCompositor,
     Stage4cPreFinish,
 }
 
@@ -677,6 +608,7 @@ struct ExtendedStageCaches {
     stage2a_nr_moire: Option<([u8; 32], wgpu::Texture)>,
     stage2b_pre_core: Option<([u8; 32], wgpu::Texture)>,
     stage2c_core: Option<([u8; 32], wgpu::Texture)>,
+    stage3b_pre_compositor: Option<([u8; 32], (u32, u32), wgpu::Texture)>,
     stage4c_pre_finish: Option<([u8; 32], (u32, u32), wgpu::Texture)>,
     ext_core: Option<ExtCoreCache>,
 }
@@ -688,6 +620,7 @@ impl ExtendedStageCaches {
             StageCacheSlot::Stage2aNrMoire => self.stage2a_nr_moire.as_ref().map(|(_, t)| t),
             StageCacheSlot::Stage2bPreCore => self.stage2b_pre_core.as_ref().map(|(_, t)| t),
             StageCacheSlot::Stage2cCore => self.stage2c_core.as_ref().map(|(_, t)| t),
+            StageCacheSlot::Stage3bPreCompositor => self.stage3b_pre_compositor.as_ref().map(|(_, _, t)| t),
             StageCacheSlot::Stage4cPreFinish => self.stage4c_pre_finish.as_ref().map(|(_, _, t)| t),
         }
     }
@@ -705,6 +638,9 @@ impl ExtendedStageCaches {
         if let Some((_, t)) = self.stage2c_core.take() {
             pool.release(t);
         }
+        if let Some((_, _, t)) = self.stage3b_pre_compositor.take() {
+            pool.release(t);
+        }
         if let Some((_, _, t)) = self.stage4c_pre_finish.take() {
             pool.release(t);
         }
@@ -712,6 +648,15 @@ impl ExtendedStageCaches {
     }
 
     fn invalidate_from_stage3(&mut self, pool: &mut TexturePool) {
+        if let Some((_, _, t)) = self.stage3b_pre_compositor.take() {
+            pool.release(t);
+        }
+        if let Some((_, _, t)) = self.stage4c_pre_finish.take() {
+            pool.release(t);
+        }
+    }
+
+    fn invalidate_post_compositor(&mut self, pool: &mut TexturePool) {
         if let Some((_, _, t)) = self.stage4c_pre_finish.take() {
             pool.release(t);
         }
@@ -778,6 +723,7 @@ pub struct DevelopEngine {
     source_tag: u64,
     tex_pool: TexturePool,
     stage_cache_stats: StageCacheStats,
+    last_compositor_stats: Option<CompositorStats>,
     offscreen_target: Option<((u32, u32), wgpu::Texture)>,
 }
 
@@ -906,6 +852,7 @@ impl DevelopEngine {
             source_tag: 0,
             tex_pool: TexturePool::default(),
             stage_cache_stats: StageCacheStats::default(),
+            last_compositor_stats: None,
             offscreen_target: None,
         }
     }
@@ -918,6 +865,11 @@ impl DevelopEngine {
     /// Returns stage-specific cache hit counters for the extended pipeline.
     pub fn stage_cache_stats(&self) -> StageCacheStats {
         self.stage_cache_stats
+    }
+
+    /// Returns telemetry from the most recent [`LayerCompositor`] execution, if any.
+    pub fn last_compositor_stats(&self) -> Option<&CompositorStats> {
+        self.last_compositor_stats.as_ref()
     }
 
     /// Attaches optional embedded DNG `WarpRectilinear` / `FixVignetteRadial` opcodes
@@ -1002,7 +954,7 @@ impl DevelopEngine {
             if let Some(prev) = a.extended_cache.take() {
                 self.tex_pool.release(prev.texture);
             }
-            a.stage_caches.invalidate_from_stage3(&mut self.tex_pool);
+            a.stage_caches.invalidate_post_compositor(&mut self.tex_pool);
         }
     }
 
@@ -1019,7 +971,7 @@ impl DevelopEngine {
                 if let Some(prev) = a.extended_cache.take() {
                     self.tex_pool.release(prev.texture);
                 }
-                a.stage_caches.invalidate_from_stage3(&mut self.tex_pool);
+                a.stage_caches.invalidate_post_compositor(&mut self.tex_pool);
             }
         }
     }
@@ -1544,13 +1496,20 @@ impl DevelopEngine {
         }
     }
 
-    fn encode_mips(&self, enc: &mut wgpu::CommandEncoder, loaded: &LoadedImage) {
-        if loaded.mip_levels <= 1 {
+    fn encode_texture_mips(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        tex: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+    ) {
+        if mip_levels <= 1 {
             return;
         }
-        let views: Vec<wgpu::TextureView> = (0..loaded.mip_levels)
+        let views: Vec<wgpu::TextureView> = (0..mip_levels)
             .map(|l| {
-                loaded.source.create_view(&wgpu::TextureViewDescriptor {
+                tex.create_view(&wgpu::TextureViewDescriptor {
                     base_mip_level: l,
                     mip_level_count: Some(1),
                     ..Default::default()
@@ -1562,7 +1521,7 @@ impl DevelopEngine {
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipes.mip);
-        for l in 1..loaded.mip_levels {
+        for l in 1..mip_levels {
             let bg = bind(
                 &self.device,
                 &self.pipes.mip.get_bind_group_layout(0),
@@ -1572,10 +1531,14 @@ impl DevelopEngine {
                 ],
             );
             pass.set_bind_group(0, &bg, &[]);
-            let (w, h) = mip_size(loaded.width, loaded.height, l);
+            let (w, h) = mip_size(width, height, l);
             let (gx, gy) = groups(w, h);
             pass.dispatch_workgroups(gx, gy, 1);
         }
+    }
+
+    fn encode_mips(&self, enc: &mut wgpu::CommandEncoder, loaded: &LoadedImage) {
+        self.encode_texture_mips(enc, &loaded.source, loaded.width, loaded.height, loaded.mip_levels);
     }
 
     fn ensure_view_pipeline(&mut self, format: wgpu::TextureFormat) -> usize {
@@ -1841,8 +1804,9 @@ impl DevelopEngine {
         Some(pixels)
     }
 
-    fn encode_blit_f16(
-        &self,
+    fn encode_blit_f16_pipe(
+        device: &wgpu::Device,
+        pipe: &wgpu::ComputePipeline,
         enc: &mut wgpu::CommandEncoder,
         src_v: &wgpu::TextureView,
         dst_v: &wgpu::TextureView,
@@ -1850,8 +1814,8 @@ impl DevelopEngine {
         h: u32,
     ) {
         let bg = bind(
-            &self.device,
-            &self.pipes.blit_f16.get_bind_group_layout(0),
+            device,
+            &pipe.get_bind_group_layout(0),
             &[
                 (0, wgpu::BindingResource::TextureView(src_v)),
                 (1, wgpu::BindingResource::TextureView(dst_v)),
@@ -1861,10 +1825,21 @@ impl DevelopEngine {
             label: Some("develop blit f16"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.pipes.blit_f16);
+        pass.set_pipeline(pipe);
         pass.set_bind_group(0, &bg, &[]);
         let (gx, gy) = groups(w, h);
         pass.dispatch_workgroups(gx, gy, 1);
+    }
+
+    fn encode_blit_f16(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        src_v: &wgpu::TextureView,
+        dst_v: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+    ) {
+        Self::encode_blit_f16_pipe(&self.device, &self.pipes.blit_f16, enc, src_v, dst_v, w, h);
     }
 
     fn blit_to_pooled_f16(&mut self, src: &wgpu::Texture, w: u32, h: u32, label: &str) -> wgpu::Texture {
@@ -1945,6 +1920,7 @@ impl DevelopEngine {
         &mut self,
         enc: &mut wgpu::CommandEncoder,
         src_v: &wgpu::TextureView,
+        extremes_src_v: Option<&wgpu::TextureView>,
         dst_v: &wgpu::TextureView,
         w: u32,
         h: u32,
@@ -1977,14 +1953,69 @@ impl DevelopEngine {
             self.lut_cache_key = Some(lut_key);
         }
 
-        // Pure-GPU TonalityProtection extremes reduction (NO blocking CPU readback!).
+        // Pure-GPU TonalityProtection extremes reduction (NO blocking CPU readback!):
+        // evaluates full pre-protection Stage 3 (including B&W 6-hue mixer & ColorEditor/Balance)
+        // on a <=192 px proxy of `extremes_src_v` (pre-AdaptiveTone/Structure), matching Swift.
         if stage3.uniforms.flags1[1] > 0.5 {
-            let step = w.max(h).div_ceil(TONALITY_PROXY_MAX).max(1);
-            let pw = (w / step).max(1);
-            let ph = (h / step).max(1);
+            let (pw, ph) = crate::spatial::proxy_dims(w, h, TONALITY_PROXY_MAX);
+            let ex_src = extremes_src_v.unwrap_or(src_v);
+            let proxy_in = self
+                .pipes
+                .spatial
+                .run_downsample(&self.device, &self.queue, enc, ex_src, w, h, pw, ph);
+            let proxy_in_v = view_of(&proxy_in);
+            let proxy_toned = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("develop tonality stage3 proxy"),
+                size: wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let proxy_toned_v = view_of(&proxy_toned);
+
+            let mut pu_proxy = u;
+            pu_proxy.dims[0] = pw as f32;
+            pu_proxy.dims[1] = ph as f32;
+            pu_proxy.flags1[1] = 0.0; // disable protection during extremes pass
+            pu_proxy.flags1[2] = 0.0; // disable 3D LUTs (Swift extremes runs before LUT/toning)
+            pu_proxy.flags1[3] = 0.0; // disable toning
+            let proxy_u_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("develop tonality stage3 proxy u"),
+                size: std::mem::size_of::<PointwiseUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&proxy_u_buf, 0, bytemuck::bytes_of(&pu_proxy));
+
+            let proxy_bg = bind(
+                &self.device,
+                &self.pipes.stage3_f16.get_bind_group_layout(0),
+                &[
+                    (0, proxy_u_buf.as_entire_binding()),
+                    (1, wgpu::BindingResource::TextureView(&proxy_in_v)),
+                    (2, wgpu::BindingResource::TextureView(&proxy_toned_v)),
+                    (3, self.tone_lut_buf.as_entire_binding()),
+                    (4, self.color_lut_buf.as_entire_binding()),
+                    (5, self.lut_data_buf.as_entire_binding()),
+                ],
+            );
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("develop tonality stage3 proxy"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipes.stage3_f16);
+                pass.set_bind_group(0, &proxy_bg, &[]);
+                let (gx, gy) = groups(pw, ph);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+
             let tru = TonalityReduceUniforms {
-                dims: [w, h, pw, ph],
-                cfg: [step as f32, u.dims[2], u.dims[3], u.flags0[0]],
+                dims: [pw, ph, pw, ph],
+                cfg: [1.0, 0.0, 0.0, 0.0],
                 knees: [u.protection[0], u.protection[1], 0.0, 0.0],
             };
             self.queue.write_buffer(&self.tonality_u_buf, 0, bytemuck::bytes_of(&tru));
@@ -1994,8 +2025,7 @@ impl DevelopEngine {
                 &self.pipes.tonality_luma_proxy.get_bind_group_layout(0),
                 &[
                     (0, self.tonality_u_buf.as_entire_binding()),
-                    (1, wgpu::BindingResource::TextureView(src_v)),
-                    (2, self.tone_lut_buf.as_entire_binding()),
+                    (1, wgpu::BindingResource::TextureView(&proxy_toned_v)),
                     (3, self.tonality_luma_buf.as_entire_binding()),
                 ],
             );
@@ -2377,16 +2407,68 @@ impl DevelopEngine {
         let mut hsh = Sha256::new();
         hsh.update(b"s2b_pre_core");
         hsh.update(stage2a_key);
-        hsh.update([
-            u8::from(flags.has_dehaze),
-            u8::from(flags.has_adaptive_tone),
-            u8::from(flags.has_monochrome_structure),
-        ]);
+        hsh.update([u8::from(flags.has_dehaze)]);
         if flags.has_dehaze
             && let Some(dh) = norm.dehaze
         {
             hsh.update(dh.amount.to_bits().to_le_bytes());
         }
+        hsh.finalize().into()
+    }
+
+    fn hash_stage2c_core(stage2b_key: &[u8; 32], plan: &DevelopPlan, core_u: &DevelopUniforms) -> [u8; 32] {
+        // Zero fields that Core does not read when handled by downstream stages (Stage 3, Finish,
+        // or LayerCompositor) so editing layers/vignette/grain/Stage-3 never busts s2c_key or s3b_key!
+        let mut u = *core_u;
+        if u.grain_layers[3] == 0.0 {
+            u.layers = bytemuck::Zeroable::zeroed();
+        }
+        if u.vignette[0] == 0.0 {
+            u.vignette = [0.0; 4];
+        }
+        if u.grain_layers[0] == 0.0 {
+            u.grain_layers[0] = 0.0;
+            u.grain_layers[1] = 0.0;
+            u.grain_layers[2] = 0.0;
+        }
+        if u.levels1[1] == 0.0 && u.levels1[2] == 0.0 {
+            u.tone_lut = [[0.0; 4]; crate::params::CURVE_LUT_LEN];
+        }
+        if u.levels1[3] == 0.0 {
+            u.bw0 = [0.0; 4];
+            u.bw1 = [0.0; 4];
+            u.bw_tint[0] = 0.0;
+            u.bw_tint[1] = 0.0;
+            u.bw_tint[2] = 0.0;
+        }
+        let mut hsh = Sha256::new();
+        hsh.update(b"s2c_core");
+        hsh.update(stage2b_key);
+        hsh.update(bytemuck::bytes_of(&u));
+        hsh.update(plan.guided_radius.to_bits().to_le_bytes());
+        hsh.update(plan.guided_eps.to_bits().to_le_bytes());
+        hsh.update([u8::from(plan.plain_blur), u8::from(plan.llap_active)]);
+        hsh.update(plan.llap_sigma_r.to_bits().to_le_bytes());
+        hsh.finalize().into()
+    }
+
+    fn hash_stage3b_pre_compositor(
+        core_key: &[u8; 32],
+        flags: StageFlags,
+        norm: &EditRecipe,
+        stage3: &Stage3Plan,
+        orientation: u16,
+    ) -> [u8; 32] {
+        let mut hsh = Sha256::new();
+        hsh.update(b"s3b_pre_compositor");
+        hsh.update(core_key);
+        hsh.update([
+            u8::from(flags.has_adaptive_tone),
+            u8::from(flags.has_monochrome_structure),
+            u8::from(stage3.stage3_active),
+            u8::from(flags.has_smoothing),
+        ]);
+        hsh.update(orientation.to_le_bytes());
         if flags.has_adaptive_tone
             && let Some(at) = norm.adaptive_tone
         {
@@ -2407,18 +2489,30 @@ impl DevelopEngine {
                 hsh.update(v.to_bits().to_le_bytes());
             }
         }
-        hsh.finalize().into()
-    }
-
-    fn hash_stage2c_core(stage2b_key: &[u8; 32], plan: &DevelopPlan, core_u: &DevelopUniforms) -> [u8; 32] {
-        let mut hsh = Sha256::new();
-        hsh.update(b"s2c_core");
-        hsh.update(stage2b_key);
-        hsh.update(bytemuck::bytes_of(core_u));
-        hsh.update(plan.guided_radius.to_bits().to_le_bytes());
-        hsh.update(plan.guided_eps.to_bits().to_le_bytes());
-        hsh.update([u8::from(plan.plain_blur), u8::from(plan.llap_active)]);
-        hsh.update(plan.llap_sigma_r.to_bits().to_le_bytes());
+        if stage3.stage3_active {
+            let mut u = stage3.uniforms;
+            u.fin_frame = [0.0; 4];
+            u.fin_vig = [0.0; 4];
+            u.fin_cg = [0.0; 4];
+            u.fin_grain = [0.0; 4];
+            u.burn_strength = [0.0; 4];
+            u.burn_low = [0.0; 4];
+            u.burn_high = [0.0; 4];
+            hsh.update(bytemuck::bytes_of(&u));
+            hsh.update(bytemuck::cast_slice(&stage3.tone_lut.data));
+            hsh.update(bytemuck::cast_slice(&stage3.color_lut.data));
+            for (d, dom, int_bits) in stage3.lut_stack.cache_key() {
+                hsh.update(d.as_bytes());
+                hsh.update(dom.to_le_bytes());
+                hsh.update(int_bits.to_le_bytes());
+            }
+        }
+        if flags.has_smoothing
+            && let Some(sm) = norm.smoothing
+        {
+            hsh.update(sm.amount.to_bits().to_le_bytes());
+            hsh.update(sm.texture.to_bits().to_le_bytes());
+        }
         hsh.finalize().into()
     }
 
@@ -2435,6 +2529,8 @@ impl DevelopEngine {
         hsh.update(b"s4c_pre_finish");
         hsh.update(core_key);
         hsh.update([
+            u8::from(flags.has_adaptive_tone),
+            u8::from(flags.has_monochrome_structure),
             u8::from(stage3.stage3_active),
             u8::from(flags.has_smoothing),
             u8::from(flags.has_compositor_layers),
@@ -2443,6 +2539,26 @@ impl DevelopEngine {
             u8::from(flags.has_geometry),
         ]);
         hsh.update(orientation.to_le_bytes());
+        if flags.has_adaptive_tone
+            && let Some(at) = norm.adaptive_tone
+        {
+            for v in [at.dynamic_brightness, at.amplify_whites, at.amplify_blacks, at.soft_contrast] {
+                hsh.update(v.to_bits().to_le_bytes());
+            }
+        }
+        if flags.has_monochrome_structure
+            && let Some(m) = norm.monochrome
+        {
+            for v in [
+                m.structure,
+                m.structure_shadows,
+                m.structure_midtones,
+                m.structure_highlights,
+                m.fine_structure,
+            ] {
+                hsh.update(v.to_bits().to_le_bytes());
+            }
+        }
         if stage3.stage3_active {
             // Hash Stage 3 uniforms with Finish fields zeroed so Vignette/BurnEdges/Grain drags hit this cache!
             let mut u = stage3.uniforms;
@@ -2561,6 +2677,11 @@ impl DevelopEngine {
                 StageCacheSlot::Stage2cCore => {
                     loaded.stage_caches.stage2c_core.replace((key, tex_f16)).map(|(_, t)| t)
                 }
+                StageCacheSlot::Stage3bPreCompositor => loaded
+                    .stage_caches
+                    .stage3b_pre_compositor
+                    .replace((key, dims, tex_f16))
+                    .map(|(_, _, t)| t),
                 StageCacheSlot::Stage4cPreFinish => loaded
                     .stage_caches
                     .stage4c_pre_finish
@@ -2602,11 +2723,11 @@ impl DevelopEngine {
         };
         let has_pre_lens_active = lens_uniforms.is_some();
         let has_stage2a_active = flags.has_noise_reduction || flags.has_moire;
-        let has_stage2b_active = flags.has_dehaze || flags.has_adaptive_tone || flags.has_monochrome_structure;
+        let has_stage2b_active = flags.has_dehaze;
         let has_any_pre_core = has_pre_lens_active || has_stage2a_active || has_stage2b_active;
 
         let core_u = plan.uniforms_for_extended_core(flags);
-        let stage3 = Stage3Plan::from_recipe_with_source(
+        let mut stage3 = Stage3Plan::from_recipe_with_source(
             recipe,
             self.lut_resolver.as_deref(),
             flags.stage3_handles_tone_lut(),
@@ -2615,10 +2736,12 @@ impl DevelopEngine {
             self.is_raw,
         );
 
+        let has_layers = flags.has_compositor_layers || self.mask_overlay.active_layer_index.is_some();
         let s1_key = self.hash_stage1_lens(src_w, src_h, has_pre_lens_active, lens_uniforms.as_ref());
         let s2a_key = Self::hash_stage2a_nr_moire(&s1_key, flags, &norm);
         let s2b_key = Self::hash_stage2b_pre_core(&s2a_key, flags, &norm);
         let s2c_key = Self::hash_stage2c_core(&s2b_key, &plan, &core_u);
+        let s3b_key = Self::hash_stage3b_pre_compositor(&s2c_key, flags, &norm, &stage3, orientation);
         let s4c_key = self.hash_stage4c_pre_finish(&s2c_key, flags, &norm, &stage3, orientation);
 
         // Fast-path: check downstream-most cached checkpoints first so Stage 3/4 drags skip upstream stages!
@@ -2645,7 +2768,37 @@ impl DevelopEngine {
         let mut cur_w = src_w;
         let mut cur_h = src_h;
         let mut cur = WorkingTex::Source;
+        let mut remaining_orientation = orientation;
 
+        // Pre-Compositor cache hit: skips Stage 1, 2a, 2b, Core, Stage 3, pre-layer EXIF orient,
+        // and global smoothing completely on every layer slider drag tick (even on >50 MP frames)!
+        let s3b_hit_dims = has_layers
+            .then(|| {
+                self.active
+                    .as_ref()
+                    .and_then(|a| a.stage_caches.stage3b_pre_compositor.as_ref())
+                    .filter(|(k, _, _)| *k == s3b_key)
+                    .map(|(_, dims, _)| *dims)
+            })
+            .flatten();
+
+        if let Some((cw, ch)) = s3b_hit_dims {
+            self.stage_cache_stats.stage3b_pre_compositor_hits += 1;
+            if has_pre_lens_active {
+                self.stage_cache_stats.stage1_lens_hits += 1;
+            }
+            if has_stage2a_active {
+                self.stage_cache_stats.stage2a_nr_moire_hits += 1;
+            }
+            if has_any_pre_core {
+                self.stage_cache_stats.stage2b_pre_core_hits += 1;
+            }
+            self.stage_cache_stats.stage2c_core_hits += 1;
+            cur = WorkingTex::Cached(StageCacheSlot::Stage3bPreCompositor);
+            cur_w = cw;
+            cur_h = ch;
+            remaining_orientation = 1;
+        } else {
         let s2c_hit = self
             .active
             .as_ref()
@@ -2772,48 +2925,12 @@ impl DevelopEngine {
                     }
                 }
 
-                // 2b. Pre-tone Spatial Passes: Dehaze, AdaptiveTone, Monochrome structure.
+                // 2b. Pre-tone Spatial Pass: Dehaze.
                 if flags.has_dehaze
                     && let Some(dh) = norm.dehaze.as_ref()
                 {
                     let sv = self.working_view(&cur)?;
                     let next = self.pipes.spatial.run_dehaze(&self.device, &self.queue, &sv, cur_w, cur_h, dh);
-                    self.release_working(cur);
-                    cur = WorkingTex::Owned(next);
-                }
-                if flags.has_adaptive_tone
-                    && let Some(at) = norm.adaptive_tone.as_ref()
-                {
-                    let sv = self.working_view(&cur)?;
-                    let mut enc = self.device.create_command_encoder(&Default::default());
-                    let next = self.pipes.spatial.encode_adaptive_tone(
-                        &self.device,
-                        &self.queue,
-                        &mut enc,
-                        &sv,
-                        cur_w,
-                        cur_h,
-                        at,
-                    );
-                    self.queue.submit([enc.finish()]);
-                    self.release_working(cur);
-                    cur = WorkingTex::Owned(next);
-                }
-                if flags.has_monochrome_structure
-                    && let Some(mono) = norm.monochrome.as_ref()
-                {
-                    let sv = self.working_view(&cur)?;
-                    let mut enc = self.device.create_command_encoder(&Default::default());
-                    let next = self.pipes.spatial.encode_monochrome_structure(
-                        &self.device,
-                        &self.queue,
-                        &mut enc,
-                        &sv,
-                        cur_w,
-                        cur_h,
-                        mono,
-                    );
-                    self.queue.submit([enc.finish()]);
                     self.release_working(cur);
                     cur = WorkingTex::Owned(next);
                 }
@@ -2895,7 +3012,9 @@ impl DevelopEngine {
             };
             cur = WorkingTex::Owned(core_out);
 
-            let has_downstream = stage3.stage3_active
+            let has_downstream = flags.has_adaptive_tone
+                || flags.has_monochrome_structure
+                || stage3.stage3_active
                 || flags.has_smoothing
                 || flags.has_compositor_layers
                 || self.mask_overlay.active_layer_index.is_some()
@@ -2910,6 +3029,85 @@ impl DevelopEngine {
             }
         }
 
+        // 3b. Monochrome AdaptiveTone + Structure (display-referred local stages):
+        // On RAW sources with `BaseToneCurve::Auto`, apply the filmic curve first so AdaptiveTone
+        // and MonochromeStructure see display-referred luminance (matching Swift's `CIRAWFilter`
+        // order). Both stages and `TonalityProtection` extremes share `pre_mono_origin`.
+        let mut pre_mono_origin: Option<WorkingTex> = None;
+        if flags.has_adaptive_tone || flags.has_monochrome_structure {
+            if stage3.uniforms.dims[2] > 0.5 {
+                let base_plan = Stage3Plan::base_curve_only(stage3.uniforms.dims[2]);
+                let next = self.tex_pool.acquire(
+                    &self.device,
+                    "ext base curve",
+                    (cur_w, cur_h),
+                    wgpu::TextureFormat::Rgba16Float,
+                );
+                let sv = self.working_view(&cur)?;
+                let dv = view_of(&next);
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                self.encode_stage3_f16(&mut enc, &sv, None, &dv, cur_w, cur_h, &base_plan);
+                self.queue.submit([enc.finish()]);
+                self.release_working(cur);
+                cur = WorkingTex::Owned(next);
+                stage3.uniforms.dims[2] = 0.0;
+            }
+            let origin_tex = cur;
+            let origin_v = self.working_view(&origin_tex)?;
+            let mut next_cur: Option<WorkingTex> = None;
+            if flags.has_adaptive_tone
+                && let Some(at) = norm.adaptive_tone.as_ref()
+            {
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                let ad = self.pipes.spatial.encode_adaptive_tone(
+                    &self.device,
+                    &self.queue,
+                    &mut enc,
+                    &origin_v,
+                    Some(&origin_v),
+                    cur_w,
+                    cur_h,
+                    at,
+                );
+                self.queue.submit([enc.finish()]);
+                next_cur = Some(WorkingTex::Owned(ad));
+            }
+            if flags.has_monochrome_structure
+                && let Some(mono) = norm.monochrome.as_ref()
+            {
+                let sv = match &next_cur {
+                    Some(wt) => self.working_view(wt)?,
+                    None => self.working_view(&origin_tex)?,
+                };
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                let st = self.pipes.spatial.encode_monochrome_structure(
+                    &self.device,
+                    &self.queue,
+                    &mut enc,
+                    &sv,
+                    Some(&origin_v),
+                    cur_w,
+                    cur_h,
+                    mono,
+                );
+                self.queue.submit([enc.finish()]);
+                if let Some(prev) = next_cur.take() {
+                    self.release_working(prev);
+                }
+                next_cur = Some(WorkingTex::Owned(st));
+            }
+            drop(origin_v);
+            match next_cur {
+                Some(nc) => {
+                    pre_mono_origin = Some(origin_tex);
+                    cur = nc;
+                }
+                None => {
+                    cur = origin_tex;
+                }
+            }
+        }
+
         // 4. Stage 3 Pointwise (Base, ToneLut1024, ColorLut361, ColorBalance, Protection, LutStack, Toning).
         if stage3.stage3_active {
             let next = self.tex_pool.acquire(
@@ -2919,19 +3117,23 @@ impl DevelopEngine {
                 wgpu::TextureFormat::Rgba16Float,
             );
             let sv = self.working_view(&cur)?;
+            let ev = pre_mono_origin.as_ref().and_then(|o| self.working_view(o));
             let dv = view_of(&next);
             let mut enc = self.device.create_command_encoder(&Default::default());
-            self.encode_stage3_f16(&mut enc, &sv, &dv, cur_w, cur_h, &stage3);
+            self.encode_stage3_f16(&mut enc, &sv, ev.as_ref(), &dv, cur_w, cur_h, &stage3);
             self.queue.submit([enc.finish()]);
+            drop(ev);
+            if let Some(orig) = pre_mono_origin.take() {
+                self.release_working(orig);
+            }
             self.release_working(cur);
             cur = WorkingTex::Owned(next);
+        } else if let Some(orig) = pre_mono_origin.take() {
+            self.release_working(orig);
         }
 
         // 4b. Global 3-Band Skin Smoothing + Unlimited-Layer Compositor (upright EXIF-oriented space).
-        let mut remaining_orientation = orientation;
-        if remaining_orientation != 1
-            && (flags.has_compositor_layers || self.mask_overlay.active_layer_index.is_some())
-        {
+        if remaining_orientation != 1 && has_layers {
             let (gu, out_w, out_h) = OpticsUniforms::for_geometry(cur_w, cur_h, remaining_orientation, None, None);
             let next = self.tex_pool.acquire(
                 &self.device,
@@ -2973,38 +3175,105 @@ impl DevelopEngine {
             self.release_working(cur);
             cur = WorkingTex::Owned(next);
         }
-        if flags.has_compositor_layers || self.mask_overlay.active_layer_index.is_some() {
+
+        // Cache the pre-compositor Rgba16Float checkpoint even on >50 MP images when layers are active!
+        if has_layers {
+            match cur {
+                WorkingTex::Owned(_) => {
+                    cur = self.store_in_stage_cache(
+                        StageCacheSlot::Stage3bPreCompositor,
+                        s3b_key,
+                        (cur_w, cur_h),
+                        cur,
+                    );
+                }
+                WorkingTex::Cached(StageCacheSlot::Stage3bPreCompositor) => {}
+                WorkingTex::Source | WorkingTex::Cached(_) => {
+                    if let Some(sv) = self.working_view(&cur) {
+                        let dst = self.tex_pool.acquire(
+                            &self.device,
+                            "ext pre-compositor cache",
+                            (cur_w, cur_h),
+                            wgpu::TextureFormat::Rgba16Float,
+                        );
+                        let dv = view_of(&dst);
+                        let mut enc = self.device.create_command_encoder(&Default::default());
+                        self.encode_blit_f16(&mut enc, &sv, &dv, cur_w, cur_h);
+                        self.queue.submit([enc.finish()]);
+                        cur = self.store_in_stage_cache(
+                            StageCacheSlot::Stage3bPreCompositor,
+                            s3b_key,
+                            (cur_w, cur_h),
+                            WorkingTex::Owned(dst),
+                        );
+                    }
+                }
+            }
+        }
+        } // end `if s3b_hit_dims { ... } else { ... }`
+
+        if has_layers {
             let mask_layers = norm.effective_mask_layers();
             if !mask_layers.is_empty() {
-                let base_px = match &cur {
-                    WorkingTex::Source => {
-                        let loaded = self.active.as_ref()?;
-                        self.readback_texture_rgba_f32(&loaded.source, cur_w, cur_h)
-                    }
-                    WorkingTex::Cached(slot) => {
-                        let loaded = self.active.as_ref()?;
-                        let tex_ref = loaded.stage_caches.get_tex(*slot)?;
-                        self.readback_texture_rgba_f32(tex_ref, cur_w, cur_h)
-                    }
-                    WorkingTex::Owned(tex) => self.readback_texture_rgba_f32(tex, cur_w, cur_h),
-                };
-                if let Some(base_px) = base_px {
-                    let (layered_tex, _) = self.compositor.composite_layers(
+                let dst = {
+                    let loaded_ref = self.active.as_ref()?;
+                    let base_tex_ref: &wgpu::Texture = match &cur {
+                        WorkingTex::Source => &loaded_ref.source,
+                        WorkingTex::Cached(slot) => loaded_ref.stage_caches.get_tex(*slot)?,
+                        WorkingTex::Owned(tex) => tex,
+                    };
+                    // Supply pre-Stage-3 color texture (before B&W / darkroom toning) whenever
+                    // its dimensions match upright `(cur_w, cur_h)` so Control Point Color
+                    // Selectivity and `ColorRange` sample original hues on B&W edits.
+                    let orig_tex_ref: Option<&wgpu::Texture> = loaded_ref
+                        .stage_caches
+                        .get_tex(StageCacheSlot::Stage2cCore)
+                        .or(Some(&loaded_ref.source))
+                        .filter(|t| {
+                            let sz = t.size();
+                            sz.width == cur_w && sz.height == cur_h && !std::ptr::eq(*t, base_tex_ref)
+                        });
+                    let (layered_ref, stats) = self.compositor.composite_layers_from_gpu_texture(
                         &self.device,
                         &self.queue,
-                        &base_px,
-                        None,
+                        base_tex_ref,
+                        orig_tex_ref,
                         cur_w,
                         cur_h,
                         self.source_tag,
+                        s3b_key,
+                        self.external_masks_tag,
                         &mask_layers,
                         self.external_masks.as_deref(),
                         self.active_layer_index,
                         self.mask_overlay,
                     );
-                    self.release_working(cur);
-                    cur = WorkingTex::Owned(layered_tex);
-                }
+                    self.last_compositor_stats = Some(stats);
+                    let dst = self.tex_pool.acquire(
+                        &self.device,
+                        "ext layered f16",
+                        (cur_w, cur_h),
+                        wgpu::TextureFormat::Rgba16Float,
+                    );
+                    let sv = view_of(layered_ref);
+                    let dv = view_of(&dst);
+                    let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("ext layered f16"),
+                    });
+                    Self::encode_blit_f16_pipe(
+                        &self.device,
+                        &self.pipes.blit_f16,
+                        &mut enc,
+                        &sv,
+                        &dv,
+                        cur_w,
+                        cur_h,
+                    );
+                    self.queue.submit([enc.finish()]);
+                    dst
+                };
+                self.release_working(cur);
+                cur = WorkingTex::Owned(dst);
             }
         }
 
@@ -3136,12 +3405,13 @@ impl DevelopEngine {
     fn extended_recipe_hash(&self, recipe: &EditRecipe) -> String {
         let wb_key = self.as_shot_wb.map(|(k, t)| (k.to_bits(), t.to_bits()));
         format!(
-            "{}:{}:{:?}:{:?}:{:?}",
+            "{}:{}:{:?}:{:?}:{:?}:{:?}",
             recipe.content_hash(),
             u8::from(self.is_raw),
             wb_key,
             self.mask_overlay.active_layer_index,
             self.mask_overlay.color.map(f32::to_bits),
+            self.mask_overlay.display,
         )
     }
 
@@ -3153,20 +3423,61 @@ impl DevelopEngine {
             .and_then(|a| a.extended_cache.as_ref())
             .is_none_or(|c| c.recipe_hash != recipe_hash);
         if need_rebuild {
-            // Recycle the previous output texture into the pool BEFORE running `run_extended_gpu`
-            // so slider drags ping-pong with ZERO new texture allocations!
-            if let Some(prev) = self.active.as_mut().and_then(|a| a.extended_cache.take()) {
-                self.tex_pool.release(prev.texture);
-            }
-            if let Some((tex, ow, oh)) = self.run_extended_gpu(recipe)
-                && let Some(loaded) = self.active.as_mut()
-            {
-                loaded.extended_cache = Some(ExtendedCache {
-                    recipe_hash,
-                    out_size: (ow, oh),
-                    texture: tex,
-                    view_binds: Vec::new(),
+            // Keep any existing mipmapped output texture to reuse in-place when dimensions match
+            // (zero allocation during slider drags!).
+            let prev = self.active.as_mut().and_then(|a| a.extended_cache.take());
+            if let Some((tex, ow, oh)) = self.run_extended_gpu(recipe) {
+                let mip_levels = mip_level_count(ow, oh);
+                let (mip_tex, view_binds) = match prev {
+                    Some(p) if p.out_size == (ow, oh) && p.mip_levels == mip_levels => (p.texture, p.view_binds),
+                    _ => (
+                        self.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("develop extended mipped"),
+                            size: wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 },
+                            mip_level_count: mip_levels,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::STORAGE_BINDING
+                                | wgpu::TextureUsages::COPY_DST
+                                | wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                        }),
+                        Vec::new(),
+                    ),
+                };
+                let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("develop extended mips"),
                 });
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &mip_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 },
+                );
+                self.encode_texture_mips(&mut enc, &mip_tex, ow, oh, mip_levels);
+                self.queue.submit([enc.finish()]);
+                self.tex_pool.release(tex);
+
+                if let Some(loaded) = self.active.as_mut() {
+                    loaded.extended_cache = Some(ExtendedCache {
+                        recipe_hash,
+                        out_size: (ow, oh),
+                        mip_levels,
+                        texture: mip_tex,
+                        view_binds,
+                    });
+                }
             }
         }
         need_rebuild
@@ -3206,9 +3517,11 @@ impl DevelopEngine {
                         ([-rect[0] * scale, -rect[1] * scale], scale)
                     }
                 };
+                let max_lod = ext.mip_levels.saturating_sub(1) as f32;
+                let lod = scale.log2().clamp(0.0, max_lod);
                 let u = DevelopUniforms {
                     sizes: [dw, dh, 1.0, 1.0],
-                    view: [origin[0], origin[1], scale, 0.0],
+                    view: [origin[0], origin[1], scale, lod],
                     dest: [vw, vh, 2.0, 1.0],
                     ..Default::default()
                 };
@@ -3344,7 +3657,11 @@ impl DevelopEngine {
             let cfg: [u32; 4] = [stride, sw, sh, 0];
             self.queue.write_buffer(&self.hist_linear_u_buf, 0, bytemuck::bytes_of(&cfg));
 
-            let ext_v = view_of(&ext.texture);
+            let ext_v = ext.texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
             let bg = bind(
                 &self.device,
                 &self.pipes.histogram_linear.get_bind_group_layout(0),
@@ -3647,7 +3964,7 @@ impl DevelopEngine {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             self.offscreen_target = Some((target_size, tex));
@@ -3670,6 +3987,20 @@ impl DevelopEngine {
         self.queue.submit([enc.finish()]);
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
         (stats, started.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Renders the currently loaded image with `recipe` into the reusable offscreen
+    /// `Rgba16Float` target (`COPY_SRC`) and returns a reference to it for GPU readback
+    /// (used by full-recipe hardware video export).
+    pub fn render_graded_frame_rgba16f(
+        &mut self,
+        width: u32,
+        height: u32,
+        recipe: &EditRecipe,
+        quality: MomentsQuality,
+    ) -> Option<&wgpu::Texture> {
+        let _ = self.render_offscreen_rgba16f((width, height), DevelopView::Fit, recipe, quality);
+        self.offscreen_target.as_ref().map(|(_, tex)| tex)
     }
 
     /// Renders into a caller-owned offscreen texture (avoids per-frame texture allocation in benchmarks).
@@ -3762,6 +4093,7 @@ mod tests {
         validate_wgsl("masks", crate::masks::MASKS_WGSL);
         validate_wgsl("retouch", include_str!("shaders/retouch.wgsl"));
         validate_wgsl("compositor", crate::compositor::COMPOSITOR_WGSL);
+        validate_wgsl("compositor_blit_rgba32f", crate::compositor::BLIT_RGBA32F_WGSL);
         validate_wgsl("view", &format!("{COMMON_WGSL}\n{VIEW_WGSL}"));
         validate_wgsl("export", &format!("{COMMON_WGSL}\n{EXPORT_WGSL}"));
         validate_wgsl("export_f16", &with_rgba16f_storage(&format!("{COMMON_WGSL}\n{EXPORT_WGSL}")));
@@ -3888,5 +4220,197 @@ mod tests {
         // Verify extended_cache output uses Rgba16Float (8 bytes/px, halving VRAM vs Rgba32Float).
         let ext_fmt = engine.active.as_ref().unwrap().extended_cache.as_ref().unwrap().texture.format();
         assert_eq!(ext_fmt, wgpu::TextureFormat::Rgba16Float);
+    }
+
+    #[test]
+    fn linear_gradient_layer_drag_hits_pre_compositor_mask_and_blur_caches_with_cpu_parity() {
+        let gpu = match mirume_gpu::GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU adapter, skipping linear gradient drag cache test: {e}");
+                return;
+            }
+        };
+        let (w, h) = (96u32, 72u32);
+        let src = crate::cpu::generate_synthetic_target(w, h);
+        let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+        engine.load_rgba_f32(w, h, &src, 1);
+
+        let linear_mask = crate::recipe::SwiftMask {
+            components: vec![crate::recipe::MaskComponent::new(crate::recipe::MaskShape::Linear(
+                crate::recipe::LinearGradient {
+                    start: crate::recipe::NormalizedPoint::new(0.5, 0.1),
+                    end: crate::recipe::NormalizedPoint::new(0.5, 0.75),
+                    tone: 0.0,
+                    color: 0.0,
+                },
+            ))],
+            feather: 0.0,
+        };
+        let mut disabled_layer = crate::recipe::MaskLayer::new(
+            "Disabled",
+            linear_mask.clone(),
+            EditRecipe {
+                exposure: Some(crate::recipe::Exposure {
+                    exposure: 0.5,
+                    contrast: 0.0,
+                    brightness: 0.0,
+                    saturation: 0.0,
+                }),
+                ..Default::default()
+            },
+        );
+        disabled_layer.is_enabled = false;
+
+        let active_layer = crate::recipe::MaskLayer::new(
+            "Sky Gradient",
+            linear_mask,
+            EditRecipe {
+                exposure: Some(crate::recipe::Exposure {
+                    exposure: -0.4,
+                    contrast: 10.0,
+                    brightness: 0.0,
+                    saturation: 5.0,
+                }),
+                high_dynamic_range: Some(crate::recipe::HighDynamicRange {
+                    highlights: -15.0,
+                    shadows: 20.0,
+                    whites: 0.0,
+                    blacks: 0.0,
+                }),
+                ..Default::default()
+            },
+        );
+
+        let mut recipe = EditRecipe {
+            exposure: Some(crate::recipe::Exposure {
+                exposure: 0.15,
+                contrast: 8.0,
+                brightness: 0.0,
+                saturation: 0.0,
+            }),
+            color_balance: Some(crate::recipe::ColorBalance {
+                midtones: crate::recipe::ColorBalanceZone::new(40.0, 12.0, 0.0, 0.0),
+                ..Default::default()
+            }),
+            mask_layers: Some(vec![disabled_layer, active_layer]),
+            ..Default::default()
+        };
+
+        // Raw index 1 maps to effective index 0 (because raw index 0 is disabled!).
+        engine.set_active_layer_index(Some(1));
+        let fmt = wgpu::TextureFormat::Rgba16Float;
+
+        // Frame 1: cold pass populates Stage3bPreCompositor, MaskAtlas slot 0, and SpatialBlurCache.
+        engine.prepare_view(fmt, (192, 144), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        let st1 = engine.last_compositor_stats().expect("compositor ran").clone();
+        assert_eq!(st1.layers_total, 1);
+        assert_eq!(st1.layers_executed, 1);
+        assert_eq!(st1.mask_evaluations, 1);
+        assert_eq!(st1.mask_cache_hits, 0);
+
+        let pool_warm = engine.texture_pool_stats();
+        let cache_warm = engine.stage_cache_stats();
+
+        // Drag Exposure and Shadows on the Linear Gradient layer across 4 ticks:
+        // MUST hit Stage3bPreCompositor, MaskAtlas cache, and SpatialBlurCache with 0 new pool allocations!
+        for step in 1..=4 {
+            let ml = &mut recipe.mask_layers.as_mut().unwrap()[1];
+            ml.adjustments.exposure.as_mut().unwrap().exposure = -0.4 - 0.2 * step as f64;
+            ml.adjustments.high_dynamic_range.as_mut().unwrap().shadows = 20.0 + 10.0 * step as f64;
+            engine.prepare_view(fmt, (192, 144), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+
+            let cs = engine.last_compositor_stats().expect("compositor ran");
+            assert_eq!(cs.mask_evaluations, 0, "drag tick {step} must NOT re-evaluate mask");
+            assert_eq!(cs.mask_cache_hits, 1, "drag tick {step} must hit mask cache");
+            assert_eq!(cs.spatial_blur_cache_hits, 1, "drag tick {step} must hit spatial blur cache");
+        }
+
+        let cache_after = engine.stage_cache_stats();
+        let pool_after = engine.texture_pool_stats();
+        assert_eq!(
+            cache_after.stage3b_pre_compositor_hits,
+            cache_warm.stage3b_pre_compositor_hits + 4,
+            "every layer drag tick must hit Stage3bPreCompositor: {cache_warm:?} -> {cache_after:?}"
+        );
+        assert_eq!(
+            pool_after.allocations, pool_warm.allocations,
+            "steady-state Linear Gradient drags must allocate 0 new pooled textures: {pool_warm:?} -> {pool_after:?}"
+        );
+
+        // Verify GPU vs CPU parity (<= 1/255 in display sRGB) on the dragged state!
+        let (gpu_tex, gw, gh) = engine.run_extended_gpu(&recipe).expect("extended gpu");
+        assert_eq!((gw, gh), (w, h));
+        let gpu_px = engine.readback_texture_rgba_f32(&gpu_tex, gw, gh).expect("readback");
+        let (cpu_px, cw, ch) = crate::cpu::render_cpu_with_context(
+            &src,
+            w,
+            h,
+            &recipe,
+            MomentsQuality::Full,
+            crate::cpu::DevelopContext::default(),
+        );
+        assert_eq!((cw, ch), (w, h));
+        let mut max_diff = 0.0f32;
+        for (g, c) in gpu_px.iter().zip(&cpu_px) {
+            let gd = crate::masks::encode_display_rgb([g[0].max(0.0), g[1].max(0.0), g[2].max(0.0)]);
+            let cd = crate::masks::encode_display_rgb([c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)]);
+            for ch in 0..3 {
+                max_diff = max_diff.max((gd[ch] - cd[ch]).abs());
+            }
+        }
+        assert!(
+            max_diff <= 1.0 / 255.0,
+            "Linear Gradient Exposure/Shadows GPU vs CPU parity diff {max_diff} > 1/255"
+        );
+
+        // Toggle Red Mask Overlay (M) on raw index 1 (effective index 0): must hit Stage3bPreCompositor
+        // and mask cache, and match CPU parity!
+        let ov = MaskOverlayConfig { active_layer_index: Some(1), ..Default::default() };
+        engine.set_mask_overlay(ov);
+        let before_ov = engine.stage_cache_stats();
+        let (gpu_ov_tex, _, _) = engine.run_extended_gpu(&recipe).expect("extended gpu overlay");
+        let after_ov = engine.stage_cache_stats();
+        assert_eq!(
+            after_ov.stage3b_pre_compositor_hits,
+            before_ov.stage3b_pre_compositor_hits + 1,
+            "toggling Red Mask Overlay must hit Stage3bPreCompositor"
+        );
+        let gpu_ov_px = engine.readback_texture_rgba_f32(&gpu_ov_tex, w, h).expect("readback ov");
+        let cpu_ctx = crate::cpu::DevelopContext { mask_overlay: ov, ..Default::default() };
+        let (cpu_ov_px, _, _) = crate::cpu::render_cpu_with_context(&src, w, h, &recipe, MomentsQuality::Full, cpu_ctx);
+        let mut ov_diff = 0.0f32;
+        for (g, c) in gpu_ov_px.iter().zip(&cpu_ov_px) {
+            let gd = crate::masks::encode_display_rgb([g[0].max(0.0), g[1].max(0.0), g[2].max(0.0)]);
+            let cd = crate::masks::encode_display_rgb([c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)]);
+            for ch in 0..3 {
+                ov_diff = ov_diff.max((gd[ch] - cd[ch]).abs());
+            }
+        }
+        assert!(ov_diff <= 1.0 / 255.0, "Mapped overlay GPU vs CPU parity diff {ov_diff} > 1/255");
+
+        // Editing global Exposure must invalidate Stage3bPreCompositor & spatial blur cache cleanly
+        // (and still match CPU parity <= 1/255)!
+        engine.set_mask_overlay(MaskOverlayConfig::default());
+        recipe.exposure.as_mut().unwrap().exposure = 0.85;
+        let (gpu_g_tex, _, _) = engine.run_extended_gpu(&recipe).expect("extended gpu global edit");
+        let gpu_g_px = engine.readback_texture_rgba_f32(&gpu_g_tex, w, h).expect("readback global");
+        let (cpu_g_px, _, _) = crate::cpu::render_cpu_with_context(
+            &src,
+            w,
+            h,
+            &recipe,
+            MomentsQuality::Full,
+            crate::cpu::DevelopContext::default(),
+        );
+        let mut g_diff = 0.0f32;
+        for (g, c) in gpu_g_px.iter().zip(&cpu_g_px) {
+            let gd = crate::masks::encode_display_rgb([g[0].max(0.0), g[1].max(0.0), g[2].max(0.0)]);
+            let cd = crate::masks::encode_display_rgb([c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)]);
+            for ch in 0..3 {
+                g_diff = g_diff.max((gd[ch] - cd[ch]).abs());
+            }
+        }
+        assert!(g_diff <= 1.0 / 255.0, "Global edit after layer drag GPU vs CPU parity diff {g_diff} > 1/255");
     }
 }

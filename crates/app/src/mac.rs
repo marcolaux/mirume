@@ -9,23 +9,27 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::{Mutex, Once, OnceLock};
 
+use block2::RcBlock;
+use mirume_ui::state::Appearance;
 use mirume_ui::theme::{SystemFonts, SystemLook};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, ProtocolObject, Sel};
 use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, Message, define_class, ffi, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSColor, NSColorSpace,
-    NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEventType, NSPasteboard,
-    NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
-    NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowButton, NSWindowOrderingMode, NSWorkspace,
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSColor,
+    NSColorSpace, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource,
+    NSEventType, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF, NSPasteboardWriting, NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowOrderingMode, NSWorkspace,
 };
 use objc2_avf_audio::AVAudioPlayer;
 use objc2_foundation::{
-    NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSData, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString, NSURL, NSUserDefaults, ns_string,
+    NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSData, NSNotification, NSNotificationCenter, NSObject,
+    NSObjectProtocol, NSPoint, NSProcessInfoPowerStateDidChangeNotification, NSRect, NSSize, NSString, NSURL,
+    NSUserDefaults, ns_string,
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
@@ -45,21 +49,78 @@ pub fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
     ns_view(window)?.window()
 }
 
-/// Dark or Light, and the accent colour, from the running application.
+/// Applies the requested Light / Dark / System appearance override onto the
+/// running `NSApplication` so native titlebars, traffic lights, menus, and
+/// behind-window vibrancy follow the user's preference immediately.
+pub fn apply_app_appearance(appearance: Appearance) {
+    let Some(mtm) = mtm() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let ns_app_appearance = match appearance {
+        Appearance::System => None,
+        // SAFETY: `NSAppearanceNameAqua` / `NSAppearanceNameDarkAqua` are immutable AppKit constants.
+        Appearance::Light => unsafe { NSAppearance::appearanceNamed(NSAppearanceNameAqua) },
+        Appearance::Dark => unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) },
+    };
+    app.setAppearance(ns_app_appearance.as_deref());
+}
+
+/// Dark or Light, and the accent colour, from the running macOS system settings.
+///
+/// When `NSApplication.appearance` has a forced Light/Dark override, reads the
+/// true OS system preference from `NSUserDefaults` (`AppleInterfaceStyle`) so
+/// `Appearance::System` restores accurately without reflecting the app override.
 pub fn system_look() -> SystemLook {
     let Some(mtm) = mtm() else { return SystemLook::default() };
     let app = NSApplication::sharedApplication(mtm);
-    let appearance = app.effectiveAppearance();
-    // SAFETY: the appearance names are immutable AppKit constants.
-    let names = unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
-    let dark = appearance
-        .bestMatchFromAppearancesWithNames(&names)
-        .is_some_and(|n| unsafe { &*n == NSAppearanceNameDarkAqua });
+    let dark = if app.appearance().is_some() {
+        NSUserDefaults::standardUserDefaults()
+            .stringForKey(ns_string!("AppleInterfaceStyle"))
+            .is_some_and(|s| s.to_string().eq_ignore_ascii_case("Dark"))
+    } else {
+        let appearance = app.effectiveAppearance();
+        // SAFETY: the appearance names are immutable AppKit constants.
+        let names = unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
+        appearance
+            .bestMatchFromAppearancesWithNames(&names)
+            .is_some_and(|n| unsafe { &*n == NSAppearanceNameDarkAqua })
+    };
     let accent = NSColor::controlAccentColor().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()).map(|c| {
         let to = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         [to(c.redComponent()), to(c.greenComponent()), to(c.blueComponent())]
     });
     SystemLook { dark, accent }
+}
+
+thread_local! {
+    static POWER_STATE_OBSERVER: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Subscribes to `NSProcessInfoPowerStateDidChangeNotification` so macOS Low
+/// Power Mode toggles wake the event loop immediately without polling.
+pub fn install_power_state_observer(on_change: impl Fn() + Send + Sync + 'static) {
+    let Some(_mtm) = mtm() else { return };
+    let center = NSNotificationCenter::defaultCenter();
+    let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+        on_change();
+    });
+    // SAFETY: `NSProcessInfoPowerStateDidChangeNotification` is a static Foundation
+    // notification name and `block` captures a `Send + Sync + 'static` closure.
+    let observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSProcessInfoPowerStateDidChangeNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    POWER_STATE_OBSERVER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(old) = guard.replace(observer) {
+            let old_obj: &AnyObject = old.as_ref();
+            unsafe { center.removeObserver(old_obj) };
+        }
+    });
 }
 
 /// SF Pro and SF Mono from the system (never bundled).
@@ -428,7 +489,7 @@ pub fn install_window_vibrancy(window: &Window, enabled: bool) {
         let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
         effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         effect.setMaterial(NSVisualEffectMaterial::Sidebar);
-        effect.setState(NSVisualEffectState::Active);
+        effect.setState(NSVisualEffectState::FollowsWindowActiveState);
         effect.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
         let effect_as_view: Retained<NSView> = Retained::into_super(effect);
         superview.addSubview_positioned_relativeTo(

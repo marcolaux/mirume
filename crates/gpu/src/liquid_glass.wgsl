@@ -191,7 +191,11 @@ fn fs_glass(in: GlassVsOut) -> @location(0) vec4<f32> {
     // (calm macOS `.glassEffect(.regular)` without plastic lens warp, dispersion, or crisp rim bleed).
     let blur_mid = textureSampleLevel(blur_mid_tex, samp, uv, 0.0).rgb;
     let blur_far = textureSampleLevel(blur_far_tex, samp, uv, 0.0).rgb;
-    var backdrop = mix(blur_mid, blur_far, 0.65);
+    var backdrop = max(mix(blur_mid, blur_far, 0.65), vec3<f32>(0.0));
+    // Soft-compress EDR/HDR values > 1.0 so bright speculars under floating glass
+    // pills never blow out frost readability.
+    backdrop = backdrop / (vec3<f32>(1.0) + max(backdrop - vec3<f32>(0.85), vec3<f32>(0.0)) * 0.65);
+    backdrop = min(backdrop, vec3<f32>(1.25));
 
     // Subtle vibrancy saturation lift (1.08x in linear light).
     backdrop = lift_saturation(backdrop, 1.08);

@@ -167,10 +167,33 @@ fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Thread-safe overlay map holding rendered edited JPEG thumbnails keyed by
-/// item id (or synthetic virtual-copy id).
+const MAX_EDITED_THUMB_ENTRIES: usize = 512;
+const MAX_EDITED_THUMB_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct EditedThumbMap {
+    map: std::collections::HashMap<i64, (EditedThumbEntry, u64)>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl EditedThumbMap {
+    fn evict_if_needed(&mut self) {
+        while self.map.len() > MAX_EDITED_THUMB_ENTRIES || self.total_bytes > MAX_EDITED_THUMB_BYTES {
+            let Some((&oldest_id, _)) = self.map.iter().min_by_key(|(_, (_, ts))| *ts) else {
+                break;
+            };
+            if let Some(((bytes, _), _)) = self.map.remove(&oldest_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(bytes.len());
+            }
+        }
+    }
+}
+
+/// Thread-safe LRU-bounded overlay map holding rendered edited JPEG thumbnails
+/// keyed by item id (or synthetic virtual-copy id). Capped at 512 entries / 32 MiB.
 #[derive(Clone, Debug, Default)]
-pub struct EditedThumbStore(std::sync::Arc<std::sync::RwLock<std::collections::HashMap<i64, EditedThumbEntry>>>);
+pub struct EditedThumbStore(std::sync::Arc<std::sync::RwLock<EditedThumbMap>>);
 
 impl EditedThumbStore {
     pub fn new() -> Self {
@@ -179,44 +202,55 @@ impl EditedThumbStore {
 
     pub fn insert(&self, id: i64, jpeg: Vec<u8>) {
         let dims = parse_jpeg_dimensions(&jpeg);
+        let len = jpeg.len();
         let bytes: std::sync::Arc<[u8]> = jpeg.into();
-        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(id, (bytes, dims));
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        guard.tick = guard.tick.wrapping_add(1);
+        let ts = guard.tick;
+        if let Some(((old, _), _)) = guard.map.insert(id, ((bytes, dims), ts)) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(old.len());
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(len);
+        guard.evict_if_needed();
     }
 
     pub fn remove(&self, id: i64) -> Option<Vec<u8>> {
-        self.0
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id)
-            .map(|(bytes, _)| bytes.to_vec())
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        guard.map.remove(&id).map(|((bytes, _), _)| {
+            guard.total_bytes = guard.total_bytes.saturating_sub(bytes.len());
+            bytes.to_vec()
+        })
     }
 
     pub fn get(&self, id: i64) -> Option<Vec<u8>> {
         self.0
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .map
             .get(&id)
-            .map(|(bytes, _)| bytes.to_vec())
+            .map(|((bytes, _), _)| bytes.to_vec())
     }
 
     fn get_arc(&self, id: i64) -> Option<std::sync::Arc<[u8]>> {
         self.0
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .map
             .get(&id)
-            .map(|(bytes, _)| std::sync::Arc::clone(bytes))
+            .map(|((bytes, _), _)| std::sync::Arc::clone(bytes))
     }
 
     pub fn contains(&self, id: i64) -> bool {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).contains_key(&id)
+        self.0.read().unwrap_or_else(|e| e.into_inner()).map.contains_key(&id)
     }
 
     pub fn dimensions(&self, id: i64) -> Option<(u32, u32)> {
         self.0
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .map
             .get(&id)
-            .and_then(|&(_, dims)| dims)
+            .and_then(|&((_, dims), _)| dims)
     }
 
     pub fn aspect(&self, id: i64) -> Option<f32> {

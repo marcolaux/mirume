@@ -309,15 +309,16 @@ fn develop(rgb_in: vec3<f32>, ab: vec2<f32>, llap_delta: f32, src_px: vec2<f32>)
         c = mix(mono, tinted, u.bw1.z);
     }
 
-    // Vignette.
+    // Vignette (matches Swift KernelLibrary.finish: 1.5 EV reach, roundness 0.5 default).
     if (abs(u.vignette.x) > 1e-5) {
-        let d = (uv - vec2<f32>(0.5)) * 2.0;
-        let dist = length(d) / 1.41421356;
-        let mid = u.vignette.y;
-        let fe = max(u.vignette.z, 0.02);
-        let falloff = sstep(mid - fe * 0.5, max(mid + fe * 0.5, mid + 0.02), dist);
-        let vg = exp2(u.vignette.x * 2.5 * falloff);
-        c = c * vg;
+        let middle = u.sizes.xy * 0.5;
+        let half_diag = length(middle);
+        let radii = mix(middle * 1.41421356, vec2<f32>(half_diag), 0.5);
+        let r = length((src_px - middle) / max(radii, vec2<f32>(1.0)));
+        let width = 0.15 + 0.85 * u.vignette.z;
+        let t = clamp(0.5 + (r - u.vignette.y) / width, 0.0, 1.0);
+        let v = t * t * (3.0 - 2.0 * t);
+        c = c * exp2(u.vignette.x * 1.5 * v);
     }
 
     // Procedural seeded film grain in image pixel space.

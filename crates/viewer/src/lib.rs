@@ -13,10 +13,10 @@ pub use loader::{
 };
 pub use model::{
     AsShotWbSlot, CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MAX_ZOOM,
-    MIN_COMPARE_SPLIT, MIN_ZOOM, MagnifierRequest, PointerSample, PointerSampleSlot,
-    RenditionKey, ViewSlot, ViewerBackground, ViewerDiagnostics, ViewerItem, ViewerModel,
-    ViewerView, ZoomMode, clamp_pan, ease_out_cubic, fit_scale, image_rect,
-    interpolate_hero_transition, lerp_rect, loupe_rect, loupe_zoom,
+    MIN_COMPARE_SPLIT, MIN_ZOOM, MagnifierRequest, MultiGridLayout, PointerSample,
+    PointerSampleSlot, RenditionKey, ViewSlot, ViewerBackground, ViewerDiagnostics, ViewerItem,
+    ViewerMaskOverlayStyle, ViewerModel, ViewerView, ZoomMode, clamp_pan, ease_out_cubic, fit_scale, image_rect,
+    interpolate_hero_transition, lerp_rect, loupe_rect, loupe_zoom, multi_grid_rects,
 };
 pub use raw_loader::{RawLoader, RawProvider, SandboxedRawProvider};
 pub use render::{

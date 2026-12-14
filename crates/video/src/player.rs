@@ -84,6 +84,7 @@ pub struct VideoTransportState {
     pub log_profile: Option<LogProfile>,
     pub shuttle_rate: f32,
     pub reached_end: bool,
+    pub nominal_fps: Option<f32>,
 }
 
 /// Thread-safe frame puller passed to the GPU render thread.
@@ -118,6 +119,18 @@ impl VideoFrameSource {
         #[cfg(not(target_os = "macos"))]
         {
             false
+        }
+    }
+
+    /// Nominal frame rate of the active video track, or `None` when unknown.
+    pub fn nominal_fps(&self) -> Option<f32> {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac.nominal_fps()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 }
@@ -181,6 +194,18 @@ impl VideoPlayer {
         #[cfg(not(target_os = "macos"))]
         {
             1
+        }
+    }
+
+    /// Nominal frame rate of the active video track, or `None` when unknown.
+    pub fn nominal_fps(&self) -> Option<f32> {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac.nominal_fps()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 
@@ -296,6 +321,7 @@ impl VideoPlayer {
             log_profile: self.log_profile,
             shuttle_rate,
             reached_end,
+            nominal_fps: self.nominal_fps(),
         }
     }
 }

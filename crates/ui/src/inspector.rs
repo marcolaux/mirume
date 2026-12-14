@@ -47,8 +47,8 @@ use crate::inspector_tabs::{self, EditDelta};
 #[cfg(test)]
 use crate::state::CurveChannel;
 use crate::state::{
-    Action, AiMaskRequestKind, CopyEntry, EditMode, Frame, InspectorFace, MaskPreviewMode, Output, OverlayTool,
-    SnapshotEntry, WindowUi,
+    Action, AiMaskRequestKind, CopyEntry, EditMode, Frame, InspectorFace, KeyboardFocusArea, MaskPreviewMode, Output,
+    OverlayTool, SnapshotEntry, WindowUi,
 };
 use crate::theme::{Palette, semibold};
 use crate::widgets::{self, SliderGradient, SliderScale};
@@ -68,7 +68,7 @@ const OVERVIEW_CANVAS_H: f32 = 90.0;
 const OVERVIEW_NAV_CTRL_H: f32 = 22.0;
 const OVERVIEW_GAP: f32 = 8.0;
 const PINNED_HEADER_H: f32 = 26.0;
-const PINNED_LIST_H: f32 = 68.0;
+const PINNED_LIST_H: f32 = 112.0;
 
 /// Strict color-grading guardrail: the Inspector background is ALWAYS `alpha = 255`
 /// opaque neutral so desktop wallpaper hues never bias color judgement.
@@ -143,6 +143,16 @@ pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
 
 fn show_inspector_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, panel_rect: Rect) {
     let p = f.palette;
+    if !st.has_open_modal()
+        && !Popup::is_any_open(ui.ctx())
+        && ui.ctx().input(|i| {
+            (i.pointer.button_pressed(egui::PointerButton::Primary)
+                || i.pointer.button_pressed(egui::PointerButton::Secondary))
+                && i.pointer.interact_pos().is_some_and(|pos| panel_rect.contains(pos))
+        })
+    {
+        st.focus_area = KeyboardFocusArea::Inspector;
+    }
     // Flush any unsaved NoteEditor draft for the previously selected item BEFORE switching selection!
     sync_or_flush_notes_for_selection(ui.ctx(), st, f, out);
 
@@ -161,7 +171,13 @@ fn show_inspector_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
         panel_rect.max,
     );
 
-    ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| match st.inspector_face {
+    let effective_face = if st.extra.edit_mode_disabled {
+        InspectorFace::Info
+    } else {
+        st.inspector_face
+    };
+
+    ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| match effective_face {
         InspectorFace::Info => {
             egui::Frame::NONE
                 .inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 0 })
@@ -192,8 +208,9 @@ fn show_inspector_header(ui: &mut Ui, header_rect: Rect, st: &WindowUi, f: &Fram
     );
     let has_selection = f.selected_item.is_some() || f.selected_count > 0;
 
-    let mut btn_rects: [Rect; 2] = [Rect::NOTHING; 2];
+    let mut btn_rects: [Rect; 3] = [Rect::NOTHING; 3];
     let mut any_btn_active = false;
+    let mut trailing_left = header_rect.max.x - 8.0;
 
     ui.scope_builder(
         UiBuilder::new()
@@ -209,6 +226,7 @@ fn show_inspector_header(ui: &mut Ui, header_rect: Rect, st: &WindowUi, f: &Fram
                 &f.tr.t("toolbar-inspector-tip"),
             );
             btn_rects[0] = insp_btn.rect;
+            trailing_left = trailing_left.min(insp_btn.rect.min.x);
             any_btn_active |= insp_btn.clicked() || insp_btn.is_pointer_button_down_on();
             if insp_btn.clicked() {
                 out.actions.push(Action::Command(catalog::VIEW_TOGGLE_INSPECTOR, Vec::new()));
@@ -222,6 +240,7 @@ fn show_inspector_header(ui: &mut Ui, header_rect: Rect, st: &WindowUi, f: &Fram
                     &f.tr.t("cmd-develop-export-sheet"),
                 );
                 btn_rects[1] = exp_btn.rect;
+                trailing_left = trailing_left.min(exp_btn.rect.min.x);
                 any_btn_active |= exp_btn.clicked() || exp_btn.is_pointer_button_down_on();
                 if exp_btn.clicked() {
                     out.actions.push(Action::Command(catalog::DEVELOP_EXPORT_SHEET, Vec::new()));
@@ -229,6 +248,32 @@ fn show_inspector_header(ui: &mut Ui, header_rect: Rect, st: &WindowUi, f: &Fram
             }
         },
     );
+
+    // Two-Home Rule (Swift `StatusStrip(home: .panel)`): while the right Inspector
+    // is open in single-item full view, mount the animated JPG|RAW / LOG|709 +
+    // 5-star rating strip directly in the panel's top header band.
+    if crate::status_strip::inspector_hosts_viewer_status_strip(st, f)
+        && let Some(item) = f.selected_item
+    {
+        let strip_left = header_rect.min.x + 10.0;
+        let strip_right = (trailing_left - 6.0).max(strip_left);
+        let strip_rect = Rect::from_min_max(
+            Pos2::new(strip_left, header_rect.min.y),
+            Pos2::new(strip_right, header_rect.max.y),
+        );
+        let pane_id = st.extra.workspace_tree.focused_pane_id;
+        let painted_strip =
+            crate::status_strip::paint_panel_header_strip(ui, strip_rect, p, pane_id, item, st, f, out);
+        if painted_strip.is_positive() {
+            btn_rects[2] = painted_strip.expand(2.0);
+            // Subtle band hairline under the strip controls, stopping before the trailing corner buttons.
+            ui.painter().hline(
+                strip_left..=strip_right,
+                header_rect.max.y - 0.5,
+                Stroke::new(1.0, p.hairline),
+            );
+        }
+    }
 
     let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
     let interact_pos = bg.interact_pointer_pos();
@@ -309,7 +354,7 @@ fn icon_mode_pill<T: Copy + PartialEq>(
     p: &Palette,
     id_salt: &str,
     current: &mut T,
-    items: &[(T, PillGlyph, String)],
+    items: &[(T, PillGlyph, String, bool)],
     alpha: f32,
 ) -> bool {
     if items.is_empty() || alpha <= 0.01 {
@@ -329,23 +374,24 @@ fn icon_mode_pill<T: Copy + PartialEq>(
     let mut seg_hovered = Vec::with_capacity(items.len());
     let interactive = alpha > 0.5;
 
-    for (idx, (val, _glyph, tip)) in items.iter().enumerate() {
+    for (idx, (val, _glyph, tip, enabled)) in items.iter().enumerate() {
         let x = outer_rect.left() + PILL_OUTER_PAD + (idx as f32) * step;
         let seg_rect = Rect::from_min_size(Pos2::new(x, outer_rect.top() + PILL_OUTER_PAD), Vec2::new(PILL_SEG_W, seg_h));
-        let sense = if interactive { Sense::click() } else { Sense::hover() };
+        let seg_interactive = interactive && *enabled;
+        let sense = if seg_interactive { Sense::click() } else { Sense::hover() };
         let mut resp = ui.interact(seg_rect, outer_id.with(idx), sense);
         if interactive && !tip.is_empty() {
             resp = resp.on_hover_text(tip);
         }
-        if interactive && resp.clicked() && *current != *val {
+        if seg_interactive && resp.clicked() && *current != *val {
             *current = *val;
             changed = true;
         }
         seg_rects.push(seg_rect);
-        seg_hovered.push(interactive && resp.hovered());
+        seg_hovered.push(seg_interactive && resp.hovered());
     }
 
-    let active_idx = items.iter().position(|(v, _, _)| *v == *current).unwrap_or(0);
+    let active_idx = items.iter().position(|(v, _, _, _)| *v == *current).unwrap_or(0);
     let anim_idx = ui.ctx().animate_value_with_time(outer_id.with("slide"), active_idx as f32, 0.16);
 
     if ui.is_rect_visible(outer_rect) {
@@ -389,11 +435,17 @@ fn icon_mode_pill<T: Copy + PartialEq>(
 
         // Icons painted cleanly over the sliding capsule
         let icon_size = 13.5;
-        for (idx, ((_val, glyph, _tip), (&seg_rect, &hovered))) in
+        for (idx, ((_val, glyph, _tip, enabled), (&seg_rect, &hovered))) in
             items.iter().zip(seg_rects.iter().zip(seg_hovered.iter())).enumerate()
         {
             let weight = (1.0 - (anim_idx - idx as f32).abs()).clamp(0.0, 1.0);
-            let base_fg = if hovered { p.text } else { lerp_color(p.secondary, p.text, weight) };
+            let base_fg = if !*enabled {
+                p.secondary.gamma_multiply(0.35)
+            } else if hovered {
+                p.text
+            } else {
+                lerp_color(p.secondary, p.text, weight)
+            };
             let icon_rect = Rect::from_center_size(seg_rect.center(), Vec2::splat(icon_size));
             paint_pill_glyph(painter, icon_rect, *glyph, base_fg.gamma_multiply(alpha));
         }
@@ -408,9 +460,16 @@ fn show_footer_pills(ui: &mut Ui, p: &Palette, panel_rect: Rect, st: &mut Window
         panel_rect.max,
     );
 
+    let edit_disabled = st.extra.edit_mode_disabled;
+    let effective_face = if edit_disabled {
+        InspectorFace::Info
+    } else {
+        st.inspector_face
+    };
+
     // Info face scrolls behind the floating pills (soft top fade); Edit face pins Snapshots/History above them.
     let solid_bg = opaque_inspector_bg(p);
-    if st.inspector_face == InspectorFace::Info {
+    if effective_face == InspectorFace::Info {
         paint_footer_fade(ui.painter(), footer_rect, solid_bg);
     } else {
         ui.painter().rect_filled(footer_rect, CornerRadius::ZERO, solid_bg);
@@ -434,30 +493,56 @@ fn show_footer_pills(ui: &mut Ui, p: &Palette, panel_rect: Rect, st: &mut Window
     let right_rect =
         Rect::from_min_size(Pos2::new(pair_left + pill_w + PILL_PAIR_GAP, pill_top), Vec2::new(pill_w, PILL_HEIGHT));
 
+    let edit_tip = if edit_disabled {
+        f.tr.t("viewer-edit-disabled-multi")
+    } else {
+        f.tr.t("inspector-tab-edit")
+    };
     let face_items = [
-        (InspectorFace::Info, PillGlyph::Icon(Icon::Info), f.tr.t("inspector-tab-info")),
-        (InspectorFace::Edit, PillGlyph::Pencil, f.tr.t("inspector-tab-edit")),
+        (InspectorFace::Info, PillGlyph::Icon(Icon::Info), f.tr.t("inspector-tab-info"), true),
+        (InspectorFace::Edit, PillGlyph::Pencil, edit_tip, !edit_disabled),
     ];
     let mode_items = [
-        (EditMode::Easy, PillGlyph::Icon(Icon::Sparkles), f.tr.t("inspector-mode-easy")),
-        (EditMode::Advanced, PillGlyph::Icon(Icon::Sliders), f.tr.t("inspector-mode-advanced")),
+        (EditMode::Easy, PillGlyph::Icon(Icon::Sparkles), f.tr.t("inspector-mode-easy"), true),
+        (EditMode::Advanced, PillGlyph::Icon(Icon::Sliders), f.tr.t("inspector-mode-advanced"), true),
     ];
 
     // Left pill always stays at the exact same horizontal slot (zero jump when toggling Info <-> Edit).
+    let mut display_face = effective_face;
     ui.scope_builder(UiBuilder::new().max_rect(left_rect), |ui| {
-        icon_mode_pill(ui, p, "inspector-face-pill", &mut st.inspector_face, &face_items, 1.0);
+        if icon_mode_pill(ui, p, "inspector-face-pill", &mut display_face, &face_items, 1.0) {
+            st.inspector_face = display_face;
+        }
     });
 
-    // Right pill smoothly fades in/out inside the reserved slot on the Edit face.
+    // Right pill smoothly fades in/out inside the reserved slot on the Edit face (hidden when edit is disabled).
     let edit_alpha = ui.ctx().animate_bool_with_time(
         egui::Id::unique("inspector-edit-mode-pill-alpha"),
-        st.inspector_face == InspectorFace::Edit,
-        0.14,
+        !edit_disabled && display_face == InspectorFace::Edit,
+        if st.extra.reduce_motion { 0.0 } else { 0.14 },
     );
     if edit_alpha > 0.01 {
+        let prev_mode = st.edit_mode;
         ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
             icon_mode_pill(ui, p, "inspector-edit-mode-pill", &mut st.edit_mode, &mode_items, edit_alpha);
         });
+        // Switching Advanced -> Easy clears any selected local layer & mask overlay tool
+        // so Easy sliders never silently edit a hidden layer mask.
+        if prev_mode == EditMode::Advanced && st.edit_mode == EditMode::Easy {
+            st.active_layer_idx = None;
+            if matches!(
+                st.overlay_tool,
+                OverlayTool::MaskBrush
+                    | OverlayTool::MaskLinear
+                    | OverlayTool::MaskRadial
+                    | OverlayTool::MaskControlPoint
+                    | OverlayTool::MaskAiSelect
+                    | OverlayTool::Heal
+                    | OverlayTool::Clone
+            ) {
+                st.overlay_tool = OverlayTool::None;
+            }
+        }
     }
 }
 
@@ -783,24 +868,42 @@ fn show_single_item_info(
 
     ui.add_space(8.0);
 
-    // Interactive star rating + Reject toggle button
-    ui.horizontal(|ui| {
-        if let Some(new_rating) = widgets::star_rating_bar(ui, p, item.rating.unwrap_or(0), 14.5) {
-            out.actions.push(Action::SetRating(new_rating));
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let tip = f.tr.t("ctx-reject");
-            if reject_icon_button(ui, p, item.is_rejected, &tip).clicked() {
-                out.actions.push(Action::ToggleReject);
+    // When the Inspector header already hosts the Viewer's StatusStrip, avoid
+    // duplicating the 5-star row here (matching Swift `MetadataInspectorView.showsRating`);
+    // keep the Reject toggle neatly paired beside the color label picker.
+    let header_shows_rating = crate::status_strip::inspector_hosts_viewer_status_strip(st, f);
+    if !header_shows_rating {
+        // Interactive star rating + Reject toggle button
+        ui.horizontal(|ui| {
+            if let Some(new_rating) = widgets::star_rating_bar(ui, p, item.rating.unwrap_or(0), 14.5) {
+                out.actions.push(Action::SetRating(new_rating));
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tip = f.tr.t("ctx-reject");
+                if reject_icon_button(ui, p, item.is_rejected, &tip).clicked() {
+                    out.actions.push(Action::ToggleReject);
+                }
+            });
         });
-    });
 
-    ui.add_space(4.0);
+        ui.add_space(4.0);
 
-    // Color label picker
-    if let Some(lbl) = widgets::color_label_picker(ui, p, item.label.as_deref()) {
-        out.actions.push(Action::SetColorLabel(lbl.map(str::to_owned)));
+        // Color label picker
+        if let Some(lbl) = widgets::color_label_picker(ui, p, item.label.as_deref()) {
+            out.actions.push(Action::SetColorLabel(lbl.map(str::to_owned)));
+        }
+    } else {
+        ui.horizontal(|ui| {
+            if let Some(lbl) = widgets::color_label_picker(ui, p, item.label.as_deref()) {
+                out.actions.push(Action::SetColorLabel(lbl.map(str::to_owned)));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tip = f.tr.t("ctx-reject");
+                if reject_icon_button(ui, p, item.is_rejected, &tip).clicked() {
+                    out.actions.push(Action::ToggleReject);
+                }
+            });
+        });
     }
 
     ui.add_space(8.0);
@@ -1350,6 +1453,9 @@ fn show_copy_row(ui: &mut Ui, p: &Palette, f: &Frame<'_>, copy: &CopyEntry, sele
 // ============================================================================
 
 fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, bottom_clearance: f32) {
+    if st.extra.edit_mode_disabled {
+        return;
+    }
     let p = f.palette;
     let (Some(recipe_ref), Some(item)) = (f.recipe, f.selected_item) else {
         egui::Frame::NONE
@@ -1367,6 +1473,7 @@ fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
     let layer_count = recipe.effective_mask_layers().len();
     if st.active_layer_idx.is_some_and(|i| i >= layer_count) {
         st.active_layer_idx = None;
+        st.layer_component_selected = false;
     }
     if st.renaming_layer_idx.is_some_and(|i| i >= layer_count) {
         st.renaming_layer_idx = None;
@@ -1412,6 +1519,24 @@ fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
     if st.edit_mode == EditMode::Advanced {
         show_pinned_layers_panel(ui, p, st, f, &mut recipe, &mut delta, out);
         paint_full_hairline(ui, p, full_rect.x_range());
+
+        // Pressing Backspace / Delete with a layer or mask selected (when focus is in
+        // Inspector or Viewer, not typing or renaming) deletes the selected layer / mask.
+        if st.active_layer_idx.is_some()
+            && st.renaming_layer_idx.is_none()
+            && matches!(st.focus_area, KeyboardFocusArea::Inspector | KeyboardFocusArea::Viewer)
+            && !st.has_open_modal()
+            && !Popup::is_any_open(ui.ctx())
+            && !ui.ctx().egui_wants_keyboard_input()
+        {
+            let delete_pressed = ui.ctx().input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, Key::Backspace)
+                    || input.consume_key(egui::Modifiers::NONE, Key::Delete)
+            });
+            if delete_pressed && delete_selected_layer_or_mask(st, &mut recipe, out) {
+                delta.commit = true;
+            }
+        }
     }
 
     // ── Middle (Scrollable Tool Area) — exact height above Pinned Footer ────
@@ -1782,7 +1907,8 @@ fn show_multi_zone_strip(ui: &mut Ui, p: &Palette, st: &mut WindowUi, out: &mut 
             if active {
                 painter.rect_stroke(chip.expand(0.6), r, Stroke::new(1.6, p.accent), StrokeKind::Outside);
             } else if hovered {
-                painter.rect_stroke(chip, r, Stroke::new(1.2, Color32::WHITE), StrokeKind::Inside);
+                let hover_stroke = if z >= 8 { Color32::from_rgb(0x16, 0x16, 0x18) } else { Color32::WHITE };
+                painter.rect_stroke(chip, r, Stroke::new(1.2, hover_stroke), StrokeKind::Inside);
             } else {
                 painter.rect_stroke(chip, r, Stroke::new(1.0, p.hairline), StrokeKind::Inside);
             }
@@ -1860,59 +1986,43 @@ fn show_overview_section(
         );
     });
 
-    if !st.histogram_open && !st.navigator_open {
-        return;
-    }
+    if st.histogram_open || st.navigator_open {
+        ui.add_space(5.0);
 
-    ui.add_space(5.0);
+        match (st.histogram_open, st.navigator_open) {
+            (true, true) => {
+                let body_h = OVERVIEW_CANVAS_H + 4.0 + OVERVIEW_NAV_CTRL_H;
+                let (body_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, body_h), Sense::hover());
+                let left_col = Rect::from_min_size(body_rect.min, Vec2::new(col_w, body_h));
+                let right_x = body_rect.min.x + col_w + OVERVIEW_GAP;
+                let right_col = Rect::from_min_size(
+                    Pos2::new(right_x, body_rect.min.y),
+                    Vec2::new((body_rect.max.x - right_x).max(56.0), body_h),
+                );
 
-    match (st.histogram_open, st.navigator_open) {
-        (true, true) => {
-            let body_h = OVERVIEW_CANVAS_H + 4.0 + OVERVIEW_NAV_CTRL_H;
-            let (body_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, body_h), Sense::hover());
-            let left_col = Rect::from_min_size(body_rect.min, Vec2::new(col_w, body_h));
-            let right_x = body_rect.min.x + col_w + OVERVIEW_GAP;
-            let right_col = Rect::from_min_size(
-                Pos2::new(right_x, body_rect.min.y),
-                Vec2::new((body_rect.max.x - right_x).max(56.0), body_h),
-            );
-
-            ui.scope_builder(UiBuilder::new().max_rect(left_col), |ui| {
+                ui.scope_builder(UiBuilder::new().max_rect(left_col), |ui| {
+                    show_inspector_histogram(ui, p, st, f.histogram.map(|h| h.as_ref()), OVERVIEW_CANVAS_H, out);
+                    ui.add_space(4.0);
+                    show_multi_zone_strip(ui, p, st, out);
+                });
+                ui.scope_builder(UiBuilder::new().max_rect(right_col), |ui| {
+                    show_navigator_canvas(ui, p, st, f, item, OVERVIEW_CANVAS_H, out);
+                    ui.add_space(4.0);
+                    show_navigator_controls(ui, p, st, f, OVERVIEW_NAV_CTRL_H, out);
+                });
+            }
+            (true, false) => {
                 show_inspector_histogram(ui, p, st, f.histogram.map(|h| h.as_ref()), OVERVIEW_CANVAS_H, out);
                 ui.add_space(4.0);
                 show_multi_zone_strip(ui, p, st, out);
-            });
-            ui.scope_builder(UiBuilder::new().max_rect(right_col), |ui| {
+            }
+            (false, true) => {
                 show_navigator_canvas(ui, p, st, f, item, OVERVIEW_CANVAS_H, out);
                 ui.add_space(4.0);
                 show_navigator_controls(ui, p, st, f, OVERVIEW_NAV_CTRL_H, out);
-            });
+            }
+            (false, false) => {}
         }
-        (true, false) => {
-            show_inspector_histogram(ui, p, st, f.histogram.map(|h| h.as_ref()), OVERVIEW_CANVAS_H, out);
-            ui.add_space(4.0);
-            show_multi_zone_strip(ui, p, st, out);
-        }
-        (false, true) => {
-            show_navigator_canvas(ui, p, st, f, item, OVERVIEW_CANVAS_H, out);
-            ui.add_space(4.0);
-            show_navigator_controls(ui, p, st, f, OVERVIEW_NAV_CTRL_H, out);
-        }
-        (false, false) => {}
-    }
-
-    // Live hovered pointer RGB % + Ansel Adams Zone readout line when hovering the photo
-    if let Some(([pr, pg, pb], pzone)) = st.extra.pointer_rgb_zone {
-        ui.add_space(3.0);
-        let r_pct = (pr.clamp(0.0, 1.0) * 100.0).round() as u32;
-        let g_pct = (pg.clamp(0.0, 1.0) * 100.0).round() as u32;
-        let b_pct = (pb.clamp(0.0, 1.0) * 100.0).round() as u32;
-        let z_lbl = ZONE_ROMAN[usize::from(pzone.min(10))];
-        ui.label(
-            RichText::new(format!("R {r_pct}%  G {g_pct}%  B {b_pct}%  ·  Zone {z_lbl}"))
-                .font(FontId::new(10.0, FontFamily::Monospace))
-                .color(p.secondary),
-        );
     }
 
     // Quick Diagnostic Pill Toggles: Focus Peaking (P) + Strength Popover, Clipping (W), 100% Loupe, Active Zones Clear
@@ -2127,6 +2237,13 @@ fn show_navigator_canvas(
     let nav_active = f.viewing || f.split_active;
     let sense = if nav_active { Sense::click_and_drag() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), sense);
+    if nav_active {
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+    }
 
     let inner = rect.shrink(2.0);
     // Prefer live edited preview texture when its `file_key` matches `item.key`!
@@ -2171,8 +2288,8 @@ fn show_navigator_canvas(
         paint_photo_glyph(painter, glyph_rect, Color32::from_white_alpha(55));
     }
 
-    // Viewport visible rectangle overlay when viewer or split is active
-    if nav_active {
+    // Viewport visible rectangle overlay when viewer or split is active (hidden while cropping)
+    if nav_active && st.overlay_tool != OverlayTool::Crop {
         let [raw_x, raw_y, raw_w, raw_h] = f.viewer_visible_rect;
         let vx = raw_x.clamp(0.0, 1.0);
         let vy = raw_y.clamp(0.0, 1.0);
@@ -2218,7 +2335,7 @@ fn show_navigator_canvas(
     painter.rect_stroke(rect, radius, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
 }
 
-fn show_navigator_controls(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, height: f32, out: &mut Output) {
+fn show_navigator_controls(ui: &mut Ui, p: &Palette, _st: &mut WindowUi, f: &Frame<'_>, height: f32, out: &mut Output) {
     let w = ui.available_width().max(56.0);
     let nav_active = f.viewing || f.split_active;
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
@@ -2239,10 +2356,6 @@ fn show_navigator_controls(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fram
                     out.actions.push(Action::ViewerSetActual);
                 }
             });
-            if diag_micro_pill(ui, p, "Loupe", st.diagnostics.loupe_100).clicked() {
-                st.diagnostics.loupe_100 = !st.diagnostics.loupe_100;
-                out.actions.push(Action::SetDiagnostics(st.diagnostics));
-            }
 
             if nav_active
                 && let Some(pct) = f.viewer_zoom_pct
@@ -2321,16 +2434,16 @@ pub fn ensure_mask_layers(recipe: &mut EditRecipe) -> &mut Vec<MaskLayer> {
 
 fn mask_shape_short_label(shape: &MaskShape) -> &'static str {
     match shape {
-        MaskShape::Full => "Full",
+        MaskShape::Full => "Everything",
         MaskShape::Brush(_) => "Brush",
-        MaskShape::Linear(_) => "Linear",
-        MaskShape::Radial(g) if g.falloff == RadialFalloff::Bell => "Control Pt",
-        MaskShape::Radial(_) => "Radial",
-        MaskShape::Subject => "AI Subject",
-        MaskShape::People => "AI People",
+        MaskShape::Linear(_) => "Linear Gradient",
+        MaskShape::Radial(g) if g.falloff == RadialFalloff::Bell => "Control Point",
+        MaskShape::Radial(_) => "Radial Gradient",
+        MaskShape::Subject => "Subject",
+        MaskShape::People => "People",
         MaskShape::Select(_) => "AI Select",
-        MaskShape::ColorRange(_) => "Color",
-        MaskShape::LuminanceRange(_) => "Luma",
+        MaskShape::ColorRange(_) => "Color Range",
+        MaskShape::LuminanceRange(_) => "Luminance Range",
         MaskShape::Face(fr) => match fr.part {
             FacePart::Skin => "Skin",
             FacePart::Eyes => "Eyes",
@@ -2341,29 +2454,61 @@ fn mask_shape_short_label(shape: &MaskShape) -> &'static str {
     }
 }
 
-fn mask_layer_badge(layer: &MaskLayer) -> String {
-    if let Some(ref ret) = layer.retouch {
-        return match ret.mode {
-            RetouchMode::Heal => "Heal".to_owned(),
-            RetouchMode::Clone => "Clone".to_owned(),
-        };
-    }
-    let count = layer.mask.components.len();
-    let first = layer.mask.components.first().map_or("Empty", |c| mask_shape_short_label(&c.shape));
-    if count > 1 {
-        format!("{first} +{count}")
-    } else if layer.mask.components.first().is_some_and(|c| c.is_inverted) {
-        format!("{first} · Inv")
-    } else {
-        first.to_owned()
+fn mask_shape_icon(shape: &MaskShape) -> Icon {
+    match shape {
+        MaskShape::Full => Icon::Layers,
+        MaskShape::Brush(_) => Icon::Brush,
+        MaskShape::Linear(_) => Icon::MaskLinear,
+        MaskShape::Radial(g) if g.falloff == RadialFalloff::Bell => Icon::Focus,
+        MaskShape::Radial(_) => Icon::MaskRadial,
+        MaskShape::Subject | MaskShape::People | MaskShape::Select(_) => Icon::Sparkles,
+        MaskShape::ColorRange(_) => Icon::Palette,
+        MaskShape::LuminanceRange(_) => Icon::MaskLuma,
+        MaskShape::Face(_) => Icon::Person,
     }
 }
 
-fn component_mode_label(mode: MaskComponentMode) -> &'static str {
+fn overlay_tool_for_component(layer: &MaskLayer, comp: &MaskComponent) -> OverlayTool {
+    if let Some(ref ret) = layer.retouch {
+        return match ret.mode {
+            RetouchMode::Heal => OverlayTool::Heal,
+            RetouchMode::Clone => OverlayTool::Clone,
+        };
+    }
+    match &comp.shape {
+        MaskShape::Brush(_) => OverlayTool::MaskBrush,
+        MaskShape::Linear(_) => OverlayTool::MaskLinear,
+        MaskShape::Radial(g) if g.falloff == RadialFalloff::Bell => OverlayTool::MaskControlPoint,
+        MaskShape::Radial(_) => OverlayTool::MaskRadial,
+        MaskShape::Select(_) => OverlayTool::MaskAiSelect,
+        _ => OverlayTool::None,
+    }
+}
+
+fn sync_overlay_tool_for_selection(st: &mut WindowUi, recipe: &EditRecipe, out: &mut Output) {
+    let next = st
+        .active_layer_idx
+        .and_then(|li| recipe.effective_mask_layers().get(li).cloned())
+        .and_then(|layer| {
+            let ci = st.active_component_idx.min(layer.mask.components.len().saturating_sub(1));
+            layer
+                .mask
+                .components
+                .get(ci)
+                .map(|c| overlay_tool_for_component(&layer, c))
+        })
+        .unwrap_or(OverlayTool::None);
+    if st.overlay_tool != next {
+        st.overlay_tool = next;
+        out.actions.push(Action::SetOverlayTool(next));
+    }
+}
+
+fn component_mode_short_glyph(mode: MaskComponentMode) -> &'static str {
     match mode {
-        MaskComponentMode::Add => "Add",
-        MaskComponentMode::Subtract => "Sub",
-        MaskComponentMode::Intersect => "Int",
+        MaskComponentMode::Add => "+",
+        MaskComponentMode::Subtract => "−",
+        MaskComponentMode::Intersect => "∩",
     }
 }
 
@@ -2375,15 +2520,34 @@ fn next_component_mode(mode: MaskComponentMode) -> MaskComponentMode {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+fn paint_eraser_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = (rect.width().min(rect.height()) * 0.42).max(3.5);
+    let pts = vec![
+        Pos2::new(c.x - s * 0.2, c.y - s * 0.85),
+        Pos2::new(c.x + s * 0.95, c.y + s * 0.05),
+        Pos2::new(c.x + s * 0.15, c.y + s * 0.85),
+        Pos2::new(c.x - s * 0.95, c.y - s * 0.05),
+        Pos2::new(c.x - s * 0.2, c.y - s * 0.85),
+    ];
+    painter.add(egui::Shape::line(pts, Stroke::new(1.3, color)));
+    painter.line_segment(
+        [Pos2::new(c.x - s * 0.35, c.y + s * 0.85), Pos2::new(c.x + s * 0.95, c.y + s * 0.85)],
+        Stroke::new(1.2, color),
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NewLayerPreset {
     Brush,
     Linear,
     Radial,
     ControlPoint,
     AiSubject,
+    AiBackground,
     AiPeople,
     AiSelect,
+    Full,
     ColorRange,
     LuminanceRange,
     FacePart(FacePart),
@@ -2396,15 +2560,15 @@ impl NewLayerPreset {
         match self {
             Self::Brush | Self::Heal | Self::Clone => MaskShape::Brush(BrushStrokes::default()),
             Self::Linear => MaskShape::Linear(LinearGradient {
-                start: NormalizedPoint::new(0.5, 0.05),
-                end: NormalizedPoint::new(0.5, 0.55),
+                start: NormalizedPoint::new(0.5, 0.35),
+                end: NormalizedPoint::new(0.5, 0.65),
                 tone: 0.0,
                 color: 0.0,
             }),
             Self::Radial => MaskShape::Radial(RadialGradient {
                 center: NormalizedPoint::new(0.5, 0.5),
-                radius_x: 0.30,
-                radius_y: 0.30,
+                radius_x: 0.25,
+                radius_y: 0.18,
                 angle: 0.0,
                 feather: 50.0,
                 falloff: RadialFalloff::Plain,
@@ -2413,41 +2577,50 @@ impl NewLayerPreset {
             }),
             Self::ControlPoint => MaskShape::Radial(RadialGradient {
                 center: NormalizedPoint::new(0.5, 0.5),
-                radius_x: 0.22,
-                radius_y: 0.22,
+                radius_x: 0.12,
+                radius_y: 0.12,
                 angle: 0.0,
-                feather: 60.0,
+                feather: 100.0,
                 falloff: RadialFalloff::Bell,
-                tone: 55.0,
-                color: 55.0,
+                tone: 50.0,
+                color: 50.0,
             }),
-            Self::AiSubject => MaskShape::Subject,
+            Self::AiSubject | Self::AiBackground => MaskShape::Subject,
             Self::AiPeople => MaskShape::People,
             Self::AiSelect => MaskShape::Select(AiSelection::default()),
-            Self::ColorRange => MaskShape::ColorRange(ColorRange { hue: 200.0, width: 30.0, smoothness: 20.0 }),
+            Self::Full => MaskShape::Full,
+            Self::ColorRange => MaskShape::ColorRange(ColorRange { hue: 30.0, width: 30.0, smoothness: 20.0 }),
             Self::LuminanceRange => {
-                MaskShape::LuminanceRange(LuminanceRange { low: 0.55, high: 1.0, softness: 0.15 })
+                MaskShape::LuminanceRange(LuminanceRange { low: 0.6, high: 1.0, softness: 0.1 })
             }
             Self::FacePart(part) => MaskShape::Face(FaceRegion { part, face: None }),
         }
     }
 
+    fn create_component(self) -> MaskComponent {
+        let mut comp = MaskComponent::new(self.create_shape());
+        if self == Self::AiBackground {
+            comp.is_inverted = true;
+        }
+        comp
+    }
+
+    fn is_ai(self) -> bool {
+        matches!(self, Self::AiSubject | Self::AiBackground | Self::AiPeople | Self::AiSelect)
+    }
+
     fn base_name(self) -> &'static str {
         match self {
-            Self::Brush => "Brush",
-            Self::Linear => "Linear Gradient",
-            Self::Radial => "Radial Gradient",
-            Self::ControlPoint => "Control Point",
-            Self::AiSubject => "AI Subject",
-            Self::AiPeople => "AI People",
-            Self::AiSelect => "AI Select",
-            Self::ColorRange => "Color Range",
-            Self::LuminanceRange => "Luminance Range",
-            Self::FacePart(FacePart::Skin) => "Face · Skin",
-            Self::FacePart(FacePart::Eyes) => "Face · Eyes",
-            Self::FacePart(FacePart::Irises) => "Face · Irises",
-            Self::FacePart(FacePart::Teeth) => "Face · Teeth",
-            Self::FacePart(FacePart::Lips) => "Face · Lips",
+            Self::Brush | Self::Linear | Self::Radial | Self::ControlPoint | Self::AiSelect | Self::Full
+            | Self::ColorRange | Self::LuminanceRange => "Layer",
+            Self::AiSubject => "Subject",
+            Self::AiBackground => "Background",
+            Self::AiPeople => "People",
+            Self::FacePart(FacePart::Skin) => "Portrait · Skin",
+            Self::FacePart(FacePart::Eyes) => "Portrait · Eyes",
+            Self::FacePart(FacePart::Irises) => "Portrait · Irises",
+            Self::FacePart(FacePart::Teeth) => "Portrait · Teeth",
+            Self::FacePart(FacePart::Lips) => "Portrait · Lips",
             Self::Heal => "Heal",
             Self::Clone => "Clone",
         }
@@ -2460,11 +2633,78 @@ impl NewLayerPreset {
             Self::Radial => Some(OverlayTool::MaskRadial),
             Self::ControlPoint => Some(OverlayTool::MaskControlPoint),
             Self::AiSelect => Some(OverlayTool::MaskAiSelect),
-            Self::ColorRange => Some(OverlayTool::EyedropperColorRange),
             Self::Heal => Some(OverlayTool::Heal),
             Self::Clone => Some(OverlayTool::Clone),
             _ => None,
         }
+    }
+
+    fn matches_component(self, comp: &MaskComponent) -> bool {
+        match (self, &comp.shape) {
+            (Self::Brush, MaskShape::Brush(_)) => comp.mode == MaskComponentMode::Add,
+            (Self::Linear, MaskShape::Linear(_)) => true,
+            (Self::Radial, MaskShape::Radial(g)) => g.falloff == RadialFalloff::Plain,
+            (Self::ControlPoint, MaskShape::Radial(g)) => g.falloff == RadialFalloff::Bell,
+            (Self::AiSelect, MaskShape::Select(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+fn next_unique_layer_name(layers: &[MaskLayer], base: &str) -> String {
+    if !layers.iter().any(|l| l.name == base) {
+        return base.to_owned();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base} {n}");
+        if !layers.iter().any(|l| l.name == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn emit_preset_side_effects(
+    preset: NewLayerPreset,
+    layer_idx: usize,
+    component_idx: usize,
+    st: &mut WindowUi,
+    out: &mut Output,
+) {
+    if preset.is_ai() {
+        if st.mask_preview_mode == MaskPreviewMode::Off {
+            st.mask_preview_mode = MaskPreviewMode::Red;
+        }
+        st.show_mask_overlay = true;
+    }
+    let tool = preset.overlay_tool().unwrap_or(OverlayTool::None);
+    st.overlay_tool = tool;
+    out.actions.push(Action::SetOverlayTool(tool));
+
+    match preset {
+        NewLayerPreset::AiSubject | NewLayerPreset::AiBackground => {
+            out.actions.push(Action::RequestAiMask {
+                layer_idx,
+                component_idx,
+                kind: AiMaskRequestKind::Subject,
+            });
+        }
+        NewLayerPreset::AiPeople => {
+            out.actions.push(Action::RequestAiMask {
+                layer_idx,
+                component_idx,
+                kind: AiMaskRequestKind::People,
+            });
+        }
+        NewLayerPreset::FacePart(part) => {
+            out.actions.push(Action::RequestAiFaceMaskForFace {
+                layer_idx,
+                part,
+                face_idx: st.selected_face_idx,
+            });
+        }
+        _ => {}
     }
 }
 
@@ -2476,73 +2716,173 @@ fn add_new_mask_layer(
     out: &mut Output,
 ) {
     let layers = ensure_mask_layers(recipe);
-    let n = layers.len() + 1;
-    let name = format!("{} {n}", preset.base_name());
-    let mask = SwiftMask { components: vec![MaskComponent::new(preset.create_shape())], feather: 0.0 };
+    let name = next_unique_layer_name(layers, preset.base_name());
+    let mask = SwiftMask { components: vec![preset.create_component()], feather: 0.0 };
     let mut layer = MaskLayer::new(name, mask, EditRecipe::default());
     layer.retouch = match preset {
-        NewLayerPreset::Heal => Some(Retouch { mode: RetouchMode::Heal, offset: NormalizedPoint::new(0.06, 0.0) }),
-        NewLayerPreset::Clone => Some(Retouch { mode: RetouchMode::Clone, offset: NormalizedPoint::new(0.06, 0.0) }),
+        NewLayerPreset::Heal => Some(Retouch { mode: RetouchMode::Heal, offset: NormalizedPoint::new(0.03, 0.0) }),
+        NewLayerPreset::Clone => Some(Retouch { mode: RetouchMode::Clone, offset: NormalizedPoint::new(0.03, 0.0) }),
         _ => None,
     };
     layers.push(layer);
     let idx = layers.len() - 1;
     st.active_layer_idx = Some(idx);
     st.active_component_idx = 0;
+    st.layer_component_selected = false;
+    st.brush_erase = false;
     st.renaming_layer_idx = None;
     delta.commit = true;
+    emit_preset_side_effects(preset, idx, 0, st, out);
+}
 
-    if let Some(tool) = preset.overlay_tool() {
-        st.overlay_tool = tool;
-        out.actions.push(Action::SetOverlayTool(tool));
+fn add_component_to_layer(
+    layer_idx: usize,
+    preset: NewLayerPreset,
+    st: &mut WindowUi,
+    recipe: &mut EditRecipe,
+    delta: &mut EditDelta,
+    out: &mut Output,
+) {
+    let layers = ensure_mask_layers(recipe);
+    let Some(layer) = layers.get_mut(layer_idx) else { return };
+    layer.mask.components.push(preset.create_component());
+    let ci = layer.mask.components.len() - 1;
+    st.active_layer_idx = Some(layer_idx);
+    st.active_component_idx = ci;
+    st.layer_component_selected = true;
+    st.brush_erase = false;
+    st.renaming_layer_idx = None;
+    delta.commit = true;
+    emit_preset_side_effects(preset, layer_idx, ci, st, out);
+}
+
+/// Swift `LayersPanel.useTool`: if no active layer, creates a new layer; if a layer is active,
+/// selects the first matching component (unless `⌥` is held, which always appends a new component).
+fn use_quick_mask_tool(
+    preset: NewLayerPreset,
+    force_new_component: bool,
+    st: &mut WindowUi,
+    recipe: &mut EditRecipe,
+    delta: &mut EditDelta,
+    out: &mut Output,
+) {
+    if let Some(idx) = st.active_layer_idx {
+        let layers = recipe.effective_mask_layers();
+        if let Some(layer) = layers.get(idx) {
+            if !force_new_component
+                && let Some(ci) = layer.mask.components.iter().position(|c| preset.matches_component(c))
+            {
+                st.active_component_idx = ci;
+                st.brush_erase = false;
+                if let Some(tool) = preset.overlay_tool() {
+                    st.overlay_tool = tool;
+                    out.actions.push(Action::SetOverlayTool(tool));
+                }
+                if preset.is_ai() {
+                    if st.mask_preview_mode == MaskPreviewMode::Off {
+                        st.mask_preview_mode = MaskPreviewMode::Red;
+                    }
+                    st.show_mask_overlay = true;
+                }
+                return;
+            }
+            add_component_to_layer(idx, preset, st, recipe, delta, out);
+            return;
+        }
     }
-    match preset {
-        NewLayerPreset::AiSubject => {
-            out.actions.push(Action::RequestAiMask { layer_idx: idx, kind: AiMaskRequestKind::Subject });
-        }
-        NewLayerPreset::AiPeople => {
-            out.actions.push(Action::RequestAiMask { layer_idx: idx, kind: AiMaskRequestKind::People });
-        }
-        NewLayerPreset::FacePart(part) => {
-            out.actions.push(Action::RequestAiFaceMaskForFace {
-                layer_idx: idx,
-                part,
-                face_idx: st.selected_face_idx,
-            });
-        }
-        _ => {}
+    add_new_mask_layer(preset, st, recipe, delta, out);
+}
+
+/// Swift `LayersPanel.useAI`: adds AI component to active layer if one is selected, else new AI layer.
+fn use_ai_mask_tool(
+    preset: NewLayerPreset,
+    st: &mut WindowUi,
+    recipe: &mut EditRecipe,
+    delta: &mut EditDelta,
+    out: &mut Output,
+) {
+    if let Some(idx) = st.active_layer_idx
+        && idx < recipe.effective_mask_layers().len()
+    {
+        add_component_to_layer(idx, preset, st, recipe, delta, out);
+    } else {
+        add_new_mask_layer(preset, st, recipe, delta, out);
     }
 }
 
-/// Returns true if `layer` already contains a single untouched component of `preset`'s shape
-/// (so clicking the quick-mask toolbar button toggles/activates its `OverlayTool` instead of
-/// creating duplicate empty layers!).
-fn layer_has_single_untouched_preset(layer: &MaskLayer, preset: NewLayerPreset) -> bool {
-    if layer.mask.components.len() != 1 {
-        return false;
+/// Swift `LayersPanel.toggleErase`: on a brush-only layer toggles `st.brush_erase`; on mixed/non-brush
+/// layers (e.g. Subject or Gradient), selects or appends a `.subtract` Brush component so erasing cuts in.
+fn toggle_smart_erase(
+    st: &mut WindowUi,
+    recipe: &mut EditRecipe,
+    delta: &mut EditDelta,
+    out: &mut Output,
+) {
+    let Some(idx) = st.active_layer_idx else { return };
+    let layers = ensure_mask_layers(recipe);
+    let Some(layer) = layers.get_mut(idx) else { return };
+    let cur_ci = st.active_component_idx.min(layer.mask.components.len().saturating_sub(1));
+    let currently_erasing = layer.mask.components.get(cur_ci).is_some_and(|c| {
+        matches!(c.shape, MaskShape::Brush(_)) && (st.brush_erase || c.mode == MaskComponentMode::Subtract)
+    });
+
+    if currently_erasing {
+        st.brush_erase = false;
+        if let Some(add_brush) = layer
+            .mask
+            .components
+            .iter()
+            .position(|c| matches!(c.shape, MaskShape::Brush(_)) && c.mode == MaskComponentMode::Add)
+        {
+            st.active_component_idx = add_brush;
+        } else if let Some(first_non_sub) = layer
+            .mask
+            .components
+            .iter()
+            .position(|c| !(matches!(c.shape, MaskShape::Brush(_)) && c.mode == MaskComponentMode::Subtract))
+        {
+            st.active_component_idx = first_non_sub;
+        }
+        sync_overlay_tool_for_selection(st, recipe, out);
+        return;
     }
-    let comp = &layer.mask.components[0];
-    if comp.is_inverted {
-        return false;
-    }
-    match preset {
-        NewLayerPreset::Brush => {
-            layer.retouch.is_none() && matches!(&comp.shape, MaskShape::Brush(b) if b.strokes.is_empty())
+
+    let brush_only = !layer.mask.components.is_empty()
+        && layer.mask.components.iter().all(|c| matches!(c.shape, MaskShape::Brush(_)));
+    if brush_only
+        && let Some(add_brush) = layer
+            .mask
+            .components
+            .iter()
+            .position(|c| matches!(c.shape, MaskShape::Brush(_)) && c.mode == MaskComponentMode::Add)
+    {
+        st.active_component_idx = add_brush;
+        st.brush_erase = true;
+        let tool = match layer.retouch.as_ref().map(|r| r.mode) {
+            Some(RetouchMode::Heal) => OverlayTool::Heal,
+            Some(RetouchMode::Clone) => OverlayTool::Clone,
+            None => OverlayTool::MaskBrush,
+        };
+        st.overlay_tool = tool;
+        out.actions.push(Action::SetOverlayTool(tool));
+    } else {
+        st.brush_erase = false;
+        if let Some(sub_brush) = layer
+            .mask
+            .components
+            .iter()
+            .position(|c| matches!(c.shape, MaskShape::Brush(_)) && c.mode == MaskComponentMode::Subtract)
+        {
+            st.active_component_idx = sub_brush;
+        } else {
+            let mut sub = MaskComponent::new(MaskShape::Brush(BrushStrokes::default()));
+            sub.mode = MaskComponentMode::Subtract;
+            layer.mask.components.push(sub);
+            st.active_component_idx = layer.mask.components.len() - 1;
+            delta.commit = true;
         }
-        NewLayerPreset::Heal => {
-            layer.retouch.as_ref().is_some_and(|r| r.mode == RetouchMode::Heal)
-                && matches!(&comp.shape, MaskShape::Brush(b) if b.strokes.is_empty())
-        }
-        NewLayerPreset::Clone => {
-            layer.retouch.as_ref().is_some_and(|r| r.mode == RetouchMode::Clone)
-                && matches!(&comp.shape, MaskShape::Brush(b) if b.strokes.is_empty())
-        }
-        NewLayerPreset::Linear => layer.retouch.is_none() && comp.shape == NewLayerPreset::Linear.create_shape(),
-        NewLayerPreset::Radial => layer.retouch.is_none() && comp.shape == NewLayerPreset::Radial.create_shape(),
-        NewLayerPreset::ControlPoint => {
-            layer.retouch.is_none() && comp.shape == NewLayerPreset::ControlPoint.create_shape()
-        }
-        _ => false,
+        st.overlay_tool = OverlayTool::MaskBrush;
+        out.actions.push(Action::SetOverlayTool(OverlayTool::MaskBrush));
     }
 }
 
@@ -2614,20 +2954,24 @@ fn show_pinned_layers_panel(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
 
-            // 1. Quick Mask Tool Bar: Brush (B) | Linear | Radial | Control Pt | Heal (H) | Show Mask (M)
+            // 1. Swift `toolRow`: Brush | Linear | Radial | Control Pt | AI Masks ▾ | divider | Erase
             show_layer_quick_tools(ui, p, st, recipe, delta, out);
 
-            // 1b. Mask Overlay Mode Selector: Off | Red | Green | B&W (synced with st.show_mask_overlay)
-            show_mask_preview_mode_row(ui, p, st);
-
-            // 2. Layers header line: "Layers" + 12-item "+" Add Layer menu + Duplicate + ↑/↓ Reorder + "-" Delete
+            // 2. Swift `layersLine`: "Layers" + "+" Add Layer + "−" Delete + Spacer + Show Mask (M) + Edit on Picture
             show_layers_header_line(ui, p, st, f, recipe, delta, out);
 
-            // 3. Unlimited Layers scrollable list (newest top-down + Image Layer at bottom)
+            // 2b. Compact Overlay Style strip (Red | Green | B&W) — only shown when mask overlay is visible!
+            if st.show_mask_overlay {
+                show_mask_preview_mode_row(ui, p, st);
+            }
+
+            // 3. Swift `layerList`: Unified Layers + indented Mask Components outline + Image Layer at bottom
             show_layers_outline_box(ui, p, st, f, recipe, delta, out);
 
-            // 4. Active layer Opacity, Feather, Retouch Heal/Clone, AI Select, and Multi-Component Boolean Stack
-            show_active_layer_controls(ui, p, st, f, recipe, delta, out);
+            // 4. Compact Opacity (layer) & Feather (active component) sliders (Swift `LayersPanel.swift:372-412`).
+            // Detailed per-component controls (Brush, Luma/Color Range, Selectivity, AI Select, Retouch) live
+            // inside the scrollable `LayerMaskSection` so the pinned panel never crushes the tools below!
+            show_pinned_opacity_and_feather(ui, p, st, f, recipe, delta);
         });
 }
 
@@ -2643,14 +2987,13 @@ fn show_mask_preview_mode_row(ui: &mut Ui, p: &Palette, st: &mut WindowUi) {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new("Overlay").size(10.5).color(p.secondary));
         for (m, lbl) in [
-            (MaskPreviewMode::Off, "Off"),
             (MaskPreviewMode::Red, "Red"),
             (MaskPreviewMode::Green, "Green"),
             (MaskPreviewMode::BlackAndWhite, "B&W"),
         ] {
             if diag_micro_pill(ui, p, lbl, effective == m).clicked() {
                 st.mask_preview_mode = m;
-                st.show_mask_overlay = m != MaskPreviewMode::Off;
+                st.show_mask_overlay = true;
             }
         }
     });
@@ -2665,63 +3008,123 @@ fn show_layer_quick_tools(
     out: &mut Output,
 ) {
     let avail_w = ui.available_width().max(120.0);
-    let h = 24.0;
+    let h = 25.0;
+    let alt_held = ui.ctx().input(|i| i.modifiers.alt);
+    let active_layers = recipe.effective_mask_layers();
+    let active_layer = st.active_layer_idx.and_then(|i| active_layers.get(i));
+    let active_comp = active_layer.and_then(|l| {
+        let ci = st.active_component_idx.min(l.mask.components.len().saturating_sub(1));
+        l.mask.components.get(ci)
+    });
+    let active_is_ai = active_comp.is_some_and(|c| {
+        matches!(c.shape, MaskShape::Subject | MaskShape::People | MaskShape::Select(_))
+    });
+    let is_erasing = active_comp.is_some_and(|c| {
+        matches!(c.shape, MaskShape::Brush(_)) && (st.brush_erase || c.mode == MaskComponentMode::Subtract)
+    });
+
     let tools = [
-        (Icon::Brush, "Brush (B)", NewLayerPreset::Brush, OverlayTool::MaskBrush),
-        (Icon::MaskLinear, "Linear Gradient", NewLayerPreset::Linear, OverlayTool::MaskLinear),
-        (Icon::MaskRadial, "Radial Gradient", NewLayerPreset::Radial, OverlayTool::MaskRadial),
-        (Icon::Focus, "Control Point", NewLayerPreset::ControlPoint, OverlayTool::MaskControlPoint),
-        (Icon::Heal, "Heal (H)", NewLayerPreset::Heal, OverlayTool::Heal),
+        (Icon::Brush, "Brush (B) · ⌥-Click to add mask", NewLayerPreset::Brush, OverlayTool::MaskBrush),
+        (Icon::MaskLinear, "Linear Gradient · ⌥-Click to add mask", NewLayerPreset::Linear, OverlayTool::MaskLinear),
+        (Icon::MaskRadial, "Radial Gradient · ⌥-Click to add mask", NewLayerPreset::Radial, OverlayTool::MaskRadial),
+        (Icon::Focus, "Control Point · ⌥-Click to add mask", NewLayerPreset::ControlPoint, OverlayTool::MaskControlPoint),
     ];
+
     let gap = 2.0;
-    let count = tools.len() + 1; // + Show Mask (M)
-    let btn_w = ((avail_w - gap * (count as f32 - 1.0)) / count as f32).max(22.0);
+    let div_w = 7.0;
+    let btn_w = ((avail_w - gap * 5.0 - div_w) / 6.0).max(22.0);
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, h), Sense::hover());
 
     for (i, (icon, tip, preset, tool)) in tools.into_iter().enumerate() {
         let r = Rect::from_min_size(Pos2::new(row_rect.left() + (i as f32) * (btn_w + gap), row_rect.top()), Vec2::new(btn_w, h));
         let resp = ui.interact(r, ui.make_persistent_id(("u-layer-tool", i)), Sense::click()).on_hover_text(tip);
-        let active = st.overlay_tool == tool;
+        let active = st.overlay_tool == tool && !(tool == OverlayTool::MaskBrush && is_erasing);
         if resp.clicked() {
-            let existing_layers = recipe.effective_mask_layers();
-            let reuse_selected = st
-                .active_layer_idx
-                .and_then(|idx| existing_layers.get(idx))
-                .is_some_and(|layer| layer_has_single_untouched_preset(layer, preset));
-            if reuse_selected {
-                let next = if st.overlay_tool == tool { OverlayTool::None } else { tool };
-                st.overlay_tool = next;
-                st.active_component_idx = 0;
-                out.actions.push(Action::SetOverlayTool(next));
-            } else {
-                add_new_mask_layer(preset, st, recipe, delta, out);
-            }
+            use_quick_mask_tool(preset, alt_held, st, recipe, delta, out);
         }
         if ui.is_rect_visible(r) {
             paint_flat_tool_button(ui.painter(), p, r, icon, active, resp.hovered(), true);
         }
     }
 
-    // Show Mask Overlay toggle (`M`, preserves preferred `st.mask_preview_mode`)
-    let mx = row_rect.left() + (tools.len() as f32) * (btn_w + gap);
-    let mr = Rect::from_min_size(Pos2::new(mx, row_rect.top()), Vec2::new((row_rect.right() - mx).max(22.0), h));
-    let m_resp = ui
-        .interact(mr, ui.make_persistent_id("u-layer-show-mask"), Sense::click())
-        .on_hover_text("Toggle Mask Overlay (M)");
-    if m_resp.clicked() {
-        if st.show_mask_overlay {
-            st.show_mask_overlay = false;
-        } else {
-            if st.mask_preview_mode == MaskPreviewMode::Off {
-                st.mask_preview_mode = MaskPreviewMode::Red;
-            }
-            st.show_mask_overlay = true;
-        }
+    // Slot 5: AI Masks Popup Menu (Subject, Background, People, ---, AI Select)
+    let ai_x = row_rect.left() + 4.0 * (btn_w + gap);
+    let ai_r = Rect::from_min_size(Pos2::new(ai_x, row_rect.top()), Vec2::new(btn_w, h));
+    let ai_resp = ui
+        .interact(ai_r, ui.make_persistent_id("u-layer-tool-ai"), Sense::click())
+        .on_hover_text("AI Masks (Subject, Background, People, AI Select)");
+    if ui.is_rect_visible(ai_r) {
+        paint_flat_tool_button(ui.painter(), p, ai_r, Icon::Sparkles, active_is_ai, ai_resp.hovered(), true);
     }
-    if ui.is_rect_visible(mr) {
-        let now_visible = st.show_mask_overlay;
-        let icon = if now_visible { Icon::Eye } else { Icon::EyeOff };
-        paint_flat_tool_button(ui.painter(), p, mr, icon, now_visible, m_resp.hovered(), true);
+    Popup::menu(&ai_resp)
+        .id(ui.make_persistent_id("u-layer-ai-menu"))
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(148.0);
+            for (lbl, preset) in [
+                ("Subject", NewLayerPreset::AiSubject),
+                ("Background", NewLayerPreset::AiBackground),
+                ("People", NewLayerPreset::AiPeople),
+            ] {
+                if ui.button(lbl).clicked() {
+                    use_ai_mask_tool(preset, st, recipe, delta, out);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("AI Select").clicked() {
+                use_quick_mask_tool(NewLayerPreset::AiSelect, alt_held, st, recipe, delta, out);
+                ui.close();
+            }
+        });
+
+    // Hairline divider before Erase
+    let div_x = ai_r.right() + gap + div_w * 0.5;
+    if ui.is_rect_visible(row_rect) {
+        ui.painter().line_segment(
+            [Pos2::new(div_x, row_rect.top() + 5.0), Pos2::new(div_x, row_rect.bottom() - 5.0)],
+            Stroke::new(1.0, p.hairline),
+        );
+    }
+
+    // Slot 6: Smart Erase button (disabled when no active layer)
+    let ex = ai_r.right() + gap + div_w;
+    let er = Rect::from_min_size(Pos2::new(ex, row_rect.top()), Vec2::new((row_rect.right() - ex).max(22.0), h));
+    let erase_enabled = active_layer.is_some();
+    let e_resp = ui
+        .interact(
+            er,
+            ui.make_persistent_id("u-layer-tool-erase"),
+            if erase_enabled { Sense::click() } else { Sense::hover() },
+        )
+        .on_hover_text("Erase Mask (E · ⌥ while brushing)");
+    if erase_enabled && e_resp.clicked() {
+        toggle_smart_erase(st, recipe, delta, out);
+    }
+    if ui.is_rect_visible(er) {
+        let radius = CornerRadius::same(5);
+        if is_erasing && erase_enabled {
+            ui.painter()
+                .rect_filled(er, radius, p.accent.gamma_multiply(if p.dark { 0.24 } else { 0.15 }));
+            ui.painter().rect_stroke(
+                er,
+                radius,
+                Stroke::new(1.0, p.accent.gamma_multiply(if p.dark { 0.45 } else { 0.35 })),
+                StrokeKind::Inside,
+            );
+        } else if e_resp.hovered() && erase_enabled {
+            ui.painter().rect_filled(er, radius, p.hover);
+        }
+        let fg = if !erase_enabled {
+            p.tertiary.gamma_multiply(0.55)
+        } else if is_erasing {
+            p.accent
+        } else if e_resp.hovered() {
+            p.text
+        } else {
+            p.secondary
+        };
+        paint_eraser_glyph(ui.painter(), Rect::from_center_size(er.center(), Vec2::splat(13.0)), fg);
     }
 }
 
@@ -2758,6 +3161,71 @@ fn paint_flat_tool_button(
     icons::paint(painter, Rect::from_center_size(rect.center(), Vec2::splat(13.0)), icon, fg);
 }
 
+fn show_add_mask_menu_items(
+    ui: &mut Ui,
+    include_retouch: bool,
+    on_pick: &mut impl FnMut(NewLayerPreset),
+) {
+    ui.set_min_width(168.0);
+    for (lbl, preset) in [
+        ("Brush (B)", NewLayerPreset::Brush),
+        ("Linear Gradient", NewLayerPreset::Linear),
+        ("Radial Gradient", NewLayerPreset::Radial),
+        ("Control Point", NewLayerPreset::ControlPoint),
+    ] {
+        if ui.button(lbl).clicked() {
+            on_pick(preset);
+            ui.close();
+        }
+    }
+    ui.separator();
+    for (lbl, preset) in [
+        ("Subject", NewLayerPreset::AiSubject),
+        ("Background", NewLayerPreset::AiBackground),
+        ("People", NewLayerPreset::AiPeople),
+        ("AI Select", NewLayerPreset::AiSelect),
+        ("Everything", NewLayerPreset::Full),
+    ] {
+        if ui.button(lbl).clicked() {
+            on_pick(preset);
+            ui.close();
+        }
+    }
+    ui.separator();
+    for (lbl, preset) in [
+        ("Color Range", NewLayerPreset::ColorRange),
+        ("Luminance Range", NewLayerPreset::LuminanceRange),
+    ] {
+        if ui.button(lbl).clicked() {
+            on_pick(preset);
+            ui.close();
+        }
+    }
+    ui.menu_button("Portrait Face Part", |ui| {
+        for (lbl, part) in [
+            ("Skin", FacePart::Skin),
+            ("Eyes", FacePart::Eyes),
+            ("Irises", FacePart::Irises),
+            ("Teeth", FacePart::Teeth),
+            ("Lips", FacePart::Lips),
+        ] {
+            if ui.button(lbl).clicked() {
+                on_pick(NewLayerPreset::FacePart(part));
+                ui.close();
+            }
+        }
+    });
+    if include_retouch {
+        ui.separator();
+        for (lbl, preset) in [("Heal (H)", NewLayerPreset::Heal), ("Clone", NewLayerPreset::Clone)] {
+            if ui.button(lbl).clicked() {
+                on_pick(preset);
+                ui.close();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_layers_header_line(
     ui: &mut Ui,
@@ -2774,7 +3242,7 @@ fn show_layers_header_line(
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new(f.tr.t("inspector-layers")).size(11.5).color(p.secondary));
 
-        // "+" 12-item Add Layer Popup Menu
+        // "+" Add Layer Menu (Swift `LayersPanel.swift` parity + Color/Luma/Face/Retouch)
         let add_tip = tr_or(f.tr, "edit-add-layer", "Add Layer");
         let add_resp = micro_glyph_button(ui, p, "layers-add-btn", true, false, &add_tip, |painter, rect, fg| {
             icons::paint(painter, Rect::from_center_size(rect.center(), Vec2::splat(11.0)), Icon::Plus, fg);
@@ -2783,119 +3251,12 @@ fn show_layers_header_line(
             .id(ui.make_persistent_id("layers-add-popup-12"))
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                ui.set_min_width(168.0);
-                for (lbl, preset) in [
-                    ("Brush (B)", NewLayerPreset::Brush),
-                    ("Linear Gradient", NewLayerPreset::Linear),
-                    ("Radial Gradient", NewLayerPreset::Radial),
-                    ("Control Point", NewLayerPreset::ControlPoint),
-                ] {
-                    if ui.button(lbl).clicked() {
-                        add_new_mask_layer(preset, st, recipe, delta, out);
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                for (lbl, preset) in [
-                    ("AI Subject", NewLayerPreset::AiSubject),
-                    ("AI People", NewLayerPreset::AiPeople),
-                    ("AI Select", NewLayerPreset::AiSelect),
-                ] {
-                    if ui.button(lbl).clicked() {
-                        add_new_mask_layer(preset, st, recipe, delta, out);
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                for (lbl, preset) in [
-                    ("Color Range", NewLayerPreset::ColorRange),
-                    ("Luminance Range", NewLayerPreset::LuminanceRange),
-                ] {
-                    if ui.button(lbl).clicked() {
-                        add_new_mask_layer(preset, st, recipe, delta, out);
-                        ui.close();
-                    }
-                }
-                ui.menu_button("Portrait Face Part", |ui| {
-                    for (lbl, part) in [
-                        ("Skin", FacePart::Skin),
-                        ("Eyes", FacePart::Eyes),
-                        ("Irises", FacePart::Irises),
-                        ("Teeth", FacePart::Teeth),
-                        ("Lips", FacePart::Lips),
-                    ] {
-                        if ui.button(lbl).clicked() {
-                            add_new_mask_layer(NewLayerPreset::FacePart(part), st, recipe, delta, out);
-                            ui.close();
-                        }
-                    }
+                show_add_mask_menu_items(ui, true, &mut |preset| {
+                    add_new_mask_layer(preset, st, recipe, delta, out);
                 });
-                ui.separator();
-                for (lbl, preset) in [("Heal (H)", NewLayerPreset::Heal), ("Clone", NewLayerPreset::Clone)] {
-                    if ui.button(lbl).clicked() {
-                        add_new_mask_layer(preset, st, recipe, delta, out);
-                        ui.close();
-                    }
-                }
             });
 
-        // Duplicate active layer
-        let dup_resp = micro_glyph_button(ui, p, "layers-dup-btn", has_active_layer, false, "Duplicate Layer", |painter, rect, fg| {
-            icons::paint(painter, Rect::from_center_size(rect.center(), Vec2::splat(11.0)), Icon::Copy, fg);
-        });
-        if has_active_layer
-            && dup_resp.clicked()
-            && let Some(idx) = st.active_layer_idx
-        {
-            let layers = ensure_mask_layers(recipe);
-            if let Some(src) = layers.get(idx).cloned() {
-                let mut copy = src;
-                copy.id = mirume_develop::recipe::new_swift_uuid();
-                copy.name = format!("{} Copy", copy.name);
-                layers.push(copy);
-                st.active_layer_idx = Some(layers.len() - 1);
-                delta.commit = true;
-            }
-        }
-
-        // Layer Reorder ↑ (move higher in stack) / ↓ (move lower in stack)
-        let layer_len = recipe.effective_mask_layers().len();
-        let can_move_up = st.active_layer_idx.is_some_and(|i| i + 1 < layer_len);
-        let can_move_down = st.active_layer_idx.is_some_and(|i| i > 0 && layer_len > 1);
-
-        let up_resp = micro_glyph_button(ui, p, "layers-up-btn", can_move_up, false, "Move Layer Up", |painter, rect, fg| {
-            paint_arrow_v_glyph(painter, Rect::from_center_size(rect.center(), Vec2::splat(10.5)), true, fg);
-        });
-        if can_move_up
-            && up_resp.clicked()
-            && let Some(idx) = st.active_layer_idx
-        {
-            let to = idx + 1;
-            let layers = ensure_mask_layers(recipe);
-            if to < layers.len() {
-                layers.swap(idx, to);
-            }
-            st.active_layer_idx = Some(to);
-            out.actions.push(Action::ReorderMaskLayer { from: idx, to });
-        }
-
-        let down_resp = micro_glyph_button(ui, p, "layers-down-btn", can_move_down, false, "Move Layer Down", |painter, rect, fg| {
-            paint_arrow_v_glyph(painter, Rect::from_center_size(rect.center(), Vec2::splat(10.5)), false, fg);
-        });
-        if can_move_down
-            && down_resp.clicked()
-            && let Some(idx) = st.active_layer_idx
-        {
-            let to = idx - 1;
-            let layers = ensure_mask_layers(recipe);
-            if idx < layers.len() {
-                layers.swap(idx, to);
-            }
-            st.active_layer_idx = Some(to);
-            out.actions.push(Action::ReorderMaskLayer { from: idx, to });
-        }
-
-        // "-" Delete active layer button
+        // "−" Delete active layer button
         let del_tip = tr_or(f.tr, "edit-delete-layer", "Delete Layer");
         let del_resp = micro_glyph_button(ui, p, "layers-del-btn", has_active_layer, false, &del_tip, |painter, rect, fg| {
             paint_minus_glyph(painter, Rect::from_center_size(rect.center(), Vec2::splat(11.0)), fg);
@@ -2905,28 +3266,92 @@ fn show_layers_header_line(
             && let Some(idx) = st.active_layer_idx
         {
             delete_layer_at(st, recipe, idx);
+            sync_overlay_tool_for_selection(st, recipe, out);
             delta.commit = true;
         }
+
+        // Right side: Edit on Picture toggle + Show Mask (M) toggle (Swift `layersLine` right side)
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            let editing_on_pic = matches!(
+                st.overlay_tool,
+                OverlayTool::MaskBrush
+                    | OverlayTool::MaskLinear
+                    | OverlayTool::MaskRadial
+                    | OverlayTool::MaskControlPoint
+                    | OverlayTool::MaskAiSelect
+                    | OverlayTool::Heal
+                    | OverlayTool::Clone
+            );
+            let edit_resp = micro_glyph_button(
+                ui,
+                p,
+                "layers-edit-on-pic",
+                has_active_layer,
+                editing_on_pic,
+                "Edit Mask on Picture (Esc to finish)",
+                |painter, rect, fg| {
+                    icons::paint(painter, Rect::from_center_size(rect.center(), Vec2::splat(11.0)), Icon::Brush, fg);
+                },
+            );
+            if has_active_layer && edit_resp.clicked() {
+                if editing_on_pic {
+                    st.overlay_tool = OverlayTool::None;
+                    out.actions.push(Action::SetOverlayTool(OverlayTool::None));
+                } else {
+                    sync_overlay_tool_for_selection(st, recipe, out);
+                }
+            }
+
+            let show_mask_tip = tr_or(f.tr, "edit-show-mask", "Show Mask (M)");
+            let mask_resp = micro_glyph_button(
+                ui,
+                p,
+                "layers-show-mask-toggle",
+                has_active_layer,
+                st.show_mask_overlay,
+                &show_mask_tip,
+                |painter, rect, fg| {
+                    let ic = if st.show_mask_overlay { Icon::Eye } else { Icon::EyeOff };
+                    icons::paint(painter, Rect::from_center_size(rect.center(), Vec2::splat(11.5)), ic, fg);
+                },
+            );
+            if has_active_layer && mask_resp.clicked() {
+                if st.show_mask_overlay {
+                    st.show_mask_overlay = false;
+                } else {
+                    if st.mask_preview_mode == MaskPreviewMode::Off {
+                        st.mask_preview_mode = MaskPreviewMode::Red;
+                    }
+                    st.show_mask_overlay = true;
+                }
+            }
+        });
     });
 }
 
 fn micro_glyph_button(
     ui: &mut Ui,
     p: &Palette,
-    id_salt: &str,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
     enabled: bool,
     active: bool,
     tooltip: &str,
     paint_fn: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> Response {
     let size = Vec2::new(20.0, 18.0);
-    let (rect, mut resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    let _ = ui.make_persistent_id(id_salt);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let mut resp = ui.interact(
+        rect,
+        ui.make_persistent_id(id_salt),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
     if ui.is_rect_visible(rect) {
         let radius = CornerRadius::same(4);
         if active && enabled {
             ui.painter()
-                .rect_filled(rect, radius, p.accent.gamma_multiply(if p.dark { 0.24 } else { 0.16 }));
+                .rect_filled(rect, radius, p.accent.gamma_multiply(if p.dark { 0.28 } else { 0.18 }));
         } else if enabled && resp.hovered() {
             ui.painter().rect_filled(rect, radius, p.hover);
         }
@@ -2957,6 +3382,8 @@ fn delete_layer_at(st: &mut WindowUi, recipe: &mut EditRecipe, idx: usize) {
             other => other,
         };
         st.active_component_idx = 0;
+        st.layer_component_selected = false;
+        st.brush_erase = false;
         st.renaming_layer_idx = None;
         if layers.is_empty() {
             recipe.mask_layers = None;
@@ -2964,6 +3391,43 @@ fn delete_layer_at(st: &mut WindowUi, recipe: &mut EditRecipe, idx: usize) {
     }
 }
 
+/// Deletes the currently selected mask component (when a specific mask row is
+/// selected on a multi-component layer) or the entire active layer otherwise.
+/// Returns `true` if `recipe` was modified.
+pub(crate) fn delete_selected_layer_or_mask(
+    st: &mut WindowUi,
+    recipe: &mut EditRecipe,
+    out: &mut Output,
+) -> bool {
+    let Some(idx) = st.active_layer_idx else {
+        return false;
+    };
+    let layers = ensure_mask_layers(recipe);
+    if idx >= layers.len() {
+        st.active_layer_idx = None;
+        st.layer_component_selected = false;
+        return false;
+    }
+    if st.layer_component_selected && layers[idx].mask.components.len() > 1 {
+        let ci = st
+            .active_component_idx
+            .min(layers[idx].mask.components.len().saturating_sub(1));
+        layers[idx].mask.components.remove(ci);
+        let remaining = layers[idx].mask.components.len();
+        st.active_component_idx = ci.min(remaining.saturating_sub(1));
+        if remaining <= 1 {
+            st.layer_component_selected = false;
+        }
+        sync_overlay_tool_for_selection(st, recipe, out);
+        return true;
+    }
+    delete_layer_at(st, recipe, idx);
+    sync_overlay_tool_for_selection(st, recipe, out);
+    true
+}
+
+/// Swift `LayersOutline`: unified outline listing each layer (topmost first) with its indented
+/// `MaskRow` components directly beneath it, and `"Image Layer"` pinned at the bottom.
 fn show_layers_outline_box(
     ui: &mut Ui,
     p: &Palette,
@@ -2974,8 +3438,8 @@ fn show_layers_outline_box(
     out: &mut Output,
 ) {
     let snapshot_layers = recipe.effective_mask_layers();
-    let total_rows = snapshot_layers.len() + 1; // unlimited layers + Image Layer at bottom
-    let box_h = ((total_rows as f32) * 24.0 + 6.0).clamp(32.0, 148.0);
+    let total_rows: usize = snapshot_layers.iter().map(|l| 1 + l.mask.components.len()).sum::<usize>() + 1;
+    let box_h = ((total_rows as f32) * 23.0 + 6.0).clamp(32.0, 160.0);
     let avail_w = ui.available_width().max(80.0);
 
     let well_bg = if p.dark { Color32::from_white_alpha(10) } else { Color32::from_black_alpha(9) };
@@ -2994,6 +3458,11 @@ fn show_layers_outline_box(
     let mut delete_idx: Option<usize> = None;
     let mut commit_rename: Option<(usize, String)> = None;
     let mut reorder_op: Option<(usize, usize)> = None;
+    let mut add_comp_op: Option<(usize, NewLayerPreset)> = None;
+    let mut cycle_comp_mode: Option<(usize, usize)> = None;
+    let mut toggle_comp_inv: Option<(usize, usize)> = None;
+    let mut delete_comp_op: Option<(usize, usize)> = None;
+    let mut select_op: Option<(Option<usize>, usize, bool)> = None;
 
     let inner_rect = box_rect.shrink(3.0);
     ui.scope_builder(UiBuilder::new().max_rect(inner_rect), |ui| {
@@ -3004,11 +3473,11 @@ fn show_layers_outline_box(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = 1.5;
 
                 for idx in (0..snapshot_layers.len()).rev() {
                     let layer = &snapshot_layers[idx];
-                    let selected = st.active_layer_idx == Some(idx);
+                    let layer_selected = st.active_layer_idx == Some(idx);
                     let is_renaming = st.renaming_layer_idx == Some(idx);
 
                     let row_w = ui.available_width().max(60.0);
@@ -3022,14 +3491,31 @@ fn show_layers_outline_box(
                         toggle_vis_idx = Some(idx);
                     }
 
+                    // Trailing per-layer "+" Add Mask Component button (Swift `LayerRow` trailing `plus.circle`)
+                    let plus_rect = Rect::from_min_size(
+                        Pos2::new(row_rect.right() - 20.0, row_rect.top() + 2.0),
+                        Vec2::new(18.0, 18.0),
+                    );
+                    let plus_resp = ui
+                        .interact(plus_rect, row_id.with("add-comp"), Sense::click())
+                        .on_hover_text("Add Mask Component");
+                    Popup::menu(&plus_resp)
+                        .id(row_id.with("add-comp-menu"))
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            show_add_mask_menu_items(ui, false, &mut |preset| {
+                                add_comp_op = Some((idx, preset));
+                            });
+                        });
+
                     if ui.is_rect_visible(row_rect) {
-                        let hovered = row_resp.hovered() || eye_resp.hovered();
+                        let hovered = row_resp.hovered() || eye_resp.hovered() || plus_resp.hovered();
                         let radius = CornerRadius::same(5);
-                        if selected {
+                        if layer_selected {
                             ui.painter().rect_filled(
                                 row_rect,
                                 radius,
-                                p.accent.gamma_multiply(if p.dark { 0.24 } else { 0.16 }),
+                                p.accent.gamma_multiply(if p.dark { 0.22 } else { 0.14 }),
                             );
                         } else if hovered {
                             ui.painter().rect_filled(row_rect, radius, p.hover);
@@ -3049,18 +3535,26 @@ fn show_layers_outline_box(
                             eye_ic,
                             eye_fg,
                         );
+                        let plus_fg = if plus_resp.hovered() { p.text } else { p.tertiary };
+                        icons::paint(
+                            ui.painter(),
+                            Rect::from_center_size(plus_rect.center(), Vec2::splat(10.0)),
+                            Icon::Plus,
+                            plus_fg,
+                        );
                     }
 
-                    let tag_text = mask_layer_badge(layer);
-                    let tag_galley = ui.painter().layout_no_wrap(
-                        tag_text,
-                        FontId::new(10.0, FontFamily::Proportional),
-                        p.tertiary,
-                    );
-                    let tag_w = if is_renaming { 0.0 } else { tag_galley.size().x + 8.0 };
+                    let badge_icon = if layer.retouch.is_some() {
+                        Some(Icon::Heal)
+                    } else if layer.mask.components.iter().any(|c| matches!(c.shape, MaskShape::Face(_))) {
+                        Some(Icon::Person)
+                    } else {
+                        None
+                    };
+                    let badge_w = if badge_icon.is_some() && !is_renaming { 16.0 } else { 0.0 };
                     let name_rect = Rect::from_min_max(
                         Pos2::new(eye_rect.right() + 2.0, row_rect.top()),
-                        Pos2::new((row_rect.right() - tag_w - 4.0).max(eye_rect.right() + 20.0), row_rect.bottom()),
+                        Pos2::new((plus_rect.left() - badge_w - 4.0).max(eye_rect.right() + 20.0), row_rect.bottom()),
                     );
 
                     if is_renaming {
@@ -3111,14 +3605,14 @@ fn show_layers_outline_box(
                         let name_resp = ui.interact(name_rect, row_id.with("name"), Sense::click());
                         if name_resp.double_clicked() {
                             st.active_layer_idx = Some(idx);
-                            st.active_component_idx = 0;
+                            st.active_component_idx = layer.mask.components.len().saturating_sub(1);
                             st.renaming_layer_idx = Some(idx);
                             st.layer_rename_draft = layer.name.clone();
                             ui.ctx().data_mut(|d| d.insert_temp(rename_focus_id, idx));
-                        } else if name_resp.clicked() || (row_resp.clicked() && !eye_resp.clicked()) {
-                            st.active_layer_idx = Some(idx);
-                            st.active_component_idx = 0;
-                            st.renaming_layer_idx = None;
+                        } else if name_resp.clicked()
+                            || (row_resp.clicked() && !eye_resp.clicked() && !plus_resp.clicked())
+                        {
+                            select_op = Some((Some(idx), layer.mask.components.len().saturating_sub(1), false));
                         }
 
                         let layer_len = snapshot_layers.len();
@@ -3154,12 +3648,13 @@ fn show_layers_outline_box(
                         if ui.is_rect_visible(row_rect) {
                             let fg = if !layer.is_enabled {
                                 p.tertiary
-                            } else if selected {
+                            } else if layer_selected {
                                 p.text
                             } else {
                                 p.text.gamma_multiply(0.92)
                             };
-                            let font = FontId::new(11.5, if selected { semibold() } else { FontFamily::Proportional });
+                            let font =
+                                FontId::new(11.5, if layer_selected { semibold() } else { FontFamily::Proportional });
                             let mut job = egui::text::LayoutJob::single_section(
                                 layer.name.clone(),
                                 egui::text::TextFormat { font_id: font, color: fg, ..Default::default() },
@@ -3176,14 +3671,156 @@ fn show_layers_outline_box(
                                 galley,
                                 fg,
                             );
-                            ui.painter().galley(
-                                Pos2::new(
-                                    row_rect.right() - tag_galley.size().x - 5.0,
-                                    row_rect.center().y - tag_galley.size().y * 0.5,
-                                ),
-                                tag_galley,
-                                p.tertiary,
+                            if let Some(b_ic) = badge_icon {
+                                let bc = Pos2::new(plus_rect.left() - 9.0, row_rect.center().y);
+                                icons::paint(ui.painter(), Rect::from_center_size(bc, Vec2::splat(10.5)), b_ic, p.secondary);
+                            }
+                        }
+                    }
+
+                    // Indented Mask Component rows directly beneath this layer (Swift `MaskRow`)
+                    let comp_count = layer.mask.components.len();
+                    for (ci, comp) in layer.mask.components.iter().enumerate() {
+                        let comp_selected = layer_selected
+                            && st.active_component_idx.min(comp_count.saturating_sub(1)) == ci;
+                        let comp_row_w = ui.available_width().max(60.0);
+                        let (c_rect, c_resp) = ui.allocate_exact_size(Vec2::new(comp_row_w, 21.0), Sense::click());
+                        let cid = ui.make_persistent_id(("layers-mask-row", idx, ci));
+
+                        let del_w = if comp_count > 1 { 18.0 } else { 0.0 };
+                        let del_r = Rect::from_min_size(
+                            Pos2::new(c_rect.right() - del_w, c_rect.top() + 1.5),
+                            Vec2::new(del_w, 18.0),
+                        );
+                        let inv_r = Rect::from_min_size(
+                            Pos2::new(del_r.left() - 20.0, c_rect.top() + 1.5),
+                            Vec2::new(18.0, 18.0),
+                        );
+                        let mode_r = Rect::from_min_size(
+                            Pos2::new(inv_r.left() - 20.0, c_rect.top() + 1.5),
+                            Vec2::new(18.0, 18.0),
+                        );
+
+                        let mode_resp = ui
+                            .interact(mode_r, cid.with("mode"), Sense::click())
+                            .on_hover_text("Combine Mode: Add (+) / Subtract (−) / Intersect (∩)");
+                        let inv_resp = ui
+                            .interact(inv_r, cid.with("inv"), Sense::click())
+                            .on_hover_text(tr_or(f.tr, "edit-invert-mask", "Invert Mask"));
+                        let del_resp = if comp_count > 1 {
+                            Some(
+                                ui.interact(del_r, cid.with("del"), Sense::click())
+                                    .on_hover_text("Delete Mask Component"),
+                            )
+                        } else {
+                            None
+                        };
+
+                        if mode_resp.clicked() {
+                            cycle_comp_mode = Some((idx, ci));
+                        } else if inv_resp.clicked() {
+                            toggle_comp_inv = Some((idx, ci));
+                        } else if del_resp.as_ref().is_some_and(Response::clicked) {
+                            delete_comp_op = Some((idx, ci));
+                        } else if c_resp.clicked() {
+                            select_op = Some((Some(idx), ci, true));
+                        }
+
+                        if ui.is_rect_visible(c_rect) {
+                            let radius = CornerRadius::same(4);
+                            let hovered = c_resp.hovered()
+                                || mode_resp.hovered()
+                                || inv_resp.hovered()
+                                || del_resp.as_ref().is_some_and(Response::hovered);
+                            if comp_selected {
+                                ui.painter().rect_filled(
+                                    c_rect,
+                                    radius,
+                                    p.accent.gamma_multiply(if p.dark { 0.16 } else { 0.10 }),
+                                );
+                            } else if hovered {
+                                ui.painter().rect_filled(c_rect, radius, p.hover);
+                            }
+
+                            let ic_center = Pos2::new(c_rect.left() + 26.0, c_rect.center().y);
+                            icons::paint(
+                                ui.painter(),
+                                Rect::from_center_size(ic_center, Vec2::splat(10.5)),
+                                mask_shape_icon(&comp.shape),
+                                if comp_selected { p.accent } else { p.secondary },
                             );
+
+                            let lbl_x = c_rect.left() + 38.0;
+                            let lbl_w = (mode_r.left() - lbl_x - 4.0).max(16.0);
+                            let fg = if comp_selected { p.text } else { p.secondary };
+                            let mut job = egui::text::LayoutJob::single_section(
+                                mask_shape_short_label(&comp.shape).to_owned(),
+                                egui::text::TextFormat {
+                                    font_id: FontId::new(11.0, FontFamily::Proportional),
+                                    color: fg,
+                                    ..Default::default()
+                                },
+                            );
+                            job.wrap = egui::text::TextWrapping {
+                                max_width: lbl_w,
+                                max_rows: 1,
+                                break_anywhere: true,
+                                overflow_character: Some('…'),
+                            };
+                            let g = ui.painter().layout_job(job);
+                            ui.painter().galley(Pos2::new(lbl_x, c_rect.center().y - g.size().y * 0.5), g, fg);
+
+                            // Mode glyph (`+` secondary, `−`/`∩` orange)
+                            let mode_col = if comp.mode == MaskComponentMode::Add {
+                                if mode_resp.hovered() { p.text } else { p.secondary }
+                            } else {
+                                Color32::from_rgb(0xff, 0x9f, 0x0a)
+                            };
+                            if mode_resp.hovered() {
+                                ui.painter().rect_filled(mode_r, CornerRadius::same(4), p.hover);
+                            }
+                            ui.painter().text(
+                                mode_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                component_mode_short_glyph(comp.mode),
+                                FontId::new(11.5, semibold()),
+                                mode_col,
+                            );
+
+                            // Invert glyph
+                            if comp.is_inverted {
+                                ui.painter().rect_filled(
+                                    inv_r,
+                                    CornerRadius::same(4),
+                                    p.accent.gamma_multiply(if p.dark { 0.28 } else { 0.18 }),
+                                );
+                            } else if inv_resp.hovered() {
+                                ui.painter().rect_filled(inv_r, CornerRadius::same(4), p.hover);
+                            }
+                            let inv_fg = if comp.is_inverted {
+                                p.accent
+                            } else if inv_resp.hovered() {
+                                p.text
+                            } else {
+                                p.secondary
+                            };
+                            paint_invert_glyph(
+                                ui.painter(),
+                                Rect::from_center_size(inv_r.center(), Vec2::splat(10.0)),
+                                inv_fg,
+                            );
+
+                            if let Some(ref dr) = del_resp {
+                                if dr.hovered() {
+                                    ui.painter().rect_filled(del_r, CornerRadius::same(4), p.hover);
+                                }
+                                icons::paint(
+                                    ui.painter(),
+                                    Rect::from_center_size(del_r.center(), Vec2::splat(9.0)),
+                                    Icon::Close,
+                                    if dr.hovered() { p.text } else { p.tertiary },
+                                );
+                            }
                         }
                     }
                 }
@@ -3194,8 +3831,7 @@ fn show_layers_outline_box(
                 let (img_rect, img_resp) = ui.allocate_exact_size(Vec2::new(img_w, img_h), Sense::click());
                 let img_selected = st.active_layer_idx.is_none();
                 if img_resp.clicked() {
-                    st.active_layer_idx = None;
-                    st.renaming_layer_idx = None;
+                    select_op = Some((None, 0, false));
                 }
                 if ui.is_rect_visible(img_rect) {
                     let radius = CornerRadius::same(5);
@@ -3227,6 +3863,43 @@ fn show_layers_outline_box(
             });
     });
 
+    if let Some((li_opt, ci, is_component)) = select_op {
+        st.active_layer_idx = li_opt;
+        st.active_component_idx = ci;
+        st.layer_component_selected = li_opt.is_some() && is_component;
+        st.brush_erase = false;
+        st.renaming_layer_idx = None;
+        sync_overlay_tool_for_selection(st, recipe, out);
+    }
+    if let Some((li, preset)) = add_comp_op {
+        add_component_to_layer(li, preset, st, recipe, delta, out);
+    }
+    if let Some((li, ci)) = cycle_comp_mode {
+        let layers = ensure_mask_layers(recipe);
+        if let Some(c) = layers.get_mut(li).and_then(|l| l.mask.components.get_mut(ci)) {
+            c.mode = next_component_mode(c.mode);
+            delta.commit = true;
+        }
+    }
+    if let Some((li, ci)) = toggle_comp_inv {
+        let layers = ensure_mask_layers(recipe);
+        if let Some(c) = layers.get_mut(li).and_then(|l| l.mask.components.get_mut(ci)) {
+            c.is_inverted = !c.is_inverted;
+            delta.commit = true;
+        }
+    }
+    if let Some((li, ci)) = delete_comp_op {
+        let layers = ensure_mask_layers(recipe);
+        if let Some(layer) = layers.get_mut(li)
+            && layer.mask.components.len() > 1
+            && ci < layer.mask.components.len()
+        {
+            layer.mask.components.remove(ci);
+            st.active_component_idx = st.active_component_idx.min(layer.mask.components.len().saturating_sub(1));
+            delta.commit = true;
+            sync_overlay_tool_for_selection(st, recipe, out);
+        }
+    }
     if let Some(idx) = toggle_vis_idx {
         let layers = ensure_mask_layers(recipe);
         if let Some(layer) = layers.get_mut(idx) {
@@ -3242,7 +3915,10 @@ fn show_layers_outline_box(
             copy.name = format!("{} Copy", copy.name);
             layers.push(copy);
             st.active_layer_idx = Some(layers.len() - 1);
+            st.active_component_idx = 0;
+            st.layer_component_selected = false;
             delta.commit = true;
+            sync_overlay_tool_for_selection(st, recipe, out);
         }
     }
     if let Some((idx, new_name)) = commit_rename {
@@ -3262,19 +3938,20 @@ fn show_layers_outline_box(
     }
     if let Some(idx) = delete_idx {
         delete_layer_at(st, recipe, idx);
+        sync_overlay_tool_for_selection(st, recipe, out);
         delta.commit = true;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_active_layer_controls(
+/// Compact bottom Opacity (layer) & Feather (active component) sliders in the pinned Layers panel
+/// (exact mirror of Swift `LayersPanel.swift:372-412`).
+fn show_pinned_opacity_and_feather(
     ui: &mut Ui,
     p: &Palette,
-    st: &mut WindowUi,
+    st: &WindowUi,
     f: &Frame<'_>,
     recipe: &mut EditRecipe,
     delta: &mut EditDelta,
-    out: &mut Output,
 ) {
     ui.spacing_mut().item_spacing.y = 3.0;
     let Some(idx) = st.active_layer_idx else {
@@ -3292,36 +3969,8 @@ fn show_active_layer_controls(
     };
 
     let layers = ensure_mask_layers(recipe);
-    let Some(layer) = layers.get_mut(idx) else {
-        return;
-    };
+    let Some(layer) = layers.get_mut(idx) else { return };
 
-    // Retouch Layer Mode Toggle: Heal <-> Clone
-    let retouch_mode_opt = layer.retouch.as_ref().map(|r| r.mode);
-    if let Some(cur_retouch_mode) = retouch_mode_opt {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new("Retouch Mode").size(10.5).color(p.secondary));
-            for (m, lbl, tool) in [
-                (RetouchMode::Heal, "Heal", OverlayTool::Heal),
-                (RetouchMode::Clone, "Clone", OverlayTool::Clone),
-            ] {
-                if diag_micro_pill(ui, p, lbl, cur_retouch_mode == m).clicked()
-                    && let Some(ref mut ret) = layer.retouch
-                {
-                    ret.mode = m;
-                    delta.commit = true;
-                    if matches!(st.overlay_tool, OverlayTool::Heal | OverlayTool::Clone) || cur_retouch_mode != m {
-                        st.overlay_tool = tool;
-                        out.actions.push(Action::SetOverlayTool(tool));
-                    }
-                }
-            }
-        });
-        ui.add_space(2.0);
-    }
-
-    // Layer Opacity (0..=100%) & Overall Mask Feather (0..=100%)
     let mut opacity_pct = layer.opacity as f32;
     let r = widgets::precision_slider(
         ui, p, ("pinned-layer-op", idx), &f.tr.t("edit-opacity"), &mut opacity_pct, 0.0..=100.0, 100.0, 0, "%",
@@ -3331,255 +3980,455 @@ fn show_active_layer_controls(
     }
     delta.record(r, false);
 
-    let mut feather_pct = layer.mask.feather as f32;
-    let r = widgets::precision_slider(
-        ui,
-        p,
-        ("pinned-layer-fth", idx),
-        &tr_or(f.tr, "edit-feather", "Feather"),
-        &mut feather_pct,
-        0.0..=100.0,
-        0.0,
-        0,
-        "%",
-    );
-    if r.changed {
-        layer.mask.feather = f64::from(feather_pct);
-    }
-    delta.record(r, false);
-
-    // Multi-Component Boolean Stack (`Add`, `Subtract`, `Intersect`, per-component `Invert`)
-    ui.add_space(3.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Mask Components").size(10.5).color(p.secondary));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let add_comp_btn = diag_micro_pill(ui, p, "+ Component", false);
-            Popup::menu(&add_comp_btn)
-                .id(ui.make_persistent_id(("layer-add-comp-menu", idx)))
-                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| {
-                    for (lbl, preset) in [
-                        ("Brush", NewLayerPreset::Brush),
-                        ("Linear Gradient", NewLayerPreset::Linear),
-                        ("Radial Gradient", NewLayerPreset::Radial),
-                        ("Control Point", NewLayerPreset::ControlPoint),
-                        ("Color Range", NewLayerPreset::ColorRange),
-                        ("Luminance Range", NewLayerPreset::LuminanceRange),
-                        ("AI Subject", NewLayerPreset::AiSubject),
-                    ] {
-                        if ui.button(lbl).clicked() {
-                            layer.mask.components.push(MaskComponent::new(preset.create_shape()));
-                            st.active_component_idx = layer.mask.components.len() - 1;
-                            delta.commit = true;
-                            ui.close();
-                        }
-                    }
-                });
-        });
-    });
-
-    let mut remove_comp: Option<usize> = None;
-    let comp_count = layer.mask.components.len();
-    for (ci, comp) in layer.mask.components.iter_mut().enumerate() {
-        let is_sel = st.active_component_idx == ci;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if diag_micro_pill(ui, p, component_mode_label(comp.mode), comp.mode != MaskComponentMode::Add)
-                .on_hover_text("Cycle Boolean Mode (Add / Subtract / Intersect)")
-                .clicked()
-            {
-                comp.mode = next_component_mode(comp.mode);
-                delta.commit = true;
-            }
-            if diag_micro_pill(ui, p, mask_shape_short_label(&comp.shape), is_sel).clicked() {
-                st.active_component_idx = ci;
-            }
-            let inv_resp = micro_glyph_button(ui, p, "comp-inv", true, comp.is_inverted, "Invert Component", |painter, rect, fg| {
-                paint_invert_glyph(painter, Rect::from_center_size(rect.center(), Vec2::splat(10.5)), fg);
-            });
-            if inv_resp.clicked() {
-                comp.is_inverted = !comp.is_inverted;
-                delta.commit = true;
-            }
-            if comp_count > 1 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::chrome_icon_button(ui, p, Icon::Close, false, "Delete Component").clicked() {
-                        remove_comp = Some(ci);
-                    }
-                });
-            }
+    let active_ci = st.active_component_idx.min(layer.mask.components.len().saturating_sub(1));
+    if let Some(comp) = layer.mask.components.get_mut(active_ci) {
+        let mut feather_pct = comp.feather as f32;
+        let r = widgets::precision_slider(
+            ui,
+            p,
+            ("pinned-comp-fth", idx, active_ci),
+            &tr_or(f.tr, "edit-feather", "Feather"),
+            &mut feather_pct,
+            0.0..=100.0,
+            0.0,
+            0,
+            "%",
+        );
+        if r.changed {
+            comp.feather = f64::from(feather_pct);
+        }
+        delta.record(r, false);
+    } else {
+        ui.add_enabled_ui(false, |ui| {
+            let mut fth = 0.0f32;
+            let _ = widgets::precision_slider(
+                ui, p, "pinned-comp-fth-dis", &tr_or(f.tr, "edit-feather", "Feather"), &mut fth, 0.0..=100.0, 0.0, 0, "%",
+            );
         });
     }
-    if let Some(ci) = remove_comp {
-        layer.mask.components.remove(ci);
-        st.active_component_idx = st.active_component_idx.min(layer.mask.components.len().saturating_sub(1));
+}
+
+/// Interactive Swift-parity Luminance Range bar (`LuminanceRangeBar`, `height: 22`):
+/// black-to-white gradient, accent active band, and two draggable white thumbs.
+fn show_luminance_range_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    id: egui::Id,
+    lr: &mut LuminanceRange,
+    delta: &mut EditDelta,
+) {
+    let w = ui.available_width().max(80.0);
+    let h = 22.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
+    let drag_thumb_id = id.with("thumb");
+
+    if (resp.drag_started() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = f64::from(((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0));
+        let pick_low = (t - lr.low).abs() <= (t - lr.high).abs();
+        ui.ctx().data_mut(|d| d.insert_temp(drag_thumb_id, pick_low));
+        if pick_low {
+            lr.low = t.min(lr.high);
+        } else {
+            lr.high = t.max(lr.low);
+        }
+        if resp.clicked() {
+            delta.commit = true;
+        } else {
+            delta.preview = true;
+        }
+    }
+    if resp.dragged()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = f64::from(((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0));
+        let pick_low = ui.ctx().data(|d| d.get_temp::<bool>(drag_thumb_id)).unwrap_or(true);
+        if pick_low {
+            lr.low = t.min(lr.high);
+        } else {
+            lr.high = t.max(lr.low);
+        }
+        delta.preview = true;
+    }
+    if resp.drag_stopped() {
+        ui.ctx().data_mut(|d| d.remove_temp::<bool>(drag_thumb_id));
         delta.commit = true;
     }
 
-    // Active component shape-specific sliders (Control Point Tone/Color Selectivity, Color Range + Eyedropper, Luma Range, Brush)
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let steps = 24usize;
+        let seg_w = rect.width() / steps as f32;
+        for i in 0..steps {
+            let v = ((i as f32 + 0.5) / steps as f32 * 255.0).round() as u8;
+            let seg = Rect::from_min_max(
+                Pos2::new(rect.min.x + i as f32 * seg_w, rect.min.y + 2.0),
+                Pos2::new(rect.min.x + (i + 1) as f32 * seg_w + 0.5, rect.max.y - 2.0),
+            );
+            painter.rect_filled(seg, CornerRadius::ZERO, Color32::from_gray(v));
+        }
+        painter.rect_stroke(rect.shrink2(Vec2::new(0.0, 2.0)), CornerRadius::same(4), Stroke::new(1.0, p.hairline), StrokeKind::Inside);
+
+        let x_lo = rect.min.x + (lr.low as f32) * rect.width();
+        let x_hi = rect.min.x + (lr.high as f32) * rect.width();
+        let band = Rect::from_min_max(
+            Pos2::new(x_lo, rect.min.y + 2.0),
+            Pos2::new(x_hi.max(x_lo + 2.0), rect.max.y - 2.0),
+        );
+        painter.rect_stroke(band, CornerRadius::ZERO, Stroke::new(2.0, p.accent), StrokeKind::Inside);
+
+        for tx in [x_lo, x_hi] {
+            let tr = Rect::from_center_size(Pos2::new(tx.clamp(rect.min.x + 4.0, rect.max.x - 4.0), rect.center().y), Vec2::new(8.0, 20.0));
+            painter.rect_filled(tr.translate(Vec2::new(0.0, 0.5)), CornerRadius::same(3), Color32::from_black_alpha(100));
+            painter.rect_filled(tr, CornerRadius::same(3), Color32::WHITE);
+            painter.rect_stroke(tr, CornerRadius::same(3), Stroke::new(0.8, Color32::from_black_alpha(90)), StrokeKind::Inside);
+        }
+    }
+}
+
+/// Visual Swift-parity Color Range hue band strip (`HueBandStrip`, `height: 16`).
+fn show_hue_band_strip(ui: &mut Ui, p: &Palette, cr: &ColorRange) {
+    let w = ui.available_width().max(80.0);
+    let h = 16.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let steps = 36usize;
+    let seg_w = rect.width() / steps as f32;
+    let half_w = (cr.width * 0.5).max(0.5);
+    for i in 0..steps {
+        let deg = (i as f64 + 0.5) * (360.0 / steps as f64);
+        // Use perceptual OKLCh matching `ColorRange` shader & `ColorEditor` hue wheel!
+        let rad = (deg as f32).to_radians();
+        let l = 0.70_f32;
+        let c = 0.14_f32;
+        let a = c * rad.cos();
+        let b = c * rad.sin();
+        let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+        let m_ = l - 0.105_561_35 * a - 0.063_854_17 * b;
+        let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+        let (lc, mc, sc) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+        let enc = |lin: f32| -> u8 {
+            let v = lin.clamp(0.0, 1.0);
+            let sr = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            (sr * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        let rgb = Color32::from_rgb(
+            enc(4.076_741_7 * lc - 3.307_711_6 * mc + 0.230_969_93 * sc),
+            enc(-1.268_438 * lc + 2.609_757_4 * mc - 0.341_319_4 * sc),
+            enc(-0.004_196_086_3 * lc - 0.703_418_6 * mc + 1.707_614_7 * sc),
+        );
+        let seg = Rect::from_min_max(
+            Pos2::new(rect.min.x + i as f32 * seg_w, rect.min.y),
+            Pos2::new(rect.min.x + (i + 1) as f32 * seg_w + 0.5, rect.max.y),
+        );
+        painter.rect_filled(seg, CornerRadius::ZERO, rgb);
+        let d = ((deg - cr.hue + 540.0).rem_euclid(360.0) - 180.0).abs();
+        if d > half_w {
+            painter.rect_filled(seg, CornerRadius::ZERO, Color32::from_black_alpha(140));
+        }
+    }
+    let start_deg = (cr.hue - half_w).rem_euclid(360.0);
+    let end_deg = (cr.hue + half_w).rem_euclid(360.0);
+    let draw_span = |a: f64, b: f64| {
+        let r = Rect::from_min_max(
+            Pos2::new(rect.min.x + (a / 360.0) as f32 * rect.width(), rect.min.y),
+            Pos2::new(rect.min.x + (b / 360.0) as f32 * rect.width(), rect.max.y),
+        );
+        painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+    };
+    if start_deg < end_deg {
+        draw_span(start_deg, end_deg);
+    } else {
+        draw_span(start_deg, 360.0);
+        draw_span(0.0, end_deg);
+    }
+    painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, p.hairline), StrokeKind::Inside);
+}
+
+/// Scrollable Swift `LayerMaskSection` (`EditLayers.swift`) shown at the top of every Advanced tab
+/// when a layer is active — keeps the pinned Layers panel compact while giving full mask controls!
+#[allow(clippy::too_many_arguments)]
+fn show_layer_mask_section(
+    ui: &mut Ui,
+    p: &Palette,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    recipe: &mut EditRecipe,
+    layer_idx: usize,
+    delta: &mut EditDelta,
+    out: &mut Output,
+) {
+    // Only true monochrome sensors lack colour filter data; B&W conversions of colour
+    // photos still have pre-Stage-3 scene colour available for Color Selectivity masks!
+    let is_mono = st.extra.is_monochrome_sensor;
+    let layers = ensure_mask_layers(recipe);
+    let Some(layer) = layers.get_mut(layer_idx) else { return };
     let active_ci = st.active_component_idx.min(layer.mask.components.len().saturating_sub(1));
-    if let Some(comp) = layer.mask.components.get_mut(active_ci) {
-        match &mut comp.shape {
-            MaskShape::Radial(g) => {
-                let mut tone = g.tone as f32;
-                let r = widgets::precision_slider(
-                    ui, p, ("cp-tone", idx, active_ci), "Tone Selectivity", &mut tone, 0.0..=100.0, 0.0, 0, "",
-                );
-                if r.changed { g.tone = f64::from(tone); }
-                delta.record(r, false);
+    let has_controls = layer.retouch.is_some()
+        || layer.mask.components.get(active_ci).is_some_and(|c| {
+            !matches!(c.shape, MaskShape::Full | MaskShape::Face(_))
+        });
+    if !has_controls {
+        return;
+    }
 
-                let mut col = g.color as f32;
-                let r = widgets::precision_slider(
-                    ui, p, ("cp-col", idx, active_ci), "Color Selectivity", &mut col, 0.0..=100.0, 0.0, 0, "",
-                );
-                if r.changed { g.color = f64::from(col); }
-                delta.record(r, false);
-            }
-            MaskShape::Linear(g) => {
-                let mut tone = g.tone as f32;
-                let r = widgets::precision_slider(
-                    ui, p, ("lin-tone", idx, active_ci), "Tone Selectivity", &mut tone, 0.0..=100.0, 0.0, 0, "",
-                );
-                if r.changed { g.tone = f64::from(tone); }
-                delta.record(r, false);
+    let sec_title = format!("Mask: {}", layer.name);
+    let _ = widgets::collapsible_section_reset(ui, p, ("layer-mask-sec", layer_idx), &sec_title, true, false, |ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
 
-                let mut col = g.color as f32;
-                let r = widgets::precision_slider(
-                    ui, p, ("lin-col", idx, active_ci), "Color Selectivity", &mut col, 0.0..=100.0, 0.0, 0, "",
-                );
-                if r.changed { g.color = f64::from(col); }
-                delta.record(r, false);
-            }
-            MaskShape::ColorRange(cr) => {
-                let eye_on = st.overlay_tool == OverlayTool::EyedropperColorRange;
-                if diag_micro_pill(ui, p, "Pick Color Range", eye_on).clicked() {
-                    let next = if eye_on { OverlayTool::None } else { OverlayTool::EyedropperColorRange };
-                    st.overlay_tool = next;
-                    out.actions.push(Action::SetOverlayTool(next));
+        // Retouch Mode switcher (Heal | Clone)
+        let retouch_mode_opt = layer.retouch.as_ref().map(|r| r.mode);
+        if let Some(cur_retouch_mode) = retouch_mode_opt {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (m, lbl, tool) in [
+                    (RetouchMode::Heal, "Heal", OverlayTool::Heal),
+                    (RetouchMode::Clone, "Clone", OverlayTool::Clone),
+                ] {
+                    if diag_micro_pill(ui, p, lbl, cur_retouch_mode == m).clicked()
+                        && let Some(ref mut ret) = layer.retouch
+                    {
+                        ret.mode = m;
+                        delta.commit = true;
+                        st.overlay_tool = tool;
+                        out.actions.push(Action::SetOverlayTool(tool));
+                    }
                 }
-                let mut hue = cr.hue as f32;
-                let r = widgets::edit_slider_v2(
-                    ui, p, ("cr-hue", idx, active_ci), "Hue", &mut hue, 0.0..=360.0, 200.0, 0, "°", SliderGradient::Hue, SliderScale::Linear,
-                );
-                if r.changed { cr.hue = f64::from(hue); }
-                delta.record(r, false);
+            });
+            ui.label(
+                RichText::new("Paint over blemish · ⌥-click sets source · Drag ring to adjust.")
+                    .size(10.0)
+                    .color(p.tertiary),
+            );
+        }
 
-                let mut width = cr.width as f32;
-                let r = widgets::precision_slider(ui, p, ("cr-width", idx, active_ci), "Range Width", &mut width, 4.0..=180.0, 30.0, 0, "°");
-                if r.changed { cr.width = f64::from(width); }
-                delta.record(r, false);
+        if let Some(comp) = layer.mask.components.get_mut(active_ci) {
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                icons::paint(ui.painter(), ir, mask_shape_icon(&comp.shape), p.secondary);
+                ui.label(RichText::new(mask_shape_short_label(&comp.shape)).size(11.0).color(p.secondary));
+            });
 
-                let mut smooth = cr.smoothness as f32;
-                let r = widgets::precision_slider(ui, p, ("cr-sm", idx, active_ci), "Smoothness", &mut smooth, 0.0..=100.0, 20.0, 0, "");
-                if r.changed { cr.smoothness = f64::from(smooth); }
-                delta.record(r, false);
-            }
-            MaskShape::LuminanceRange(lr) => {
-                let mut lo = (lr.low * 100.0) as f32;
-                let r = widgets::precision_slider(ui, p, ("lr-lo", idx, active_ci), "Luma Low", &mut lo, 0.0..=100.0, 55.0, 0, "%");
-                if r.changed {
-                    lr.low = (f64::from(lo) / 100.0).clamp(0.0, 1.0);
-                    if lr.high < lr.low { lr.high = lr.low; }
+            match &mut comp.shape {
+                MaskShape::Radial(g) => {
+                    // Falloff picker: Even (Plain) | Bell (Control Point) — Swift `EditLayers.swift`
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new("Falloff").size(11.0).color(p.secondary));
+                        for (falloff, lbl) in [(RadialFalloff::Plain, "Even"), (RadialFalloff::Bell, "Bell")] {
+                            if diag_micro_pill(ui, p, lbl, g.falloff == falloff).clicked() {
+                                g.falloff = falloff;
+                                delta.commit = true;
+                            }
+                        }
+                    });
+
+                    let mut rf = g.feather as f32;
+                    let r = widgets::precision_slider(
+                        ui, p, ("rad-fth", layer_idx, active_ci), "Gradient Feather", &mut rf, 0.0..=100.0, 50.0, 0, "%",
+                    );
+                    if r.changed { g.feather = f64::from(rf); }
+                    delta.record(r, false);
+
+                    let mut ang = g.angle as f32;
+                    let r = widgets::precision_slider(
+                        ui, p, ("rad-ang", layer_idx, active_ci), "Angle", &mut ang, -180.0..=180.0, 0.0, 0, "°",
+                    );
+                    if r.changed { g.angle = f64::from(ang); }
+                    delta.record(r, false);
+
+                    let mut tone = g.tone as f32;
+                    let r = widgets::precision_slider(
+                        ui, p, ("cp-tone", layer_idx, active_ci), "Tone Selectivity", &mut tone, 0.0..=100.0, 0.0, 0, "",
+                    );
+                    if r.changed { g.tone = f64::from(tone); }
+                    delta.record(r, false);
+
+                    if !is_mono {
+                        let mut col = g.color as f32;
+                        let r = widgets::precision_slider(
+                            ui, p, ("cp-col", layer_idx, active_ci), "Color Selectivity", &mut col, 0.0..=100.0, 0.0, 0, "",
+                        );
+                        if r.changed { g.color = f64::from(col); }
+                        delta.record(r, false);
+                    }
                 }
-                delta.record(r, false);
+                MaskShape::Linear(g) => {
+                    let mut tone = g.tone as f32;
+                    let r = widgets::precision_slider(
+                        ui, p, ("lin-tone", layer_idx, active_ci), "Tone Selectivity", &mut tone, 0.0..=100.0, 0.0, 0, "",
+                    );
+                    if r.changed { g.tone = f64::from(tone); }
+                    delta.record(r, false);
 
-                let mut hi = (lr.high * 100.0) as f32;
-                let r = widgets::precision_slider(ui, p, ("lr-hi", idx, active_ci), "Luma High", &mut hi, 0.0..=100.0, 100.0, 0, "%");
-                if r.changed {
-                    lr.high = (f64::from(hi) / 100.0).clamp(0.0, 1.0);
-                    if lr.low > lr.high { lr.low = lr.high; }
+                    if !is_mono {
+                        let mut col = g.color as f32;
+                        let r = widgets::precision_slider(
+                            ui, p, ("lin-col", layer_idx, active_ci), "Color Selectivity", &mut col, 0.0..=100.0, 0.0, 0, "",
+                        );
+                        if r.changed { g.color = f64::from(col); }
+                        delta.record(r, false);
+                    }
+                    ui.label(
+                        RichText::new("Drag lines to slide · Inside to move · Outside to rotate (⇧ 15°) · ⌘-drag new.")
+                            .size(10.0)
+                            .color(p.tertiary),
+                    );
                 }
-                delta.record(r, false);
+                MaskShape::ColorRange(cr) => {
+                    show_hue_band_strip(ui, p, cr);
+                    let mut hue = cr.hue as f32;
+                    let r = widgets::edit_slider_v2(
+                        ui, p, ("cr-hue", layer_idx, active_ci), "Hue", &mut hue, 0.0..=360.0, 30.0, 0, "°", SliderGradient::Hue, SliderScale::Linear,
+                    );
+                    if r.changed { cr.hue = f64::from(hue); }
+                    delta.record(r, false);
 
-                let mut soft = (lr.softness * 100.0) as f32;
-                let r = widgets::precision_slider(ui, p, ("lr-soft", idx, active_ci), "Softness", &mut soft, 0.0..=50.0, 15.0, 0, "%");
-                if r.changed { lr.softness = (f64::from(soft) / 100.0).clamp(0.0, 0.5); }
-                delta.record(r, false);
-            }
-            MaskShape::Brush(_) => {
-                let target_tool = match layer.retouch.as_ref().map(|r| r.mode) {
-                    Some(RetouchMode::Heal) => OverlayTool::Heal,
-                    Some(RetouchMode::Clone) => OverlayTool::Clone,
-                    None => OverlayTool::MaskBrush,
-                };
-                let paint_lbl = match target_tool {
-                    OverlayTool::Heal => "Heal (H)",
-                    OverlayTool::Clone => "Clone",
-                    _ => "Paint (B)",
-                };
-                ui.horizontal(|ui| {
-                    let brush_on = st.overlay_tool == target_tool;
-                    if diag_micro_pill(ui, p, paint_lbl, brush_on).clicked() {
-                        let next = if brush_on { OverlayTool::None } else { target_tool };
+                    let mut width = cr.width as f32;
+                    let r = widgets::precision_slider(ui, p, ("cr-width", layer_idx, active_ci), "Width", &mut width, 1.0..=180.0, 30.0, 0, "°");
+                    if r.changed { cr.width = f64::from(width); }
+                    delta.record(r, false);
+
+                    let mut smooth = cr.smoothness as f32;
+                    let r = widgets::precision_slider(ui, p, ("cr-sm", layer_idx, active_ci), "Smoothness", &mut smooth, 0.0..=100.0, 20.0, 0, "");
+                    if r.changed { cr.smoothness = f64::from(smooth); }
+                    delta.record(r, false);
+
+                    let eye_on = st.overlay_tool == OverlayTool::EyedropperColorRange;
+                    if diag_micro_pill(ui, p, "Pick from Picture", eye_on).clicked() {
+                        let next = if eye_on { OverlayTool::None } else { OverlayTool::EyedropperColorRange };
                         st.overlay_tool = next;
                         out.actions.push(Action::SetOverlayTool(next));
                     }
-                    if diag_micro_pill(ui, p, "Eraser (E)", st.brush_erase).clicked() {
-                        st.brush_erase = !st.brush_erase;
-                    }
-                });
-                let mut rad = st.brush_radius_norm * 100.0;
-                let _ = widgets::precision_slider(ui, p, "brush-rad", "Radius", &mut rad, 0.5..=25.0, 4.0, 1, "%");
-                st.brush_radius_norm = (rad / 100.0).clamp(0.005, 0.25);
-
-                let mut hard = st.brush_hardness * 100.0;
-                let _ = widgets::precision_slider(ui, p, "brush-hard", "Hardness", &mut hard, 0.0..=100.0, 55.0, 0, "%");
-                st.brush_hardness = (hard / 100.0).clamp(0.0, 1.0);
-
-                let mut flow = st.brush_flow * 100.0;
-                let _ = widgets::precision_slider(ui, p, "brush-flow", "Flow", &mut flow, 5.0..=100.0, 80.0, 0, "%");
-                st.brush_flow = (flow / 100.0).clamp(0.05, 1.0);
-            }
-            MaskShape::Select(sel) => {
-                let tool_on = st.overlay_tool == OverlayTool::MaskAiSelect;
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    if diag_micro_pill(ui, p, "+ Include", tool_on && !st.ai_select_exclude)
-                        .on_hover_text("Click subject points on the photo to include in AI mask")
-                        .clicked()
-                    {
-                        st.ai_select_exclude = false;
-                        st.overlay_tool = OverlayTool::MaskAiSelect;
-                        out.actions.push(Action::SetOverlayTool(OverlayTool::MaskAiSelect));
-                    }
-                    if diag_micro_pill(ui, p, "- Exclude", tool_on && st.ai_select_exclude)
-                        .on_hover_text("Click points on the photo to exclude from AI mask (or ⌥-Click / Right-click)")
-                        .clicked()
-                    {
-                        st.ai_select_exclude = true;
-                        st.overlay_tool = OverlayTool::MaskAiSelect;
-                        out.actions.push(Action::SetOverlayTool(OverlayTool::MaskAiSelect));
-                    }
-                    let has_pts = !sel.include.is_empty() || !sel.exclude.is_empty();
-                    ui.add_enabled_ui(has_pts, |ui| {
-                        if diag_micro_pill(ui, p, "Clear Points", false).clicked() {
-                            sel.include.clear();
-                            sel.exclude.clear();
-                            delta.commit = true;
-                            out.actions.push(Action::RequestAiMask {
-                                layer_idx: idx,
-                                kind: AiMaskRequestKind::Select {
-                                    positive: Vec::new(),
-                                    negative: Vec::new(),
-                                },
-                            });
-                        }
+                }
+                MaskShape::LuminanceRange(lr) => {
+                    show_luminance_range_bar(ui, p, ui.make_persistent_id(("luma-bar", layer_idx, active_ci)), lr, delta);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Low {:.0}", lr.low * 100.0))
+                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                .color(p.secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("High {:.0}", lr.high * 100.0))
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(p.secondary),
+                            );
+                        });
                     });
-                });
-                ui.label(
-                    RichText::new(format!(
-                        "{} +Include · {} −Exclude pins",
-                        sel.include.len(),
-                        sel.exclude.len()
-                    ))
-                    .size(10.0)
-                    .color(p.tertiary),
-                );
+
+                    let mut soft = (lr.softness * 100.0) as f32;
+                    let r = widgets::precision_slider(ui, p, ("lr-soft", layer_idx, active_ci), "Softness", &mut soft, 0.0..=50.0, 10.0, 0, "%");
+                    if r.changed { lr.softness = (f64::from(soft) / 100.0).clamp(0.0, 0.5); }
+                    delta.record(r, false);
+
+                    let eye_on = st.overlay_tool == OverlayTool::EyedropperLuminanceRange;
+                    if diag_micro_pill(ui, p, "Pick from Picture", eye_on).clicked() {
+                        let next = if eye_on { OverlayTool::None } else { OverlayTool::EyedropperLuminanceRange };
+                        st.overlay_tool = next;
+                        out.actions.push(Action::SetOverlayTool(next));
+                    }
+                }
+                MaskShape::Brush(_) => {
+                    let mut rad = st.brush_radius_norm * 100.0;
+                    let _ = widgets::precision_slider(ui, p, "brush-rad", "Size", &mut rad, 0.2..=25.0, 4.0, 1, "%");
+                    st.brush_radius_norm = (rad / 100.0).clamp(0.002, 0.25);
+
+                    let mut hard = st.brush_hardness * 100.0;
+                    let _ = widgets::precision_slider(ui, p, "brush-hard", "Hardness", &mut hard, 0.0..=100.0, 50.0, 0, "%");
+                    st.brush_hardness = (hard / 100.0).clamp(0.0, 1.0);
+
+                    let mut flow = st.brush_flow * 100.0;
+                    let _ = widgets::precision_slider(ui, p, "brush-flow", "Flow", &mut flow, 1.0..=100.0, 100.0, 0, "%");
+                    st.brush_flow = (flow / 100.0).clamp(0.01, 1.0);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if diag_micro_pill(ui, p, "Erase (E)", st.brush_erase).clicked() {
+                            st.brush_erase = !st.brush_erase;
+                        }
+                        ui.checkbox(&mut st.brush_pressure_sizes, RichText::new("Pressure Size").size(10.5));
+                        ui.checkbox(&mut st.brush_pressure_flows, RichText::new("Flow").size(10.5));
+                    });
+                }
+                MaskShape::Select(sel) => {
+                    let tool_on = st.overlay_tool == OverlayTool::MaskAiSelect;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        if diag_micro_pill(ui, p, "+ Include", tool_on && !st.ai_select_exclude).clicked() {
+                            st.ai_select_exclude = false;
+                            st.overlay_tool = OverlayTool::MaskAiSelect;
+                            out.actions.push(Action::SetOverlayTool(OverlayTool::MaskAiSelect));
+                        }
+                        if diag_micro_pill(ui, p, "− Exclude", tool_on && st.ai_select_exclude).clicked() {
+                            st.ai_select_exclude = true;
+                            st.overlay_tool = OverlayTool::MaskAiSelect;
+                            out.actions.push(Action::SetOverlayTool(OverlayTool::MaskAiSelect));
+                        }
+                        let has_pts = !sel.include.is_empty() || !sel.exclude.is_empty();
+                        ui.add_enabled_ui(has_pts, |ui| {
+                            if diag_micro_pill(ui, p, "Clear Points", false).clicked() {
+                                sel.include.clear();
+                                sel.exclude.clear();
+                                delta.commit = true;
+                                out.actions.push(Action::RequestAiMask {
+                                    layer_idx,
+                                    component_idx: active_ci,
+                                    kind: AiMaskRequestKind::Select {
+                                        positive: Vec::new(),
+                                        negative: Vec::new(),
+                                    },
+                                });
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{} +Include · {} −Exclude · Click dot to remove",
+                            sel.include.len(),
+                            sel.exclude.len()
+                        ))
+                        .size(10.0)
+                        .color(p.tertiary),
+                    );
+                }
+                MaskShape::Subject | MaskShape::People => {
+                    ui.label(
+                        RichText::new("AI selection mask. Use Brush or Erase to refine.")
+                            .size(10.0)
+                            .color(p.tertiary),
+                    );
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
+
+        // Combined mask feather (shown when multiple components or non-zero)
+        if layer.mask.components.len() > 1 || layer.mask.feather > 0.0 {
+            let mut mf = layer.mask.feather as f32;
+            let r = widgets::precision_slider(
+                ui,
+                p,
+                ("mask-wide-fth", layer_idx),
+                "Combined Feather",
+                &mut mf,
+                0.0..=100.0,
+                0.0,
+                0,
+                "%",
+            );
+            if r.changed {
+                layer.mask.feather = f64::from(mf);
+            }
+            delta.record(r, false);
+        }
+        let _ = f;
+    });
 }
 
 // ---- Advanced Mode Dispatcher (Global OR Layer-Scoped via Tool::LAYER_TOOLS) ------
@@ -3596,6 +4445,10 @@ fn show_advanced_mode_v2(
     if let Some(layer_idx) = st.active_layer_idx {
         let count = recipe.effective_mask_layers().len();
         if layer_idx < count {
+            // Scrollable Swift `LayerMaskSection` sits at the top of the tab body (never crushes tools!)
+            show_layer_mask_section(ui, p, st, f, recipe, layer_idx, delta, out);
+            ui.add_space(4.0);
+
             let layers = ensure_mask_layers(recipe);
             let layer_name = layers[layer_idx].name.clone();
             let mut layer_adj = (*layers[layer_idx].adjustments).clone();
@@ -3814,6 +4667,9 @@ fn show_tone_curve_editor(
             recipe.curves = Some(curve);
         }
         delta.preview = true;
+        if !committed {
+            delta.wb_dragging = true;
+        }
     }
     if committed {
         delta.commit = true;
@@ -4218,7 +5074,7 @@ fn show_pinned_history_footer(
                                 for (idx, entry) in f.history_entries.iter().enumerate().rev() {
                                     let is_current = idx == f.history_cursor;
                                     let is_future = idx > f.history_cursor;
-                                    show_pinned_history_row(ui, p, idx, entry, is_current, is_future, out);
+                                    show_pinned_history_row(ui, p, st, idx, entry, is_current, is_future, out);
                                 }
                             });
                     }
@@ -4497,9 +5353,11 @@ fn show_pinned_snapshot_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_pinned_history_row(
     ui: &mut Ui,
     p: &Palette,
+    st: &mut WindowUi,
     idx: usize,
     entry: &str,
     is_current: bool,
@@ -4527,6 +5385,7 @@ fn show_pinned_history_row(
     };
 
     if snap_btn_resp.clicked() {
+        st.snapshots_open = true;
         out.actions.push(Action::CreateSnapshotFromHistory {
             index: idx,
             name: snap_name_for_step(),
@@ -4541,6 +5400,7 @@ fn show_pinned_history_row(
             ui.close();
         }
         if ui.button("Snapshot from Step").clicked() {
+            st.snapshots_open = true;
             out.actions.push(Action::CreateSnapshotFromHistory {
                 index: idx,
                 name: snap_name_for_step(),
@@ -4967,6 +5827,7 @@ fn paint_animated_chevron(painter: &egui::Painter, center: Pos2, openness: f32, 
 }
 
 /// Crisp vertical arrow (`↑` when `up == true`, `↓` when `up == false`) for Layer Reorder.
+#[allow(dead_code)]
 fn paint_arrow_v_glyph(painter: &egui::Painter, rect: Rect, up: bool, color: Color32) {
     let s = rect.width().min(rect.height());
     if s <= 0.5 {
@@ -5929,14 +6790,40 @@ mod tests {
         }
         assert!(!saw_drag_from_btn, "drifting while clicking Inspector button must not start window drag");
 
-        // 2. Press & drag on empty header space (x = 40, y = 17) DOES start window drag.
-        let empty_start = Pos2::new(40.0, 17.0);
-        let empty_end = Pos2::new(60.0, 17.0);
+        // 2. Press & drag on the panel StatusStrip stars (x = 40, y = 17) must NOT hijack into window drag.
+        let stars_start = Pos2::new(40.0, 17.0);
+        let stars_end = Pos2::new(60.0, 17.0);
+        let mut saw_drag_from_stars = false;
+        for (t, pos, btn) in [
+            (0.20, stars_start, Some(true)),
+            (0.22, stars_end, None),
+            (0.24, stars_end, Some(false)),
+        ] {
+            let mut raw = egui::RawInput { screen_rect: Some(header), time: Some(t), ..Default::default() };
+            raw.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = btn {
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let out = run(raw);
+            if out.actions.contains(&Action::StartWindowDrag) {
+                saw_drag_from_stars = true;
+            }
+        }
+        assert!(!saw_drag_from_stars, "dragging across panel StatusStrip stars must not start window drag");
+
+        // 3. Press & drag on empty header space between the StatusStrip and trailing buttons (x = 160, y = 17) DOES start window drag.
+        let empty_start = Pos2::new(160.0, 17.0);
+        let empty_end = Pos2::new(180.0, 17.0);
         let mut saw_drag_from_empty = false;
         for (t, pos, btn) in [
-            (0.20, empty_start, Some(true)),
-            (0.22, empty_end, None),
-            (0.24, empty_end, Some(false)),
+            (0.30, empty_start, Some(true)),
+            (0.32, empty_end, None),
+            (0.34, empty_end, Some(false)),
         ] {
             let mut raw = egui::RawInput { screen_rect: Some(header), time: Some(t), ..Default::default() };
             raw.events.push(egui::Event::PointerMoved(pos));
@@ -5954,5 +6841,321 @@ mod tests {
             }
         }
         assert!(saw_drag_from_empty, "dragging empty inspector header space must emit StartWindowDrag");
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_selected_layer_or_mask_without_removing_images() {
+        use crate::i18n::{Language, Tr};
+        use crate::state::{CompareChoice, GridFilter, Settings, SidebarData, SidebarScope, SurroundBg};
+        use crate::theme::{Palette, SystemLook};
+
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let item = sample_item();
+        let items = [item.clone()];
+        let thumbs = std::collections::HashMap::new();
+        let thumb_sizes = std::collections::HashMap::new();
+
+        let make_two_layer_recipe = || {
+            let mut r = EditRecipe::default();
+            let comp_a = NewLayerPreset::Linear.create_component();
+            let comp_b = NewLayerPreset::Radial.create_component();
+            let layer0 = MaskLayer::new(
+                "Layer 1".to_owned(),
+                SwiftMask { components: vec![comp_a.clone(), comp_b], feather: 0.0 },
+                EditRecipe::default(),
+            );
+            let layer1 = MaskLayer::new(
+                "Layer 2".to_owned(),
+                SwiftMask { components: vec![comp_a], feather: 0.0 },
+                EditRecipe::default(),
+            );
+            r.mask_layers = Some(vec![layer0, layer1]);
+            r
+        };
+
+        let run_inspector_key = |st: &mut WindowUi, recipe: &EditRecipe, key: Key| -> Output {
+            let frame = Frame {
+                tr: &tr,
+                palette: &palette,
+                roots: &[],
+                sidebar_data: &sidebar_data,
+                scope: &scope,
+                filter: &filter,
+                tabs: &[],
+                items: &items,
+                total_items: 1,
+                selected_index: Some(0),
+                selected_count: 1,
+                selected_total_bytes: item.size,
+                selected_items: &items,
+                selected_item: Some(&items[0]),
+                selected_exif: None,
+                selected_note: None,
+                selected_tags: &[],
+                selected_snapshots: &[],
+                selected_copies: &[],
+                active_copy_id: None,
+                styles: &[],
+                has_copied_recipe: false,
+                history_entries: &[],
+                history_cursor: 0,
+                viewing: true,
+                split_active: false,
+                last_scan: None,
+                progress: None,
+                grid_headers: &[],
+                visible_tiles: &[],
+                day_bands: &[],
+                grid_visible_fraction: 1.0,
+                grid_tile: 160.0,
+                grid_scroll_fraction: 0.0,
+                grid_date_range: None,
+                filmstrip_thumbs: &thumbs,
+                filmstrip_thumb_sizes: &thumb_sizes,
+                viewer_zoom_pct: None,
+                viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+                compare: CompareChoice::Off,
+                surround_bg: SurroundBg::Dark,
+                histogram: None,
+                video_playing: None,
+                video_time: None,
+                video_muted: false,
+                video_volume: 1.0,
+                log_label: None,
+                recipe: Some(recipe),
+                can_undo_edit: false,
+                can_redo_edit: false,
+                full_screen: false,
+                mac: true,
+                leading_inset: 0.0,
+                surface: "Rgba16Float",
+                headroom: None,
+                fps: None,
+                cache_bytes: 0,
+                team_status: None,
+                updates_available: false,
+                app_version: "0.4.0",
+                settings: Settings::default(),
+            };
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 900.0))),
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut out = Output::default();
+            let mut full = ctx.run_ui(raw, |ui| {
+                show(ui, st, &frame, &mut out);
+            });
+            full.textures_delta.clear();
+            out
+        };
+
+        // 1. Selected layer row + Backspace deletes that layer and commits recipe.
+        let recipe = make_two_layer_recipe();
+        let mut st = WindowUi {
+            inspector: true,
+            inspector_face: InspectorFace::Edit,
+            edit_mode: EditMode::Advanced,
+            layers_open: true,
+            focus_area: KeyboardFocusArea::Inspector,
+            active_layer_idx: Some(1),
+            active_component_idx: 0,
+            layer_component_selected: false,
+            ..WindowUi::default()
+        };
+        let out = run_inspector_key(&mut st, &recipe, Key::Backspace);
+        let committed = out.actions.iter().find_map(|a| match a {
+            Action::DevelopCommit(r) => Some(r),
+            _ => None,
+        });
+        let updated = committed.expect("Backspace with selected layer must emit DevelopCommit");
+        assert_eq!(updated.effective_mask_layers().len(), 1);
+        assert_eq!(updated.effective_mask_layers()[0].name, "Layer 1");
+        assert_eq!(st.active_layer_idx, None);
+        assert!(!out.actions.contains(&Action::ToggleBin));
+
+        // 2. Selected mask component row on multi-component layer + Delete removes only that mask component.
+        st.active_layer_idx = Some(0);
+        st.active_component_idx = 1;
+        st.layer_component_selected = true;
+        let out_comp = run_inspector_key(&mut st, updated, Key::Delete);
+        let updated_comp = out_comp
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::DevelopCommit(r) => Some(r),
+                _ => None,
+            })
+            .expect("Delete with selected mask component must emit DevelopCommit");
+        assert_eq!(updated_comp.effective_mask_layers().len(), 1);
+        assert_eq!(updated_comp.effective_mask_layers()[0].mask.components.len(), 1);
+        assert_eq!(st.active_layer_idx, Some(0));
+
+        // 3. Deleting the sole remaining mask component deletes the layer itself.
+        st.active_layer_idx = Some(0);
+        st.active_component_idx = 0;
+        st.layer_component_selected = true;
+        let out_last = run_inspector_key(&mut st, updated_comp, Key::Backspace);
+        let updated_last = out_last
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::DevelopCommit(r) => Some(r),
+                _ => None,
+            })
+            .expect("Backspace on last remaining mask must delete the layer");
+        assert!(updated_last.effective_mask_layers().is_empty());
+        assert_eq!(st.active_layer_idx, None);
+
+        // 4. Grid/Sidebar focus or active rename never deletes a layer.
+        for focus_area in [KeyboardFocusArea::Grid, KeyboardFocusArea::Sidebar] {
+            let mut st_other = WindowUi {
+                inspector: true,
+                inspector_face: InspectorFace::Edit,
+                edit_mode: EditMode::Advanced,
+                layers_open: true,
+                focus_area,
+                active_layer_idx: Some(1),
+                ..WindowUi::default()
+            };
+            let out_other = run_inspector_key(&mut st_other, &recipe, Key::Backspace);
+            assert!(
+                !out_other.actions.iter().any(|a| matches!(a, Action::DevelopCommit(_))),
+                "Backspace with focus in {focus_area:?} must not delete layer"
+            );
+        }
+
+        let mut st_rename = WindowUi {
+            inspector: true,
+            inspector_face: InspectorFace::Edit,
+            edit_mode: EditMode::Advanced,
+            layers_open: true,
+            focus_area: KeyboardFocusArea::Inspector,
+            active_layer_idx: Some(1),
+            renaming_layer_idx: Some(1),
+            layer_rename_draft: "Layer 2".to_owned(),
+            ..WindowUi::default()
+        };
+        let out_rename = run_inspector_key(&mut st_rename, &recipe, Key::Backspace);
+        assert!(!out_rename.actions.iter().any(|a| matches!(a, Action::DevelopCommit(_))));
+    }
+
+    #[test]
+    fn overview_section_has_zero_height_jump_when_hovering_photo() {
+        use crate::i18n::{Language, Tr};
+        use crate::state::{CompareChoice, GridFilter, Settings, SidebarData, SidebarScope, SurroundBg};
+        use crate::theme::{Palette, SystemLook};
+
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let item = sample_item();
+        let items = [item.clone()];
+        let thumbs = std::collections::HashMap::new();
+        let thumb_sizes = std::collections::HashMap::new();
+        let frame = Frame {
+            tr: &tr,
+            palette: &palette,
+            roots: &[],
+            sidebar_data: &sidebar_data,
+            scope: &scope,
+            filter: &filter,
+            tabs: &[],
+            items: &items,
+            total_items: 1,
+            selected_index: Some(0),
+            selected_count: 1,
+            selected_total_bytes: item.size,
+            selected_items: &items,
+            selected_item: Some(&items[0]),
+            selected_exif: None,
+            selected_note: None,
+            selected_tags: &[],
+            selected_snapshots: &[],
+            selected_copies: &[],
+            active_copy_id: None,
+            styles: &[],
+            has_copied_recipe: false,
+            history_entries: &[],
+            history_cursor: 0,
+            viewing: true,
+            split_active: false,
+            last_scan: None,
+            progress: None,
+            grid_headers: &[],
+            visible_tiles: &[],
+            day_bands: &[],
+            grid_visible_fraction: 1.0,
+            grid_tile: 160.0,
+            grid_scroll_fraction: 0.0,
+            grid_date_range: None,
+            filmstrip_thumbs: &thumbs,
+            filmstrip_thumb_sizes: &thumb_sizes,
+            viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+            compare: CompareChoice::Off,
+            surround_bg: SurroundBg::Dark,
+            histogram: None,
+            video_playing: None,
+            video_time: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_label: None,
+            recipe: None,
+            can_undo_edit: false,
+            can_redo_edit: false,
+            full_screen: false,
+            mac: true,
+            leading_inset: 0.0,
+            surface: "Rgba16Float",
+            headroom: None,
+            fps: None,
+            cache_bytes: 0,
+            team_status: None,
+            updates_available: false,
+            app_version: "0.4.0",
+            settings: Settings::default(),
+        };
+
+        let measure = |histogram_open: bool, navigator_open: bool, pointer: Option<([f32; 3], u8)>| -> f32 {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 600.0))),
+                ..Default::default()
+            };
+            let mut st = WindowUi { histogram_open, navigator_open, ..WindowUi::default() };
+            st.extra.pointer_rgb_zone = pointer;
+            let mut out = Output::default();
+            let mut height = 0.0;
+            let mut full = ctx.run_ui(raw, |ui| {
+                let start_y = ui.cursor().top();
+                show_overview_section(ui, &palette, &mut st, &frame, &item, &mut out);
+                height = ui.cursor().top() - start_y;
+            });
+            full.textures_delta.clear();
+            height
+        };
+
+        for (hist_open, nav_open) in [(true, true), (true, false), (false, true), (false, false)] {
+            let h_idle = measure(hist_open, nav_open, None);
+            let h_hover = measure(hist_open, nav_open, Some(([0.17, 0.17, 0.17], 1)));
+            assert!(
+                (h_idle - h_hover).abs() < 0.01,
+                "overview height shifted on photo hover (hist={hist_open}, nav={nav_open}): idle={h_idle}, hover={h_hover}"
+            );
+        }
     }
 }

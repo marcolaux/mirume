@@ -428,7 +428,7 @@ fn composite_layer(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_tex, coord, vec4<f32>(blended, base_px.a));
 }
 
-// ---- On-GPU Red Mask Overlay (M) -------------------------------------------------
+// ---- On-GPU Mask Overlay (`M`: Tint or Black & White Matte) ----------------------
 
 @compute @workgroup_size(16, 16)
 fn apply_mask_overlay(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -440,6 +440,13 @@ fn apply_mask_overlay(@builtin(global_invocation_id) id: vec3<u32>) {
     let coord = vec2<i32>(i32(id.x), i32(id.y));
     let px = textureLoad(base_tex, coord, 0);
     let m = clamp(textureLoad(mask_atlas, coord, i32(du.info.z), 0).r, 0.0, 1.0);
+    if (du.info.w == 1u) {
+        // Black & White grayscale matte scaled by layer opacity (`du.overlay_color.a`).
+        let v = clamp(m * du.overlay_color.a, 0.0, 1.0);
+        let lin = decode_display(vec3<f32>(v, v, v));
+        textureStore(out_tex, coord, vec4<f32>(lin, px.a));
+        return;
+    }
     let a = clamp(m * du.overlay_color.a, 0.0, 1.0);
     if (a <= 1e-6) {
         textureStore(out_tex, coord, px);

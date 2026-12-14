@@ -82,6 +82,7 @@ pub struct MacFramePuller {
     playing: Arc<AtomicBool>,
     shuttle_rate_bits: Arc<AtomicU32>,
     orientation: Arc<AtomicU16>,
+    nominal_fps_bits: Arc<AtomicU32>,
     epoch: Instant,
     pending_until_ms: Arc<AtomicU64>,
 }
@@ -105,6 +106,12 @@ impl MacFramePuller {
     pub fn needs_poll(&self) -> bool {
         self.is_playing()
             || (self.epoch.elapsed().as_millis() as u64) < self.pending_until_ms.load(Ordering::Acquire)
+    }
+
+    /// Nominal frame rate of the active video track, or `None` when unknown.
+    pub fn nominal_fps(&self) -> Option<f32> {
+        let fps = f32::from_bits(self.nominal_fps_bits.load(Ordering::Acquire));
+        (fps.is_finite() && fps > 0.0).then_some(fps)
     }
 
     pub(crate) fn mark_pending(&self) {
@@ -252,11 +259,13 @@ impl MacVideoPlayer {
 
         let epoch = Instant::now();
         let pending_until_ms = Arc::new(AtomicU64::new(PENDING_WAKE_MS));
+        let nominal_fps_bits = Arc::new(AtomicU32::new(track_info.nominal_fps.to_bits()));
         let puller = MacFramePuller {
             output,
             playing,
             shuttle_rate_bits,
             orientation,
+            nominal_fps_bits,
             epoch,
             pending_until_ms,
         };
@@ -289,6 +298,11 @@ impl MacVideoPlayer {
     /// Track orientation (`1..=8`) derived from `preferredTransform`.
     pub fn orientation(&self) -> u16 {
         self.puller.orientation.load(Ordering::Acquire)
+    }
+
+    /// Nominal frame rate of the active video track, or `None` when unknown.
+    pub fn nominal_fps(&self) -> Option<f32> {
+        (self.nominal_fps.is_finite() && self.nominal_fps > 0.0).then_some(self.nominal_fps)
     }
 
     /// Belt-and-suspenders EOF check in addition to `AVPlayerItemDidPlayToEndTimeNotification`:

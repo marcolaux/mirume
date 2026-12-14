@@ -212,9 +212,10 @@ kind-sidecar = Sidecar
 settings-title = Settings
 settings-language = Language
 settings-language-system = System
-settings-frame-rate = Frame rate while moving
-settings-frame-rate-display = Display rate
-settings-frame-rate-60 = 60 Hz
+settings-appearance = Appearance
+settings-appearance-system = System
+settings-appearance-light = Light
+settings-appearance-dark = Dark
 settings-animate = Animate the test image
 settings-updates = Updates
 settings-auto-check = Check for updates automatically
@@ -592,3 +593,26 @@ team-root-missing = Not located on this Mac
 team-colleagues = Colleagues
 team-active-reviews = Active Reviews
 team-end-review = End Review
+pane-drag-handle-tooltip = Drag to move or rearrange pane
+viewer-edit-disabled-multi = Editing is unavailable while viewing multiple selected images
+viewer-multi-selected = { $count } selected
+grid-open-full-view = Open in Full View
+confirm-bin-title-named = Move “{ $name }” to Bin?
+
+## M7.5: B&W Presets, Safe Confirmations & Develop Polish
+develop-bw-film-stocks = B&W Film Stocks
+develop-monochrome-styles = Monochrome Styles
+develop-darkroom-toning = Darkroom Toning
+develop-color-sensitivity = Color Sensitivity
+develop-split-toning = Split Toning
+develop-save-style-hint = Save current edits as Style…
+develop-portrait-rescan = Re-scan
+confirm-delete-smart-album = Delete Smart Album?
+confirm-delete-album-group = Delete Album Group?
+confirm-leave-team = Leave Team?
+grid-undated = Undated
+confirm-bin-title-count = { $count ->
+    [one] Move 1 Item to Bin?
+   *[other] Move { $count } Items to Bin?
+}
+confirm-bin-body = Original files on disk are not deleted. You can restore items from the Bin at any time.

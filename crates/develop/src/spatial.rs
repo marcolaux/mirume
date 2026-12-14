@@ -79,7 +79,7 @@ fn mirror_idx(i: i32, n: i32) -> i32 {
     }
     let mut x = i;
     if x < 0 {
-        x = -x;
+        x = -1 - x;
     }
     if x >= n {
         x = 2 * n - 1 - x;
@@ -135,15 +135,30 @@ pub(crate) fn downsample_rgba_cpu(src: &[[f32; 4]], sw: u32, sh: u32, dw: u32, d
     out
 }
 
-fn gaussian_blur_cpu(src: &[[f32; 4]], w: u32, h: u32, sigma: f32, mirror: bool) -> Vec<[f32; 4]> {
-    let sig = sigma.max(0.1);
-    let r = (sig * 3.0).ceil().clamp(1.0, 64.0) as i32;
-    let inv_2s2 = 0.5 / (sig * sig);
+fn gaussian_blur_aniso_cpu(
+    src: &[[f32; 4]],
+    w: u32,
+    h: u32,
+    sigma_x: f32,
+    sigma_y: f32,
+    mirror: bool,
+) -> Vec<[f32; 4]> {
+    let sx_sig = sigma_x.max(0.1);
+    let sy_sig = sigma_y.max(0.1);
+    let rx = (sx_sig * 3.0).ceil().clamp(1.0, 64.0) as i32;
+    let ry = (sy_sig * 3.0).ceil().clamp(1.0, 64.0) as i32;
+    let inv_2sx2 = 0.5 / (sx_sig * sx_sig);
+    let inv_2sy2 = 0.5 / (sy_sig * sy_sig);
     let wi = w as i32;
     let hi = h as i32;
-    let mut weights = Vec::with_capacity((2 * r + 1) as usize);
-    for k in -r..=r {
-        weights.push((-((k * k) as f32) * inv_2s2).exp());
+
+    let mut wx = Vec::with_capacity((2 * rx + 1) as usize);
+    for k in -rx..=rx {
+        wx.push((-((k * k) as f32) * inv_2sx2).exp());
+    }
+    let mut wy = Vec::with_capacity((2 * ry + 1) as usize);
+    for k in -ry..=ry {
+        wy.push((-((k * k) as f32) * inv_2sy2).exp());
     }
 
     let mut tmp = vec![[0.0f32; 4]; w as usize * h as usize];
@@ -152,8 +167,8 @@ fn gaussian_blur_cpu(src: &[[f32; 4]], w: u32, h: u32, sigma: f32, mirror: bool)
         for x in 0..wi {
             let mut acc = [0.0f32; 4];
             let mut wsum = 0.0f32;
-            for (idx, &wt) in weights.iter().enumerate() {
-                let k = idx as i32 - r;
+            for (idx, &wt) in wx.iter().enumerate() {
+                let k = idx as i32 - rx;
                 let sx = if mirror { mirror_idx(x + k, wi) } else { (x + k).clamp(0, wi - 1) } as usize;
                 let p = src[row + sx];
                 acc[0] += p[0] * wt;
@@ -172,8 +187,8 @@ fn gaussian_blur_cpu(src: &[[f32; 4]], w: u32, h: u32, sigma: f32, mirror: bool)
         for x in 0..wi {
             let mut acc = [0.0f32; 4];
             let mut wsum = 0.0f32;
-            for (idx, &wt) in weights.iter().enumerate() {
-                let k = idx as i32 - r;
+            for (idx, &wt) in wy.iter().enumerate() {
+                let k = idx as i32 - ry;
                 let sy = if mirror { mirror_idx(y + k, hi) } else { (y + k).clamp(0, hi - 1) } as usize;
                 let p = tmp[sy * w as usize + x as usize];
                 acc[0] += p[0] * wt;
@@ -187,6 +202,47 @@ fn gaussian_blur_cpu(src: &[[f32; 4]], w: u32, h: u32, sigma: f32, mirror: bool)
         }
     }
     out
+}
+
+fn gaussian_blur_cpu(src: &[[f32; 4]], w: u32, h: u32, sigma: f32, mirror: bool) -> Vec<[f32; 4]> {
+    if sigma <= 20.0 || w.min(h) < 32 {
+        return gaussian_blur_aniso_cpu(src, w, h, sigma, sigma, mirror);
+    }
+    let (blurred, bw, bh) = gaussian_blur_pyramid_cpu(src, w, h, sigma, mirror);
+    if bw == w && bh == h {
+        blurred
+    } else {
+        downsample_rgba_cpu(&blurred, bw, bh, w, h)
+    }
+}
+
+/// Exact full-`3σ` Gaussian blur for arbitrary `sigma` (including `ADAPTIVE_WIDE` ~140 px):
+/// iteratively halves `(w, h)` while `sigma_scaled > 20.0` so the 64-tap separable kernel
+/// never truncates the Gaussian tail. Returns `(buffer, bw, bh)` ready for bilinear sampling.
+fn gaussian_blur_pyramid_cpu(
+    src: &[[f32; 4]],
+    w: u32,
+    h: u32,
+    sigma: f32,
+    mirror: bool,
+) -> (Vec<[f32; 4]>, u32, u32) {
+    if sigma <= 20.0 || w.min(h) < 32 {
+        return (gaussian_blur_aniso_cpu(src, w, h, sigma, sigma, mirror), w, h);
+    }
+    let mut cur = src.to_vec();
+    let mut cw = w;
+    let mut ch = h;
+    while sigma * (cw.max(ch) as f32 / w.max(h).max(1) as f32) > 20.0 && cw.min(ch) >= 32 {
+        let nw = cw.div_ceil(2).max(1);
+        let nh = ch.div_ceil(2).max(1);
+        cur = downsample_rgba_cpu(&cur, cw, ch, nw, nh);
+        cw = nw;
+        ch = nh;
+    }
+    let sx = sigma * (cw as f32 / w.max(1) as f32);
+    let sy = sigma * (ch as f32 / h.max(1) as f32);
+    let blurred = gaussian_blur_aniso_cpu(&cur, cw, ch, sx, sy, mirror);
+    (blurred, cw, ch)
 }
 
 fn box_blur_cpu(src: &[[f32; 4]], w: u32, h: u32, radius: i32) -> Vec<[f32; 4]> {
@@ -501,11 +557,22 @@ fn eval_knots9_cpu(k: &[f32; 9], t: f32) -> f32 {
 }
 
 pub fn apply_adaptive_tone_cpu(src: &[[f32; 4]], width: u32, height: u32, tone: &AdaptiveTone) -> Vec<[f32; 4]> {
+    apply_adaptive_tone_with_origin_cpu(src, None, width, height, tone)
+}
+
+pub fn apply_adaptive_tone_with_origin_cpu(
+    src: &[[f32; 4]],
+    origin: Option<&[[f32; 4]]>,
+    width: u32,
+    height: u32,
+    tone: &AdaptiveTone,
+) -> Vec<[f32; 4]> {
     if tone.is_identity() || width == 0 || height == 0 {
         return src.to_vec();
     }
-    let (pw, ph) = proxy_dims(width, height, 512);
-    let proxy = downsample_rgba_cpu(src, width, height, pw, ph);
+    let basis = origin.unwrap_or(src);
+    let (pw, ph) = proxy_dims(width, height, 768);
+    let proxy = downsample_rgba_cpu(basis, width, height, pw, ph);
     let luma: Vec<[f32; 4]> = proxy
         .iter()
         .map(|p| {
@@ -514,8 +581,10 @@ pub fn apply_adaptive_tone_cpu(src: &[[f32; 4]], width: u32, height: u32, tone: 
         })
         .collect();
     let long = f64::from(pw.max(ph));
-    let wide = gaussian_blur_cpu(&luma, pw, ph, (ADAPTIVE_WIDE * long).max(0.5) as f32, true);
-    let narrow = gaussian_blur_cpu(&luma, pw, ph, (ADAPTIVE_NARROW * long).max(0.5) as f32, true);
+    let (wide, wide_w, wide_h) =
+        gaussian_blur_pyramid_cpu(&luma, pw, ph, (ADAPTIVE_WIDE * long).max(0.5) as f32, true);
+    let (narrow, narrow_w, narrow_h) =
+        gaussian_blur_pyramid_cpu(&luma, pw, ph, (ADAPTIVE_NARROW * long).max(0.5) as f32, true);
     let near = gaussian_blur_cpu(&luma, pw, ph, (ADAPTIVE_NEAR * long).max(0.5) as f32, true);
     let sq: Vec<[f32; 4]> = luma
         .iter()
@@ -540,8 +609,8 @@ pub fn apply_adaptive_tone_cpu(src: &[[f32; 4]], width: u32, height: u32, tone: 
             }
             let pos = [x as f32 + 0.5, y as f32 + 0.5];
             let dst_sz = [width as f32, height as f32];
-            let wv = sample_bilin_rgba(&wide, pw, ph, pos, dst_sz)[0];
-            let nv = sample_bilin_rgba(&narrow, pw, ph, pos, dst_sz)[0];
+            let wv = sample_bilin_rgba(&wide, wide_w, wide_h, pos, dst_sz)[0];
+            let nv = sample_bilin_rgba(&narrow, narrow_w, narrow_h, pos, dst_sz)[0];
             let near_v = sample_bilin_rgba(&near, pw, ph, pos, dst_sz)[0];
             let sv = sample_bilin_rgba(&spread, pw, ph, pos, dst_sz)[0];
 
@@ -636,9 +705,20 @@ pub fn apply_monochrome_structure_cpu(
     height: u32,
     mono: &Monochrome,
 ) -> Vec<[f32; 4]> {
+    apply_monochrome_structure_with_origin_cpu(src, None, width, height, mono)
+}
+
+pub fn apply_monochrome_structure_with_origin_cpu(
+    src: &[[f32; 4]],
+    origin: Option<&[[f32; 4]]>,
+    width: u32,
+    height: u32,
+    mono: &Monochrome,
+) -> Vec<[f32; 4]> {
     if !mono.has_structure() || width.max(height) < 16 {
         return src.to_vec();
     }
+    let before = origin.unwrap_or(src);
     let sh_u = (mono.structure_shadows.clamp(-100.0, 100.0) / 100.0) as f32;
     let mid_u = (mono.structure_midtones.clamp(-100.0, 100.0) / 100.0) as f32;
     let hi_u = (mono.structure_highlights.clamp(-100.0, 100.0) / 100.0) as f32;
@@ -649,7 +729,7 @@ pub fn apply_monochrome_structure_cpu(
 
     let (bw, bh, broad_luma, broad_top) = if has_broad {
         let (pw, ph) = proxy_dims(width, height, STRUCTURE_FRAME as u32);
-        let small = downsample_rgba_cpu(src, width, height, pw, ph);
+        let small = downsample_rgba_cpu(before, width, height, pw, ph);
         let luma: Vec<[f32; 4]> = small
             .iter()
             .map(|p| {
@@ -676,7 +756,7 @@ pub fn apply_monochrome_structure_cpu(
 
     let (fw, fh, fine_f0, fine_f1, fine_active) = if has_fine {
         let (pw, ph) = proxy_dims(width, height, FINE_LONG_EDGE as u32);
-        let small = downsample_rgba_cpu(src, width, height, pw, ph);
+        let small = downsample_rgba_cpu(before, width, height, pw, ph);
         let luma: Vec<[f32; 4]> = small
             .iter()
             .map(|p| {
@@ -704,7 +784,8 @@ pub fn apply_monochrome_structure_cpu(
     let dst_sz = [width as f32, height as f32];
     for y in 0..height {
         for x in 0..width {
-            let px = src[y as usize * width as usize + x as usize];
+            let idx = y as usize * width as usize + x as usize;
+            let px = src[idx];
             let l = dot3([px[0], px[1], px[2]], LUMA);
             if l < 1e-5 {
                 out.push(px);
@@ -714,9 +795,11 @@ pub fn apply_monochrome_structure_cpu(
             let yd = encode_display_scalar(l);
             let mut delta = 0.0f32;
             if has_broad {
+                let bpx = before[idx];
+                let y_before = encode_display_scalar(dot3([bpx[0], bpx[1], bpx[2]], LUMA).max(0.0));
                 let w_luma = sample_bilin_rgba(&broad_luma, bw, bh, pos, dst_sz)[0];
                 let top = sample_bilin_rgba(&broad_top, bw, bh, pos, dst_sz)[0];
-                let sub = yd - w_luma;
+                let sub = y_before - w_luma;
                 let e = sub / 0.08;
                 let detail = sub / (1.0 + e * e) + (w_luma - top);
                 let zone = top.clamp(0.0, 1.0);
@@ -1042,6 +1125,10 @@ pub struct SpatialGpuPass {
     sharpen_apply: wgpu::ComputePipeline,
     purple_fringe_apply: wgpu::ComputePipeline,
     clarity_apply: wgpu::ComputePipeline,
+    /// Bounded pool of reusable `Rgba32Float` scratch textures keyed by `(w, h, extra_usage)`
+    /// so heavy spatial passes (NR, Moiré, Clarity, Structure) avoid allocating gigabytes
+    /// of transient textures every drag frame.
+    scratch_pool: std::sync::Mutex<std::collections::HashMap<(u32, u32, wgpu::TextureUsages), Vec<wgpu::Texture>>>,
 }
 
 impl SpatialGpuPass {
@@ -1092,6 +1179,31 @@ impl SpatialGpuPass {
             sharpen_apply: p("sharpen_apply"),
             purple_fringe_apply: p("purple_fringe_apply"),
             clarity_apply: p("clarity_apply"),
+            scratch_pool: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn acquire_scratch(&self, device: &wgpu::Device, label: &str, w: u32, h: u32, extra: wgpu::TextureUsages) -> wgpu::Texture {
+        if let Ok(mut pool) = self.scratch_pool.lock()
+            && let Some(vec) = pool.get_mut(&(w, h, extra))
+            && let Some(tex) = vec.pop()
+        {
+            return tex;
+        }
+        make_storage_tex(device, label, w, h, extra)
+    }
+
+    fn recycle_scratch(&self, tex: wgpu::Texture, w: u32, h: u32, extra: wgpu::TextureUsages) {
+        if let Ok(mut pool) = self.scratch_pool.lock() {
+            // Keep pool bounded and evict stale dimensions so switching photos never retains old VRAM.
+            let total: usize = pool.values().map(Vec::len).sum();
+            if total >= 6 && !pool.contains_key(&(w, h, extra)) {
+                pool.clear();
+            }
+            let bucket = pool.entry((w, h, extra)).or_default();
+            if bucket.len() < 3 {
+                bucket.push(tex);
+            }
         }
     }
 
@@ -1126,6 +1238,85 @@ impl SpatialGpuPass {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn run_gauss_aniso(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        sigma_x: f32,
+        sigma_y: f32,
+        mirror: bool,
+    ) -> wgpu::Texture {
+        let tmp = self.acquire_scratch(device, "sp gauss tmp", w, h, wgpu::TextureUsages::empty());
+        let dst = make_storage_tex(device, "sp gauss dst", w, h, wgpu::TextureUsages::empty());
+        let m_flag = if mirror { 1.0 } else { 0.0 };
+        let u_h = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [sigma_x.max(0.1), m_flag, 0.0, 0.0],
+            ..Default::default()
+        };
+        let u_v = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [sigma_y.max(0.1), m_flag, 0.0, 0.0],
+            ..Default::default()
+        };
+        let tv = view(&tmp);
+        let dv = view(&dst);
+        Self::dispatch(device, queue, enc, &self.gauss_h, &u_h, &[(1, src)], &tv, w, h);
+        Self::dispatch(device, queue, enc, &self.gauss_v, &u_v, &[(1, &tv)], &dv, w, h);
+        drop(tv);
+        self.recycle_scratch(tmp, w, h, wgpu::TextureUsages::empty());
+        dst
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_gauss_pyramid(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        sigma: f32,
+        mirror: bool,
+    ) -> (wgpu::Texture, u32, u32) {
+        if sigma <= 20.0 || w.min(h) < 32 {
+            return (self.run_gauss_aniso(device, queue, enc, src, w, h, sigma, sigma, mirror), w, h);
+        }
+        let mut cw = w;
+        let mut ch = h;
+        let mut cur_tex: Option<wgpu::Texture> = None;
+        while sigma * (cw.max(ch) as f32 / w.max(h).max(1) as f32) > 20.0 && cw.min(ch) >= 32 {
+            let nw = cw.div_ceil(2).max(1);
+            let nh = ch.div_ceil(2).max(1);
+            let next = match &cur_tex {
+                None => self.run_downsample(device, queue, enc, src, cw, ch, nw, nh),
+                Some(t) => {
+                    let tv = view(t);
+                    self.run_downsample(device, queue, enc, &tv, cw, ch, nw, nh)
+                }
+            };
+            cur_tex = Some(next);
+            cw = nw;
+            ch = nh;
+        }
+        let sx = sigma * (cw as f32 / w.max(1) as f32);
+        let sy = sigma * (ch as f32 / h.max(1) as f32);
+        let blurred = match &cur_tex {
+            None => self.run_gauss_aniso(device, queue, enc, src, cw, ch, sx, sy, mirror),
+            Some(t) => {
+                let tv = view(t);
+                self.run_gauss_aniso(device, queue, enc, &tv, cw, ch, sx, sy, mirror)
+            }
+        };
+        (blurred, cw, ch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_gauss(
         &self,
         device: &wgpu::Device,
@@ -1137,18 +1328,16 @@ impl SpatialGpuPass {
         sigma: f32,
         mirror: bool,
     ) -> wgpu::Texture {
-        let tmp = make_storage_tex(device, "sp gauss tmp", w, h, wgpu::TextureUsages::empty());
-        let dst = make_storage_tex(device, "sp gauss dst", w, h, wgpu::TextureUsages::empty());
-        let u = SpatialUniforms {
-            dims: [w as f32, h as f32, w as f32, h as f32],
-            p0: [sigma.max(0.1), if mirror { 1.0 } else { 0.0 }, 0.0, 0.0],
-            ..Default::default()
-        };
-        let tv = view(&tmp);
-        let dv = view(&dst);
-        Self::dispatch(device, queue, enc, &self.gauss_h, &u, &[(1, src)], &tv, w, h);
-        Self::dispatch(device, queue, enc, &self.gauss_v, &u, &[(1, &tv)], &dv, w, h);
-        dst
+        if sigma <= 20.0 || w.min(h) < 32 {
+            return self.run_gauss_aniso(device, queue, enc, src, w, h, sigma, sigma, mirror);
+        }
+        let (blurred, bw, bh) = self.run_gauss_pyramid(device, queue, enc, src, w, h, sigma, mirror);
+        if bw == w && bh == h {
+            blurred
+        } else {
+            let bv = view(&blurred);
+            self.run_downsample(device, queue, enc, &bv, bw, bh, w, h)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1353,12 +1542,14 @@ impl SpatialGpuPass {
         queue: &wgpu::Queue,
         enc: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
+        origin_view: Option<&wgpu::TextureView>,
         w: u32,
         h: u32,
         tone: &AdaptiveTone,
     ) -> wgpu::Texture {
-        let (pw, ph) = proxy_dims(w, h, 512);
-        let proxy = self.run_downsample(device, queue, enc, src_view, w, h, pw, ph);
+        let basis_view = origin_view.unwrap_or(src_view);
+        let (pw, ph) = proxy_dims(w, h, 768);
+        let proxy = self.run_downsample(device, queue, enc, basis_view, w, h, pw, ph);
         let proxy_v = view(&proxy);
         let luma = make_storage_tex(device, "ad luma", pw, ph, wgpu::TextureUsages::empty());
         let luma_v = view(&luma);
@@ -1366,8 +1557,8 @@ impl SpatialGpuPass {
         Self::dispatch(device, queue, enc, &self.display_luma, &u_p, &[(1, &proxy_v)], &luma_v, pw, ph);
 
         let long = f64::from(pw.max(ph));
-        let wide = self.run_gauss(device, queue, enc, &luma_v, pw, ph, (ADAPTIVE_WIDE * long).max(0.5) as f32, true);
-        let narrow = self.run_gauss(device, queue, enc, &luma_v, pw, ph, (ADAPTIVE_NARROW * long).max(0.5) as f32, true);
+        let (wide, _, _) = self.run_gauss_pyramid(device, queue, enc, &luma_v, pw, ph, (ADAPTIVE_WIDE * long).max(0.5) as f32, true);
+        let (narrow, _, _) = self.run_gauss_pyramid(device, queue, enc, &luma_v, pw, ph, (ADAPTIVE_NARROW * long).max(0.5) as f32, true);
         let near = self.run_gauss(device, queue, enc, &luma_v, pw, ph, (ADAPTIVE_NEAR * long).max(0.5) as f32, true);
         let near_v = view(&near);
 
@@ -1417,10 +1608,12 @@ impl SpatialGpuPass {
         queue: &wgpu::Queue,
         enc: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
+        origin_view: Option<&wgpu::TextureView>,
         w: u32,
         h: u32,
         mono: &Monochrome,
     ) -> wgpu::Texture {
+        let before_view = origin_view.unwrap_or(src_view);
         let sh_u = (mono.structure_shadows.clamp(-100.0, 100.0) / 100.0) as f32;
         let mid_u = (mono.structure_midtones.clamp(-100.0, 100.0) / 100.0) as f32;
         let hi_u = (mono.structure_highlights.clamp(-100.0, 100.0) / 100.0) as f32;
@@ -1430,9 +1623,9 @@ impl SpatialGpuPass {
         let has_fine = fine_u != 0.0;
 
         let dummy = make_storage_tex(device, "mono dummy", 1, 1, wgpu::TextureUsages::empty());
-        let (broad_luma, broad_top) = if has_broad {
+        let broad_packed = if has_broad {
             let (pw, ph) = proxy_dims(w, h, STRUCTURE_FRAME as u32);
-            let proxy = self.run_downsample(device, queue, enc, src_view, w, h, pw, ph);
+            let proxy = self.run_downsample(device, queue, enc, before_view, w, h, pw, ph);
             let proxy_v = view(&proxy);
             let luma = make_storage_tex(device, "mono luma", pw, ph, wgpu::TextureUsages::empty());
             let luma_v = view(&luma);
@@ -1455,7 +1648,7 @@ impl SpatialGpuPass {
             let top_v = cur_tex.as_ref().map(view);
             let top_ref = top_v.as_ref().unwrap_or(&luma_v);
 
-            // smoothedBase guided pass
+            // smoothedBase guided pass (stores .x = smooth_top, .y = luma)
             let window = (STRUCTURE_SMOOTH_WINDOW * unit_px).max(0.5) as f32;
             let centre = (STRUCTURE_SMOOTH_CENTRE * unit_px).max(1.0) as f32;
             let wide = self.run_gauss(device, queue, enc, &luma_v, pw, ph, centre, false);
@@ -1478,14 +1671,14 @@ impl SpatialGpuPass {
             let smooth = make_storage_tex(device, "mono smooth", pw, ph, wgpu::TextureUsages::empty());
             let smooth_v = view(&smooth);
             Self::dispatch(device, queue, enc, &self.structure_smooth, &u_p, &[(1, &luma_v), (2, &wide_v), (3, &ab_v)], &smooth_v, pw, ph);
-            (Some(luma), Some(smooth))
+            Some(smooth)
         } else {
-            (None, None)
+            None
         };
 
         let (fine_f0, fine_f1, fine_active) = if has_fine {
             let (pw, ph) = proxy_dims(w, h, FINE_LONG_EDGE as u32);
-            let proxy = self.run_downsample(device, queue, enc, src_view, w, h, pw, ph);
+            let proxy = self.run_downsample(device, queue, enc, before_view, w, h, pw, ph);
             let proxy_v = view(&proxy);
             let luma = make_storage_tex(device, "mono fine luma", pw, ph, wgpu::TextureUsages::empty());
             let luma_v = view(&luma);
@@ -1519,8 +1712,7 @@ impl SpatialGpuPass {
         };
 
         let dv = view(&dummy);
-        let bl_v = broad_luma.as_ref().map(view);
-        let bt_v = broad_top.as_ref().map(view);
+        let bt_v = broad_packed.as_ref().map(view);
         let f0_v = fine_f0.as_ref().map(view);
         let f1_v = fine_f1.as_ref().map(view);
 
@@ -1540,7 +1732,7 @@ impl SpatialGpuPass {
             &u_app,
             &[
                 (1, src_view),
-                (2, bl_v.as_ref().unwrap_or(&dv)),
+                (2, before_view),
                 (3, bt_v.as_ref().unwrap_or(&dv)),
                 (4, f0_v.as_ref().unwrap_or(&dv)),
                 (5, f1_v.as_ref().unwrap_or(&dv)),
@@ -1575,22 +1767,23 @@ impl SpatialGpuPass {
         let mut cur_tex: Option<wgpu::Texture> = None;
 
         if lum_amt > 0.0 {
-            let c0 = make_storage_tex(device, "nr c0", w, h, wgpu::TextureUsages::empty());
+            let c0 = self.acquire_scratch(device, "nr c0", w, h, wgpu::TextureUsages::empty());
             let c0_v = view(&c0);
             Self::dispatch(device, queue, enc, &self.anscombe_fwd, &u_dim, &[(1, src_view)], &c0_v, w, h);
 
+            // Reuse ONE single scratch `tmp` across all 3 à-trous scales (saves 2 full-res Rgba32Float buffers!).
+            let at_tmp = self.acquire_scratch(device, "nr at tmp", w, h, wgpu::TextureUsages::empty());
+            let at_tmp_v = view(&at_tmp);
             let atrous = |inp: &wgpu::TextureView, step: i32, enc: &mut wgpu::CommandEncoder| -> wgpu::Texture {
-                let tmp = make_storage_tex(device, "nr at tmp", w, h, wgpu::TextureUsages::empty());
-                let dst = make_storage_tex(device, "nr at dst", w, h, wgpu::TextureUsages::empty());
-                let tv = view(&tmp);
+                let dst = self.acquire_scratch(device, "nr at dst", w, h, wgpu::TextureUsages::empty());
                 let dv = view(&dst);
                 let u = SpatialUniforms {
                     dims: [w as f32, h as f32, w as f32, h as f32],
                     p0: [step as f32, 0.0, 0.0, 0.0],
                     ..Default::default()
                 };
-                Self::dispatch(device, queue, enc, &self.atrous_plain_h, &u, &[(1, inp)], &tv, w, h);
-                Self::dispatch(device, queue, enc, &self.atrous_plain_v, &u, &[(1, &tv)], &dv, w, h);
+                Self::dispatch(device, queue, enc, &self.atrous_plain_h, &u, &[(1, inp)], &at_tmp_v, w, h);
+                Self::dispatch(device, queue, enc, &self.atrous_plain_v, &u, &[(1, &at_tmp_v)], &dv, w, h);
                 dst
             };
 
@@ -1619,6 +1812,12 @@ impl SpatialGpuPass {
                 w,
                 h,
             );
+            drop((c0_v, c1_v, c2_v, c3_v, at_tmp_v));
+            self.recycle_scratch(at_tmp, w, h, wgpu::TextureUsages::empty());
+            self.recycle_scratch(c0, w, h, wgpu::TextureUsages::empty());
+            self.recycle_scratch(c1, w, h, wgpu::TextureUsages::empty());
+            self.recycle_scratch(c2, w, h, wgpu::TextureUsages::empty());
+            self.recycle_scratch(c3, w, h, wgpu::TextureUsages::empty());
             cur_tex = Some(out);
         }
 

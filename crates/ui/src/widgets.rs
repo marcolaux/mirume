@@ -409,6 +409,8 @@ pub enum SliderGradient {
     Kelvin,
     Tint,
     Hue,
+    /// Custom 3-stop gradient `[left, mid, right]` (e.g., hue-tinted B&W color sensitivity sliders).
+    Stops([Color32; 3]),
 }
 
 /// How an [`edit_slider_v2`] maps track position (`0..=1`) to value.
@@ -558,6 +560,13 @@ fn paint_gradient_groove(painter: &egui::Painter, groove: Rect, gradient: Slider
                 }
             }
             SliderGradient::Hue => oklch_hue_rgb(t * 360.0),
+            SliderGradient::Stops([c_left, c_mid, c_right]) => {
+                if t <= 0.5 {
+                    lerp_color(c_left, c_mid, t * 2.0)
+                } else {
+                    lerp_color(c_mid, c_right, (t - 0.5) * 2.0)
+                }
+            }
         }
     };
 
@@ -708,9 +717,17 @@ pub fn edit_slider_v2(
         Pos2::new((readout_rect.left() - 4.0).max(header_rect.left()), header_rect.bottom()),
     );
 
-    let label_resp = ui.interact(label_rect, base_id.with("label"), Sense::click());
-    let track_resp = ui.interact(track_rect, base_id.with("track"), Sense::click_and_drag());
-    track_resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(*value), label));
+    let enabled = ui.is_enabled();
+    let label_resp = ui.interact(label_rect, base_id.with("label"), if enabled { Sense::click() } else { Sense::hover() });
+    let track_resp = ui.interact(
+        track_rect,
+        base_id.with("track"),
+        if enabled { Sense::click_and_drag() } else { Sense::hover() },
+    );
+    if enabled && (track_resp.hovered() || track_resp.dragged()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    track_resp.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(*value), label));
 
     let mut out = PrecisionSliderOut::default();
 
@@ -744,6 +761,7 @@ pub fn edit_slider_v2(
             .rect_stroke(readout_rect, radius, Stroke::new(1.1, p.accent.gamma_multiply(0.85)), StrokeKind::Inside);
 
         let inner_edit = readout_rect.shrink2(Vec2::new(4.0, 1.0));
+        let text_edit_id = base_id.with("inline_text_edit");
         let edit_resp = ui
             .scope_builder(
                 UiBuilder::new()
@@ -752,7 +770,7 @@ pub fn edit_slider_v2(
                 |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut edit.draft)
-                            .id(base_id.with("inline_text_edit"))
+                            .id(text_edit_id)
                             .frame(egui::Frame::NONE)
                             .font(FontId::new(11.0, FontFamily::Monospace))
                             .align(Align2::RIGHT_CENTER)
@@ -764,6 +782,14 @@ pub fn edit_slider_v2(
 
         if edit.just_started {
             edit_resp.request_focus();
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), text_edit_id) {
+                let len = edit.draft.chars().count();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(len),
+                )));
+                state.store(ui.ctx(), text_edit_id);
+            }
             edit.just_started = false;
         }
 
@@ -792,9 +818,16 @@ pub fn edit_slider_v2(
             inline_edit = Some(edit);
         }
     } else {
-        let readout_resp = ui.interact(readout_rect, base_id.with("readout"), Sense::click());
-        readout_hovered = readout_resp.hovered();
-        if readout_resp.clicked() {
+        let readout_resp = ui.interact(
+            readout_rect,
+            base_id.with("readout"),
+            if enabled { Sense::click() } else { Sense::hover() },
+        );
+        readout_hovered = enabled && readout_resp.hovered();
+        if readout_hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        if enabled && readout_resp.clicked() {
             let clean = if value.abs() < 0.5 * 10f32.powi(-(decimals as i32)).min(1e-5) { 0.0 } else { *value };
             let draft = format!("{clean:.decimals$}");
             let state = InlineSliderEdit { draft: draft.clone(), initial: draft, just_started: true };
@@ -804,7 +837,7 @@ pub fn edit_slider_v2(
     }
 
     // Double-click on label or track/knob resets to default as one single undo step.
-    let reset_requested = label_resp.double_clicked() || track_resp.double_clicked();
+    let reset_requested = enabled && (label_resp.double_clicked() || track_resp.double_clicked());
 
     if reset_requested {
         ui.ctx().data_mut(|d| {
@@ -890,7 +923,8 @@ pub fn edit_slider_v2(
 
     // Option/Alt + scroll wheel while hovering nudges by `range / 200.0` per notch,
     // coalesced over a 400 ms idle window into one single undo step.
-    let slider_hovered = inline_edit.is_none()
+    let slider_hovered = enabled
+        && inline_edit.is_none()
         && (track_resp.hovered()
             || label_resp.hovered()
             || readout_hovered
@@ -928,8 +962,9 @@ pub fn edit_slider_v2(
 
     // Paint
     if ui.is_rect_visible(full_rect) {
-        let hovered = track_resp.hovered();
-        let dragging = track_resp.dragged();
+        let dim = if enabled { 1.0 } else { 0.45 };
+        let hovered = enabled && track_resp.hovered();
+        let dragging = enabled && track_resp.dragged();
         let hover_t = ui.ctx().animate_bool_with_time(base_id.with("thumb"), hovered || dragging, 0.10);
         let drag_t = ui.ctx().animate_bool_with_time(base_id.with("drag"), dragging, 0.10);
         let readout_hov_t = ui
@@ -938,8 +973,8 @@ pub fn edit_slider_v2(
         let painter = ui.painter();
 
         // Label on left (soft serene contrast, smoothly brightening on interaction)
-        let rest_label = if is_modified { p.text.gamma_multiply(0.92) } else { p.secondary.gamma_multiply(0.92) };
-        let label_color = lerp_color(rest_label, p.text, hover_t * 0.85);
+        let rest_label = if is_modified { p.text.gamma_multiply(0.92 * dim) } else { p.secondary.gamma_multiply(0.92 * dim) };
+        let label_color = lerp_color(rest_label, p.text.gamma_multiply(dim), hover_t * 0.85);
         let label_w = label_rect.width().max(0.0);
         if label_w > 4.0 {
             let mut job = LayoutJob::single_section(
@@ -974,7 +1009,7 @@ pub fn edit_slider_v2(
                 readout_rect.right() - 4.0 - readout_galley.size().x,
                 readout_rect.center().y - readout_galley.size().y * 0.5,
             );
-            painter.galley(readout_pos, readout_galley, readout_color);
+            painter.galley(readout_pos, readout_galley, readout_color.gamma_multiply(dim));
         }
 
         // Sleek 3.0 pt track groove with subtle default center tick & bipolar fill

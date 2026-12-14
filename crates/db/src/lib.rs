@@ -40,7 +40,7 @@ pub use upgrade::UpgradeReport;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -158,6 +158,8 @@ pub struct Library {
     readers: Vec<Mutex<Connection>>,
     next_reader: AtomicU64,
     pending: Pending,
+    tx_dirty: Arc<AtomicBool>,
+    subscriber_count: Arc<AtomicUsize>,
     subscribers: Mutex<Vec<mpsc::Sender<Arc<ChangeBatch>>>>,
     revision: AtomicU64,
     path: Option<PathBuf>,
@@ -225,8 +227,17 @@ impl Library {
 
     fn assemble(mut writer: Connection, readers: Vec<Mutex<Connection>>, path: Option<PathBuf>) -> Result<Self> {
         let pending: Pending = Arc::new(Mutex::new(Vec::new()));
+        let tx_dirty = Arc::new(AtomicBool::new(false));
+        let subscriber_count = Arc::new(AtomicUsize::new(0));
         let sink = Arc::clone(&pending);
+        let dirty_hook = Arc::clone(&tx_dirty);
+        let sub_count_hook = Arc::clone(&subscriber_count);
         writer.update_hook(Some(move |action: Action, _db: &str, table: &str, rowid: i64| {
+            dirty_hook.store(true, Ordering::Relaxed);
+            // Zero per-row mutex lock or String allocation during 300k scans when 0 subscribers listen.
+            if sub_count_hook.load(Ordering::Relaxed) == 0 {
+                return;
+            }
             let op = match action {
                 Action::SQLITE_INSERT => Op::Insert,
                 Action::SQLITE_DELETE => Op::Delete,
@@ -239,6 +250,8 @@ impl Library {
             readers,
             next_reader: AtomicU64::new(0),
             pending,
+            tx_dirty,
+            subscriber_count,
             subscribers: Mutex::new(Vec::new()),
             revision: AtomicU64::new(0),
             path,
@@ -252,7 +265,9 @@ impl Library {
     /// Receives every committed change from now on.
     pub fn subscribe(&self) -> mpsc::Receiver<Arc<ChangeBatch>> {
         let (tx, rx) = mpsc::channel();
-        lock(&self.subscribers).push(tx);
+        let mut subs = lock(&self.subscribers);
+        subs.push(tx);
+        self.subscriber_count.store(subs.len(), Ordering::Relaxed);
         rx
     }
 
@@ -265,27 +280,45 @@ impl Library {
     /// published.
     pub fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut conn = lock(&self.writer);
-        lock(&self.pending).clear();
+        self.tx_dirty.store(false, Ordering::Relaxed);
+        if self.subscriber_count.load(Ordering::Relaxed) > 0 {
+            lock(&self.pending).clear();
+        }
         let tx = conn.transaction()?;
         let out = match f(&tx) {
             Ok(v) => v,
             Err(e) => {
                 drop(tx);
-                lock(&self.pending).clear();
+                self.tx_dirty.store(false, Ordering::Relaxed);
+                if self.subscriber_count.load(Ordering::Relaxed) > 0 {
+                    lock(&self.pending).clear();
+                }
                 return Err(e);
             }
         };
         if let Err(e) = tx.commit() {
-            lock(&self.pending).clear();
+            self.tx_dirty.store(false, Ordering::Relaxed);
+            if self.subscriber_count.load(Ordering::Relaxed) > 0 {
+                lock(&self.pending).clear();
+            }
             return Err(e.into());
         }
-        let rows = std::mem::take(&mut *lock(&self.pending));
+        let changed = self.tx_dirty.swap(false, Ordering::Relaxed);
+        let rows = if self.subscriber_count.load(Ordering::Relaxed) > 0 {
+            std::mem::take(&mut *lock(&self.pending))
+        } else {
+            Vec::new()
+        };
         drop(conn);
-        if !rows.is_empty() {
+        if changed || !rows.is_empty() {
             let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
-            let tables = rows.iter().map(|r| r.0.clone()).collect();
-            let batch = Arc::new(ChangeBatch { revision, tables, rows });
-            lock(&self.subscribers).retain(|s| s.send(Arc::clone(&batch)).is_ok());
+            if !rows.is_empty() {
+                let tables = rows.iter().map(|r| r.0.clone()).collect();
+                let batch = Arc::new(ChangeBatch { revision, tables, rows });
+                let mut subs = lock(&self.subscribers);
+                subs.retain(|s| s.send(Arc::clone(&batch)).is_ok());
+                self.subscriber_count.store(subs.len(), Ordering::Relaxed);
+            }
         }
         Ok(out)
     }
@@ -1175,14 +1208,12 @@ impl Library {
                 } else {
                     entry.stars.map(i64::from)
                 };
+                // Store scanned sidecar rating/label in `file_metadata.external_*` only —
+                // never insert into `rating`, which would fire `team_rating_insert` and
+                // falsely broadcast scanned sidecars as new user edits.
                 upd_meta.execute(params![entry.file_key, ext_rating, entry.label])?;
 
-                if (entry.stars.is_some() || entry.is_rejected || entry.label.is_some())
-                    && has_rating.query_row([entry.file_key], |_| Ok(true)).optional()?.is_none()
-                {
-                    let stars = entry.stars.filter(|&s| s > 0).map(|s| i64::from(s.min(5)));
-                    ins_rating.execute(params![entry.file_key, stars, entry.is_rejected, entry.label, t])?;
-                }
+                let _ = (&mut has_rating, &mut ins_rating);
 
                 if !entry.keywords.is_empty()
                     && has_tags.query_row([entry.file_key], |_| Ok(true)).optional()?.is_none()
@@ -1535,6 +1566,8 @@ impl Library {
                  LEFT JOIN file_note n ON n.file_key = f.key
                  LEFT JOIN file_bin b ON b.file_key = f.key
                  WHERE f.missing_since IS NULL
+                   AND f.kind != 'companion'
+                   AND NOT EXISTS (SELECT 1 FROM immich_asset ia WHERE ia.file_key = f.key AND ia.visibility = 'locked')
                  ORDER BY f.modification_date, f.filename_lower, f.key",
             )?;
             let rows = st.query_map([], grid_row_from_row)?.collect::<std::result::Result<_, _>>()?;
@@ -1587,6 +1620,8 @@ impl Library {
                      LEFT JOIN file_note n ON n.file_key = f.key
                      LEFT JOIN file_bin b ON b.file_key = f.key
                      WHERE f.missing_since IS NULL
+                       AND f.kind != 'companion'
+                       AND NOT EXISTS (SELECT 1 FROM immich_asset ia WHERE ia.file_key = f.key AND ia.visibility = 'locked')
 
                      UNION ALL
 
@@ -1619,6 +1654,8 @@ impl Library {
                            AND m.source_size = f.size
                            AND m.source_modification_date IS f.modification_date
                      WHERE f.missing_since IS NULL
+                       AND f.kind != 'companion'
+                       AND NOT EXISTS (SELECT 1 FROM immich_asset ia WHERE ia.file_key = f.key AND ia.visibility = 'locked')
                  )
                  ORDER BY sort_date ASC, file_key ASC, copy_number ASC",
             )?;
@@ -1647,6 +1684,8 @@ impl Library {
                        AND m.source_size = f.size
                        AND m.source_modification_date IS f.modification_date
                  WHERE f.missing_since IS NULL
+                   AND f.kind != 'companion'
+                   AND NOT EXISTS (SELECT 1 FROM immich_asset ia WHERE ia.file_key = f.key AND ia.visibility = 'locked')
                  ORDER BY COALESCE(m.capture_date, f.modification_date) ASC, f.key ASC, vc.number ASC",
             )?;
             let rows = st
@@ -1678,6 +1717,8 @@ impl Library {
                  LEFT JOIN file_note n ON n.file_key = f.key
                  LEFT JOIN file_bin b ON b.file_key = f.key
                  WHERE f.missing_since IS NOT NULL
+                   AND f.kind != 'companion'
+                   AND NOT EXISTS (SELECT 1 FROM immich_asset ia WHERE ia.file_key = f.key AND ia.visibility = 'locked')
                  ORDER BY f.missing_since DESC, f.filename_lower, f.key",
             )?;
             let rows = st.query_map([], grid_row_from_row)?.collect::<std::result::Result<_, _>>()?;

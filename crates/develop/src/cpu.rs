@@ -16,12 +16,13 @@ use crate::params::{
     PIVOT, StageFlags, effective_base_characteristics,
 };
 use crate::pointwise::{
-    Stage3Plan, apply_finish_cpu, apply_stage3_cpu, compute_tonality_extremes_cpu, from_oklab, to_oklab,
+    Stage3Plan, apply_base_curve, apply_finish_cpu, apply_stage3_cpu, compute_tonality_extremes_cpu, from_oklab,
+    to_oklab,
 };
 use crate::recipe::EditRecipe;
 use crate::retouch::apply_smoothing_cpu;
 use crate::spatial::{
-    apply_adaptive_tone_cpu, apply_dehaze_cpu, apply_moire_cpu, apply_monochrome_structure_cpu,
+    apply_adaptive_tone_with_origin_cpu, apply_dehaze_cpu, apply_moire_cpu, apply_monochrome_structure_with_origin_cpu,
     apply_noise_reduction_cpu, apply_purple_fringe_cpu, apply_sharpening_cpu, downsample_rgba_cpu, proxy_dims,
 };
 use crate::tiles::{TILE_SIZE, TileImage};
@@ -37,6 +38,9 @@ pub struct DevelopContext<'a> {
     pub mask_overlay: MaskOverlayConfig,
     pub is_raw: bool,
     pub as_shot_wb: Option<(f64, f64)>,
+    /// Output pixels per source pixel (`1.0` for full-res export; `< 1.0` for Fit/thumbnail
+    /// previews so film grain octave damping matches Swift's `DevelopEngine.finish`).
+    pub render_scale: f32,
 }
 
 impl Default for DevelopContext<'_> {
@@ -49,6 +53,7 @@ impl Default for DevelopContext<'_> {
             mask_overlay: MaskOverlayConfig::default(),
             is_raw: false,
             as_shot_wb: None,
+            render_scale: 1.0,
         }
     }
 }
@@ -423,15 +428,20 @@ pub fn develop_pixel(
         c = mix3(mono, tinted, u.bw1[2]);
     }
 
-    // Vignette.
+    // Vignette (matches Swift KernelLibrary.finish: 1.5 EV reach, roundness 0.5 default).
     if u.vignette[0].abs() > 1e-5 {
-        let dx = (uv[0] - 0.5) * 2.0;
-        let dy = (uv[1] - 0.5) * 2.0;
-        let dist = (dx * dx + dy * dy).sqrt() / std::f32::consts::SQRT_2;
-        let mid = u.vignette[1];
-        let fe = u.vignette[2].max(0.02);
-        let falloff = smoothstep(mid - fe * 0.5, (mid + fe * 0.5).max(mid + 0.02), dist);
-        let vg = (u.vignette[0] * 2.5 * falloff).exp2();
+        let mx = u.sizes[0] * 0.5;
+        let my = u.sizes[1] * 0.5;
+        let half_diag = (mx * mx + my * my).sqrt();
+        let rx = (mx * std::f32::consts::SQRT_2 * 0.5 + half_diag * 0.5).max(1.0);
+        let ry = (my * std::f32::consts::SQRT_2 * 0.5 + half_diag * 0.5).max(1.0);
+        let dx = (src_px[0] - mx) / rx;
+        let dy = (src_px[1] - my) / ry;
+        let r = (dx * dx + dy * dy).sqrt();
+        let width = 0.15 + 0.85 * u.vignette[2];
+        let t = (0.5 + (r - u.vignette[1]) / width).clamp(0.0, 1.0);
+        let v = t * t * (3.0 - 2.0 * t);
+        let vg = (u.vignette[0] * 1.5 * v).exp2();
         c = [c[0] * vg, c[1] * vg, c[2] * vg];
     }
 
@@ -807,7 +817,7 @@ pub fn render_cpu_with_context(
         cur = apply_lens_cpu(&cur, cur_w, cur_h, norm.lens.as_ref(), ctx.dng, vendor_lens);
     }
 
-    // 2. Pre-tone Spatial Passes (NoiseReduction, Moire, Dehaze, AdaptiveTone, Monochrome structure).
+    // 2. Pre-tone Spatial Passes (NoiseReduction, Moire, Dehaze).
     if flags.has_noise_reduction
         && let Some(nr) = norm.noise_reduction.as_ref()
     {
@@ -823,22 +833,12 @@ pub fn render_cpu_with_context(
     {
         cur = apply_dehaze_cpu(&cur, cur_w, cur_h, dh);
     }
-    if flags.has_adaptive_tone
-        && let Some(at) = norm.adaptive_tone.as_ref()
-    {
-        cur = apply_adaptive_tone_cpu(&cur, cur_w, cur_h, at);
-    }
-    if flags.has_monochrome_structure
-        && let Some(mono) = norm.monochrome.as_ref()
-    {
-        cur = apply_monochrome_structure_cpu(&cur, cur_w, cur_h, mono);
-    }
 
     // 3. Core Guided/Local-Laplacian Tone/HDR/Clarity/Layers pass.
     let core_u = plan.uniforms_for_extended_core(flags);
     cur = run_core_develop_cpu(&cur, cur_w, cur_h, &plan, core_u, quality);
 
-    // 4. Stage 3 Pointwise (BaseCharacteristics, ToneLut1024, ColorLut361, ColorBalance,
+    // 4. Stage 3 Plan (BaseCharacteristics, ToneLut1024, ColorLut361, ColorBalance,
     //    TonalityProtection, 4-slot 3D LutStack, Monochrome darkroom Toning).
     let mut stage3 = Stage3Plan::from_recipe_with_source(
         recipe,
@@ -848,10 +848,51 @@ pub fn render_cpu_with_context(
         flags.has_extended_finish,
         ctx.is_raw,
     );
+
+    // 3b. Monochrome AdaptiveTone + Structure (display-referred local stages):
+    // On RAW sources with `BaseToneCurve::Auto`, apply the filmic curve first so AdaptiveTone
+    // and MonochromeStructure see display-referred luminance (matching Swift's `CIRAWFilter`
+    // order). Both stages and `TonalityProtection` extremes share `pre_mono_origin`.
+    let pre_mono_origin = if flags.has_adaptive_tone || flags.has_monochrome_structure {
+        if stage3.uniforms.dims[2] > 0.5 {
+            let mode = stage3.uniforms.dims[2];
+            for px in &mut cur {
+                let rgb = apply_base_curve([px[0], px[1], px[2]], mode);
+                px[0] = rgb[0];
+                px[1] = rgb[1];
+                px[2] = rgb[2];
+            }
+            stage3.uniforms.dims[2] = 0.0;
+        }
+        let origin = cur.clone();
+        if flags.has_adaptive_tone
+            && let Some(at) = norm.adaptive_tone.as_ref()
+        {
+            cur = apply_adaptive_tone_with_origin_cpu(&cur, Some(&origin), cur_w, cur_h, at);
+        }
+        if flags.has_monochrome_structure
+            && let Some(mono) = norm.monochrome.as_ref()
+        {
+            cur = apply_monochrome_structure_with_origin_cpu(&cur, Some(&origin), cur_w, cur_h, mono);
+        }
+        Some(origin)
+    } else {
+        None
+    };
+
+    // Snapshot pre-Stage-3 color image before B&W / darkroom toning so local
+    // layers (Control Point Color Selectivity & ColorRange) sample original hues.
+    let mut pre_stage3_orig = if flags.has_compositor_layers || ctx.mask_overlay.active_layer_index.is_some() {
+        Some(cur.clone())
+    } else {
+        None
+    };
+
     if stage3.stage3_active {
         if stage3.uniforms.flags1[1] > 0.5 {
+            let extremes_src = pre_mono_origin.as_deref().unwrap_or(&cur);
             let (pw, ph) = proxy_dims(cur_w, cur_h, 192);
-            let proxy = downsample_rgba_cpu(&cur, cur_w, cur_h, pw, ph);
+            let proxy = downsample_rgba_cpu(extremes_src, cur_w, cur_h, pw, ph);
             let (hi, lo) = compute_tonality_extremes_cpu(&proxy, pw, ph, &stage3);
             stage3.set_protection_extremes(hi, lo);
         }
@@ -864,6 +905,10 @@ pub fn render_cpu_with_context(
         && (flags.has_compositor_layers || ctx.mask_overlay.active_layer_index.is_some())
     {
         let (warped, nw, nh) = apply_geometry_cpu(&cur, cur_w, cur_h, remaining_orientation, None, None);
+        if let Some(orig) = pre_stage3_orig.take() {
+            let (orig_warped, _, _) = apply_geometry_cpu(&orig, cur_w, cur_h, remaining_orientation, None, None);
+            pre_stage3_orig = Some(orig_warped);
+        }
         cur = warped;
         cur_w = nw;
         cur_h = nh;
@@ -879,7 +924,7 @@ pub fn render_cpu_with_context(
         if !mask_layers.is_empty() {
             let (layered, _) = composite_layers_cpu(
                 &cur,
-                None,
+                pre_stage3_orig.as_deref(),
                 cur_w,
                 cur_h,
                 &mask_layers,
@@ -919,7 +964,7 @@ pub fn render_cpu_with_context(
 
     // 7. Finish Pass on final output frame (VignetteFull, BurnEdges, 4-Style GrainFull).
     if stage3.finish_active {
-        cur = apply_finish_cpu(&cur, cur_w, cur_h, &stage3, 1.0);
+        cur = apply_finish_cpu(&cur, cur_w, cur_h, &stage3, ctx.render_scale.max(1e-3));
     }
 
     (cur, cur_w, cur_h)

@@ -224,10 +224,22 @@ impl StageFlags {
         let has_purple_fringe = norm.purple_fringe.is_some_and(|p| !p.is_identity());
         let has_geometry = norm.geometry.is_some_and(|g| !g.is_default())
             || norm.keystone.is_some_and(|k| !k.is_identity());
+        let has_any_other_extended = has_pre_lens
+            || has_noise_reduction
+            || has_moire
+            || has_dehaze
+            || has_adaptive_tone
+            || has_monochrome_structure
+            || has_stage3
+            || has_smoothing
+            || has_compositor_layers
+            || has_sharpening
+            || has_purple_fringe
+            || has_geometry;
         let has_extended_finish = norm.vignette_geometry.is_some_and(|v| !v.is_default())
             || norm.burn_edges.is_some_and(|b| !b.is_identity())
             || norm.grain_style.is_some_and(|g| !g.is_default())
-            || (has_geometry
+            || (has_any_other_extended
                 && (norm.vignette.is_some_and(|v| !v.is_identity())
                     || norm.grain.is_some_and(|g| !g.is_identity())));
 

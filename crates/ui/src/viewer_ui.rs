@@ -20,8 +20,9 @@ use mirume_session::Item as SessionItem;
 
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, CompareChoice, ExportFormatChoice, ExportResizeChoice, FilmstripEdge, Frame, InspectorFace, Output,
-    OverlayTool, PaneContentKind, PasteToolGroup, SurroundBg, TabHeader, TabKind, WindowUi, WorkspaceNodeUi,
+    Action, CompareChoice, EditMode, ExportFormatChoice, ExportResizeChoice, FilmstripEdge, Frame, InspectorFace,
+    KeyboardFocusArea, Output, OverlayTool, PaneContentKind, PasteToolGroup, SurroundBg, TabHeader, TabKind, WindowUi,
+    WorkspaceNodeUi,
 };
 use crate::theme::{Palette, color_label_rgb, semibold};
 use crate::widgets;
@@ -34,6 +35,147 @@ pub const TAB_STRIP_HEIGHT: f32 = 29.0;
 pub const VIEWER_HUD_HEIGHT: f32 = 36.0;
 /// Generous 44 pt edge-peek dwell trigger band matching Swift `ViewerView.edgeBand`.
 pub const FILMSTRIP_PEEK_ZONE: f32 = 44.0;
+
+/// Multi-image full-view layout padding and minimum cell size (logical points;
+/// must match `mirume_viewer::multi_grid_rects` 1:1 when scaled by `pixels_per_point`).
+pub const MULTI_PAD_TOP_PTS: f32 = 44.0;
+pub const MULTI_PAD_BOTTOM_PTS: f32 = 56.0;
+pub const MULTI_PAD_SIDE_PTS: f32 = 16.0;
+pub const MULTI_GAP_PTS: f32 = 12.0;
+pub const MULTI_MIN_CELL_PTS: f32 = 136.0;
+
+/// Pure deterministic grid layout for multi-image full-view mode (1:1 mirror of
+/// `mirume_viewer::MultiGridLayout`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiGridLayout {
+    pub cells: Vec<[f32; 4]>,
+    pub cols: usize,
+    pub rows: usize,
+    pub content_height: f32,
+    pub max_scroll: f32,
+}
+
+/// Computes deterministic multi-image tile cells inside `viewport` (`[x, y, w, h]`),
+/// centering any partial last row horizontally and clamping `scroll` into `0.0..=max_scroll`.
+/// Matches `mirume_viewer::multi_grid_rects` bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub fn multi_grid_rects(
+    count: usize,
+    viewport: [f32; 4],
+    pad_top: f32,
+    pad_bottom: f32,
+    pad_side: f32,
+    gap: f32,
+    min_cell: f32,
+    scroll: f32,
+) -> MultiGridLayout {
+    if count == 0 {
+        return MultiGridLayout {
+            cells: Vec::new(),
+            cols: 0,
+            rows: 0,
+            content_height: 0.0,
+            max_scroll: 0.0,
+        };
+    }
+
+    let pad_top = if pad_top.is_finite() { pad_top.max(0.0) } else { 0.0 };
+    let pad_bottom = if pad_bottom.is_finite() { pad_bottom.max(0.0) } else { 0.0 };
+    let pad_side = if pad_side.is_finite() { pad_side.max(0.0) } else { 0.0 };
+    let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+    let min_cell = if min_cell.is_finite() { min_cell.max(1.0) } else { 1.0 };
+
+    let ix = viewport[0] + pad_side;
+    let iy = viewport[1] + pad_top;
+    let iw = (viewport[2] - 2.0 * pad_side).max(1.0);
+    let ih = (viewport[3] - pad_top - pad_bottom).max(1.0);
+
+    let (cols, rows, cell_w, cell_h, content_height, max_scroll) = match count {
+        1 => (1, 1, iw, ih, ih, 0.0),
+        2 => {
+            let (c, r) = if iw >= ih * 0.9 { (2, 1) } else { (1, 2) };
+            let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
+            let ch = ((ih - gap * (r - 1) as f32) / r as f32).max(1.0);
+            let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
+            (c, r, cw, ch, ch_total, 0.0)
+        }
+        3 => {
+            let (c, r) = if iw / ih >= 1.85 { (3, 1) } else { (2, 2) };
+            let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
+            let ch = ((ih - gap * (r - 1) as f32) / r as f32).max(1.0);
+            let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
+            (c, r, cw, ch, ch_total, 0.0)
+        }
+        4 => {
+            let (c, r) = (2, 2);
+            let cw = ((iw - gap) * 0.5).max(1.0);
+            let ch = ((ih - gap) * 0.5).max(1.0);
+            let ch_total = 2.0 * ch + gap;
+            (c, r, cw, ch, ch_total, 0.0)
+        }
+        _ => {
+            let mut max_cols_fit_width = 1usize;
+            for c in 1..=count {
+                let cw = (iw - gap * (c - 1) as f32) / c as f32;
+                if cw >= min_cell {
+                    max_cols_fit_width = c;
+                } else {
+                    break;
+                }
+            }
+
+            let mut best_fit: Option<(usize, usize, f32, f32, f32, f32)> = None;
+            for c in 1..=max_cols_fit_width {
+                let r = count.div_ceil(c);
+                let needed_h = r as f32 * min_cell + (r - 1) as f32 * gap;
+                if needed_h <= ih + 1e-3 {
+                    let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
+                    let ch = ((ih - gap * (r - 1) as f32) / r as f32).max(1.0);
+                    let score = cw.min(ch);
+                    let area = cw * ch;
+                    let better = match best_fit {
+                        None => true,
+                        Some((_, _, _, _, best_score, best_area)) => {
+                            score > best_score + 1e-4
+                                || ((score - best_score).abs() <= 1e-4 && area > best_area)
+                        }
+                    };
+                    if better {
+                        best_fit = Some((c, r, cw, ch, score, area));
+                    }
+                }
+            }
+
+            if let Some((c, r, cw, ch, _, _)) = best_fit {
+                let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
+                (c, r, cw, ch, ch_total, 0.0)
+            } else {
+                let c = max_cols_fit_width;
+                let r = count.div_ceil(c);
+                let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
+                let ch = (cw * 0.78).max(min_cell);
+                let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
+                let max_s = (ch_total - ih).max(0.0);
+                (c, r, cw, ch, ch_total, max_s)
+            }
+        }
+    };
+
+    let clamped_scroll = if scroll.is_finite() { scroll.clamp(0.0, max_scroll) } else { 0.0 };
+    let mut cells = Vec::with_capacity(count);
+    for idx in 0..count {
+        let row = idx / cols;
+        let col = idx % cols;
+        let items_in_row = if row + 1 == rows { count - row * cols } else { cols };
+        let row_w = items_in_row as f32 * cell_w + (items_in_row.saturating_sub(1)) as f32 * gap;
+        let row_x0 = ix + (iw - row_w) * 0.5;
+        let x = row_x0 + col as f32 * (cell_w + gap);
+        let y = iy + row as f32 * (cell_h + gap) - clamped_scroll;
+        cells.push([x, y, cell_w, cell_h]);
+    }
+
+    MultiGridLayout { cells, cols, rows, content_height, max_scroll }
+}
 
 const FILMSTRIP_LEFT_MIN: f32 = 70.0;
 const FILMSTRIP_LEFT_MAX: f32 = 336.0;
@@ -84,8 +226,8 @@ fn is_viewer_linked_to_grid(rect: Rect, st: &WindowUi, f: &Frame<'_>, out: &Outp
     }
 
     if matches!(st.extra.workspace_tree.root, WorkspaceNodeUi::Split { .. }) {
-        let focused_id = st.extra.workspace_tree.focused_pane_id;
-        if let Some(leaf) = leaves.iter().find(|l| l.pane_id == focused_id)
+        let active_pane_id = st.rendering_pane_id.unwrap_or(st.extra.workspace_tree.focused_pane_id);
+        if let Some(leaf) = leaves.iter().find(|l| l.pane_id == active_pane_id)
             && let Some(peer_id) = leaf.linked_peer
         {
             return leaf_is_grid(peer_id);
@@ -101,6 +243,50 @@ fn is_viewer_linked_to_grid(rect: Rect, st: &WindowUi, f: &Frame<'_>, out: &Outp
 struct FilmstripPeekTimer {
     entered_at: Option<f64>,
     left_at: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanvasPanDrag {
+    SpacePrimary,
+    Middle,
+}
+
+/// Per-pane transient viewer chrome & edge-peek state stored in `egui` temp
+/// memory keyed by `pane_id` so two Viewer panes in Split View never fight over
+/// shared `WindowUi` hover/fade state.
+#[derive(Clone, Copy, Debug, Default)]
+struct ViewerPaneChromeState {
+    peeked: bool,
+    resizing: bool,
+    peek_timer: FilmstripPeekTimer,
+    last_active: Option<Instant>,
+    /// Independent wake timestamp for the floating top status pill when a
+    /// rating / reject / JPG-RAW / LOG-709 change happens while the right
+    /// Inspector is collapsed (Swift `ViewerView.wakeHeaderRow` parity — lifts
+    /// only the top status pill, never the bottom toolbar).
+    header_wake_at: Option<Instant>,
+    last_pointer: Option<Pos2>,
+    /// Active Space+Primary or Middle-button pan drag (persists across frames
+    /// even if Space is released before the mouse button).
+    pan_drag: Option<CanvasPanDrag>,
+    /// True once a Space+Primary drag actually moved the zoomed canvas (used on
+    /// video so tapping Space without panning still toggles play/pause).
+    space_panned: bool,
+}
+
+/// Returns `true` when the single-image viewer is zoomed in larger than the
+/// viewport (pannable), distinguishing zoomed-in views from `Fit` and zoomed-out views.
+fn is_viewer_zoomed_in(photo_rect: Rect, st: &WindowUi, f: &Frame<'_>) -> bool {
+    if f.viewer_zoom_pct.is_none() {
+        return false;
+    }
+    if f.viewer_visible_rect[2] < 0.999 || f.viewer_visible_rect[3] < 0.999 {
+        return true;
+    }
+    if let Some(img) = st.extra.viewer_image_rect {
+        return img.width() > photo_rect.width() + 0.5 || img.height() > photo_rect.height() + 0.5;
+    }
+    true
 }
 
 fn cmd(id: CommandId) -> Action {
@@ -366,12 +552,26 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
 
     let p = f.palette;
     let now = Instant::now();
+    let pane_id = st.rendering_pane_id.unwrap_or(st.extra.workspace_tree.focused_pane_id);
     let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
     crate::theme::set_liquid_glass_active(ui.ctx(), glass_active);
 
+    // Multi-image locked full-view items for this pane (empty in single-image mode).
+    let multi_items: Vec<SessionItem> = if st.rendering_pane_focused {
+        st.extra.focused_multi_viewer_items.clone()
+    } else {
+        st.extra
+            .pane_snapshots
+            .get(&pane_id)
+            .map(|s| s.multi_viewer_items.clone())
+            .unwrap_or_default()
+    };
+    let is_multi_view = multi_items.len() >= 2;
+
     // Filmstrip is eligible in single-pane Viewer, unlinked multi-pane Viewer panes,
     // AND in Focus Mode (only hidden when actively linked to a sibling Grid pane).
-    let eligible = !is_viewer_linked_to_grid(rect, st, f, out) && !f.items.is_empty();
+    let is_linked_to_grid = is_viewer_linked_to_grid(rect, st, f, out);
+    let eligible = !is_linked_to_grid && !f.items.is_empty();
     let effective_pinned = st.filmstrip_pinned && !st.focus_mode;
 
     let left_max = (rect.width() - 120.0).clamp(FILMSTRIP_LEFT_MIN, FILMSTRIP_LEFT_MAX);
@@ -391,39 +591,60 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
     let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     let now_s = ui.ctx().input(|i| i.time);
-    let peek_timer_id = ui.make_persistent_id("filmstrip-edge-peek-timer");
-    let mut peek_timer = ui.ctx().data(|d| d.get_temp::<FilmstripPeekTimer>(peek_timer_id)).unwrap_or_default();
+    let pane_state_id = ui.make_persistent_id(("viewer-pane-chrome-state", pane_id));
+    let mut pane_state = ui
+        .ctx()
+        .data(|d| d.get_temp::<ViewerPaneChromeState>(pane_state_id))
+        .unwrap_or_else(|| {
+            if st.rendering_pane_focused || st.rendering_pane_id.is_none() {
+                ViewerPaneChromeState {
+                    peeked: st.filmstrip_peeked,
+                    resizing: st.filmstrip_resizing,
+                    peek_timer: FilmstripPeekTimer::default(),
+                    last_active: st.viewer_chrome_last_active,
+                    header_wake_at: None,
+                    last_pointer: st.viewer_last_pointer,
+                    pan_drag: None,
+                    space_panned: false,
+                }
+            } else {
+                ViewerPaneChromeState::default()
+            }
+        });
 
-    // Edge-peek hover detection with 180 ms dwell (`PEEK_DWELL_SECS`) & 180 ms grace (`PEEK_GRACE_SECS`).
+    // Edge-peek hover detection with 180 ms dwell (`PEEK_DWELL_SECS`) & 180 ms grace (`PEEK_GRACE_SECS`),
+    // scoped per `pane_id` so two Viewer panes in Split View operate independently.
     if !eligible {
-        st.filmstrip_peeked = false;
-        st.filmstrip_resizing = false;
-        peek_timer = FilmstripPeekTimer::default();
+        pane_state.peeked = false;
+        pane_state.resizing = false;
+        pane_state.peek_timer = FilmstripPeekTimer::default();
     } else if effective_pinned {
-        st.filmstrip_peeked = false;
-        peek_timer = FilmstripPeekTimer::default();
-    } else if st.filmstrip_resizing {
-        st.filmstrip_peeked = true;
-        peek_timer.left_at = None;
-    } else if st.filmstrip_peeked {
+        pane_state.peeked = false;
+        pane_state.peek_timer = FilmstripPeekTimer::default();
+    } else if pane_state.resizing {
+        pane_state.peeked = true;
+        pane_state.peek_timer.left_at = None;
+    } else if pane_state.peeked {
         let keep_open = popup_open || pointer_pos.is_some_and(|pos| full_fs_rect.expand(12.0).contains(pos));
         if keep_open {
-            peek_timer.left_at = None;
+            pane_state.peek_timer.left_at = None;
         } else {
-            let left_since = *peek_timer.left_at.get_or_insert(now_s);
+            let left_since = *pane_state.peek_timer.left_at.get_or_insert(now_s);
             let elapsed = (now_s - left_since).max(0.0);
             if elapsed >= PEEK_GRACE_SECS {
-                st.filmstrip_peeked = false;
-                peek_timer = FilmstripPeekTimer::default();
+                pane_state.peeked = false;
+                pane_state.peek_timer = FilmstripPeekTimer::default();
             } else {
                 let rem_ms = ((PEEK_GRACE_SECS - elapsed) * 1000.0).ceil() as u64 + 16;
                 ui.ctx().request_repaint_after(Duration::from_millis(rem_ms));
             }
         }
     } else {
+        // Start Left edge-peek zone below the 38 pt top HUD band so hovering top-left
+        // Back / Sidebar controls never wakes the left filmstrip.
         let peek_zone = match st.filmstrip_edge {
             FilmstripEdge::Left => Rect::from_min_max(
-                rect.min,
+                Pos2::new(rect.min.x, (rect.min.y + 38.0).min(rect.max.y)),
                 Pos2::new((rect.min.x + EDGE_PEEK_ZONE).min(rect.max.x), rect.max.y),
             ),
             FilmstripEdge::Bottom => Rect::from_min_max(
@@ -432,30 +653,35 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
             ),
         };
         if pointer_pos.is_some_and(|pos| peek_zone.contains(pos)) {
-            if st.viewer_last_pointer.is_none() {
+            if pane_state.last_pointer.is_none() {
                 // Immediate activation if pointer spawned inside the peek zone on frame 0.
-                st.filmstrip_peeked = true;
-                peek_timer = FilmstripPeekTimer::default();
+                pane_state.peeked = true;
+                pane_state.peek_timer = FilmstripPeekTimer::default();
             } else {
-                let entered = *peek_timer.entered_at.get_or_insert(now_s);
+                let entered = *pane_state.peek_timer.entered_at.get_or_insert(now_s);
                 let elapsed = (now_s - entered).max(0.0);
                 if elapsed >= PEEK_DWELL_SECS {
-                    st.filmstrip_peeked = true;
-                    peek_timer.entered_at = None;
-                    peek_timer.left_at = None;
+                    pane_state.peeked = true;
+                    pane_state.peek_timer.entered_at = None;
+                    pane_state.peek_timer.left_at = None;
                 } else {
                     let rem_ms = ((PEEK_DWELL_SECS - elapsed) * 1000.0).ceil() as u64 + 16;
                     ui.ctx().request_repaint_after(Duration::from_millis(rem_ms));
                 }
             }
         } else {
-            peek_timer.entered_at = None;
+            pane_state.peek_timer.entered_at = None;
         }
     }
-    ui.ctx().data_mut(|d| d.insert_temp(peek_timer_id, peek_timer));
 
-    let show_target = eligible && (effective_pinned || st.filmstrip_peeked);
-    let slide_t = ui.ctx().animate_bool_with_time(ui.make_persistent_id("filmstrip-slide"), show_target, 0.18);
+    let show_target = eligible && (effective_pinned || pane_state.peeked);
+    let slide_t = crate::theme::anim_bool(
+        ui.ctx(),
+        ui.make_persistent_id(("filmstrip-slide", pane_id)),
+        show_target,
+        0.18,
+        st.extra.reduce_motion,
+    );
 
     // Pinned docks beside/below the photo; Edge-Peek slides OVER the photo with ZERO resizing!
     let is_overlay = !effective_pinned;
@@ -489,106 +715,282 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
         None
     };
 
-    // Calm auto-hide idle fade for viewer chrome (Swift `ViewerView` parity).
-    let moved = match (pointer_pos, st.viewer_last_pointer) {
+    // Calm auto-hide idle fade for viewer chrome (Swift `ViewerView` parity), per pane.
+    let moved = match (pointer_pos, pane_state.last_pointer) {
         (Some(cur), Some(prev)) => cur.distance(prev) > 1.5 && rect.contains(cur),
         (Some(cur), None) => rect.contains(cur),
         _ => false,
     };
     if let Some(cur) = pointer_pos {
-        st.viewer_last_pointer = Some(cur);
+        pane_state.last_pointer = Some(cur);
     }
 
     let in_chrome_band = pointer_pos.is_some_and(|pos| {
         photo_rect.contains(pos) && (pos.y <= photo_rect.min.y + 56.0 || pos.y >= photo_rect.max.y - 56.0)
     });
-    let video_paused = f.video_playing == Some(false);
-    let compare_drag_id = ui.make_persistent_id("viewer-split-divider");
-    let compare_dragging = ui.ctx().is_being_dragged(compare_drag_id);
-    let keep_awake = in_chrome_band || video_paused || popup_open || compare_dragging || st.filmstrip_resizing;
+    let video_paused = !is_multi_view && f.video_playing == Some(false);
+    let compare_drag_id = ui.make_persistent_id(("viewer-split-divider", pane_id));
+    let compare_dragging = !is_multi_view && ui.ctx().is_being_dragged(compare_drag_id);
+    let keep_awake = in_chrome_band || video_paused || popup_open || compare_dragging || pane_state.resizing;
 
-    if moved || keep_awake || st.viewer_chrome_last_active.is_none() {
-        st.viewer_chrome_last_active = Some(now);
+    if moved || keep_awake || pane_state.last_active.is_none() {
+        pane_state.last_active = Some(now);
     }
-    let elapsed = st.viewer_chrome_last_active.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+    let elapsed = pane_state.last_active.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
     let chrome_wanted = keep_awake || elapsed < CHROME_IDLE_SECS;
-    let chrome_alpha = ui.ctx().animate_bool_with_time(ui.make_persistent_id("viewer-chrome-fade"), chrome_wanted, 0.24);
+    let chrome_alpha = crate::theme::anim_bool(
+        ui.ctx(),
+        ui.make_persistent_id(("viewer-chrome-fade", pane_id)),
+        chrome_wanted,
+        0.24,
+        st.extra.reduce_motion,
+    );
+
+    // Auto-hide cursor in Focus Mode once pointer rests idle over the photo canvas.
+    if st.focus_mode
+        && !keep_awake
+        && st.overlay_tool == OverlayTool::None
+        && !st.has_open_modal()
+        && pointer_pos.is_some_and(|pos| photo_rect.contains(pos))
+        && elapsed >= f64::from(crate::theme::ChromeTiming::CURSOR_HOLD)
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::None);
+    }
+
+    // Two-Home Rule: when the right Inspector sidebar is open for this focused
+    // single-item Viewer pane, the Inspector's top header hosts the status strip.
+    let chrome_in_panel = crate::status_strip::viewer_pane_hands_strip_to_panel(st, f, is_multi_view);
+
+    // Observe rating / reject / JPG-RAW / LOG-709 changes BEFORE computing top-pill
+    // visibility so that changing any of them while the right sidebar is collapsed
+    // immediately wakes the floating top status pill and plays the celebration!
+    if !is_multi_view
+        && !chrome_in_panel
+        && let Some(item) = f.selected_item
+    {
+        let obs = crate::status_strip::observation_for(item, st, f);
+        let changed = crate::status_strip::observe_status_changes(ui.ctx(), pane_id, obs, st.extra.reduce_motion);
+        if changed.any() {
+            pane_state.header_wake_at = Some(now);
+        }
+    }
+
+    let header_wake_elapsed = pane_state
+        .header_wake_at
+        .map_or(f64::INFINITY, |t| now.saturating_duration_since(t).as_secs_f64());
+    let header_wake_wanted = !chrome_in_panel
+        && (header_wake_elapsed < CHROME_IDLE_SECS || crate::status_strip::has_active_animation(ui.ctx(), pane_id));
+    let raw_wake_alpha = if st.extra.reduce_motion {
+        if header_wake_wanted { 1.0 } else { 0.0 }
+    } else {
+        let dur = if header_wake_wanted { 0.10 } else { 0.24 };
+        ui.ctx().animate_bool_with_time(
+            ui.make_persistent_id(("viewer-header-wake-fade", pane_id)),
+            header_wake_wanted,
+            dur,
+        )
+    };
+    // Ensure the very first frame of a status-change wake renders the pill immediately
+    // so sparkle bursts spawn at exact star/switcher coordinates on frame 0.
+    let header_wake_alpha = if header_wake_wanted { raw_wake_alpha.max(0.28) } else { raw_wake_alpha };
+    let top_pill_alpha = chrome_alpha.max(header_wake_alpha);
 
     // Schedule a single wake-up when resting over the middle of the photo so the
-    // HUD fades out smoothly after 2.4 s without polling.
+    // HUD fades out smoothly after 2.0 s without polling.
     if chrome_wanted && !keep_awake {
         let remaining_ms = ((CHROME_IDLE_SECS - elapsed).max(0.05) * 1000.0).ceil() as u64 + 60;
         ui.ctx().request_repaint_after(Duration::from_millis(remaining_ms.min(2500)));
     }
+    if header_wake_wanted && !keep_awake && header_wake_elapsed < CHROME_IDLE_SECS {
+        let remaining_ms = ((CHROME_IDLE_SECS - header_wake_elapsed).max(0.05) * 1000.0).ceil() as u64 + 60;
+        ui.ctx().request_repaint_after(Duration::from_millis(remaining_ms.min(2500)));
+    }
 
     // 1. Photo canvas interaction sits BELOW floating pills and overlay filmstrip.
-    let canvas_resp = if photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
-        Some(ui.interact(photo_rect, ui.make_persistent_id("viewer-canvas"), Sense::click_and_drag()))
+    let canvas_id = ui.make_persistent_id(("viewer-canvas", pane_id));
+    let canvas_resp = if !is_multi_view && photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
+        Some(ui.interact(photo_rect, canvas_id, Sense::click_and_drag()))
     } else {
         None
     };
 
+    // Determine whether Space+drag or Middle-button drag overrides canvas overlays
+    // (masks, layers, brush, crop, keystone, eyedropper, compare divider) for panning.
+    let zoomed_in = !is_multi_view && is_viewer_zoomed_in(photo_rect, st, f);
+    let (space_down, space_mods_clear, primary_down, middle_down, pointer_in_photo) = ui.ctx().input(|i| {
+        let m = i.modifiers;
+        let ptr = i.pointer.interact_pos().or_else(|| i.pointer.hover_pos());
+        (
+            i.key_down(Key::Space),
+            !m.command && !m.ctrl && !m.alt,
+            i.pointer.button_down(egui::PointerButton::Primary),
+            i.pointer.button_down(egui::PointerButton::Middle),
+            ptr.is_some_and(|pt| photo_rect.contains(pt)),
+        )
+    });
+    if !zoomed_in
+        || (matches!(pane_state.pan_drag, Some(CanvasPanDrag::SpacePrimary)) && !primary_down)
+        || (matches!(pane_state.pan_drag, Some(CanvasPanDrag::Middle)) && !middle_down)
+    {
+        pane_state.pan_drag = None;
+    }
+    let typing = ui.ctx().text_edit_focused();
+    let modal_open = st.has_open_modal();
+    let space_pan_ready = zoomed_in && !typing && !modal_open && !popup_open && space_down && space_mods_clear;
+    let other_widget_dragging = ui.ctx().dragged_id().is_some_and(|id| id != canvas_id);
+    let pan_override = pane_state.pan_drag.is_some()
+        || (zoomed_in && !modal_open && !popup_open && middle_down && pointer_in_photo)
+        || (space_pan_ready && !other_widget_dragging);
+    crate::overlays::set_canvas_pan_override(ui.ctx(), pan_override);
+
     let mut overlay_blocked = false;
+    let mut chrome_blocked = false;
+    let mut pending_multi_click: Option<Action> = None;
 
-    // 2. Compare split divider & Before/After badges.
-    if photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
-        overlay_blocked |= paint_compare_overlay(ui, photo_rect, st, p, f, out);
+    // 2. Multi-Image Locked Full View OR Single-Image Compare & Canvas Overlays.
+    if is_multi_view {
+        if photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
+            let pointer_in_fs = filmstrip_rect.is_some_and(|fs| {
+                let vis = fs.intersect(rect);
+                pointer_pos.is_some_and(|pos| vis.contains(pos))
+            });
+            pending_multi_click =
+                paint_multi_viewer_overlay(ui, photo_rect, pane_id, &multi_items, pointer_in_fs, st, p, f);
+        }
+    } else {
+        st.viewer_multi_scroll_pts.remove(&pane_id);
+        if photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
+            // 2a. Compare split divider & Before/After badges.
+            overlay_blocked |= paint_compare_overlay(ui, photo_rect, pane_id, pan_override, st, p, f, out);
+            // 2b. 120 Hz On-Canvas Tools & Overlays (`overlays.rs`).
+            overlay_blocked |= crate::overlays::show_canvas_overlays(ui, photo_rect, st, f, out);
+        }
     }
-
-    // 2b. 120 Hz On-Canvas Tools & Overlays (`overlays.rs`).
-    if photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
-        overlay_blocked |= crate::overlays::show_canvas_overlays(ui, photo_rect, st, f, out);
-    }
+    crate::overlays::set_canvas_pan_override(ui.ctx(), false);
 
     // 3. Auto-hiding floating Top StatusStrip & Back-to-Grid button.
+    // In Focus Mode (`st.focus_mode`), Back-to-Grid and top-right Info/Edit are
+    // suppressed, while the centered floating StatusStrip pill still wakes when
+    // the right Inspector is collapsed and the user changes rating / JPG-RAW / LOG.
     let left_fs_docked =
         eligible && effective_pinned && st.filmstrip_edge == FilmstripEdge::Left && slide_t > 0.5;
-    if !st.focus_mode && chrome_alpha > 0.01 && photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
-        overlay_blocked |=
-            paint_floating_top_chrome(ui, photo_rect, st, left_fs_docked, chrome_alpha, p, f, out);
+    let show_any_top_chrome =
+        (!st.focus_mode && chrome_alpha > 0.01) || (!chrome_in_panel && top_pill_alpha > 0.01);
+    if show_any_top_chrome && photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
+        chrome_blocked |= paint_floating_top_chrome(
+            ui,
+            photo_rect,
+            pane_id,
+            is_linked_to_grid,
+            &multi_items,
+            st,
+            left_fs_docked,
+            chrome_in_panel,
+            chrome_alpha,
+            top_pill_alpha,
+            p,
+            f,
+            out,
+        );
     }
 
-    // 4. Auto-hiding Floating Viewer Bottom Pill (both Still Photos and Video Transport)
-    // and minimal Focus Pill in Focus Mode.
+    // 4. Auto-hiding Floating Viewer Bottom Pill (suppressed while an on-canvas
+    // OverlayTool is active so Crop/Keystone/Mask/Brush bottom pills never overlap).
     let bottom_overlay_lift =
         if is_overlay && eligible && st.filmstrip_edge == FilmstripEdge::Bottom && slide_t > 0.01 {
             bottom_h * slide_t
         } else {
             0.0
         };
-    if chrome_alpha > 0.01 && photo_rect.width() > 2.0 && photo_rect.height() > 2.0 {
+    if chrome_alpha > 0.01
+        && photo_rect.width() > 2.0
+        && photo_rect.height() > 2.0
+        && (is_multi_view || st.overlay_tool == OverlayTool::None)
+    {
         if st.focus_mode {
-            overlay_blocked |= paint_floating_focus_pill(ui, photo_rect, st, chrome_alpha, p, f, out);
+            chrome_blocked |=
+                paint_floating_focus_pill(ui, photo_rect, pane_id, is_multi_view, &multi_items, st, chrome_alpha, p, f, out);
         } else {
-            overlay_blocked |=
-                paint_floating_bottom_pill(ui, photo_rect, bottom_overlay_lift, st, chrome_alpha, p, f, out);
+            chrome_blocked |= paint_floating_bottom_pill(
+                ui,
+                photo_rect,
+                pane_id,
+                is_linked_to_grid,
+                is_multi_view,
+                bottom_overlay_lift,
+                &mut pane_state.peeked,
+                st,
+                chrome_alpha,
+                p,
+                f,
+                out,
+            );
         }
     }
 
     // 5. Filmstrip (docked beside/below photo, or translucent edge-peek overlay ON TOP).
     if let Some(fs_rect) = filmstrip_rect {
-        overlay_blocked |= paint_filmstrip(ui, fs_rect, rect, is_overlay, slide_t, st, f, out);
+        chrome_blocked |= paint_filmstrip(
+            ui,
+            fs_rect,
+            rect,
+            pane_id,
+            is_overlay,
+            slide_t,
+            &mut pane_state.peeked,
+            &mut pane_state.resizing,
+            st,
+            f,
+            out,
+        );
+    }
+    overlay_blocked |= chrome_blocked;
+
+    // 5b. Clear Filmstrip drag keys on pointer release (unified drag ghost is rendered by `workspace_ui`).
+    if !st.filmstrip_drag_keys.is_empty() && !ui.ctx().input(|i| i.pointer.any_down()) {
+        st.filmstrip_drag_keys.clear();
     }
 
-    // 5b. Maintain Filmstrip drag badge while pointer is down and clear on release
-    // (after `sidebar` & `workspace_ui` have consumed drops earlier in the frame).
-    if !st.filmstrip_drag_keys.is_empty() {
-        let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
-        if pointer_down {
-            if let Some(ptr) = ui.ctx().input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos())) {
-                paint_filmstrip_drag_badge(ui.ctx(), p, ptr, st.filmstrip_drag_keys.len());
-            }
-        } else {
-            st.filmstrip_drag_keys.clear();
+    // 6. Emit multi-viewer click OR single-image gestures ONLY when not hitting HUD or filmstrip.
+    if is_multi_view {
+        if !overlay_blocked
+            && let Some(act) = pending_multi_click
+        {
+            out.actions.push(act);
         }
+    } else if let Some(resp) = canvas_resp {
+        handle_photo_gestures(
+            ui,
+            photo_rect,
+            &resp,
+            overlay_blocked,
+            chrome_blocked,
+            zoomed_in,
+            space_pan_ready,
+            pan_override,
+            other_widget_dragging,
+            &mut pane_state,
+            st,
+            f,
+            out,
+        );
     }
 
-    // 6. Photo zoom / pan / single-click video play / double-click zoom gestures ONLY when not hitting HUD or filmstrip.
-    if let Some(resp) = canvas_resp {
-        handle_photo_gestures(ui, photo_rect, &resp, overlay_blocked, st, f, out);
+    let woke_header = handle_viewer_shortcuts(ui, photo_rect, is_multi_view, zoomed_in, &mut pane_state, st, f, out);
+    if woke_header && !chrome_in_panel {
+        pane_state.header_wake_at = Some(now);
+        ui.ctx().request_repaint();
     }
 
-    handle_viewer_shortcuts(ui, st, f, out);
+    // Persist per-pane state (including pan drag & wake timers) and mirror to `WindowUi`
+    // ONLY for the focused/primary pane.
+    ui.ctx().data_mut(|d| d.insert_temp(pane_state_id, pane_state));
+    if st.rendering_pane_focused || st.rendering_pane_id.is_none() {
+        st.filmstrip_peeked = pane_state.peeked;
+        st.filmstrip_resizing = pane_state.resizing;
+        st.viewer_chrome_last_active = pane_state.last_active;
+        st.viewer_last_pointer = pane_state.last_pointer;
+    }
 
     photo_rect
 }
@@ -600,8 +1002,11 @@ fn paint_filmstrip(
     ui: &mut Ui,
     fs_rect: Rect,
     clip_rect: Rect,
+    pane_id: u64,
     is_overlay: bool,
     slide_t: f32,
+    pane_peeked: &mut bool,
+    pane_resizing: &mut bool,
     st: &mut WindowUi,
     f: &Frame<'_>,
     out: &mut Output,
@@ -641,7 +1046,7 @@ fn paint_filmstrip(
 
         // Absorb pointer clicks on the filmstrip background so they never reach the photo canvas.
         if visible_rect.width() > 1.0 && visible_rect.height() > 1.0 {
-            let bg_resp = ui.interact(visible_rect, ui.make_persistent_id("filmstrip-bg-blocker"), Sense::click());
+            let bg_resp = ui.interact(visible_rect, ui.make_persistent_id(("filmstrip-bg-blocker", pane_id)), Sense::click());
             if bg_resp.hovered() || bg_resp.is_pointer_button_down_on() {
                 blocked = true;
             }
@@ -659,8 +1064,10 @@ fn paint_filmstrip(
         ui.painter().rect_filled(fs_rect, CornerRadius::ZERO, surface);
 
         // Leave top clearance when Left filmstrip touches the window's top-left corner
-        // (sidebar closed, single tab) so floating chrome buttons never cover card #1.
-        let top_inset = if edge == FilmstripEdge::Left && !st.sidebar && f.tabs.len() <= 1 && !f.split_active {
+        // (sidebar closed, not in Focus Mode — including Split View) so floating `[Sidebar][+]`
+        // never overlaps filmstrip card #1.
+        let touches_window_top_left = clip_rect.min.y <= 2.0 && clip_rect.min.x <= 2.0;
+        let top_inset = if edge == FilmstripEdge::Left && !st.focus_mode && !st.sidebar && touches_window_top_left {
             34.0
         } else {
             0.0
@@ -698,10 +1105,10 @@ fn paint_filmstrip(
         let edited_preview = st.extra.edited_preview_tex;
         match edge {
             FilmstripEdge::Left => {
-                paint_filmstrip_vertical(ui, scroll_rect, p, st, f, edited_preview, selection_changed, out);
+                paint_filmstrip_vertical(ui, scroll_rect, pane_id, p, st, f, edited_preview, selection_changed, out);
             }
             FilmstripEdge::Bottom => {
-                paint_filmstrip_horizontal(ui, scroll_rect, p, st, f, edited_preview, selection_changed, out);
+                paint_filmstrip_horizontal(ui, scroll_rect, pane_id, p, st, f, edited_preview, selection_changed, out);
             }
         }
 
@@ -723,7 +1130,7 @@ fn paint_filmstrip(
                         if widgets::chrome_icon_button(ui, p, Icon::Pin, st.filmstrip_pinned, &pin_tip).clicked() {
                             st.filmstrip_pinned = !st.filmstrip_pinned;
                             if !st.filmstrip_pinned {
-                                st.filmstrip_peeked = false;
+                                *pane_peeked = false;
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -747,7 +1154,7 @@ fn paint_filmstrip(
                         if widgets::chrome_icon_button(ui, p, Icon::Pin, st.filmstrip_pinned, &pin_tip).clicked() {
                             st.filmstrip_pinned = !st.filmstrip_pinned;
                             if !st.filmstrip_pinned {
-                                st.filmstrip_peeked = false;
+                                *pane_peeked = false;
                             }
                         }
                         if widgets::chrome_icon_button(ui, p, Icon::Filmstrip, false, &f.tr.t("viewer-filmstrip-left"))
@@ -771,7 +1178,7 @@ fn paint_filmstrip(
                 Pos2::new(fs_rect.max.x, fs_rect.min.y + 3.0),
             ),
         };
-        let handle_resp = ui.interact(handle_rect, ui.make_persistent_id("filmstrip-resize"), Sense::drag());
+        let handle_resp = ui.interact(handle_rect, ui.make_persistent_id(("filmstrip-resize", pane_id)), Sense::drag());
         let resize_cursor = match edge {
             FilmstripEdge::Left => CursorIcon::ResizeHorizontal,
             FilmstripEdge::Bottom => CursorIcon::ResizeVertical,
@@ -780,7 +1187,7 @@ fn paint_filmstrip(
             ui.ctx().set_cursor_icon(resize_cursor);
             blocked = true;
         }
-        st.filmstrip_resizing = handle_resp.dragged();
+        *pane_resizing = handle_resp.dragged();
         if handle_resp.dragged() {
             let delta = handle_resp.drag_delta();
             match edge {
@@ -796,7 +1203,7 @@ fn paint_filmstrip(
         }
 
         let sep_hot = ui.ctx().animate_bool_with_time(
-            ui.make_persistent_id("filmstrip-sep-hover"),
+            ui.make_persistent_id(("filmstrip-sep-hover", pane_id)),
             handle_resp.hovered() || handle_resp.dragged(),
             0.12,
         );
@@ -820,6 +1227,7 @@ fn paint_filmstrip(
 fn paint_filmstrip_vertical(
     ui: &mut Ui,
     rect: Rect,
+    pane_id: u64,
     p: &Palette,
     st: &mut WindowUi,
     f: &Frame<'_>,
@@ -837,7 +1245,7 @@ fn paint_filmstrip_vertical(
 
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         egui::ScrollArea::vertical()
-            .id_salt("filmstrip-vertical-scroll")
+            .id_salt(("filmstrip-vertical-scroll", pane_id))
             .scroll_source(
                 egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
             )
@@ -881,6 +1289,7 @@ fn paint_filmstrip_vertical(
 fn paint_filmstrip_horizontal(
     ui: &mut Ui,
     rect: Rect,
+    pane_id: u64,
     p: &Palette,
     st: &mut WindowUi,
     f: &Frame<'_>,
@@ -910,7 +1319,7 @@ fn paint_filmstrip_horizontal(
 
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         egui::ScrollArea::horizontal()
-            .id_salt("filmstrip-horizontal-scroll")
+            .id_salt(("filmstrip-horizontal-scroll", pane_id))
             .scroll_source(
                 egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
             )
@@ -1303,6 +1712,9 @@ fn paint_floating_capsule_shell(
 fn paint_floating_focus_pill(
     ui: &mut Ui,
     photo: Rect,
+    pane_id: u64,
+    is_multi_view: bool,
+    multi_items: &[SessionItem],
     st: &WindowUi,
     chrome_alpha: f32,
     p: &Palette,
@@ -1316,14 +1728,21 @@ fn paint_floating_focus_pill(
 
     let is_light = f.surround_bg.is_light();
     let glass_p = hud_glass_palette(p, f.surround_bg);
-    let name = f
-        .selected_item
-        .and_then(|it| it.path.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let counter_str = f.selected_index.map(|idx| format!("{} / {}", idx + 1, f.total_items));
+    let name = if is_multi_view {
+        f.tr.count("viewer-multi-selected", multi_items.len())
+    } else {
+        f.selected_item
+            .and_then(|it| it.path.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let counter_str = if is_multi_view {
+        None
+    } else {
+        f.selected_index.map(|idx| format!("{} / {}", idx + 1, f.total_items))
+    };
     let exit_label = format!("{}  ⇧F", f.tr.t("viewer-exit-focus"));
-    let is_video = f.video_playing.is_some();
+    let is_video = !is_multi_view && f.video_playing.is_some();
 
     let exit_w = ui
         .painter()
@@ -1393,7 +1812,7 @@ fn paint_floating_focus_pill(
         ui.multiply_opacity(chrome_alpha);
         ui.set_clip_rect(photo);
 
-        let bg_resp = ui.interact(pill_rect, ui.make_persistent_id("viewer-focus-pill-bg"), Sense::click());
+        let bg_resp = ui.interact(pill_rect, ui.make_persistent_id(("viewer-focus-pill-bg", pane_id)), Sense::click());
         if bg_resp.hovered() || bg_resp.is_pointer_button_down_on() {
             blocked = true;
         }
@@ -1421,7 +1840,7 @@ fn paint_floating_focus_pill(
                 );
             }
 
-            if let Some(playing) = f.video_playing {
+            if !is_multi_view && let Some(playing) = f.video_playing {
                 paint_vertical_hairline(ui, &glass_p, 14.0);
                 let play_icon = if playing { Icon::Pause } else { Icon::Play };
                 if widgets::chrome_icon_button(ui, &glass_p, play_icon, playing, &f.tr.t("cmd-video-toggle-play"))
@@ -1465,7 +1884,11 @@ fn paint_floating_focus_pill(
 fn paint_floating_bottom_pill(
     ui: &mut Ui,
     photo: Rect,
+    pane_id: u64,
+    is_linked_to_grid: bool,
+    is_multi_view: bool,
     bottom_overlay_lift: f32,
+    pane_peeked: &mut bool,
     st: &mut WindowUi,
     chrome_alpha: f32,
     p: &Palette,
@@ -1479,23 +1902,28 @@ fn paint_floating_bottom_pill(
 
     let is_light = f.surround_bg.is_light();
     let glass_p = hud_glass_palette(p, f.surround_bg);
-    let is_video = f.video_playing.is_some();
-    let has_edit = f.selected_item.is_some_and(|it| it.has_edit)
-        || f.recipe.is_some_and(|r| !r.is_visually_neutral());
-    let show_filmstrip_pin = !is_viewer_linked_to_grid(photo, st, f, out) && !f.items.is_empty();
+    let is_video = !is_multi_view && f.video_playing.is_some();
+    let has_edit = !is_multi_view
+        && (f.selected_item.is_some_and(|it| it.has_edit)
+            || f.recipe.is_some_and(|r| !r.is_visually_neutral()));
+    let show_filmstrip_pin = !is_linked_to_grid && !f.items.is_empty();
+    let show_zoom = !is_multi_view;
 
     let zoom_text = match f.viewer_zoom_pct {
         Some(100) => f.tr.t("viewer-zoom-actual"),
         Some(pct) => format!("{pct}%"),
         None => f.tr.t("viewer-fit"),
     };
-    let zoom_w = (ui
-        .painter()
-        .layout_no_wrap(zoom_text.clone(), FontId::new(11.0, FontFamily::Monospace), glass_p.secondary)
-        .size()
-        .x
-        + 14.0)
-        .max(40.0);
+    let zoom_w = if show_zoom {
+        (ui.painter()
+            .layout_no_wrap(zoom_text.clone(), FontId::new(11.0, FontFamily::Monospace), glass_p.secondary)
+            .size()
+            .x
+            + 14.0)
+            .max(40.0)
+    } else {
+        0.0
+    };
 
     let show_video_step_shuttle = is_video && max_pill_w >= 460.0;
     let shuttle_rate = st.extra.video_shuttle_rate;
@@ -1546,9 +1974,9 @@ fn paint_floating_bottom_pill(
         0.0
     };
 
-    let show_compare = (has_edit || f.compare != CompareChoice::Off) && max_pill_w >= 380.0;
+    let show_compare = !is_multi_view && (has_edit || f.compare != CompareChoice::Off) && max_pill_w >= 380.0;
     let compare_w = if show_compare { measure_compare_pill_width(ui, &glass_p, f) } else { 0.0 };
-    let show_diag = !is_video && max_pill_w >= 460.0;
+    let show_diag = !is_multi_view && !is_video && max_pill_w >= 460.0;
     let diag_w = if show_diag { 24.0 + 4.0 + 24.0 + 4.0 + 44.0 } else { 0.0 };
 
     let gap = 6.0;
@@ -1595,8 +2023,10 @@ fn paint_floating_bottom_pill(
         add_item(28.0); // filmstrip pin toggle
     }
     add_item(28.0); // focus mode
-    add_item(5.0); // hairline
-    add_item(zoom_w);
+    if show_zoom {
+        add_item(5.0); // hairline
+        add_item(zoom_w);
+    }
 
     let pill_w = (content_w + 22.0).min(max_pill_w);
     let pill_h = FLOATING_PILL_HEIGHT;
@@ -1611,7 +2041,7 @@ fn paint_floating_bottom_pill(
         ui.multiply_opacity(chrome_alpha);
         ui.set_clip_rect(photo);
 
-        let bg_resp = ui.interact(pill_rect, ui.make_persistent_id("viewer-bottom-pill-bg"), Sense::click());
+        let bg_resp = ui.interact(pill_rect, ui.make_persistent_id(("viewer-bottom-pill-bg", pane_id)), Sense::click());
         if bg_resp.hovered() || bg_resp.is_pointer_button_down_on() {
             blocked = true;
         }
@@ -1622,8 +2052,8 @@ fn paint_floating_bottom_pill(
         ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
-            // Video transport (ONLY when video): `<`, Play/Pause, `>`, J/K/L Shuttle, Scrub, Volume, LOG.
-            if let Some(playing) = f.video_playing {
+            // Video transport (ONLY when single-image video): `<`, Play/Pause, `>`, J/K/L Shuttle, Scrub, Volume, LOG.
+            if is_video && let Some(playing) = f.video_playing {
                 if show_video_step_shuttle
                     && paint_glass_micro_pill(ui, &glass_p, "<", false)
                         .on_hover_text("Previous frame (<)")
@@ -1763,7 +2193,7 @@ fn paint_floating_bottom_pill(
                 if widgets::chrome_icon_button(ui, &glass_p, Icon::Filmstrip, st.filmstrip_pinned, &pin_tip).clicked() {
                     st.filmstrip_pinned = !st.filmstrip_pinned;
                     if !st.filmstrip_pinned {
-                        st.filmstrip_peeked = false;
+                        *pane_peeked = false;
                     }
                 }
             }
@@ -1781,22 +2211,24 @@ fn paint_floating_bottom_pill(
                 out.actions.push(Action::ToggleFocusMode);
             }
 
-            paint_vertical_hairline(ui, &glass_p, 14.0);
+            if show_zoom {
+                paint_vertical_hairline(ui, &glass_p, 14.0);
 
-            // Zoom badge (`Fit` / `100%`).
-            if paint_zoom_badge(
-                ui,
-                &glass_p,
-                &zoom_text,
-                f.viewer_zoom_pct.is_some(),
-                &f.tr.t("cmd-view-zoom-toggle"),
-            )
-            .clicked()
-            {
-                if f.viewer_zoom_pct.is_some() {
-                    out.actions.push(Action::ViewerSetFit);
-                } else {
-                    out.actions.push(Action::ViewerSetActual);
+                // Zoom badge (`Fit` / `100%`).
+                if paint_zoom_badge(
+                    ui,
+                    &glass_p,
+                    &zoom_text,
+                    f.viewer_zoom_pct.is_some(),
+                    &f.tr.t("cmd-view-zoom-toggle"),
+                )
+                .clicked()
+                {
+                    if f.viewer_zoom_pct.is_some() {
+                        out.actions.push(Action::ViewerSetFit);
+                    } else {
+                        out.actions.push(Action::ViewerSetActual);
+                    }
                 }
             }
         });
@@ -2082,16 +2514,213 @@ fn surround_bg_label(f: &Frame<'_>, bg: SurroundBg) -> String {
         SurroundBg::Black => f.tr.t("viewer-bg-black"),
         SurroundBg::Dark => f.tr.t("viewer-bg-dark"),
         SurroundBg::MidGrey => f.tr.t("viewer-bg-grey"),
-        SurroundBg::LightGrey => "Light Grey".to_owned(),
+        SurroundBg::LightGrey => f.tr.t("viewer-bg-light-grey"),
         SurroundBg::White => f.tr.t("viewer-bg-white"),
     }
 }
 
+// ---- Multi-Image Locked Full View Overlay -----------------------------------
+
+/// Renders tile borders, compact caption pills, mouse-wheel scroll, and click
+/// hit-testing for locked multi-image full-view mode (`multi_items.len() >= 2`).
+/// Uses the exact same `multi_grid_rects` geometry as `mirume_viewer` so UI
+/// tile borders and hit targets align 1:1 with the GPU tiles underneath.
+#[allow(clippy::too_many_arguments)]
+fn paint_multi_viewer_overlay(
+    ui: &mut Ui,
+    photo: Rect,
+    pane_id: u64,
+    multi_items: &[SessionItem],
+    pointer_in_filmstrip: bool,
+    st: &mut WindowUi,
+    p: &Palette,
+    f: &Frame<'_>,
+) -> Option<Action> {
+    let viewport = [photo.min.x, photo.min.y, photo.width(), photo.height()];
+    let mut scroll_pts = st.viewer_multi_scroll_pts.get(&pane_id).copied().unwrap_or(0.0);
+    let mut layout = multi_grid_rects(
+        multi_items.len(),
+        viewport,
+        MULTI_PAD_TOP_PTS,
+        MULTI_PAD_BOTTOM_PTS,
+        MULTI_PAD_SIDE_PTS,
+        MULTI_GAP_PTS,
+        MULTI_MIN_CELL_PTS,
+        scroll_pts,
+    );
+
+    if layout.max_scroll > 0.0 {
+        let pointer_in_photo = !pointer_in_filmstrip
+            && ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| photo.contains(pos));
+        if pointer_in_photo {
+            let scroll_y = ui.ctx().input(|i| {
+                let mut raw_y = 0.0_f32;
+                for ev in &i.raw.events {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                        let scale = match unit {
+                            egui::MouseWheelUnit::Point => 1.0,
+                            egui::MouseWheelUnit::Line => 24.0,
+                            egui::MouseWheelUnit::Page => 200.0,
+                        };
+                        raw_y += delta.y * scale;
+                    }
+                }
+                if raw_y.abs() > 0.01 { raw_y } else { i.smooth_scroll_delta.y }
+            });
+            if scroll_y.abs() > 0.05 {
+                let next_scroll = (scroll_pts - scroll_y).clamp(0.0, layout.max_scroll);
+                if (next_scroll - scroll_pts).abs() > 0.01 {
+                    scroll_pts = next_scroll;
+                    layout = multi_grid_rects(
+                        multi_items.len(),
+                        viewport,
+                        MULTI_PAD_TOP_PTS,
+                        MULTI_PAD_BOTTOM_PTS,
+                        MULTI_PAD_SIDE_PTS,
+                        MULTI_GAP_PTS,
+                        MULTI_MIN_CELL_PTS,
+                        scroll_pts,
+                    );
+                }
+            }
+        }
+        st.viewer_multi_scroll_pts.insert(pane_id, scroll_pts.clamp(0.0, layout.max_scroll));
+    } else {
+        st.viewer_multi_scroll_pts.remove(&pane_id);
+    }
+
+    let primary_key = f.selected_item.map(|i| i.key);
+    let is_light_surround = f.surround_bg.is_light();
+    let painter = ui.painter().with_clip_rect(photo);
+    let radius = CornerRadius::same(6);
+    let mut pending_click: Option<Action> = None;
+
+    for (idx, (item, cell)) in multi_items.iter().zip(layout.cells.iter()).enumerate() {
+        let cell_rect = Rect::from_min_size(Pos2::new(cell[0], cell[1]), Vec2::new(cell[2], cell[3]));
+        if !cell_rect.intersects(photo) {
+            continue;
+        }
+        let hit_rect = cell_rect.intersect(photo);
+        let id = ui.make_persistent_id(("viewer-multi-cell", pane_id, item.key, idx));
+        let resp = ui.interact(hit_rect, id, Sense::click());
+        let is_primary = primary_key == Some(item.key);
+        let hovered = resp.hovered();
+
+        if resp.double_clicked() || resp.clicked() {
+            let toggle = ui.ctx().input(|i| i.modifiers.command || i.modifiers.mac_cmd || i.modifiers.ctrl);
+            pending_click = Some(Action::ViewerMultiClick {
+                pane_id,
+                file_key: item.key,
+                double: resp.double_clicked(),
+                toggle,
+            });
+        }
+
+        // Subtle rounded tile border (brighter / accent ring for primary or hovered tile).
+        if is_primary {
+            painter.rect_stroke(cell_rect, radius, Stroke::new(2.0, p.accent), StrokeKind::Outside);
+        } else if hovered {
+            let hover_col = if is_light_surround {
+                Color32::from_black_alpha(128)
+            } else {
+                Color32::from_white_alpha(165)
+            };
+            painter.rect_stroke(cell_rect, radius, Stroke::new(1.5, hover_col), StrokeKind::Inside);
+        } else {
+            let idle_col = if is_light_surround {
+                Color32::from_black_alpha(40)
+            } else {
+                Color32::from_white_alpha(36)
+            };
+            painter.rect_stroke(cell_rect, radius, Stroke::new(1.0, idle_col), StrokeKind::Inside);
+        }
+
+        // Compact bottom scrim/caption pill when cell is wide enough (`>= 100 pt`).
+        if cell_rect.width() >= 100.0 && cell_rect.height() >= 48.0 {
+            let pill_h = 20.0;
+            let pill_rect = Rect::from_min_max(
+                Pos2::new(cell_rect.min.x + 6.0, cell_rect.max.y - pill_h - 6.0),
+                Pos2::new(cell_rect.max.x - 6.0, cell_rect.max.y - 6.0),
+            );
+            let pill_r = CornerRadius::same(10);
+            painter.rect_filled(pill_rect, pill_r, Color32::from_rgba_unmultiplied(0x14, 0x14, 0x18, 192));
+            painter.rect_stroke(
+                pill_rect,
+                pill_r,
+                Stroke::new(0.8, Color32::from_white_alpha(32)),
+                StrokeKind::Inside,
+            );
+
+            let cy = pill_rect.center().y;
+            let mut right_x = pill_rect.max.x - 7.0;
+
+            if item.kind == MediaKind::Video && pill_rect.width() >= 96.0 {
+                let badge_w = 24.0;
+                let badge_rect = Rect::from_min_size(
+                    Pos2::new(right_x - badge_w, cy - 6.5),
+                    Vec2::new(badge_w, 13.0),
+                );
+                painter.rect_filled(badge_rect, CornerRadius::same(3), Color32::from_white_alpha(28));
+                painter.text(
+                    badge_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "VID",
+                    FontId::new(8.5, semibold()),
+                    Color32::from_rgb(0xf0, 0xf0, 0xf4),
+                );
+                right_x = badge_rect.min.x - 5.0;
+            }
+
+            if let Some(rgb) = item.label.as_deref().and_then(color_label_rgb) {
+                let dot_c = Pos2::new(right_x - 3.5, cy);
+                painter.circle_filled(dot_c, 3.5, rgb);
+                painter.circle_stroke(dot_c, 3.5, Stroke::new(0.8, Color32::from_black_alpha(120)));
+                right_x -= 11.0;
+            }
+
+            let rating = item.rating.unwrap_or(0).min(5);
+            if rating > 0 {
+                let star_s = 7.5;
+                let star_step = star_s + 1.5;
+                let stars_w = f32::from(rating) * star_step - 1.5;
+                if right_x - stars_w > pill_rect.min.x + 36.0 {
+                    let mut sx = right_x - stars_w;
+                    for _ in 0..rating {
+                        let sr = Rect::from_min_size(Pos2::new(sx, cy - star_s * 0.5), Vec2::splat(star_s));
+                        icons::paint(&painter, sr, Icon::StarFilled, p.star_gold);
+                        sx += star_step;
+                    }
+                    right_x -= stars_w + 6.0;
+                }
+            }
+
+            let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let text_left = pill_rect.min.x + 8.0;
+            let text_w = (right_x - text_left).max(0.0);
+            if text_w > 14.0 && !name.is_empty() {
+                paint_truncated_text(
+                    &painter,
+                    Pos2::new(text_left, cy),
+                    text_w,
+                    &name,
+                    FontId::new(10.5, if is_primary { semibold() } else { FontFamily::Proportional }),
+                    Color32::from_rgb(0xf2, 0xf2, 0xf6),
+                );
+            }
+        }
+    }
+
+    pending_click
+}
+
 // ---- Compare Split Overlay, Photo Gestures & Floating Top StatusStrip ------
 
+#[allow(clippy::too_many_arguments)]
 fn paint_compare_overlay(
     ui: &mut Ui,
     photo: Rect,
+    pane_id: u64,
+    pan_override: bool,
     st: &WindowUi,
     p: &Palette,
     f: &Frame<'_>,
@@ -2123,15 +2752,20 @@ fn paint_compare_overlay(
             Pos2::new((div_x - 12.0).max(photo.min.x), hit_top),
             Pos2::new((div_x + 12.0).min(photo.max.x), hit_bottom.max(hit_top + 1.0)),
         );
-        let handle_resp = ui.interact(hit_rect, ui.make_persistent_id("viewer-split-divider"), Sense::click_and_drag());
-        if handle_resp.hovered() || handle_resp.dragged() {
+        let handle_resp = ui.interact(
+            hit_rect,
+            ui.make_persistent_id(("viewer-split-divider", pane_id)),
+            if pan_override { Sense::hover() } else { Sense::click_and_drag() },
+        );
+        if !pan_override && (handle_resp.hovered() || handle_resp.dragged()) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             blocked = true;
         }
-        if handle_resp.double_clicked() {
+        if !pan_override && handle_resp.double_clicked() {
             out.actions.push(Action::SetCompare(CompareChoice::Split(0.5)));
             blocked = true;
-        } else if handle_resp.dragged()
+        } else if !pan_override
+            && handle_resp.dragged()
             && let Some(ptr) = handle_resp.interact_pointer_pos()
         {
             let raw_pos = ((ptr.x - image_rect.min.x) / image_rect.width().max(1.0)).clamp(0.0, 1.0);
@@ -2146,18 +2780,33 @@ fn paint_compare_overlay(
         painter.vline(div_x, line_range, Stroke::new(2.0, Color32::from_white_alpha(235)));
 
         let center = Pos2::new(div_x, ((hit_top + hit_bottom) * 0.5).clamp(photo.min.y + 16.0, photo.max.y - 16.0));
-        let hot = ui.ctx().animate_bool_with_time(
+        let hot = crate::theme::anim_bool(
+            ui.ctx(),
             handle_resp.id.with("split-hot"),
             handle_resp.hovered() || handle_resp.dragged(),
             0.10,
+            st.extra.reduce_motion,
         );
         let radius = 13.0 + 1.6 * hot;
-        painter.circle_filled(Pos2::new(center.x, center.y + 1.0), radius, Color32::from_black_alpha(110));
-        painter.circle_filled(center, radius, Color32::from_rgba_unmultiplied(0x18, 0x18, 0x1c, 210));
-        let ring = if handle_resp.dragged() { p.accent } else { Color32::from_white_alpha(230) };
+        let light_sur = f.surround_bg.is_light();
+        let knob_fill = if light_sur {
+            Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, 232)
+        } else {
+            Color32::from_rgba_unmultiplied(0x18, 0x18, 0x1c, 210)
+        };
+        let ring = if handle_resp.dragged() {
+            p.accent
+        } else if light_sur {
+            Color32::from_black_alpha(150)
+        } else {
+            Color32::from_white_alpha(230)
+        };
+        let arrow_col = if light_sur { Color32::from_rgb(0x1c, 0x1c, 0x20) } else { Color32::WHITE };
+        painter.circle_filled(Pos2::new(center.x, center.y + 1.0), radius, Color32::from_black_alpha(if light_sur { 54 } else { 110 }));
+        painter.circle_filled(center, radius, knob_fill);
         painter.circle_stroke(center, radius, Stroke::new(1.5, ring));
 
-        let arrow_stroke = Stroke::new(1.5, Color32::WHITE);
+        let arrow_stroke = Stroke::new(1.5, arrow_col);
         let left_arrow = vec![
             Pos2::new(center.x - 3.0, center.y - 3.5),
             Pos2::new(center.x - 6.8, center.y),
@@ -2187,33 +2836,77 @@ fn paint_compare_overlay(
     blocked
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_photo_gestures(
     ui: &Ui,
     photo: Rect,
     resp: &Response,
     overlay_blocked: bool,
+    chrome_blocked: bool,
+    zoomed_in: bool,
+    space_pan_ready: bool,
+    pan_override: bool,
+    other_widget_dragging: bool,
+    pane_state: &mut ViewerPaneChromeState,
     st: &WindowUi,
     f: &Frame<'_>,
     out: &mut Output,
 ) {
-    if overlay_blocked {
-        return;
-    }
     let to_local = |pos: Pos2| [pos.x - photo.min.x, pos.y - photo.min.y];
 
-    if resp.double_clicked() {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            out.actions.push(Action::ViewerToggleZoom { pos: to_local(pos) });
+    let (primary_down, middle_down, press_origin, ptr_delta, hover_pos) = ui.ctx().input(|i| {
+        (
+            i.pointer.button_down(egui::PointerButton::Primary),
+            i.pointer.button_down(egui::PointerButton::Middle),
+            i.pointer.press_origin(),
+            i.pointer.delta(),
+            i.pointer.hover_pos(),
+        )
+    });
+    let press_in_photo = press_origin.or(hover_pos).is_some_and(|pt| photo.contains(pt));
+
+    if pane_state.pan_drag.is_none() && zoomed_in && !chrome_blocked && press_in_photo {
+        if middle_down {
+            pane_state.pan_drag = Some(CanvasPanDrag::Middle);
+        } else if space_pan_ready && primary_down && !other_widget_dragging {
+            pane_state.pan_drag = Some(CanvasPanDrag::SpacePrimary);
         }
-    } else if resp.clicked() && f.video_playing.is_some() && st.overlay_tool == OverlayTool::None {
-        // Single-clicking the video canvas (outside transport HUD) toggles play/pause.
-        out.actions.push(Action::VideoTogglePlay);
     }
 
-    if resp.dragged() {
-        let d = resp.drag_delta();
-        if d.x.abs() > 0.01 || d.y.abs() > 0.01 {
-            out.actions.push(Action::ViewerPan { delta: [d.x, d.y] });
+    if let Some(kind) = pane_state.pan_drag {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        if ptr_delta.x.abs() > 0.01 || ptr_delta.y.abs() > 0.01 {
+            out.actions.push(Action::ViewerPan { delta: [ptr_delta.x, ptr_delta.y] });
+            if kind == CanvasPanDrag::SpacePrimary {
+                pane_state.space_panned = true;
+            }
+        }
+    } else if pan_override && !chrome_blocked && hover_pos.is_some_and(|pt| photo.contains(pt)) {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    } else if !overlay_blocked {
+        if resp.double_clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                out.actions.push(Action::ViewerToggleZoom { pos: to_local(pos) });
+            }
+        } else if resp.clicked() && f.video_playing.is_some() && st.overlay_tool == OverlayTool::None {
+            // Single-clicking the video canvas (outside transport HUD) toggles play/pause.
+            out.actions.push(Action::VideoTogglePlay);
+        }
+
+        if zoomed_in && resp.dragged_by(egui::PointerButton::Primary) {
+            let d = resp.drag_delta();
+            if d.x.abs() > 0.01 || d.y.abs() > 0.01 {
+                out.actions.push(Action::ViewerPan { delta: [d.x, d.y] });
+            }
+        }
+
+        // Grab / Grabbing cursor affordance when zoomed photo canvas is pannable.
+        if zoomed_in && st.overlay_tool == OverlayTool::None {
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            } else if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
         }
     }
 
@@ -2261,12 +2954,12 @@ fn handle_photo_gestures(
             let factor = (1.0_f32 + scroll.y * 0.004_f32).clamp(0.5, 2.0);
             out.actions.push(Action::ViewerZoom { factor, pos: anchor });
         } else if !cmd_held && !alt_held {
-            if f.viewer_zoom_pct.is_some() {
+            if zoomed_in {
                 // Zoomed in: two-finger trackpad scroll pans the photo canvas.
                 if scroll.x.abs() > 0.1 || scroll.y.abs() > 0.1 {
                     out.actions.push(Action::ViewerPan { delta: [scroll.x, scroll.y] });
                 }
-            } else if f.video_playing.is_none() && !is_precise && scroll.y.abs() > 0.1 && scroll.x.abs() < 2.0 {
+            } else if !overlay_blocked && f.video_playing.is_none() && !is_precise && scroll.y.abs() > 0.1 && scroll.x.abs() < 2.0 {
                 // At Fit on a still photo: ONLY discrete mouse-wheel detents step prev/next photo
                 // (`scroll_event_is_precise` / trackpad inertia NEVER blasts through photos).
                 const WHEEL_DETENT: f32 = 24.0;
@@ -2296,16 +2989,21 @@ fn handle_photo_gestures(
 }
 
 /// Paints the subtle top-left Back-to-Grid (`←`) pill button, centered
-/// floating translucent `StatusStrip` capsule, and (ONLY when `st.inspector`
-/// is closed — Swift's two-home rule) the top-right `[Info][Edit][Inspector]`
-/// quick capsule over `photo`.
+/// floating translucent `StatusStrip` capsule (ONLY when `!chrome_in_panel` —
+/// Swift's two-home rule), and (ONLY when `!st.focus_mode && !st.inspector && !st.inspector_peeked`)
+/// the top-right `[Info][Edit][Inspector]` quick capsule over `photo`.
 #[allow(clippy::too_many_arguments)]
 fn paint_floating_top_chrome(
     ui: &mut Ui,
     photo: Rect,
+    pane_id: u64,
+    is_linked_to_grid: bool,
+    multi_items: &[SessionItem],
     st: &mut WindowUi,
     left_fs_docked: bool,
+    chrome_in_panel: bool,
     chrome_alpha: f32,
+    top_pill_alpha: f32,
     p: &Palette,
     f: &Frame<'_>,
     out: &mut Output,
@@ -2314,21 +3012,20 @@ fn paint_floating_top_chrome(
     let is_light = f.surround_bg.is_light();
     let glass_p = hud_glass_palette(p, f.surround_bg);
     let center_y = photo.min.y + 18.0;
-    let multi_pane_tree =
-        matches!(st.extra.workspace_tree.root, WorkspaceNodeUi::Split { .. }) || out.panes.len() > 1;
-    let is_split_pane = f.split_active || multi_pane_tree;
-    let touches_top = f.tabs.len() <= 1 && !is_split_pane && photo.min.y <= 2.0;
-    let touches_top_left = photo.min.y <= 2.0 && photo.min.x <= 2.0 && !st.sidebar && !left_fs_docked;
-    let touches_top_right = photo.min.y <= 2.0 && (photo.max.x - ui.ctx().content_rect().max.x).abs() <= 2.0;
+    let is_multi_view = multi_items.len() >= 2;
+    let touches_top_left = !st.focus_mode && photo.min.y <= 2.0 && photo.min.x <= 2.0 && !st.sidebar && !left_fs_docked;
+    let touches_top_right = !st.focus_mode && photo.min.y <= 2.0 && (photo.max.x - ui.ctx().content_rect().max.x).abs() <= 2.0;
 
-    // Back-to-grid button (`←`) on top-left (single-button GlassPill with `interactive_press`!).
-    let back_left = if touches_top && !st.sidebar && !left_fs_docked {
-        photo.min.x + f.leading_inset.max(10.0) + 68.0
+    // Back-to-grid button (`←`) on top-left whenever this Viewer pane is NOT linked to a Grid pane
+    // (including unlinked split Viewer panes!). Clears `[Sidebar][+]` with `leading_inset + 74.0`.
+    let back_left = if touches_top_left {
+        photo.min.x + f.leading_inset.max(10.0) + 74.0
     } else {
         photo.min.x + 12.0
     };
     let back_rect = Rect::from_min_size(Pos2::new(back_left, center_y - 12.0), Vec2::new(28.0, 24.0));
-    if !is_split_pane && back_rect.max.x < photo.max.x - 16.0 {
+    let show_back = !st.focus_mode && chrome_alpha > 0.01 && !is_linked_to_grid && back_rect.max.x < photo.max.x - 16.0;
+    if show_back {
         let pointer_in_back = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| back_rect.contains(pos));
         if pointer_in_back {
             blocked = true;
@@ -2338,12 +3035,15 @@ fn paint_floating_top_chrome(
             ui.set_clip_rect(photo);
 
             let back_resp = ui
-                .interact(back_rect, ui.make_persistent_id("viewer-back-to-grid"), Sense::click())
+                .interact(back_rect, ui.make_persistent_id(("viewer-back-to-grid", pane_id)), Sense::click())
                 .on_hover_text(f.tr.t("viewer-back-to-grid"));
             if back_resp.hovered() || back_resp.is_pointer_button_down_on() {
                 blocked = true;
             }
             if back_resp.clicked() {
+                if !st.rendering_pane_focused {
+                    out.actions.push(Action::FocusPane(pane_id));
+                }
                 out.actions.push(Action::ViewerClose);
             }
             let hover_t = ui.ctx().animate_bool_with_time(back_resp.id.with("back-hov"), back_resp.hovered(), 0.12);
@@ -2367,23 +3067,30 @@ fn paint_floating_top_chrome(
         });
     }
 
-    let link_left = if touches_top_left {
+    let left_bound = if show_back {
+        back_rect.max.x + 10.0
+    } else if touches_top_left {
         photo.min.x + f.leading_inset.max(10.0) + 74.0
     } else {
-        photo.min.x + 10.0
+        photo.min.x + 12.0
     };
-    let left_bound = if is_split_pane {
-        link_left + 66.0
-    } else {
-        back_rect.max.x + 10.0
-    };
+
+    // Reserve clearance for the relocated top-right `[Grip?][Link]` pill in split-pane mode
+    // so `[Info][Edit]` and `StatusStrip` never collide with pane controls.
+    let right_pane_controls_w =
+        crate::workspace_ui::viewer_top_right_reserved_width(&st.extra.workspace_tree, pane_id);
+    let base_right_pad = if touches_top_right && !st.inspector { 48.0 } else { 10.0 };
+    let mut trailing_used_left = photo.max.x - base_right_pad - right_pane_controls_w;
 
     // Two-Home Rule: floating top-right viewer `[Info][Edit][Inspector]` controls ONLY appear
     // when the Inspector panel is CLOSED (`!st.inspector && !st.inspector_peeked`). When open,
     // the Inspector's own header & mode switch own those controls so they are never duplicated!
-    let mut trailing_used_left = photo.max.x - if touches_top_right && !st.inspector { 48.0 } else { 10.0 };
-    if !st.inspector && !st.inspector_peeked {
-        let include_inspector_btn = !touches_top_right;
+    if !st.focus_mode && chrome_alpha > 0.01 && !st.inspector && !st.inspector_peeked {
+        let window_has_floating_inspector = !st.focus_mode
+            && !st.inspector
+            && (photo.max.x - ui.ctx().content_rect().max.x).abs() <= 2.0
+            && photo.min.y <= crate::workspace_ui::LEAF_TAB_BAR_HEIGHT + 4.0;
+        let include_inspector_btn = !touches_top_right && !window_has_floating_inspector;
         let btn_count = if include_inspector_btn { 3 } else { 2 };
         let tr_w = 12.0 + (btn_count as f32) * 28.0 + ((btn_count - 1) as f32) * 4.0;
         let tr_right = trailing_used_left;
@@ -2398,7 +3105,11 @@ fn paint_floating_top_chrome(
             ui.scope_builder(UiBuilder::new().max_rect(tr_rect), |ui| {
                 ui.multiply_opacity(chrome_alpha);
                 ui.set_clip_rect(photo);
-                let bg_resp = ui.interact(tr_rect, ui.make_persistent_id("viewer-top-right-chrome-bg"), Sense::click());
+                let bg_resp = ui.interact(
+                    tr_rect,
+                    ui.make_persistent_id(("viewer-top-right-chrome-bg", pane_id)),
+                    Sense::click(),
+                );
                 if bg_resp.hovered() || bg_resp.is_pointer_button_down_on() {
                     blocked = true;
                 }
@@ -2412,8 +3123,26 @@ fn paint_floating_top_chrome(
                         st.inspector_face = InspectorFace::Info;
                         out.actions.push(cmd(catalog::VIEW_TOGGLE_INSPECTOR));
                     }
-                    if widgets::chrome_icon_button(ui, &glass_p, Icon::Sliders, false, &f.tr.t("cmd-view-toggle-edit"))
-                        .clicked()
+                    if st.extra.edit_mode_disabled {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 22.0), Sense::hover());
+                        if ui.is_rect_visible(r) {
+                            let icon_rect = Rect::from_center_size(r.center(), Vec2::splat(13.5));
+                            icons::paint(
+                                ui.painter(),
+                                icon_rect,
+                                Icon::Sliders,
+                                glass_p.secondary.gamma_multiply(0.35),
+                            );
+                        }
+                        let _ = resp.on_hover_text(f.tr.t("viewer-edit-disabled-multi"));
+                    } else if widgets::chrome_icon_button(
+                        ui,
+                        &glass_p,
+                        Icon::Sliders,
+                        false,
+                        &f.tr.t("cmd-view-toggle-edit"),
+                    )
+                    .clicked()
                     {
                         st.inspector_face = InspectorFace::Edit;
                         out.actions.push(cmd(catalog::VIEW_TOGGLE_EDIT));
@@ -2435,57 +3164,144 @@ fn paint_floating_top_chrome(
         }
     }
 
-    // Centered floating StatusStrip capsule (`filename · color dot · 5-star quick bar · RAW+JPG ↓ · LOG · i / N`).
-    let Some(item) = f.selected_item else {
-        return blocked;
-    };
-    let right_bound = trailing_used_left;
-    let avail_w = (right_bound - left_bound).max(0.0);
-    if avail_w < 120.0 {
+    // Two-Home Rule: when the right Inspector sidebar is open for this focused
+    // Viewer pane, the StatusStrip lives in the Inspector's top header, never
+    // duplicated over the photo.
+    if chrome_in_panel || top_pill_alpha <= 0.01 {
         return blocked;
     }
 
+    let right_bound = trailing_used_left;
+    let avail_w = (right_bound - left_bound).max(0.0);
+    if avail_w < 110.0 {
+        return blocked;
+    }
+
+    // Multi-Image StatusStrip (`"N selected" · shared 5-star rating bar`).
+    if is_multi_view {
+        let count_label = f.tr.count("viewer-multi-selected", multi_items.len());
+        let first_r = multi_items.first().and_then(|i| i.rating).unwrap_or(0);
+        let shared_rating = if multi_items.iter().all(|i| i.rating.unwrap_or(0) == first_r) {
+            first_r
+        } else {
+            0
+        };
+        let show_stars = avail_w >= 180.0;
+        let label_w = ui
+            .painter()
+            .layout_no_wrap(count_label.clone(), FontId::new(12.0, semibold()), glass_p.text)
+            .size()
+            .x
+            + 6.0;
+        let stars_w = if show_stars { 5.0 * 14.0 + 4.0 * 2.0 + 6.0 } else { 0.0 };
+        let pill_w = (22.0 + label_w + stars_w).min(avail_w);
+        let pill_h = 26.0;
+        let ideal_left = (photo.center().x - pill_w * 0.5).clamp(left_bound, (right_bound - pill_w).max(left_bound));
+        let pill_rect = Rect::from_min_size(Pos2::new(ideal_left, center_y - pill_h * 0.5), Vec2::new(pill_w, pill_h));
+
+        let pointer_in_pill = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| pill_rect.contains(pos));
+        if pointer_in_pill {
+            blocked = true;
+        }
+
+        ui.scope_builder(UiBuilder::new().max_rect(pill_rect), |ui| {
+            ui.multiply_opacity(top_pill_alpha);
+            ui.set_clip_rect(photo);
+
+            let pill_bg_resp = ui.interact(
+                pill_rect,
+                ui.make_persistent_id(("viewer-status-strip-bg", pane_id)),
+                Sense::click(),
+            );
+            if pill_bg_resp.hovered() || pill_bg_resp.is_pointer_button_down_on() {
+                blocked = true;
+            }
+
+            paint_floating_capsule_shell(ui, pill_rect, is_light, top_pill_alpha, 0.0, out);
+
+            let inner = pill_rect.shrink2(Vec2::new(10.0, 2.0));
+            ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(&count_label)
+                        .font(FontId::new(12.0, semibold()))
+                        .color(glass_p.text),
+                );
+                if show_stars
+                    && let Some(next_rating) = widgets::star_rating_bar(ui, &glass_p, shared_rating, 12.5)
+                {
+                    out.actions.push(Action::SetRating(next_rating));
+                }
+            });
+        });
+
+        return blocked;
+    }
+
+    // Centered floating StatusStrip capsule (TitleBand home: animated JPG|RAW,
+    // LOG|709, and macOS glitter 5-star RatingPill; plus filename/counter in
+    // normal full view when space permits).
+    let Some(item) = f.selected_item else {
+        return blocked;
+    };
+
     let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let is_video = f.video_playing.is_some();
     let label_rgb = item.label.as_deref().and_then(color_label_rgb);
-    let is_raw_jpg_pair = st.extra.raw_jpg_paired_keys.contains(&item.key);
     let counter_str = f.selected_index.map(|i| format!("{} / {}", i + 1, f.total_items));
 
-    let show_name = avail_w >= 250.0 && !name.is_empty();
-    let show_stars = avail_w >= 180.0;
+    let show_log_chip = f.video_playing.is_some() && f.log_label.is_some() && avail_w >= 210.0;
+    let controls_w = crate::status_strip::measure_controls_width(
+        ui,
+        item,
+        st,
+        f,
+        crate::status_strip::StatusStripHome::TitleBand,
+        show_log_chip,
+    );
+    let dot_w = if !st.focus_mode && label_rgb.is_some() { 10.0 } else { 0.0 };
+    let show_counter = !st.focus_mode && counter_str.is_some() && avail_w >= controls_w + 74.0;
+    let counter_w = if show_counter {
+        counter_str.as_deref().map_or(0.0, |c| {
+            ui.painter()
+                .layout_no_wrap(c.to_owned(), FontId::new(11.0, FontFamily::Monospace), glass_p.secondary)
+                .size()
+                .x
+        })
+    } else {
+        0.0
+    };
+    let show_name = !st.focus_mode && !name.is_empty() && avail_w >= controls_w + dot_w + counter_w + 96.0;
     let name_max_w = if show_name {
-        (avail_w - 220.0).clamp(64.0, 200.0)
+        (avail_w - controls_w - dot_w - counter_w - 48.0).clamp(56.0, 200.0)
     } else {
         0.0
     };
     let name_w = if show_name {
-        let g = ui.painter().layout_no_wrap(name.clone(), FontId::new(12.0, semibold()), glass_p.text);
-        g.size().x.min(name_max_w) + 6.0
+        ui.painter()
+            .layout_no_wrap(name.clone(), FontId::new(12.0, semibold()), glass_p.text)
+            .size()
+            .x
+            .min(name_max_w)
     } else {
         0.0
     };
-    let dot_w = if label_rgb.is_some() { 14.0 } else { 0.0 };
-    let stars_w = if show_stars { 5.0 * 14.0 + 4.0 * 2.0 + 6.0 } else { 0.0 };
-    let raw_jpg_label = if st.extra.showing_jpeg_companion { "JPG ↓" } else { "RAW+JPG ↓" };
-    let raw_jpg_w = if is_raw_jpg_pair {
-        ui.painter().layout_no_wrap(raw_jpg_label.to_owned(), FontId::new(10.5, semibold()), glass_p.text).size().x + 18.0
-    } else {
-        0.0
-    };
-    let log_w = if is_video {
-        let txt = match f.log_label {
-            Some(l) => format!("LOG · {l}"),
-            None => "LOG".to_owned(),
-        };
-        ui.painter().layout_no_wrap(txt, FontId::new(10.5, semibold()), glass_p.text).size().x + 18.0
-    } else {
-        0.0
-    };
-    let counter_w = counter_str.as_deref().map_or(0.0, |c| {
-        ui.painter().layout_no_wrap(c.to_owned(), FontId::new(11.0, FontFamily::Monospace), glass_p.secondary).size().x + 8.0
-    });
 
-    let pill_w = (22.0 + name_w + dot_w + stars_w + raw_jpg_w + log_w + counter_w).min(avail_w);
+    let gap = 6.0;
+    let mut content_w = 0.0f32;
+    let mut add_part = |w: f32| {
+        if w > 0.0 {
+            if content_w > 0.0 {
+                content_w += gap;
+            }
+            content_w += w;
+        }
+    };
+    add_part(name_w);
+    add_part(dot_w);
+    add_part(controls_w);
+    add_part(counter_w);
+
+    let pill_w = (22.0 + content_w).min(avail_w);
     let pill_h = 26.0;
     let ideal_left = (photo.center().x - pill_w * 0.5).clamp(left_bound, (right_bound - pill_w).max(left_bound));
     let pill_rect = Rect::from_min_size(Pos2::new(ideal_left, center_y - pill_h * 0.5), Vec2::new(pill_w, pill_h));
@@ -2496,19 +3312,23 @@ fn paint_floating_top_chrome(
     }
 
     ui.scope_builder(UiBuilder::new().max_rect(pill_rect), |ui| {
-        ui.multiply_opacity(chrome_alpha);
+        ui.multiply_opacity(top_pill_alpha);
         ui.set_clip_rect(photo);
 
-        let pill_bg_resp = ui.interact(pill_rect, ui.make_persistent_id("viewer-status-strip-bg"), Sense::click());
+        let pill_bg_resp = ui.interact(
+            pill_rect,
+            ui.make_persistent_id(("viewer-status-strip-bg", pane_id)),
+            Sense::click(),
+        );
         if pill_bg_resp.hovered() || pill_bg_resp.is_pointer_button_down_on() {
             blocked = true;
         }
 
-        paint_floating_capsule_shell(ui, pill_rect, is_light, chrome_alpha, 0.0, out);
+        paint_floating_capsule_shell(ui, pill_rect, is_light, top_pill_alpha, 0.0, out);
 
         let inner = pill_rect.shrink2(Vec2::new(10.0, 2.0));
         ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = gap;
 
             if show_name {
                 paint_truncated_inline_label(
@@ -2520,41 +3340,26 @@ fn paint_floating_top_chrome(
                 );
             }
 
-            if let Some(rgb) = label_rgb {
+            if !st.focus_mode && let Some(rgb) = label_rgb {
                 let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 ui.painter().circle_filled(dr.center(), 4.2, rgb);
                 ui.painter().circle_stroke(dr.center(), 4.2, Stroke::new(0.8, glass_p.pill_stroke));
             }
 
-            if show_stars {
-                let cur_rating = item.rating.unwrap_or(0);
-                if let Some(next_rating) = widgets::star_rating_bar(ui, &glass_p, cur_rating, 12.5) {
-                    out.actions.push(Action::SetRating(next_rating));
-                }
-            }
+            let _ = crate::status_strip::paint_status_controls(
+                ui,
+                &glass_p,
+                pane_id,
+                item,
+                st,
+                f,
+                crate::status_strip::StatusStripHome::TitleBand,
+                top_pill_alpha,
+                show_log_chip,
+                out,
+            );
 
-            if is_raw_jpg_pair
-                && paint_glass_micro_pill(ui, &glass_p, raw_jpg_label, st.extra.showing_jpeg_companion)
-                    .on_hover_text("Toggle RAW / paired JPEG companion")
-                    .clicked()
-            {
-                out.actions.push(Action::ToggleRawJpegCompanion);
-            }
-
-            if is_video {
-                let (log_text, log_active) = match f.log_label {
-                    Some(lbl) => (format!("LOG · {lbl}"), true),
-                    None => ("LOG".to_owned(), false),
-                };
-                if paint_glass_micro_pill(ui, &glass_p, &log_text, log_active)
-                    .on_hover_text(f.tr.t("cmd-view-cycle-log"))
-                    .clicked()
-                {
-                    out.actions.push(Action::CycleLogProfile);
-                }
-            }
-
-            if let Some(counter) = counter_str {
+            if show_counter && let Some(counter) = counter_str {
                 ui.label(
                     RichText::new(counter)
                         .font(FontId::new(11.0, FontFamily::Monospace))
@@ -2632,17 +3437,29 @@ fn swallow_viewer_tab(ui: &Ui, st: &WindowUi) {
     }
 }
 
-fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+#[allow(clippy::too_many_arguments)]
+fn handle_viewer_shortcuts(
+    ui: &mut Ui,
+    photo_rect: Rect,
+    is_multi_view: bool,
+    zoomed_in: bool,
+    pane_state: &mut ViewerPaneChromeState,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+) -> bool {
     if !st.rendering_pane_focused
         || st.has_open_modal()
         || egui::Popup::is_any_open(ui.ctx())
         || ui.ctx().text_edit_focused()
     {
-        return;
+        return false;
     }
 
     let cur_label = f.selected_item.and_then(|it| it.label.as_deref());
-    let is_video = f.video_playing.is_some();
+    let is_video = !is_multi_view && f.video_playing.is_some();
+    let mut delete_layer_pressed = false;
+    let mut woke_header = false;
 
     ui.ctx().input_mut(|input| {
         // `⌥↑` / `⌥↓` step backward / forward by capture day.
@@ -2669,6 +3486,24 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
         ] {
             if input.consume_key(cmd_only, key) {
                 out.actions.push(Action::SelectTabByIndex(idx));
+            }
+        }
+
+        // `⌘0` Fit, `⌘-` zoom out, `⌘+`/`⌘=` zoom in (single-image full view).
+        if !is_multi_view {
+            let center_local = [photo_rect.width() * 0.5, photo_rect.height() * 0.5];
+            let cmd_shift = Modifiers { command: true, shift: true, ..Default::default() };
+            if input.consume_key(cmd_only, Key::Num0) {
+                out.actions.push(Action::ViewerSetFit);
+            }
+            if input.consume_key(cmd_only, Key::Minus) {
+                out.actions.push(Action::ViewerZoom { factor: 0.8, pos: center_local });
+            }
+            if input.consume_key(cmd_only, Key::Equals)
+                || input.consume_key(cmd_only, Key::Plus)
+                || input.consume_key(cmd_shift, Key::Equals)
+            {
+                out.actions.push(Action::ViewerZoom { factor: 1.25, pos: center_local });
             }
         }
 
@@ -2703,8 +3538,20 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
             }
         }
 
-        // Space -> toggle play/pause for video, or next photo for stills.
-        if input.consume_key(Modifiers::NONE, Key::Space) {
+        // Space:
+        // - When zoomed in: Space acts as the temporary Hand-pan modifier (never advances to next photo).
+        //   On videos, a quick Space tap without panning still toggles play/pause on release.
+        // - When not zoomed in and no overlay tool is active: Space toggles play/pause on video,
+        //   or advances to the next photo on stills.
+        if zoomed_in {
+            let _ = input.consume_key(Modifiers::NONE, Key::Space);
+            if input.key_released(Key::Space) {
+                if is_video && st.overlay_tool == OverlayTool::None && !pane_state.space_panned {
+                    out.actions.push(Action::VideoTogglePlay);
+                }
+                pane_state.space_panned = false;
+            }
+        } else if st.overlay_tool == OverlayTool::None && input.consume_key(Modifiers::NONE, Key::Space) {
             if is_video {
                 out.actions.push(Action::VideoTogglePlay);
             } else {
@@ -2723,15 +3570,18 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
         ] {
             if input.consume_key(Modifiers::NONE, key) {
                 out.actions.push(Action::SetRating(rating));
+                woke_header = true;
             }
         }
         if input.consume_key(Modifiers::NONE, Key::U) {
             out.actions.push(Action::SetRating(0));
+            woke_header = true;
         }
 
         // Up arrow -> raise rating. (`Down` on video/still is handled canonically by `shortcuts.rs`.)
         if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
             out.actions.push(Action::RaiseRating);
+            woke_header = true;
         }
 
         // 6..=9 -> color labels (red, orange, yellow, green).
@@ -2748,17 +3598,30 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
                     Some(label_name.to_owned())
                 };
                 out.actions.push(Action::SetColorLabel(next));
+                woke_header = true;
             }
         }
 
         // X -> toggle reject.
         if input.consume_key(Modifiers::NONE, Key::X) {
             out.actions.push(Action::ToggleReject);
+            woke_header = true;
         }
 
-        // Backspace / Delete -> toggle bin.
-        if input.consume_key(Modifiers::NONE, Key::Backspace) || input.consume_key(Modifiers::NONE, Key::Delete) {
-            out.actions.push(Action::ToggleBin);
+        // Backspace / Delete never removes images in the Viewer (only Grid focus removes images).
+        // When a layer/mask is selected in Edit Advanced mode (e.g. while Inspector is collapsed),
+        // Backspace / Delete deletes the selected layer or mask component.
+        if !is_multi_view
+            && !st.extra.edit_mode_disabled
+            && st.edit_mode == EditMode::Advanced
+            && st.inspector_face == InspectorFace::Edit
+            && st.active_layer_idx.is_some()
+            && st.renaming_layer_idx.is_none()
+            && matches!(st.focus_area, KeyboardFocusArea::Viewer | KeyboardFocusArea::Inspector)
+            && f.recipe.is_some()
+            && (input.consume_key(Modifiers::NONE, Key::Backspace) || input.consume_key(Modifiers::NONE, Key::Delete))
+        {
+            delete_layer_pressed = true;
         }
 
         // Video: `M` toggles mute, bare `,`/`.` skip ±5s (`<`/`>` single-frame step & J/K/L live in `shortcuts.rs`).
@@ -2775,7 +3638,10 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
         }
 
         // `Shift+\` -> toggle Split(0.5); bare `\` lives in `shortcuts.rs`.
-        if input.consume_key(Modifiers::SHIFT, Key::Backslash) {
+        if !is_multi_view
+            && !st.extra.edit_mode_disabled
+            && input.consume_key(Modifiers::SHIFT, Key::Backslash)
+        {
             let next = match f.compare {
                 CompareChoice::Split(_) => CompareChoice::Off,
                 _ => CompareChoice::Split(0.5),
@@ -2783,28 +3649,16 @@ fn handle_viewer_shortcuts(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &
             out.actions.push(Action::SetCompare(next));
         }
     });
-}
 
-fn paint_filmstrip_drag_badge(ctx: &egui::Context, p: &Palette, ptr: Pos2, count: usize) {
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Tooltip,
-        egui::Id::unique("filmstrip-drag-cursor-badge"),
-    ));
-    let label = if count == 1 { "1 item".to_owned() } else { format!("{count} items") };
-    let galley = painter.layout_no_wrap(label, FontId::new(11.0, semibold()), p.on_accent);
-    let badge_rect = Rect::from_min_size(
-        Pos2::new(ptr.x + 14.0, ptr.y + 10.0),
-        Vec2::new(galley.size().x + 14.0, 20.0),
-    );
-    painter.rect_filled(badge_rect, CornerRadius::same(10), p.accent);
-    painter.galley(
-        Pos2::new(
-            badge_rect.center().x - galley.size().x * 0.5,
-            badge_rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        p.on_accent,
-    );
+    if delete_layer_pressed
+        && let Some(recipe_ref) = f.recipe
+    {
+        let mut updated = recipe_ref.clone();
+        if crate::inspector::delete_selected_layer_or_mask(st, &mut updated, out) {
+            out.actions.push(Action::DevelopCommit(updated));
+        }
+    }
+    woke_header
 }
 
 // ============================================================================
@@ -3286,13 +4140,42 @@ pub fn paste_edits_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, 
                         if cat_idx > 0 {
                             ui.add_space(8.0);
                         }
-                        ui.label(
-                            RichText::new(cat)
-                                .font(FontId::new(11.0, semibold()))
-                                .color(p.secondary),
-                        );
+                        let cat_groups: Vec<PasteToolGroup> = PasteToolGroup::ALL
+                            .into_iter()
+                            .filter(|g| g.category() == cat)
+                            .collect();
+                        let cat_mask: u32 = cat_groups.iter().fold(0u32, |m, g| m | g.bit());
+                        let checked_in_cat = (st.paste_sheet.tool_mask & cat_mask).count_ones() as usize;
+                        let all_checked = checked_in_cat == cat_groups.len();
+                        let some_checked = checked_in_cat > 0 && !all_checked;
+                        let prefix = if all_checked {
+                            "☑ "
+                        } else if some_checked {
+                            "⊟ "
+                        } else {
+                            "☐ "
+                        };
+                        let cat_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(format!("{prefix}{cat}"))
+                                        .font(FontId::new(11.0, semibold()))
+                                        .color(if all_checked || some_checked { p.text } else { p.secondary }),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Toggle all tools in this category");
+                        if cat_resp.clicked() {
+                            st.paste_sheet.use_tool_mask = true;
+                            if all_checked {
+                                st.paste_sheet.tool_mask &= !cat_mask;
+                            } else {
+                                st.paste_sheet.tool_mask |= cat_mask;
+                            }
+                        }
                         ui.add_space(2.0);
-                        for group in PasteToolGroup::ALL.into_iter().filter(|g| g.category() == cat) {
+                        for group in cat_groups {
                             let mut checked = st.paste_sheet.is_checked(group);
                             let is_modified = (st.paste_sheet.modified_mask & group.bit()) != 0;
                             let prev = checked;
@@ -3307,10 +4190,16 @@ pub fn paste_edits_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, 
             sheet_hairline(ui, p);
 
             let any_selected = (st.paste_sheet.tool_mask & PasteToolGroup::ALL_MASK) != 0;
+            let enter_apply = any_selected && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            let apply_label = if f.selected_count > 1 {
+                format!("{} ({})", f.tr.t("paste-apply"), f.selected_count)
+            } else {
+                f.tr.t("paste-apply")
+            };
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if sheet_primary_button(ui, p, &f.tr.t("paste-apply"), any_selected).clicked() {
+                    if sheet_primary_button(ui, p, &apply_label, any_selected).clicked() || enter_apply {
                         st.paste_sheet.use_tool_mask = true;
                         out.actions.push(Action::PasteEditsSelective(st.paste_sheet.clone()));
                         close = true;
@@ -3902,9 +4791,9 @@ mod tests {
             out_pan.actions
         );
         // Still-photo Viewer HUD & Two-Home Rule: on a still photo with `st.inspector = true`
-        // and `compare = Off`, Back pill + StatusStrip + floating bottom pill emit 3 glass primitives
-        // (no duplicate top-right inspector buttons).
-        assert_eq!(out_pan.glass_primitives.len(), 3);
+        // and `compare = Off`, the StatusStrip lives in the open right Inspector header, so
+        // only the Back pill + floating bottom pill emit 2 glass primitives over the photo.
+        assert_eq!(out_pan.glass_primitives.len(), 2);
 
         // Cmd+scroll zooms even when zoomed in.
         let mut raw_cmd_zoom = egui::RawInput {
@@ -4266,7 +5155,8 @@ mod tests {
         assert!(out_u.actions.is_empty());
 
         // 2. Focused video viewer: bare `,`/`.` and `⌘←`/`⌘→` emit ±5s VideoStepSecs,
-        //    `Delete` emits ToggleBin, `⌥↑/↓` emits NavigateDay, `⌘2` emits SelectTabByIndex(1),
+        //    `Delete`/`Backspace` never emits ToggleBin (image removal is Grid-only),
+        //    `⌥↑/↓` emits NavigateDay, `⌘2` emits SelectTabByIndex(1),
         //    and `Tab` is swallowed cleanly.
         let mut st = WindowUi {
             rendering_pane_focused: true,
@@ -4282,6 +5172,8 @@ mod tests {
             (Key::ArrowLeft, Modifiers { command: true, ..Modifiers::NONE }),
             (Key::ArrowRight, Modifiers { command: true, ..Modifiers::NONE }),
             (Key::Delete, Modifiers::NONE),
+            (Key::Backspace, Modifiers::NONE),
+            (Key::Backspace, Modifiers { command: true, ..Modifiers::NONE }),
             (Key::ArrowUp, Modifiers { alt: true, ..Modifiers::NONE }),
             (Key::ArrowDown, Modifiers { alt: true, ..Modifiers::NONE }),
             (Key::Num2, Modifiers { command: true, ..Modifiers::NONE }),
@@ -4314,7 +5206,10 @@ mod tests {
             out.actions.iter().filter(|a| **a == Action::VideoStepSecs(5.0)).count(),
             2
         );
-        assert!(out.actions.contains(&Action::ToggleBin));
+        assert!(
+            !out.actions.contains(&Action::ToggleBin),
+            "Backspace/Delete/Cmd+Backspace in Viewer must never remove images"
+        );
         assert!(out.actions.contains(&Action::NavigateDay(-1)));
         assert!(out.actions.contains(&Action::NavigateDay(1)));
         assert!(out.actions.contains(&Action::SelectTabByIndex(1)));
@@ -4543,5 +5438,461 @@ mod tests {
         } else {
             panic!("expected filmstrip context menu item {target_label:?}");
         }
+    }
+
+    #[test]
+    fn status_strip_two_home_placement_and_wake_on_rating_or_switcher_change() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::default();
+        let filter = GridFilter::default();
+        let mut items = vec![sample_item(1, "DSCF0001.RAF")];
+        items[0].rating = Some(0);
+        let thumbs = HashMap::new();
+        let tabs = [TabHeader { id: 1, title: "All Media".into(), kind: TabKind::Viewer, active: true, filtered: false }];
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Pos2)> {
+            let mut out = Vec::new();
+            fn walk(shape: &Shape, out: &mut Vec<(String, Pos2)>) {
+                match shape {
+                    Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    Shape::Text(ts) => out.push((ts.galley.text().to_owned(), ts.pos)),
+                    _ => {}
+                }
+            }
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        }
+
+        // 1. Right sidebar OPEN in full view -> JPG|RAW + rating live in Inspector top header (right edge),
+        //    and are NOT duplicated in the floating top pill over the photo.
+        let ctx_open = egui::Context::default();
+        let mut st_open = WindowUi { sidebar: false, inspector: true, ..WindowUi::default() };
+        st_open.extra.reduce_motion = true;
+        st_open.extra.raw_jpg_paired_keys.insert(1);
+        let mut f_open = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &items, &thumbs);
+        f_open.video_playing = None;
+        let mut out_open = Output::default();
+        let mut full_open = ctx_open.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.1), ..Default::default() },
+            |ui| {
+                out_open = crate::chrome::show(ui, &mut st_open, f_open);
+            },
+        );
+        full_open.textures_delta.clear();
+        let texts_open = collect_texts(&full_open.shapes);
+        let jpg_top_positions: Vec<Pos2> =
+            texts_open.iter().filter(|(t, p)| t == "JPG" && p.y < 34.0).map(|(_, p)| *p).collect();
+        let raw_top_positions: Vec<Pos2> =
+            texts_open.iter().filter(|(t, p)| t == "RAW" && p.y < 34.0).map(|(_, p)| *p).collect();
+        assert_eq!(
+            jpg_top_positions.len(),
+            1,
+            "JPG should appear once in the top band (in right sidebar header), got {jpg_top_positions:?}"
+        );
+        assert_eq!(
+            raw_top_positions.len(),
+            1,
+            "RAW should appear once in the top band (in right sidebar header), got {raw_top_positions:?}"
+        );
+        assert!(
+            jpg_top_positions[0].x > 950.0 && raw_top_positions[0].x > 950.0,
+            "JPG|RAW switcher must sit in the top of the right sidebar, not over the photo: jpg={:?}, raw={:?}",
+            jpg_top_positions[0],
+            raw_top_positions[0]
+        );
+
+        // 2. Right sidebar COLLAPSED and pointer idle (chrome faded out):
+        //    changing rating or JPG/RAW wakes the top status pill and starts animations!
+        let ctx_idle = egui::Context::default();
+        let mut st_idle = WindowUi { sidebar: false, inspector: false, ..WindowUi::default() };
+        st_idle.extra.raw_jpg_paired_keys.insert(1);
+        st_idle.viewer_chrome_last_active = Some(Instant::now() - Duration::from_secs(5));
+        st_idle.viewer_last_pointer = Some(Pos2::new(640.0, 400.0));
+        let pane_id = st_idle.extra.workspace_tree.focused_pane_id;
+
+        // Establish baseline while idle so chrome_alpha reaches 0.0.
+        let mut f_idle = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &items, &thumbs);
+        f_idle.video_playing = None;
+        f_idle.compare = CompareChoice::Off;
+        for t in [1.0, 2.0] {
+            let mut out = Output::default();
+            let mut full = ctx_idle.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), ..Default::default() },
+                |ui| {
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        let _ = viewer_area(ui, ui.max_rect(), &mut st_idle, &f_idle, &mut out);
+                    });
+                },
+            );
+            full.textures_delta.clear();
+            if t == 2.0 {
+                assert!(
+                    out.glass_primitives.is_empty(),
+                    "idle collapsed viewer should hide chrome before rating change, got {}",
+                    out.glass_primitives.len()
+                );
+            }
+        }
+
+        // Now rate the item 4 stars -> top pill wakes (1 glass pill ONLY, bottom bar stays hidden!) & animates.
+        items[0].rating = Some(4);
+        let mut f_rated = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &items, &thumbs);
+        f_rated.video_playing = None;
+        f_rated.compare = CompareChoice::Off;
+        let mut out_rated = Output::default();
+        let mut full_rated = ctx_idle.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(2.1), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st_idle, &f_rated, &mut out_rated);
+                });
+            },
+        );
+        full_rated.textures_delta.clear();
+        let rated_texts = collect_texts(&full_rated.shapes);
+        assert!(
+            rated_texts.iter().any(|(t, p)| t == "RAW" && p.y < 40.0),
+            "woken top pill should display JPG/RAW switcher at top, got {rated_texts:?}"
+        );
+        assert_eq!(
+            out_rated.glass_primitives.len(),
+            1,
+            "rating while idle should wake ONLY the top status pill (not bottom toolbar)"
+        );
+        assert!(
+            crate::status_strip::has_active_animation(&ctx_idle, pane_id),
+            "rating change must trigger active star celebration & glitter animation"
+        );
+
+        // Now toggle JPG/RAW while still collapsed -> switcher celebration triggers too.
+        st_idle.extra.showing_jpeg_companion = true;
+        let mut out_pair = Output::default();
+        let mut full_pair = ctx_idle.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(3.6), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st_idle, &f_rated, &mut out_pair);
+                });
+            },
+        );
+        full_pair.textures_delta.clear();
+        assert!(
+            crate::status_strip::has_active_animation(&ctx_idle, pane_id),
+            "toggling JPG/RAW must trigger active switcher celebration & sparkle burst"
+        );
+        // After animation lifetime elapses, zero active animations remain (0% idle CPU).
+        let mut out_done = Output::default();
+        let mut full_done = ctx_idle.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(6.0), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st_idle, &f_rated, &mut out_done);
+                });
+            },
+        );
+        full_done.textures_delta.clear();
+        assert!(
+            !crate::status_strip::has_active_animation(&ctx_idle, pane_id),
+            "animations must expire cleanly for 0% idle CPU"
+        );
+
+        // 3. Video LOG | 709 switcher wakes & animates on LOG change in Focus Mode when sidebar is collapsed.
+        let ctx_vid = egui::Context::default();
+        let mut st_vid = WindowUi { sidebar: false, inspector: false, focus_mode: true, ..WindowUi::default() };
+        st_vid.viewer_chrome_last_active = Some(Instant::now() - Duration::from_secs(5));
+        st_vid.viewer_last_pointer = Some(Pos2::new(640.0, 400.0));
+        let vid_pane_id = st_vid.extra.workspace_tree.focused_pane_id;
+        let vid_items = vec![sample_item(9, "CLIP0001.MOV")];
+        let mut f_vid = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &vid_items, &thumbs);
+        f_vid.video_playing = Some(true);
+        f_vid.log_label = None;
+        for t in [1.0, 2.0] {
+            let mut out = Output::default();
+            let mut full = ctx_vid.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), ..Default::default() },
+                |ui| {
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        let _ = viewer_area(ui, ui.max_rect(), &mut st_vid, &f_vid, &mut out);
+                    });
+                },
+            );
+            full.textures_delta.clear();
+        }
+        f_vid.log_label = Some("V-Log");
+        let mut out_vid = Output::default();
+        let mut full_vid = ctx_vid.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(2.1), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st_vid, &f_vid, &mut out_vid);
+                });
+            },
+        );
+        full_vid.textures_delta.clear();
+        let vid_texts = collect_texts(&full_vid.shapes);
+        assert!(
+            vid_texts.iter().any(|(t, p)| t == "LOG" && p.y < 40.0)
+                && vid_texts.iter().any(|(t, p)| t == "709" && p.y < 40.0),
+            "Focus Mode top pill must wake with LOG|709 switcher when LOG changes, got {vid_texts:?}"
+        );
+        assert!(
+            crate::status_strip::has_active_animation(&ctx_vid, vid_pane_id),
+            "LOG -> 709 change must trigger switcher celebration animation"
+        );
+
+        // 4. Unpaired still (no JPG/RAW pair) still shows its current format badge in the status strip.
+        let ctx_unpaired = egui::Context::default();
+        let mut st_unpaired = WindowUi { sidebar: false, inspector: true, ..WindowUi::default() };
+        st_unpaired.extra.reduce_motion = true;
+        let mut jpg_item = sample_item(55, "IMG_5555.jpeg");
+        jpg_item.kind = MediaKind::Image;
+        let jpg_items = vec![jpg_item];
+        let mut f_unpaired = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &jpg_items, &thumbs);
+        f_unpaired.video_playing = None;
+        let mut full_unpaired = ctx_unpaired.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.1), ..Default::default() },
+            |ui| {
+                let _ = crate::chrome::show(ui, &mut st_unpaired, f_unpaired);
+            },
+        );
+        full_unpaired.textures_delta.clear();
+        let unpaired_texts = collect_texts(&full_unpaired.shapes);
+        assert!(
+            unpaired_texts.iter().any(|(t, p)| t == "JPG" && p.x > 950.0 && p.y < 34.0),
+            "unpaired JPEG still should show JPG format badge in right sidebar header, got {unpaired_texts:?}"
+        );
+        assert!(
+            !unpaired_texts.iter().any(|(t, p)| t == "RAW" && p.y < 34.0),
+            "unpaired JPEG still must not show RAW switcher option, got {unpaired_texts:?}"
+        );
+    }
+
+    #[test]
+    fn space_drag_and_middle_drag_pan_when_zoomed_in_even_during_mask_and_layer_editing() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let sidebar_data = SidebarData::default();
+        let scope = SidebarScope::default();
+        let filter = GridFilter::default();
+        let tabs = vec![TabHeader { id: 1, title: "Viewer".into(), kind: TabKind::Viewer, active: true, filtered: false }];
+        let items = vec![sample_item(1, "IMG_0001.jpg"), sample_item(2, "IMG_0002.jpg")];
+        let thumbs = HashMap::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // 1) Zoomed in with MaskBrush active: Space + left-click drag pans without painting or advancing photo!
+        let ctx = egui::Context::default();
+        let mut st = WindowUi {
+            sidebar: false,
+            inspector: false,
+            overlay_tool: OverlayTool::MaskBrush,
+            active_layer_idx: Some(0),
+            ..WindowUi::default()
+        };
+        st.extra.viewer_image_rect = Some(Rect::from_min_size(Pos2::new(-300.0, -200.0), Vec2::new(2000.0, 1400.0)));
+        let mut f = test_frame(&tr, &palette, &sidebar_data, &scope, &filter, &tabs, &items, &thumbs);
+        f.video_playing = None;
+        f.viewer_zoom_pct = Some(200);
+        f.viewer_visible_rect = [0.2, 0.2, 0.5, 0.5];
+
+        // Warm-up layout pass.
+        let mut w = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(0.1), ..Default::default() }, |ui| {
+            let mut o = Output::default();
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut o);
+            });
+        });
+        w.textures_delta.clear();
+
+        // Press Space + Primary at (640, 400) and drag to (700, 435).
+        let mut raw_press = egui::RawInput { screen_rect: Some(screen), time: Some(0.2), ..Default::default() };
+        raw_press.events.push(egui::Event::Key {
+            key: Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        raw_press.events.push(egui::Event::PointerMoved(Pos2::new(640.0, 400.0)));
+        raw_press.events.push(egui::Event::PointerButton {
+            pos: Pos2::new(640.0, 400.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out_press = Output::default();
+        let mut fp = ctx.run_ui(raw_press, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut out_press);
+            });
+        });
+        fp.textures_delta.clear();
+        assert!(
+            !out_press.actions.iter().any(|a| matches!(a, Action::BrushDab { .. } | Action::Command(catalog::SELECT_NEXT, _))),
+            "Space + Primary press in MaskBrush must not paint or step photo, got {:?}",
+            out_press.actions
+        );
+
+        let mut raw_move = egui::RawInput { screen_rect: Some(screen), time: Some(0.25), ..Default::default() };
+        raw_move.events.push(egui::Event::PointerMoved(Pos2::new(700.0, 435.0)));
+        let mut out_move = Output::default();
+        let mut fm = ctx.run_ui(raw_move, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut out_move);
+            });
+        });
+        fm.textures_delta.clear();
+        assert!(
+            out_move.actions.contains(&Action::ViewerPan { delta: [60.0, 35.0] }),
+            "Space + Primary drag in MaskBrush must emit ViewerPan, got {:?}",
+            out_move.actions
+        );
+        assert!(
+            !out_move.actions.iter().any(|a| matches!(a, Action::BrushDab { .. })),
+            "Space + Primary drag in MaskBrush must not paint brush dabs, got {:?}",
+            out_move.actions
+        );
+
+        // Release Space while STILL holding Primary and moving -> must keep panning without painting!
+        let mut raw_cont = egui::RawInput { screen_rect: Some(screen), time: Some(0.30), ..Default::default() };
+        raw_cont.events.push(egui::Event::Key {
+            key: Key::Space,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        raw_cont.events.push(egui::Event::PointerMoved(Pos2::new(720.0, 445.0)));
+        let mut out_cont = Output::default();
+        let mut fc = ctx.run_ui(raw_cont, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut out_cont);
+            });
+        });
+        fc.textures_delta.clear();
+        assert!(
+            out_cont.actions.contains(&Action::ViewerPan { delta: [20.0, 10.0] }),
+            "releasing Space mid-drag must continue panning until Primary release, got {:?}",
+            out_cont.actions
+        );
+        assert!(
+            !out_cont.actions.iter().any(|a| matches!(a, Action::BrushDab { .. })),
+            "releasing Space mid-drag must not paint brush dabs, got {:?}",
+            out_cont.actions
+        );
+
+        // Release Primary.
+        let mut raw_rel = egui::RawInput { screen_rect: Some(screen), time: Some(0.35), ..Default::default() };
+        raw_rel.events.push(egui::Event::PointerButton {
+            pos: Pos2::new(720.0, 445.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut fr = ctx.run_ui(raw_rel, |ui| {
+            let mut o = Output::default();
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut o);
+            });
+        });
+        fr.textures_delta.clear();
+
+        // 2) Middle-click drag in Crop and MaskLinear (WITHOUT Space) pans without editing!
+        for tool in [OverlayTool::Crop, OverlayTool::MaskLinear, OverlayTool::MaskBrush] {
+            st.overlay_tool = tool;
+            let mut raw_mp = egui::RawInput { screen_rect: Some(screen), time: Some(0.5), ..Default::default() };
+            raw_mp.events.push(egui::Event::PointerMoved(Pos2::new(600.0, 400.0)));
+            raw_mp.events.push(egui::Event::PointerButton {
+                pos: Pos2::new(600.0, 400.0),
+                button: egui::PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            });
+            let mut out_mp = Output::default();
+            let mut fmp = ctx.run_ui(raw_mp, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut out_mp);
+                });
+            });
+            fmp.textures_delta.clear();
+
+            let mut raw_mm = egui::RawInput { screen_rect: Some(screen), time: Some(0.55), ..Default::default() };
+            raw_mm.events.push(egui::Event::PointerMoved(Pos2::new(645.0, 380.0)));
+            let mut out_mm = Output::default();
+            let mut fmm = ctx.run_ui(raw_mm, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut out_mm);
+                });
+            });
+            fmm.textures_delta.clear();
+            assert!(
+                out_mm.actions.contains(&Action::ViewerPan { delta: [45.0, -20.0] }),
+                "Middle-click drag in {tool:?} must emit ViewerPan, got {:?}",
+                out_mm.actions
+            );
+            assert!(
+                !out_mm.actions.iter().any(|a| matches!(
+                    a,
+                    Action::BrushDab { .. } | Action::DevelopPreview { .. } | Action::DevelopCommit(_)
+                )),
+                "Middle-click drag in {tool:?} must not edit tool/mask, got {:?}",
+                out_mm.actions
+            );
+
+            let mut raw_mr = egui::RawInput { screen_rect: Some(screen), time: Some(0.60), ..Default::default() };
+            raw_mr.events.push(egui::Event::PointerButton {
+                pos: Pos2::new(645.0, 380.0),
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            });
+            let mut fmr = ctx.run_ui(raw_mr, |ui| {
+                let mut o = Output::default();
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut o);
+                });
+            });
+            fmr.textures_delta.clear();
+        }
+
+        // 3) Zoomed in with OverlayTool::None: pressing Space must NOT advance to next photo;
+        //    Cmd+- zooms out and Cmd+0 resets to Fit.
+        st.overlay_tool = OverlayTool::None;
+        let mut raw_sp = egui::RawInput { screen_rect: Some(screen), time: Some(0.70), ..Default::default() };
+        raw_sp.events.push(egui::Event::Key {
+            key: Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        raw_sp.events.push(egui::Event::Key {
+            key: Key::Minus,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers { command: true, ..Default::default() },
+        });
+        let mut out_sp = Output::default();
+        let mut fsp = ctx.run_ui(raw_sp, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_area(ui, ui.max_rect(), &mut st, &f, &mut out_sp);
+            });
+        });
+        fsp.textures_delta.clear();
+        assert!(
+            !out_sp.actions.contains(&Action::Command(catalog::SELECT_NEXT, Vec::new())),
+            "Space while zoomed in must not advance to next photo, got {:?}",
+            out_sp.actions
+        );
+        assert!(
+            out_sp.actions.iter().any(|a| matches!(a, Action::ViewerZoom { factor, .. } if *factor < 1.0)),
+            "Cmd+- must emit zoom-out ViewerZoom action, got {:?}",
+            out_sp.actions
+        );
     }
 }

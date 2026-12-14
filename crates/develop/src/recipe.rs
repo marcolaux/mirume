@@ -45,7 +45,7 @@ pub use layers::{
     NormalizedPoint, RadialFalloff, RadialGradient, Retouch, RetouchMode, Smoothing, SwiftMask,
 };
 pub use lut::{LookMatch, LookMatchProvenance, Lut, LutDomain, LutEntry};
-pub use monochrome::{AdaptiveTone, Monochrome, MonochromeStyle, TonalityProtection, Toning, ToningPreset};
+pub use monochrome::{AdaptiveTone, BwFilmStock, Monochrome, MonochromeStyle, TonalityProtection, Toning, ToningPreset};
 pub use tools::Tool;
 
 /// Mints an uppercase hyphenated UUID matching Swift's `UUID().uuidString`.

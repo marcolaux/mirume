@@ -725,6 +725,8 @@ pub struct WorkspaceTab {
     pub split: bool,
     pub selected_key: Option<i64>,
     #[serde(default)]
+    pub selected_keys: Vec<i64>,
+    #[serde(default)]
     pub scroll_anchor: Option<SerializedPlaceAnchor>,
     #[serde(default)]
     pub scope_anchors: HashMap<String, SerializedPlaceAnchor>,
@@ -750,6 +752,7 @@ impl WorkspaceTab {
             viewing: false,
             split: false,
             selected_key: None,
+            selected_keys: Vec::new(),
             scroll_anchor: None,
             scope_anchors: HashMap::new(),
             custom_title: None,
@@ -785,10 +788,27 @@ impl WorkspaceTab {
 
     #[allow(dead_code)]
     pub fn title(&self, sidebar: &SidebarData, tr: &Tr) -> String {
-        self.title_with_immich(sidebar, &[], tr)
+        self.title_with_items(sidebar, &[], &[], tr)
     }
 
+    #[allow(dead_code)]
     pub fn title_with_immich(&self, sidebar: &SidebarData, immich_albums: &[ImmichAlbumUi], tr: &Tr) -> String {
+        self.title_with_items(sidebar, immich_albums, &[], tr)
+    }
+
+    pub fn title_with_items(
+        &self,
+        sidebar: &SidebarData,
+        immich_albums: &[ImmichAlbumUi],
+        items: &[SessionItem],
+        tr: &Tr,
+    ) -> String {
+        if self.viewing
+            && let Some(key) = self.selected_key
+            && let Some(name) = item_filename_by_key(items, key)
+        {
+            return name;
+        }
         if let Some(custom) = self.custom_title.as_deref().filter(|s| !s.is_empty())
             && (self.viewing || self.custom_title_scope.as_ref() == Some(&self.scope))
         {
@@ -835,9 +855,10 @@ impl WorkspaceTab {
 
     #[allow(dead_code)]
     pub fn header(&self, active: bool, sidebar: &SidebarData, tr: &Tr) -> TabHeader {
-        self.header_with_immich(active, sidebar, &[], tr)
+        self.header_with_items(active, sidebar, &[], &[], tr)
     }
 
+    #[allow(dead_code)]
     pub fn header_with_immich(
         &self,
         active: bool,
@@ -845,14 +866,34 @@ impl WorkspaceTab {
         immich_albums: &[ImmichAlbumUi],
         tr: &Tr,
     ) -> TabHeader {
+        self.header_with_items(active, sidebar, immich_albums, &[], tr)
+    }
+
+    pub fn header_with_items(
+        &self,
+        active: bool,
+        sidebar: &SidebarData,
+        immich_albums: &[ImmichAlbumUi],
+        items: &[SessionItem],
+        tr: &Tr,
+    ) -> TabHeader {
         TabHeader {
             id: self.id,
-            title: self.title_with_immich(sidebar, immich_albums, tr),
+            title: self.title_with_items(sidebar, immich_albums, items, tr),
             kind: self.kind(),
             active,
             filtered: self.filter.has_active_filters(),
         }
     }
+}
+
+fn item_filename_by_key(items: &[SessionItem], key: i64) -> Option<String> {
+    items
+        .iter()
+        .find(|it| it.key == key)
+        .and_then(|it| it.path.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// Filters and sorts `snap.items` for the given `scope` and `filter`, returning
@@ -915,10 +956,33 @@ pub fn filter_and_sort_items_multi(
     };
     let include_missing = scopes.iter().any(|s| matches!(s, SidebarScope::MissingFiles));
 
+    // Multi-scope algebra (Swift `LibraryScopeFilter` parity):
+    // Union within the same category (e.g. Folder A OR Folder B, Camera A OR Camera B)
+    // and intersect across distinct categories (e.g. (Folder A OR Folder B) AND Camera Sony).
+    let scope_category = |s: &SidebarScope| -> u8 {
+        match s {
+            SidebarScope::AllMedia | SidebarScope::Root(_) | SidebarScope::Folder { .. } | SidebarScope::CameraCard(_) => 0,
+            SidebarScope::Album(_) | SidebarScope::SmartAlbum(_) => 1,
+            SidebarScope::Camera(_) | SidebarScope::UnknownCamera => 2,
+            SidebarScope::Bin | SidebarScope::MissingFiles => 3,
+            SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) | SidebarScope::ImmichBin => 4,
+        }
+    };
+    let mut scope_groups: [Vec<&SidebarScope>; 5] = Default::default();
+    for s in &scopes {
+        scope_groups[scope_category(s) as usize].push(*s);
+    }
+    let matches_all_scope_categories = |it: &SessionItem| -> bool {
+        scope_groups
+            .iter()
+            .filter(|g| !g.is_empty())
+            .all(|group| group.iter().any(|s| item_matches_scope(snap, it, s)))
+    };
+
     let source_iter = snap
         .items
         .iter()
-        .filter(|it| scopes.iter().any(|s| item_matches_scope(snap, it, s)))
+        .filter(|it| matches_all_scope_categories(it))
         .chain(if include_missing { snap.missing_items.iter() } else { [].iter() });
 
     let mut seen_keys = HashSet::new();
@@ -1038,12 +1102,20 @@ pub fn filter_and_sort_items_multi(
             SortOrder::OldestFirst
         }
         SortMode::Rating => {
+            // Sort by the master item's rating so virtual copy rails always remain contiguous!
+            let master_ratings: HashMap<i64, u8> = out
+                .iter()
+                .filter_map(|it| {
+                    let (mk, _, copy_num) = snap.resolve_item_target(it.key);
+                    (copy_num == 0).then_some((mk, it.rating.unwrap_or(0)))
+                })
+                .collect();
             out.sort_by(|a, b| {
                 let (ma, ca) = item_sort_meta(a);
                 let (mb, cb) = item_sort_meta(b);
-                b.rating
-                    .unwrap_or(0)
-                    .cmp(&a.rating.unwrap_or(0))
+                let ra = master_ratings.get(&ma).copied().unwrap_or_else(|| a.rating.unwrap_or(0));
+                let rb = master_ratings.get(&mb).copied().unwrap_or_else(|| b.rating.unwrap_or(0));
+                rb.cmp(&ra)
                     .then_with(|| {
                         b.modified_secs
                             .unwrap_or(f64::NEG_INFINITY)
@@ -1670,10 +1742,21 @@ impl PaneNode {
 
     #[allow(dead_code)]
     fn to_ui(&self, sidebar: &SidebarData, tr: &Tr) -> WorkspaceNodeUi {
-        self.to_ui_with_immich(sidebar, &[], tr)
+        self.to_ui_with_items(sidebar, &[], &[], tr)
     }
 
+    #[allow(dead_code)]
     fn to_ui_with_immich(&self, sidebar: &SidebarData, immich_albums: &[ImmichAlbumUi], tr: &Tr) -> WorkspaceNodeUi {
+        self.to_ui_with_items(sidebar, immich_albums, &[], tr)
+    }
+
+    fn to_ui_with_items(
+        &self,
+        sidebar: &SidebarData,
+        immich_albums: &[ImmichAlbumUi],
+        items: &[SessionItem],
+        tr: &Tr,
+    ) -> WorkspaceNodeUi {
         match self {
             Self::Leaf { pane_id, tabs, active_tab_id, linked_peer } => WorkspaceNodeUi::Leaf {
                 pane_id: *pane_id,
@@ -1681,7 +1764,7 @@ impl PaneNode {
                     .iter()
                     .map(|t| WorkspaceLeafTab {
                         id: t.id,
-                        title: t.title_with_immich(sidebar, immich_albums, tr),
+                        title: t.title_with_items(sidebar, immich_albums, items, tr),
                         kind: t.pane_kind(),
                         scope: t.scope.clone(),
                         filtered: t.filter.has_active_filters(),
@@ -1694,8 +1777,8 @@ impl PaneNode {
                 split_id: *split_id,
                 axis: *axis,
                 ratio: *ratio,
-                first: Box::new(first.to_ui_with_immich(sidebar, immich_albums, tr)),
-                second: Box::new(second.to_ui_with_immich(sidebar, immich_albums, tr)),
+                first: Box::new(first.to_ui_with_items(sidebar, immich_albums, items, tr)),
+                second: Box::new(second.to_ui_with_items(sidebar, immich_albums, items, tr)),
             },
         }
     }
@@ -2142,6 +2225,69 @@ impl WorkspaceManager {
         }
     }
 
+    /// Returns mutable reference to the active tab of `pane_id`.
+    pub fn pane_active_tab_mut(&mut self, pane_id: u64) -> Option<&mut WorkspaceTab> {
+        if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(pane_id) {
+            let aid = *active_tab_id;
+            if let Some(pos) = tabs.iter().position(|t| t.id == aid) {
+                tabs.get_mut(pos)
+            } else {
+                tabs.first_mut()
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff `pane_id` is linked to a peer leaf whose active tab is in Viewer mode.
+    pub fn pane_has_linked_viewer(&self, pane_id: u64) -> bool {
+        let Some((_, Some(peer_id))) = self.pane_active_tab(pane_id) else {
+            return false;
+        };
+        self.pane_active_tab(peer_id)
+            .is_some_and(|(tab, _)| tab.pane_kind() == PaneContentKind::Viewer)
+    }
+
+    /// Returns `Some(grid_pane_id)` iff `viewer_pane_id` is a Viewer pane linked to a Grid peer.
+    pub fn linked_grid_for_viewer(&self, viewer_pane_id: u64) -> Option<u64> {
+        let (tab, peer_opt) = self.pane_active_tab(viewer_pane_id)?;
+        if tab.pane_kind() != PaneContentKind::Viewer {
+            return None;
+        }
+        let peer_id = peer_opt?;
+        let (peer_tab, _) = self.pane_active_tab(peer_id)?;
+        (peer_tab.pane_kind() == PaneContentKind::Grid).then_some(peer_id)
+    }
+
+    /// Returns `true` when any leaf pane in the workspace is a Viewer pane not linked to a Grid.
+    pub fn has_any_unlinked_viewer(&self) -> bool {
+        self.leaf_ids().into_iter().any(|pid| {
+            self.pane_active_tab(pid).is_some_and(|(tab, _)| {
+                tab.pane_kind() == PaneContentKind::Viewer && self.linked_grid_for_viewer(pid).is_none()
+            })
+        })
+    }
+
+    /// Returns all Viewer pane IDs currently linked to a Grid pane with `>= 2` selected keys.
+    #[allow(dead_code)]
+    pub fn active_linked_multi_selection_viewer_panes(&self) -> Vec<u64> {
+        self.leaf_ids()
+            .into_iter()
+            .filter(|&pid| {
+                let Some(grid_pid) = self.linked_grid_for_viewer(pid) else {
+                    return false;
+                };
+                let viewer_multi = self
+                    .pane_active_tab(pid)
+                    .is_some_and(|(t, _)| t.selected_keys.len() >= 2);
+                let grid_multi = self
+                    .pane_active_tab(grid_pid)
+                    .is_some_and(|(t, _)| t.selected_keys.len() >= 2);
+                viewer_multi || grid_multi
+            })
+            .collect()
+    }
+
     pub fn leaf_ids(&self) -> Vec<u64> {
         let mut out = Vec::new();
         self.root.leaf_ids(&mut out);
@@ -2218,17 +2364,28 @@ impl WorkspaceManager {
 
     #[allow(dead_code)]
     pub fn to_tree_ui(&self, sidebar: &SidebarData, tr: &Tr) -> WorkspaceTreeUi {
-        self.to_tree_ui_with_immich(sidebar, &[], tr)
+        self.to_tree_ui_with_items(sidebar, &[], &[], tr)
     }
 
+    #[allow(dead_code)]
     pub fn to_tree_ui_with_immich(
         &self,
         sidebar: &SidebarData,
         immich_albums: &[ImmichAlbumUi],
         tr: &Tr,
     ) -> WorkspaceTreeUi {
+        self.to_tree_ui_with_items(sidebar, immich_albums, &[], tr)
+    }
+
+    pub fn to_tree_ui_with_items(
+        &self,
+        sidebar: &SidebarData,
+        immich_albums: &[ImmichAlbumUi],
+        items: &[SessionItem],
+        tr: &Tr,
+    ) -> WorkspaceTreeUi {
         WorkspaceTreeUi {
-            root: self.root.to_ui_with_immich(sidebar, immich_albums, tr),
+            root: self.root.to_ui_with_items(sidebar, immich_albums, items, tr),
             focused_pane_id: self.focused_pane_id,
             closed_tabs_count: self.closed_tabs.len(),
         }
@@ -2236,19 +2393,30 @@ impl WorkspaceManager {
 
     #[allow(dead_code)]
     pub fn tab_headers_for_focused_pane(&self, sidebar: &SidebarData, tr: &Tr) -> Vec<TabHeader> {
-        self.tab_headers_for_focused_pane_with_immich(sidebar, &[], tr)
+        self.tab_headers_for_focused_pane_with_items(sidebar, &[], &[], tr)
     }
 
+    #[allow(dead_code)]
     pub fn tab_headers_for_focused_pane_with_immich(
         &self,
         sidebar: &SidebarData,
         immich_albums: &[ImmichAlbumUi],
         tr: &Tr,
     ) -> Vec<TabHeader> {
+        self.tab_headers_for_focused_pane_with_items(sidebar, immich_albums, &[], tr)
+    }
+
+    pub fn tab_headers_for_focused_pane_with_items(
+        &self,
+        sidebar: &SidebarData,
+        immich_albums: &[ImmichAlbumUi],
+        items: &[SessionItem],
+        tr: &Tr,
+    ) -> Vec<TabHeader> {
         let active_id = self.focused_pane_active_tab_id();
         self.focused_pane_tabs()
             .iter()
-            .map(|t| t.header_with_immich(t.id == active_id, sidebar, immich_albums, tr))
+            .map(|t| t.header_with_items(t.id == active_id, sidebar, immich_albums, items, tr))
             .collect()
     }
 
@@ -2529,10 +2697,21 @@ impl WorkspaceManager {
             linked_peer,
         };
         if self.root.split_leaf(pane_id, split_id, axis, new_leaf) {
-            if link_to_source
-                && let Some(PaneNode::Leaf { linked_peer: src_link, .. }) = self.root.find_leaf_mut(pane_id)
-            {
-                *src_link = Some(new_pane_id);
+            if link_to_source {
+                let prev_src_peer = match self.root.find_leaf(pane_id) {
+                    Some(PaneNode::Leaf { linked_peer, .. }) => *linked_peer,
+                    _ => None,
+                };
+                if let Some(old_peer) = prev_src_peer
+                    && old_peer != new_pane_id
+                    && let Some(PaneNode::Leaf { linked_peer, .. }) = self.root.find_leaf_mut(old_peer)
+                    && *linked_peer == Some(pane_id)
+                {
+                    *linked_peer = None;
+                }
+                if let Some(PaneNode::Leaf { linked_peer: src_link, .. }) = self.root.find_leaf_mut(pane_id) {
+                    *src_link = Some(new_pane_id);
+                }
             }
             self.focused_pane_id = new_pane_id;
             Some(new_pane_id)
@@ -2626,7 +2805,14 @@ impl WorkspaceManager {
     }
 
     pub fn focus_pane_in_direction(&mut self, dir: FocusDirection) -> bool {
-        if let Some(target) = self.root.focus_neighbor(self.focused_pane_id, dir) {
+        let tree_ui = self.to_tree_ui(
+            &mirume_ui::state::SidebarData::default(),
+            &mirume_ui::i18n::Tr::new(mirume_ui::i18n::Language::English),
+        );
+        let unit_bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 1000.0));
+        if let Some(target) = mirume_ui::workspace_ui::adjacent_leaf(&tree_ui.root, self.focused_pane_id, dir, unit_bounds)
+            .or_else(|| self.root.focus_neighbor(self.focused_pane_id, dir))
+        {
             self.focused_pane_id = target;
             true
         } else {
@@ -2648,6 +2834,9 @@ impl WorkspaceManager {
 
     /// Toggles Linked Grid↔Viewer (`⌥⌘L`) on `pane_id`: links it to another pane if unlinked,
     /// or clears the link symmetrically if already linked.
+    ///
+    /// In 3+ pane workspaces, prefers an opposite-kind peer (`Viewer` ↔ `Grid`, unlinked first)
+    /// before falling back to any other leaf, and clears any stale 3rd-pane link on the chosen peer.
     pub fn toggle_link_pane(&mut self, pane_id: u64) -> bool {
         let existing_peer = match self.root.find_leaf(pane_id) {
             Some(PaneNode::Leaf { linked_peer, .. }) => *linked_peer,
@@ -2664,10 +2853,37 @@ impl WorkspaceManager {
             }
             return true;
         }
-        let other = self.leaf_ids().into_iter().find(|&id| id != pane_id);
-        let Some(peer_id) = other else {
+        let my_kind = self.pane_active_tab(pane_id).map(|(t, _)| t.pane_kind());
+        let candidates: Vec<(u64, Option<PaneContentKind>, Option<u64>)> = self
+            .leaf_ids()
+            .into_iter()
+            .filter(|&id| id != pane_id)
+            .map(|id| {
+                let info = self.pane_active_tab(id);
+                (id, info.map(|(t, _)| t.pane_kind()), info.and_then(|(_, lp)| lp))
+            })
+            .collect();
+        let peer_id = candidates
+            .iter()
+            .find(|(_, k, lp)| my_kind.is_some() && *k != my_kind && lp.is_none())
+            .or_else(|| candidates.iter().find(|(_, k, _)| my_kind.is_some() && *k != my_kind))
+            .or_else(|| candidates.iter().find(|(_, _, lp)| lp.is_none()))
+            .or_else(|| candidates.first())
+            .map(|(id, _, _)| *id);
+        let Some(peer_id) = peer_id else {
             return false;
         };
+        let old_peer = match self.root.find_leaf(peer_id) {
+            Some(PaneNode::Leaf { linked_peer, .. }) => *linked_peer,
+            _ => None,
+        };
+        if let Some(stale) = old_peer
+            && stale != pane_id
+            && let Some(PaneNode::Leaf { linked_peer, .. }) = self.root.find_leaf_mut(stale)
+            && *linked_peer == Some(peer_id)
+        {
+            *linked_peer = None;
+        }
         if let Some(PaneNode::Leaf { linked_peer, .. }) = self.root.find_leaf_mut(pane_id) {
             *linked_peer = Some(peer_id);
         }
@@ -2677,17 +2893,24 @@ impl WorkspaceManager {
         true
     }
 
-    /// Propagates the active selection `file_key` from the focused pane to its linked peer (if any).
-    pub fn sync_linked_selection(&mut self, file_key: Option<i64>) -> bool {
+    /// Propagates the active selection (`primary_key` and full `selected_keys`) from the focused
+    /// pane to its linked peer (if any).
+    pub fn sync_linked_selection(&mut self, primary_key: Option<i64>, selected_keys: &[i64]) -> bool {
         let peer = match self.root.find_leaf(self.focused_pane_id) {
             Some(PaneNode::Leaf { linked_peer, .. }) => *linked_peer,
             _ => None,
         };
         let Some(peer_id) = peer else { return false };
+        let keys: Vec<i64> = if !selected_keys.is_empty() {
+            selected_keys.to_vec()
+        } else {
+            primary_key.into_iter().collect()
+        };
         if let Some(PaneNode::Leaf { tabs, active_tab_id, .. }) = self.root.find_leaf_mut(peer_id)
             && let Some(tab) = tabs.iter_mut().find(|t| t.id == *active_tab_id)
         {
-            tab.selected_key = file_key;
+            tab.selected_key = primary_key;
+            tab.selected_keys = keys;
             return true;
         }
         false
@@ -2852,6 +3075,7 @@ impl WorkspaceManager {
                 && active.viewing
             {
                 active.selected_key = selected_key;
+                active.selected_keys = selected_key.into_iter().collect();
                 active.scope = scope;
                 if !title.is_empty() {
                     active.custom_title = Some(title);
@@ -2864,6 +3088,7 @@ impl WorkspaceManager {
         let mut tab = WorkspaceTab::new(0, scope);
         tab.viewing = true;
         tab.selected_key = selected_key;
+        tab.selected_keys = selected_key.into_iter().collect();
         if !title.is_empty() {
             tab.custom_title = Some(title);
         }
@@ -2994,14 +3219,21 @@ mod tests {
         assert!(ws.focus_pane_in_direction(FocusDirection::Left));
         assert_eq!(ws.focused_pane_id, 1);
 
-        // Linked selection syncs to pane 2
-        assert!(ws.sync_linked_selection(Some(42)));
+        // Linked selection syncs to pane 2 (both primary and multi-selection keys)
+        assert!(ws.pane_has_linked_viewer(1));
+        assert_eq!(ws.linked_grid_for_viewer(p2), Some(1));
+        assert!(ws.sync_linked_selection(Some(42), &[42, 43, 44]));
         assert!(ws.focus_pane(p2));
         assert_eq!(ws.active_tab().selected_key, Some(42));
+        assert_eq!(ws.active_tab().selected_keys, vec![42, 43, 44]);
+        assert_eq!(ws.active_linked_multi_selection_viewer_panes(), vec![p2]);
 
         // Toggle unlink (`⌥⌘L`)
         assert!(ws.toggle_link_pane(p2));
-        assert!(!ws.sync_linked_selection(Some(99)));
+        assert!(!ws.pane_has_linked_viewer(1));
+        assert_eq!(ws.linked_grid_for_viewer(p2), None);
+        assert!(ws.has_any_unlinked_viewer());
+        assert!(!ws.sync_linked_selection(Some(99), &[99]));
 
         // Open 12 tabs and close them -> 10-deep closed_tabs stack (`⇧⌘T`)
         for _ in 0..12 {
@@ -3503,5 +3735,117 @@ mod tests {
         let legacy_ws = WorkspaceManager::from_persisted(&legacy);
         assert_eq!(legacy_ws.active_tab().scroll_anchor, None);
         assert!(legacy_ws.active_tab().scope_anchors.is_empty());
+        assert!(legacy_ws.active_tab().selected_keys.is_empty());
+    }
+
+    #[test]
+    fn toggle_link_prefers_opposite_pane_kind_and_clears_stale_third_link() {
+        // Pane 1: Grid, Pane 2: Grid (linked to Pane 3: Viewer? No — set up Grid1, Grid2, Viewer3).
+        let mut ws = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        let p2 = ws.split_focused_pane(WorkspaceSplitAxis::Horizontal, false, false);
+        assert!(!ws.pane_has_linked_viewer(1));
+        assert!(!ws.pane_has_linked_viewer(p2));
+
+        // Add Pane 3 as Viewer (unlinked).
+        let p3 = ws.split_focused_pane(WorkspaceSplitAxis::Vertical, true, false);
+        assert_eq!(ws.pane_count(), 3);
+
+        // Linking Grid pane 1 must prefer opposite-kind Viewer pane 3 (not Grid pane 2).
+        assert!(ws.toggle_link_pane(1));
+        assert_eq!(ws.pane_active_tab(1).unwrap().1, Some(p3));
+        assert_eq!(ws.pane_active_tab(p3).unwrap().1, Some(1));
+        assert_eq!(ws.pane_active_tab(p2).unwrap().1, None);
+        assert!(ws.pane_has_linked_viewer(1));
+        assert_eq!(ws.linked_grid_for_viewer(p3), Some(1));
+
+        // Now link Grid pane 2: it prefers Viewer pane 3 (opposite kind), and must clear
+        // Grid pane 1's stale link so no one-way link remains!
+        assert!(ws.toggle_link_pane(p2));
+        assert_eq!(ws.pane_active_tab(p2).unwrap().1, Some(p3));
+        assert_eq!(ws.pane_active_tab(p3).unwrap().1, Some(p2));
+        assert_eq!(ws.pane_active_tab(1).unwrap().1, None);
+        assert!(!ws.pane_has_linked_viewer(1));
+        assert!(ws.pane_has_linked_viewer(p2));
+    }
+
+    #[test]
+    fn viewer_tab_title_resolves_filename_dynamically_and_reverts_to_scope_in_grid() {
+        let sidebar = SidebarData::default();
+        let tr = Tr::new(mirume_ui::i18n::Language::English);
+        let items = vec![
+            make_item(10, 1, "2026/Kyoto/DSCF0001.RAF", Some(5), false),
+            make_item(11, 1, "2026/Kyoto/DSCF0002.RAF", Some(4), false),
+        ];
+
+        let mut tab = WorkspaceTab::new(
+            1,
+            SidebarScope::Folder { root_key: 1, rel_prefix: "2026/Kyoto".into() },
+        );
+        // Grid mode: title is the folder name.
+        assert_eq!(tab.title_with_items(&sidebar, &[], &items, &tr), "Kyoto");
+
+        // Enter Viewer on item 10: title becomes `DSCF0001.RAF`.
+        tab.viewing = true;
+        tab.selected_key = Some(10);
+        assert_eq!(tab.title_with_items(&sidebar, &[], &items, &tr), "DSCF0001.RAF");
+
+        // Step to item 11 while still in Viewer: title updates live to `DSCF0002.RAF`.
+        tab.selected_key = Some(11);
+        assert_eq!(tab.title_with_items(&sidebar, &[], &items, &tr), "DSCF0002.RAF");
+
+        // Return to Grid (`viewing = false`): title cleanly reverts to folder name `Kyoto`.
+        tab.viewing = false;
+        assert_eq!(tab.title_with_items(&sidebar, &[], &items, &tr), "Kyoto");
+    }
+
+    #[test]
+    fn switching_between_grid_tab_and_viewer_tab_preserves_independent_view_and_selection() {
+        let sidebar = SidebarData::default();
+        let tr = Tr::new(mirume_ui::i18n::Language::English);
+        let items = vec![
+            make_item(101, 1, "FolderA/A1.JPG", None, false),
+            make_item(201, 1, "FolderB/B1.RAF", None, false),
+        ];
+
+        let scope_a = SidebarScope::Folder { root_key: 1, rel_prefix: "FolderA".into() };
+        let scope_b = SidebarScope::Folder { root_key: 1, rel_prefix: "FolderB".into() };
+
+        let mut tab1 = WorkspaceTab::new(1, scope_a.clone());
+        tab1.selected_key = Some(101);
+        tab1.selected_keys = vec![101];
+        tab1.viewing = false;
+
+        let mut ws = WorkspaceManager::new(tab1);
+        let tab2_id = ws.new_tab(scope_b.clone());
+        {
+            let tab2 = ws.active_tab_mut();
+            tab2.selected_key = Some(201);
+            tab2.selected_keys = vec![201];
+            tab2.viewing = true;
+        }
+
+        // Verify Tab 2 is Viewer on B1 with filename title, while Tab 1 remains Grid on A1.
+        let headers = ws.tab_headers_for_focused_pane_with_items(&sidebar, &[], &items, &tr);
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0].title, "FolderA");
+        assert_eq!(headers[0].kind, TabKind::Grid);
+        assert!(!headers[0].active);
+        assert_eq!(headers[1].title, "B1.RAF");
+        assert_eq!(headers[1].kind, TabKind::Viewer);
+        assert!(headers[1].active);
+
+        // Switch back to Tab 1 -> Tab 1 has FolderA, Grid, selected_key = 101.
+        assert!(ws.select_tab(1));
+        assert_eq!(ws.active_tab().scope, scope_a);
+        assert!(!ws.active_tab().viewing);
+        assert_eq!(ws.active_tab().selected_key, Some(101));
+        assert_eq!(ws.active_tab().selected_keys, vec![101]);
+
+        // Switch back to Tab 2 -> Tab 2 still has FolderB, Viewer, selected_key = 201!
+        assert!(ws.select_tab(tab2_id));
+        assert_eq!(ws.active_tab().scope, scope_b);
+        assert!(ws.active_tab().viewing);
+        assert_eq!(ws.active_tab().selected_key, Some(201));
+        assert_eq!(ws.active_tab().selected_keys, vec![201]);
     }
 }

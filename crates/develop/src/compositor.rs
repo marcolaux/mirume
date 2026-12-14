@@ -6,34 +6,63 @@ use mirume_gpu::wgpu;
 use sha2::{Digest, Sha256};
 
 use crate::masks::{
-    ExternalMaskProvider, MaskBounds, MaskGpuEvaluator, compute_mask_bounds, copy_tex_2d, decode_display_rgb,
-    decode_display_scalar, encode_display_rgb, encode_display_scalar, evaluate_mask_cpu, linear_rgb_to_oklab,
-    make_rgba32f_tex, oklab_to_linear_rgb, readback_rgba32f_texture, sstep, upload_rgba32f_texture,
+    ExternalMaskProvider, MaskBounds, MaskGpuEvaluator, compute_analytical_mask_bounds, compute_mask_bounds,
+    copy_tex_2d, decode_display_rgb, decode_display_scalar, encode_display_rgb, encode_display_scalar,
+    evaluate_mask_cpu, linear_rgb_to_oklab, make_rgba32f_tex, mask_depends_on_image, oklab_to_linear_rgb,
+    readback_rgba32f_texture, sstep, upload_rgba32f_texture,
 };
 use crate::params::{CURVE_LUT_LEN, bake_tone_lut, wb_multipliers};
-use crate::recipe::{ClarityMethod, ColorBalanceZone, ColorBand, MaskLayer};
+use crate::recipe::{ClarityMethod, ColorBalanceZone, ColorBand, MaskLayer, MaskShape, SwiftMask};
 use crate::retouch::{
     RetouchGpuProcessor, apply_retouch_cpu, apply_smoothing_cpu, gaussian_blur_rgba_proxy_cpu,
 };
 
 pub(crate) const COMPOSITOR_WGSL: &str = include_str!("shaders/compositor.wgsl");
 
+pub(crate) const BLIT_RGBA32F_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var dst_tex: texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(dst_tex);
+    if (id.x >= size.x || id.y >= size.y) {
+        return;
+    }
+    let px = textureLoad(src_tex, vec2<i32>(id.xy), 0);
+    textureStore(dst_tex, vec2<i32>(id.xy), px);
+}
+"#;
+
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
-/// Configuration for the on-GPU / CPU Red Mask Overlay (`M` shortcut).
+/// Display style for the on-GPU / CPU Mask Overlay (`M` shortcut).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MaskOverlayDisplay {
+    /// Translucent display-sRGB rubylith tint blended over the developed image (Red/Green).
+    #[default]
+    Tint,
+    /// Grayscale matte (`0` = black unmasked, `1` = white full mask), scaled by layer opacity.
+    BlackAndWhite,
+}
+
+/// Configuration for the on-GPU / CPU Mask Overlay (`M` shortcut).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MaskOverlayConfig {
-    /// Index into the effective layer list whose mask should be visualized.
+    /// Index into the raw layer list whose mask should be visualized.
     pub active_layer_index: Option<usize>,
-    /// Display-sRGB RGBA overlay colour (default translucent ruby red `[0.92, 0.12, 0.18, 0.58]`).
+    /// Display-sRGB RGBA overlay colour (default Swift rubylith red `[1.0, 0.15, 0.10, 0.55]`).
     pub color: [f32; 4],
+    /// Tint overlay vs grayscale B&W matte.
+    pub display: MaskOverlayDisplay,
 }
 
 impl Default for MaskOverlayConfig {
     fn default() -> Self {
         Self {
             active_layer_index: None,
-            color: [0.92, 0.12, 0.18, 0.58],
+            color: [1.0, 0.15, 0.10, 0.55],
+            display: MaskOverlayDisplay::Tint,
         }
     }
 }
@@ -44,6 +73,9 @@ pub struct CompositorStats {
     pub layers_total: usize,
     pub layers_executed: usize,
     pub below_active_cache_hit: bool,
+    pub mask_cache_hits: usize,
+    pub mask_evaluations: usize,
+    pub spatial_blur_cache_hits: usize,
     pub mask_bounds: Vec<Option<MaskBounds>>,
 }
 
@@ -642,16 +674,31 @@ fn eval_layer_pixel_cpu(
     ]
 }
 
-/// Applies the translucent Red Mask Overlay (`M`) on CPU in display-sRGB space.
+/// Applies the translucent Tint or Black & White Mask Overlay (`M`) on CPU in display-sRGB space.
 pub fn apply_mask_overlay_cpu(
     image: &[[f32; 4]],
     mask: &[f32],
     color: [f32; 4],
 ) -> Vec<[f32; 4]> {
+    apply_mask_overlay_cpu_with_display(image, mask, color, MaskOverlayDisplay::Tint)
+}
+
+/// Applies the Tint or Black & White Mask Overlay (`M`) on CPU in display-sRGB space.
+pub fn apply_mask_overlay_cpu_with_display(
+    image: &[[f32; 4]],
+    mask: &[f32],
+    color: [f32; 4],
+    display: MaskOverlayDisplay,
+) -> Vec<[f32; 4]> {
     image
         .iter()
         .zip(mask)
         .map(|(&px, &m)| {
+            if display == MaskOverlayDisplay::BlackAndWhite {
+                let v = (m.clamp(0.0, 1.0) * color[3]).clamp(0.0, 1.0);
+                let lin = decode_display_rgb([v, v, v]);
+                return [lin[0], lin[1], lin[2], px[3]];
+            }
             let a = (m.clamp(0.0, 1.0) * color[3]).clamp(0.0, 1.0);
             if a <= 1e-6 {
                 return px;
@@ -679,11 +726,19 @@ pub fn composite_layers_cpu(
     external: Option<&ExternalMaskProvider>,
     overlay: MaskOverlayConfig,
 ) -> (Vec<[f32; 4]>, CompositorStats) {
-    let effective: Vec<&MaskLayer> = layers.iter().filter(|l| l.is_effective()).collect();
+    let effective_pairs: Vec<(usize, &MaskLayer)> =
+        layers.iter().enumerate().filter(|(_, l)| l.is_effective()).collect();
+    let effective: Vec<&MaskLayer> = effective_pairs.iter().map(|&(_, l)| l).collect();
+    let mapped_overlay_eff = overlay
+        .active_layer_index
+        .and_then(|raw_ov| effective_pairs.iter().position(|&(orig_idx, _)| orig_idx == raw_ov));
     let mut stats = CompositorStats {
         layers_total: effective.len(),
         layers_executed: 0,
         below_active_cache_hit: false,
+        mask_cache_hits: 0,
+        mask_evaluations: 0,
+        spatial_blur_cache_hits: 0,
         mask_bounds: Vec::with_capacity(effective.len()),
     };
     let mut running = base_image.to_vec();
@@ -701,7 +756,8 @@ pub fn composite_layers_cpu(
             external,
             false,
         );
-        if overlay.active_layer_index == Some(idx) {
+        stats.mask_evaluations += 1;
+        if mapped_overlay_eff == Some(idx) {
             overlay_mask = Some(mask.clone());
         }
         let bounds = compute_mask_bounds(&mask, width, height);
@@ -747,8 +803,34 @@ pub fn composite_layers_cpu(
         stats.layers_executed += 1;
     }
 
+    if overlay_mask.is_none()
+        && mapped_overlay_eff.is_none()
+        && let Some(raw_ov) = overlay.active_layer_index
+        && let Some(raw_layer) = layers.get(raw_ov)
+        && !raw_layer.mask.components.is_empty()
+    {
+        overlay_mask = Some(evaluate_mask_cpu(
+            &raw_layer.mask,
+            width,
+            height,
+            Some(&running),
+            original_image.or(Some(base_image)),
+            external,
+            false,
+        ));
+    }
+
     if let Some(m) = overlay_mask {
-        running = apply_mask_overlay_cpu(&running, &m, overlay.color);
+        let layer_opacity = overlay
+            .active_layer_index
+            .and_then(|raw_ov| layers.get(raw_ov))
+            .map_or(1.0_f32, |l| (l.opacity / 100.0).clamp(0.0, 1.0) as f32);
+        let mut eff_color = overlay.color;
+        eff_color[3] = match overlay.display {
+            MaskOverlayDisplay::Tint => (eff_color[3] * layer_opacity).clamp(0.0, 1.0),
+            MaskOverlayDisplay::BlackAndWhite => layer_opacity,
+        };
+        running = apply_mask_overlay_cpu_with_display(&running, &m, eff_color, overlay.display);
     }
 
     (running, stats)
@@ -761,8 +843,76 @@ struct BelowCacheKey {
     width: u32,
     height: u32,
     source_tag: u64,
+    base_hash: [u8; 32],
+    external_masks_tag: u64,
     active_index: usize,
     below_digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MaskCacheKey {
+    width: u32,
+    height: u32,
+    mask_digest: [u8; 32],
+    external_masks_tag: u64,
+    image_dep_hash: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug)]
+struct MaskCacheSlot {
+    key: MaskCacheKey,
+    bounds: Option<MaskBounds>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpatialBlurCacheKey {
+    width: u32,
+    height: u32,
+    content_digest: [u8; 32],
+}
+
+struct SpatialBlurCache {
+    key: SpatialBlurCacheKey,
+    coarse: wgpu::Texture,
+    fine: wgpu::Texture,
+}
+
+struct CompositorWorkTextures {
+    w: u32,
+    h: u32,
+    running: wgpu::Texture,
+    next: wgpu::Texture,
+    base_f32: Option<wgpu::Texture>,
+}
+
+impl CompositorWorkTextures {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        Self {
+            w,
+            h,
+            running: make_rgba32f_tex(device, "compositor running", w, h),
+            next: make_rgba32f_tex(device, "compositor next", w, h),
+            base_f32: None,
+        }
+    }
+}
+
+fn mask_has_selective_gradient(mask: &SwiftMask) -> bool {
+    mask.components.iter().any(|c| match c.shape {
+        MaskShape::Linear(g) => g.is_selective(),
+        MaskShape::Radial(g) => g.is_selective(),
+        _ => false,
+    })
+}
+
+fn hash_mask(mask: &SwiftMask) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"mask");
+    if let Ok(json) = serde_json::to_vec(mask) {
+        hasher.update((json.len() as u64).to_le_bytes());
+        hasher.update(&json);
+    }
+    hasher.finalize().into()
 }
 
 fn hash_layers_slice(layers: &[&MaskLayer]) -> [u8; 32] {
@@ -773,6 +923,63 @@ fn hash_layers_slice(layers: &[&MaskLayer]) -> [u8; 32] {
             hasher.update(&json);
         }
     }
+    hasher.finalize().into()
+}
+
+fn hash_layer_input_state(
+    source_tag: u64,
+    base_hash: &[u8; 32],
+    has_orig: bool,
+    layers_before: &[&MaskLayer],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"layer_in");
+    hasher.update(source_tag.to_le_bytes());
+    hasher.update(base_hash);
+    hasher.update([u8::from(has_orig)]);
+    hasher.update((layers_before.len() as u64).to_le_bytes());
+    for layer in layers_before {
+        if let Ok(json) = serde_json::to_vec(layer) {
+            hasher.update((json.len() as u64).to_le_bytes());
+            hasher.update(&json);
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn hash_spatial_content(
+    layer_input_digest: &[u8; 32],
+    mask_digest: &[u8; 32],
+    layer: &MaskLayer,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"spatial_content");
+    hasher.update(layer_input_digest);
+    if let Some(r) = layer.retouch {
+        hasher.update([1u8]);
+        hasher.update(mask_digest);
+        if let Ok(json) = serde_json::to_vec(&r) {
+            hasher.update(&json);
+        }
+    } else {
+        hasher.update([0u8]);
+    }
+    if let Some(sm) = layer.adjustments.smoothing
+        && !sm.is_identity()
+    {
+        hasher.update([1u8]);
+        hasher.update(sm.amount.to_bits().to_le_bytes());
+        hasher.update(sm.texture.to_bits().to_le_bytes());
+    } else {
+        hasher.update([0u8]);
+    }
+    hasher.finalize().into()
+}
+
+fn hash_rgba32f_pixels(pixels: &[[f32; 4]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"rgba32f_base");
+    hasher.update(bytemuck::cast_slice(pixels));
     hasher.finalize().into()
 }
 
@@ -802,15 +1009,17 @@ impl MaskAtlas {
         Self { texture, width: w, height: h, capacity: cap }
     }
 
-    fn ensure(&mut self, device: &wgpu::Device, width: u32, height: u32, needed: u32) {
+    /// Ensures the atlas covers `(width, height, needed)`. Returns `true` if reallocated.
+    fn ensure(&mut self, device: &wgpu::Device, width: u32, height: u32, needed: u32) -> bool {
         let w = width.max(1);
         let h = height.max(1);
         let n = needed.max(1);
         if self.width == w && self.height == h && self.capacity >= n {
-            return;
+            return false;
         }
         let next_cap = n.next_power_of_two().max(4);
         *self = Self::new(device, w, h, next_cap);
+        true
     }
 
     fn array_view(&self) -> wgpu::TextureView {
@@ -850,22 +1059,57 @@ impl MaskAtlas {
         );
         queue.submit([enc.finish()]);
     }
+
+    fn copy_slice_to_2d(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slice_index: u32,
+        dst: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("copy atlas slice to 2d"),
+        });
+        enc.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: slice_index },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: dst,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+    }
 }
 
-/// Unlimited-layer GPU compositor with dynamic `MaskAtlas` (`D2Array`), dynamic
-/// storage buffer for layer adjustments, `below_active_cache` for O(1) active-layer
-/// slider drags, `MaskBounds` scissor dispatch, and on-GPU Red Mask Overlay (`M`).
+/// Unlimited-layer GPU compositor with dynamic `MaskAtlas` (`D2Array`), per-slot mask cache,
+/// dynamic storage buffer for layer adjustments, `below_active_cache` for O(1) active-layer
+/// slider drags, persistent working textures, spatial blur cache, analytical `MaskBounds`
+/// scissor dispatch, and on-GPU Red Mask Overlay (`M`).
 pub struct LayerCompositor {
     composite_pipe: wgpu::ComputePipeline,
     overlay_pipe: wgpu::ComputePipeline,
+    blit_to_f32_pipe: wgpu::ComputePipeline,
     dispatch_buf: wgpu::Buffer,
     layer_storage_buf: wgpu::Buffer,
     layer_storage_cap: usize,
     mask_eval: MaskGpuEvaluator,
     retouch_gpu: RetouchGpuProcessor,
     atlas: MaskAtlas,
-    below_cache_tex: Option<wgpu::Texture>,
+    mask_cache_slots: Vec<Option<MaskCacheSlot>>,
+    work_tex: Option<CompositorWorkTextures>,
+    below_cache_tex: Option<(u32, u32, wgpu::Texture)>,
     below_cache_key: Option<BelowCacheKey>,
+    spatial_blur_cache: Option<SpatialBlurCache>,
 }
 
 impl LayerCompositor {
@@ -890,6 +1134,18 @@ impl LayerCompositor {
             compilation_options: Default::default(),
             cache: None,
         });
+        let blit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compositor blit rgba32f"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_RGBA32F_WGSL.into()),
+        });
+        let blit_to_f32_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("blit_rgba32f"),
+            layout: None,
+            module: &blit_mod,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         let dispatch_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("compositor dispatch uniforms"),
             size: std::mem::size_of::<LayerDispatchUniforms>() as u64,
@@ -906,62 +1162,140 @@ impl LayerCompositor {
         Self {
             composite_pipe,
             overlay_pipe,
+            blit_to_f32_pipe,
             dispatch_buf,
             layer_storage_buf,
             layer_storage_cap,
             mask_eval: MaskGpuEvaluator::new(device),
             retouch_gpu: RetouchGpuProcessor::new(device),
             atlas: MaskAtlas::new(device, 64, 64, 8),
+            mask_cache_slots: Vec::new(),
+            work_tex: None,
             below_cache_tex: None,
             below_cache_key: None,
+            spatial_blur_cache: None,
         }
     }
 
-    /// Invalidates the `below_active_cache` (call when the base image changes).
+    /// Invalidates `below_active_cache`, mask atlas cache, and spatial blur cache
+    /// (call when the base image or external masks change).
     pub fn invalidate_cache(&mut self) {
         self.below_cache_key = None;
+        self.mask_cache_slots.clear();
+        self.spatial_blur_cache = None;
     }
 
-    /// Composites an unlimited slice of [`MaskLayer`]s on the GPU, returning
-    /// `(output_texture, CompositorStats)`.
-    ///
-    /// Pass `active_layer_index: Some(k)` when dragging Layer `k` so layers `0..k`
-    /// are served from `below_active_cache` in O(1)!
+    fn take_or_alloc_work(&mut self, device: &wgpu::Device, w: u32, h: u32) -> CompositorWorkTextures {
+        match self.work_tex.take() {
+            Some(wt) if wt.w == w && wt.h == h => wt,
+            _ => CompositorWorkTextures::new(device, w, h),
+        }
+    }
+
+    fn copy_or_convert_to_f32(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) {
+        if src.format() == wgpu::TextureFormat::Rgba32Float && src.mip_level_count() == 1 {
+            copy_tex_2d(device, queue, src, dst, w, h);
+            return;
+        }
+        let src_v = src.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let dst_v = dst.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("compositor blit f32 bg"),
+            layout: &self.blit_to_f32_pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_v) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dst_v) },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("compositor blit f32"),
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compositor blit f32"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.blit_to_f32_pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        }
+        queue.submit([enc.finish()]);
+    }
+
+    /// Zero-readback GPU-to-GPU compositor taking `base_tex` (`Rgba16Float` or `Rgba32Float`)
+    /// directly on the GPU, reusing persistent working/mask textures, and returning a borrow
+    /// of the internal `Rgba32Float` output texture alongside [`CompositorStats`].
     #[allow(clippy::too_many_arguments)]
-    pub fn composite_layers(
+    pub fn composite_layers_from_gpu_texture(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        base_pixels: &[[f32; 4]],
-        original_pixels: Option<&[[f32; 4]]>,
+        base_tex: &wgpu::Texture,
+        original_tex: Option<&wgpu::Texture>,
         width: u32,
         height: u32,
         source_tag: u64,
+        base_hash: [u8; 32],
+        external_masks_tag: u64,
         layers: &[MaskLayer],
         external: Option<&ExternalMaskProvider>,
         active_layer_index: Option<usize>,
         overlay: MaskOverlayConfig,
-    ) -> (wgpu::Texture, CompositorStats) {
+    ) -> (&wgpu::Texture, CompositorStats) {
         let w = width.max(1);
         let h = height.max(1);
-        let effective: Vec<&MaskLayer> = layers.iter().filter(|l| l.is_effective()).collect();
+        let effective_pairs: Vec<(usize, &MaskLayer)> =
+            layers.iter().enumerate().filter(|(_, l)| l.is_effective()).collect();
+        let effective: Vec<&MaskLayer> = effective_pairs.iter().map(|&(_, l)| l).collect();
         let count = effective.len();
 
-        let base_tex = upload_rgba32f_texture(device, queue, "compositor base", w, h, base_pixels);
-        let orig_tex = original_pixels
-            .map(|px| upload_rgba32f_texture(device, queue, "compositor orig", w, h, px));
+        // Map raw layer indices into the filtered `effective` index space.
+        let mapped_active = active_layer_index
+            .map(|raw_k| effective_pairs.iter().take_while(|&&(orig_idx, _)| orig_idx < raw_k).count());
+        let mapped_overlay_eff = overlay
+            .active_layer_index
+            .and_then(|raw_ov| effective_pairs.iter().position(|&(orig_idx, _)| orig_idx == raw_ov));
+        let fallback_overlay_layer = if mapped_overlay_eff.is_none() {
+            overlay
+                .active_layer_index
+                .and_then(|raw_ov| layers.get(raw_ov))
+                .filter(|l| !l.mask.components.is_empty())
+        } else {
+            None
+        };
+
         let mut stats = CompositorStats {
             layers_total: count,
             layers_executed: 0,
             below_active_cache_hit: false,
+            mask_cache_hits: 0,
+            mask_evaluations: 0,
+            spatial_blur_cache_hits: 0,
             mask_bounds: vec![None; count],
         };
 
-        if count == 0 {
-            return (base_tex, stats);
+        let mut work = self.take_or_alloc_work(device, w, h);
+
+        if count == 0 && fallback_overlay_layer.is_none() {
+            self.copy_or_convert_to_f32(device, queue, base_tex, &work.running, w, h);
+            self.work_tex = Some(work);
+            return (&self.work_tex.as_ref().expect("work stored").running, stats);
         }
 
         // Grow dynamic storage buffer and D2Array MaskAtlas as needed (unlimited layers!).
+        let needed_slices = (count + usize::from(fallback_overlay_layer.is_some())).max(1);
         if count > self.layer_storage_cap {
             self.layer_storage_cap = count.next_power_of_two();
             self.layer_storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -971,7 +1305,12 @@ impl LayerCompositor {
                 mapped_at_creation: false,
             });
         }
-        self.atlas.ensure(device, w, h, count as u32);
+        if self.atlas.ensure(device, w, h, needed_slices as u32) {
+            self.mask_cache_slots.clear();
+        }
+        if self.mask_cache_slots.len() < needed_slices {
+            self.mask_cache_slots.resize(needed_slices, None);
+        }
 
         let mut packed_layers = Vec::with_capacity(count);
         let mut spatial_flags = Vec::with_capacity(count);
@@ -980,57 +1319,97 @@ impl LayerCompositor {
             packed_layers.push(adj);
             spatial_flags.push(needs_spatial);
         }
-        queue.write_buffer(&self.layer_storage_buf, 0, bytemuck::cast_slice(&packed_layers));
+        if !packed_layers.is_empty() {
+            queue.write_buffer(&self.layer_storage_buf, 0, bytemuck::cast_slice(&packed_layers));
+        }
 
-        // Determine `below_active_cache` hit and starting layer index.
-        let clamped_active = active_layer_index.map(|k| k.min(count));
-        let desired_cache_key = clamped_active.filter(|&k| k > 0).map(|k| BelowCacheKey {
+        // Check `below_active_cache` BEFORE converting/copying `base_tex` into `running`,
+        // so editing layer `k > 0` skips converting `base_tex` completely!
+        let desired_cache_key = mapped_active.filter(|&k| k > 0).map(|k| BelowCacheKey {
             width: w,
             height: h,
             source_tag,
+            base_hash,
+            external_masks_tag,
             active_index: k,
             below_digest: hash_layers_slice(&effective[..k]),
         });
 
-        let mut running = make_rgba32f_tex(device, "compositor running", w, h);
-        let mut next = make_rgba32f_tex(device, "compositor next", w, h);
-
-        let start_idx = if let (Some(want), Some(have), Some(cached_tex)) =
+        let mut base_f32_ready = false;
+        let start_idx = if let (Some(want), Some(have), Some((cw, ch, cached_tex))) =
             (&desired_cache_key, &self.below_cache_key, &self.below_cache_tex)
             && want == have
+            && *cw == w
+            && *ch == h
         {
-            copy_tex_2d(device, queue, cached_tex, &running, w, h);
+            copy_tex_2d(device, queue, cached_tex, &work.running, w, h);
             stats.below_active_cache_hit = true;
             want.active_index
         } else {
-            copy_tex_2d(device, queue, &base_tex, &running, w, h);
+            self.copy_or_convert_to_f32(device, queue, base_tex, &work.running, w, h);
             0
         };
 
         let atlas_view = self.atlas.array_view();
         let long = f64::from(w.max(h));
-        let orig_ref = orig_tex.as_ref().unwrap_or(&base_tex);
-        let orig_cpu_ref = original_pixels.or(Some(base_pixels));
+        let has_orig = original_tex.is_some();
 
-        // If overlay targets a layer below `start_idx`, ensure its mask slice is populated in `atlas`.
-        if let Some(ov_idx) = overlay.active_layer_index
+        // If overlay targets an effective layer below `start_idx`, ensure its mask slice is cached in `atlas`.
+        if let Some(ov_idx) = mapped_overlay_eff
             && ov_idx < start_idx
             && ov_idx < count
         {
-            let m_tex = self.mask_eval.evaluate_mask(
-                device,
-                queue,
-                &effective[ov_idx].mask,
-                w,
-                h,
-                Some(&running),
-                None,
-                Some(orig_ref),
-                orig_cpu_ref,
-                external,
-                false,
-            );
-            self.atlas.copy_slice_from(device, queue, &m_tex, ov_idx as u32, w, h);
+            let ov_mask = &effective[ov_idx].mask;
+            let mask_digest = hash_mask(ov_mask);
+            let image_dep_hash = mask_depends_on_image(ov_mask)
+                .then(|| hash_layer_input_state(source_tag, &base_hash, has_orig, &effective[..ov_idx]));
+            let want_key = MaskCacheKey {
+                width: w,
+                height: h,
+                mask_digest,
+                external_masks_tag,
+                image_dep_hash,
+            };
+            let hit = self
+                .mask_cache_slots
+                .get(ov_idx)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.key == want_key);
+            if hit {
+                stats.mask_cache_hits += 1;
+            } else {
+                let orig_for_mask = if original_tex.is_some() {
+                    original_tex
+                } else if mask_has_selective_gradient(ov_mask) {
+                    if !base_f32_ready {
+                        let bf32 = work
+                            .base_f32
+                            .get_or_insert_with(|| make_rgba32f_tex(device, "compositor base f32", w, h));
+                        self.copy_or_convert_to_f32(device, queue, base_tex, bf32, w, h);
+                        base_f32_ready = true;
+                    }
+                    work.base_f32.as_ref()
+                } else {
+                    None
+                };
+                let m_tex = self.mask_eval.evaluate_mask_ref(
+                    device,
+                    queue,
+                    ov_mask,
+                    w,
+                    h,
+                    Some(&work.running),
+                    None,
+                    orig_for_mask,
+                    None,
+                    external,
+                    false,
+                );
+                self.atlas.copy_slice_from(device, queue, m_tex, ov_idx as u32, w, h);
+                let b = compute_analytical_mask_bounds(ov_mask, w, h, external, false);
+                self.mask_cache_slots[ov_idx] = Some(MaskCacheSlot { key: want_key, bounds: b });
+                stats.mask_evaluations += 1;
+            }
         }
 
         for idx in start_idx..count {
@@ -1039,49 +1418,84 @@ impl LayerCompositor {
                 && idx == want.active_index
                 && !stats.below_active_cache_hit
             {
-                let cache_tex = make_rgba32f_tex(device, "compositor below cache", w, h);
-                copy_tex_2d(device, queue, &running, &cache_tex, w, h);
-                self.below_cache_tex = Some(cache_tex);
+                let need_alloc = self.below_cache_tex.as_ref().is_none_or(|(cw, ch, _)| *cw != w || *ch != h);
+                if need_alloc {
+                    let cache_tex = make_rgba32f_tex(device, "compositor below cache", w, h);
+                    self.below_cache_tex = Some((w, h, cache_tex));
+                }
+                let cache_tex = &self.below_cache_tex.as_ref().expect("below cache allocated").2;
+                copy_tex_2d(device, queue, &work.running, cache_tex, w, h);
                 self.below_cache_key = Some(want.clone());
             }
 
             let layer = effective[idx];
-            // Read current running pixels only when a selective gradient needs CPU reference patch averaging.
-            let needs_pic_cpu_ref = layer.mask.components.iter().any(|c| match c.shape {
-                crate::recipe::MaskShape::Linear(g) => g.is_selective(),
-                crate::recipe::MaskShape::Radial(g) => g.is_selective(),
-                _ => false,
-            });
-            let running_cpu = (needs_pic_cpu_ref && original_pixels.is_none())
-                .then(|| readback_rgba32f_texture(device, queue, &running, w, h));
+            let mask_digest = hash_mask(&layer.mask);
+            let needs_spatial = spatial_flags[idx];
+            let img_dep = mask_depends_on_image(&layer.mask);
+            let layer_input_digest = (img_dep || needs_spatial)
+                .then(|| hash_layer_input_state(source_tag, &base_hash, has_orig, &effective[..idx]));
+            let want_mask_key = MaskCacheKey {
+                width: w,
+                height: h,
+                mask_digest,
+                external_masks_tag,
+                image_dep_hash: img_dep.then(|| layer_input_digest.expect("computed for img_dep")),
+            };
 
-            let mask_tex = self.mask_eval.evaluate_mask(
-                device,
-                queue,
-                &layer.mask,
-                w,
-                h,
-                Some(&running),
-                running_cpu.as_deref(),
-                Some(orig_ref),
-                orig_cpu_ref,
-                external,
-                false,
-            );
-            self.atlas.copy_slice_from(device, queue, &mask_tex, idx as u32, w, h);
+            let (bounds, mask_hit) = if let Some(Some(slot)) = self.mask_cache_slots.get(idx)
+                && slot.key == want_mask_key
+            {
+                stats.mask_cache_hits += 1;
+                (slot.bounds, true)
+            } else {
+                let orig_for_mask = if original_tex.is_some() {
+                    original_tex
+                } else if mask_has_selective_gradient(&layer.mask) {
+                    if !base_f32_ready {
+                        let bf32 = work
+                            .base_f32
+                            .get_or_insert_with(|| make_rgba32f_tex(device, "compositor base f32", w, h));
+                        self.copy_or_convert_to_f32(device, queue, base_tex, bf32, w, h);
+                        base_f32_ready = true;
+                    }
+                    work.base_f32.as_ref()
+                } else {
+                    None
+                };
+                let mask_tex_ref = self.mask_eval.evaluate_mask_ref(
+                    device,
+                    queue,
+                    &layer.mask,
+                    w,
+                    h,
+                    Some(&work.running),
+                    None,
+                    orig_for_mask,
+                    None,
+                    external,
+                    false,
+                );
+                self.atlas.copy_slice_from(device, queue, mask_tex_ref, idx as u32, w, h);
+                let b = compute_analytical_mask_bounds(&layer.mask, w, h, external, false);
+                self.mask_cache_slots[idx] = Some(MaskCacheSlot { key: want_mask_key, bounds: b });
+                stats.mask_evaluations += 1;
+                (b, false)
+            };
 
-            let mask_cpu = self.mask_eval.readback_mask(device, queue, &mask_tex, w, h);
-            let bounds = compute_mask_bounds(&mask_cpu, w, h);
             stats.mask_bounds[idx] = bounds;
             let Some(scissor) = bounds else {
                 continue;
             };
 
             // Step A: Retouch (Heal / Clone)
-            let retouched = layer
-                .retouch
-                .map(|r| self.retouch_gpu.apply_retouch(device, queue, &running, &mask_tex, w, h, r));
-            let after_retouch = retouched.as_ref().unwrap_or(&running);
+            let retouched = layer.retouch.map(|r| {
+                let mask_2d = self.mask_eval.ensure_scratch_r32f(device, w, h);
+                if mask_hit || r.mode == crate::recipe::RetouchMode::Heal {
+                    self.atlas.copy_slice_to_2d(device, queue, idx as u32, mask_2d, w, h);
+                }
+                self.retouch_gpu.apply_retouch(device, queue, &work.running, mask_2d, w, h, r)
+            });
+            let after_retouch = retouched.as_ref().unwrap_or(&work.running);
 
             // Step B: 3-Band Skin Smoothing
             let smoothed = layer
@@ -1091,19 +1505,41 @@ impl LayerCompositor {
                 .map(|s| self.retouch_gpu.apply_smoothing(device, queue, after_retouch, w, h, s));
             let content_tex = smoothed.as_ref().unwrap_or(after_retouch);
 
-            // Step C: Spatial bases (only when needed by HDR/Dehaze/Clarity/Adaptive/Monochrome)
-            let needs_spatial = spatial_flags[idx];
-            let coarse_tex = needs_spatial.then(|| {
-                self.retouch_gpu
-                    .blur_rgba_proxy(device, queue, content_tex, w, h, (long * 0.015).max(1.5))
-            });
-            let fine_tex = needs_spatial.then(|| {
-                self.retouch_gpu
-                    .blur_rgba_proxy(device, queue, content_tex, w, h, (long * 0.003).max(0.6))
-            });
+            // Step C: Spatial bases (only when needed by HDR/Dehaze/Clarity/Adaptive/Monochrome),
+            // cached by `(w, h, content_digest)` so dragging spatial sliders skips both blurs!
+            let temp_spatial: Option<(wgpu::Texture, wgpu::Texture)>;
+            let (coarse_ref, fine_ref): (Option<&wgpu::Texture>, Option<&wgpu::Texture>) = if needs_spatial {
+                let content_digest =
+                    hash_spatial_content(&layer_input_digest.expect("computed for needs_spatial"), &mask_digest, layer);
+                let want_blur_key = SpatialBlurCacheKey { width: w, height: h, content_digest };
+                if self.spatial_blur_cache.as_ref().is_some_and(|c| c.key == want_blur_key) {
+                    stats.spatial_blur_cache_hits += 1;
+                    let c = self.spatial_blur_cache.as_ref().expect("blur cache hit");
+                    (Some(&c.coarse), Some(&c.fine))
+                } else {
+                    let coarse = self
+                        .retouch_gpu
+                        .blur_rgba_proxy(device, queue, content_tex, w, h, (long * 0.015).max(1.5));
+                    let fine = self
+                        .retouch_gpu
+                        .blur_rgba_proxy(device, queue, content_tex, w, h, (long * 0.003).max(0.6));
+                    let should_cache = mapped_active.is_none_or(|ak| ak == idx) || self.spatial_blur_cache.is_none();
+                    if should_cache {
+                        self.spatial_blur_cache = Some(SpatialBlurCache { key: want_blur_key, coarse, fine });
+                        let c = self.spatial_blur_cache.as_ref().expect("blur cache stored");
+                        (Some(&c.coarse), Some(&c.fine))
+                    } else {
+                        temp_spatial = Some((coarse, fine));
+                        let (ref c, ref f) = *temp_spatial.as_ref().expect("temp spatial");
+                        (Some(c), Some(f))
+                    }
+                }
+            } else {
+                (None, None)
+            };
 
             // Copy untouched exterior pixels into `next`, then dispatch ONLY inside `MaskBounds` scissor.
-            copy_tex_2d(device, queue, &running, &next, w, h);
+            copy_tex_2d(device, queue, &work.running, &work.next, w, h);
 
             let du = LayerDispatchUniforms {
                 scissor: [scissor.x0, scissor.y0, scissor.x1, scissor.y1],
@@ -1112,17 +1548,15 @@ impl LayerCompositor {
             };
             queue.write_buffer(&self.dispatch_buf, 0, bytemuck::bytes_of(&du));
 
-            let base_v = running.create_view(&wgpu::TextureViewDescriptor::default());
+            let base_v = work.running.create_view(&wgpu::TextureViewDescriptor::default());
             let content_v = content_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let coarse_v = coarse_tex
-                .as_ref()
+            let coarse_v = coarse_ref
                 .unwrap_or(content_tex)
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            let fine_v = fine_tex
-                .as_ref()
+            let fine_v = fine_ref
                 .unwrap_or(content_tex)
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            let out_v = next.create_view(&wgpu::TextureViewDescriptor::default());
+            let out_v = work.next.create_view(&wgpu::TextureViewDescriptor::default());
 
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("composite layer bg"),
@@ -1151,7 +1585,7 @@ impl LayerCompositor {
                 pass.dispatch_workgroups(scissor.width().div_ceil(16), scissor.height().div_ceil(16), 1);
             }
             queue.submit([enc.finish()]);
-            std::mem::swap(&mut running, &mut next);
+            std::mem::swap(&mut work.running, &mut work.next);
             stats.layers_executed += 1;
         }
 
@@ -1160,24 +1594,102 @@ impl LayerCompositor {
             && want.active_index == count
             && !stats.below_active_cache_hit
         {
-            let cache_tex = make_rgba32f_tex(device, "compositor below cache", w, h);
-            copy_tex_2d(device, queue, &running, &cache_tex, w, h);
-            self.below_cache_tex = Some(cache_tex);
+            let need_alloc = self.below_cache_tex.as_ref().is_none_or(|(cw, ch, _)| *cw != w || *ch != h);
+            if need_alloc {
+                let cache_tex = make_rgba32f_tex(device, "compositor below cache", w, h);
+                self.below_cache_tex = Some((w, h, cache_tex));
+            }
+            let cache_tex = &self.below_cache_tex.as_ref().expect("below cache allocated").2;
+            copy_tex_2d(device, queue, &work.running, cache_tex, w, h);
             self.below_cache_key = Some(want.clone());
         }
 
         // Optional On-GPU Red Mask Overlay (`M`).
-        if let Some(ov_idx) = overlay.active_layer_index
+        let overlay_slice = if let Some(ov_idx) = mapped_overlay_eff
             && ov_idx < count
         {
+            Some(ov_idx)
+        } else if let Some(raw_layer) = fallback_overlay_layer {
+            let slot_idx = count;
+            let mask_digest = hash_mask(&raw_layer.mask);
+            let img_dep = mask_depends_on_image(&raw_layer.mask);
+            let image_dep_hash =
+                img_dep.then(|| hash_layer_input_state(source_tag, &base_hash, has_orig, &effective));
+            let want_key = MaskCacheKey {
+                width: w,
+                height: h,
+                mask_digest,
+                external_masks_tag,
+                image_dep_hash,
+            };
+            let hit = self
+                .mask_cache_slots
+                .get(slot_idx)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.key == want_key);
+            if hit {
+                stats.mask_cache_hits += 1;
+            } else {
+                let orig_for_mask = if original_tex.is_some() {
+                    original_tex
+                } else if mask_has_selective_gradient(&raw_layer.mask) {
+                    if !base_f32_ready {
+                        let bf32 = work
+                            .base_f32
+                            .get_or_insert_with(|| make_rgba32f_tex(device, "compositor base f32", w, h));
+                        self.copy_or_convert_to_f32(device, queue, base_tex, bf32, w, h);
+                    }
+                    work.base_f32.as_ref()
+                } else {
+                    None
+                };
+                let m_tex = self.mask_eval.evaluate_mask_ref(
+                    device,
+                    queue,
+                    &raw_layer.mask,
+                    w,
+                    h,
+                    Some(&work.running),
+                    None,
+                    orig_for_mask,
+                    None,
+                    external,
+                    false,
+                );
+                self.atlas.copy_slice_from(device, queue, m_tex, slot_idx as u32, w, h);
+                let b = compute_analytical_mask_bounds(&raw_layer.mask, w, h, external, false);
+                self.mask_cache_slots[slot_idx] = Some(MaskCacheSlot { key: want_key, bounds: b });
+                stats.mask_evaluations += 1;
+            }
+            Some(slot_idx)
+        } else {
+            None
+        };
+
+        if let Some(ov_slice) = overlay_slice {
+            let layer_opacity = overlay
+                .active_layer_index
+                .and_then(|raw_ov| layers.get(raw_ov))
+                .map_or(1.0_f32, |l| (l.opacity / 100.0).clamp(0.0, 1.0) as f32);
+            let mut eff_color = overlay.color;
+            let mode_flag = match overlay.display {
+                MaskOverlayDisplay::Tint => {
+                    eff_color[3] = (eff_color[3] * layer_opacity).clamp(0.0, 1.0);
+                    0u32
+                }
+                MaskOverlayDisplay::BlackAndWhite => {
+                    eff_color[3] = layer_opacity;
+                    1u32
+                }
+            };
             let du = LayerDispatchUniforms {
                 scissor: [0, 0, w, h],
-                meta: [w, h, ov_idx as u32, 0],
-                overlay_color: overlay.color,
+                meta: [w, h, ov_slice as u32, mode_flag],
+                overlay_color: eff_color,
             };
             queue.write_buffer(&self.dispatch_buf, 0, bytemuck::bytes_of(&du));
-            let base_v = running.create_view(&wgpu::TextureViewDescriptor::default());
-            let out_v = next.create_view(&wgpu::TextureViewDescriptor::default());
+            let base_v = work.running.create_view(&wgpu::TextureViewDescriptor::default());
+            let out_v = work.next.create_view(&wgpu::TextureViewDescriptor::default());
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mask overlay bg"),
                 layout: &self.overlay_pipe.get_bind_group_layout(0),
@@ -1201,10 +1713,57 @@ impl LayerCompositor {
                 pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             }
             queue.submit([enc.finish()]);
-            std::mem::swap(&mut running, &mut next);
+            std::mem::swap(&mut work.running, &mut work.next);
         }
 
-        (running, stats)
+        self.work_tex = Some(work);
+        (&self.work_tex.as_ref().expect("work stored").running, stats)
+    }
+
+    /// Thin CPU-slice wrapper around [`Self::composite_layers_from_gpu_texture`]
+    /// (preserved for unit/parity tests).
+    ///
+    /// Pass `active_layer_index: Some(k)` when dragging Layer `k` so layers `0..k`
+    /// are served from `below_active_cache` in O(1)!
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        base_pixels: &[[f32; 4]],
+        original_pixels: Option<&[[f32; 4]]>,
+        width: u32,
+        height: u32,
+        source_tag: u64,
+        layers: &[MaskLayer],
+        external: Option<&ExternalMaskProvider>,
+        active_layer_index: Option<usize>,
+        overlay: MaskOverlayConfig,
+    ) -> (wgpu::Texture, CompositorStats) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let base_tex = upload_rgba32f_texture(device, queue, "compositor base", w, h, base_pixels);
+        let orig_tex = original_pixels
+            .map(|px| upload_rgba32f_texture(device, queue, "compositor orig", w, h, px));
+        let base_hash = hash_rgba32f_pixels(base_pixels);
+        let (out_ref, stats) = self.composite_layers_from_gpu_texture(
+            device,
+            queue,
+            &base_tex,
+            orig_tex.as_ref(),
+            w,
+            h,
+            source_tag,
+            base_hash,
+            0,
+            layers,
+            external,
+            active_layer_index,
+            overlay,
+        );
+        let out = make_rgba32f_tex(device, "compositor out", w, h);
+        copy_tex_2d(device, queue, out_ref, &out, w, h);
+        (out, stats)
     }
 
     pub fn readback_rgba(

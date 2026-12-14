@@ -1060,9 +1060,11 @@ fn unlimited_layer_compositor_14_layers_below_active_cache_and_red_overlay_parit
     let ov_diff = max_srgb_diff_rgba(&cpu_ov, &gpu_ov);
     assert!(ov_diff <= 1.0 / 255.0, "Red Mask Overlay (M) GPU vs CPU diff {ov_diff} > 1/255");
 
-    // Verify ruby red overlay actually tinted masked pixels
+    // Verify ruby red overlay actually tinted masked pixels (scaled by layer opacity, Swift parity)
     let mask10 = evaluate_mask_cpu(&layers[10].mask, w, h, Some(&base), Some(&base), None, false);
-    let direct_ov = apply_mask_overlay_cpu(&cpu_out2, &mask10, overlay_cfg.color);
+    let mut scaled_color = overlay_cfg.color;
+    scaled_color[3] *= (layers[10].opacity / 100.0).clamp(0.0, 1.0) as f32;
+    let direct_ov = apply_mask_overlay_cpu(&cpu_out2, &mask10, scaled_color);
     assert!(max_srgb_diff_rgba(&cpu_ov, &direct_ov) < 1e-4);
     assert!(max_srgb_diff_rgba(&cpu_out2, &cpu_ov) > 0.15, "Red overlay must visibly tint active mask");
 }
@@ -1280,4 +1282,73 @@ fn portrait_raw_orientation_6_layers_brush_gradient_external_mask_dng_and_custom
         parity_diff <= 1.0 / 255.0,
         "Portrait RAW orientation=6 layers + DNG + ColorEditor.ranges GPU vs CPU diff {parity_diff} > 1/255"
     );
+}
+
+#[test]
+fn non_square_diagonal_linear_gradient_is_pixel_perpendicular_and_bw_matte_overlay_matches_cpu_gpu() {
+    let gpu = headless_gpu();
+    let (w, h) = (96u32, 48u32); // 2:1 non-square aspect ratio
+    let base = synthetic_test_image(w, h);
+
+    // Diagonal linear gradient from (0.25, 0.25) -> (0.75, 0.75) in normalized space.
+    // In pixel space: start = (24, 12), end = (72, 36), axis = (48, 24), midpoint = (48, 24).
+    // A pixel-space perpendicular vector to (48, 24) is (-12, 24) -> pixel (36, 48) or (60, 0),
+    // which must have EXACTLY mask == 0.5 (whereas buggy UV-space math gave != 0.5!).
+    let mask = SwiftMask {
+        components: vec![MaskComponent::new(MaskShape::Linear(LinearGradient {
+            start: NormalizedPoint::new(0.25, 0.25),
+            end: NormalizedPoint::new(0.75, 0.75),
+            tone: 0.0,
+            color: 0.0,
+        }))],
+        feather: 0.0,
+    };
+
+    let cpu_m = evaluate_mask_cpu(&mask, w, h, None, None, None, false);
+    let mut eval = MaskGpuEvaluator::new(&gpu.device);
+    let gpu_m_tex = eval.evaluate_mask(&gpu.device, &gpu.queue, &mask, w, h, None, None, None, None, None, false);
+    let gpu_m = eval.readback_mask(&gpu.device, &gpu.queue, &gpu_m_tex, w, h);
+
+    for (a, b) in cpu_m.iter().zip(&gpu_m) {
+        assert!((a - b).abs() < 1e-4, "non-square diagonal linear GPU vs CPU mismatch: {a} vs {b}");
+    }
+    // Check midpoint (47.5, 23.5) and pixel-perpendicular point (59.5, -0.5 -> (59, 0) ~ (59.5, 0.5)):
+    // dot((59.5 - 24, 0.5 - 12), (48, 24)) / (48^2 + 24^2) = (35.5*48 - 11.5*24)/2880 = 1428/2880 ≈ 0.4958 -> m ≈ 0.504
+    let perp_m = cpu_m[59];
+    assert!(
+        (perp_m - 0.504).abs() < 0.02,
+        "non-square diagonal linear iso-contour must be pixel-space perpendicular (~0.504), got {perp_m}"
+    );
+
+    // Verify BlackAndWhite grayscale matte GPU vs CPU parity scaled by layer opacity (80%).
+    let mut layer = MaskLayer::new("Grad", mask, EditRecipe::default());
+    layer.opacity = 80.0;
+    let layers = vec![layer];
+    let bw_cfg = MaskOverlayConfig {
+        active_layer_index: Some(0),
+        color: [1.0, 1.0, 1.0, 1.0],
+        display: mirume_develop::compositor::MaskOverlayDisplay::BlackAndWhite,
+    };
+    let mut compositor = LayerCompositor::new(&gpu.device);
+    let (gpu_bw_tex, _) = compositor.composite_layers(
+        &gpu.device,
+        &gpu.queue,
+        &base,
+        Some(&base),
+        w,
+        h,
+        77,
+        &layers,
+        None,
+        Some(0),
+        bw_cfg,
+    );
+    let gpu_bw = compositor.readback_rgba(&gpu.device, &gpu.queue, &gpu_bw_tex, w, h);
+    let (cpu_bw, _) = composite_layers_cpu(&base, Some(&base), w, h, &layers, None, bw_cfg);
+    let diff = max_srgb_diff_rgba(&cpu_bw, &gpu_bw);
+    assert!(diff <= 1.0 / 255.0, "B&W matte overlay GPU vs CPU diff {diff} > 1/255");
+    // Unmasked bottom-right corner must be pure black (0, 0, 0), full-masked top-left must be 80% display grey.
+    assert!(cpu_bw[(w * h - 1) as usize][0] < 1e-5);
+    let top_left_disp = mirume_develop::masks::encode_display_scalar(cpu_bw[0][0]);
+    assert!((top_left_disp - 0.8).abs() < 0.01, "full mask at 80% opacity should be 0.80 matte, got {top_left_disp}");
 }

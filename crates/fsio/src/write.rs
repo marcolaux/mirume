@@ -63,6 +63,9 @@ pub struct WriteGate {
     immich_edits_roots: RwLock<Vec<PathBuf>>,
     /// Explicitly forbidden camera card roots (never allow sidecars or `.mirume-team`).
     card_roots: RwLock<Vec<PathBuf>>,
+    /// Explicitly forbidden Immich media roots (from DB `immich_path_mapping` —
+    /// never allow exports, imports, sidecars, or `.mirume-team`).
+    immich_media_roots: RwLock<Vec<PathBuf>>,
 }
 
 impl WriteGate {
@@ -95,9 +98,23 @@ impl WriteGate {
         Ok(())
     }
 
+    /// Explicitly marks an Immich media root (e.g. from DB `immich_path_mapping`)
+    /// so no write (import, export, sidecar, project, or `.mirume-team`) can land inside it.
+    pub fn forbid_immich_root(&self, root: &Path) -> io::Result<()> {
+        let root = resolve(root)?;
+        let mut guard = write_lock(&self.immich_media_roots);
+        if !guard.contains(&root) {
+            guard.push(root);
+        }
+        Ok(())
+    }
+
     /// Checks a path we are about to write.
     pub fn check(&self, path: &Path) -> Result<PathBuf, WriteError> {
         let resolved = resolve(path)?;
+        if self.is_forbidden_card_or_immich(&resolved, false) {
+            return Err(WriteError::NotAllowed(resolved));
+        }
         let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
         // Either side containing the other is refused: a write into a source
         // root, or a write to a folder that holds one.
@@ -122,6 +139,9 @@ impl WriteGate {
     /// is nor holds a protected source root.
     pub fn create_allowed_root(&self, root: &Path) -> Result<(), WriteError> {
         let resolved = resolve(root)?;
+        if self.is_forbidden_card_or_immich(&resolved, false) {
+            return Err(WriteError::NotAllowed(resolved));
+        }
         let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
         if protected.iter().any(|p| resolved.starts_with(p) || p.starts_with(&resolved)) {
             return Err(WriteError::Protected(resolved));
@@ -141,19 +161,10 @@ impl WriteGate {
         Ok(())
     }
 
-    /// Replaces one of our own files atomically (write a sibling, rename).
+    /// Replaces one of our own files atomically (UUID `create_new` sibling, `sync_all`, rename).
     pub fn replace_own(&self, path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
         let path = self.check(path)?;
-        let mut tmp = path.clone().into_os_string();
-        tmp.push(".mirume-tmp");
-        let tmp = PathBuf::from(tmp);
-        let _ = self.check(&tmp)?;
-        {
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &path)?;
+        atomic_write_sibling(&path, ".mirume-tmp", bytes)?;
         Ok(())
     }
 
@@ -215,15 +226,7 @@ impl WriteGate {
             return Err(WriteError::NotAllowed(sidecar_resolved));
         }
 
-        let mut tmp = sidecar_resolved.clone().into_os_string();
-        tmp.push(".mirume-xmp-tmp");
-        let tmp = PathBuf::from(tmp);
-        {
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
-            f.write_all(xmp_bytes)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &sidecar_resolved)?;
+        atomic_write_sibling(&sidecar_resolved, ".mirume-xmp-tmp", xmp_bytes)?;
         Ok(sidecar_resolved)
     }
 
@@ -362,6 +365,9 @@ impl WriteGate {
         if !has_extension_ignore_ascii(&resolved, "mirume") || resolved.is_dir() {
             return Err(WriteError::NotAllowed(resolved));
         }
+        if self.is_forbidden_card_or_immich(&resolved, true) {
+            return Err(WriteError::NotAllowed(resolved));
+        }
         let mut guard = write_lock(&self.project_docs);
         if !guard.contains(&resolved) {
             guard.push(resolved.clone());
@@ -451,6 +457,9 @@ impl WriteGate {
             return Err(WriteError::NotAllowed(dir.to_path_buf()));
         }
         let resolved = resolve(dir)?;
+        if self.is_forbidden_card_or_immich(&resolved, true) {
+            return Err(WriteError::NotAllowed(resolved));
+        }
         let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
         // Cannot register a protected source root itself or an ancestor of one.
         if protected.iter().any(|p| *p == resolved || p.starts_with(&resolved)) {
@@ -503,6 +512,9 @@ impl WriteGate {
             return Err(WriteError::NotAllowed(root.to_path_buf()));
         }
         let resolved = resolve(root)?;
+        if self.is_forbidden_card_or_immich(&resolved, true) {
+            return Err(WriteError::NotAllowed(resolved));
+        }
         let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
         if protected.iter().any(|p| resolved.starts_with(p) || p.starts_with(&resolved)) {
             return Err(WriteError::Protected(resolved));
@@ -553,6 +565,15 @@ impl WriteGate {
 
     fn is_forbidden_card_or_immich(&self, resolved: &Path, check_parent_card_layout: bool) -> bool {
         if has_immich_marker_above(resolved) {
+            return true;
+        }
+        if self
+            .immich_media_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| resolved.starts_with(r))
+        {
             return true;
         }
         if self

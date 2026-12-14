@@ -54,6 +54,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
 fi
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
+# Numeric CFBundleVersion strictly above Swift v0.1.4 (build 3) so Sparkle updates over Swift cleanly.
+BUILD_NUMBER="${MIRUME_BUILD_NUMBER:-10}"
 
 if [ "$RELEASE_CHANNEL" -eq 1 ]; then
   APP="$ROOT/build/Mirume.app"
@@ -307,7 +309,7 @@ EOF
   codesign --verify --deep --strict "$app_dir"
 }
 
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources/en.lproj" "$APP/Contents/Resources/de.lproj"
 cp -f "$ROOT/build/target/release/mirume" "$APP/Contents/MacOS/mirume"
 cp -f "$ROOT/build/target/release/mirume-raw-worker" "$APP/Contents/MacOS/mirume-raw-worker"
 chmod 755 "$APP/Contents/MacOS/mirume" "$APP/Contents/MacOS/mirume-raw-worker"
@@ -322,6 +324,16 @@ if [ -f "$ROOT/Sources/MirumeDevelop/Resources/LookMatch2Bv3.bin" ]; then
 fi
 if [ -f "$ROOT/App/Mirume/Resources/AppIcon.icns" ]; then
   cp -f "$ROOT/App/Mirume/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+elif [ -f "$ROOT/docs/icon-1024.png" ] && command -v iconutil >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
+  ICONSET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mirume-icon.XXXXXX")/AppIcon.iconset
+  mkdir -p "$ICONSET_DIR"
+  for sz in 16 32 128 256 512; do
+    sips -z "$sz" "$sz" "$ROOT/docs/icon-1024.png" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null 2>&1
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "$ROOT/docs/icon-1024.png" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null 2>&1
+  done
+  iconutil -c icns "$ICONSET_DIR" -o "$APP/Contents/Resources/AppIcon.icns" >/dev/null 2>&1 || true
+  rm -rf "$(dirname "$ICONSET_DIR")"
 fi
 
 if [ "$RELEASE_CHANNEL" -eq 1 ] && [ -n "$SPARKLE_FW" ] && [ -d "$SPARKLE_FW" ]; then
@@ -348,6 +360,12 @@ DOC_TYPES='  <key>CFBundleDocumentTypes</key>
       <key>LSHandlerRank</key><string>Owner</string>
       <key>LSItemContentTypes</key><array><string>wtf.laux.mirume.style</string></array>
       <key>CFBundleTypeExtensions</key><array><string>mirumestyle</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Folder</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>public.folder</string></array>
     </dict>
   </array>'
 
@@ -384,7 +402,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>mirume</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleLocalizations</key><array><string>en</string><string>de</string></array>
   <key>LSMinimumSystemVersion</key><string>$MIN_MACOS</string>
@@ -421,7 +439,11 @@ if [ -d "$APP/Contents/Frameworks/Sparkle.framework" ]; then
     fi
   done
 fi
+ENTITLEMENTS_FLAGS=""
+if [ "$SIGN_IDENTITY" != "-" ] && [ -f "$ROOT/App/Mirume/Mirume.entitlements" ]; then
+  ENTITLEMENTS_FLAGS="--entitlements $ROOT/App/Mirume/Mirume.entitlements"
+fi
 codesign $SIGN_FLAGS --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/mirume-raw-worker" >/dev/null 2>&1
-codesign $SIGN_FLAGS --sign "$SIGN_IDENTITY" "$APP" >/dev/null 2>&1
+codesign $SIGN_FLAGS $ENTITLEMENTS_FLAGS --sign "$SIGN_IDENTITY" "$APP" >/dev/null 2>&1
 verify_self_contained_bundle "$APP"
 echo "$APP"

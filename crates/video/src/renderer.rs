@@ -12,8 +12,8 @@ use crate::upload::{GpuVideoFrame, LogLutTexture};
 
 pub(crate) const WGSL: &str = include_str!("video.wgsl");
 
-/// Default 3D LUT lattice dimension for analytic vendor LOG profiles.
-pub const DEFAULT_LOG_LUT_SIZE: usize = 33;
+/// Default 3D LUT lattice dimension for analytic vendor LOG profiles (64³ matches Swift's 1.1% shoulder accuracy).
+pub const DEFAULT_LOG_LUT_SIZE: usize = 64;
 
 /// Default maximum long-edge dimension for live offscreen `Rgba16Float` playback renders.
 pub const MAX_LINEAR_RENDER_EDGE: u32 = 3840;

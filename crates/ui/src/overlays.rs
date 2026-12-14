@@ -5,29 +5,30 @@
 //! loupe, and `AI Select` +/- pins.
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Key, Layout, Margin, Modifiers, Pos2, Rect,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Key, Layout, Modifiers, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use mirume_develop::optics::{GeometryMath, GuideLine, KeystoneSolver};
 use mirume_develop::{
     AiSelection, EditRecipe, Geometry, Keystone, LinearGradient, MaskComponent, MaskLayer, MaskShape,
-    NormalizedPoint, NormalizedRect, RadialFalloff, RadialGradient, Retouch, RetouchMode, SwiftMask, WhiteBalance,
+    NormalizedPoint, NormalizedRect, RadialFalloff, RadialGradient, Retouch, RetouchMode, SwiftMask,
 };
 
 use crate::inspector::ensure_mask_layers;
+use crate::layer_sliders;
 use crate::state::{
     Action, ActiveMagnifierUi, AiMaskRequestKind, Frame, MagnifierKind, MaskPreviewMode, Output, OverlayTool, WindowUi,
 };
 use crate::theme::{Palette, semibold};
-use crate::widgets::{self, SliderGradient, SliderScale};
+use crate::widgets;
 
 const CROP_HANDLE_VISUAL: f32 = 8.0;
 const CROP_HANDLE_HIT_SLOP: f32 = 7.0;
 const CROP_MIN_SIZE: f64 = 0.02;
 const CROP_FIT_INSET_PT: f32 = 16.0;
 const GRADIENT_HANDLE_HIT_SLOP: f32 = 10.0;
+const MASK_DOT_HIT_SLOP: f32 = 9.0;
 const KEYSTONE_DOT_RADIUS: f32 = 3.5;
-const LAYER_SLIDER_STACK_WIDTH: f32 = 204.0;
 
 // ---- Coordinate mapping helpers (Photo-Space `[0, 1]^2` & GeometryMath) ----------
 
@@ -191,7 +192,7 @@ pub fn source_long_edge_to_screen_px(
 
 /// Projects an offset `(lx_px, ly_px)` in a radial gradient's unrotated local
 /// source-pixel space (rotated by `grad.angle`) through `source_to_screen`.
-fn radial_local_to_screen(
+pub(crate) fn radial_local_to_screen(
     grad: &RadialGradient,
     lx_px: f64,
     ly_px: f64,
@@ -228,8 +229,8 @@ fn radial_screen_to_local(
     (dx_px * cos_a + dy_px * sin_a, -dx_px * sin_a + dy_px * cos_a)
 }
 
-/// Samples a closed 64-segment polyline of a radial gradient ellipse at `scale`
-/// (`1.0` = outer boundary, `inner_scale` = feather ring) projected through `source_to_screen`.
+/// Samples a closed 72-segment polyline of a radial gradient ellipse at `scale`
+/// (`1.0` = main outline, `1.0 + feather/100` = outer feather ring) projected through `source_to_screen`.
 fn radial_ellipse_points(
     grad: &RadialGradient,
     scale: f64,
@@ -267,6 +268,32 @@ fn set_bare_photo_judging(ctx: &egui::Context, active: bool) {
     ctx.data_mut(|d| d.insert_temp(bare_judge_id(), active));
 }
 
+fn canvas_pan_override_id() -> egui::Id {
+    egui::Id::unique("mirume-canvas-pan-override")
+}
+
+/// Marks whether Space-pan or middle-click pan temporarily overrides interactive
+/// canvas tools for this frame so panning always works while zoomed in.
+pub fn set_canvas_pan_override(ctx: &egui::Context, active: bool) {
+    ctx.data_mut(|d| d.insert_temp(canvas_pan_override_id(), active));
+}
+
+/// Returns `true` when Space-pan or middle-click pan is currently overriding
+/// canvas tools for this frame.
+pub fn is_canvas_pan_override(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(canvas_pan_override_id()).unwrap_or(false))
+        || ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle))
+}
+
+#[inline]
+fn overlay_canvas_sense(ctx: &egui::Context, normal: Sense) -> Sense {
+    if is_canvas_pan_override(ctx) {
+        Sense::hover()
+    } else {
+        normal
+    }
+}
+
 // ---- Liquid Glass overlay helpers ------------------------------------------------
 
 fn liquid_glass_active(st: &WindowUi, f: &Frame<'_>) -> bool {
@@ -294,45 +321,141 @@ fn paint_overlay_glass_pill(
     }
 }
 
-fn overlay_glass_card_frame<R>(
-    ui: &mut Ui,
-    out: &mut Output,
-    is_light_surround: bool,
-    glass_active: bool,
-    add_contents: impl FnOnce(&mut Ui) -> R,
-) -> egui::InnerResponse<R> {
-    let frame = if glass_active {
-        egui::Frame::NONE
-            .fill(Color32::TRANSPARENT)
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(10))
-    } else {
-        let (fill, rim) = if is_light_surround {
-            (Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, 238), Color32::from_black_alpha(44))
-        } else {
-            (Color32::from_rgba_unmultiplied(0x18, 0x18, 0x1c, 234), Color32::from_white_alpha(44))
-        };
-        egui::Frame::NONE
-            .fill(fill)
-            .stroke(Stroke::new(1.0, rim))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(10))
-    };
-    let inner = frame.show(ui, add_contents);
-    if glass_active {
-        let rect = inner.response.rect;
-        let hovered = ui.rect_contains_pointer(rect);
-        widgets::emit_glass_card(
-            out,
-            rect,
-            12.0,
-            ui.ctx().pixels_per_point(),
-            is_light_surround,
-            if hovered { 1.0 } else { 0.0 },
-            1.0,
-        );
+fn layer_slider_stack_rect_id() -> egui::Id {
+    egui::Id::unique("mirume-layer-slider-stack-last-rect")
+}
+
+fn pointer_in_layer_slider_stack(ctx: &egui::Context, pos: Pos2) -> bool {
+    ctx.data(|d| d.get_temp::<Rect>(layer_slider_stack_rect_id()))
+        .is_some_and(|r| r.contains(pos))
+}
+
+// ---- Swift-parity mask halo/dash/dot/cursor drawing helpers ----------------------
+
+fn stroke_halo_segment(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    dashed: bool,
+    lit: bool,
+    accent: Color32,
+) {
+    let halo_w = if lit { 4.0 } else { 3.0 };
+    let fg_w = if lit { 2.0 } else { 1.0 };
+    let halo = Stroke::new(halo_w, Color32::from_black_alpha(115));
+    let fg = Stroke::new(fg_w, if lit { accent } else { Color32::WHITE });
+    if !dashed {
+        painter.line_segment([a, b], halo);
+        painter.line_segment([a, b], fg);
+        return;
     }
-    inner
+    let delta = b - a;
+    let total = delta.length();
+    if total < 0.5 {
+        return;
+    }
+    let u = delta / total;
+    let dash = 5.0_f32;
+    let gap = 4.0_f32;
+    let period = dash + gap;
+    let mut t = 0.0_f32;
+    while t < total {
+        let end = (t + dash).min(total);
+        let p0 = a + u * t;
+        let p1 = a + u * end;
+        painter.line_segment([p0, p1], halo);
+        painter.line_segment([p0, p1], fg);
+        t += period;
+    }
+}
+
+fn stroke_halo_polyline(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    dashed: bool,
+    lit: bool,
+    accent: Color32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let halo_w = if lit { 4.0 } else { 3.0 };
+    let fg_w = if lit { 2.0 } else { 1.0 };
+    let halo = Stroke::new(halo_w, Color32::from_black_alpha(115));
+    let fg = Stroke::new(fg_w, if lit { accent } else { Color32::WHITE });
+    if !dashed {
+        painter.add(Shape::line(pts.to_vec(), halo));
+        painter.add(Shape::line(pts.to_vec(), fg));
+        return;
+    }
+    let dash = 5.0_f32;
+    let gap = 4.0_f32;
+    let mut draw = true;
+    let mut rem = dash;
+    for seg in pts.windows(2) {
+        let mut cur = seg[0];
+        let mut left = (seg[1] - seg[0]).length();
+        if left < 1e-4 {
+            continue;
+        }
+        let u = (seg[1] - seg[0]) / left;
+        while left > 1e-4 {
+            let step = left.min(rem);
+            let next = cur + u * step;
+            if draw {
+                painter.line_segment([cur, next], halo);
+                painter.line_segment([cur, next], fg);
+            }
+            cur = next;
+            left -= step;
+            rem -= step;
+            if rem <= 1e-4 {
+                draw = !draw;
+                rem = if draw { dash } else { gap };
+            }
+        }
+    }
+}
+
+fn stroke_halo_circle(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    dashed: bool,
+    ring_col: Color32,
+) {
+    if !dashed {
+        painter.circle_stroke(center, radius, Stroke::new(3.0, Color32::from_black_alpha(115)));
+        painter.circle_stroke(center, radius, Stroke::new(1.0, ring_col));
+        return;
+    }
+    const STEPS: usize = 64;
+    let pts: Vec<Pos2> = (0..=STEPS)
+        .map(|i| {
+            let a = std::f32::consts::TAU * (i as f32 / STEPS as f32);
+            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect();
+    stroke_halo_polyline(painter, &pts, true, false, ring_col);
+}
+
+fn paint_mask_dot(painter: &egui::Painter, center: Pos2, radius: f32, fill: Color32) {
+    painter.circle_filled(center, radius, fill);
+    painter.circle_stroke(center, radius, Stroke::new(1.0, Color32::from_black_alpha(153)));
+}
+
+/// Maps a view-space direction angle (radians) to the nearest 4-way resize cursor.
+fn resize_cursor_for_angle(angle_rad: f32) -> CursorIcon {
+    let deg = angle_rad.to_degrees().rem_euclid(180.0);
+    if !(22.5..157.5).contains(&deg) {
+        CursorIcon::ResizeHorizontal
+    } else if deg < 67.5 {
+        CursorIcon::ResizeNwSe
+    } else if deg < 112.5 {
+        CursorIcon::ResizeVertical
+    } else {
+        CursorIcon::ResizeNeSw
+    }
 }
 
 // ---- Entrypoint ------------------------------------------------------------------
@@ -350,26 +473,34 @@ pub fn show_canvas_overlays(
     if photo_rect.width() < 8.0 || photo_rect.height() < 8.0 {
         return false;
     }
+    // Only render interactive overlays on the focused viewer pane in multi-pane splits.
+    if !st.rendering_pane_focused {
+        return false;
+    }
 
     let image_rect = active_image_rect(photo_rect, st, f);
 
-    // Reset Bare-Photo Judge flag when no ControlPoint tool is active.
-    if st.overlay_tool != OverlayTool::MaskControlPoint {
-        set_bare_photo_judging(ui.ctx(), false);
-    }
+    // Reset per-frame mask-drag flag; active mask drags set it to true below.
+    st.is_mask_dragging = false;
 
     // Non-blocking 100% Loupe reticle overlay when diagnostics loupe is active.
     if st.diagnostics.loupe_100 {
         paint_loupe_reticle(ui, photo_rect, image_rect, st, f);
     }
 
-    // Mask overlay visualization when enabled and not suppressed by Bare-Photo Judge Rule.
-    if st.show_mask_overlay && !bare_photo_judging_active(ui.ctx()) {
-        paint_active_mask_overlay_preview(ui, photo_rect, image_rect, st, f);
-    }
+    // NOTE: Pixel-accurate mask visualization (Red/Green rubylith tint or B&W matte,
+    // full feathering, boolean ops, inversion, selectivity, brush hardness/eraser,
+    // AI/face/luma/color range, layer opacity & geometry warping) is rendered on the GPU
+    // by `LayerCompositor::apply_mask_overlay`. Never paint crude flat egui polygons on top!
 
-    match st.overlay_tool {
-        OverlayTool::None => false,
+    let pan_override = is_canvas_pan_override(ui.ctx());
+    let tool_blocked = match st.overlay_tool {
+        OverlayTool::None => {
+            if st.straighten_dragging {
+                paint_straighten_preview_guides(ui, photo_rect, image_rect, f);
+            }
+            false
+        }
         OverlayTool::Crop => show_crop_overlay(ui, photo_rect, image_rect, st, f, out),
         OverlayTool::Keystone => show_keystone_overlay(ui, photo_rect, image_rect, st, f, out),
         OverlayTool::MaskLinear => show_linear_mask_overlay(ui, photo_rect, image_rect, st, f, out),
@@ -384,11 +515,62 @@ pub fn show_canvas_overlays(
         OverlayTool::EyedropperColorRange => {
             show_eyedropper_overlay(ui, photo_rect, image_rect, st, f, out, EyedropperKind::ColorRange)
         }
+        OverlayTool::EyedropperLuminanceRange => {
+            show_eyedropper_overlay(ui, photo_rect, image_rect, st, f, out, EyedropperKind::LuminanceRange)
+        }
         OverlayTool::EyedropperSkinTone => {
             show_eyedropper_overlay(ui, photo_rect, image_rect, st, f, out, EyedropperKind::SkinTone)
         }
         OverlayTool::MaskAiSelect => show_ai_select_overlay(ui, photo_rect, image_rect, st, f, out),
+    };
+    if st.overlay_tool != OverlayTool::None && st.overlay_tool != OverlayTool::Crop && st.straighten_dragging {
+        paint_straighten_preview_guides(ui, photo_rect, image_rect, f);
     }
+
+    // Universal Swift-parity floating on-canvas quick settings (`LayerSliderStack`) for ANY active layer.
+    let mut stack_rect = Rect::NOTHING;
+    if layer_sliders::should_show_layer_sliders(st, f)
+        && let Some(layer_idx) = st.active_layer_idx
+        && let Some(orig_recipe) = f.recipe
+    {
+        let mut recipe = orig_recipe.clone();
+        let _ = ensure_mask_layers(&mut recipe);
+        if recipe.mask_layers.as_ref().is_some_and(|ls| layer_idx < ls.len()) {
+            let res = layer_sliders::show_layer_slider_stack(
+                ui,
+                photo_rect,
+                image_rect,
+                st,
+                f,
+                out,
+                &mut recipe,
+                layer_idx,
+            );
+            stack_rect = res.rect;
+            set_bare_photo_judging(ui.ctx(), res.dragging);
+            if res.committed {
+                out.actions.push(Action::DevelopCommit(recipe));
+            } else if res.changed {
+                out.actions.push(Action::DevelopPreview { recipe, wb_dragging: true });
+            }
+        } else {
+            st.bare_photo_judging = false;
+            set_bare_photo_judging(ui.ctx(), false);
+        }
+    } else {
+        st.bare_photo_judging = false;
+        set_bare_photo_judging(ui.ctx(), false);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(layer_slider_stack_rect_id(), stack_rect));
+
+    let pointer_in_stack = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.press_origin()))
+        .is_some_and(|p| stack_rect.contains(p));
+    if pan_override {
+        return false;
+    }
+    tool_blocked || pointer_in_stack || st.bare_photo_judging
 }
 
 // ============================================================================
@@ -400,6 +582,7 @@ enum CropDragPart {
     #[default]
     None,
     Inside,
+    Rotate,
     TopLeft,
     Top,
     TopRight,
@@ -416,6 +599,8 @@ struct CropDragState {
     start_crop: NormalizedRect,
     start_pos: Pos2,
     start_aspect: f64,
+    start_angle: f64,
+    start_ptr_angle: f64,
 }
 
 impl Default for CropDragState {
@@ -425,8 +610,75 @@ impl Default for CropDragState {
             start_crop: NormalizedRect::FULL,
             start_pos: Pos2::ZERO,
             start_aspect: 1.5,
+            start_angle: 0.0,
+            start_ptr_angle: 0.0,
         }
     }
+}
+
+/// Paints a subtle 1 px outline around the rotated full photograph boundary so
+/// outer silhouette wings stay legible even on dark/night images over dark surrounds.
+fn paint_rotated_frame_outline(painter: &egui::Painter, image_rect: Rect, angle_deg: f64, is_light: bool) {
+    if angle_deg.abs() <= 0.05 {
+        return;
+    }
+    let c = image_rect.center();
+    let hw = image_rect.width() * 0.5;
+    let hh = image_rect.height() * 0.5;
+    let (sin_a, cos_a) = (angle_deg as f32).to_radians().sin_cos();
+    let rot = |dx: f32, dy: f32| -> Pos2 {
+        Pos2::new(c.x + dx * cos_a - dy * sin_a, c.y + dx * sin_a + dy * cos_a)
+    };
+    let corners = [rot(-hw, -hh), rot(hw, -hh), rot(hw, hh), rot(-hw, hh), rot(-hw, -hh)];
+    let col = if is_light {
+        Color32::from_black_alpha(72)
+    } else {
+        Color32::from_white_alpha(68)
+    };
+    painter.add(Shape::line(corners.to_vec(), Stroke::new(1.0, col)));
+}
+
+/// Paints the crop border and alignment grid (rule-of-thirds normally, plus a
+/// finer 9×9 leveling grid while actively rotating/straightening).
+fn paint_crop_grid_and_border(painter: &egui::Painter, crop_rect: Rect, fine_grid: bool) {
+    if fine_grid {
+        let fine_stroke = Stroke::new(0.6, Color32::from_white_alpha(64));
+        for i in 1..9 {
+            if i % 3 == 0 {
+                continue;
+            }
+            let frac = i as f32 / 9.0;
+            let gx = crop_rect.min.x + crop_rect.width() * frac;
+            let gy = crop_rect.min.y + crop_rect.height() * frac;
+            painter.vline(gx, crop_rect.y_range(), fine_stroke);
+            painter.hline(crop_rect.x_range(), gy, fine_stroke);
+        }
+    }
+    let grid_stroke = Stroke::new(0.8, Color32::from_white_alpha(120));
+    for i in 1..=2 {
+        let frac = i as f32 / 3.0;
+        let gx = crop_rect.min.x + crop_rect.width() * frac;
+        let gy = crop_rect.min.y + crop_rect.height() * frac;
+        painter.vline(gx, crop_rect.y_range(), grid_stroke);
+        painter.hline(crop_rect.x_range(), gy, grid_stroke);
+    }
+    painter.rect_stroke(crop_rect, CornerRadius::ZERO, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+}
+
+/// Non-blocking crop border + fine alignment grid + rotated outer photo silhouette
+/// outline shown while dragging the Inspector Straighten slider outside `OverlayTool::Crop`.
+fn paint_straighten_preview_guides(ui: &Ui, photo_rect: Rect, image_rect: Rect, f: &Frame<'_>) {
+    let geom = f.recipe.and_then(|r| r.geometry).unwrap_or_default();
+    let frame_size = frame_size_for(f);
+    let turned = GeometryMath::turned_size(frame_size, &geom);
+    let crop = GeometryMath::effective_crop(&geom, turned);
+    let crop_rect = Rect::from_min_max(
+        norm_to_screen(NormalizedPoint::new(crop.x, crop.y), image_rect),
+        norm_to_screen(NormalizedPoint::new(crop.x + crop.width, crop.y + crop.height), image_rect),
+    );
+    let painter = ui.painter().with_clip_rect(photo_rect);
+    paint_rotated_frame_outline(&painter, image_rect, geom.angle, f.surround_bg.is_light());
+    paint_crop_grid_and_border(&painter, crop_rect, true);
 }
 
 fn exit_crop_overlay(st: &mut WindowUi, out: &mut Output) {
@@ -458,50 +710,30 @@ fn show_crop_overlay(
 
     let crop_rect = to_rect(crop);
     let painter = ui.painter().with_clip_rect(photo_rect);
+    let is_light = f.surround_bg.is_light();
 
-    // Darkened mask outside crop rectangle over the actual image canvas.
-    let veil_bounds = image_rect.intersect(photo_rect);
-    let clamped_crop = crop_rect.intersect(veil_bounds);
-    let veil = Color32::from_black_alpha(132);
-    if veil_bounds.is_positive() {
-        painter.rect_filled(
-            Rect::from_min_max(veil_bounds.min, Pos2::new(veil_bounds.max.x, clamped_crop.min.y)),
-            CornerRadius::ZERO,
-            veil,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(veil_bounds.min.x, clamped_crop.max.y), veil_bounds.max),
-            CornerRadius::ZERO,
-            veil,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(veil_bounds.min.x, clamped_crop.min.y),
-                Pos2::new(clamped_crop.min.x, clamped_crop.max.y),
-            ),
-            CornerRadius::ZERO,
-            veil,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(clamped_crop.max.x, clamped_crop.min.y),
-                Pos2::new(veil_bounds.max.x, clamped_crop.max.y),
-            ),
-            CornerRadius::ZERO,
-            veil,
-        );
-    }
+    // Floating pill geometry computed up front so outside-crop rotation never hijacks pill clicks.
+    let pill_w = 340.0f32.min((photo_rect.width() - 24.0).max(200.0));
+    let pill_h = 34.0;
+    let pill_y = (photo_rect.max.y - 62.0).max(photo_rect.min.y + 44.0);
+    let pill_rect = Rect::from_center_size(Pos2::new(photo_rect.center().x, pill_y), Vec2::new(pill_w, pill_h));
 
-    // Rule-of-thirds grid + crisp crop border.
-    let grid_stroke = Stroke::new(0.8, Color32::from_white_alpha(120));
-    for i in 1..=2 {
-        let frac = i as f32 / 3.0;
-        let gx = crop_rect.min.x + crop_rect.width() * frac;
-        let gy = crop_rect.min.y + crop_rect.height() * frac;
-        painter.vline(gx, crop_rect.y_range(), grid_stroke);
-        painter.hline(crop_rect.x_range(), gy, grid_stroke);
-    }
-    painter.rect_stroke(crop_rect, CornerRadius::ZERO, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+    // Drag interaction across the crop overlay (GPU shader renders the pixel-accurate rotated silhouette).
+    let drag_id = ui.make_persistent_id("overlay-crop-drag");
+    let state_id = drag_id.with("state");
+    let dial_id = drag_id.with("straighten-dial");
+    let pan_override = is_canvas_pan_override(ui.ctx());
+    let resp = ui.interact(photo_rect, drag_id, overlay_canvas_sense(ui.ctx(), Sense::click_and_drag()));
+    let shift = ui.ctx().input(|i| i.modifiers.shift);
+
+    let active_crop_drag = ui.ctx().data(|d| d.get_temp::<CropDragState>(state_id));
+    let rotating_now = st.straighten_dragging
+        || ui.ctx().is_being_dragged(dial_id)
+        || (resp.dragged() && active_crop_drag.is_some_and(|ds| ds.part == CropDragPart::Rotate));
+
+    // Subtle rotated full-image boundary + alignment grid + crisp crop border.
+    paint_rotated_frame_outline(&painter, image_rect, geom.angle, is_light);
+    paint_crop_grid_and_border(&painter, crop_rect, rotating_now);
 
     // 8 handles (8 pt visual, 7 pt hit slop).
     let handles: [(CropDragPart, Pos2, CursorIcon); 8] = [
@@ -526,19 +758,16 @@ fn show_crop_overlay(
         );
     }
 
-    // Drag interaction across the crop overlay.
-    let drag_id = ui.make_persistent_id("overlay-crop-drag");
-    let resp = ui.interact(photo_rect, drag_id, Sense::click_and_drag());
-    let state_id = drag_id.with("state");
-    let shift = ui.ctx().input(|i| i.modifiers.shift);
-
-    // Hover cursor feedback.
-    if let Some(hover_pos) = resp.hover_pos() {
+    // Hover cursor feedback (suppressed while Space/middle-click pan override is active).
+    if !pan_override
+        && let Some(hover_pos) = resp.hover_pos()
+        && !pill_rect.contains(hover_pos)
+    {
         let hit_r = CROP_HANDLE_VISUAL * 0.5 + CROP_HANDLE_HIT_SLOP;
         if let Some((_, _, cursor)) = handles.iter().find(|(_, c, _)| hover_pos.distance(*c) <= hit_r) {
             ui.ctx().set_cursor_icon(*cursor);
-        } else if crop_rect.contains(hover_pos) {
-            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        } else {
+            ui.ctx().set_cursor_icon(if resp.dragged() { CursorIcon::Grabbing } else { CursorIcon::Grab });
         }
     }
 
@@ -547,16 +776,35 @@ fn show_crop_overlay(
 
     if resp.drag_started()
         && let Some(pos) = resp.interact_pointer_pos()
+        && !pill_rect.contains(pos)
     {
         let hit_r = CROP_HANDLE_VISUAL * 0.5 + CROP_HANDLE_HIT_SLOP;
         let part = handles
             .iter()
             .find(|(_, c, _)| pos.distance(*c) <= hit_r)
             .map(|(p, _, _)| *p)
-            .unwrap_or_else(|| if crop_rect.contains(pos) { CropDragPart::Inside } else { CropDragPart::None });
+            .unwrap_or_else(|| {
+                if crop_rect.contains(pos) {
+                    CropDragPart::Inside
+                } else {
+                    CropDragPart::Rotate
+                }
+            });
         let aspect = (crop.width * turned.0) / (crop.height * turned.1).max(1e-6);
+        let c = image_rect.center();
+        let start_ptr_angle = f64::from((pos.y - c.y).atan2(pos.x - c.x));
         ui.ctx().data_mut(|d| {
-            d.insert_temp(state_id, CropDragState { part, start_crop: crop, start_pos: pos, start_aspect: aspect });
+            d.insert_temp(
+                state_id,
+                CropDragState {
+                    part,
+                    start_crop: crop,
+                    start_pos: pos,
+                    start_aspect: aspect,
+                    start_angle: geom.angle,
+                    start_ptr_angle,
+                },
+            );
         });
     }
 
@@ -565,27 +813,47 @@ fn show_crop_overlay(
         && let Some(ds) = ui.ctx().data(|d| d.get_temp::<CropDragState>(state_id))
         && ds.part != CropDragPart::None
     {
-        let dx = f64::from(pos.x - ds.start_pos.x) / f64::from(image_rect.width().max(1.0));
-        let dy = f64::from(pos.y - ds.start_pos.y) / f64::from(image_rect.height().max(1.0));
-        let sc = ds.start_crop;
-        let mut x0 = sc.x;
-        let mut y0 = sc.y;
-        let mut x1 = sc.x + sc.width;
-        let mut y1 = sc.y + sc.height;
+        if ds.part == CropDragPart::Rotate {
+            let c = image_rect.center();
+            let cur_ptr_angle = f64::from((pos.y - c.y).atan2(pos.x - c.x));
+            let mut delta_deg = (cur_ptr_angle - ds.start_ptr_angle).to_degrees();
+            while delta_deg > 180.0 {
+                delta_deg -= 360.0;
+            }
+            while delta_deg < -180.0 {
+                delta_deg += 360.0;
+            }
+            let mut next_angle = (ds.start_angle + delta_deg).clamp(-45.0, 45.0);
+            if shift {
+                next_angle = next_angle.round();
+            }
+            geom.angle = next_angle;
+            if let Some(c_rect) = geom.crop {
+                geom.crop = Some(GeometryMath::constrain_crop(c_rect, geom.angle, turned));
+            }
+            changed = true;
+        } else {
+            let dx = f64::from(pos.x - ds.start_pos.x) / f64::from(image_rect.width().max(1.0));
+            let dy = f64::from(pos.y - ds.start_pos.y) / f64::from(image_rect.height().max(1.0));
+            let sc = ds.start_crop;
+            let mut x0 = sc.x;
+            let mut y0 = sc.y;
+            let mut x1 = sc.x + sc.width;
+            let mut y1 = sc.y + sc.height;
 
-        match ds.part {
-            CropDragPart::Inside => {
-                let nx = (sc.x + dx).clamp(0.0, 1.0 - sc.width);
-                let ny = (sc.y + dy).clamp(0.0, 1.0 - sc.height);
-                x0 = nx;
-                y0 = ny;
-                x1 = nx + sc.width;
-                y1 = ny + sc.height;
-            }
-            CropDragPart::TopLeft => {
-                x0 = (sc.x + dx).clamp(0.0, x1 - CROP_MIN_SIZE);
-                y0 = (sc.y + dy).clamp(0.0, y1 - CROP_MIN_SIZE);
-            }
+            match ds.part {
+                CropDragPart::Inside => {
+                    let nx = (sc.x + dx).clamp(0.0, 1.0 - sc.width);
+                    let ny = (sc.y + dy).clamp(0.0, 1.0 - sc.height);
+                    x0 = nx;
+                    y0 = ny;
+                    x1 = nx + sc.width;
+                    y1 = ny + sc.height;
+                }
+                CropDragPart::TopLeft => {
+                    x0 = (sc.x + dx).clamp(0.0, x1 - CROP_MIN_SIZE);
+                    y0 = (sc.y + dy).clamp(0.0, y1 - CROP_MIN_SIZE);
+                }
             CropDragPart::Top => {
                 y0 = (sc.y + dy).clamp(0.0, y1 - CROP_MIN_SIZE);
             }
@@ -610,7 +878,7 @@ fn show_crop_overlay(
             CropDragPart::Left => {
                 x0 = (sc.x + dx).clamp(0.0, x1 - CROP_MIN_SIZE);
             }
-            CropDragPart::None => {}
+            CropDragPart::Rotate | CropDragPart::None => {}
         }
 
         // Aspect lock from `crop_aspect_preset`, `crop_aspect_locked`, or Shift-drag.
@@ -714,14 +982,15 @@ fn show_crop_overlay(
                         y1 = anchor_y + h;
                     }
                 }
-                CropDragPart::Inside | CropDragPart::None => {}
+                CropDragPart::Inside | CropDragPart::Rotate | CropDragPart::None => {}
             }
         }
 
-        let candidate = NormalizedRect::new(x0, y0, (x1 - x0).max(CROP_MIN_SIZE), (y1 - y0).max(CROP_MIN_SIZE));
-        crop = GeometryMath::constrain_crop(candidate, geom.angle, turned);
-        geom.crop = Some(crop);
-        changed = true;
+            let candidate = NormalizedRect::new(x0, y0, (x1 - x0).max(CROP_MIN_SIZE), (y1 - y0).max(CROP_MIN_SIZE));
+            crop = GeometryMath::constrain_crop(candidate, geom.angle, turned);
+            geom.crop = Some(crop);
+            changed = true;
+        }
     }
 
     if resp.drag_stopped() {
@@ -735,11 +1004,6 @@ fn show_crop_overlay(
     }
 
     // Floating Straighten Angle Wheel + Auto / Reset / Done GlassPill.
-    let pill_w = 340.0f32.min((photo_rect.width() - 24.0).max(200.0));
-    let pill_h = 34.0;
-    let pill_y = (photo_rect.max.y - 62.0).max(photo_rect.min.y + 44.0);
-    let pill_rect = Rect::from_center_size(Pos2::new(photo_rect.center().x, pill_y), Vec2::new(pill_w, pill_h));
-    let is_light = f.surround_bg.is_light();
     let glass_p = widgets::glass_ink_palette(f.palette, is_light);
     let glass_active = liquid_glass_active(st, f);
 
@@ -753,7 +1017,8 @@ fn show_crop_overlay(
 
             // Interactive straighten angle dial (`0.1°/pt`, `⇧` `0.01°/pt`).
             let dial_w = (pill_w - 190.0).clamp(64.0, 140.0);
-            let (dial_rect, dial_resp) = ui.allocate_exact_size(Vec2::new(dial_w, 22.0), Sense::click_and_drag());
+            let (dial_rect, _) = ui.allocate_exact_size(Vec2::new(dial_w, 22.0), Sense::hover());
+            let dial_resp = ui.interact(dial_rect, dial_id, Sense::click_and_drag());
             if dial_resp.hovered() || dial_resp.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
@@ -827,7 +1092,7 @@ fn show_crop_overlay(
         out.actions.push(Action::DevelopCommit(recipe));
     } else if changed {
         recipe.geometry = (!geom.is_default()).then_some(geom);
-        out.actions.push(Action::DevelopPreview { recipe, wb_dragging: false });
+        out.actions.push(Action::DevelopPreview { recipe, wb_dragging: true });
     }
 
     true
@@ -882,7 +1147,7 @@ fn show_keystone_overlay(
 
     // Interact with the canvas for dragging guide endpoints.
     let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
-    let resp = ui.interact(photo_rect, state_id.with("hit"), Sense::click_and_drag());
+    let resp = ui.interact(photo_rect, state_id.with("hit"), overlay_canvas_sense(ui.ctx(), Sense::click_and_drag()));
     let hit_r = 12.0;
 
     if resp.drag_started()
@@ -1125,66 +1390,88 @@ fn nudge_source_point(
     GeometryMath::clamp_point_to_rotated_frame(src, angle, frame_size)
 }
 
-fn overlay_bottom_pill_rect(photo_rect: Rect, width: f32, height: f32) -> Rect {
-    let pill_w = width.min((photo_rect.width() - 24.0).max(160.0));
-    Rect::from_center_size(
-        Pos2::new(photo_rect.center().x, (photo_rect.max.y - 62.0).max(photo_rect.min.y + 44.0)),
-        Vec2::new(pill_w, height),
-    )
-}
-
-fn show_simple_mask_done_pill(
-    ui: &mut Ui,
-    pill_rect: Rect,
-    st: &mut WindowUi,
-    f: &Frame<'_>,
-    out: &mut Output,
-    label: &str,
-) {
-    let is_light = f.surround_bg.is_light();
-    let glass_p = widgets::glass_ink_palette(f.palette, is_light);
-    let glass_active = liquid_glass_active(st, f);
-    paint_overlay_glass_pill(ui, out, pill_rect, is_light, glass_active);
-
-    let mut done_clicked = false;
-    ui.scope_builder(
-        UiBuilder::new().max_rect(pill_rect.shrink2(Vec2::new(10.0, 2.0))).layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new(label).font(FontId::new(10.5, FontFamily::Proportional)).color(glass_p.secondary));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if overlay_pill_button(ui, &glass_p, "Done", true).clicked() {
-                    done_clicked = true;
-                }
-            });
-        },
-    );
-    if done_clicked {
-        dismiss_overlay_tool(st, out);
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LinearZone {
+    #[default]
+    Outside,
+    Start,
+    End,
+    Inside,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum LinearHandle {
+enum LinearDragKind {
     #[default]
     None,
-    Start,
-    End,
-    Mid,
+    SlideStart,
+    SlideEnd,
+    Move,
+    Rotate,
+    NewLinear,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct LinearDragState {
-    handle: LinearHandle,
+    kind: LinearDragKind,
     orig_start: NormalizedPoint,
     orig_end: NormalizedPoint,
-    start_ptr: Pos2,
+    grab_src: NormalizedPoint,
+    grab_angle: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct LinearCreateDragState {
     start_src: NormalizedPoint,
     cur_src: NormalizedPoint,
+}
+
+/// Pure view-space linear gradient hit-testing (exact mirror of Swift `GradientHandles.linearZone`).
+fn linear_zone(p: Pos2, start: Pos2, end: Pos2, slop: f32) -> LinearZone {
+    let axis = end - start;
+    let len = axis.length();
+    if len <= 0.001 {
+        return if p.distance(start) <= slop { LinearZone::Start } else { LinearZone::Outside };
+    }
+    let u = axis / len;
+    let t = (p - start).dot(u);
+    let to_start = t.abs();
+    let to_end = (t - len).abs();
+    if to_start <= slop || to_end <= slop {
+        if to_start <= to_end { LinearZone::Start } else { LinearZone::End }
+    } else if t > 0.0 && t < len {
+        LinearZone::Inside
+    } else {
+        LinearZone::Outside
+    }
+}
+
+/// Projects `p` onto the fixed axis from `fixed` to `moving`, clamping length >= `4 pt`
+/// so start/end lines never flip past each other (Swift `GradientHandles.slid`).
+fn linear_slid(p: Pos2, fixed: Pos2, moving: Pos2) -> Pos2 {
+    let axis = moving - fixed;
+    let len = axis.length();
+    if len <= 0.001 {
+        return p;
+    }
+    let u = axis / len;
+    let t = (p - fixed).dot(u).max(4.0);
+    fixed + u * t
+}
+
+/// Rotates `(start, end)` around their view-space midpoint by `pointer_angle - grab_angle`,
+/// snapping the resulting axis angle to `15°` increments when `shift` is held
+/// (Swift `GradientHandles.rotated`).
+fn linear_rotated(start: Pos2, end: Pos2, grab_angle: f32, pointer_angle: f32, shift: bool) -> (Pos2, Pos2) {
+    let mid = Pos2::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
+    let half = (end - start).length() * 0.5;
+    let base_angle = (end.y - start.y).atan2(end.x - start.x);
+    let mut angle = base_angle + (pointer_angle - grab_angle);
+    if shift {
+        let step = 15.0_f32.to_radians();
+        angle = (angle / step).round() * step;
+    }
+    let dir = Vec2::new(angle.cos(), angle.sin()) * half;
+    (mid - dir, mid + dir)
 }
 
 fn active_layer_and_component<'a>(
@@ -1225,89 +1512,72 @@ fn show_linear_mask_overlay(
     let ks = recipe.keystone;
     let frame_size = frame_size_for(f);
 
-    let (l_idx, c_idx, layer) = active_layer_and_component(
-        &mut recipe,
-        st,
-        || {
-            MaskShape::Linear(LinearGradient {
-                start: NormalizedPoint::new(0.5, 0.2),
-                end: NormalizedPoint::new(0.5, 0.75),
-                tone: 0.0,
-                color: 0.0,
-            })
-        },
-        "Linear Gradient",
-    );
-
     let drag_id = ui.make_persistent_id("overlay-linear-grad");
     let state_id = drag_id.with("state");
     let create_id = drag_id.with("create");
-    let shift = ui.ctx().input(|i| i.modifiers.shift);
+    let (shift, cmd) = ui.ctx().input(|i| (i.modifiers.shift, i.modifiers.command));
 
-    // If the active layer/component holds a different mask shape (e.g., Brush/AI/Radial),
-    // allow dragging directly on the canvas to create a new Linear Gradient layer instead
-    // of silently dropping the tool.
-    let MaskShape::Linear(mut grad) = layer.mask.components[c_idx].shape.clone() else {
-        let pill_rect = overlay_bottom_pill_rect(photo_rect, 250.0, 32.0);
-        let resp = ui.interact(photo_rect, drag_id, Sense::click_and_drag());
-        if resp.hovered() && resp.hover_pos().is_some_and(|p| !pill_rect.contains(p)) {
+    // Resolve existing active Linear component without creating phantom layers.
+    let existing_linear = recipe.effective_mask_layers().get(st.active_layer_idx.unwrap_or(usize::MAX)).and_then(|l| {
+        let ci = st.active_component_idx.min(l.mask.components.len().saturating_sub(1));
+        match l.mask.components.get(ci).map(|c| &c.shape) {
+            Some(MaskShape::Linear(g)) => Some((st.active_layer_idx.unwrap_or(0), ci, *g)),
+            _ => None,
+        }
+    });
+
+    let Some((l_idx, c_idx, mut grad)) = existing_linear else {
+        let pan_override = is_canvas_pan_override(ui.ctx());
+        let resp = ui.interact(photo_rect, drag_id, overlay_canvas_sense(ui.ctx(), Sense::click_and_drag()));
+        let hover_pos = resp
+            .hover_pos()
+            .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
+        let over_stack = hover_pos.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+        if !pan_override && resp.hovered() && !over_stack {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
 
         let mut create_state = ui.ctx().data(|d| d.get_temp::<LinearCreateDragState>(create_id));
-        let mut emit_preview = false;
         let mut emit_commit = false;
 
         let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
         if resp.drag_started()
             && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
-            && !pill_rect.contains(pos)
+            && !pointer_in_layer_slider_stack(ui.ctx(), pos)
         {
-            let start_src = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+            let start_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
             let cs = LinearCreateDragState { start_src, cur_src: start_src };
             create_state = Some(cs);
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(create_id, cs);
-                d.insert_temp(
-                    state_id,
-                    LinearDragState {
-                        handle: LinearHandle::End,
-                        orig_start: start_src,
-                        orig_end: start_src,
-                        start_ptr: pos,
-                    },
-                );
-            });
-            emit_preview = true;
+            ui.ctx().data_mut(|d| d.insert_temp(create_id, cs));
         }
 
         if resp.dragged()
             && let Some(pos) = resp.interact_pointer_pos()
             && let Some(mut cs) = create_state
         {
-            let mut end_src = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+            let mut end_pos = pos;
             if shift {
-                end_src = snap_point_15_deg(cs.start_src, end_src);
+                let s_px = source_to_screen(cs.start_src, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let d = end_pos - s_px;
+                let step = 15.0_f32.to_radians();
+                let a = (d.y.atan2(d.x) / step).round() * step;
+                let len = d.length();
+                end_pos = s_px + Vec2::new(a.cos(), a.sin()) * len;
             }
-            cs.cur_src = end_src;
+            cs.cur_src = screen_to_source_unclamped(end_pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
             create_state = Some(cs);
             ui.ctx().data_mut(|d| d.insert_temp(create_id, cs));
-            emit_preview = true;
+            st.is_mask_dragging = true;
         }
 
-        if resp.drag_stopped() {
-            if let Some(mut cs) = ui.ctx().data_mut(|d| d.remove_temp::<LinearCreateDragState>(create_id)) {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let mut end_src = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                    if shift {
-                        end_src = snap_point_15_deg(cs.start_src, end_src);
-                    }
-                    cs.cur_src = end_src;
-                }
-                create_state = Some(cs);
-                emit_commit = true;
+        if resp.drag_stopped()
+            && let Some(mut cs) = ui.ctx().data_mut(|d| d.remove_temp::<LinearCreateDragState>(create_id))
+        {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                cs.cur_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
             }
-            ui.ctx().data_mut(|d| d.remove_temp::<LinearDragState>(state_id));
+            create_state = Some(cs);
+            emit_commit = true;
         }
 
         if let Some(cs) = create_state {
@@ -1315,43 +1585,30 @@ fn show_linear_mask_overlay(
             let p_end = source_to_screen(cs.cur_src, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
             let painter = ui.painter().with_clip_rect(photo_rect);
             let accent = f.palette.accent;
-            painter.line_segment([p_start, p_end], Stroke::new(2.2, Color32::from_black_alpha(130)));
-            painter.line_segment([p_start, p_end], Stroke::new(1.4, accent));
-            for pt in [p_start, p_end] {
-                painter.circle_filled(pt, 6.5, Color32::from_black_alpha(150));
-                painter.circle_filled(pt, 5.5, Color32::WHITE);
-                painter.circle_stroke(pt, 5.5, Stroke::new(1.2, accent));
-            }
+            draw_linear_handles_swift(&painter, photo_rect, p_start, p_end, Some(LinearZone::End), accent);
 
-            if emit_commit || emit_preview {
+            if emit_commit {
                 let layers = ensure_mask_layers(&mut recipe);
                 let n = layers.len() + 1;
                 let new_grad = LinearGradient { start: cs.start_src, end: cs.cur_src, tone: 0.0, color: 0.0 };
                 layers.push(MaskLayer::new(
-                    format!("Linear Gradient {n}"),
+                    format!("Layer {n}"),
                     SwiftMask { components: vec![MaskComponent::new(MaskShape::Linear(new_grad))], feather: 0.0 },
                     EditRecipe::default(),
                 ));
                 st.active_layer_idx = Some(layers.len() - 1);
                 st.active_component_idx = 0;
-                if emit_commit {
-                    out.actions.push(Action::DevelopCommit(recipe));
-                } else {
-                    out.actions.push(Action::DevelopPreview { recipe, wb_dragging: false });
-                }
+                out.actions.push(Action::DevelopCommit(recipe));
             }
         }
 
-        show_simple_mask_done_pill(ui, pill_rect, st, f, out, "Drag to draw Linear Gradient");
         if consume_dismiss_overlay_key(ui) {
             dismiss_overlay_tool(st, out);
         }
         return true;
     };
 
-    st.active_layer_idx = Some(l_idx);
-    st.active_component_idx = c_idx;
-
+    let _ = ensure_mask_layers(&mut recipe);
     let mut changed = false;
     let mut commit = false;
 
@@ -1372,83 +1629,120 @@ fn show_linear_mask_overlay(
     let p_end = source_to_screen(grad.end, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
     let p_mid = Pos2::new((p_start.x + p_end.x) * 0.5, (p_start.y + p_end.y) * 0.5);
 
-    let painter = ui.painter().with_clip_rect(photo_rect);
-    let accent = f.palette.accent;
-
-    // Guide line + feather perpendicular ticks.
-    let dir = p_end - p_start;
-    let len = dir.length().max(1.0);
-    let perp = Vec2::new(-dir.y / len, dir.x / len) * 28.0;
-    painter.line_segment([p_start - perp, p_start + perp], Stroke::new(1.2, Color32::from_white_alpha(190)));
-    painter.line_segment([p_end - perp, p_end + perp], Stroke::new(1.2, Color32::from_white_alpha(140)));
-    painter.line_segment([p_start, p_end], Stroke::new(2.2, Color32::from_black_alpha(130)));
-    painter.line_segment([p_start, p_end], Stroke::new(1.4, accent));
-
-    for (pt, r, fill) in [(p_start, 5.5, Color32::WHITE), (p_mid, 4.5, accent), (p_end, 5.5, Color32::WHITE)] {
-        painter.circle_filled(pt, r + 1.0, Color32::from_black_alpha(150));
-        painter.circle_filled(pt, r, fill);
-        painter.circle_stroke(pt, r, Stroke::new(1.2, accent));
-    }
-
-    let pill_rect = overlay_bottom_pill_rect(photo_rect, 210.0, 32.0);
     let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
-    let resp = ui.interact(photo_rect, drag_id, Sense::click_and_drag());
+    let pan_override = is_canvas_pan_override(ui.ctx());
+    let resp = ui.interact(photo_rect, drag_id, overlay_canvas_sense(ui.ctx(), Sense::click_and_drag()));
+    let hover_pos = resp
+        .hover_pos()
+        .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
+    let over_stack = hover_pos.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+    let started_in_stack = press_origin.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
 
-    if resp.drag_started()
+    let cur_drag = ui.ctx().data(|d| d.get_temp::<LinearDragState>(state_id));
+    let hover_zone = if !over_stack {
+        hover_pos.map(|p| linear_zone(p, p_start, p_end, GRADIENT_HANDLE_HIT_SLOP))
+    } else {
+        None
+    };
+
+    // Start drag (Swift `DevelopMaskOverlay.mouseDown` for `.linear`).
+    if !started_in_stack
+        && resp.drag_started()
         && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
-        && !pill_rect.contains(pos)
     {
-        let handle = if pos.distance(p_start) <= GRADIENT_HANDLE_HIT_SLOP {
-            LinearHandle::Start
-        } else if pos.distance(p_end) <= GRADIENT_HANDLE_HIT_SLOP {
-            LinearHandle::End
-        } else if pos.distance(p_mid) <= GRADIENT_HANDLE_HIT_SLOP {
-            LinearHandle::Mid
+        if cmd {
+            // `⌘`-drag draws a fresh linear gradient in place.
+            let p_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+            grad.start = p_src;
+            grad.end = p_src;
+            changed = true;
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    state_id,
+                    LinearDragState {
+                        kind: LinearDragKind::NewLinear,
+                        orig_start: p_src,
+                        orig_end: p_src,
+                        grab_src: p_src,
+                        grab_angle: 0.0,
+                    },
+                );
+            });
         } else {
-            LinearHandle::None
-        };
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                state_id,
-                LinearDragState { handle, orig_start: grad.start, orig_end: grad.end, start_ptr: pos },
-            );
-        });
+            let zone = linear_zone(pos, p_start, p_end, GRADIENT_HANDLE_HIT_SLOP);
+            let kind = match zone {
+                LinearZone::Start => LinearDragKind::SlideStart,
+                LinearZone::End => LinearDragKind::SlideEnd,
+                LinearZone::Inside => LinearDragKind::Move,
+                LinearZone::Outside => LinearDragKind::Rotate,
+            };
+            let grab_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+            let grab_angle = (pos.y - p_mid.y).atan2(pos.x - p_mid.x);
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    state_id,
+                    LinearDragState {
+                        kind,
+                        orig_start: grad.start,
+                        orig_end: grad.end,
+                        grab_src,
+                        grab_angle,
+                    },
+                );
+            });
+        }
     }
 
-    if resp.dragged()
+    let active_drag = ui.ctx().data(|d| d.get_temp::<LinearDragState>(state_id));
+    if (resp.dragged() || resp.drag_stopped())
         && let Some(pos) = resp.interact_pointer_pos()
-        && let Some(ds) = ui.ctx().data(|d| d.get_temp::<LinearDragState>(state_id))
-        && ds.handle != LinearHandle::None
+        && let Some(ds) = active_drag
+        && ds.kind != LinearDragKind::None
     {
-        match ds.handle {
-            LinearHandle::Start => {
-                let mut np = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                if shift {
-                    np = snap_point_15_deg(ds.orig_end, np);
-                }
-                grad.start = np;
+        if resp.dragged() {
+            st.is_mask_dragging = true;
+        }
+        match ds.kind {
+            LinearDragKind::SlideStart => {
+                let s0 = source_to_screen(ds.orig_start, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let e0 = source_to_screen(ds.orig_end, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let next_s = linear_slid(pos, e0, s0);
+                grad.start = screen_to_source_unclamped(next_s, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                grad.end = ds.orig_end;
                 changed = true;
             }
-            LinearHandle::End => {
-                let mut np = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                if shift {
-                    np = snap_point_15_deg(ds.orig_start, np);
-                }
-                grad.end = np;
+            LinearDragKind::SlideEnd => {
+                let s0 = source_to_screen(ds.orig_start, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let e0 = source_to_screen(ds.orig_end, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let next_e = linear_slid(pos, s0, e0);
+                grad.start = ds.orig_start;
+                grad.end = screen_to_source_unclamped(next_e, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
                 changed = true;
             }
-            LinearHandle::Mid => {
-                let p0 = screen_to_source(ds.start_ptr, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                let p1 = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                let dx = p1.x - p0.x;
-                let dy = p1.y - p0.y;
-                grad.start =
-                    NormalizedPoint::new((ds.orig_start.x + dx).clamp(0.0, 1.0), (ds.orig_start.y + dy).clamp(0.0, 1.0));
-                grad.end =
-                    NormalizedPoint::new((ds.orig_end.x + dx).clamp(0.0, 1.0), (ds.orig_end.y + dy).clamp(0.0, 1.0));
+            LinearDragKind::Move => {
+                let p_now = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let dx = p_now.x - ds.grab_src.x;
+                let dy = p_now.y - ds.grab_src.y;
+                grad.start = NormalizedPoint::new(ds.orig_start.x + dx, ds.orig_start.y + dy);
+                grad.end = NormalizedPoint::new(ds.orig_end.x + dx, ds.orig_end.y + dy);
                 changed = true;
             }
-            LinearHandle::None => {}
+            LinearDragKind::Rotate => {
+                let s0 = source_to_screen(ds.orig_start, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let e0 = source_to_screen(ds.orig_end, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let mid0 = Pos2::new((s0.x + e0.x) * 0.5, (s0.y + e0.y) * 0.5);
+                let ptr_angle = (pos.y - mid0.y).atan2(pos.x - mid0.x);
+                let (ns, ne) = linear_rotated(s0, e0, ds.grab_angle, ptr_angle, shift);
+                grad.start = screen_to_source_unclamped(ns, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                grad.end = screen_to_source_unclamped(ne, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                changed = true;
+            }
+            LinearDragKind::NewLinear => {
+                grad.start = ds.orig_start;
+                grad.end = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                changed = true;
+            }
+            LinearDragKind::None => {}
         }
         if let Some(layers) = recipe.mask_layers.as_mut()
             && let Some(l) = layers.get_mut(l_idx)
@@ -1462,14 +1756,55 @@ fn show_linear_mask_overlay(
         let had = ui
             .ctx()
             .data_mut(|d| d.remove_temp::<LinearDragState>(state_id))
-            .is_some_and(|ds| ds.handle != LinearHandle::None);
+            .is_some_and(|ds| ds.kind != LinearDragKind::None);
         ui.ctx().data_mut(|d| d.remove_temp::<LinearCreateDragState>(create_id));
         if had {
             commit = true;
         }
     }
 
-    show_simple_mask_done_pill(ui, pill_rect, st, f, out, "Linear Gradient");
+    // Cursor feedback (Swift `DevelopMaskOverlay.cursor`).
+    if !pan_override && !over_stack && !st.bare_photo_judging {
+        let axis_angle = (p_end.y - p_start.y).atan2(p_end.x - p_start.x);
+        if let Some(ds) = active_drag.filter(|d| d.kind != LinearDragKind::None && resp.dragged()) {
+            let icon = match ds.kind {
+                LinearDragKind::Move => CursorIcon::Grabbing,
+                LinearDragKind::SlideStart | LinearDragKind::SlideEnd => resize_cursor_for_angle(axis_angle),
+                LinearDragKind::Rotate => CursorIcon::Grabbing,
+                LinearDragKind::NewLinear | LinearDragKind::None => CursorIcon::Crosshair,
+            };
+            ui.ctx().set_cursor_icon(icon);
+        } else if let Some(z) = hover_zone {
+            let icon = if cmd {
+                CursorIcon::Crosshair
+            } else {
+                match z {
+                    LinearZone::Inside => CursorIcon::Grab,
+                    LinearZone::Start | LinearZone::End => resize_cursor_for_angle(axis_angle),
+                    LinearZone::Outside => CursorIcon::Grab,
+                }
+            };
+            ui.ctx().set_cursor_icon(icon);
+        }
+    }
+
+    // Render Swift-parity handles (hidden during Bare-Photo Judge Rule).
+    if !st.bare_photo_judging {
+        let p_s = source_to_screen(grad.start, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        let p_e = source_to_screen(grad.end, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        let lit_zone = cur_drag
+            .filter(|d| d.kind != LinearDragKind::None && resp.dragged())
+            .map(|d| match d.kind {
+                LinearDragKind::SlideStart => LinearZone::Start,
+                LinearDragKind::SlideEnd | LinearDragKind::NewLinear => LinearZone::End,
+                LinearDragKind::Move => LinearZone::Inside,
+                LinearDragKind::Rotate | LinearDragKind::None => LinearZone::Outside,
+            })
+            .or(hover_zone);
+        let painter = ui.painter().with_clip_rect(photo_rect);
+        draw_linear_handles_swift(&painter, photo_rect, p_s, p_e, lit_zone, f.palette.accent);
+    }
+
     if consume_dismiss_overlay_key(ui) {
         dismiss_overlay_tool(st, out);
     }
@@ -1477,32 +1812,217 @@ fn show_linear_mask_overlay(
     if commit {
         out.actions.push(Action::DevelopCommit(recipe));
     } else if changed {
-        out.actions.push(Action::DevelopPreview { recipe, wb_dragging: false });
+        out.actions.push(Action::DevelopPreview { recipe, wb_dragging: true });
     }
 
     true
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum RadialHandle {
-    #[default]
-    None,
-    Center,
-    RadiusX,
-    RadiusY,
-    Feather,
-    Create,
+/// Draws the three full-span perpendicular lines (Start solid, End solid, Mid dashed `[5, 4]`),
+/// the rotation guide line when outside/rotating, and crisp dots (`start`/`end` 6 pt, `mid` 4 pt),
+/// matching Swift `DevelopMaskOverlay.drawLinearHandles`.
+fn draw_linear_handles_swift(
+    painter: &egui::Painter,
+    bounds: Rect,
+    start: Pos2,
+    end: Pos2,
+    lit: Option<LinearZone>,
+    accent: Color32,
+) {
+    let mid = Pos2::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
+    let axis = end - start;
+    let len = axis.length();
+    if len > 0.5 {
+        let across = Vec2::new(-axis.y / len, axis.x / len);
+        let reach = bounds.width().hypot(bounds.height());
+        let span = across * reach;
+        stroke_halo_segment(painter, start - span, start + span, false, lit == Some(LinearZone::Start), accent);
+        stroke_halo_segment(painter, end - span, end + span, false, lit == Some(LinearZone::End), accent);
+        stroke_halo_segment(painter, mid - span, mid + span, true, lit == Some(LinearZone::Inside), accent);
+        if lit == Some(LinearZone::Outside) {
+            stroke_halo_segment(painter, start, end, true, true, accent);
+        }
+    }
+    paint_mask_dot(painter, start, 6.0, Color32::WHITE);
+    paint_mask_dot(painter, end, 6.0, Color32::WHITE);
+    paint_mask_dot(painter, mid, 4.0, Color32::WHITE);
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RadialZone {
+    #[default]
+    Outside,
+    Center,
+    Inside,
+    Outline,
+    Feather,
+    Knob,
+    FeatherDot,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RadialDragKind {
+    #[default]
+    None,
+    Move,
+    Resize,
+    Knob,
+    Rotate,
+    Feather,
+    NewRadial,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct RadialDragState {
-    handle: RadialHandle,
+    kind: RadialDragKind,
+    orig: RadialGradient,
+    grab_src: NormalizedPoint,
+    grab_angle: f64,
+    weights: (f64, f64),
+    anchored: bool,
+}
+
+impl Default for RadialDragState {
+    fn default() -> Self {
+        Self {
+            kind: RadialDragKind::None,
+            orig: RadialGradient {
+                center: NormalizedPoint::new(0.5, 0.5),
+                radius_x: 0.25,
+                radius_y: 0.18,
+                angle: 0.0,
+                feather: 50.0,
+                falloff: RadialFalloff::Plain,
+                tone: 0.0,
+                color: 0.0,
+            },
+            grab_src: NormalizedPoint::new(0.5, 0.5),
+            grab_angle: 0.0,
+            weights: (1.0, 1.0),
+            anchored: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct RadialCreateDragState {
     center_src: NormalizedPoint,
     cur_src: NormalizedPoint,
+}
+
+/// View-space scale: logical screen points per source pixel.
+fn source_px_to_screen_scale(image_rect: Rect, geom: Option<&Geometry>, frame_size: (f64, f64)) -> f64 {
+    let (turned_w, turned_h) = match geom {
+        Some(g) => GeometryMath::turned_size(frame_size, g),
+        None => frame_size,
+    };
+    let crop_w = match geom {
+        Some(g) => GeometryMath::effective_crop(g, (turned_w, turned_h)).width,
+        None => 1.0,
+    };
+    let crop_w_px = (crop_w * turned_w).max(1.0);
+    (f64::from(image_rect.width()) / crop_w_px).max(1e-4)
+}
+
+/// Pure radial zone classification (exact mirror of Swift `GradientHandles.radialZone`).
+fn radial_zone_from_local(
+    lx: f64,
+    ly: f64,
+    rx: f64,
+    ry: f64,
+    feather: f64,
+    scale: f64,
+    slop: f64,
+) -> RadialZone {
+    let dist = lx.hypot(ly);
+    if dist * scale <= slop {
+        return RadialZone::Center;
+    }
+    let rx = rx.max(1.0);
+    let ry = ry.max(1.0);
+    let rho = (lx / rx).hypot(ly / ry);
+    let reach = if rho > 1e-6 { dist / rho } else { rx };
+    let ring = 1.0 + feather.clamp(0.0, 100.0) / 100.0;
+    if (rho - 1.0).abs() * reach * scale <= slop {
+        return RadialZone::Outline;
+    }
+    if feather > 0.0 && (rho - ring).abs() * reach * scale <= slop {
+        return RadialZone::Feather;
+    }
+    if rho < 1.0 {
+        RadialZone::Inside
+    } else if feather > 0.0 && rho < ring {
+        RadialZone::Feather
+    } else {
+        RadialZone::Outside
+    }
+}
+
+/// Smooth axis resize weights `(cos²φ, sin²φ)` (Swift `GradientHandles.resizeWeights`).
+fn radial_resize_weights(lx: f64, ly: f64, rx: f64, ry: f64) -> (f64, f64) {
+    let phi = (ly / ry.max(1.0)).atan2(lx / rx.max(1.0));
+    let c = phi.cos();
+    let s = phi.sin();
+    (c * c, s * s)
+}
+
+/// Applies directional radial resize with optional `Shift` proportional scaling and
+/// `Option` anchored opposite edge (Swift `GradientHandles.resized`).
+fn radial_resized(
+    orig: &RadialGradient,
+    lx: f64,
+    ly: f64,
+    weights: (f64, f64),
+    proportional: bool,
+    anchored: bool,
+    frame_size: (f64, f64),
+) -> RadialGradient {
+    let src_w = frame_size.0.max(1.0);
+    let src_h = frame_size.1.max(1.0);
+    let long = src_w.max(src_h);
+    let rx = (orig.radius_x * long).max(1.0);
+    let ry = (orig.radius_y * long).max(1.0);
+    let rho = (lx / rx).hypot(ly / ry);
+    let grow = rho - 1.0;
+    let w = if proportional { (1.0, 1.0) } else { weights };
+    let min_r = 0.002 * long;
+    let new_rx = (rx * (1.0 + grow * w.0)).max(min_r);
+    let new_ry = (ry * (1.0 + grow * w.1)).max(min_r);
+
+    let mut out = *orig;
+    out.radius_x = (new_rx / long).clamp(0.002, 2.0);
+    out.radius_y = (new_ry / long).clamp(0.002, 2.0);
+
+    if anchored {
+        let sign_x = if lx >= 0.0 { 1.0 } else { -1.0 };
+        let sign_y = if ly >= 0.0 { 1.0 } else { -1.0 };
+        let shift_lx = (new_rx - rx) * sign_x * w.0;
+        let shift_ly = (new_ry - ry) * sign_y * w.1;
+        let (sin_a, cos_a) = orig.angle.to_radians().sin_cos();
+        let dx_px = shift_lx * cos_a - shift_ly * sin_a;
+        let dy_px = shift_lx * sin_a + shift_ly * cos_a;
+        out.center = NormalizedPoint::new(orig.center.x + dx_px / src_w, orig.center.y + dy_px / src_h);
+    }
+    out
+}
+
+fn wrap_angle_deg(mut deg: f64) -> f64 {
+    deg = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if deg <= -180.0 { deg + 360.0 } else { deg }
+}
+
+fn radial_pointer_angle_deg(
+    center: NormalizedPoint,
+    pos: Pos2,
+    image_rect: Rect,
+    geom: Option<&Geometry>,
+    ks: Option<&Keystone>,
+    frame_size: (f64, f64),
+) -> f64 {
+    let src = screen_to_source_unclamped(pos, image_rect, geom, ks, frame_size);
+    let dx = (src.x - center.x) * frame_size.0.max(1.0);
+    let dy = (src.y - center.y) * frame_size.1.max(1.0);
+    dy.atan2(dx).to_degrees()
 }
 
 fn build_radial_from_drag(
@@ -1515,24 +2035,23 @@ fn build_radial_from_drag(
     let src_w = frame_size.0.max(1.0);
     let src_h = frame_size.1.max(1.0);
     let long = src_w.max(src_h);
-    let dx_px = (cur.x - center.x) * src_w;
-    let dy_px = (cur.y - center.y) * src_h;
-    let dist_px = dx_px.hypot(dy_px);
-    let mut angle = if dist_px > 1.0 { dy_px.atan2(dx_px).to_degrees() } else { 0.0 };
-    if shift {
-        angle = (angle / 15.0).round() * 15.0;
-    }
-    let rx = (dist_px / long).clamp(0.02, 1.5);
-    let ry = if is_control_point { rx } else { (rx * 0.8).clamp(0.02, 1.5) };
+    let dx_px = ((cur.x - center.x) * src_w).abs();
+    let dy_px = ((cur.y - center.y) * src_h).abs();
+    let (rx, ry) = if is_control_point || shift {
+        let r = (dx_px.hypot(dy_px) / long).clamp(0.002, 1.5);
+        (r, r)
+    } else {
+        ((dx_px / long).clamp(0.002, 1.5), (dy_px / long).clamp(0.002, 1.5))
+    };
     RadialGradient {
         center,
         radius_x: rx,
         radius_y: ry,
-        angle,
-        feather: if is_control_point { 60.0 } else { 50.0 },
+        angle: 0.0,
+        feather: if is_control_point { 100.0 } else { 50.0 },
         falloff: if is_control_point { RadialFalloff::Bell } else { RadialFalloff::Plain },
-        tone: if is_control_point { 35.0 } else { 0.0 },
-        color: if is_control_point { 35.0 } else { 0.0 },
+        tone: if is_control_point { 50.0 } else { 0.0 },
+        color: if is_control_point { 50.0 } else { 0.0 },
     }
 }
 
@@ -1551,55 +2070,43 @@ fn show_radial_mask_overlay(
     let ks = recipe.keystone;
     let frame_size = frame_size_for(f);
 
-    let (l_idx, c_idx, layer) = active_layer_and_component(
-        &mut recipe,
-        st,
-        || {
-            MaskShape::Radial(RadialGradient {
-                center: NormalizedPoint::new(0.5, 0.5),
-                radius_x: if is_control_point { 0.16 } else { 0.25 },
-                radius_y: if is_control_point { 0.16 } else { 0.20 },
-                angle: 0.0,
-                feather: 50.0,
-                falloff: if is_control_point { RadialFalloff::Bell } else { RadialFalloff::Plain },
-                tone: if is_control_point { 35.0 } else { 0.0 },
-                color: if is_control_point { 35.0 } else { 0.0 },
-            })
-        },
-        if is_control_point { "Control Point" } else { "Radial Gradient" },
-    );
-
     let drag_id = ui.make_persistent_id(("overlay-radial-grad", is_control_point));
     let state_id = drag_id.with("state");
     let create_id = drag_id.with("create");
-    let shift = ui.ctx().input(|i| i.modifiers.shift);
+    let (shift, alt, cmd) = ui.ctx().input(|i| (i.modifiers.shift, i.modifiers.alt, i.modifiers.command));
 
-    // If the active layer/component holds a different mask shape (e.g., Brush/AI/Linear),
-    // allow dragging directly on the canvas to create a new Radial Gradient / Control Point layer.
-    let MaskShape::Radial(mut grad) = layer.mask.components[c_idx].shape.clone() else {
-        let pill_rect = overlay_bottom_pill_rect(photo_rect, 250.0, 32.0);
-        let resp = ui.interact(photo_rect, drag_id, Sense::click_and_drag());
-        if resp.hovered() && resp.hover_pos().is_some_and(|p| !pill_rect.contains(p)) {
+    // Resolve existing active Radial component without creating phantom layers.
+    let existing_radial = recipe.effective_mask_layers().get(st.active_layer_idx.unwrap_or(usize::MAX)).and_then(|l| {
+        let ci = st.active_component_idx.min(l.mask.components.len().saturating_sub(1));
+        match l.mask.components.get(ci).map(|c| &c.shape) {
+            Some(MaskShape::Radial(g)) => Some((st.active_layer_idx.unwrap_or(0), ci, *g)),
+            _ => None,
+        }
+    });
+
+    let Some((l_idx, c_idx, mut grad)) = existing_radial else {
+        let pan_override = is_canvas_pan_override(ui.ctx());
+        let resp = ui.interact(photo_rect, drag_id, overlay_canvas_sense(ui.ctx(), Sense::click_and_drag()));
+        let hover_pos = resp
+            .hover_pos()
+            .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
+        let over_stack = hover_pos.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+        if !pan_override && resp.hovered() && !over_stack {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
 
         let mut create_state = ui.ctx().data(|d| d.get_temp::<RadialCreateDragState>(create_id));
-        let mut emit_preview = false;
         let mut emit_commit = false;
 
         let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
         if resp.drag_started()
             && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
-            && !pill_rect.contains(pos)
+            && !pointer_in_layer_slider_stack(ui.ctx(), pos)
         {
-            let center_src = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+            let center_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
             let cs = RadialCreateDragState { center_src, cur_src: center_src };
             create_state = Some(cs);
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(create_id, cs);
-                d.insert_temp(state_id, RadialDragState { handle: RadialHandle::Create });
-            });
-            emit_preview = true;
+            ui.ctx().data_mut(|d| d.insert_temp(create_id, cs));
         }
 
         if resp.dragged()
@@ -1609,67 +2116,58 @@ fn show_radial_mask_overlay(
             cs.cur_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
             create_state = Some(cs);
             ui.ctx().data_mut(|d| d.insert_temp(create_id, cs));
-            emit_preview = true;
+            st.is_mask_dragging = true;
         }
 
-        if resp.drag_stopped() {
-            if let Some(mut cs) = ui.ctx().data_mut(|d| d.remove_temp::<RadialCreateDragState>(create_id)) {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    cs.cur_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                }
-                create_state = Some(cs);
-                emit_commit = true;
+        if resp.drag_stopped()
+            && let Some(mut cs) = ui.ctx().data_mut(|d| d.remove_temp::<RadialCreateDragState>(create_id))
+        {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                cs.cur_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
             }
-            ui.ctx().data_mut(|d| d.remove_temp::<RadialDragState>(state_id));
+            create_state = Some(cs);
+            emit_commit = true;
         }
 
         if let Some(cs) = create_state {
             let new_grad = build_radial_from_drag(cs.center_src, cs.cur_src, frame_size, is_control_point, shift);
             let painter = ui.painter().with_clip_rect(photo_rect);
-            let accent = f.palette.accent;
-            let outer_pts = radial_ellipse_points(&new_grad, 1.0, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-            painter.add(Shape::line(outer_pts.clone(), Stroke::new(2.0, Color32::from_black_alpha(120))));
-            painter.add(Shape::line(outer_pts, Stroke::new(1.3, accent)));
-            let c_px = source_to_screen(new_grad.center, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-            painter.circle_filled(c_px, 6.0, accent);
+            let px_scale = source_px_to_screen_scale(image_rect, geom.as_ref(), frame_size);
+            draw_radial_handles_swift(
+                &painter,
+                &new_grad,
+                image_rect,
+                geom.as_ref(),
+                ks.as_ref(),
+                frame_size,
+                px_scale,
+                Some(RadialZone::Outline),
+                f.palette.accent,
+            );
 
-            if emit_commit || emit_preview {
+            if emit_commit {
                 let layers = ensure_mask_layers(&mut recipe);
                 let n = layers.len() + 1;
-                let base = if is_control_point { "Control Point" } else { "Radial Gradient" };
                 layers.push(MaskLayer::new(
-                    format!("{base} {n}"),
+                    format!("Layer {n}"),
                     SwiftMask { components: vec![MaskComponent::new(MaskShape::Radial(new_grad))], feather: 0.0 },
                     EditRecipe::default(),
                 ));
                 st.active_layer_idx = Some(layers.len() - 1);
                 st.active_component_idx = 0;
-                if emit_commit {
-                    out.actions.push(Action::DevelopCommit(recipe));
-                } else {
-                    out.actions.push(Action::DevelopPreview { recipe, wb_dragging: false });
-                }
+                out.actions.push(Action::DevelopCommit(recipe));
             }
         }
 
-        let prompt = if is_control_point {
-            "Drag to place Control Point"
-        } else {
-            "Drag to draw Radial Gradient"
-        };
-        show_simple_mask_done_pill(ui, pill_rect, st, f, out, prompt);
         if consume_dismiss_overlay_key(ui) {
             dismiss_overlay_tool(st, out);
         }
         return true;
     };
 
-    st.active_layer_idx = Some(l_idx);
-    st.active_component_idx = c_idx;
-
+    let _ = ensure_mask_layers(&mut recipe);
     let mut changed = false;
     let mut commit = false;
-    let mut wb_dragging = false;
 
     // Arrow-key nudging (`1 px`, `Shift` = `10 px` in output photo coordinates).
     if let Some((dx_px, dy_px)) = consume_gradient_nudge(ui) {
@@ -1686,270 +2184,195 @@ fn show_radial_mask_overlay(
     let src_w = frame_size.0.max(1.0);
     let src_h = frame_size.1.max(1.0);
     let long = src_w.max(src_h);
+    let px_scale = source_px_to_screen_scale(image_rect, geom.as_ref(), frame_size);
     let rx_px = (grad.radius_x * long).max(1.0);
     let ry_px = (grad.radius_y * long).max(1.0);
-    let inner_scale = (1.0 - grad.feather / 100.0).clamp(0.05, 0.99);
+    let ring = 1.0 + grad.feather.clamp(0.0, 100.0) / 100.0;
 
     let center_px = source_to_screen(grad.center, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-    let h_rx = radial_local_to_screen(&grad, rx_px, 0.0, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-    let h_ry = radial_local_to_screen(&grad, 0.0, ry_px, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-    let h_feather =
-        radial_local_to_screen(&grad, -rx_px * inner_scale, 0.0, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+    let knob_px = radial_local_to_screen(
+        &grad,
+        rx_px + 26.0 / px_scale.max(0.001),
+        0.0,
+        image_rect,
+        geom.as_ref(),
+        ks.as_ref(),
+        frame_size,
+    );
+    let f45 = std::f64::consts::FRAC_1_SQRT_2;
+    let feather_dot_px = radial_local_to_screen(
+        &grad,
+        rx_px * ring * f45,
+        ry_px * ring * f45,
+        image_rect,
+        geom.as_ref(),
+        ks.as_ref(),
+        frame_size,
+    );
 
-    // Bare-Photo Judge Rule: hide mask & handles while dragging any slider in LayerSliderStack.
-    let judging_bare = is_control_point && bare_photo_judging_active(ui.ctx());
-    let painter = ui.painter().with_clip_rect(photo_rect);
-    let accent = f.palette.accent;
-
-    if !judging_bare {
-        // Outer ellipse & inner feather ellipse projected through `source_to_screen` (64 segments).
-        let outer_pts = radial_ellipse_points(&grad, 1.0, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-        let inner_pts = radial_ellipse_points(&grad, inner_scale, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-        painter.add(Shape::line(outer_pts.clone(), Stroke::new(2.0, Color32::from_black_alpha(120))));
-        painter.add(Shape::line(outer_pts, Stroke::new(1.3, accent)));
-        painter.add(Shape::line(inner_pts, Stroke::new(1.0, Color32::from_white_alpha(150))));
-
-        for (pt, r, fill) in [
-            (center_px, 6.0, accent),
-            (h_rx, 5.0, Color32::WHITE),
-            (h_ry, 5.0, Color32::WHITE),
-            (h_feather, 4.5, Color32::from_rgb(0xf5, 0xd0, 0x42)),
-        ] {
-            painter.circle_filled(pt, r + 1.0, Color32::from_black_alpha(150));
-            painter.circle_filled(pt, r, fill);
-            painter.circle_stroke(pt, r, Stroke::new(1.2, accent));
-        }
-    }
-
-    let active_handle_drag = ui
-        .ctx()
-        .data(|d| d.get_temp::<RadialDragState>(state_id))
-        .is_some_and(|ds| ds.handle != RadialHandle::None);
-
-    // Floating `LayerSliderStack` card next to selected ControlPoint (hidden while actively dragging handle).
-    let mut stack_rect = Rect::NOTHING;
-    if is_control_point && !active_handle_drag {
-        let stack_h = 202.0;
-        let prefer_right = center_px.x + 22.0 + LAYER_SLIDER_STACK_WIDTH <= photo_rect.max.x - 10.0;
-        let sx = if prefer_right {
-            center_px.x + 22.0
-        } else {
-            (center_px.x - 22.0 - LAYER_SLIDER_STACK_WIDTH).max(photo_rect.min.x + 10.0)
-        };
-        let sy = (center_px.y - stack_h * 0.5).clamp(
-            photo_rect.min.y + 42.0,
-            (photo_rect.max.y - stack_h - 48.0).max(photo_rect.min.y + 42.0),
+    let hit_radial_zone = |pos: Pos2, g: &RadialGradient| -> RadialZone {
+        let cur_rx = (g.radius_x * long).max(1.0);
+        let cur_ry = (g.radius_y * long).max(1.0);
+        let cur_ring = 1.0 + g.feather.clamp(0.0, 100.0) / 100.0;
+        let k_px = radial_local_to_screen(
+            g,
+            cur_rx + 26.0 / px_scale.max(0.001),
+            0.0,
+            image_rect,
+            geom.as_ref(),
+            ks.as_ref(),
+            frame_size,
         );
-        stack_rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(LAYER_SLIDER_STACK_WIDTH, stack_h));
-
-        let is_light = f.surround_bg.is_light();
-        let glass_p = widgets::glass_ink_palette(f.palette, is_light);
-        let glass_active = liquid_glass_active(st, f);
-        let mut any_slider_dragging = false;
-        let mut close_tool = false;
-
-        ui.scope_builder(UiBuilder::new().max_rect(stack_rect), |ui| {
-            overlay_glass_card_frame(ui, out, is_light, glass_active, |ui| {
-                if let Some(layers) = recipe.mask_layers.as_mut()
-                    && let Some(layer) = layers.get_mut(l_idx)
-                {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&layer.name).font(FontId::new(11.0, semibold())).color(glass_p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if overlay_pill_button(ui, &glass_p, "Done", false).clicked() {
-                                close_tool = true;
-                            }
-                        });
-                    });
-                    ui.add_space(3.0);
-
-                    // 1. Range / Sensitivity (`grad.tone` & `grad.color`).
-                    let mut range_pct = ((grad.tone + grad.color) * 0.5).clamp(0.0, 100.0) as f32;
-                    let r_range =
-                        widgets::precision_slider(ui, &glass_p, "cp-range", "Range", &mut range_pct, 0.0..=100.0, 35.0, 0, "%");
-                    if r_range.changed {
-                        grad.tone = f64::from(range_pct);
-                        grad.color = f64::from(range_pct);
-                        if let Some(comp) = layer.mask.components.get_mut(c_idx) {
-                            comp.shape = MaskShape::Radial(grad);
-                        }
-                        changed = true;
-                    }
-                    any_slider_dragging |= r_range.dragging;
-                    commit |= r_range.stopped;
-
-                    let adj = &mut *layer.adjustments;
-                    let mut exp = adj.exposure.unwrap_or_default();
-
-                    // 2. Exposure
-                    let mut ev = exp.exposure as f32;
-                    let r_ev =
-                        widgets::precision_slider(ui, &glass_p, "cp-ev", "Exposure", &mut ev, -4.0..=4.0, 0.0, 2, " EV");
-                    if r_ev.changed {
-                        exp.exposure = f64::from(ev);
-                        adj.exposure = (!exp.is_identity()).then_some(exp);
-                        changed = true;
-                    }
-                    any_slider_dragging |= r_ev.dragging;
-                    commit |= r_ev.stopped;
-
-                    // 3. Contrast
-                    let mut con = exp.contrast as f32;
-                    let r_con =
-                        widgets::precision_slider(ui, &glass_p, "cp-con", "Contrast", &mut con, -100.0..=100.0, 0.0, 0, "");
-                    if r_con.changed {
-                        exp.contrast = f64::from(con);
-                        adj.exposure = (!exp.is_identity()).then_some(exp);
-                        changed = true;
-                    }
-                    any_slider_dragging |= r_con.dragging;
-                    commit |= r_con.stopped;
-
-                    // 4. Saturation
-                    let mut sat = exp.saturation as f32;
-                    let r_sat = widgets::precision_slider(
-                        ui,
-                        &glass_p,
-                        "cp-sat",
-                        "Saturation",
-                        &mut sat,
-                        -100.0..=100.0,
-                        0.0,
-                        0,
-                        "",
-                    );
-                    if r_sat.changed {
-                        exp.saturation = f64::from(sat);
-                        adj.exposure = (!exp.is_identity()).then_some(exp);
-                        changed = true;
-                    }
-                    any_slider_dragging |= r_sat.dragging;
-                    commit |= r_sat.stopped;
-
-                    // 5. Warmth (perceptual Mired Kelvin temperature on layer white balance).
-                    let mut temp = adj
-                        .white_balance
-                        .and_then(|w| w.temperature)
-                        .unwrap_or(WhiteBalance::NEUTRAL_TEMP) as f32;
-                    let r_wb = widgets::edit_slider_v2(
-                        ui,
-                        &glass_p,
-                        "cp-warmth",
-                        "Warmth",
-                        &mut temp,
-                        2000.0..=50000.0,
-                        WhiteBalance::NEUTRAL_TEMP as f32,
-                        0,
-                        " K",
-                        SliderGradient::Kelvin,
-                        SliderScale::Mired,
-                    );
-                    if r_wb.changed {
-                        let mut wb = adj.white_balance.unwrap_or_default();
-                        if (f64::from(temp) - WhiteBalance::NEUTRAL_TEMP).abs() < 1.0 && wb.tint.is_none() {
-                            wb.temperature = None;
-                        } else {
-                            wb.temperature = Some(f64::from(temp));
-                        }
-                        adj.white_balance = (!wb.is_identity()).then_some(wb);
-                        changed = true;
-                    }
-                    wb_dragging |= r_wb.dragging;
-                    any_slider_dragging |= r_wb.dragging;
-                    commit |= r_wb.stopped;
-                }
-            });
-        });
-
-        set_bare_photo_judging(ui.ctx(), any_slider_dragging);
-        if close_tool {
-            dismiss_overlay_tool(st, out);
+        if pos.distance(k_px) <= MASK_DOT_HIT_SLOP {
+            return RadialZone::Knob;
         }
-    }
-
-    let pill_rect = if is_control_point {
-        Rect::NOTHING
-    } else {
-        overlay_bottom_pill_rect(photo_rect, 210.0, 32.0)
+        let fd_px = radial_local_to_screen(
+            g,
+            cur_rx * cur_ring * f45,
+            cur_ry * cur_ring * f45,
+            image_rect,
+            geom.as_ref(),
+            ks.as_ref(),
+            frame_size,
+        );
+        if pos.distance(fd_px) <= MASK_DOT_HIT_SLOP {
+            return RadialZone::FeatherDot;
+        }
+        let (lx, ly) = radial_screen_to_local(g, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        radial_zone_from_local(lx, ly, cur_rx, cur_ry, g.feather, px_scale, f64::from(GRADIENT_HANDLE_HIT_SLOP))
     };
 
-    // Handle dragging on the radial handles (ignore pointer inside LayerSliderStack or Done pill).
     let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
-    let pointer_in_hud = press_origin
-        .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()))
-        .is_some_and(|p| stack_rect.contains(p) || pill_rect.contains(p));
-    let resp = ui.interact(photo_rect, drag_id, Sense::click_and_drag());
+    let pan_override = is_canvas_pan_override(ui.ctx());
+    let resp = ui.interact(photo_rect, drag_id, overlay_canvas_sense(ui.ctx(), Sense::click_and_drag()));
+    let hover_pos = resp
+        .hover_pos()
+        .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
+    let over_stack = hover_pos.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+    let started_in_stack = press_origin.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
 
-    if !pointer_in_hud
+    let hover_zone = if !over_stack { hover_pos.map(|p| hit_radial_zone(p, &grad)) } else { None };
+
+    if !started_in_stack
         && resp.drag_started()
         && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
     {
-        let handle = if pos.distance(center_px) <= GRADIENT_HANDLE_HIT_SLOP {
-            RadialHandle::Center
-        } else if pos.distance(h_rx) <= GRADIENT_HANDLE_HIT_SLOP {
-            RadialHandle::RadiusX
-        } else if pos.distance(h_ry) <= GRADIENT_HANDLE_HIT_SLOP {
-            RadialHandle::RadiusY
-        } else if pos.distance(h_feather) <= GRADIENT_HANDLE_HIT_SLOP {
-            RadialHandle::Feather
+        let p_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        if cmd {
+            // `⌘`-drag draws a fresh radial ellipse from center outward, preserving falloff/selectivity/feather.
+            grad.center = p_src;
+            grad.radius_x = 0.002;
+            grad.radius_y = 0.002;
+            grad.angle = 0.0;
+            changed = true;
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    state_id,
+                    RadialDragState {
+                        kind: RadialDragKind::NewRadial,
+                        orig: grad,
+                        grab_src: p_src,
+                        grab_angle: 0.0,
+                        weights: (1.0, 1.0),
+                        anchored: false,
+                    },
+                );
+            });
         } else {
-            RadialHandle::None
-        };
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(state_id, RadialDragState { handle });
-        });
+            let zone = hit_radial_zone(pos, &grad);
+            let (lx, ly) = radial_screen_to_local(&grad, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+            let weights = radial_resize_weights(lx, ly, rx_px, ry_px);
+            let grab_angle = radial_pointer_angle_deg(grad.center, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+            let kind = match zone {
+                RadialZone::Center | RadialZone::Inside => RadialDragKind::Move,
+                RadialZone::Outline => RadialDragKind::Resize,
+                RadialZone::Knob => RadialDragKind::Knob,
+                RadialZone::Outside => RadialDragKind::Rotate,
+                RadialZone::Feather | RadialZone::FeatherDot => RadialDragKind::Feather,
+            };
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    state_id,
+                    RadialDragState {
+                        kind,
+                        orig: grad,
+                        grab_src: p_src,
+                        grab_angle,
+                        weights,
+                        anchored: alt,
+                    },
+                );
+            });
+        }
     }
 
+    let active_drag = ui.ctx().data(|d| d.get_temp::<RadialDragState>(state_id));
     if (resp.dragged() || resp.drag_stopped())
         && let Some(pos) = resp.interact_pointer_pos()
-        && let Some(ds) = ui.ctx().data(|d| d.get_temp::<RadialDragState>(state_id))
-        && ds.handle != RadialHandle::None
+        && let Some(ds) = active_drag
+        && ds.kind != RadialDragKind::None
     {
-        match ds.handle {
-            RadialHandle::Center => {
-                grad.center = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        if resp.dragged() {
+            st.is_mask_dragging = true;
+        }
+        match ds.kind {
+            RadialDragKind::Move => {
+                let p_now = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                grad.center = NormalizedPoint::new(
+                    ds.orig.center.x + (p_now.x - ds.grab_src.x),
+                    ds.orig.center.y + (p_now.y - ds.grab_src.y),
+                );
                 changed = true;
             }
-            RadialHandle::RadiusX => {
-                let src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                let dx_px = (src.x - grad.center.x) * src_w;
-                let dy_px = (src.y - grad.center.y) * src_h;
-                let mut angle = dy_px.atan2(dx_px).to_degrees();
+            RadialDragKind::Resize => {
+                let (lx, ly) = radial_screen_to_local(&ds.orig, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let proportional = shift || (is_control_point && (ds.orig.radius_x - ds.orig.radius_y).abs() < 1e-4);
+                grad = radial_resized(&ds.orig, lx, ly, ds.weights, proportional, ds.anchored, frame_size);
+                changed = true;
+            }
+            RadialDragKind::Knob => {
+                let mut angle =
+                    radial_pointer_angle_deg(ds.orig.center, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
                 if shift {
                     angle = (angle / 15.0).round() * 15.0;
                 }
-                grad.angle = angle;
-                let (sin_a, cos_a) = grad.angle.to_radians().sin_cos();
-                let lx_px = (dx_px * cos_a + dy_px * sin_a).abs().max(dx_px.hypot(dy_px) * 0.25);
-                grad.radius_x = (lx_px / long).clamp(0.02, 1.5);
-                if is_control_point {
-                    grad.radius_y = grad.radius_x;
+                grad.angle = wrap_angle_deg(angle);
+                changed = true;
+            }
+            RadialDragKind::Rotate => {
+                let ptr_angle =
+                    radial_pointer_angle_deg(ds.orig.center, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let mut angle = ds.orig.angle + (ptr_angle - ds.grab_angle);
+                if shift {
+                    angle = (angle / 15.0).round() * 15.0;
+                }
+                grad.angle = wrap_angle_deg(angle);
+                changed = true;
+            }
+            RadialDragKind::Feather => {
+                let (lx, ly) = radial_screen_to_local(&ds.orig, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let orig_rx = (ds.orig.radius_x * long).max(1.0);
+                let orig_ry = (ds.orig.radius_y * long).max(1.0);
+                let rho = (lx / orig_rx).hypot(ly / orig_ry);
+                grad.feather = ((rho - 1.0) * 100.0).clamp(0.0, 100.0);
+                changed = true;
+            }
+            RadialDragKind::NewRadial => {
+                let p_now = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                let dx_px = ((p_now.x - ds.orig.center.x) * src_w).abs();
+                let dy_px = ((p_now.y - ds.orig.center.y) * src_h).abs();
+                grad = ds.orig;
+                if shift {
+                    let r = (dx_px.hypot(dy_px) / long).clamp(0.002, 1.5);
+                    grad.radius_x = r;
+                    grad.radius_y = r;
+                } else {
+                    grad.radius_x = (dx_px / long).clamp(0.002, 1.5);
+                    grad.radius_y = (dy_px / long).clamp(0.002, 1.5);
                 }
                 changed = true;
             }
-            RadialHandle::RadiusY => {
-                let (_, ly_px) = radial_screen_to_local(&grad, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                grad.radius_y = (ly_px.abs() / long).clamp(0.02, 1.5);
-                if is_control_point {
-                    grad.radius_x = grad.radius_y;
-                }
-                changed = true;
-            }
-            RadialHandle::Feather => {
-                let (lx_px, ly_px) =
-                    radial_screen_to_local(&grad, pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                let rx_cur = (grad.radius_x * long).max(1.0);
-                let ry_cur = (grad.radius_y * long).max(1.0);
-                let frac = (lx_px / rx_cur).hypot(ly_px / ry_cur).clamp(0.0, 1.0);
-                grad.feather = ((1.0 - frac) * 100.0).clamp(0.0, 100.0);
-                changed = true;
-            }
-            RadialHandle::Create => {
-                let src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                grad = build_radial_from_drag(grad.center, src, frame_size, is_control_point, shift);
-                changed = true;
-            }
-            RadialHandle::None => {}
+            RadialDragKind::None => {}
         }
         if let Some(layers) = recipe.mask_layers.as_mut()
             && let Some(l) = layers.get_mut(l_idx)
@@ -1963,16 +2386,70 @@ fn show_radial_mask_overlay(
         let had = ui
             .ctx()
             .data_mut(|d| d.remove_temp::<RadialDragState>(state_id))
-            .is_some_and(|ds| ds.handle != RadialHandle::None);
+            .is_some_and(|ds| ds.kind != RadialDragKind::None);
         ui.ctx().data_mut(|d| d.remove_temp::<RadialCreateDragState>(create_id));
         if had {
             commit = true;
         }
     }
 
-    if !is_control_point {
-        show_simple_mask_done_pill(ui, pill_rect, st, f, out, "Radial Gradient");
+    // Cursor feedback (Swift `DevelopMaskOverlay.cursor`).
+    if !pan_override && !over_stack && !st.bare_photo_judging {
+        let ray_angle = hover_pos
+            .or_else(|| resp.interact_pointer_pos())
+            .map_or(0.0_f32, |p| (p.y - center_px.y).atan2(p.x - center_px.x));
+        if let Some(ds) = active_drag.filter(|d| d.kind != RadialDragKind::None && resp.dragged()) {
+            let icon = match ds.kind {
+                RadialDragKind::Move => CursorIcon::Grabbing,
+                RadialDragKind::Resize | RadialDragKind::Feather => resize_cursor_for_angle(ray_angle),
+                RadialDragKind::Knob | RadialDragKind::Rotate => CursorIcon::Grabbing,
+                RadialDragKind::NewRadial | RadialDragKind::None => CursorIcon::Crosshair,
+            };
+            ui.ctx().set_cursor_icon(icon);
+        } else if let Some(z) = hover_zone {
+            let icon = if cmd {
+                CursorIcon::Crosshair
+            } else {
+                match z {
+                    RadialZone::Center | RadialZone::Inside => CursorIcon::Grab,
+                    RadialZone::Outline | RadialZone::Feather | RadialZone::FeatherDot => {
+                        resize_cursor_for_angle(ray_angle)
+                    }
+                    RadialZone::Knob | RadialZone::Outside => CursorIcon::Grab,
+                }
+            };
+            ui.ctx().set_cursor_icon(icon);
+        }
     }
+
+    // Render Swift-parity radial handles (hidden during Bare-Photo Judge Rule).
+    let _ = (knob_px, feather_dot_px);
+    if !st.bare_photo_judging {
+        let lit_zone = active_drag
+            .filter(|d| d.kind != RadialDragKind::None && resp.dragged())
+            .map(|d| match d.kind {
+                RadialDragKind::Move => RadialZone::Inside,
+                RadialDragKind::Resize | RadialDragKind::NewRadial => RadialZone::Outline,
+                RadialDragKind::Knob => RadialZone::Knob,
+                RadialDragKind::Rotate => RadialZone::Outside,
+                RadialDragKind::Feather => RadialZone::Feather,
+                RadialDragKind::None => RadialZone::Outside,
+            })
+            .or(hover_zone);
+        let painter = ui.painter().with_clip_rect(photo_rect);
+        draw_radial_handles_swift(
+            &painter,
+            &grad,
+            image_rect,
+            geom.as_ref(),
+            ks.as_ref(),
+            frame_size,
+            px_scale,
+            lit_zone,
+            f.palette.accent,
+        );
+    }
+
     if consume_dismiss_overlay_key(ui) {
         dismiss_overlay_tool(st, out);
     }
@@ -1980,34 +2457,72 @@ fn show_radial_mask_overlay(
     if commit {
         out.actions.push(Action::DevelopCommit(recipe));
     } else if changed {
-        out.actions.push(Action::DevelopPreview { recipe, wb_dragging });
+        out.actions.push(Action::DevelopPreview { recipe, wb_dragging: true });
     }
 
     true
 }
 
+/// Draws Swift-parity radial handles: solid main ellipse (`scale = 1`), outer dashed feather ring
+/// (`scale = 1 + feather/100`), 4 axis dots, center pin, yellow rotation knob (`26 pt` stem off `+x`),
+/// and teal feather dot at `45°` (Swift `DevelopMaskOverlay.drawRadialHandles`).
+#[allow(clippy::too_many_arguments)]
+fn draw_radial_handles_swift(
+    painter: &egui::Painter,
+    grad: &RadialGradient,
+    image_rect: Rect,
+    geom: Option<&Geometry>,
+    ks: Option<&Keystone>,
+    frame_size: (f64, f64),
+    px_scale: f64,
+    lit: Option<RadialZone>,
+    accent: Color32,
+) {
+    let long = frame_size.0.max(frame_size.1).max(1.0);
+    let rx_px = (grad.radius_x * long).max(1.0);
+    let ry_px = (grad.radius_y * long).max(1.0);
+    let ring = 1.0 + grad.feather.clamp(0.0, 100.0) / 100.0;
+
+    let main_pts = radial_ellipse_points(grad, 1.0, image_rect, geom, ks, frame_size);
+    let outline_lit = matches!(lit, Some(RadialZone::Outline | RadialZone::Outside));
+    stroke_halo_polyline(painter, &main_pts, false, outline_lit, accent);
+
+    if grad.feather > 0.0 {
+        let feather_pts = radial_ellipse_points(grad, ring, image_rect, geom, ks, frame_size);
+        let feather_lit = matches!(lit, Some(RadialZone::Feather | RadialZone::FeatherDot));
+        stroke_halo_polyline(painter, &feather_pts, true, feather_lit, accent);
+    }
+
+    // 4 axis dots at (±rx, 0) and (0, ±ry).
+    let px_pos = radial_local_to_screen(grad, rx_px, 0.0, image_rect, geom, ks, frame_size);
+    let px_neg = radial_local_to_screen(grad, -rx_px, 0.0, image_rect, geom, ks, frame_size);
+    let py_pos = radial_local_to_screen(grad, 0.0, ry_px, image_rect, geom, ks, frame_size);
+    let py_neg = radial_local_to_screen(grad, 0.0, -ry_px, image_rect, geom, ks, frame_size);
+    for pt in [px_pos, px_neg, py_pos, py_neg] {
+        paint_mask_dot(painter, pt, 4.0, Color32::WHITE);
+    }
+
+    // Rotation knob: 26 pt stem off +x axis end, yellow fill.
+    let knob = radial_local_to_screen(grad, rx_px + 26.0 / px_scale.max(0.001), 0.0, image_rect, geom, ks, frame_size);
+    stroke_halo_segment(painter, px_pos, knob, false, lit == Some(RadialZone::Knob), accent);
+    let yellow = Color32::from_rgb(0xff, 0xd6, 0x0a);
+    paint_mask_dot(painter, knob, if lit == Some(RadialZone::Knob) { 6.0 } else { 5.0 }, yellow);
+
+    // Teal feather dot at 45° on outer feather ring.
+    let f45 = std::f64::consts::FRAC_1_SQRT_2;
+    let feather_dot = radial_local_to_screen(grad, rx_px * ring * f45, ry_px * ring * f45, image_rect, geom, ks, frame_size);
+    let teal = Color32::from_rgb(0x30, 0xb0, 0xc7);
+    paint_mask_dot(painter, feather_dot, if lit == Some(RadialZone::FeatherDot) { 6.0 } else { 4.0 }, teal);
+
+    // Center pin.
+    let center = source_to_screen(grad.center, image_rect, geom, ks, frame_size);
+    let center_lit = matches!(lit, Some(RadialZone::Center | RadialZone::Inside));
+    paint_mask_dot(painter, center, if center_lit { 6.0 } else { 4.0 }, Color32::WHITE);
+}
+
 // ============================================================================
 // 4. Mask Brush (Dual Concentric Rings, `⌥` Temporary Invert, `[`/`]` & `⌥`+Scroll)
 // ============================================================================
-
-fn consume_bracket_text(input: &mut egui::InputState, target: char) -> bool {
-    if input.modifiers.command || input.modifiers.mac_cmd {
-        return false;
-    }
-    let mut hit = false;
-    input.events.retain(|ev| {
-        if !hit
-            && let egui::Event::Text(t) = ev
-            && t.chars().count() == 1
-            && t.starts_with(target)
-        {
-            hit = true;
-            return false;
-        }
-        true
-    });
-    hit
-}
 
 fn show_brush_overlay(
     ui: &mut Ui,
@@ -2017,17 +2532,18 @@ fn show_brush_overlay(
     f: &Frame<'_>,
     out: &mut Output,
 ) -> bool {
-    // Keyboard shortcuts: `[`/`]` radius ×1.15, `⇧[`/`⇧]` hardness ±0.05, `E` eraser toggle.
+    // Keyboard shortcuts: `[`/`]` radius (×0.8 / ×1.25 matching Swift `0.002..=0.25`),
+    // `⇧[`/`⇧]` hardness ±0.05, `E` eraser toggle.
     if !ui.ctx().egui_wants_keyboard_input() {
         ui.ctx().input_mut(|i| {
-            if i.consume_key(Modifiers::SHIFT, Key::OpenBracket) {
+            if i.consume_key(Modifiers::NONE, Key::OpenBracket) {
+                st.brush_radius_norm = (st.brush_radius_norm * 0.8).clamp(0.002, 0.25);
+            } else if i.consume_key(Modifiers::NONE, Key::CloseBracket) {
+                st.brush_radius_norm = (st.brush_radius_norm * 1.25).clamp(0.002, 0.25);
+            } else if i.consume_key(Modifiers::SHIFT, Key::OpenBracket) {
                 st.brush_hardness = (st.brush_hardness - 0.05).clamp(0.0, 1.0);
             } else if i.consume_key(Modifiers::SHIFT, Key::CloseBracket) {
                 st.brush_hardness = (st.brush_hardness + 0.05).clamp(0.0, 1.0);
-            } else if i.consume_key(Modifiers::NONE, Key::OpenBracket) || consume_bracket_text(i, '[') {
-                st.brush_radius_norm = (st.brush_radius_norm / 1.15).clamp(0.004, 0.35);
-            } else if i.consume_key(Modifiers::NONE, Key::CloseBracket) || consume_bracket_text(i, ']') {
-                st.brush_radius_norm = (st.brush_radius_norm * 1.15).clamp(0.004, 0.35);
             } else if i.consume_key(Modifiers::NONE, Key::E) {
                 st.brush_erase = !st.brush_erase;
             }
@@ -2046,7 +2562,11 @@ fn show_brush_overlay(
     });
     let effective_erase = st.brush_erase ^ alt_held;
 
-    let resp = ui.interact(photo_rect, ui.make_persistent_id("overlay-brush-canvas"), Sense::click_and_drag());
+    let drag_id = ui.make_persistent_id("overlay-brush-canvas");
+    let stroke_open_id = drag_id.with("stroke-open");
+    let last_pt_id = drag_id.with("last-pt");
+    let pan_override = is_canvas_pan_override(ui.ctx());
+    let resp = ui.interact(photo_rect, drag_id, overlay_canvas_sense(ui.ctx(), Sense::click_and_drag()));
 
     // `⌥` + scroll wheel / trackpad adjusts `brush_radius_norm` smoothly.
     if alt_held && (resp.hovered() || ui.rect_contains_pointer(photo_rect)) {
@@ -2065,7 +2585,7 @@ fn show_brush_overlay(
             let dy = if raw_dy.abs() > 0.01 { raw_dy } else { i.smooth_scroll_delta.y };
             if dy.abs() > 0.1 {
                 let factor = (1.0_f32 + dy * 0.008_f32).clamp(0.7, 1.4);
-                st.brush_radius_norm = (st.brush_radius_norm * factor).clamp(0.004, 0.35);
+                st.brush_radius_norm = (st.brush_radius_norm * factor).clamp(0.002, 0.25);
                 i.smooth_scroll_delta.y = 0.0;
             }
         });
@@ -2084,34 +2604,106 @@ fn show_brush_overlay(
         .hover_pos()
         .or_else(|| resp.interact_pointer_pos())
         .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
-    if let Some(pos) = brush_cursor_pos {
+    let over_stack = brush_cursor_pos.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+
+    // Swift-parity brush cursor: crosshair + solid outer white/halo ring + dashed inner hardness ring (hidden >=95%).
+    if !pan_override
+        && let Some(pos) = brush_cursor_pos
+        && !over_stack
+        && !st.bare_photo_judging
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         let painter = ui.painter().with_clip_rect(photo_rect);
         let ring_col = if effective_erase {
             Color32::from_rgb(0xff, 0x5f, 0x56)
         } else {
             Color32::WHITE
         };
-        painter.circle_stroke(pos, outer_r, Stroke::new(1.8, Color32::from_black_alpha(150)));
-        painter.circle_stroke(pos, outer_r, Stroke::new(1.2, ring_col));
-        painter.circle_stroke(pos, inner_r, Stroke::new(1.0, ring_col.gamma_multiply(0.7)));
-
-        // Crisp `+` (paint) vs `−` (erase) center indicator inside the brush ring.
-        let half_arm = 3.2_f32.min((outer_r - 1.5).max(1.5));
-        painter.hline((pos.x - half_arm)..=(pos.x + half_arm), pos.y, Stroke::new(1.4, ring_col));
-        if !effective_erase {
-            painter.vline(pos.x, (pos.y - half_arm)..=(pos.y + half_arm), Stroke::new(1.4, ring_col));
+        stroke_halo_circle(&painter, pos, outer_r, false, ring_col);
+        if st.brush_hardness < 0.95 && inner_r < outer_r - 1.5 {
+            stroke_halo_circle(&painter, pos, inner_r, true, ring_col);
         }
     }
 
-    // Floating Brush HUD GlassPill geometry (computed before dab checks so pill clicks never paint).
-    let pill_rect = overlay_bottom_pill_rect(photo_rect, 296.0, 32.0);
     let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
-    let started_in_pill = press_origin.is_some_and(|p| pill_rect.contains(p));
+    let started_in_stack = press_origin.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+    let mut stroke_open = ui.ctx().data(|d| d.get_temp::<bool>(stroke_open_id).unwrap_or(false));
 
-    if !started_in_pill
-        && (resp.clicked() || resp.dragged() || resp.drag_stopped())
+    // Emit initial press point immediately on drag_started (never lose the stroke start!).
+    if !started_in_stack
+        && resp.drag_started()
+        && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
+    {
+        let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        stroke_open = true;
+        st.is_mask_dragging = true;
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(stroke_open_id, true);
+            d.insert_temp(last_pt_id, pt);
+        });
+        out.actions.push(Action::BrushDab {
+            layer_idx,
+            component_idx,
+            point: pt,
+            radius: st.brush_radius_norm,
+            hardness: st.brush_hardness,
+            flow: st.brush_flow,
+            pressure: 1.0,
+            erase: effective_erase,
+            finished: false,
+        });
+    }
+
+    if !started_in_stack
+        && resp.dragged()
         && let Some(pos) = resp.interact_pointer_pos()
-        && !pill_rect.contains(pos)
+    {
+        let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        stroke_open = true;
+        st.is_mask_dragging = true;
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(stroke_open_id, true);
+            d.insert_temp(last_pt_id, pt);
+        });
+        out.actions.push(Action::BrushDab {
+            layer_idx,
+            component_idx,
+            point: pt,
+            radius: st.brush_radius_norm,
+            hardness: st.brush_hardness,
+            flow: st.brush_flow,
+            pressure: 1.0,
+            erase: effective_erase,
+            finished: false,
+        });
+    }
+
+    // Always commit the stroke on release, even if pointer ended outside photo_rect or over LayerSliderStack.
+    if resp.drag_stopped() && stroke_open {
+        let pt = resp
+            .interact_pointer_pos()
+            .map(|pos| screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size))
+            .or_else(|| ui.ctx().data(|d| d.get_temp::<NormalizedPoint>(last_pt_id)))
+            .unwrap_or(NormalizedPoint::new(0.5, 0.5));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(stroke_open_id, false);
+            d.remove_temp::<NormalizedPoint>(last_pt_id);
+        });
+        out.actions.push(Action::BrushDab {
+            layer_idx,
+            component_idx,
+            point: pt,
+            radius: st.brush_radius_norm,
+            hardness: st.brush_hardness,
+            flow: st.brush_flow,
+            pressure: 1.0,
+            erase: effective_erase,
+            finished: true,
+        });
+    } else if !started_in_stack
+        && resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && !pointer_in_layer_slider_stack(ui.ctx(), pos)
     {
         let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
         out.actions.push(Action::BrushDab {
@@ -2123,34 +2715,9 @@ fn show_brush_overlay(
             flow: st.brush_flow,
             pressure: 1.0,
             erase: effective_erase,
-            finished: resp.clicked() || resp.drag_stopped(),
+            finished: true,
         });
     }
-
-    // Floating Brush HUD GlassPill.
-    let is_light = f.surround_bg.is_light();
-    let glass_p = widgets::glass_ink_palette(f.palette, is_light);
-    let glass_active = liquid_glass_active(st, f);
-    paint_overlay_glass_pill(ui, out, pill_rect, is_light, glass_active);
-
-    ui.scope_builder(
-        UiBuilder::new().max_rect(pill_rect.shrink2(Vec2::new(10.0, 2.0))).layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let mode_lbl = if effective_erase { "− Eraser (E)" } else { "+ Brush (E)" };
-            if overlay_pill_button(ui, &glass_p, mode_lbl, effective_erase).clicked() {
-                st.brush_erase = !st.brush_erase;
-            }
-            ui.label(
-                RichText::new(format!("R {:.0}% · H {:.0}%", st.brush_radius_norm * 100.0, st.brush_hardness * 100.0))
-                    .font(FontId::new(10.5, FontFamily::Monospace))
-                    .color(glass_p.secondary),
-            );
-            if overlay_pill_button(ui, &glass_p, "Done", true).clicked() {
-                dismiss_overlay_tool(st, out);
-            }
-        },
-    );
 
     if consume_dismiss_overlay_key(ui) {
         dismiss_overlay_tool(st, out);
@@ -2160,14 +2727,38 @@ fn show_brush_overlay(
 }
 
 // ============================================================================
-// 5. Heal / Clone Source→Target Arrow & Anchor Pins
+// 5. Heal / Clone Retouch Overlay (Swift `drawRetouch` parity)
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, Default)]
-struct RetouchAnchorState {
-    target: Option<NormalizedPoint>,
+struct RetouchDragState {
     dragging_source: bool,
     dragging_stroke: bool,
+    centroid: NormalizedPoint,
+    last_pt: NormalizedPoint,
+}
+
+/// Computes the arithmetic centroid of all non-eraser brush stroke points on `layer`
+/// (exact mirror of Swift `DevelopMaskOverlay.targetCentroid`).
+fn retouch_target_centroid(layer: &MaskLayer) -> Option<NormalizedPoint> {
+    let mut sx = 0.0_f64;
+    let mut sy = 0.0_f64;
+    let mut n = 0usize;
+    for comp in &layer.mask.components {
+        if let MaskShape::Brush(strokes) = &comp.shape {
+            for stroke in &strokes.strokes {
+                if stroke.is_eraser {
+                    continue;
+                }
+                for pt in &stroke.points {
+                    sx += pt.x;
+                    sy += pt.y;
+                    n += 1;
+                }
+            }
+        }
+    }
+    (n > 0).then(|| NormalizedPoint::new(sx / n as f64, sy / n as f64))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2180,166 +2771,193 @@ fn show_retouch_overlay(
     out: &mut Output,
     mode: RetouchMode,
 ) -> bool {
-    // Keyboard shortcuts: `[`/`]` radius ×1.15, `⇧[`/`⇧]` hardness ±0.05.
+    // Keyboard shortcuts: `[`/`]` radius (×0.8 / ×1.25), `⇧[`/`⇧]` hardness ±0.05, `E` eraser toggle.
     if !ui.ctx().egui_wants_keyboard_input() {
         ui.ctx().input_mut(|i| {
-            if i.consume_key(Modifiers::SHIFT, Key::OpenBracket) {
+            if i.consume_key(Modifiers::NONE, Key::OpenBracket) {
+                st.brush_radius_norm = (st.brush_radius_norm * 0.8).clamp(0.002, 0.25);
+            } else if i.consume_key(Modifiers::NONE, Key::CloseBracket) {
+                st.brush_radius_norm = (st.brush_radius_norm * 1.25).clamp(0.002, 0.25);
+            } else if i.consume_key(Modifiers::SHIFT, Key::OpenBracket) {
                 st.brush_hardness = (st.brush_hardness - 0.05).clamp(0.0, 1.0);
             } else if i.consume_key(Modifiers::SHIFT, Key::CloseBracket) {
                 st.brush_hardness = (st.brush_hardness + 0.05).clamp(0.0, 1.0);
-            } else if i.consume_key(Modifiers::NONE, Key::OpenBracket) || consume_bracket_text(i, '[') {
-                st.brush_radius_norm = (st.brush_radius_norm / 1.15).clamp(0.004, 0.35);
-            } else if i.consume_key(Modifiers::NONE, Key::CloseBracket) || consume_bracket_text(i, ']') {
-                st.brush_radius_norm = (st.brush_radius_norm * 1.15).clamp(0.004, 0.35);
+            } else if i.consume_key(Modifiers::NONE, Key::E) {
+                st.brush_erase = !st.brush_erase;
             }
         });
     }
 
     let is_clone = mode == RetouchMode::Clone;
-    let existing_layers = f.recipe.map(|r| r.effective_mask_layers()).unwrap_or_default();
-    let has_active_retouch_layer = st
-        .active_layer_idx
-        .and_then(|idx| existing_layers.get(idx))
-        .is_some_and(|layer| layer.retouch.is_some());
-
-    // If no active retouch layer exists yet, ask the host to create and activate a real
-    // retouch layer (`retouch: Some(...)`) before any dab/click is applied.
-    if !has_active_retouch_layer {
-        out.actions.push(Action::EnsureRetouchLayer { is_clone });
-    }
-
     let mut recipe = f.recipe.cloned().unwrap_or_default();
     let geom = recipe.geometry;
     let ks = recipe.keystone;
     let frame_size = frame_size_for(f);
 
-    let (l_idx, c_idx) = if has_active_retouch_layer {
-        let idx = st.active_layer_idx.unwrap_or(0);
+    let existing_layers = recipe.effective_mask_layers();
+    let active_retouch_idx = st
+        .active_layer_idx
+        .filter(|&idx| existing_layers.get(idx).is_some_and(|l| l.retouch.is_some()));
+
+    let (l_idx, c_idx) = if let Some(idx) = active_retouch_idx {
         let layers = ensure_mask_layers(&mut recipe);
-        let layer = &mut layers[idx];
-        if layer.mask.components.is_empty() {
-            layer.mask.components.push(MaskComponent::new(MaskShape::Brush(Default::default())));
-        }
-        let ci = st.active_component_idx.min(layer.mask.components.len() - 1);
+        let ci = layers[idx]
+            .mask
+            .components
+            .iter()
+            .position(|c| matches!(c.shape, MaskShape::Brush(_)))
+            .unwrap_or(0);
         (idx, ci)
     } else {
-        let layers = ensure_mask_layers(&mut recipe);
-        let n = layers.len() + 1;
-        let name = if is_clone { format!("Clone {n}") } else { format!("Heal {n}") };
-        let mut layer = MaskLayer::new(
-            name,
-            SwiftMask { components: vec![MaskComponent::new(MaskShape::Brush(Default::default()))], feather: 0.0 },
-            EditRecipe::default(),
-        );
-        layer.retouch = Some(Retouch { mode, offset: NormalizedPoint::new(0.08, -0.04) });
-        layers.push(layer);
-        (layers.len() - 1, 0)
-    };
-
-    let (mut offset, mut layer_opacity) = {
-        let layers = ensure_mask_layers(&mut recipe);
-        let layer = &mut layers[l_idx];
-        let retouch = layer.retouch.get_or_insert(Retouch {
-            mode,
-            offset: NormalizedPoint::new(0.08, -0.04),
-        });
-        retouch.mode = mode;
-        (retouch.offset, layer.opacity as f32)
+        (existing_layers.len(), 0)
     };
 
     let state_id = ui.make_persistent_id(("overlay-retouch-anchor", l_idx));
-    let mut anchor = ui.ctx().data(|d| d.get_temp::<RetouchAnchorState>(state_id)).unwrap_or_default();
-    let target_pt = anchor.target.unwrap_or(NormalizedPoint::new(0.5, 0.5));
-    let source_pt = NormalizedPoint::new(
-        (target_pt.x + offset.x).clamp(0.0, 1.0),
-        (target_pt.y + offset.y).clamp(0.0, 1.0),
-    );
+    let mut drag = ui.ctx().data(|d| d.get_temp::<RetouchDragState>(state_id)).unwrap_or_default();
+    let active_layer_ref = active_retouch_idx.and_then(|idx| existing_layers.get(idx));
+    let centroid = active_layer_ref.and_then(retouch_target_centroid);
+    let offset = active_layer_ref
+        .and_then(|l| l.retouch)
+        .map_or(NormalizedPoint::new(0.03, 0.0), |r| r.offset);
 
-    let target_px = source_to_screen(target_pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-    let source_px = source_to_screen(source_pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+    let source_px = centroid.map(|c| {
+        let src_pt = NormalizedPoint::new((c.x + offset.x).clamp(0.0, 1.0), (c.y + offset.y).clamp(0.0, 1.0));
+        source_to_screen(src_pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size)
+    });
 
     let painter = ui.painter().with_clip_rect(photo_rect);
-    let accent = f.palette.accent;
     let pin_r = source_long_edge_to_screen_px(st.brush_radius_norm, image_rect, geom.as_ref(), frame_size);
+    let inner_r = (pin_r * st.brush_hardness.clamp(0.0, 1.0)).max(1.5);
 
-    // Draw stored retouch spot circles in true long-edge screen coordinates.
-    if let Some(layers) = recipe.mask_layers.as_ref()
-        && let Some(layer) = layers.get(l_idx)
+    // Draw Swift `drawRetouch` overlays: target outlines (solid), offset source outlines (dashed),
+    // dashed link line, target pin (3 pt), and draggable source ring (8 pt) + crosshair (±12 pt).
+    if !st.bare_photo_judging
+        && let Some(layer) = active_layer_ref
+        && let Some(c_pt) = centroid
     {
         for comp in &layer.mask.components {
             if let MaskShape::Brush(strokes) = &comp.shape {
                 for stroke in &strokes.strokes {
-                    if stroke.is_eraser {
+                    if stroke.is_eraser || stroke.points.is_empty() {
                         continue;
                     }
-                    let spot_r =
-                        source_long_edge_to_screen_px(stroke.radius as f32, image_rect, geom.as_ref(), frame_size);
-                    for pt in &stroke.points {
-                        let sp = source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                        painter.circle_stroke(sp, spot_r, Stroke::new(1.0, Color32::from_white_alpha(110)));
+                    let sr = source_long_edge_to_screen_px(stroke.radius as f32, image_rect, geom.as_ref(), frame_size);
+                    // Draw stroke endpoints/bounds crisply without noisy per-sample clutter.
+                    let step = (stroke.points.len() / 12).max(1);
+                    for (i, pt) in stroke.points.iter().enumerate() {
+                        if i % step != 0 && i + 1 != stroke.points.len() {
+                            continue;
+                        }
+                        let tp = source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+                        let sp = source_to_screen(
+                            NormalizedPoint::new((pt.x + offset.x).clamp(0.0, 1.0), (pt.y + offset.y).clamp(0.0, 1.0)),
+                            image_rect,
+                            geom.as_ref(),
+                            ks.as_ref(),
+                            frame_size,
+                        );
+                        painter.circle_stroke(tp, sr, Stroke::new(1.0, Color32::from_white_alpha(160)));
+                        stroke_halo_circle(&painter, sp, sr, true, Color32::from_white_alpha(150));
                     }
                 }
             }
         }
+        let target_px = source_to_screen(c_pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        if let Some(s_px) = source_px {
+            stroke_halo_segment(&painter, target_px, s_px, true, false, f.palette.accent);
+            paint_mask_dot(&painter, target_px, 3.0, Color32::WHITE);
+            // Source marker: 8 pt ring + ±12 pt crosshair (Swift `DevelopMaskOverlay.drawRetouch`).
+            stroke_halo_circle(&painter, s_px, 8.0, false, Color32::WHITE);
+            stroke_halo_segment(
+                &painter,
+                Pos2::new(s_px.x - 12.0, s_px.y),
+                Pos2::new(s_px.x + 12.0, s_px.y),
+                false,
+                false,
+                f.palette.accent,
+            );
+            stroke_halo_segment(
+                &painter,
+                Pos2::new(s_px.x, s_px.y - 12.0),
+                Pos2::new(s_px.x, s_px.y + 12.0),
+                false,
+                false,
+                f.palette.accent,
+            );
+        }
     }
 
-    // Draw crisp source→target arrow + pins.
-    painter.line_segment([source_px, target_px], Stroke::new(2.2, Color32::from_black_alpha(150)));
-    painter.line_segment([source_px, target_px], Stroke::new(1.4, accent));
-    let dir = target_px - source_px;
-    let dlen = dir.length();
-    if dlen > 8.0 {
-        let u = dir / dlen;
-        let perp = Vec2::new(-u.y, u.x);
-        let tip = target_px - u * (pin_r + 2.0);
-        let left = tip - u * 7.0 + perp * 4.5;
-        let right = tip - u * 7.0 - perp * 4.5;
-        painter.add(Shape::line(vec![left, tip, right], Stroke::new(1.5, accent)));
-    }
-    // Source pin (gold ring + crosshair).
-    painter.circle_stroke(source_px, pin_r, Stroke::new(1.5, Color32::from_rgb(0xf6, 0xc3, 0x3b)));
-    painter.hline((source_px.x - 4.0)..=(source_px.x + 4.0), source_px.y, Stroke::new(1.2, Color32::WHITE));
-    painter.vline(source_px.x, (source_px.y - 4.0)..=(source_px.y + 4.0), Stroke::new(1.2, Color32::WHITE));
-    // Target pin.
-    painter.circle_stroke(target_px, pin_r, Stroke::new(1.5, Color32::WHITE));
-
-    let pill_rect = overlay_bottom_pill_rect(photo_rect, 430.0, 34.0);
-    let resp = ui.interact(photo_rect, state_id.with("hit"), Sense::click_and_drag());
+    let pan_override = is_canvas_pan_override(ui.ctx());
+    let resp = ui.interact(photo_rect, state_id.with("hit"), overlay_canvas_sense(ui.ctx(), Sense::click_and_drag()));
     let retouch_hover = resp
         .hover_pos()
         .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
-    if let Some(hover_pos) = retouch_hover
-        && !pill_rect.contains(hover_pos)
-    {
-        ui.painter()
-            .with_clip_rect(photo_rect)
-            .circle_stroke(hover_pos, pin_r, Stroke::new(1.1, Color32::from_white_alpha(190)));
+    let over_stack = retouch_hover.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+    let alt = ui.ctx().input(|i| i.modifiers.alt);
+
+    // `⌥` + scroll wheel / trackpad adjusts brush radius smoothly in Heal/Clone too.
+    if alt && (resp.hovered() || ui.rect_contains_pointer(photo_rect)) {
+        ui.ctx().input_mut(|i| {
+            let dy = i.smooth_scroll_delta.y;
+            if dy.abs() > 0.1 {
+                let factor = (1.0_f32 + dy * 0.008_f32).clamp(0.7, 1.4);
+                st.brush_radius_norm = (st.brush_radius_norm * factor).clamp(0.002, 0.25);
+                i.smooth_scroll_delta.y = 0.0;
+            }
+        });
     }
 
-    let alt = ui.ctx().input(|i| i.modifiers.alt);
+    if !pan_override
+        && let Some(hover_pos) = retouch_hover
+        && !over_stack
+        && !st.bare_photo_judging
+    {
+        let over_source = source_px.is_some_and(|s_px| hover_pos.distance(s_px) <= MASK_DOT_HIT_SLOP * 1.5);
+        if drag.dragging_source {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if over_source {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        } else {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            let ring_col = if st.brush_erase {
+                Color32::from_rgb(0xff, 0x5f, 0x56)
+            } else {
+                Color32::WHITE
+            };
+            stroke_halo_circle(&painter, hover_pos, pin_r, false, ring_col);
+            if st.brush_hardness < 0.95 && inner_r < pin_r - 1.5 {
+                stroke_halo_circle(&painter, hover_pos, inner_r, true, ring_col);
+            }
+        }
+    }
+
     let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
-    let started_in_pill = press_origin.is_some_and(|p| pill_rect.contains(p));
+    let started_in_stack = press_origin.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
     let mut commit_recipe = false;
     let mut preview_recipe = false;
 
-    if !started_in_pill
+    if !started_in_stack
         && resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos()
-        && !pill_rect.contains(pos)
+        && !pointer_in_layer_slider_stack(ui.ctx(), pos)
     {
         let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
         if alt {
-            // Option-click sets source anchor.
-            offset = NormalizedPoint::new(pt.x - target_pt.x, pt.y - target_pt.y);
-            if let Some(layers) = recipe.mask_layers.as_mut()
-                && let Some(l) = layers.get_mut(l_idx)
+            // Option-click sets source offset relative to painted target centroid (Swift parity).
+            if let Some(c_pt) = centroid
+                && active_retouch_idx.is_some()
             {
-                l.retouch = Some(Retouch { mode, offset });
+                let next_offset = NormalizedPoint::new(pt.x - c_pt.x, pt.y - c_pt.y);
+                let layers = ensure_mask_layers(&mut recipe);
+                if let Some(l) = layers.get_mut(l_idx) {
+                    l.retouch = Some(Retouch { mode, offset: next_offset });
+                    commit_recipe = true;
+                }
             }
-            commit_recipe = true;
         } else {
-            // Plain single-click spot heal / clone dab.
-            anchor.target = Some(pt);
+            if active_retouch_idx.is_none() {
+                out.actions.push(Action::EnsureRetouchLayer { is_clone });
+            }
             out.actions.push(Action::BrushDab {
                 layer_idx: l_idx,
                 component_idx: c_idx,
@@ -2348,21 +2966,39 @@ fn show_retouch_overlay(
                 hardness: st.brush_hardness,
                 flow: st.brush_flow,
                 pressure: 1.0,
-                erase: false,
+                erase: st.brush_erase,
                 finished: true,
             });
         }
-    } else if !started_in_pill
+    } else if !started_in_stack
         && resp.drag_started()
         && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
-        && !pill_rect.contains(pos)
     {
-        if pos.distance(source_px) <= (pin_r + 6.0) {
-            anchor.dragging_source = true;
-            anchor.dragging_stroke = false;
-        } else {
-            anchor.dragging_source = false;
-            anchor.dragging_stroke = true;
+        let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+        if let (Some(c_pt), Some(s_px)) = (centroid, source_px)
+            && pos.distance(s_px) <= MASK_DOT_HIT_SLOP * 1.5
+        {
+            drag.dragging_source = true;
+            drag.dragging_stroke = false;
+            drag.centroid = c_pt;
+        } else if !alt {
+            if active_retouch_idx.is_none() {
+                out.actions.push(Action::EnsureRetouchLayer { is_clone });
+            }
+            drag.dragging_source = false;
+            drag.dragging_stroke = true;
+            drag.last_pt = pt;
+            out.actions.push(Action::BrushDab {
+                layer_idx: l_idx,
+                component_idx: c_idx,
+                point: pt,
+                radius: st.brush_radius_norm,
+                hardness: st.brush_hardness,
+                flow: st.brush_flow,
+                pressure: 1.0,
+                erase: st.brush_erase,
+                finished: false,
+            });
         }
     }
 
@@ -2370,16 +3006,17 @@ fn show_retouch_overlay(
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-        if anchor.dragging_source {
-            offset = NormalizedPoint::new(pt.x - target_pt.x, pt.y - target_pt.y);
-            if let Some(layers) = recipe.mask_layers.as_mut()
-                && let Some(l) = layers.get_mut(l_idx)
-            {
-                l.retouch = Some(Retouch { mode, offset });
+        if drag.dragging_source && active_retouch_idx.is_some() {
+            // Note: dragging retouch source does NOT set `is_mask_dragging` so red mask stays hidden (Swift parity).
+            let next_offset = NormalizedPoint::new(pt.x - drag.centroid.x, pt.y - drag.centroid.y);
+            let layers = ensure_mask_layers(&mut recipe);
+            if let Some(l) = layers.get_mut(l_idx) {
+                l.retouch = Some(Retouch { mode, offset: next_offset });
+                preview_recipe = true;
             }
-            preview_recipe = true;
-        } else if anchor.dragging_stroke {
-            anchor.target = Some(pt);
+        } else if drag.dragging_stroke {
+            drag.last_pt = pt;
+            st.is_mask_dragging = true;
             out.actions.push(Action::BrushDab {
                 layer_idx: l_idx,
                 component_idx: c_idx,
@@ -2388,143 +3025,60 @@ fn show_retouch_overlay(
                 hardness: st.brush_hardness,
                 flow: st.brush_flow,
                 pressure: 1.0,
-                erase: false,
+                erase: st.brush_erase,
                 finished: false,
             });
         }
     }
 
     if resp.drag_stopped() {
-        if anchor.dragging_source {
+        if drag.dragging_source {
             commit_recipe = true;
-            anchor.dragging_source = false;
-        } else if anchor.dragging_stroke {
-            anchor.dragging_stroke = false;
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                out.actions.push(Action::BrushDab {
-                    layer_idx: l_idx,
-                    component_idx: c_idx,
-                    point: pt,
-                    radius: st.brush_radius_norm,
-                    hardness: st.brush_hardness,
-                    flow: st.brush_flow,
-                    pressure: 1.0,
-                    erase: false,
-                    finished: true,
-                });
-            }
+            drag.dragging_source = false;
+        } else if drag.dragging_stroke {
+            drag.dragging_stroke = false;
+            let pt = resp
+                .interact_pointer_pos()
+                .map(|pos| screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size))
+                .unwrap_or(drag.last_pt);
+            out.actions.push(Action::BrushDab {
+                layer_idx: l_idx,
+                component_idx: c_idx,
+                point: pt,
+                radius: st.brush_radius_norm,
+                hardness: st.brush_hardness,
+                flow: st.brush_flow,
+                pressure: 1.0,
+                erase: st.brush_erase,
+                finished: true,
+            });
         }
     }
 
-    // Floating Heal / Clone HUD GlassPill: Mode toggle, Size, Feather, Opacity, Done.
-    let is_light = f.surround_bg.is_light();
-    let glass_p = widgets::glass_ink_palette(f.palette, is_light);
-    let glass_active = liquid_glass_active(st, f);
-    paint_overlay_glass_pill(ui, out, pill_rect, is_light, glass_active);
-
-    let mut done_clicked = false;
-    ui.scope_builder(
-        UiBuilder::new().max_rect(pill_rect.shrink2(Vec2::new(10.0, 2.0))).layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            if overlay_pill_button(ui, &glass_p, "Heal", mode == RetouchMode::Heal).clicked() && mode != RetouchMode::Heal
-            {
-                st.overlay_tool = OverlayTool::Heal;
-                out.actions.push(Action::SetOverlayTool(OverlayTool::Heal));
-                if has_active_retouch_layer
-                    && let Some(layers) = recipe.mask_layers.as_mut()
-                    && let Some(l) = layers.get_mut(l_idx)
-                {
-                    l.retouch = Some(Retouch { mode: RetouchMode::Heal, offset });
-                    commit_recipe = true;
-                }
-            }
-            if overlay_pill_button(ui, &glass_p, "Clone", mode == RetouchMode::Clone).clicked()
-                && mode != RetouchMode::Clone
-            {
-                st.overlay_tool = OverlayTool::Clone;
-                out.actions.push(Action::SetOverlayTool(OverlayTool::Clone));
-                if has_active_retouch_layer
-                    && let Some(layers) = recipe.mask_layers.as_mut()
-                    && let Some(l) = layers.get_mut(l_idx)
-                {
-                    l.retouch = Some(Retouch { mode: RetouchMode::Clone, offset });
-                    commit_recipe = true;
-                }
-            }
-
-            let mut size_pct = st.brush_radius_norm * 100.0;
-            let _ = overlay_inline_scrub(ui, &glass_p, "retouch-size", "Size", &mut size_pct, 0.5..=25.0, 4.0, "%");
-            st.brush_radius_norm = (size_pct / 100.0).clamp(0.004, 0.35);
-
-            let mut feather_pct = (1.0 - st.brush_hardness) * 100.0;
-            let _ = overlay_inline_scrub(
-                ui,
-                &glass_p,
-                "retouch-feather",
-                "Feather",
-                &mut feather_pct,
-                0.0..=100.0,
-                45.0,
-                "%",
-            );
-            st.brush_hardness = (1.0 - feather_pct / 100.0).clamp(0.0, 1.0);
-
-            let (op_changed, op_committed) = overlay_inline_scrub(
-                ui,
-                &glass_p,
-                "retouch-opacity",
-                "Opacity",
-                &mut layer_opacity,
-                0.0..=100.0,
-                100.0,
-                "%",
-            );
-            if (op_changed || op_committed)
-                && has_active_retouch_layer
-                && let Some(layers) = recipe.mask_layers.as_mut()
-                && let Some(l) = layers.get_mut(l_idx)
-            {
-                l.opacity = f64::from(layer_opacity);
-                if op_committed {
-                    commit_recipe = true;
-                } else {
-                    preview_recipe = true;
-                }
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if overlay_pill_button(ui, &glass_p, "Done", true).clicked() {
-                    done_clicked = true;
-                }
-            });
-        },
-    );
-
-    if done_clicked || consume_dismiss_overlay_key(ui) {
+    if consume_dismiss_overlay_key(ui) {
         dismiss_overlay_tool(st, out);
     }
 
-    ui.ctx().data_mut(|d| d.insert_temp(state_id, anchor));
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, drag));
 
     if commit_recipe {
         out.actions.push(Action::DevelopCommit(recipe));
     } else if preview_recipe {
-        out.actions.push(Action::DevelopPreview { recipe, wb_dragging: false });
+        out.actions.push(Action::DevelopPreview { recipe, wb_dragging: true });
     }
 
     true
 }
 
 // ============================================================================
-// 6. Eyedropper (WB, Color Range & Skin Tone) Live 6× GPU Magnifier Reticle
+// 6. Eyedropper (WB, Color Range, Luminance Range & Skin Tone) Live 6× GPU Loupe
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum EyedropperKind {
     WhiteBalance,
     ColorRange,
+    LuminanceRange,
     SkinTone,
 }
 
@@ -2542,15 +3096,21 @@ fn show_eyedropper_overlay(
     let ks = f.recipe.and_then(|r| r.keystone);
     let frame_size = frame_size_for(f);
 
-    let resp = ui.interact(photo_rect, ui.make_persistent_id(("overlay-eyedropper", kind)), Sense::click());
-    if resp.hovered() {
+    let pan_override = is_canvas_pan_override(ui.ctx());
+    let resp = ui.interact(
+        photo_rect,
+        ui.make_persistent_id(("overlay-eyedropper", kind)),
+        overlay_canvas_sense(ui.ctx(), Sense::click()),
+    );
+    if !pan_override && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
     }
 
     let hover_pos = resp
         .hover_pos()
         .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
-    if let Some(pos) = hover_pos
+    if !pan_override
+        && let Some(pos) = hover_pos
         && image_rect.intersect(photo_rect).contains(pos)
     {
         let norm = screen_to_norm(pos, image_rect);
@@ -2660,6 +3220,14 @@ fn show_eyedropper_overlay(
                 });
                 dismiss_overlay_tool(st, out);
             }
+            EyedropperKind::LuminanceRange => {
+                out.actions.push(Action::SampleLuminanceRangeAt {
+                    layer_idx: st.active_layer_idx.unwrap_or(0),
+                    component_idx: st.active_component_idx,
+                    point: pt,
+                });
+                dismiss_overlay_tool(st, out);
+            }
             EyedropperKind::SkinTone => {
                 out.actions.push(Action::PickSkinToneAt(pt));
                 dismiss_overlay_tool(st, out);
@@ -2706,39 +3274,61 @@ fn show_ai_select_overlay(
     };
 
     let painter = ui.painter().with_clip_rect(photo_rect);
-    let accent = f.palette.accent;
+    let green = Color32::from_rgb(0x30, 0xd1, 0x58);
     let red = Color32::from_rgb(0xff, 0x45, 0x3a);
 
-    // Draw all positive (`+`) and negative (`−`) pins in photo space.
-    for pt in &sel.include {
-        let sp = source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-        painter.circle_filled(sp, 8.0, accent);
-        painter.circle_stroke(sp, 8.0, Stroke::new(1.2, Color32::WHITE));
-        painter.text(sp, Align2::CENTER_CENTER, "+", FontId::new(11.0, semibold()), Color32::WHITE);
-    }
-    for pt in &sel.exclude {
-        let sp = source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-        painter.circle_filled(sp, 8.0, red);
-        painter.circle_stroke(sp, 8.0, Stroke::new(1.2, Color32::WHITE));
-        painter.text(sp, Align2::CENTER_CENTER, "−", FontId::new(11.0, semibold()), Color32::WHITE);
+    // Draw Swift-parity include (green 6 pt) and exclude (red 6 pt) dots.
+    if !st.bare_photo_judging {
+        for pt in &sel.include {
+            let sp = source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+            paint_mask_dot(&painter, sp, 6.0, green);
+        }
+        for pt in &sel.exclude {
+            let sp = source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+            paint_mask_dot(&painter, sp, 6.0, red);
+        }
     }
 
-    let pill_rect = overlay_bottom_pill_rect(photo_rect, 286.0, 32.0);
-    let resp = ui.interact(photo_rect, ui.make_persistent_id("overlay-ai-select"), Sense::click());
-    if resp.hovered() && resp.hover_pos().is_some_and(|p| !pill_rect.contains(p)) {
+    let pan_override = is_canvas_pan_override(ui.ctx());
+    let resp = ui.interact(
+        photo_rect,
+        ui.make_persistent_id("overlay-ai-select"),
+        overlay_canvas_sense(ui.ctx(), Sense::click()),
+    );
+    let hover_pos = resp
+        .hover_pos()
+        .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
+    if !pan_override && resp.hovered() && hover_pos.is_some_and(|p| !pointer_in_layer_slider_stack(ui.ctx(), p)) {
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
     }
 
     let alt = ui.ctx().input(|i| i.modifiers.alt);
     if (resp.clicked() || resp.secondary_clicked())
         && let Some(pos) = resp.interact_pointer_pos()
-        && !pill_rect.contains(pos)
+        && !pointer_in_layer_slider_stack(ui.ctx(), pos)
     {
-        let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-        if st.ai_select_exclude || alt || resp.secondary_clicked() {
-            sel.exclude.push(pt);
+        // Clicking within 9 pt of an existing include/exclude dot removes it (Swift parity).
+        let removed_inc = sel.include.iter().position(|pt| {
+            source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size).distance(pos) <= MASK_DOT_HIT_SLOP
+        });
+        let removed_exc = if removed_inc.is_none() {
+            sel.exclude.iter().position(|pt| {
+                source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size).distance(pos) <= MASK_DOT_HIT_SLOP
+            })
         } else {
-            sel.include.push(pt);
+            None
+        };
+        if let Some(i) = removed_inc {
+            sel.include.remove(i);
+        } else if let Some(i) = removed_exc {
+            sel.exclude.remove(i);
+        } else {
+            let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
+            if st.ai_select_exclude || alt || resp.secondary_clicked() {
+                sel.exclude.push(pt);
+            } else {
+                sel.include.push(pt);
+            }
         }
         if let Some(layers) = recipe.mask_layers.as_mut()
             && let Some(l) = layers.get_mut(l_idx)
@@ -2749,33 +3339,10 @@ fn show_ai_select_overlay(
         out.actions.push(Action::DevelopCommit(recipe));
         out.actions.push(Action::RequestAiMask {
             layer_idx: l_idx,
+            component_idx: c_idx,
             kind: AiMaskRequestKind::Select { positive: sel.include, negative: sel.exclude },
         });
     }
-
-    // Floating AI Select GlassPill: + Include / − Exclude / Done.
-    let is_light = f.surround_bg.is_light();
-    let glass_p = widgets::glass_ink_palette(f.palette, is_light);
-    let glass_active = liquid_glass_active(st, f);
-    paint_overlay_glass_pill(ui, out, pill_rect, is_light, glass_active);
-
-    ui.scope_builder(
-        UiBuilder::new().max_rect(pill_rect.shrink2(Vec2::new(10.0, 2.0))).layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if overlay_pill_button(ui, &glass_p, "+ Include", !st.ai_select_exclude).clicked() {
-                st.ai_select_exclude = false;
-            }
-            if overlay_pill_button(ui, &glass_p, "− Exclude", st.ai_select_exclude).clicked() {
-                st.ai_select_exclude = true;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if overlay_pill_button(ui, &glass_p, "Done", true).clicked() {
-                    dismiss_overlay_tool(st, out);
-                }
-            });
-        },
-    );
 
     if consume_dismiss_overlay_key(ui) {
         dismiss_overlay_tool(st, out);
@@ -2803,69 +3370,6 @@ pub fn mask_preview_colors(mode: MaskPreviewMode, opacity_pct: f64) -> (Option<C
     }
 }
 
-fn paint_active_mask_overlay_preview(
-    ui: &Ui,
-    photo_rect: Rect,
-    image_rect: Rect,
-    st: &WindowUi,
-    f: &Frame<'_>,
-) {
-    let Some(recipe) = f.recipe else { return };
-    let layers = recipe.effective_mask_layers();
-    let Some(idx) = st.active_layer_idx else { return };
-    let Some(layer) = layers.get(idx) else { return };
-    if !layer.is_enabled {
-        return;
-    }
-
-    let clip = image_rect.intersect(photo_rect);
-    if !clip.is_positive() {
-        return;
-    }
-    let painter = ui.painter().with_clip_rect(clip);
-    let geom = recipe.geometry;
-    let ks = recipe.keystone;
-    let frame_size = frame_size_for(f);
-    let (backdrop, mask_fill) = mask_preview_colors(st.mask_preview_mode, layer.opacity);
-
-    if let Some(bg) = backdrop {
-        painter.rect_filled(clip, CornerRadius::ZERO, bg);
-    }
-
-    for comp in &layer.mask.components {
-        match &comp.shape {
-            MaskShape::Radial(g) => {
-                let mut pts = radial_ellipse_points(g, 1.0, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                pts.pop();
-                if pts.len() >= 3 {
-                    painter.add(Shape::convex_polygon(pts, mask_fill, Stroke::NONE));
-                }
-            }
-            MaskShape::Linear(g) => {
-                let a = source_to_screen(g.start, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                let b = source_to_screen(g.end, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                let min_y = a.y.min(b.y).min(image_rect.min.y);
-                let max_y = a.y.max(b.y);
-                let band = Rect::from_min_max(Pos2::new(image_rect.min.x, min_y), Pos2::new(image_rect.max.x, max_y));
-                painter.rect_filled(band.intersect(clip), CornerRadius::ZERO, mask_fill);
-            }
-            MaskShape::Brush(strokes) => {
-                for stroke in &strokes.strokes {
-                    if stroke.is_eraser {
-                        continue;
-                    }
-                    let r = source_long_edge_to_screen_px(stroke.radius as f32, image_rect, geom.as_ref(), frame_size);
-                    for pt in &stroke.points {
-                        let sp = source_to_screen(*pt, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
-                        painter.circle_filled(sp, r, mask_fill);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn paint_loupe_reticle(ui: &Ui, photo_rect: Rect, image_rect: Rect, st: &WindowUi, f: &Frame<'_>) {
     let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos()) else { return };
     if !image_rect.intersect(photo_rect).contains(pos) {
@@ -2878,35 +3382,32 @@ fn paint_loupe_reticle(ui: &Ui, photo_rect: Rect, image_rect: Rect, st: &WindowU
     painter.hline((pos.x - 8.0)..=(pos.x + 8.0), pos.y, Stroke::new(1.0, f.palette.accent));
     painter.vline(pos.x, (pos.y - 8.0)..=(pos.y + 8.0), Stroke::new(1.0, f.palette.accent));
     let badge = if let Some(z) = st.diagnostics.hovered_zone {
-        format!("100% · Z{z}")
+        const ROMAN_ZONES: [&str; 11] = ["0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
+        let sym = ROMAN_ZONES.get(z as usize).copied().unwrap_or("?");
+        format!("100% · Z{sym}")
     } else {
         "100%".to_owned()
     };
-    painter.text(
-        Pos2::new(pos.x, pos.y + r + 10.0),
-        Align2::CENTER_CENTER,
-        badge,
-        FontId::new(10.0, FontFamily::Monospace),
+    let font = FontId::new(10.0, FontFamily::Monospace);
+    let galley = painter.layout_no_wrap(badge, font, Color32::WHITE);
+    let pill_size = Vec2::new(galley.size().x + 10.0, galley.size().y + 4.0);
+    let pill_rect = Rect::from_center_size(Pos2::new(pos.x, pos.y + r + 11.0), pill_size);
+    let pill_radius = CornerRadius::same((pill_size.y * 0.5).round() as u8);
+    painter.rect_filled(pill_rect, pill_radius, Color32::from_rgba_unmultiplied(0x14, 0x14, 0x18, 210));
+    painter.rect_stroke(
+        pill_rect,
+        pill_radius,
+        Stroke::new(0.8, Color32::from_white_alpha(45)),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(pill_rect.center().x - galley.size().x * 0.5, pill_rect.center().y - galley.size().y * 0.5),
+        galley,
         Color32::WHITE,
     );
 }
 
 // ---- Geometry & UI micro helpers -------------------------------------------------
-
-fn snap_point_15_deg(origin: NormalizedPoint, target: NormalizedPoint) -> NormalizedPoint {
-    let dx = target.x - origin.x;
-    let dy = target.y - origin.y;
-    let len = (dx * dx + dy * dy).sqrt();
-    if len < 1e-6 {
-        return target;
-    }
-    let angle = dy.atan2(dx).to_degrees();
-    let snapped = ((angle / 15.0).round() * 15.0).to_radians();
-    NormalizedPoint::new(
-        (origin.x + len * snapped.cos()).clamp(0.0, 1.0),
-        (origin.y + len * snapped.sin()).clamp(0.0, 1.0),
-    )
-}
 
 fn overlay_pill_button(ui: &mut Ui, p: &Palette, label: &str, primary: bool) -> egui::Response {
     let font = FontId::new(10.5, semibold());
@@ -2929,57 +3430,6 @@ fn overlay_pill_button(ui: &mut Ui, p: &Palette, label: &str, primary: bool) -> 
         ui.painter().galley(pos, galley, fg);
     }
     resp
-}
-
-/// Compact horizontal drag-scrub pill (`Label 45%`) for floating HUD bars.
-/// Returns `(changed, committed)`.
-#[allow(clippy::too_many_arguments)]
-fn overlay_inline_scrub(
-    ui: &mut Ui,
-    p: &Palette,
-    id: &str,
-    label: &str,
-    val: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    default_val: f32,
-    suffix: &str,
-) -> (bool, bool) {
-    let text = format!("{label} {:.0}{suffix}", *val);
-    let font = FontId::new(10.0, FontFamily::Monospace);
-    let galley = ui.painter().layout_no_wrap(text, font, p.text);
-    let w = (galley.size().x + 12.0).max(58.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::click_and_drag());
-    let _ = ui.make_persistent_id(id);
-    if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-    }
-    let mut changed = false;
-    let mut committed = false;
-    let (lo, hi) = (*range.start(), *range.end());
-    let span = (hi - lo).max(1e-3);
-    if resp.double_clicked() {
-        *val = default_val.clamp(lo, hi);
-        changed = true;
-        committed = true;
-    } else if resp.dragged() {
-        let dx = resp.drag_delta().x;
-        if dx.abs() > 0.0 {
-            let speed = if ui.ctx().input(|i| i.modifiers.shift) { 0.002 } else { 0.008 };
-            *val = (*val + dx * span * speed).clamp(lo, hi);
-            changed = true;
-        }
-    }
-    if resp.drag_stopped() {
-        committed = true;
-    }
-    if ui.is_rect_visible(rect) {
-        let fill = if resp.dragged() || resp.hovered() { p.hover } else { p.pill_bg };
-        ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
-        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
-        let pos = Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
-        ui.painter().galley(pos, galley, p.text);
-    }
-    (changed, committed)
 }
 
 #[cfg(test)]
@@ -3404,9 +3854,10 @@ mod tests {
                 &mut st,
                 &f,
             );
+            // Passive hover does NOT pollute an untouched photo; clicking emits EnsureRetouchLayer + BrushDab(finished=true).
             assert!(
-                warm_out.actions.contains(&Action::EnsureRetouchLayer { is_clone: false }),
-                "expected EnsureRetouchLayer on Heal entry"
+                !warm_out.actions.contains(&Action::EnsureRetouchLayer { is_clone: false }),
+                "passive Heal entry must not pollute edit history before a click"
             );
             let mut click_out = Output::default();
             for (t, pressed) in [(0.1, true), (0.12, false)] {
@@ -3420,6 +3871,10 @@ mod tests {
                 });
                 (_, click_out) = run_pass(&ctx, raw, &mut st, &f);
             }
+            assert!(
+                click_out.actions.contains(&Action::EnsureRetouchLayer { is_clone: false }),
+                "clicking in Heal must ensure a retouch layer"
+            );
             assert!(
                 click_out.actions.iter().any(|a| matches!(a, Action::BrushDab { finished: true, .. })),
                 "single-click spot heal must emit BrushDab with finished=true"
@@ -3586,5 +4041,48 @@ mod tests {
             }
             assert_eq!(committed_layers, 2, "dragging MaskLinear over Brush layer must create new Linear layer");
         }
+    }
+
+    #[test]
+    fn swift_gradient_handle_zones_rotation_and_anchored_resize() {
+        // Linear zone classification matches Swift GradientHandles.linearZone
+        let s = Pos2::new(200.0, 100.0);
+        let e = Pos2::new(200.0, 300.0);
+        assert_eq!(linear_zone(Pos2::new(350.0, 102.0), s, e, 10.0), LinearZone::Start);
+        assert_eq!(linear_zone(Pos2::new(50.0, 298.0), s, e, 10.0), LinearZone::End);
+        assert_eq!(linear_zone(Pos2::new(260.0, 200.0), s, e, 10.0), LinearZone::Inside);
+        assert_eq!(linear_zone(Pos2::new(200.0, 50.0), s, e, 10.0), LinearZone::Outside);
+
+        // Linear slide preserves axis & enforces >= 4 pt length
+        let slid = linear_slid(Pos2::new(200.0, 350.0), e, s);
+        assert!((slid.x - 200.0).abs() < 1e-4 && (slid.y - 296.0).abs() < 1e-4);
+
+        // Linear rotation with Shift snaps to 15° increments
+        let (ns, ne) = linear_rotated(s, e, 0.0, 0.22, true);
+        let ang_deg = (ne.y - ns.y).atan2(ne.x - ns.x).to_degrees();
+        assert!((ang_deg / 15.0 - (ang_deg / 15.0).round()).abs() < 1e-3);
+
+        // Radial zones: Center -> Inside -> Outline -> Feather -> Outside
+        assert_eq!(radial_zone_from_local(2.0, 1.0, 100.0, 80.0, 50.0, 1.0, 10.0), RadialZone::Center);
+        assert_eq!(radial_zone_from_local(40.0, 0.0, 100.0, 80.0, 50.0, 1.0, 10.0), RadialZone::Inside);
+        assert_eq!(radial_zone_from_local(102.0, 0.0, 100.0, 80.0, 50.0, 1.0, 10.0), RadialZone::Outline);
+        assert_eq!(radial_zone_from_local(130.0, 0.0, 100.0, 80.0, 50.0, 1.0, 10.0), RadialZone::Feather);
+        assert_eq!(radial_zone_from_local(180.0, 0.0, 100.0, 80.0, 50.0, 1.0, 10.0), RadialZone::Outside);
+
+        // Radial anchored resize holds opposite edge fixed by shifting center
+        let orig = RadialGradient {
+            center: NormalizedPoint::new(0.5, 0.5),
+            radius_x: 0.2,
+            radius_y: 0.1,
+            angle: 0.0,
+            feather: 50.0,
+            falloff: RadialFalloff::Plain,
+            tone: 0.0,
+            color: 0.0,
+        };
+        let resized = radial_resized(&orig, 240.0, 0.0, (1.0, 0.0), false, true, (1000.0, 1000.0));
+        assert!(resized.radius_x > orig.radius_x);
+        assert!((resized.radius_y - orig.radius_y).abs() < 1e-6);
+        assert!(resized.center.x > orig.center.x, "anchored resize on +x must shift center right");
     }
 }

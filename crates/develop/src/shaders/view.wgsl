@@ -55,14 +55,14 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let local_px = in.uv * u.dest.xy;
     let disp_px = u.view.xy + local_px * u.view.z;
 
-    // Mode 2: `src` is a pre-developed extended-pipeline Rgba32Float texture (already oriented & cropped).
+    // Mode 2: `src` is a pre-developed extended-pipeline mipmapped Rgba16Float texture (already oriented & cropped).
     if (u.dest.z > 1.5) {
         let disp_size = u.sizes.xy;
         if (any(disp_px < vec2<f32>(0.0)) || any(disp_px >= disp_size)) {
             return vec4<f32>(0.008, 0.008, 0.009, 1.0);
         }
-        let px = sample_rgba32_bilin(src, disp_px, disp_size);
-        return vec4<f32>(px.rgb, 1.0);
+        let rgb = textureSampleLevel(src, samp, disp_px / disp_size, u.view.w).rgb;
+        return vec4<f32>(rgb, 1.0);
     }
 
     let orient = u32(u.dest.w + 0.5);

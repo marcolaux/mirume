@@ -13,8 +13,10 @@
 //! ```
 
 mod layer;
+mod look_previews;
 #[cfg(target_os = "macos")]
 mod mac;
+mod power;
 mod prefs;
 mod storage;
 mod updater;
@@ -51,7 +53,7 @@ use mirume_gpu::liquid_glass::LiquidGlassConfig;
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{CHROME_FORMAT, FrameUpdate, GpuContext, PxRect, SurfaceOptions, WindowRenderer, wgpu};
 use mirume_grid::{
-    CopyGroupRole, EDITED_THUMB_MAX_EDGE, EditedThumbStore, GridModel, Hit, Item as GridItem,
+    Colors as GridColors, CopyGroupRole, EDITED_THUMB_MAX_EDGE, EditedThumbStore, GridModel, Hit, Item as GridItem,
     Modifiers as GridModifiers, Nav, Params, PlaceAnchor, Selection as GridSelection, day_number,
     render_edited_thumbnail_jpeg_with_context,
 };
@@ -65,10 +67,11 @@ use mirume_session::{
     SessionCancelHandle, estimate_auto_wb_relative, pick_white_balance_at_relative, sample_color_range_at,
 };
 use mirume_ui::chrome::{
-    self, Action, ActiveMagnifierUi, ActivityEntryUi, AiMaskRequestKind, AlbumEntry, AlbumGroupEntry, CameraCardUi,
-    CompareChoice, CopyEntry, CopyRailRole, DayBand, DuplicateGroupUi, ExternalWorkspaceDragKind,
+    self, Action, ActiveMagnifierUi, ActivityEntryUi, AiMaskRequestKind, AlbumEntry, AlbumGroupEntry, Appearance,
+    CameraCardUi, CompareChoice, CopyEntry, CopyRailRole, DayBand, DuplicateGroupUi, ExternalWorkspaceDragKind,
     ExternalWorkspaceDragUi, FilmLutNotesUi, FilmLutUi, FocusDirection, FolderNode, ForeignXmpBannerUi, GridFilter,
-    GridHeader, GridKey, InspectorFace, MagnifierKind, MaskPreviewMode, MultiExifSummaryUi, OverlayTool,
+    GridHeader, GridKey, InspectorFace, KeyboardFocusArea, MagnifierKind, MaskPreviewMode, MultiExifSummaryUi,
+    OverlayTool,
     PaneContentKind, PaneSnapshotUi, PasteEditsState, ReferenceLookUi, Settings, SidebarScope, SmartAlbumEntry,
     SnapshotEntry, SurroundBg, TeamClaimBannerUi, TeamPersonUi, TeamReviewUi, TeamSharedRootUi, VisibleTile,
     WindowUi, WorkspaceSplitAxis,
@@ -76,7 +79,9 @@ use mirume_ui::chrome::{
 use mirume_ui::i18n::{Language, Tr};
 use mirume_ui::theme::{self, Palette, SystemFonts, SystemLook};
 use mirume_video::VideoPlayer;
-use mirume_viewer::{MagnifierRequest, ViewerDiagnostics, ViewerItem, ViewerModel, ZoomMode};
+use mirume_viewer::{
+    CompareMode, MagnifierRequest, ViewerDiagnostics, ViewerItem, ViewerMaskOverlayStyle, ViewerModel, ZoomMode,
+};
 use winit::application::ApplicationHandler;
 #[cfg(not(target_os = "macos"))]
 use winit::event::MouseScrollDelta;
@@ -93,10 +98,11 @@ use crate::wave3_actions::{
     CombinedLutResolver, OpenedFileKind, SharedLutResolver, apply_brush_dab_to_recipe, apply_lut_to_recipe,
     apply_retouch_dab_to_recipe, build_camera_cards_ui, build_duplicate_groups_ui, build_film_lut_notes,
     build_film_lut_ui_list, build_reference_look_ui_list, cancel_token, classify_opened_path,
-    decode_image_bytes_srgb, decode_image_file_srgb, decode_item_pixels, ensure_retouch_layer_in_recipe,
-    load_persisted_user_luts, persist_imported_user_lut, pick_skin_tone_at, recipe_needs_external_masks,
-    rehydrate_cached_masks_for_recipe, run_multi_recipe_export_job, set_ai_mask_component_on_recipe,
-    set_color_range_on_recipe,
+    decode_image_bytes_srgb, decode_image_file_srgb, decode_item_pixels, ensure_mask_layers_in_recipe,
+    ensure_retouch_layer_in_recipe, load_persisted_user_luts, persist_imported_user_lut, pick_skin_tone_at,
+    recipe_needs_external_masks, rehydrate_cached_masks_for_recipe, run_multi_recipe_export_job,
+    sample_luminance_range_at, set_ai_mask_component_on_recipe, set_color_range_on_recipe,
+    set_luminance_range_on_recipe,
 };
 use crate::workspace::{
     ExportItemSpec, ExportRequest, LibrarySnapshot, WorkspaceManager, WorkspaceTab, apply_selective_paste,
@@ -104,6 +110,29 @@ use crate::workspace::{
     filter_and_sort_items_multi, rate_file_with_xmp, read_snapshot_with_project, run_export_job, to_viewer_bg,
     to_viewer_compare,
 };
+
+/// Resolves the live GPU mask overlay `(layer_idx, style, alpha_pct)` matching Swift `DevelopMaskPreview`:
+/// - Suppressed during Bare-Photo Judge Rule (slider drag in `LayerSliderStack`) or Crop/Keystone/WB eyedropper.
+/// - `55%` alpha when pinned via Show Mask (`M`), `30%` alpha auto-shown while actively dragging a mask handle/brush.
+fn resolve_gpu_mask_overlay(ui: &WindowUi) -> (Option<usize>, ViewerMaskOverlayStyle, u8) {
+    if ui.bare_photo_judging
+        || matches!(ui.overlay_tool, OverlayTool::Crop | OverlayTool::Keystone | OverlayTool::EyedropperWb)
+    {
+        return (None, ViewerMaskOverlayStyle::Red, 55);
+    }
+    let style = match ui.mask_preview_mode {
+        MaskPreviewMode::Off | MaskPreviewMode::Red => ViewerMaskOverlayStyle::Red,
+        MaskPreviewMode::Green => ViewerMaskOverlayStyle::Green,
+        MaskPreviewMode::BlackAndWhite => ViewerMaskOverlayStyle::BlackAndWhite,
+    };
+    if ui.show_mask_overlay {
+        (ui.active_layer_idx, style, 55)
+    } else if ui.is_mask_dragging {
+        (ui.active_layer_idx, style, 30)
+    } else {
+        (None, style, 55)
+    }
+}
 
 // ---- arguments -------------------------------------------------------------------
 
@@ -225,15 +254,62 @@ enum UserEvent {
     /// Background 512 px edited grid thumbnail + optional Grid-mode histogram finished rendering.
     EditedThumbReady {
         file_key: i64,
+        recipe_hash: String,
         jpeg: Option<Vec<u8>>,
         histogram: Option<Arc<Histogram>>,
     },
+    /// Strictly-lazy Develop look / B&W / LUT preview tiles finished rendering on the background worker.
+    LookPreviewsReady,
     /// Open-File / Dock drop event from Finder (`kAEOpenDocuments`).
     OpenFiles(Vec<PathBuf>),
+    /// OS Low Power Mode / Battery Saver state changed.
+    PowerStateChanged,
     /// A window's render thread presented its first frame.
     FirstPresent,
     /// A window presented the frame the main thread was waiting for.
     Presented,
+}
+
+/// Multi-image locked Full View layout constants in logical points (must match `viewer_ui.rs` 1:1).
+const MULTI_PAD_TOP_PTS: f32 = 44.0;
+const MULTI_PAD_BOTTOM_PTS: f32 = 56.0;
+const MULTI_PAD_SIDE_PTS: f32 = 16.0;
+const MULTI_GAP_PTS: f32 = 12.0;
+const MULTI_MIN_CELL_PTS: f32 = 136.0;
+
+fn apply_grid_selection(
+    grid: &mut GridModel,
+    items: &[SessionItem],
+    primary_key: Option<i64>,
+    selected_keys: &[i64],
+) {
+    let len = items.len() as u32;
+    let mut sel = GridSelection::new(len);
+    let mut first_idx: Option<u32> = None;
+    for &k in selected_keys {
+        if let Some(pos) = items.iter().position(|it| it.key == k) {
+            let idx = pos as u32;
+            sel.set_selected(idx, true);
+            if first_idx.is_none() {
+                first_idx = Some(idx);
+            }
+        }
+    }
+    let primary_idx = primary_key
+        .and_then(|pk| items.iter().position(|it| it.key == pk))
+        .map(|i| i as u32);
+    if let Some(pidx) = primary_idx {
+        if sel.is_empty() {
+            sel.set_selected(pidx, true);
+        }
+        sel.set_anchor(Some(pidx));
+        sel.set_focus(Some(pidx));
+    } else if let Some(fidx) = first_idx {
+        sel.set_anchor(Some(fidx));
+        sel.set_focus(Some(fidx));
+    }
+    // Empty off-document rect installs `sel` atomically without altering any tiles.
+    grid.select_marquee_doc_rect(-1e9, -1e9, -1e9, -1e9, Some(&sel), false);
 }
 
 #[derive(Clone, Debug)]
@@ -388,6 +464,7 @@ struct LiveThumbJob {
     recipe: EditRecipe,
     lut_resolver: Arc<CombinedLutResolver>,
     external_masks: Option<Arc<ExternalMaskProvider>>,
+    #[allow(dead_code)]
     is_raw: bool,
     as_shot_wb: Option<(f64, f64)>,
     compute_histogram: bool,
@@ -438,10 +515,12 @@ fn render_and_send_edited_thumb(
     proxy: &EventLoopProxy<UserEvent>,
     job: LiveThumbJob,
 ) {
+    let recipe_hash = job.recipe.content_hash();
     let neutral = job.recipe.is_visually_neutral();
     if neutral && !job.compute_histogram {
         let _ = proxy.send_event(UserEvent::EditedThumbReady {
             file_key: job.item_key,
+            recipe_hash,
             jpeg: None,
             histogram: None,
         });
@@ -449,9 +528,10 @@ fn render_and_send_edited_thumb(
     }
 
     let Ok(Some(orig_bytes)) = thumbs.get(job.master_key) else {
-        if neutral {
+        if neutral && !job.compute_histogram {
             let _ = proxy.send_event(UserEvent::EditedThumbReady {
                 file_key: job.item_key,
+                recipe_hash,
                 jpeg: None,
                 histogram: None,
             });
@@ -463,13 +543,16 @@ fn render_and_send_edited_thumb(
         return;
     };
 
+    // `thumbs.sqlite` stores display-referred embedded JPEG previews (never scene-linear
+    // RAW sensor pixels), so `is_raw` stays `false` here to avoid double-applying the RAW
+    // `BaseToneCurve::Auto` S-curve on top of the camera's baked JPEG preview.
     let jpeg = if neutral {
         None
     } else {
         let ctx = DevelopContext {
             lut_resolver: Some(&*job.lut_resolver as &dyn LutResolver),
             external_masks: job.external_masks.as_deref(),
-            is_raw: job.is_raw,
+            is_raw: false,
             as_shot_wb: job.as_shot_wb,
             orientation: 1,
             ..DevelopContext::default()
@@ -500,7 +583,7 @@ fn render_and_send_edited_thumb(
             let ctx = DevelopContext {
                 lut_resolver: Some(&*job.lut_resolver as &dyn LutResolver),
                 external_masks: job.external_masks.as_deref(),
-                is_raw: job.is_raw,
+                is_raw: false,
                 as_shot_wb: job.as_shot_wb,
                 orientation: 1,
                 ..DevelopContext::default()
@@ -522,6 +605,7 @@ fn render_and_send_edited_thumb(
 
     let _ = proxy.send_event(UserEvent::EditedThumbReady {
         file_key: job.item_key,
+        recipe_hash,
         jpeg,
         histogram,
     });
@@ -862,8 +946,9 @@ struct SecondaryGridPane {
     multi_scopes: Vec<SidebarScope>,
     filter: GridFilter,
     selected_key: Option<i64>,
+    selected_keys: Vec<i64>,
     snapshot_rev: u64,
-    items: Vec<SessionItem>,
+    items: Arc<[SessionItem]>,
     grid: GridModel,
     anchor_restored: bool,
     cached_view: Option<Arc<mirume_grid::View>>,
@@ -876,8 +961,9 @@ struct SecondaryViewerPane {
     selected_key: Option<i64>,
     snapshot_rev: u64,
     recipe_hash: String,
+    wb_dragging: bool,
     showing_jpeg_companion: bool,
-    items: Vec<SessionItem>,
+    items: Arc<[SessionItem]>,
     viewer: ViewerModel,
     cached_view: Option<mirume_viewer::ViewerView>,
 }
@@ -944,9 +1030,12 @@ struct Win {
     items: Vec<SessionItem>,
     selected: Option<usize>,
     video_player: Option<(i64, VideoPlayer)>,
+    battery_saver: bool,
+    last_max_fps: Option<Option<f32>>,
     video_muted: bool,
     video_volume: f32,
     log_profile: Option<LogProfile>,
+    last_log_profile: Option<LogProfile>,
     compare: CompareChoice,
     surround_bg: SurroundBg,
     showing_jpeg_companion: bool,
@@ -958,7 +1047,10 @@ struct Win {
     active_look_profile: Option<(String, LookMatchReferenceProfile)>,
     external_masks: ExternalMaskProvider,
     edited_thumb_dirty: bool,
-    grid_hist_needs_refresh: bool,
+    last_grid_hist_sig: Option<(i64, String)>,
+    pending_grid_hist_sig: Option<(i64, String)>,
+    last_thumb_refresh_rev: u64,
+    last_preview_dragging: bool,
     last_traffic_lights_alpha: f32,
     last_window_title: String,
     last_cursor_x_frac: f32,
@@ -975,6 +1067,12 @@ struct Win {
     active_edit: Option<ActiveEdit>,
     /// Bounded egui texture cache for real thumbnails in the viewer filmstrip.
     filmstrip_thumbs: FilmstripThumbCache,
+    /// Strictly lazy Develop preview manager (B&W styles, B&W film stocks, toning swatches, visible LUTs).
+    look_previews: look_previews::LazyLookPreviewManager,
+    /// True while the live viewer canvas is showing a non-destructive hover preview over a style/LUT card.
+    hover_preview_active: bool,
+    /// Content hash of the currently displayed hover preview (prevents redundant viewer set_recipe calls).
+    last_hover_preview_hash: Option<String>,
     /// Pointer of the last rendered GPU histogram `Arc` (detects render-thread updates).
     last_histogram_ptr: usize,
     /// Last GPU-rendered oriented viewer image size (detects preview -> full RAW upgrades).
@@ -1026,12 +1124,157 @@ impl Win {
         self.tab().split || self.workspace.has_split()
     }
 
+    fn sync_frame_rate(&mut self, battery_saver: bool) {
+        self.battery_saver = battery_saver;
+        let playing_video_fps = self.video_player.as_ref().and_then(|(_, vp)| {
+            if !vp.is_playing() {
+                return None;
+            }
+            vp.nominal_fps().map(|fps| fps * vp.shuttle_rate().abs().max(1.0))
+        });
+        let target = power::effective_max_fps(battery_saver, playing_video_fps);
+        if self.last_max_fps != Some(target) {
+            self.renderer.set_max_fps(target);
+            self.last_max_fps = Some(target);
+        }
+    }
+
+    /// Resolves the ordered list of multi-selected items for a locked/linked Viewer pane
+    /// (`len() >= 2`), or returns an empty `Vec` when single-image mode applies.
+    fn resolve_multi_viewer_items(&self, snap: &LibrarySnapshot, viewer_pid: u64) -> Vec<SessionItem> {
+        let Some(grid_pid) = self.workspace.linked_grid_for_viewer(viewer_pid) else {
+            return Vec::new();
+        };
+        let keys: Vec<i64> = if grid_pid == self.workspace.focused_pane_id {
+            self.selected_file_keys()
+        } else if let Some((grid_tab, _)) = self.workspace.pane_active_tab(grid_pid) {
+            if !grid_tab.selected_keys.is_empty() {
+                grid_tab.selected_keys.clone()
+            } else {
+                grid_tab.selected_key.into_iter().collect()
+            }
+        } else {
+            Vec::new()
+        };
+        if keys.len() < 2 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        let mut seen = HashSet::with_capacity(keys.len());
+        for k in keys {
+            if seen.insert(k)
+                && let Some(it) = snap.items.iter().find(|it| it.key == k)
+            {
+                out.push(it.clone());
+            }
+        }
+        if out.len() >= 2 { out } else { Vec::new() }
+    }
+
+    /// Returns `true` whenever ANY Viewer pane in this window is in locked multi-image mode
+    /// (linked to a Grid pane with `>= 2` selected items).
+    fn is_edit_mode_disabled(&self) -> bool {
+        self.workspace.leaf_ids().into_iter().any(|pid| {
+            let Some(grid_pid) = self.workspace.linked_grid_for_viewer(pid) else {
+                return false;
+            };
+            if grid_pid == self.workspace.focused_pane_id {
+                self.selected_file_keys().len() >= 2
+            } else {
+                self.workspace
+                    .pane_active_tab(grid_pid)
+                    .is_some_and(|(t, _)| t.selected_keys.len() >= 2)
+            }
+        })
+    }
+
+    /// Returns the number of multi-selected keys driving the focused Viewer pane (or `0`
+    /// when the focused pane is not a linked Viewer).
+    fn resolve_focused_multi_keys_len(&self) -> usize {
+        let Some(grid_pid) = self.workspace.linked_grid_for_viewer(self.workspace.focused_pane_id) else {
+            return 0;
+        };
+        if grid_pid == self.workspace.focused_pane_id {
+            self.selected_file_keys().len()
+        } else if let Some((grid_tab, _)) = self.workspace.pane_active_tab(grid_pid) {
+            if !grid_tab.selected_keys.is_empty() {
+                grid_tab.selected_keys.len()
+            } else {
+                usize::from(grid_tab.selected_key.is_some())
+            }
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` iff a live GPU Viewer (either the focused single-image Viewer or a
+    /// linked secondary Viewer in split mode) is rendering the single selected image and
+    /// therefore owns the shared histogram, pointer sample, and as-shot WB slots.
+    fn uses_gpu_viewer_for_selected(&self) -> bool {
+        if self.is_viewing() && self.selected.is_some() && self.resolve_focused_multi_keys_len() < 2 {
+            return true;
+        }
+        if self.is_split()
+            && !self.ui.focus_mode
+            && !self.is_viewing()
+            && self.selected.is_some()
+            && self.workspace.pane_has_linked_viewer(self.workspace.focused_pane_id)
+            && !self.is_edit_mode_disabled()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Canonical reset of all per-image transient state whenever the active selection key changes.
+    fn on_selection_key_changed(&mut self, prev_key: Option<i64>, next_key: Option<i64>) {
+        if prev_key == next_key {
+            return;
+        }
+        self.active_copy_id = None;
+        self.foreign_xmp = None;
+        self.foreign_xmp_checked_key = None;
+        self.has_faces = false;
+        self.detected_face_count = 0;
+        self.active_brush_stroke_open = false;
+        self.last_preview_dragging = false;
+        self.ui.active_layer_idx = None;
+        self.ui.active_component_idx = 0;
+        self.ui.layer_component_selected = false;
+        self.ui.selected_face_idx = None;
+        self.ui.renaming_layer_idx = None;
+        self.ui.show_mask_overlay = false;
+        self.ui.color_range_preview = false;
+        self.ui.overlay_tool = OverlayTool::None;
+        self.viewer.set_crop_editing(false);
+        if let Some((tex_key, _, _)) = &self.edited_preview_tex
+            && Some(*tex_key) != next_key
+        {
+            self.edited_preview_tex = None;
+        }
+        self.layer.histogram_slot().set(None);
+        self.layer.as_shot_wb_slot().set(None);
+        self.layer.pointer_sample_slot().set(None);
+        self.last_grid_hist_sig = None;
+        self.pending_grid_hist_sig = None;
+    }
+
     fn sync_items(&mut self, snap: &LibrarySnapshot) {
-        let prev_key = self
-            .selected
-            .and_then(|i| self.items.get(i))
-            .map(|i| i.key)
-            .or_else(|| self.tab().selected_key);
+        self.sync_items_inner(snap, false);
+    }
+
+    fn sync_items_for_tab_switch(&mut self, snap: &LibrarySnapshot) {
+        self.sync_items_inner(snap, true);
+    }
+
+    fn sync_items_inner(&mut self, snap: &LibrarySnapshot, use_tab_selection: bool) {
+        let old_key = self.selected.and_then(|i| self.items.get(i)).map(|i| i.key);
+        let target_key = if use_tab_selection {
+            self.tab().selected_key
+        } else {
+            old_key.or_else(|| self.tab().selected_key)
+        };
+        let target_keys = self.tab().selected_keys.clone();
 
         let scope = self.tab().scope.clone();
         let multi_scopes = self.tab().multi_scopes.clone();
@@ -1048,9 +1291,36 @@ impl Win {
             self.grid.set_place_anchor(Some(PlaceAnchor::Top));
         }
         self.grid.set_items(grid_items, grid_order);
-        self.rebuild_viewer_items(snap);
 
-        self.selected = prev_key.and_then(|k| self.items.iter().position(|it| it.key == k));
+        if use_tab_selection {
+            let valid_target_key = target_key.filter(|k| self.items.iter().any(|it| it.key == *k));
+            let valid_target_keys: Vec<i64> = target_keys
+                .into_iter()
+                .filter(|k| self.items.iter().any(|it| it.key == *k))
+                .collect();
+            if valid_target_key.is_some() || !valid_target_keys.is_empty() {
+                apply_grid_selection(&mut self.grid, &self.items, valid_target_key, &valid_target_keys);
+            } else {
+                self.grid.clear_selection();
+            }
+            self.selected = valid_target_key
+                .and_then(|k| self.items.iter().position(|it| it.key == k))
+                .or_else(|| self.grid.focus().map(|i| i as usize).filter(|&i| i < self.items.len()));
+        } else {
+            self.selected = target_key.and_then(|k| self.items.iter().position(|it| it.key == k));
+            if target_keys.len() >= 2 && self.grid.selection().count() <= 1 {
+                let valid_saved: Vec<i64> = target_keys
+                    .into_iter()
+                    .filter(|k| self.items.iter().any(|it| it.key == *k))
+                    .collect();
+                if valid_saved.len() >= 2 {
+                    apply_grid_selection(&mut self.grid, &self.items, target_key, &valid_saved);
+                    if self.selected.is_none() {
+                        self.selected = self.grid.focus().map(|i| i as usize);
+                    }
+                }
+            }
+        }
         if self.selected.is_none() && self.is_split() && !self.items.is_empty() {
             self.selected = Some(0);
             self.grid.select_single(Some(0));
@@ -1059,8 +1329,12 @@ impl Win {
             self.tab_mut().viewing = false;
         }
         let next_key = self.selected.and_then(|i| self.items.get(i)).map(|it| it.key);
+        self.on_selection_key_changed(old_key, next_key);
+        let sel_keys = self.selected_file_keys();
         self.tab_mut().selected_key = next_key;
-        self.workspace.sync_linked_selection(next_key);
+        self.tab_mut().selected_keys = sel_keys.clone();
+        self.workspace.sync_linked_selection(next_key, &sel_keys);
+        self.rebuild_viewer_items(snap);
         self.viewer.set_current(self.selected);
         self.sync_video_player();
         self.dirty = true;
@@ -1136,32 +1410,20 @@ impl Win {
         let next = index.filter(|&i| i < self.items.len());
         let prev_key = self.selected.and_then(|i| self.items.get(i)).map(|it| it.key);
         let next_key = next.and_then(|i| self.items.get(i)).map(|it| it.key);
-        if prev_key != next_key {
-            self.active_copy_id = None;
-            self.ui.notes_expanded = false;
-            self.foreign_xmp = None;
-            self.foreign_xmp_checked_key = None;
-            self.has_faces = false;
-            self.detected_face_count = 0;
-            self.active_brush_stroke_open = false;
-            self.grid_hist_needs_refresh = true;
-            if let Some((tex_key, _, _)) = &self.edited_preview_tex
-                && Some(*tex_key) != next_key
-            {
-                self.edited_preview_tex = None;
-            }
-        }
+        self.on_selection_key_changed(prev_key, next_key);
         self.selected = next;
+        if reveal_grid {
+            self.grid.select_single(next.map(|i| i as u32));
+        }
+        let sel_keys = self.selected_file_keys();
         self.tab_mut().selected_key = next_key;
-        self.workspace.sync_linked_selection(next_key);
+        self.tab_mut().selected_keys = sel_keys.clone();
+        self.workspace.sync_linked_selection(next_key, &sel_keys);
         if prev_key != next_key && self.showing_jpeg_companion {
             self.rebuild_viewer_items(snap);
         }
         if self.selected.is_none() {
             self.tab_mut().viewing = false;
-        }
-        if reveal_grid {
-            self.grid.select_single(next.map(|i| i as u32));
         }
         self.viewer.set_current(next);
         self.sync_video_player();
@@ -1170,6 +1432,13 @@ impl Win {
     }
 
     fn selected_file_keys(&self) -> Vec<i64> {
+        if self.is_viewing()
+            && let Some(grid_pid) = self.workspace.linked_grid_for_viewer(self.workspace.focused_pane_id)
+            && let Some((grid_tab, _)) = self.workspace.pane_active_tab(grid_pid)
+            && grid_tab.selected_keys.len() >= 2
+        {
+            return grid_tab.selected_keys.clone();
+        }
         let mut keys: Vec<i64> = self
             .grid
             .selection()
@@ -1185,6 +1454,27 @@ impl Win {
     }
 
     fn selected_items_cloned(&self) -> Vec<SessionItem> {
+        if self.is_viewing()
+            && let Some(grid_pid) = self.workspace.linked_grid_for_viewer(self.workspace.focused_pane_id)
+            && let Some((grid_tab, _)) = self.workspace.pane_active_tab(grid_pid)
+            && grid_tab.selected_keys.len() >= 2
+        {
+            let grid_items = self.extra_grids.get(&grid_pid).map(|g| &*g.items);
+            let mut out = Vec::with_capacity(grid_tab.selected_keys.len());
+            for &k in &grid_tab.selected_keys {
+                if let Some(it) = self
+                    .items
+                    .iter()
+                    .find(|it| it.key == k)
+                    .or_else(|| grid_items.and_then(|gi| gi.iter().find(|it| it.key == k)))
+                {
+                    out.push(it.clone());
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
         let mut items: Vec<SessionItem> = self
             .grid
             .selection()
@@ -1200,6 +1490,15 @@ impl Win {
     }
 
     fn selected_count_and_bytes(&self) -> (usize, u64) {
+        if self.is_viewing()
+            && let Some(grid_pid) = self.workspace.linked_grid_for_viewer(self.workspace.focused_pane_id)
+            && let Some((grid_tab, _)) = self.workspace.pane_active_tab(grid_pid)
+            && grid_tab.selected_keys.len() >= 2
+        {
+            let items = self.selected_items_cloned();
+            let bytes = items.iter().fold(0u64, |acc, it| acc.saturating_add(it.size));
+            return (items.len(), bytes);
+        }
         let mut count = 0usize;
         let mut bytes = 0u64;
         for idx in self.grid.selection().iter() {
@@ -1225,8 +1524,13 @@ impl Win {
         match target {
             Some(item) => {
                 if self.video_player.as_ref().is_some_and(|(k, _)| *k == item.key) {
+                    self.sync_frame_rate(self.battery_saver);
                     return;
                 }
+                // Reset clip-scoped LOG profile when switching clips so a previous clip's
+                // LOG setting never leaks onto a Rec.709 or differently encoded clip.
+                self.log_profile = None;
+                self.viewer.set_log_profile(None);
                 match VideoPlayer::open(&item.path) {
                     Ok(mut player) => {
                         player.set_log_profile(self.log_profile);
@@ -1248,6 +1552,7 @@ impl Win {
                 }
             }
         }
+        self.sync_frame_rate(self.battery_saver);
     }
 
     fn cycle_log_profile(&mut self) {
@@ -1264,6 +1569,28 @@ impl Win {
         ];
         let pos = ORDER.iter().position(|p| *p == self.log_profile).unwrap_or(0);
         self.log_profile = ORDER[(pos + 1) % ORDER.len()];
+        if let Some(p) = self.log_profile {
+            self.last_log_profile = Some(p);
+        }
+        if let Some((_, p)) = &mut self.video_player {
+            p.set_log_profile(self.log_profile);
+        }
+        self.viewer.set_log_profile(self.log_profile);
+        self.dirty = true;
+        self.window.request_redraw();
+    }
+
+    fn set_log_correction(&mut self, enabled: bool) {
+        if enabled {
+            let next = self.log_profile.or(self.last_log_profile).unwrap_or(LogProfile::AppleLog);
+            self.log_profile = Some(next);
+            self.last_log_profile = Some(next);
+        } else {
+            if let Some(prev) = self.log_profile {
+                self.last_log_profile = Some(prev);
+            }
+            self.log_profile = None;
+        }
         if let Some((_, p)) = &mut self.video_player {
             p.set_log_profile(self.log_profile);
         }
@@ -1456,7 +1783,8 @@ impl Win {
             self.viewer.set_external_masks(None);
         }
         self.viewer.set_recipe(recipe, false);
-        self.grid_hist_needs_refresh = true;
+        self.last_grid_hist_sig = None;
+        self.pending_grid_hist_sig = None;
         self.dirty = true;
         true
     }
@@ -1487,7 +1815,10 @@ impl Win {
             let cid = edit.copy_id.clone();
             Win::persist_edit(library, fk, cid.as_deref(), &norm);
             self.edited_thumb_dirty = true;
-            self.grid_hist_needs_refresh = true;
+            self.last_preview_dragging = false;
+            self.hover_preview_active = false;
+            self.last_hover_preview_hash = None;
+            self.pending_grid_hist_sig = None;
             self.pending_xmp_edit = Some((fk, cid.clone(), norm.clone()));
             self.viewer.set_recipe(norm.clone(), false);
             self.dirty = true;
@@ -1506,7 +1837,10 @@ impl Win {
             let cid = edit.copy_id.clone();
             Win::persist_edit(library, fk, cid.as_deref(), &prev);
             self.edited_thumb_dirty = true;
-            self.grid_hist_needs_refresh = true;
+            self.last_preview_dragging = false;
+            self.hover_preview_active = false;
+            self.last_hover_preview_hash = None;
+            self.pending_grid_hist_sig = None;
             self.pending_xmp_edit = Some((fk, cid.clone(), prev.clone()));
             self.viewer.set_recipe(prev.clone(), false);
             self.dirty = true;
@@ -1525,7 +1859,10 @@ impl Win {
             let cid = edit.copy_id.clone();
             Win::persist_edit(library, fk, cid.as_deref(), &next);
             self.edited_thumb_dirty = true;
-            self.grid_hist_needs_refresh = true;
+            self.last_preview_dragging = false;
+            self.hover_preview_active = false;
+            self.last_hover_preview_hash = None;
+            self.pending_grid_hist_sig = None;
             self.pending_xmp_edit = Some((fk, cid.clone(), next.clone()));
             self.viewer.set_recipe(next.clone(), false);
             self.dirty = true;
@@ -1544,7 +1881,10 @@ impl Win {
             let cid = edit.copy_id.clone();
             Win::persist_edit(library, fk, cid.as_deref(), &target);
             self.edited_thumb_dirty = true;
-            self.grid_hist_needs_refresh = true;
+            self.last_preview_dragging = false;
+            self.hover_preview_active = false;
+            self.last_hover_preview_hash = None;
+            self.pending_grid_hist_sig = None;
             self.pending_xmp_edit = Some((fk, cid.clone(), target.clone()));
             self.viewer.set_recipe(target.clone(), false);
             self.dirty = true;
@@ -1709,6 +2049,65 @@ impl Win {
         });
     }
 
+    /// Centralized tab activation: cancels transitions, clears transient viewer/focus state,
+    /// hydrates items & selection strictly from the active tab, and restores its scroll anchor.
+    fn activate_current_tab(&mut self, snap: &LibrarySnapshot, from_scope_switch: bool) {
+        self.pending_transition = None;
+        self.layer.cancel_transition();
+        self.ui.focus_mode = false;
+        self.ui.overlay_tool = OverlayTool::None;
+        self.active_brush_stroke_open = false;
+        self.viewer.set_crop_editing(false);
+        self.set_compare(CompareChoice::Off);
+        self.viewer.set_fit();
+        self.active_copy_id = None;
+        self.sync_items_for_tab_switch(snap);
+        self.ui.focus_area = if self.is_viewing() {
+            KeyboardFocusArea::Viewer
+        } else {
+            KeyboardFocusArea::Grid
+        };
+        self.restore_tab_scroll_anchor(from_scope_switch);
+    }
+
+    /// Snapshots the currently focused Grid pane's live `GridModel` (selection, scroll, viewport)
+    /// into `extra_grids` before switching focus to another pane.
+    fn snapshot_focused_grid_to_extra(&mut self, snap: &LibrarySnapshot, snap_rev: u64) {
+        if self.is_viewing() {
+            return;
+        }
+        let old_pid = self.workspace.focused_pane_id;
+        let cur_sel_keys = self.selected_file_keys();
+        self.tab_mut().selected_keys = cur_sel_keys;
+        let old_tab = self.tab().clone();
+        let old_params = self.grid.params();
+        let old_scroll = self.grid.scroll();
+        let old_anchor = self.grid.place_anchor();
+        let scale = self.window.scale_factor();
+        let (p_items, p_order) =
+            filter_and_sort_items_multi(snap, &old_tab.scope, &old_tab.multi_scopes, &old_tab.filter);
+        let mut gm = GridModel::new(p_items.iter().map(to_grid_item).collect(), p_order, old_params, scale);
+        gm.set_group_by_day(old_tab.filter.sort.groups_by_day());
+        apply_grid_selection(&mut gm, &p_items, old_tab.selected_key, &old_tab.selected_keys);
+        gm.set_scroll(old_scroll);
+        gm.set_place_anchor(old_anchor);
+        self.extra_grids.insert(
+            old_pid,
+            SecondaryGridPane {
+                scope: old_tab.scope,
+                multi_scopes: old_tab.multi_scopes,
+                filter: old_tab.filter,
+                selected_key: old_tab.selected_key,
+                selected_keys: old_tab.selected_keys,
+                snapshot_rev: snap_rev,
+                items: Arc::from(p_items),
+                grid: gm,
+                anchor_restored: true,
+                cached_view: None,
+            },
+        );
+    }
+
     fn focus_pane_preserving_state(&mut self, snap: &LibrarySnapshot, snap_rev: u64, target_pane_id: u64) -> bool {
         if self.workspace.focused_pane_id == target_pane_id {
             return false;
@@ -1718,44 +2117,19 @@ impl Win {
             .extra_grids
             .remove(&target_pane_id)
             .map(|sec| (sec.grid.params(), sec.grid.scroll(), sec.grid.place_anchor()));
-        let old_pid = self.workspace.focused_pane_id;
-        if !self.is_viewing() {
-            let old_tab = self.tab().clone();
-            let old_params = self.grid.params();
-            let old_scroll = self.grid.scroll();
-            let old_anchor = self.grid.place_anchor();
-            let scale = self.window.scale_factor();
-            let (p_items, p_order) =
-                filter_and_sort_items_multi(snap, &old_tab.scope, &old_tab.multi_scopes, &old_tab.filter);
-            let mut gm = GridModel::new(p_items.iter().map(to_grid_item).collect(), p_order, old_params, scale);
-            gm.set_group_by_day(old_tab.filter.sort.groups_by_day());
-            if let Some(sk) = old_tab.selected_key
-                && let Some(idx) = p_items.iter().position(|it| it.key == sk)
-            {
-                gm.select_single(Some(idx as u32));
-            }
-            gm.set_scroll(old_scroll);
-            gm.set_place_anchor(old_anchor);
-            self.extra_grids.insert(
-                old_pid,
-                SecondaryGridPane {
-                    scope: old_tab.scope,
-                    multi_scopes: old_tab.multi_scopes,
-                    filter: old_tab.filter,
-                    selected_key: old_tab.selected_key,
-                    snapshot_rev: snap_rev,
-                    items: p_items,
-                    grid: gm,
-                    anchor_restored: true,
-                    cached_view: None,
-                },
-            );
-        }
+        self.snapshot_focused_grid_to_extra(snap, snap_rev);
         if !self.workspace.focus_pane(target_pane_id) {
             return false;
         }
+        self.pending_transition = None;
+        self.layer.cancel_transition();
         self.grid.clear_sticky();
-        self.sync_items(snap);
+        self.sync_items_for_tab_switch(snap);
+        self.ui.focus_area = if self.is_viewing() {
+            KeyboardFocusArea::Viewer
+        } else {
+            KeyboardFocusArea::Grid
+        };
         if let Some((params, scroll, place_anchor)) = saved_sec_grid {
             let scale = self.window.scale_factor();
             self.grid.set_viewport(params.viewport_w, params.viewport_h, scale);
@@ -1809,6 +2183,7 @@ impl Win {
         ppp: f64,
         pane_rects: &[(u64, PaneContentKind, egui::Rect)],
         desired: ActiveMode,
+        want_hist: bool,
     ) -> (HashMap<u64, Arc<mirume_grid::View>>, HashMap<u64, mirume_viewer::ViewerView>, bool) {
         let leaf_ids = self.workspace.leaf_ids();
         let focused_pid = self.workspace.focused_pane_id;
@@ -1849,9 +2224,10 @@ impl Win {
             if pid == focused_pid {
                 continue;
             }
-            let Some((pane_tab_ref, _)) = self.workspace.pane_active_tab(pid) else {
+            let Some((pane_tab_ref, linked_peer)) = self.workspace.pane_active_tab(pid) else {
                 continue;
             };
+            let is_linked = linked_peer.is_some();
             let pane_tab = pane_tab_ref.clone();
             let pane_kind = pane_tab.pane_kind();
             let pane_rect = pane_rects
@@ -1884,11 +2260,7 @@ impl Win {
                             ppp,
                         );
                         gm.set_group_by_day(pane_tab.filter.sort.groups_by_day());
-                        if let Some(sk) = pane_tab.selected_key
-                            && let Some(idx) = p_items.iter().position(|it| it.key == sk)
-                        {
-                            gm.select_single(Some(idx as u32));
-                        }
+                        apply_grid_selection(&mut gm, &p_items, pane_tab.selected_key, &pane_tab.selected_keys);
                         if let Some(anchor) = pane_tab.scroll_anchor {
                             gm.set_place_anchor(Some(anchor.into()));
                         } else {
@@ -1899,8 +2271,9 @@ impl Win {
                             multi_scopes: pane_tab.multi_scopes.clone(),
                             filter: pane_tab.filter.clone(),
                             selected_key: pane_tab.selected_key,
+                            selected_keys: pane_tab.selected_keys.clone(),
                             snapshot_rev: snap_rev,
-                            items: p_items,
+                            items: Arc::from(p_items),
                             grid: gm,
                             anchor_restored: true,
                             cached_view: None,
@@ -1923,12 +2296,13 @@ impl Win {
                         );
                         entry.grid.set_group_by_day(pane_tab.filter.sort.groups_by_day());
                         entry.grid.set_items(p_items.iter().map(to_grid_item).collect(), p_order);
-                        entry.items = p_items;
+                        entry.items = Arc::from(p_items);
                         entry.scope = pane_tab.scope.clone();
                         entry.multi_scopes = pane_tab.multi_scopes.clone();
                         entry.filter = pane_tab.filter.clone();
                         entry.snapshot_rev = snap_rev;
                         entry.selected_key = None;
+                        entry.selected_keys.clear();
                         if !entry.anchor_restored
                             && let Some(anchor) = pane_tab.scroll_anchor
                         {
@@ -1937,13 +2311,10 @@ impl Win {
                         }
                         any_changed = true;
                     }
-                    if entry.selected_key != pane_tab.selected_key {
+                    if entry.selected_key != pane_tab.selected_key || entry.selected_keys != pane_tab.selected_keys {
                         entry.selected_key = pane_tab.selected_key;
-                        let idx = pane_tab
-                            .selected_key
-                            .and_then(|sk| entry.items.iter().position(|it| it.key == sk))
-                            .map(|i| i as u32);
-                        entry.grid.select_single(idx);
+                        entry.selected_keys = pane_tab.selected_keys.clone();
+                        apply_grid_selection(&mut entry.grid, &entry.items, pane_tab.selected_key, &pane_tab.selected_keys);
                         any_changed = true;
                     }
                     entry.grid.set_tile(tile_sz);
@@ -1986,17 +2357,26 @@ impl Win {
                     let selected_index = entry
                         .selected_key
                         .and_then(|sk| entry.items.iter().position(|it| it.key == sk));
-                    let selected_count = entry.grid.selection().len();
+                    let mut selected_indices: Vec<usize> =
+                        entry.grid.selection().iter().map(|i| i as usize).collect();
+                    if selected_indices.is_empty()
+                        && let Some(idx) = selected_index
+                    {
+                        selected_indices.push(idx);
+                    }
+                    let selected_count = selected_indices.len();
                     self.ui.extra.pane_snapshots.insert(
                         pid,
                         PaneSnapshotUi {
                             pane_id: pid,
                             scope: pane_tab.scope.clone(),
                             filter: pane_tab.filter.clone(),
-                            items: entry.items.clone(),
+                            items: Arc::clone(&entry.items),
                             total_items: entry.items.len(),
                             selected_index,
-                            selected_count: selected_count as usize,
+                            selected_count,
+                            selected_indices,
+                            multi_viewer_items: Vec::new(),
                             grid_headers: gs.grid_headers,
                             visible_tiles: gs.visible_tiles,
                             day_bands: gs.day_bands,
@@ -2016,7 +2396,26 @@ impl Win {
                 }
                 PaneContentKind::Viewer => {
                     self.extra_grids.remove(&pid);
-                    let target_key = pane_tab.selected_key.or(focused_item_key);
+                    let target_key = if is_linked {
+                        pane_tab.selected_key.or(focused_item_key)
+                    } else {
+                        pane_tab.selected_key
+                    };
+                    let multi_items = self.resolve_multi_viewer_items(snap, pid);
+                    let (multi_gpu, multi_edited): (Vec<ViewerItem>, HashSet<i64>) = if multi_items.len() >= 2 {
+                        let mut v_items = Vec::with_capacity(multi_items.len());
+                        let mut edited = HashSet::new();
+                        for it in &multi_items {
+                            let use_comp = showing_companion && snap.raw_to_jpeg_companion.contains_key(&it.key);
+                            v_items.push(self.viewer_item_for_session(snap, it, use_comp));
+                            if it.has_edit {
+                                edited.insert(it.key);
+                            }
+                        }
+                        (v_items, edited)
+                    } else {
+                        (Vec::new(), HashSet::new())
+                    };
                     let needs_init = !self.extra_viewers.contains_key(&pid);
                     if needs_init {
                         let mut vm = ViewerModel::new();
@@ -2031,8 +2430,9 @@ impl Win {
                                 selected_key: None,
                                 snapshot_rev: 0,
                                 recipe_hash: String::new(),
+                                wb_dragging: false,
                                 showing_jpeg_companion: showing_companion,
-                                items: Vec::new(),
+                                items: Arc::from([]),
                                 viewer: vm,
                                 cached_view: None,
                             },
@@ -2058,7 +2458,7 @@ impl Win {
                             entry.scope = pane_tab.scope.clone();
                             entry.multi_scopes = pane_tab.multi_scopes.clone();
                             entry.filter = pane_tab.filter.clone();
-                            entry.items = p_items;
+                            entry.items = Arc::from(p_items);
                         }
                     }
 
@@ -2069,13 +2469,20 @@ impl Win {
                         .as_ref()
                         .map(EditRecipe::content_hash)
                         .unwrap_or_default();
+                    let linked_to_focused_single = is_linked
+                        && target_key.is_some()
+                        && target_key == focused_item_key
+                        && multi_items.len() < 2
+                        && self.workspace.linked_grid_for_viewer(pid) == Some(focused_pid);
+                    let desired_dragging = linked_to_focused_single && self.last_preview_dragging;
 
                     let need_viewer_update = {
                         let entry = &self.extra_viewers[&pid];
                         entry.selected_key != target_key
                             || entry.snapshot_rev != snap_rev
                             || entry.showing_jpeg_companion != showing_companion
-                            || (live_match.is_some() && entry.recipe_hash != desired_hash)
+                            || (live_match.is_some()
+                                && (entry.recipe_hash != desired_hash || entry.wb_dragging != desired_dragging))
                     };
 
                     let mut v_item_override: Option<ViewerItem> = None;
@@ -2091,12 +2498,54 @@ impl Win {
                         target_item_opt = Some(item);
                     }
 
+                    let ppp_f32 = ppp as f32;
+                    let scroll_px = self.ui.viewer_multi_scroll_pts.get(&pid).copied().unwrap_or(0.0) * ppp_f32;
+                    let live_diagnostics = ViewerDiagnostics {
+                        focus_peaking: self.ui.diagnostics.focus_peaking,
+                        focus_peaking_strength: self.ui.diagnostics.peaking_strength_f32(),
+                        clipping_warning: self.ui.diagnostics.clipping_warnings,
+                        active_zones_mask: self.ui.diagnostics.effective_zones_mask(),
+                        pixel_grid: true,
+                        loupe_enabled: self.ui.diagnostics.loupe_100,
+                        loupe_size_px: 220.0 * ppp_f32,
+                    };
+                    let live_compare = to_viewer_compare(self.compare);
+                    let live_active_layer = self.ui.active_layer_idx;
+                    let (live_overlay_layer, live_overlay_style, live_overlay_alpha) =
+                        resolve_gpu_mask_overlay(&self.ui);
+                    let live_crop_editing = self.ui.overlay_tool == OverlayTool::Crop || self.ui.straighten_dragging;
                     let entry = self.extra_viewers.get_mut(&pid).expect("inserted above");
                     entry.viewer.set_background(to_viewer_bg(surround_bg));
+                    entry.viewer.set_want_histogram(want_hist && linked_to_focused_single);
+                    if linked_to_focused_single {
+                        entry.viewer.set_diagnostics(live_diagnostics);
+                        entry.viewer.set_compare(live_compare);
+                        entry.viewer.set_active_layer_index(live_active_layer);
+                        entry.viewer.set_mask_overlay_layer(live_overlay_layer);
+                        entry.viewer.set_mask_overlay_style(live_overlay_style, live_overlay_alpha);
+                        entry.viewer.set_crop_editing(live_crop_editing);
+                    } else {
+                        entry.viewer.set_diagnostics(ViewerDiagnostics::default());
+                        entry.viewer.set_compare(CompareMode::Off);
+                        entry.viewer.set_active_layer_index(None);
+                        entry.viewer.set_mask_overlay_layer(None);
+                        entry.viewer.set_crop_editing(false);
+                    }
+                    entry.viewer.set_multi_items(Arc::new(multi_gpu));
+                    entry.viewer.set_multi_edited_ids(Arc::new(multi_edited));
+                    entry.viewer.set_multi_layout_px(
+                        MULTI_PAD_TOP_PTS * ppp_f32,
+                        MULTI_PAD_BOTTOM_PTS * ppp_f32,
+                        MULTI_PAD_SIDE_PTS * ppp_f32,
+                        MULTI_GAP_PTS * ppp_f32,
+                        MULTI_MIN_CELL_PTS * ppp_f32,
+                    );
+                    entry.viewer.set_multi_scroll_px(scroll_px);
                     if need_viewer_update {
                         entry.selected_key = target_key;
                         entry.snapshot_rev = snap_rev;
                         entry.showing_jpeg_companion = showing_companion;
+                        entry.wb_dragging = desired_dragging;
                         if let (Some(tk), Some(item), Some(v_item)) =
                             (target_key, target_item_opt.as_ref(), v_item_override)
                         {
@@ -2140,7 +2589,7 @@ impl Win {
                             } else {
                                 entry.viewer.set_external_masks(None);
                             }
-                            entry.viewer.set_recipe(recipe, false);
+                            entry.viewer.set_recipe(recipe, desired_dragging);
                         } else {
                             entry.viewer.set_items(Arc::new(Vec::new()));
                             entry.viewer.set_current(None);
@@ -2158,6 +2607,19 @@ impl Win {
                     pane_viewers.insert(pid, view);
 
                     let selected_index = target_key.and_then(|tk| entry.items.iter().position(|it| it.key == tk));
+                    let selected_indices: Vec<usize> = if multi_items.len() >= 2 {
+                        multi_items
+                            .iter()
+                            .filter_map(|mi| entry.items.iter().position(|it| it.key == mi.key))
+                            .collect()
+                    } else {
+                        selected_index.into_iter().collect()
+                    };
+                    let selected_count = if multi_items.len() >= 2 {
+                        multi_items.len()
+                    } else {
+                        usize::from(selected_index.is_some())
+                    };
                     let viewer_zoom_pct = match entry.viewer.zoom() {
                         ZoomMode::Fit => None,
                         ZoomMode::Custom { scale, .. } => Some((scale * 100.0).round().max(1.0) as u32),
@@ -2168,10 +2630,12 @@ impl Win {
                             pane_id: pid,
                             scope: pane_tab.scope.clone(),
                             filter: pane_tab.filter.clone(),
-                            items: entry.items.clone(),
+                            items: Arc::clone(&entry.items),
                             total_items: entry.items.len(),
                             selected_index,
-                            selected_count: usize::from(selected_index.is_some()),
+                            selected_count,
+                            selected_indices,
+                            multi_viewer_items: multi_items,
                             grid_headers: Vec::new(),
                             visible_tiles: Vec::new(),
                             day_bands: Vec::new(),
@@ -2181,7 +2645,7 @@ impl Win {
                             grid_date_range: None,
                             day_spans: Vec::new(),
                             viewer_zoom_pct,
-                            compare: CompareChoice::Off,
+                            compare: if linked_to_focused_single { self.compare } else { CompareChoice::Off },
                             log_label: None,
                             video_playing: None,
                             video_time: None,
@@ -2230,8 +2694,11 @@ struct App {
     pending_drops: Vec<(Option<WindowId>, PathBuf, bool)>,
     tr: Tr,
     settings: Settings,
+    system_look: SystemLook,
     look: SystemLook,
     palette: Palette,
+    battery_saver: bool,
+    last_power_check: Instant,
     fonts: (Option<Vec<u8>>, Option<Vec<u8>>),
     #[cfg(target_os = "macos")]
     menu: Option<mirume_ui::menu::MenuBar>,
@@ -2595,6 +3062,8 @@ impl App {
         self.refresh_session_views();
         let vc_masters = self.snapshot.virtual_copy_masters();
         for win in self.windows.values_mut() {
+            win.last_thumb_refresh_rev = win.last_thumb_refresh_rev.wrapping_add(1);
+            win.pending_grid_hist_sig = None;
             win.layer.set_virtual_copy_masters(vc_masters.clone());
             win.sync_items(&self.snapshot);
         }
@@ -2744,6 +3213,19 @@ impl App {
             }
         };
         trace(self.started, "window created");
+        #[cfg(not(target_os = "macos"))]
+        if self.windows.is_empty()
+            && let Some(t) = window.theme()
+        {
+            self.system_look.dark = t == winit::window::Theme::Dark;
+            self.look = self.effective_look();
+            self.palette = Palette::new(self.look);
+        }
+        window.set_theme(match self.settings.appearance {
+            Appearance::System => None,
+            Appearance::Light => Some(winit::window::Theme::Light),
+            Appearance::Dark => Some(winit::window::Theme::Dark),
+        });
         if self.gpu.is_none()
             && let Some(init) = self.gpu_init.take()
         {
@@ -2875,6 +3357,7 @@ impl App {
                 let pattern_size = if self.args.bench.is_some() { TestPattern::SPIKE_SIZE } else { (4096, 2732) };
                 (pattern_size, animate)
             }),
+            grid_colors: GridColors::for_appearance(self.look.dark, self.look.accent),
         };
 
         let options = SurfaceOptions { hdr: !self.args.sdr, present_mode: wgpu::PresentMode::Fifo };
@@ -2893,7 +3376,6 @@ impl App {
             }
         };
         trace(self.started, "renderer + layer");
-        renderer.set_max_fps(self.settings.cap_60.then_some(60.0));
         let want_present = Arc::new(AtomicBool::new(false));
         {
             let proxy = self.proxy.clone();
@@ -2941,7 +3423,9 @@ impl App {
         trace(self.started, "visible");
         #[cfg(target_os = "macos")]
         {
-            if let Some(n) = mac::window_number(&window) {
+            if (self.args.bench.is_some() || std::env::var_os("MIRUME_TRACE").is_some())
+                && let Some(n) = mac::window_number(&window)
+            {
                 eprintln!("window_number {n}");
             }
             if let Some(screen) = self.args.screen.as_deref() {
@@ -2974,9 +3458,12 @@ impl App {
             items: initial_items,
             selected: initial_selected,
             video_player: None,
+            battery_saver: self.battery_saver,
+            last_max_fps: None,
             video_muted: false,
             video_volume: 1.0,
             log_profile: None,
+            last_log_profile: None,
             compare: CompareChoice::Off,
             surround_bg: self.settings.default_surround_bg,
             showing_jpeg_companion: self.prefs.preferred_jpeg_companion,
@@ -2988,7 +3475,10 @@ impl App {
             active_look_profile: None,
             external_masks: ExternalMaskProvider::default(),
             edited_thumb_dirty: false,
-            grid_hist_needs_refresh: true,
+            last_grid_hist_sig: None,
+            pending_grid_hist_sig: None,
+            last_thumb_refresh_rev: 0,
+            last_preview_dragging: false,
             last_traffic_lights_alpha: 1.0,
             last_window_title: String::from("Mirume"),
             last_cursor_x_frac: 0.75,
@@ -3000,6 +3490,9 @@ impl App {
             active_copy_id: None,
             active_edit: None,
             filmstrip_thumbs: FilmstripThumbCache::default(),
+            look_previews: look_previews::LazyLookPreviewManager::new(),
+            hover_preview_active: false,
+            last_hover_preview_hash: None,
             last_histogram_ptr: 0,
             last_viewer_image_size: None,
             content_rect_pts: None,
@@ -3026,8 +3519,9 @@ impl App {
             last_ticket: 0,
             want_present,
         };
-        win.sync_items(&self.snapshot);
+        win.sync_items_for_tab_switch(&self.snapshot);
         win.sync_video_player();
+        win.sync_frame_rate(self.battery_saver);
         self.sync_immich_settings_into_window(&mut win);
         self.windows.insert(id, win);
         self.order.push(id);
@@ -3067,17 +3561,58 @@ impl App {
         }
     }
 
+    fn effective_look(&self) -> SystemLook {
+        match self.settings.appearance {
+            Appearance::System => self.system_look,
+            Appearance::Light => SystemLook { dark: false, accent: self.system_look.accent },
+            Appearance::Dark => SystemLook { dark: true, accent: self.system_look.accent },
+        }
+    }
+
+    fn apply_appearance_to_all_windows(&mut self) {
+        #[cfg(target_os = "macos")]
+        mac::apply_app_appearance(self.settings.appearance);
+        self.look = self.effective_look();
+        self.palette = Palette::new(self.look);
+        let grid_colors = GridColors::for_appearance(self.look.dark, self.look.accent);
+        let winit_theme = match self.settings.appearance {
+            Appearance::System => None,
+            Appearance::Light => Some(winit::window::Theme::Light),
+            Appearance::Dark => Some(winit::window::Theme::Dark),
+        };
+        for win in self.windows.values_mut() {
+            win.window.set_theme(winit_theme);
+            theme::apply(&win.ctx, &self.palette);
+            win.layer.set_grid_colors(grid_colors);
+            win.dirty = true;
+            win.renderer.request_frame();
+        }
+    }
+
+    fn refresh_power_state(&mut self) {
+        let saver = power::is_battery_saver_enabled();
+        self.battery_saver = saver;
+        self.last_power_check = Instant::now();
+        for win in self.windows.values_mut() {
+            win.sync_frame_rate(saver);
+        }
+    }
+
     fn refresh_look(&mut self) {
         #[cfg(target_os = "macos")]
-        let look = mac::system_look();
-        #[cfg(not(target_os = "macos"))]
-        let look = self.look;
+        {
+            self.system_look = mac::system_look();
+        }
+        let look = self.effective_look();
         if look != self.look {
             self.look = look;
             self.palette = Palette::new(look);
+            let grid_colors = GridColors::for_appearance(look.dark, look.accent);
             for win in self.windows.values_mut() {
                 theme::apply(&win.ctx, &self.palette);
+                win.layer.set_grid_colors(grid_colors);
                 win.dirty = true;
+                win.renderer.request_frame();
             }
         }
         #[cfg(target_os = "macos")]
@@ -3174,7 +3709,14 @@ impl App {
         let context_title = self
             .project_name
             .clone()
-            .unwrap_or_else(|| win.tab().title_with_immich(sidebar_data, &self.snapshot.immich_albums, &self.tr));
+            .unwrap_or_else(|| {
+                win.tab().title_with_items(
+                    sidebar_data,
+                    &self.snapshot.immich_albums,
+                    &self.snapshot.items,
+                    &self.tr,
+                )
+            });
         let desired_title = format!("Mirume — {context_title}");
         if desired_title != win.last_window_title {
             win.window.set_title(&desired_title);
@@ -3206,6 +3748,7 @@ impl App {
                         && det.confidence.applies_automatically()
                     {
                         win.log_profile = Some(det.profile);
+                        win.last_log_profile = Some(det.profile);
                         if let Some((_, p)) = &mut win.video_player {
                             p.set_log_profile(Some(det.profile));
                         }
@@ -3223,26 +3766,88 @@ impl App {
         let focused_is_viewing = win.is_viewing() && win.selected.is_some();
         let grid_visible = !focused_is_viewing && !win.ui.force_viewer && !roots.is_empty() && !win.items.is_empty();
 
-        // Pump real thumbnail textures lazily whenever filmstrip OR Navigator needs them.
-        let need_filmstrip_thumbs = viewing && !win.ui.focus_mode && (win.ui.filmstrip_pinned || win.ui.filmstrip_peeked);
-        let need_navigator_thumb = win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit && win.ui.navigator_open;
+        // Enforce disabled Edit mode whenever ANY Viewer pane is in locked multi-image mode.
+        let edit_disabled = win.is_edit_mode_disabled();
+        win.ui.extra.edit_mode_disabled = edit_disabled;
+        if edit_disabled {
+            if win.ui.inspector_face == InspectorFace::Edit {
+                win.ui.inspector_face = InspectorFace::Info;
+            }
+            if win.ui.overlay_tool != OverlayTool::None {
+                win.ui.overlay_tool = OverlayTool::None;
+                win.active_brush_stroke_open = false;
+            }
+            win.viewer.set_crop_editing(false);
+            if win.compare != CompareChoice::Off {
+                win.set_compare(CompareChoice::Off);
+            }
+        }
+
+        // Keep frame-rate cap in sync with live video play/EOF transitions.
+        if win.video_player.is_some() {
+            win.sync_frame_rate(self.battery_saver);
+        }
+
+        // Pump real thumbnail textures lazily whenever ANY unlinked Viewer pane's filmstrip
+        // OR the Navigator needs them.
+        let any_unlinked_viewer = viewing || (split_active && win.workspace.has_any_unlinked_viewer());
+        let need_filmstrip_thumbs =
+            any_unlinked_viewer && !win.ui.focus_mode && (win.ui.filmstrip_pinned || win.ui.filmstrip_peeked);
+        let need_navigator_thumb =
+            !edit_disabled && win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit && win.ui.navigator_open;
         if need_filmstrip_thumbs || need_navigator_thumb {
-            let more = win.filmstrip_thumbs.pump(&win.ctx, &thumbs, &self.snapshot, &win.items, win.selected);
+            let mut more = win.filmstrip_thumbs.pump(&win.ctx, &thumbs, &self.snapshot, &win.items, win.selected);
+            if need_filmstrip_thumbs && !more && split_active {
+                let extra_viewer_lists: Vec<(Arc<[SessionItem]>, Option<usize>)> = win
+                    .workspace
+                    .leaf_ids()
+                    .into_iter()
+                    .filter(|&pid| {
+                        pid != win.workspace.focused_pane_id
+                            && win.workspace.linked_grid_for_viewer(pid).is_none()
+                    })
+                    .filter_map(|pid| {
+                        let ev = win.extra_viewers.get(&pid)?;
+                        let sel = ev.selected_key.and_then(|k| ev.items.iter().position(|it| it.key == k));
+                        Some((Arc::clone(&ev.items), sel))
+                    })
+                    .collect();
+                for (items, sel) in extra_viewer_lists {
+                    if win.filmstrip_thumbs.pump(&win.ctx, &thumbs, &self.snapshot, &items, sel) {
+                        more = true;
+                        break;
+                    }
+                }
+            }
             if more {
                 win.dirty = true;
             }
         }
 
-        // In Grid mode (`!viewing && !split_active`), compute live CPU preview + Histogram whenever
-        // the Edit Inspector is visible and selection/recipe changed.
-        if !viewing
-            && !split_active
-            && win.grid_hist_needs_refresh
-            && win.ui.inspector
-            && win.ui.inspector_face == InspectorFace::Edit
+        let uses_gpu_viewer = win.uses_gpu_viewer_for_selected();
+        let want_hist_edit = win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit && !edit_disabled;
+        let thumb_rev = self.snapshot.thumb_sizes.len() as u64;
+        if win.last_thumb_refresh_rev != thumb_rev {
+            win.last_thumb_refresh_rev = thumb_rev;
+            win.pending_grid_hist_sig = None;
+        }
+
+        // When no GPU Viewer owns the selected image (single-pane Grid, 2-Grid split,
+        // Grid + unlinked Viewer, or focus-mode Grid), compute live CPU preview + Histogram
+        // whenever the Edit Inspector is open and the signature is missing or stale.
+        if !uses_gpu_viewer
+            && want_hist_edit
+            && let Some(edit) = &win.active_edit
         {
-            win.grid_hist_needs_refresh = false;
-            if let Some(edit) = &win.active_edit {
+            let sig = (edit.item_key, edit.recipe.content_hash());
+            let has_hist = win.layer.histogram_slot().latest().is_some();
+            if (!has_hist || win.last_grid_hist_sig.as_ref() != Some(&sig))
+                && win.pending_grid_hist_sig.as_ref() != Some(&sig)
+            {
+                let item_key = edit.item_key;
+                let master_key = edit.file_key;
+                let recipe = edit.recipe.clone();
+                win.pending_grid_hist_sig = Some(sig);
                 let is_raw = win
                     .selected
                     .and_then(|i| win.items.get(i))
@@ -3254,9 +3859,9 @@ impl App {
                     || !win.external_masks.selections.is_empty())
                 .then(|| Arc::new(win.external_masks.clone()));
                 self.live_thumb_worker.submit(LiveThumbJob {
-                    item_key: edit.item_key,
-                    master_key: edit.file_key,
-                    recipe: edit.recipe.clone(),
+                    item_key,
+                    master_key,
+                    recipe,
                     lut_resolver: Arc::clone(&lut_resolver),
                     external_masks: ext,
                     is_raw,
@@ -3266,24 +3871,51 @@ impl App {
             }
         }
 
-        let want_hist = win.ui.inspector
-            && win.ui.inspector_face == InspectorFace::Edit
-            && (viewing || split_active);
-        win.viewer.set_want_histogram(want_hist);
+        win.viewer
+            .set_want_histogram(want_hist_edit && win.is_viewing() && win.selected.is_some());
 
         win.grid.set_group_by_day(win.tab().filter.sort.groups_by_day());
         let edited_thumbs = win.layer.edited_thumbs();
-        let (selected_count, selected_total_bytes) = win.selected_count_and_bytes();
-        let selected_items = win.selected_items_cloned();
+        let selected_item_key = win.selected.and_then(|i| win.items.get(i)).map(|it| it.key);
+        if need_navigator_thumb
+            && let Some(sk) = selected_item_key
+            && !win.edited_preview_tex.as_ref().is_some_and(|(k, _, _)| *k == sk)
+            && let Some(bytes) = edited_thumbs.get(sk)
+            && let Ok(img) = DecoderScratch::new().decode_jpeg_bytes(&bytes, EDITED_THUMB_MAX_EDGE)
+        {
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [img.width as usize, img.height as usize],
+                &img.rgba,
+            );
+            let handle = win.ctx.load_texture(
+                format!("edited-preview-{sk}"),
+                color,
+                egui::TextureOptions::LINEAR,
+            );
+            win.edited_preview_tex = Some((sk, handle, [img.width, img.height]));
+        }
+        let focused_pid = win.workspace.focused_pane_id;
+        let focused_multi_items = win.resolve_multi_viewer_items(&self.snapshot, focused_pid);
+        let (selected_items, selected_count, selected_total_bytes) = if focused_multi_items.len() >= 2 {
+            let bytes = focused_multi_items
+                .iter()
+                .fold(0u64, |acc, it| acc.saturating_add(it.size));
+            (focused_multi_items.clone(), focused_multi_items.len(), bytes)
+        } else {
+            let (c, b) = win.selected_count_and_bytes();
+            (win.selected_items_cloned(), c, b)
+        };
 
-        let tab_headers: Vec<chrome::TabHeader> = win.workspace.tab_headers_for_focused_pane_with_immich(
+        let tab_headers: Vec<chrome::TabHeader> = win.workspace.tab_headers_for_focused_pane_with_items(
             sidebar_data,
             &self.snapshot.immich_albums,
+            &self.snapshot.items,
             &self.tr,
         );
-        let workspace_tree = win.workspace.to_tree_ui_with_immich(
+        let workspace_tree = win.workspace.to_tree_ui_with_items(
             sidebar_data,
             &self.snapshot.immich_albums,
+            &self.snapshot.items,
             &self.tr,
         );
         let multi_scopes = win.tab().multi_scopes.clone();
@@ -3291,7 +3923,11 @@ impl App {
         let latest_histogram = win.layer.histogram_slot().latest();
         win.last_histogram_ptr = latest_histogram.as_ref().map_or(0, |h| Arc::as_ptr(h) as usize);
         win.last_viewer_image_size = win.layer.active_viewer_image_size();
-        let latest_pointer_sample = win.layer.pointer_sample_slot().latest();
+        let latest_pointer_sample = if uses_gpu_viewer {
+            win.layer.pointer_sample_slot().latest()
+        } else {
+            None
+        };
         win.ui.diagnostics.hovered_zone = latest_pointer_sample.map(|s| s.zone);
         let pointer_rgb_zone = latest_pointer_sample.map(|s| {
             let srgb = [
@@ -3302,7 +3938,6 @@ impl App {
             (srgb, s.zone)
         });
 
-        let selected_item_key = win.selected.and_then(|i| win.items.get(i)).map(|it| it.key);
         let history_entries: Vec<String> =
             win.active_edit.as_ref().map(|e| e.history.step_labels()).unwrap_or_default();
         let history_cursor = win.active_edit.as_ref().map_or(0, |e| e.history.cursor());
@@ -3392,6 +4027,7 @@ impl App {
             f64::from(scale_f32),
             &initial_pane_rects,
             initial_desired,
+            want_hist_edit,
         );
 
         // Populate Wave-3 `WindowSnapshotExtra` before running chrome::show.
@@ -3441,6 +4077,10 @@ impl App {
         win.ui.extra.team_people = self.team_people.clone();
         win.ui.extra.team_reviews = self.team_reviews.clone();
         win.ui.extra.team_scope_claims = self.team_scope_claims.clone();
+        win.ui.extra.edit_mode_disabled = edit_disabled;
+        win.ui.extra.focused_multi_viewer_items = focused_multi_items.clone();
+        win.look_previews.poll_ready(&win.ctx);
+        win.look_previews.write_to_extra(&mut win.ui.extra);
 
         #[cfg(target_os = "macos")]
         let leading_inset = mac::leading_inset(&win.window).unwrap_or(12.0);
@@ -3466,6 +4106,7 @@ impl App {
         let mut merged_textures_delta = egui::TexturesDelta::default();
         let mut saved_actions: Vec<Action> = Vec::new();
         let mut saved_keys: Vec<CommandId> = Vec::new();
+        let mut saved_preview_demand = mirume_ui::state::LazyPreviewDemand::default();
         let mut final_shapes: Vec<egui::epaint::ClippedShape> = Vec::new();
         let mut final_ppp = scale_f32;
         let mut final_glass = Vec::new();
@@ -3611,6 +4252,7 @@ impl App {
                                 OverlayTool::MaskBrush | OverlayTool::Heal | OverlayTool::Clone
                             ),
                             has_active_layer: ui_state.active_layer_idx.is_some(),
+                            edit_disabled,
                         },
                     );
                 }
@@ -3633,6 +4275,7 @@ impl App {
             if pass == 0 {
                 saved_actions = std::mem::take(&mut output.actions);
                 saved_keys = pass_keys;
+                saved_preview_demand = std::mem::take(&mut output.preview_demand);
                 if !paste_was_open
                     && win.ui.paste_sheet.open
                     && let Some(copied) = &self.copied_recipe
@@ -3802,7 +4445,12 @@ impl App {
             });
             win.ui.extra.viewer_image_rect = exact_img_rect;
 
-            win.viewer.set_crop_editing(win.ui.overlay_tool == OverlayTool::Crop);
+            let live_crop_editing = win.ui.overlay_tool == OverlayTool::Crop || win.ui.straighten_dragging;
+            if win.viewer.crop_editing() != live_crop_editing {
+                win.viewer.set_crop_editing(live_crop_editing);
+                win.dirty = true;
+                win.window.request_redraw();
+            }
             win.viewer.set_diagnostics(ViewerDiagnostics {
                 focus_peaking: win.ui.diagnostics.focus_peaking,
                 focus_peaking_strength: win.ui.diagnostics.peaking_strength_f32(),
@@ -3823,13 +4471,38 @@ impl App {
                 ])
             });
             win.viewer.set_active_layer_index(win.ui.active_layer_idx);
-            let overlay_layer = if win.ui.show_mask_overlay {
-                win.ui.active_layer_idx
-            } else {
-                None
-            };
+            let (overlay_layer, overlay_style, overlay_alpha) = resolve_gpu_mask_overlay(&win.ui);
             win.viewer.set_mask_overlay_layer(overlay_layer);
+            win.viewer.set_mask_overlay_style(overlay_style, overlay_alpha);
             win.viewer.set_pointer_uv(pointer_uv);
+            let (focused_multi_gpu, focused_multi_edited): (Vec<ViewerItem>, HashSet<i64>) =
+                if focused_multi_items.len() >= 2 {
+                    let mut v_items = Vec::with_capacity(focused_multi_items.len());
+                    let mut edited = HashSet::new();
+                    for it in &focused_multi_items {
+                        let use_comp =
+                            win.showing_jpeg_companion && self.snapshot.raw_to_jpeg_companion.contains_key(&it.key);
+                        v_items.push(win.viewer_item_for_session(&self.snapshot, it, use_comp));
+                        if it.has_edit {
+                            edited.insert(it.key);
+                        }
+                    }
+                    (v_items, edited)
+                } else {
+                    (Vec::new(), HashSet::new())
+                };
+            let focused_multi_scroll_px =
+                win.ui.viewer_multi_scroll_pts.get(&focused_pid).copied().unwrap_or(0.0) * ppp;
+            win.viewer.set_multi_items(Arc::new(focused_multi_gpu));
+            win.viewer.set_multi_edited_ids(Arc::new(focused_multi_edited));
+            win.viewer.set_multi_layout_px(
+                MULTI_PAD_TOP_PTS * ppp,
+                MULTI_PAD_BOTTOM_PTS * ppp,
+                MULTI_PAD_SIDE_PTS * ppp,
+                MULTI_GAP_PTS * ppp,
+                MULTI_MIN_CELL_PTS * ppp,
+            );
+            win.viewer.set_multi_scroll_px(focused_multi_scroll_px);
 
             let pane_rects_now = win.pane_rects_pts.clone();
             let (pg, pv, sec_changed) = win.sync_split_panes(
@@ -3842,6 +4515,7 @@ impl App {
                 f64::from(ppp),
                 &pane_rects_now,
                 desired,
+                want_hist_edit,
             );
 
             final_desired = desired;
@@ -3943,6 +4617,50 @@ impl App {
             magnifier: magnifier_commit,
         };
 
+        // Strictly lazy Develop preview reconciliation: drops all textures immediately when
+        // `saved_preview_demand.is_empty()`, otherwise debounces 180 ms on recipe edits and
+        // dispatches only visibly demanded B&W styles / B&W film stocks / visible LUTs.
+        {
+            let selected_photo = win
+                .selected
+                .and_then(|i| win.items.get(i))
+                .filter(|it| it.kind != MediaKind::Video);
+            let selected_master_key = selected_photo.map(|it| self.snapshot.master_file_key(it.key));
+            let source_long_edge = selected_photo
+                .and_then(|it| it.pixel_size)
+                .map(|(w, h)| w.max(h))
+                .filter(|&d| d > 0)
+                .unwrap_or(2400);
+            let base_recipe = win.active_edit.as_ref().map(|e| &e.recipe);
+            let mut lut_names: HashMap<String, String> = HashMap::new();
+            if !saved_preview_demand.visible_lut_ids.is_empty() {
+                for l in self.film_luts_ui.iter().chain(self.user_luts_ui.iter()) {
+                    lut_names.insert(l.id.clone(), l.name.clone());
+                }
+            }
+            let resolver_dyn: Arc<dyn LutResolver> = Arc::clone(&self.lut_resolver) as Arc<dyn LutResolver>;
+            let proxy = self.proxy.clone();
+            if let Some(delay) = win.look_previews.reconcile(
+                &win.ctx,
+                &saved_preview_demand,
+                selected_master_key,
+                base_recipe,
+                is_monochrome_sensor,
+                as_shot_wb,
+                source_long_edge,
+                win.last_preview_dragging,
+                &self.thumbs,
+                &resolver_dyn,
+                &lut_names,
+                move || {
+                    let _ = proxy.send_event(UserEvent::LookPreviewsReady);
+                },
+            ) {
+                let soon = Instant::now() + delay;
+                win.next_repaint = Some(win.next_repaint.map_or(soon, |prev| prev.min(soon)));
+            }
+        }
+
         // Render the chrome into its texture, at the window's current size.
         let size = win.window.inner_size();
         let (w, h) = (size.width.max(1), size.height.max(1));
@@ -4042,8 +4760,8 @@ impl App {
         let text_focus = win.is_some_and(|w| w.ctx.egui_wants_keyboard_input());
         let has_selection = win.is_some_and(|w| !w.selected_file_keys().is_empty());
         let selected_item = win.and_then(|w| w.selected.and_then(|i| w.items.get(i)));
-        let has_raw_jpeg_pair =
-            selected_item.is_some_and(|it| self.snapshot.raw_to_jpeg_companion.contains_key(&it.key));
+        let in_viewer = win.is_some_and(|w| w.is_viewing() || w.is_split());
+        let is_video = selected_item.is_some_and(|it| it.kind == MediaKind::Video);
         let can_undo_edit = text_focus
             || win.is_some_and(|w| w.active_edit.as_ref().is_some_and(|e| e.history.can_undo()))
             || !self.triage_undo.is_empty();
@@ -4054,18 +4772,30 @@ impl App {
         let can_reopen_tab = win.is_some_and(|w| w.workspace.can_reopen_closed_tab());
         let selected_has_edit =
             win.is_some_and(|w| w.active_edit.as_ref().is_some_and(|e| !e.recipe.is_visually_neutral()));
+        let edit_disabled = win.is_some_and(Win::is_edit_mode_disabled);
 
         menu.set_command_enabled(catalog::EDIT_UNDO, can_undo_edit);
         menu.set_command_enabled(catalog::EDIT_REDO, can_redo_edit);
         menu.set_command_enabled(catalog::DEVELOP_PASTE, can_paste_develop);
         menu.set_command_enabled(catalog::DEVELOP_PASTE_SELECTIVE, can_paste_develop);
+        menu.set_command_enabled(catalog::VIEW_TOGGLE_EDIT, !edit_disabled);
+        menu.set_command_enabled(catalog::VIEW_TOGGLE_COMPARE, !edit_disabled);
+        menu.set_command_enabled(catalog::VIEW_BEFORE_TOGGLE, !edit_disabled);
+        menu.set_command_enabled(catalog::VIEW_FOCUS_PEAKING, in_viewer && !edit_disabled);
+        menu.set_command_enabled(catalog::VIEW_CLIPPING_WARNING, in_viewer && !edit_disabled);
+        menu.set_command_enabled(catalog::VIEW_SURROUND_CYCLE, in_viewer);
+        menu.set_command_enabled(catalog::VIEW_CYCLE_LOG, in_viewer && is_video);
         for cmd in [
-            catalog::DEVELOP_COPY,
-            catalog::DEVELOP_SYNC_SELECTED,
             catalog::DEVELOP_AUTO_LIGHT,
             catalog::DEVELOP_AUTO_WB,
             catalog::DEVELOP_AUTO_STRAIGHTEN,
             catalog::DEVELOP_EXPORT_LUT,
+        ] {
+            menu.set_command_enabled(cmd, has_selection && !edit_disabled);
+        }
+        for cmd in [
+            catalog::DEVELOP_COPY,
+            catalog::DEVELOP_SYNC_SELECTED,
             catalog::DEVELOP_EXPORT_SHEET,
             catalog::ITEM_RATE,
             catalog::ITEM_LABEL,
@@ -4078,20 +4808,24 @@ impl App {
         ] {
             menu.set_command_enabled(cmd, has_selection);
         }
-        menu.set_command_enabled(catalog::DEVELOP_RESET, selected_has_edit);
-        menu.set_command_enabled(catalog::VIEW_TOGGLE_RAW_JPEG, has_raw_jpeg_pair);
+        menu.set_command_enabled(catalog::APP_CHECK_UPDATES, self.updater.state().can_check);
+        menu.set_command_enabled(catalog::DEVELOP_RESET, selected_has_edit && !edit_disabled);
         menu.set_command_enabled(catalog::TAB_REOPEN, can_reopen_tab);
     }
 
-    fn submit_live_preview_for_window(&self, id: WindowId) {
-        let Some(win) = self.windows.get(&id) else { return };
+    fn submit_live_preview_for_window(&mut self, id: WindowId) {
+        let Some(win) = self.windows.get_mut(&id) else { return };
         let Some(edit) = &win.active_edit else { return };
+        let uses_gpu_viewer = win.uses_gpu_viewer_for_selected();
         let split_active = win.is_split() && !win.ui.focus_mode;
-        let viewing = win.is_viewing() && win.selected.is_some() && !split_active;
         let navigator_visible =
             win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit && win.ui.navigator_open;
         let filmstrip_visible = win.ui.filmstrip_pinned || win.ui.filmstrip_peeked;
-        let useful = !viewing || split_active || navigator_visible || filmstrip_visible;
+        let compute_histogram = !uses_gpu_viewer
+            && win.ui.inspector
+            && win.ui.inspector_face == InspectorFace::Edit
+            && !win.is_edit_mode_disabled();
+        let useful = !uses_gpu_viewer || split_active || navigator_visible || filmstrip_visible || compute_histogram;
         if !useful {
             return;
         }
@@ -4105,12 +4839,16 @@ impl App {
             || win.external_masks.people.is_some()
             || !win.external_masks.selections.is_empty())
         .then(|| Arc::new(win.external_masks.clone()));
-        let compute_histogram =
-            !viewing && !split_active && win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit;
+        let item_key = edit.item_key;
+        let master_key = edit.file_key;
+        let recipe = edit.recipe.clone();
+        if compute_histogram {
+            win.pending_grid_hist_sig = Some((item_key, recipe.content_hash()));
+        }
         self.live_thumb_worker.submit(LiveThumbJob {
-            item_key: edit.item_key,
-            master_key: edit.file_key,
-            recipe: edit.recipe.clone(),
+            item_key,
+            master_key,
+            recipe,
             lut_resolver: Arc::clone(&self.lut_resolver),
             external_masks: ext,
             is_raw,
@@ -4123,6 +4861,7 @@ impl App {
         for key in keys {
             self.dispatch(event_loop, Some(id), key, Vec::new());
         }
+        let mut hover_preview_requested = false;
         for action in actions {
             match action {
                 Action::Command(cmd, args) => self.dispatch(event_loop, Some(id), cmd, args),
@@ -4273,17 +5012,17 @@ impl App {
                         win.save_current_scroll_anchor();
                         win.workspace.new_tab(scope.clone());
                         win.last_scope_anchor = scope;
-                        win.sync_items(&self.snapshot);
-                        win.restore_tab_scroll_anchor(false);
+                        win.activate_current_tab(&self.snapshot, false);
                     }
                 }
                 Action::OpenInSplit(scope) => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.save_current_scroll_anchor();
+                        win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
                         let new_tab = WorkspaceTab::new(0, scope);
                         win.workspace.split_focused_pane_with_tab(WorkspaceSplitAxis::Horizontal, new_tab, false);
-                        win.ui.focus_mode = false;
-                        win.sync_items(&self.snapshot);
+                        win.activate_current_tab(&self.snapshot, false);
                     }
                 }
                 Action::SetFilter(filter) => {
@@ -4796,15 +5535,23 @@ impl App {
                         let focus = win.grid.focus().map(|i| i as usize);
                         win.set_selected(&self.snapshot, focus, false);
                         if double && matches!(hit, Some(Hit::Tile(_))) && win.selected.is_some() {
-                            if !win.is_split() {
+                            let focused_pid = win.workspace.focused_pane_id;
+                            if !win.workspace.pane_has_linked_viewer(focused_pid) {
                                 win.sync_edit_for_selection(&lib, &self.snapshot, Some(&ai_cache));
-                                win.queue_grid_to_viewer_transition(&self.snapshot);
+                                if !win.is_split() {
+                                    win.queue_grid_to_viewer_transition(&self.snapshot);
+                                }
                                 win.tab_mut().viewing = true;
                             }
                             win.sync_video_player();
                             win.dirty = true;
                             win.window.request_redraw();
                         }
+                        win.ui.focus_area = if win.is_viewing() {
+                            KeyboardFocusArea::Viewer
+                        } else {
+                            KeyboardFocusArea::Grid
+                        };
                     }
                 }
                 Action::GridMarqueeSelect { min, max, additive } => {
@@ -4959,6 +5706,7 @@ impl App {
                         if let Some(target) = win.grid.navigate(nav, GridModifiers { extend: shift, toggle }) {
                             win.set_selected(&self.snapshot, Some(target as usize), false);
                         }
+                        win.ui.focus_area = KeyboardFocusArea::Grid;
                     }
                 }
                 Action::ToggleGridShowOriginal => {
@@ -5026,6 +5774,7 @@ impl App {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.tab_mut().viewing = false;
                         win.ui.focus_mode = false;
+                        win.ui.focus_area = KeyboardFocusArea::Grid;
                         win.queue_viewer_to_grid_transition(&self.snapshot);
                         win.sync_video_player();
                         win.dirty = true;
@@ -5108,7 +5857,11 @@ impl App {
                 }
                 Action::SetCompare(choice) => {
                     if let Some(win) = self.windows.get_mut(&id) {
-                        win.set_compare(choice);
+                        if win.is_edit_mode_disabled() && choice != CompareChoice::Off {
+                            win.set_compare(CompareChoice::Off);
+                        } else {
+                            win.set_compare(choice);
+                        }
                     }
                 }
                 Action::SetSurroundBg(bg) => {
@@ -5130,18 +5883,27 @@ impl App {
                 }
                 Action::SetOverlayTool(tool) => {
                     if let Some(win) = self.windows.get_mut(&id) {
-                        win.ui.overlay_tool = tool;
-                        win.active_brush_stroke_open = false;
-                        win.viewer.set_crop_editing(win.ui.overlay_tool == OverlayTool::Crop);
+                        if win.is_edit_mode_disabled() && tool != OverlayTool::None {
+                            win.ui.overlay_tool = OverlayTool::None;
+                            win.viewer.set_crop_editing(false);
+                        } else {
+                            win.ui.overlay_tool = tool;
+                            win.active_brush_stroke_open = false;
+                            win.viewer.set_crop_editing(
+                                win.ui.overlay_tool == OverlayTool::Crop || win.ui.straighten_dragging,
+                            );
+                        }
                         win.dirty = true;
                         win.window.request_redraw();
                     }
                 }
                 Action::VideoTogglePlay => {
+                    let saver = self.battery_saver;
                     if let Some(win) = self.windows.get_mut(&id)
                         && let Some((_, player)) = &mut win.video_player
                     {
                         player.toggle_play();
+                        win.sync_frame_rate(saver);
                         win.renderer.request_frame();
                         win.dirty = true;
                     }
@@ -5176,6 +5938,7 @@ impl App {
                     }
                 }
                 Action::VideoShuttle(rate) => {
+                    let saver = self.battery_saver;
                     if let Some(win) = self.windows.get_mut(&id)
                         && let Some((_, player)) = &mut win.video_player
                     {
@@ -5187,6 +5950,7 @@ impl App {
                             player.shuttle_reverse();
                         }
                         win.ui.extra.video_shuttle_rate = player.shuttle_rate();
+                        win.sync_frame_rate(saver);
                         win.renderer.request_frame();
                         win.dirty = true;
                     }
@@ -5216,20 +5980,26 @@ impl App {
                         win.cycle_log_profile();
                     }
                 }
+                Action::SetLogCorrection(enabled) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.set_log_correction(enabled);
+                    }
+                }
 
                 // ---- Develop, Solvers, AI Masks, LookMatch, LUTs, History, Copy/Paste, Snapshots, Styles, Virtual Copies ----
                 Action::DevelopPreview { recipe, wb_dragging } => {
-                    let mut updated = false;
+                    let mut should_submit_live = false;
                     if let Some(win) = self.windows.get_mut(&id)
                         && let Some(edit) = &mut win.active_edit
                     {
                         edit.recipe = recipe.clone();
+                        win.last_preview_dragging = wb_dragging;
                         win.viewer.set_recipe(recipe, wb_dragging);
                         win.dirty = true;
                         win.window.request_redraw();
-                        updated = true;
+                        should_submit_live = !(win.uses_gpu_viewer_for_selected() && wb_dragging);
                     }
-                    if updated {
+                    if should_submit_live {
                         self.submit_live_preview_for_window(id);
                     }
                 }
@@ -5279,7 +6049,12 @@ impl App {
                 Action::SampleColorRangeAt { layer_idx, component_idx, point } => {
                     self.run_sample_color_range(id, layer_idx, component_idx, point);
                 }
-                Action::RequestAiMask { layer_idx, kind } => self.run_request_ai_mask(id, layer_idx, kind),
+                Action::SampleLuminanceRangeAt { layer_idx, component_idx, point } => {
+                    self.run_sample_luminance_range(id, layer_idx, component_idx, point);
+                }
+                Action::RequestAiMask { layer_idx, component_idx, kind } => {
+                    self.run_request_ai_mask(id, layer_idx, component_idx, kind);
+                }
                 Action::SetPortraitSliders { sliders, commit } => {
                     self.ensure_portrait_face_masks_for_window(id);
                     let lib = Arc::clone(&self.library);
@@ -5314,12 +6089,13 @@ impl App {
                     let effective_pressure = pressure;
 
                     let lib = Arc::clone(&self.library);
-                    let mut live_updated = false;
                     if let Some(win) = self.windows.get_mut(&id)
                         && let Some(edit) = &win.active_edit
                     {
                         let mut recipe = edit.recipe.clone();
                         let start_new = !win.active_brush_stroke_open;
+                        let p_sizes = win.ui.brush_pressure_sizes;
+                        let p_flows = win.ui.brush_pressure_flows;
                         if matches!(win.ui.overlay_tool, OverlayTool::Heal | OverlayTool::Clone) {
                             let is_clone = win.ui.overlay_tool == OverlayTool::Clone;
                             let retouch_idx = apply_retouch_dab_to_recipe(
@@ -5338,7 +6114,7 @@ impl App {
                             win.ui.active_layer_idx = Some(retouch_idx);
                             win.ui.active_component_idx = 0;
                         } else {
-                            apply_brush_dab_to_recipe(
+                            let (res_l, res_c) = apply_brush_dab_to_recipe(
                                 &mut recipe,
                                 layer_idx,
                                 component_idx,
@@ -5349,21 +6125,21 @@ impl App {
                                 effective_pressure,
                                 erase,
                                 start_new,
+                                p_sizes,
+                                p_flows,
                             );
+                            win.ui.active_layer_idx = Some(res_l);
+                            win.ui.active_component_idx = res_c;
                         }
                         win.active_brush_stroke_open = !finished;
                         if finished {
                             win.commit_recipe(&lib, recipe);
                         } else if let Some(edit_mut) = &mut win.active_edit {
                             edit_mut.recipe = recipe.clone();
-                            win.viewer.set_recipe(recipe, false);
+                            win.viewer.set_recipe(recipe, true);
                             win.dirty = true;
                             win.window.request_redraw();
-                            live_updated = true;
                         }
-                    }
-                    if live_updated {
-                        self.submit_live_preview_for_window(id);
                     }
                 }
                 Action::PickLutFile { slot_idx } => {
@@ -5402,6 +6178,47 @@ impl App {
                             let mut recipe = edit.recipe.clone();
                             apply_lut_to_recipe(&mut recipe, slot_idx, meta.name, meta.id);
                             win.commit_recipe(&lib, recipe);
+                        }
+                    }
+                }
+                Action::HoverPreviewRecipe(opt_recipe) => {
+                    if let Some(preview_recipe) = opt_recipe {
+                        hover_preview_requested = true;
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            let h = preview_recipe.content_hash();
+                            if win.last_hover_preview_hash.as_deref() != Some(h.as_str()) {
+                                win.viewer.set_recipe(preview_recipe, false);
+                                win.hover_preview_active = true;
+                                win.last_hover_preview_hash = Some(h);
+                                win.dirty = true;
+                                win.window.request_redraw();
+                            }
+                        }
+                    }
+                }
+                Action::HoverPreviewBundledLut { slot_idx, lut_id } => {
+                    if let Some(lut_id) = lut_id
+                        && let Some(meta) = self
+                            .film_luts_ui
+                            .iter()
+                            .chain(self.user_luts_ui.iter())
+                            .find(|l| l.id == lut_id)
+                            .cloned()
+                    {
+                        hover_preview_requested = true;
+                        if let Some(win) = self.windows.get_mut(&id)
+                            && let Some(edit) = &win.active_edit
+                        {
+                            let mut preview = edit.recipe.clone();
+                            apply_lut_to_recipe(&mut preview, slot_idx, meta.name, meta.id);
+                            let h = preview.content_hash();
+                            if win.last_hover_preview_hash.as_deref() != Some(h.as_str()) {
+                                win.viewer.set_recipe(preview, false);
+                                win.hover_preview_active = true;
+                                win.last_hover_preview_hash = Some(h);
+                                win.dirty = true;
+                                win.window.request_redraw();
+                            }
                         }
                     }
                 }
@@ -5484,7 +6301,20 @@ impl App {
                 }
                 Action::PasteEditsAll => {
                     if let Some(src) = self.copied_recipe.clone() {
-                        self.apply_recipe_to_window_selection(id, |_, _| src.clone());
+                        // Safe quick-paste: exclude Crop, Rotation/Flip, Keystone, and Mask Layers
+                        // by default so `⇧⌘V` never wrecks crops or painted masks across a batch.
+                        let excluded = mirume_ui::state::PasteToolGroup::Crop.bit()
+                            | mirume_ui::state::PasteToolGroup::RotationFlip.bit()
+                            | mirume_ui::state::PasteToolGroup::Keystone.bit()
+                            | mirume_ui::state::PasteToolGroup::MaskLayers.bit();
+                        let safe_opts = PasteEditsState {
+                            use_tool_mask: true,
+                            tool_mask: mirume_ui::state::PasteToolGroup::ALL_MASK & !excluded,
+                            ..PasteEditsState::default()
+                        };
+                        self.apply_recipe_to_window_selection(id, |_, current| {
+                            apply_selective_paste(current, &src, &safe_opts)
+                        });
                     }
                 }
                 Action::PasteEditsSelective(opts) => {
@@ -5536,14 +6366,15 @@ impl App {
                     }
                 }
                 Action::ApplyStyle(style_id) => {
-                    if let Some(recipe) = self
+                    if let Some(style_recipe) = self
                         .snapshot
                         .styles
                         .iter()
                         .find(|s| s.id == style_id)
                         .and_then(|s| EditRecipe::from_json_bytes(&s.recipe).ok())
                     {
-                        self.apply_recipe_to_window_selection(id, |_, _| recipe.clone());
+                        // Overlay style non-destructively so target photo's Crop, WB, Geometry & Layers survive!
+                        self.apply_recipe_to_window_selection(id, |_, current| current.applying_style(&style_recipe));
                     }
                 }
                 Action::DeleteStyle(style_id) => {
@@ -5813,57 +6644,78 @@ impl App {
                         win.save_current_scroll_anchor();
                         let scope = win.tab().scope.clone();
                         win.workspace.new_tab(scope);
-                        win.sync_items(&self.snapshot);
-                        win.restore_tab_scroll_anchor(false);
+                        win.activate_current_tab(&self.snapshot, false);
                     }
                 }
                 Action::DuplicateTab(tab_id) => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
+                        let old_pid = win.workspace.focused_pane_id;
+                        let target_pid = win.workspace.pane_id_of_tab(tab_id);
                         win.save_current_scroll_anchor();
+                        if target_pid.is_some_and(|pid| pid != old_pid) {
+                            win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
+                        }
                         if win.workspace.duplicate_tab(tab_id).is_some() {
-                            win.sync_items(&self.snapshot);
-                            win.restore_tab_scroll_anchor(false);
+                            win.activate_current_tab(&self.snapshot, false);
                         }
                     }
                 }
                 Action::SelectTab(tab_id) => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
+                        let old_pid = win.workspace.focused_pane_id;
+                        let target_pid = win.workspace.pane_id_of_tab(tab_id);
                         win.save_current_scroll_anchor();
+                        if target_pid.is_some_and(|pid| pid != old_pid) {
+                            win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
+                        }
                         if win.workspace.select_tab(tab_id) {
-                            win.active_copy_id = None;
-                            win.sync_items(&self.snapshot);
-                            win.restore_tab_scroll_anchor(false);
+                            win.activate_current_tab(&self.snapshot, false);
                         }
                     }
                 }
                 Action::CloseTab(tab_id) => {
                     if let Some(win) = self.windows.get_mut(&id) {
+                        let prev_pid = win.workspace.focused_pane_id;
+                        let prev_tab = win.tab().id;
                         win.save_current_scroll_anchor();
                         if win.workspace.close_tab(tab_id) {
-                            win.active_copy_id = None;
-                            win.sync_items(&self.snapshot);
-                            win.restore_tab_scroll_anchor(false);
+                            if win.workspace.focused_pane_id != prev_pid || win.tab().id != prev_tab {
+                                win.activate_current_tab(&self.snapshot, false);
+                            } else {
+                                win.dirty = true;
+                                win.window.request_redraw();
+                            }
                         }
                     }
                 }
                 Action::CloseOtherTabs(keep_id) => {
-                    if let Some(win) = self.windows.get_mut(&id)
-                        && win.workspace.close_other_tabs(keep_id)
-                    {
-                        win.active_copy_id = None;
-                        win.sync_items(&self.snapshot);
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let is_focused = win.workspace.pane_id_of_tab(keep_id) == Some(win.workspace.focused_pane_id);
+                        if is_focused {
+                            win.save_current_scroll_anchor();
+                        }
+                        if win.workspace.close_other_tabs(keep_id) {
+                            if is_focused {
+                                win.activate_current_tab(&self.snapshot, false);
+                            } else {
+                                win.dirty = true;
+                                win.window.request_redraw();
+                            }
+                        }
                     }
                 }
                 Action::ReopenClosedTab => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.save_current_scroll_anchor();
                         if win.workspace.reopen_closed_tab().is_some() {
-                            win.sync_items(&self.snapshot);
-                            win.restore_tab_scroll_anchor(false);
+                            win.activate_current_tab(&self.snapshot, false);
                         }
                     }
                 }
                 Action::ToggleSplit => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.save_current_scroll_anchor();
                         // `⌘D`: one unified recursive workspace tree (Grid | linked Viewer).
@@ -5876,25 +6728,20 @@ impl App {
                                 win.set_selected(&self.snapshot, Some(0), true);
                             }
                             let cur_viewing = win.is_viewing();
+                            win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
                             win.workspace.split_focused_pane(WorkspaceSplitAxis::Horizontal, !cur_viewing, true);
                         }
-                        win.sync_items(&self.snapshot);
-                        win.restore_tab_scroll_anchor(false);
-                        win.sync_video_player();
-                        win.dirty = true;
-                        win.window.request_redraw();
+                        win.activate_current_tab(&self.snapshot, false);
                     }
                 }
                 Action::SplitFocusedPane(axis) => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.save_current_scroll_anchor();
                         let cur_viewing = win.is_viewing();
+                        win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
                         win.workspace.split_focused_pane(axis, !cur_viewing, true);
-                        win.ui.focus_mode = false;
-                        win.sync_items(&self.snapshot);
-                        win.restore_tab_scroll_anchor(false);
-                        win.dirty = true;
-                        win.window.request_redraw();
+                        win.activate_current_tab(&self.snapshot, false);
                     }
                 }
                 Action::SetSplitRatio { split_id, ratio } => {
@@ -5902,6 +6749,7 @@ impl App {
                         && win.workspace.set_split_ratio(split_id, ratio)
                     {
                         win.dirty = true;
+                        win.window.request_redraw();
                     }
                 }
                 Action::FocusPane(pane_id) => {
@@ -5919,19 +6767,96 @@ impl App {
                 Action::ToggleLinkPanes(pane_id) => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         let target_pane = if pane_id == 0 { win.workspace.focused_pane_id } else { pane_id };
+                        let prev_peer = win.workspace.pane_active_tab(target_pane).and_then(|(_, lp)| lp);
+                        let cur_focused_key = win.selected.and_then(|i| win.items.get(i)).map(|it| it.key);
+                        let cur_focused_keys = win.selected_file_keys();
                         if win.workspace.toggle_link_pane(target_pane) {
-                            let cur_key = win.selected.and_then(|i| win.items.get(i)).map(|it| it.key);
-                            win.workspace.sync_linked_selection(cur_key);
+                            if let Some(old_peer) = prev_peer {
+                                // Unlinked: keep each Viewer tab on its displayed single item and clear multi-selection.
+                                for pid in [target_pane, old_peer] {
+                                    let fallback_key = if pid == win.workspace.focused_pane_id {
+                                        cur_focused_key
+                                    } else {
+                                        win.extra_viewers
+                                            .get(&pid)
+                                            .and_then(|ev| ev.selected_key)
+                                            .or(cur_focused_key)
+                                    };
+                                    if let Some(tab) = win.workspace.pane_active_tab_mut(pid)
+                                        && tab.pane_kind() == PaneContentKind::Viewer
+                                    {
+                                        let kept = tab.selected_key.or(fallback_key);
+                                        tab.selected_key = kept;
+                                        tab.selected_keys = kept.into_iter().collect();
+                                        win.ui.viewer_multi_scroll_pts.remove(&pid);
+                                    }
+                                }
+                            } else if let Some(new_peer) =
+                                win.workspace.pane_active_tab(target_pane).and_then(|(_, lp)| lp)
+                            {
+                                // Newly linked: when linking Viewer <-> Grid, always sync Grid -> Viewer
+                                // so we never overwrite Grid's selection with the Viewer's.
+                                let target_kind =
+                                    win.workspace.pane_active_tab(target_pane).map(|(t, _)| t.pane_kind());
+                                let peer_kind = win.workspace.pane_active_tab(new_peer).map(|(t, _)| t.pane_kind());
+                                let (src_pid, dst_pid) = match (target_kind, peer_kind) {
+                                    (Some(PaneContentKind::Viewer), Some(PaneContentKind::Grid)) => {
+                                        (new_peer, target_pane)
+                                    }
+                                    (Some(PaneContentKind::Grid), Some(PaneContentKind::Viewer)) => {
+                                        (target_pane, new_peer)
+                                    }
+                                    _ => {
+                                        let fp = win.workspace.focused_pane_id;
+                                        if fp == target_pane {
+                                            (target_pane, new_peer)
+                                        } else {
+                                            (new_peer, target_pane)
+                                        }
+                                    }
+                                };
+                                let (src_key, src_keys) = if src_pid == win.workspace.focused_pane_id {
+                                    (cur_focused_key, cur_focused_keys)
+                                } else if let Some((st, _)) = win.workspace.pane_active_tab(src_pid) {
+                                    let sks = if !st.selected_keys.is_empty() {
+                                        st.selected_keys.clone()
+                                    } else {
+                                        st.selected_key.into_iter().collect()
+                                    };
+                                    (st.selected_key, sks)
+                                } else {
+                                    (None, Vec::new())
+                                };
+                                if let Some(dst_tab) = win.workspace.pane_active_tab_mut(dst_pid) {
+                                    dst_tab.selected_key = src_key;
+                                    dst_tab.selected_keys = src_keys;
+                                }
+                                if dst_pid == win.workspace.focused_pane_id
+                                    && let Some(sk) = src_key
+                                    && let Some(idx) = win.items.iter().position(|it| it.key == sk)
+                                {
+                                    let prev_key = win.selected.and_then(|i| win.items.get(i)).map(|it| it.key);
+                                    win.on_selection_key_changed(prev_key, Some(sk));
+                                    win.selected = Some(idx);
+                                    win.viewer.set_current(Some(idx));
+                                    win.sync_video_player();
+                                }
+                            }
                             win.dirty = true;
+                            win.window.request_redraw();
                         }
                     }
                 }
                 Action::MoveTabToPane { tab_id, target_pane_id, split } => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
+                        let old_pid = win.workspace.focused_pane_id;
                         win.save_current_scroll_anchor();
+                        if target_pane_id != old_pid || split.is_some() {
+                            win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
+                        }
                         if win.workspace.move_tab_to_pane(tab_id, target_pane_id, split) {
-                            win.sync_items(&self.snapshot);
-                            win.restore_tab_scroll_anchor(false);
+                            win.activate_current_tab(&self.snapshot, false);
                         }
                     }
                 }
@@ -5939,8 +6864,7 @@ impl App {
                     let torn = self.windows.get_mut(&id).and_then(|win| {
                         win.save_current_scroll_anchor();
                         let tab = win.workspace.tear_off_tab(tab_id)?;
-                        win.sync_items(&self.snapshot);
-                        win.restore_tab_scroll_anchor(false);
+                        win.activate_current_tab(&self.snapshot, false);
                         Some(tab)
                     });
                     if let Some(tab) = torn {
@@ -6270,42 +7194,50 @@ impl App {
                 }
                 Action::OpenItemInNewTab(item_key) => {
                     if let Some(win) = self.windows.get_mut(&id) {
+                        win.save_current_scroll_anchor();
                         let scope = win.tab().scope.clone();
+                        let multi_scopes = win.tab().multi_scopes.clone();
                         win.workspace.new_tab(scope);
                         let tab = win.tab_mut();
+                        tab.multi_scopes = multi_scopes;
                         tab.selected_key = Some(item_key);
+                        tab.selected_keys = vec![item_key];
                         tab.viewing = true;
-                        win.sync_items(&self.snapshot);
+                        win.activate_current_tab(&self.snapshot, false);
                     }
                 }
                 Action::OpenItemInSplit(item_key) => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.save_current_scroll_anchor();
+                        win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
                         let mut tab = win.tab().clone();
                         tab.selected_key = Some(item_key);
+                        tab.selected_keys = vec![item_key];
                         tab.viewing = true;
                         win.workspace.split_focused_pane_with_tab(WorkspaceSplitAxis::Horizontal, tab, false);
-                        win.ui.focus_mode = false;
-                        win.sync_items(&self.snapshot);
-                        win.restore_tab_scroll_anchor(false);
+                        win.activate_current_tab(&self.snapshot, false);
                     }
                 }
                 Action::OpenItemInNewWindow(item_key) => {
                     if let Some(mut tab) = self.windows.get(&id).map(|w| w.tab().clone()) {
                         tab.selected_key = Some(item_key);
+                        tab.selected_keys = vec![item_key];
                         tab.viewing = true;
                         tab.split = false;
                         self.open_window_with_tab(event_loop, Some(tab));
                     }
                 }
                 Action::MoveTabToPaneAt { tab_id, target_pane_id, split, index } => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
+                        let old_pid = win.workspace.focused_pane_id;
                         win.save_current_scroll_anchor();
+                        if target_pane_id != old_pid || split.is_some() {
+                            win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
+                        }
                         if win.workspace.move_tab_to_pane_at(tab_id, target_pane_id, split, index) {
-                            win.sync_items(&self.snapshot);
-                            win.restore_tab_scroll_anchor(false);
-                            win.dirty = true;
-                            win.window.request_redraw();
+                            win.activate_current_tab(&self.snapshot, false);
                         }
                     }
                 }
@@ -6371,11 +7303,8 @@ impl App {
                         && let Some(edit) = &win.active_edit
                     {
                         let mut recipe = edit.recipe.clone();
-                        if let Some(layers) = recipe.mask_layers.as_mut()
-                            && from < layers.len()
-                            && to < layers.len()
-                            && from != to
-                        {
+                        let layers = ensure_mask_layers_in_recipe(&mut recipe);
+                        if from < layers.len() && to < layers.len() && from != to {
                             let layer = layers.remove(from);
                             layers.insert(to, layer);
                             win.ui.active_layer_idx = Some(to);
@@ -6525,25 +7454,27 @@ impl App {
                 Action::TeamStartReview(key) => self.team_review(&key, true),
                 Action::TeamEndReview(key) => self.team_review(&key, false),
                 Action::NewTabInPane(pane_id) => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
-                        let is_focused = pane_id == win.workspace.focused_pane_id;
-                        if is_focused {
-                            win.save_current_scroll_anchor();
+                        let old_pid = win.workspace.focused_pane_id;
+                        win.save_current_scroll_anchor();
+                        if pane_id != old_pid {
+                            win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
                         }
                         let scope = win
                             .workspace
                             .pane_active_tab(pane_id)
                             .map(|(t, _)| t.scope.clone())
                             .unwrap_or(SidebarScope::AllMedia);
-                        let title = WorkspaceTab::new(0, scope.clone()).title_with_immich(
+                        let title = WorkspaceTab::new(0, scope.clone()).title_with_items(
                             &self.snapshot.sidebar_data,
                             &self.snapshot.immich_albums,
+                            &self.snapshot.items,
                             &self.tr,
                         );
                         if win.workspace.new_tab_in_pane(pane_id, scope, title).is_some() {
-                            if is_focused {
-                                win.sync_items(&self.snapshot);
-                                win.restore_tab_scroll_anchor(false);
+                            if win.workspace.focused_pane_id != old_pid || win.workspace.focused_pane_id == pane_id {
+                                win.activate_current_tab(&self.snapshot, false);
                             } else {
                                 win.dirty = true;
                                 win.window.request_redraw();
@@ -6552,15 +7483,16 @@ impl App {
                     }
                 }
                 Action::DuplicateTabInPane { pane_id, tab_id } => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
-                        let is_focused = pane_id == win.workspace.focused_pane_id;
-                        if is_focused {
-                            win.save_current_scroll_anchor();
+                        let old_pid = win.workspace.focused_pane_id;
+                        win.save_current_scroll_anchor();
+                        if pane_id != old_pid {
+                            win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
                         }
                         if win.workspace.duplicate_tab_in_pane(pane_id, tab_id).is_some() {
-                            if is_focused {
-                                win.sync_items(&self.snapshot);
-                                win.restore_tab_scroll_anchor(false);
+                            if win.workspace.focused_pane_id != old_pid || win.workspace.focused_pane_id == pane_id {
+                                win.activate_current_tab(&self.snapshot, false);
                             } else {
                                 win.dirty = true;
                                 win.window.request_redraw();
@@ -6569,17 +7501,12 @@ impl App {
                     }
                 }
                 Action::SplitPane { pane_id, axis } => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
-                        let is_focused = pane_id == win.workspace.focused_pane_id;
-                        if is_focused {
-                            win.save_current_scroll_anchor();
-                        }
+                        win.save_current_scroll_anchor();
+                        win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
                         if win.workspace.split_pane(pane_id, axis).is_some() {
-                            win.ui.focus_mode = false;
-                            win.sync_items(&self.snapshot);
-                            win.restore_tab_scroll_anchor(false);
-                            win.dirty = true;
-                            win.window.request_redraw();
+                            win.activate_current_tab(&self.snapshot, false);
                         }
                     }
                 }
@@ -6591,8 +7518,7 @@ impl App {
                         }
                         if win.workspace.close_other_tabs_in_pane(pane_id, keep_tab_id) > 0 {
                             if is_focused {
-                                win.sync_items(&self.snapshot);
-                                win.restore_tab_scroll_anchor(false);
+                                win.activate_current_tab(&self.snapshot, false);
                             } else {
                                 win.dirty = true;
                                 win.window.request_redraw();
@@ -6604,9 +7530,7 @@ impl App {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.save_current_scroll_anchor();
                         if win.workspace.select_tab_by_index(idx).is_some() {
-                            win.active_copy_id = None;
-                            win.sync_items(&self.snapshot);
-                            win.restore_tab_scroll_anchor(false);
+                            win.activate_current_tab(&self.snapshot, false);
                         }
                     }
                 }
@@ -6624,21 +7548,26 @@ impl App {
                 }
                 Action::TearOffTabAt { tab_id, local_pos } => {
                     self.clear_cross_window_drag();
+                    let snap_rev = self.library.revision();
                     let hovered = self.find_hovered_other_window(id);
                     if let Some((dest_id, dest_pos)) = hovered {
                         let title = self
                             .windows
                             .get(&id)
                             .and_then(|w| w.workspace.pane_id_of_tab(tab_id).and_then(|pid| w.workspace.pane_active_tab(pid)))
-                            .map(|(t, _)| t.title_with_immich(&self.snapshot.sidebar_data, &self.snapshot.immich_albums, &self.tr))
+                            .map(|(t, _)| {
+                                t.title_with_items(
+                                    &self.snapshot.sidebar_data,
+                                    &self.snapshot.immich_albums,
+                                    &self.snapshot.items,
+                                    &self.tr,
+                                )
+                            })
                             .unwrap_or_default();
                         let torn = self.windows.get_mut(&id).and_then(|src| {
                             src.save_current_scroll_anchor();
                             let tab = src.workspace.take_tab_for_transfer(tab_id)?;
-                            src.sync_items(&self.snapshot);
-                            src.restore_tab_scroll_anchor(false);
-                            src.dirty = true;
-                            src.window.request_redraw();
+                            src.activate_current_tab(&self.snapshot, false);
                             Some(tab)
                         });
                         if let Some(tab) = torn
@@ -6656,11 +7585,13 @@ impl App {
                                 .unwrap_or(dest.workspace.focused_pane_id);
                             let split = drop_target.and_then(|t| t.split());
                             let index = drop_target.and_then(|t| t.tab_index());
+                            let old_dest_pid = dest.workspace.focused_pane_id;
                             dest.save_current_scroll_anchor();
+                            if target_pane_id != old_dest_pid || split.is_some() {
+                                dest.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
+                            }
                             dest.workspace.insert_external_tab_at(tab, target_pane_id, split, index);
-                            dest.ui.focus_mode = false;
-                            dest.sync_items(&self.snapshot);
-                            dest.restore_tab_scroll_anchor(false);
+                            dest.activate_current_tab(&self.snapshot, false);
                             dest.window.focus_window();
                             self.focused = Some(dest_id);
                         }
@@ -6669,10 +7600,7 @@ impl App {
                         let torn = self.windows.get_mut(&id).and_then(|src| {
                             src.save_current_scroll_anchor();
                             let tab = src.workspace.take_tab_for_transfer(tab_id)?;
-                            src.sync_items(&self.snapshot);
-                            src.restore_tab_scroll_anchor(false);
-                            src.dirty = true;
-                            src.window.request_redraw();
+                            src.activate_current_tab(&self.snapshot, false);
                             Some(tab)
                         });
                         if let Some(tab) = torn {
@@ -6681,8 +7609,13 @@ impl App {
                     }
                 }
                 Action::DropAssetsOnPaneAt { item_keys, target_pane_id, split, index } => {
+                    let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
+                        let old_pid = win.workspace.focused_pane_id;
                         win.save_current_scroll_anchor();
+                        if target_pane_id != old_pid || split.is_some() {
+                            win.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
+                        }
                         let scope = win.tab().scope.clone();
                         let title = item_keys
                             .first()
@@ -6700,11 +7633,7 @@ impl App {
                             .open_assets_in_pane_at(&item_keys, scope, title, target_pane_id, split, index)
                             .is_some()
                         {
-                            win.ui.focus_mode = false;
-                            win.sync_items(&self.snapshot);
-                            win.restore_tab_scroll_anchor(false);
-                            win.dirty = true;
-                            win.window.request_redraw();
+                            win.activate_current_tab(&self.snapshot, false);
                         }
                     }
                 }
@@ -6713,6 +7642,7 @@ impl App {
                     if item_keys.is_empty() {
                         continue;
                     }
+                    let snap_rev = self.library.revision();
                     let src_scope = self
                         .windows
                         .get(&id)
@@ -6746,7 +7676,11 @@ impl App {
                                 .unwrap_or(dest.workspace.focused_pane_id);
                             let split = drop_target.and_then(|t| t.split());
                             let index = drop_target.and_then(|t| t.tab_index());
+                            let old_dest_pid = dest.workspace.focused_pane_id;
                             dest.save_current_scroll_anchor();
+                            if target_pane_id != old_dest_pid || split.is_some() {
+                                dest.snapshot_focused_grid_to_extra(&self.snapshot, snap_rev);
+                            }
                             dest.workspace.open_assets_in_pane_at(
                                 &item_keys,
                                 src_scope,
@@ -6755,9 +7689,7 @@ impl App {
                                 split,
                                 index,
                             );
-                            dest.ui.focus_mode = false;
-                            dest.sync_items(&self.snapshot);
-                            dest.restore_tab_scroll_anchor(false);
+                            dest.activate_current_tab(&self.snapshot, false);
                             dest.window.focus_window();
                             self.focused = Some(dest_id);
                         }
@@ -6765,6 +7697,7 @@ impl App {
                         let screen_pos = self.screen_drop_position(id, local_pos);
                         let mut tab = WorkspaceTab::new(0, src_scope);
                         tab.selected_key = item_keys.first().copied();
+                        tab.selected_keys = item_keys;
                         tab.viewing = true;
                         tab.split = false;
                         self.open_window_with_tab_at(event_loop, Some(tab), screen_pos);
@@ -6860,7 +7793,107 @@ impl App {
                         win.window.request_redraw();
                     }
                 }
+                Action::ViewerMultiClick { pane_id, file_key, double, toggle } => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let viewer_pid = if pane_id == 0 { win.workspace.focused_pane_id } else { pane_id };
+                        if let Some(grid_pid) = win.workspace.linked_grid_for_viewer(viewer_pid) {
+                            let (cur_primary, cur_keys) = if grid_pid == win.workspace.focused_pane_id {
+                                (
+                                    win.selected.and_then(|i| win.items.get(i)).map(|it| it.key),
+                                    win.selected_file_keys(),
+                                )
+                            } else if let Some((gt, _)) = win.workspace.pane_active_tab(grid_pid) {
+                                let ks = if !gt.selected_keys.is_empty() {
+                                    gt.selected_keys.clone()
+                                } else {
+                                    gt.selected_key.into_iter().collect()
+                                };
+                                (gt.selected_key, ks)
+                            } else {
+                                (None, Vec::new())
+                            };
+                            let (new_primary, new_keys) = if double {
+                                (Some(file_key), vec![file_key])
+                            } else if toggle {
+                                if cur_keys.len() > 1 && cur_keys.contains(&file_key) {
+                                    let next: Vec<i64> =
+                                        cur_keys.into_iter().filter(|&k| k != file_key).collect();
+                                    let next_primary = if cur_primary == Some(file_key) {
+                                        next.first().copied()
+                                    } else {
+                                        cur_primary.or_else(|| next.first().copied())
+                                    };
+                                    (next_primary, next)
+                                } else {
+                                    (cur_primary.or(Some(file_key)), cur_keys)
+                                }
+                            } else {
+                                (Some(file_key), cur_keys)
+                            };
+
+                            // Update linked Grid pane.
+                            if grid_pid == win.workspace.focused_pane_id {
+                                apply_grid_selection(&mut win.grid, &win.items, new_primary, &new_keys);
+                                win.selected =
+                                    new_primary.and_then(|pk| win.items.iter().position(|it| it.key == pk));
+                                if double && let Some(idx) = win.selected {
+                                    win.grid.reveal(idx as u32);
+                                }
+                                win.tab_mut().selected_key = new_primary;
+                                win.tab_mut().selected_keys = new_keys.clone();
+                                win.viewer.set_current(win.selected);
+                                win.sync_video_player();
+                            } else {
+                                if let Some(gt) = win.workspace.pane_active_tab_mut(grid_pid) {
+                                    gt.selected_key = new_primary;
+                                    gt.selected_keys = new_keys.clone();
+                                }
+                                if let Some(sec) = win.extra_grids.get_mut(&grid_pid) {
+                                    sec.selected_key = new_primary;
+                                    sec.selected_keys = new_keys.clone();
+                                    apply_grid_selection(&mut sec.grid, &sec.items, new_primary, &new_keys);
+                                    if double
+                                        && let Some(pk) = new_primary
+                                        && let Some(idx) = sec.items.iter().position(|it| it.key == pk)
+                                    {
+                                        sec.grid.reveal(idx as u32);
+                                    }
+                                }
+                            }
+
+                            // Update linked Viewer pane.
+                            if let Some(vt) = win.workspace.pane_active_tab_mut(viewer_pid) {
+                                vt.selected_key = new_primary;
+                                vt.selected_keys = new_keys.clone();
+                            }
+                            if viewer_pid == win.workspace.focused_pane_id {
+                                win.selected =
+                                    new_primary.and_then(|pk| win.items.iter().position(|it| it.key == pk));
+                                win.active_copy_id = None;
+                                win.viewer.set_current(win.selected);
+                                win.sync_video_player();
+                            }
+                            if new_keys.len() < 2 {
+                                win.ui.viewer_multi_scroll_pts.remove(&viewer_pid);
+                            }
+                            win.dirty = true;
+                            win.window.request_redraw();
+                        }
+                    }
+                }
             }
+        }
+        // Cleanly revert live hover preview whenever pointer leaves a preset/LUT card.
+        if !hover_preview_requested
+            && let Some(win) = self.windows.get_mut(&id)
+            && win.hover_preview_active
+        {
+            win.hover_preview_active = false;
+            win.last_hover_preview_hash = None;
+            let committed = win.active_edit.as_ref().map(|e| e.recipe.clone()).unwrap_or_default();
+            win.viewer.set_recipe(committed, false);
+            win.dirty = true;
+            win.window.request_redraw();
         }
     }
 
@@ -7298,7 +8331,38 @@ impl App {
         }
     }
 
-    fn run_request_ai_mask(&mut self, id: WindowId, layer_idx: usize, kind: AiMaskRequestKind) {
+    fn run_sample_luminance_range(
+        &mut self,
+        id: WindowId,
+        layer_idx: usize,
+        component_idx: usize,
+        pt: mirume_develop::NormalizedPoint,
+    ) {
+        let Some((item, base)) = self.windows.get(&id).and_then(|w| {
+            let item = w.selected.and_then(|i| w.items.get(i))?.clone();
+            let base = w.active_edit.as_ref()?.recipe.clone();
+            Some((item, base))
+        }) else {
+            return;
+        };
+        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
+            let range = sample_luminance_range_at(&linear, w, h, pt);
+            let mut next = base;
+            set_luminance_range_on_recipe(&mut next, layer_idx, component_idx, range);
+            let lib = Arc::clone(&self.library);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.commit_recipe(&lib, next);
+            }
+        }
+    }
+
+    fn run_request_ai_mask(
+        &mut self,
+        id: WindowId,
+        layer_idx: usize,
+        component_idx: usize,
+        kind: AiMaskRequestKind,
+    ) {
         let Some((item, base)) = self.windows.get(&id).and_then(|w| {
             let item = w.selected.and_then(|i| w.items.get(i))?.clone();
             let base = w.active_edit.as_ref()?.recipe.clone();
@@ -7327,7 +8391,7 @@ impl App {
                 (mask, faces)
             });
             let mut next = base;
-            set_ai_mask_component_on_recipe(&mut next, layer_idx, &kind);
+            set_ai_mask_component_on_recipe(&mut next, layer_idx, component_idx, &kind);
             let lib = Arc::clone(&self.library);
             if let Some(win) = self.windows.get_mut(&id) {
                 if let Some((mask_opt, has_faces)) = computed {
@@ -7564,10 +8628,10 @@ impl App {
                 || w.external_masks.people.is_some()
                 || !w.external_masks.selections.is_empty())
             .then(|| Arc::new(w.external_masks.clone()));
-            let compute_hist = !w.is_viewing()
-                && !w.is_split()
+            let compute_hist = !w.uses_gpu_viewer_for_selected()
                 && w.ui.inspector
-                && w.ui.inspector_face == InspectorFace::Edit;
+                && w.ui.inspector_face == InspectorFace::Edit
+                && !w.is_edit_mode_disabled();
             Some((
                 e.item_key,
                 e.file_key,
@@ -7678,7 +8742,8 @@ impl App {
             edit.history.push(merged.clone());
             edit.recipe = merged.clone();
             win.edited_thumb_dirty = true;
-            win.grid_hist_needs_refresh = true;
+            win.last_preview_dragging = false;
+            win.pending_grid_hist_sig = None;
             win.viewer.set_recipe(merged, false);
             win.dirty = true;
             win.window.request_redraw();
@@ -8262,13 +9327,13 @@ impl App {
             self.tr = Tr::new(self.language());
             self.rebuild_menu();
         }
+        if s.appearance != old.appearance {
+            self.apply_appearance_to_all_windows();
+        }
         if s.auto_check_updates != old.auto_check_updates {
             self.updater.set_auto_checks(s.auto_check_updates);
         }
         for win in self.windows.values_mut() {
-            if s.cap_60 != old.cap_60 {
-                win.renderer.set_max_fps(s.cap_60.then_some(60.0));
-            }
             if s.animate != old.animate {
                 let on = s.animate;
                 win.renderer.with_layer(move |layer| layer.set_animating(on));
@@ -8290,12 +9355,39 @@ impl App {
     fn dispatch(&mut self, event_loop: &ActiveEventLoop, window: Option<WindowId>, id: CommandId, args: Vec<String>) {
         let Some(spec) = self.registry.spec(id.0).copied() else { return };
         let target = window.or(self.focused).filter(|w| self.windows.contains_key(w));
+        let edit_disabled = target
+            .and_then(|t| self.windows.get(&t))
+            .is_some_and(Win::is_edit_mode_disabled);
+        if edit_disabled
+            && matches!(
+                id,
+                catalog::VIEW_TOGGLE_EDIT
+                    | catalog::TOOL_CROP
+                    | catalog::TOOL_BRUSH
+                    | catalog::TOOL_HEAL
+                    | catalog::DEVELOP_AUTO_LIGHT
+                    | catalog::DEVELOP_AUTO_WB
+                    | catalog::DEVELOP_AUTO_STRAIGHTEN
+                    | catalog::DEVELOP_RESET
+                    | catalog::VIEW_BEFORE_TOGGLE
+                    | catalog::VIEW_TOGGLE_COMPARE
+            )
+        {
+            return;
+        }
         if spec.scope == Scope::Session {
             self.session_command(target, id, args);
             return;
         }
         match id {
-            catalog::APP_QUIT => event_loop.exit(),
+            catalog::APP_QUIT => {
+                self.save_prefs_from_focused(true);
+                self.flush_pending_xmp_edits();
+                for (_, mut win) in self.windows.drain() {
+                    win.renderer.stop();
+                }
+                event_loop.exit();
+            }
             catalog::APP_CHECK_UPDATES => self.updater.check_for_updates(),
             catalog::WINDOW_NEW => self.open_window(event_loop),
             catalog::WINDOW_CLOSE => {
@@ -8371,9 +9463,7 @@ impl App {
                 {
                     win.save_current_scroll_anchor();
                     if win.workspace.select_relative_tab(1) {
-                        win.active_copy_id = None;
-                        win.sync_items(&self.snapshot);
-                        win.restore_tab_scroll_anchor(false);
+                        win.activate_current_tab(&self.snapshot, false);
                     }
                 }
             }
@@ -8383,9 +9473,7 @@ impl App {
                 {
                     win.save_current_scroll_anchor();
                     if win.workspace.select_relative_tab(-1) {
-                        win.active_copy_id = None;
-                        win.sync_items(&self.snapshot);
-                        win.restore_tab_scroll_anchor(false);
+                        win.activate_current_tab(&self.snapshot, false);
                     }
                 }
             }
@@ -8552,7 +9640,7 @@ impl App {
                     catalog::VIEW_TOGGLE_SIDEBAR => win.ui.sidebar = !win.ui.sidebar,
                     catalog::VIEW_TOGGLE_INSPECTOR => win.ui.inspector = !win.ui.inspector,
                     catalog::VIEW_TOGGLE_EDIT => {
-                        if win.ui.overlay_tool == OverlayTool::MaskBrush {
+                        if matches!(win.ui.overlay_tool, OverlayTool::MaskBrush | OverlayTool::Heal | OverlayTool::Clone) {
                             win.ui.brush_erase = !win.ui.brush_erase;
                         } else if win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit {
                             win.ui.inspector = false;
@@ -8625,7 +9713,9 @@ impl App {
                             OverlayTool::Crop
                         };
                         win.active_brush_stroke_open = false;
-                        win.viewer.set_crop_editing(win.ui.overlay_tool == OverlayTool::Crop);
+                        win.viewer.set_crop_editing(
+                            win.ui.overlay_tool == OverlayTool::Crop || win.ui.straighten_dragging,
+                        );
                         win.dirty = true;
                         win.window.request_redraw();
                     }
@@ -8636,7 +9726,9 @@ impl App {
                             OverlayTool::MaskBrush
                         };
                         win.active_brush_stroke_open = false;
-                        win.viewer.set_crop_editing(win.ui.overlay_tool == OverlayTool::Crop);
+                        win.viewer.set_crop_editing(
+                            win.ui.overlay_tool == OverlayTool::Crop || win.ui.straighten_dragging,
+                        );
                         win.dirty = true;
                         win.window.request_redraw();
                     }
@@ -8647,49 +9739,59 @@ impl App {
                             OverlayTool::Heal
                         };
                         win.active_brush_stroke_open = false;
-                        win.viewer.set_crop_editing(win.ui.overlay_tool == OverlayTool::Crop);
+                        win.viewer.set_crop_editing(
+                            win.ui.overlay_tool == OverlayTool::Crop || win.ui.straighten_dragging,
+                        );
                         win.dirty = true;
                         win.window.request_redraw();
                     }
                     catalog::TOOL_BRUSH_SIZE_DEC => {
-                        win.ui.brush_radius_norm = (win.ui.brush_radius_norm * 0.85).clamp(0.004, 0.35);
+                        win.ui.brush_radius_norm = (win.ui.brush_radius_norm * 0.8).clamp(0.002, 0.25);
                     }
                     catalog::TOOL_BRUSH_SIZE_INC => {
-                        win.ui.brush_radius_norm = (win.ui.brush_radius_norm / 0.85).clamp(0.004, 0.35);
+                        win.ui.brush_radius_norm = (win.ui.brush_radius_norm * 1.25).clamp(0.002, 0.25);
                     }
                     catalog::DEVELOP_EXPORT_SHEET => win.open_export_sheet(),
                     catalog::DEVELOP_PASTE_SELECTIVE => {
-                        if self.copied_recipe.is_some() {
-                            win.ui.paste_sheet.open = true;
+                        if let Some(copied) = &self.copied_recipe {
+                            win.ui.paste_sheet = PasteEditsState::from_copied_recipe(copied);
                         }
                     }
                     catalog::VIEW_CYCLE_LOG => win.cycle_log_profile(),
                     catalog::VIDEO_TOGGLE_PLAY => {
+                        let saver = self.battery_saver;
                         if let Some((_, player)) = &mut win.video_player {
                             player.toggle_play();
+                            win.sync_frame_rate(saver);
                             win.renderer.request_frame();
                         }
                     }
                     catalog::VIDEO_SHUTTLE_REVERSE => {
+                        let saver = self.battery_saver;
                         if let Some((_, player)) = &mut win.video_player {
                             player.shuttle_reverse();
                             win.ui.extra.video_shuttle_rate = player.shuttle_rate();
+                            win.sync_frame_rate(saver);
                             win.renderer.request_frame();
                             win.dirty = true;
                         }
                     }
                     catalog::VIDEO_SHUTTLE_PAUSE => {
+                        let saver = self.battery_saver;
                         if let Some((_, player)) = &mut win.video_player {
                             player.shuttle_pause();
                             win.ui.extra.video_shuttle_rate = player.shuttle_rate();
+                            win.sync_frame_rate(saver);
                             win.renderer.request_frame();
                             win.dirty = true;
                         }
                     }
                     catalog::VIDEO_SHUTTLE_FORWARD => {
+                        let saver = self.battery_saver;
                         if let Some((_, player)) = &mut win.video_player {
                             player.shuttle_forward();
                             win.ui.extra.video_shuttle_rate = player.shuttle_rate();
+                            win.sync_frame_rate(saver);
                             win.renderer.request_frame();
                             win.dirty = true;
                         }
@@ -8733,6 +9835,14 @@ impl App {
                             win.injected.push(key(egui::Key::A, egui::Modifiers::COMMAND));
                         } else if !win.is_viewing() {
                             win.grid.select_all();
+                            if win.selected.is_none() && !win.items.is_empty() {
+                                win.selected = Some(0);
+                            }
+                            let cur_key = win.selected.and_then(|i| win.items.get(i)).map(|it| it.key);
+                            let sel_keys = win.selected_file_keys();
+                            win.tab_mut().selected_key = cur_key;
+                            win.tab_mut().selected_keys = sel_keys.clone();
+                            win.workspace.sync_linked_selection(cur_key, &sel_keys);
                             win.dirty = true;
                             win.window.request_redraw();
                         }
@@ -8821,9 +9931,11 @@ impl App {
                             win.queue_grid_to_viewer_transition(&self.snapshot);
                             win.tab_mut().viewing = true;
                             win.tab_mut().split = false;
+                            win.ui.focus_area = KeyboardFocusArea::Viewer;
                         } else {
                             win.tab_mut().viewing = false;
                             win.ui.focus_mode = false;
+                            win.ui.focus_area = KeyboardFocusArea::Grid;
                             win.queue_viewer_to_grid_transition(&self.snapshot);
                         }
                         win.viewer.set_current(win.selected);
@@ -8863,7 +9975,9 @@ impl App {
             }
             catalog::DEVELOP_RESET => {
                 let lib = Arc::clone(&self.library);
-                if let Some(win) = target.and_then(|t| self.windows.get_mut(&t)) {
+                if let Some(win) = target.and_then(|t| self.windows.get_mut(&t))
+                    && !win.is_edit_mode_disabled()
+                {
                     win.commit_recipe(&lib, EditRecipe::default());
                 }
             }
@@ -9044,7 +10158,9 @@ impl ApplicationHandler<UserEvent> for App {
         trace(self.started, "resumed");
         #[cfg(target_os = "macos")]
         {
-            self.look = mac::system_look();
+            mac::apply_app_appearance(self.settings.appearance);
+            self.system_look = mac::system_look();
+            self.look = self.effective_look();
             self.palette = Palette::new(self.look);
             self.rebuild_menu();
             let proxy = self.proxy.clone();
@@ -9054,6 +10170,10 @@ impl ApplicationHandler<UserEvent> for App {
             let open_proxy = self.proxy.clone();
             mac::install_open_files_handler(move |paths| {
                 let _ = open_proxy.send_event(UserEvent::OpenFiles(paths));
+            });
+            let power_proxy = self.proxy.clone();
+            mac::install_power_state_observer(move || {
+                let _ = power_proxy.send_event(UserEvent::PowerStateChanged);
             });
         }
         trace(self.started, "menu");
@@ -9117,11 +10237,20 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(true) => {
                 self.focused = Some(id);
                 self.refresh_look();
+                self.refresh_power_state();
                 self.update_headroom(id);
                 #[cfg(target_os = "macos")]
                 self.sync_menu_state();
             }
-            WindowEvent::ThemeChanged(_) => self.refresh_look(),
+            WindowEvent::ThemeChanged(theme) => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.system_look.dark = theme == winit::window::Theme::Dark;
+                }
+                #[cfg(target_os = "macos")]
+                let _ = theme;
+                self.refresh_look();
+            }
             WindowEvent::Occluded(false) => win.renderer.request_frame(),
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.update_headroom(id);
@@ -9229,6 +10358,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.snapshot.cache_bytes = self.thumbs.total_bytes().unwrap_or(0);
                 self.snapshot.thumb_sizes = self.thumbs.dimensions().unwrap_or_default();
                 for win in self.windows.values_mut() {
+                    win.last_thumb_refresh_rev = win.last_thumb_refresh_rev.wrapping_add(1);
+                    win.pending_grid_hist_sig = None;
                     win.filmstrip_thumbs.reset_missing();
                     win.layer.refresh_thumbnails();
                     win.renderer.request_frame();
@@ -9354,7 +10485,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.mark_all_dirty();
             }
-            UserEvent::EditedThumbReady { file_key, jpeg, histogram } => {
+            UserEvent::EditedThumbReady { file_key, recipe_hash, jpeg, histogram } => {
                 let decoded_preview = jpeg.as_ref().and_then(|bytes| {
                     DecoderScratch::new().decode_jpeg_bytes(bytes, EDITED_THUMB_MAX_EDGE).ok()
                 });
@@ -9367,6 +10498,15 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                     win.layer.invalidate_thumb_ids(&[file_key]);
+
+                    if histogram.is_some()
+                        && win
+                            .pending_grid_hist_sig
+                            .as_ref()
+                            .is_some_and(|(k, h)| *k == file_key && h == &recipe_hash)
+                    {
+                        win.pending_grid_hist_sig = None;
+                    }
 
                     // Live Navigator / Filmstrip texture for the selected item.
                     let is_selected = win.selected.and_then(|i| win.items.get(i)).is_some_and(|it| it.key == file_key);
@@ -9390,21 +10530,30 @@ impl ApplicationHandler<UserEvent> for App {
                                 }
                             }
                         }
-                        // In Grid mode the GPU viewer isn't running, so publish the CPU histogram.
+                        // When no GPU Viewer owns the selected item, publish the CPU histogram.
                         if let Some(h) = &histogram
-                            && !win.is_viewing()
-                            && !win.is_split()
+                            && !win.uses_gpu_viewer_for_selected()
                         {
                             win.layer.histogram_slot().set(Some(Arc::clone(h)));
+                            win.last_grid_hist_sig = Some((file_key, recipe_hash.clone()));
                         }
                     }
                     win.renderer.request_frame();
                     win.dirty = true;
                 }
             }
+            UserEvent::LookPreviewsReady => {
+                for win in self.windows.values_mut() {
+                    win.dirty = true;
+                    win.window.request_redraw();
+                }
+            }
             UserEvent::OpenFiles(paths) => {
                 let focused = self.focused;
                 self.handle_opened_paths(focused, paths);
+            }
+            UserEvent::PowerStateChanged => {
+                self.refresh_power_state();
             }
         }
     }
@@ -9439,6 +10588,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh_session_views();
                 self.mark_all_dirty();
             }
+        }
+
+        // Refresh OS Battery Saver / Low Power Mode periodically while active (updates Windows/Linux live too).
+        if now.duration_since(self.last_power_check) >= Duration::from_secs(5) {
+            self.refresh_power_state();
         }
 
         // Live Team editing presence when focused window's active selection changes.
@@ -9525,6 +10679,9 @@ impl ApplicationHandler<UserEvent> for App {
             wake = Some(wake.map_or(next_team, |w| w.min(next_team)));
         }
         for win in self.windows.values_mut() {
+            if win.video_player.is_some() {
+                win.sync_frame_rate(self.battery_saver);
+            }
             #[cfg(target_os = "macos")]
             if win.ui.hovered_files > 0 {
                 let prev = win.last_drag_cursor_pts;
@@ -9668,7 +10825,13 @@ fn main() {
     #[cfg(not(target_os = "macos"))]
     let fonts = (None, None);
     trace(started, "fonts read");
-    let look = SystemLook::default();
+    let system_look = SystemLook::default();
+    let look = match settings.appearance {
+        Appearance::System => system_look,
+        Appearance::Light => SystemLook { dark: false, accent: system_look.accent },
+        Appearance::Dark => SystemLook { dark: true, accent: system_look.accent },
+    };
+    let battery_saver = power::is_battery_saver_enabled();
     let now = Instant::now();
     let mut app = App {
         gpu_init,
@@ -9698,8 +10861,11 @@ fn main() {
         pending_drops: Vec::new(),
         tr: Tr::new(language),
         settings,
+        system_look,
         look,
         palette: Palette::new(look),
+        battery_saver,
+        last_power_check: now,
         fonts,
         #[cfg(target_os = "macos")]
         menu: None,

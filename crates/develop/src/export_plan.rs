@@ -2712,26 +2712,96 @@ impl ExportPlan {
                 continue;
             }
 
-            // Video export path.
+            // Video export path: grade every frame through the full 28-tool DevelopEngine
+            // (reusing one DevelopEngine per clip) and apply preset sizing & metadata policy.
             if let ExportSource::VideoFile { path, video_config } = &item.source {
                 let ctx = gpu.ok_or_else(|| {
                     ExportError::Encode("GPU context required to execute hardware video export".into())
                 })?;
+                let mut video_recipe = item.recipe.normalized();
+                video_recipe.base = None;
+                let has_develop_grade = !video_recipe.is_identity();
+                let item_dev_ctx = item_context(item_idx, item);
+                let mut dev_engine = if has_develop_grade {
+                    let mut eng = crate::gpu::DevelopEngine::new(ctx.device.clone(), ctx.queue.clone());
+                    eng.set_is_raw(false);
+                    if let Some(dctx) = item_dev_ctx.as_ref() {
+                        eng.set_lut_resolver(dctx.lut_resolver.clone().or_else(|| default_lut_resolver.clone()));
+                        eng.set_external_masks(dctx.external_masks.clone());
+                    } else if let Some(ref lr) = default_lut_resolver {
+                        eng.set_lut_resolver(Some(Arc::clone(lr)));
+                    }
+                    Some(eng)
+                } else {
+                    None
+                };
+
                 for entry in item_entries {
                     if cancel_ref.load(Ordering::Relaxed) {
                         return Err(ExportError::Cancelled);
                     }
                     ensure_parent_dir(gate, &entry.destination_path)?;
+                    let preset_cfg = self.presets.iter().find(|p| p.id == entry.preset_id);
+                    let mut effective_cfg = *video_config;
+                    if let Some(preset) = preset_cfg {
+                        effective_cfg.max_long_edge = match preset.scale {
+                            ExportScale::Original => effective_cfg.max_long_edge,
+                            ExportScale::LongEdge(px) | ExportScale::ShortEdge(px) | ExportScale::Width(px) | ExportScale::Height(px) => px.max(2),
+                            ExportScale::Dimensions { width, height } => width.max(height).max(2),
+                            ExportScale::Percentage(pct) => {
+                                ((f64::from(effective_cfg.max_long_edge) * f64::from(pct.clamp(1.0, 100.0)) / 100.0)
+                                    .round() as u32)
+                                    .max(2)
+                            }
+                        };
+                        effective_cfg.metadata = match preset.metadata {
+                            ExportMetadataPolicy::All => mirume_video::VideoExportMetadata::All,
+                            ExportMetadataPolicy::StripGps => mirume_video::VideoExportMetadata::NoGps,
+                            ExportMetadataPolicy::CopyrightAndCameraOnly | ExportMetadataPolicy::None => {
+                                mirume_video::VideoExportMetadata::None
+                            }
+                        };
+                    }
+                    if has_develop_grade {
+                        // Full DevelopEngine applies exposure/contrast/saturation + all 28 tools;
+                        // keep VideoRenderer's pre-hook neutral so edits are never applied twice.
+                        effective_cfg.color_hook.exposure_ev = 0.0;
+                        effective_cfg.color_hook.contrast = 1.0;
+                        effective_cfg.color_hook.saturation = 1.0;
+                    }
                     let v_cancel = Arc::new(AtomicBool::new(cancel_ref.load(Ordering::Relaxed)));
                     let v_cancel_cb = Arc::clone(&v_cancel);
+                    let mut develop_cb = |_dev: &mirume_gpu::wgpu::Device,
+                                          _q: &mirume_gpu::wgpu::Queue,
+                                          linear_tex: &mirume_gpu::wgpu::Texture,
+                                          _pts: f64|
+                     -> Result<Vec<u16>, String> {
+                        if let Some(eng) = dev_engine.as_mut() {
+                            let sz = linear_tex.size();
+                            eng.load_from_rgba16f_texture(linear_tex, sz.width, sz.height, 1);
+                            let graded = eng
+                                .render_graded_frame_rgba16f(
+                                    sz.width,
+                                    sz.height,
+                                    &video_recipe,
+                                    crate::MomentsQuality::Full,
+                                )
+                                .ok_or_else(|| "DevelopEngine video frame render failed".to_owned())?;
+                            readback_rgba16f_texture(_dev, _q, graded)
+                        } else {
+                            readback_rgba16f_texture(_dev, _q, linear_tex)
+                        }
+                    };
+                    let cb_opt: Option<&mut mirume_video::FrameDevelopFn<'_>> =
+                        if has_develop_grade { Some(&mut develop_cb) } else { None };
                     let vrep = export_video(
                         path,
                         &entry.destination_path,
                         gate,
-                        video_config,
+                        &effective_cfg,
                         &ctx.device,
                         &ctx.queue,
-                        None,
+                        cb_opt,
                         &v_cancel,
                         |_, _| {
                             if cancel_ref.load(Ordering::Relaxed) {

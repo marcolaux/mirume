@@ -152,14 +152,26 @@ fn from_oklab(lab: vec3<f32>) -> vec3<f32> {
 }
 
 fn filmic_curve(x: f32, ceiling: f32) -> f32 {
-    let v = max(x, 0.0);
-    if (v <= 0.18) {
-        return 0.18 * pow(v / 0.18, 1.06);
+    if (x <= 0.0) {
+        return 0.0;
     }
-    let t = v - 0.18;
-    let span = ceiling - 0.18;
-    let s0 = 1.06;
-    return 0.18 + span * (s0 * t) / (span + s0 * t);
+    let x0: f32 = 0.15;
+    let y0: f32 = 0.24;
+    let p: f32 = 1.35;
+    let q: f32 = 1.8;
+    let s0: f32 = p * y0 / x0;
+    if (x <= x0) {
+        return y0 * pow(x / x0, p);
+    }
+    let span = ceiling - y0;
+    let u = s0 * (x - x0) / span;
+    var roll: f32;
+    if (u <= 1.0) {
+        roll = u / pow(1.0 + pow(u, q), 1.0 / q);
+    } else {
+        roll = 1.0 / pow(1.0 + pow(1.0 / u, q), 1.0 / q);
+    }
+    return y0 + span * roll;
 }
 
 fn apply_base_curve(rgb: vec3<f32>, mode: f32) -> vec3<f32> {

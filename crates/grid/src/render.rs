@@ -20,7 +20,7 @@ use crate::source::{SourceError, ThumbnailSource};
 pub struct GridViewportId(pub u64);
 
 /// Colours in linear light, premultiplied alpha.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Colors {
     pub background: [f32; 4],
     pub placeholder: [f32; 4],
@@ -31,16 +31,54 @@ pub struct Colors {
     pub focus: [f32; 4],
 }
 
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+impl Colors {
+    /// Builds linear-light grid colours matching the active light/dark appearance
+    /// and optional system accent colour (sRGB 8-bit `[r, g, b]`).
+    pub fn for_appearance(dark: bool, accent_srgb: Option<[u8; 3]>) -> Self {
+        let accent = match accent_srgb {
+            Some([r, g, b]) => [
+                srgb_u8_to_linear(r),
+                srgb_u8_to_linear(g),
+                srgb_u8_to_linear(b),
+                1.0,
+            ],
+            // macOS's system blue (#0A84FF) in linear light.
+            None => [0.0030, 0.235, 1.0, 1.0],
+        };
+        if dark {
+            Self {
+                background: [0.010, 0.010, 0.011, 1.0],
+                placeholder: [0.032, 0.032, 0.036, 1.0],
+                header: [0.020, 0.022, 0.028, 1.0],
+                accent,
+                focus: [0.35, 0.35, 0.37, 1.0],
+            }
+        } else {
+            // Matches `Palette::light()`: #FAFAFB background, #E9E9ED placeholder,
+            // #F3F3F5 header, and a visible dark-neutral focus ring.
+            Self {
+                background: [0.956, 0.956, 0.965, 1.0],
+                placeholder: [0.815, 0.815, 0.840, 1.0],
+                header: [0.896, 0.896, 0.913, 1.0],
+                accent,
+                focus: [0.22, 0.22, 0.25, 1.0],
+            }
+        }
+    }
+}
+
 impl Default for Colors {
     fn default() -> Self {
-        Colors {
-            background: [0.010, 0.010, 0.011, 1.0],
-            placeholder: [0.032, 0.032, 0.036, 1.0],
-            header: [0.020, 0.022, 0.028, 1.0],
-            // macOS's system blue (#0A84FF) in linear light.
-            accent: [0.0030, 0.235, 1.0, 1.0],
-            focus: [0.35, 0.35, 0.37, 1.0],
-        }
+        Self::for_appearance(true, None)
     }
 }
 
@@ -275,6 +313,20 @@ impl GridRenderer {
 
     pub fn last_stats(&self) -> FrameStats {
         self.stats
+    }
+
+    /// Returns the active linear-light grid palette.
+    pub fn colors(&self) -> Colors {
+        self.options.colors
+    }
+
+    /// Updates the linear-light grid palette; applied immediately on the next
+    /// `prepare` / `prepare_viewports` call.
+    pub fn set_colors(&mut self, colors: Colors) {
+        if self.options.colors != colors {
+            self.options.colors = colors;
+            self.pending = true;
+        }
     }
 
     /// Forgets previously missing thumbnail ids and requests a redraw so
@@ -810,6 +862,9 @@ fn build_view_instances(
                 let aspect = match best {
                     Some((r, _, _)) if r.w > 0 && r.h > 0 => {
                         let a = r.w as f32 / r.h as f32;
+                        if last_aspect.len() > 8192 {
+                            last_aspect.clear();
+                        }
                         last_aspect.insert((item.id, show_original), a);
                         a
                     }
@@ -1021,7 +1076,69 @@ mod tests {
     use crate::model::GridModel;
     use crate::source::{DualThumbnailSource, EditedThumbStore, MemoryThumbnails, SourceError, ThumbnailReader, ThumbnailSource};
 
-    use super::{GridRenderer, IMAGE, RING, RenderOptions, SOLID};
+    use super::{Colors, GridRenderer, IMAGE, RING, RenderOptions, SOLID};
+
+    #[test]
+    fn colors_for_appearance_dark_light_and_accent() {
+        let dark_default = Colors::for_appearance(true, None);
+        assert_eq!(dark_default, Colors::default());
+        assert_eq!(dark_default.background, [0.010, 0.010, 0.011, 1.0]);
+        assert_eq!(dark_default.placeholder, [0.032, 0.032, 0.036, 1.0]);
+        assert_eq!(dark_default.header, [0.020, 0.022, 0.028, 1.0]);
+        assert_eq!(dark_default.focus, [0.35, 0.35, 0.37, 1.0]);
+        assert_eq!(dark_default.accent, [0.0030, 0.235, 1.0, 1.0]);
+
+        let light_default = Colors::for_appearance(false, None);
+        assert_eq!(light_default.background, [0.956, 0.956, 0.965, 1.0]);
+        assert_eq!(light_default.placeholder, [0.815, 0.815, 0.840, 1.0]);
+        assert_eq!(light_default.header, [0.896, 0.896, 0.913, 1.0]);
+        assert_eq!(light_default.focus, [0.22, 0.22, 0.25, 1.0]);
+        assert_eq!(light_default.accent, [0.0030, 0.235, 1.0, 1.0]);
+
+        // Custom sRGB accent converts cleanly to linear light (sRGB 128 ≈ 0.21586 linear).
+        let custom = Colors::for_appearance(false, Some([255, 128, 0]));
+        assert!((custom.accent[0] - 1.0).abs() < 1e-5);
+        assert!((custom.accent[1] - 0.21586).abs() < 1e-3);
+        assert!((custom.accent[2] - 0.0).abs() < 1e-5);
+        assert_eq!(custom.accent[3], 1.0);
+
+        // Low-end linear segment (v <= 10 -> c <= 0.04045 -> c / 12.92).
+        let low = Colors::for_appearance(true, Some([10, 0, 255]));
+        assert!((low.accent[0] - (10.0 / 255.0 / 12.92)).abs() < 1e-6);
+        assert_eq!(low.accent[1], 0.0);
+        assert!((low.accent[2] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn set_colors_updates_rendered_background_immediately() {
+        let Some(h) = Harness::new(160, 120) else {
+            return;
+        };
+        let params = Params { viewport_w: h.w as f64, viewport_h: h.h as f64, tile: 80.0, ..Params::default() };
+        let model = GridModel::new(Vec::new(), SortOrder::NewestFirst, params, 1.0);
+        let source = MemoryThumbnails(Arc::new(HashMap::new()));
+        let mut renderer = GridRenderer::new(
+            &h.gpu.device,
+            &h.gpu.queue,
+            h.format,
+            &source,
+            RenderOptions { threads: 1, ..Default::default() },
+        )
+        .expect("renderer");
+
+        let dark_buf = h.step(&model, &mut renderer);
+        let p_dark = h.px(&dark_buf, 80, 60);
+        assert!(p_dark[0] < 20 && p_dark[1] < 20 && p_dark[2] < 20, "expected dark bg, got {p_dark:?}");
+
+        let light = Colors::for_appearance(false, Some([255, 64, 0]));
+        renderer.set_colors(light);
+        assert_eq!(renderer.colors(), light);
+        assert!(renderer.needs_frame(), "set_colors should mark a frame needed");
+
+        let light_buf = h.step(&model, &mut renderer);
+        let p_light = h.px(&light_buf, 80, 60);
+        assert!(p_light[0] > 220 && p_light[1] > 220 && p_light[2] > 220, "expected light bg, got {p_light:?}");
+    }
 
     #[test]
     fn shader_validates() {

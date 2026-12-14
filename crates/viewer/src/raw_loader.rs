@@ -201,9 +201,19 @@ fn run_worker(shared: Arc<Shared>, provider: Arc<dyn RawProvider>) {
         st.in_flight = None;
         match unpacked {
             Some(frame) => {
-                // Keep at most 2 unpacked RAW sensor frames in RAM (~100 MB cap).
-                if st.cache.len() >= 2 {
-                    st.cache.clear();
+                // Keep at most 2 unpacked RAW sensor frames in RAM (~100 MB cap),
+                // evicting only one non-active entry instead of wiping the entire cache.
+                if st.cache.len() >= 2 && !st.cache.contains_key(&rkey) {
+                    let wanted_key = st.wanted.as_ref().map(|w| w.rendition_key());
+                    let evict_key = st
+                        .cache
+                        .keys()
+                        .copied()
+                        .find(|&k| Some(k) != wanted_key && k != rkey)
+                        .or_else(|| st.cache.keys().next().copied());
+                    if let Some(ek) = evict_key {
+                        st.cache.remove(&ek);
+                    }
                 }
                 st.cache.insert(rkey, Arc::new(frame));
             }

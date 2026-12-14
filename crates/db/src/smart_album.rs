@@ -51,7 +51,15 @@ impl SmartAlbumSqlCompiler {
     pub fn compile(predicate: &SmartAlbumPredicate, now_secs: f64) -> CompiledSql {
         let tree = Self::compile_node(predicate, now_secs);
         CompiledSql {
-            sql: format!("(f.missing_since IS NULL AND f.key NOT IN (SELECT file_key FROM file_bin) AND ({}))", tree.sql),
+            sql: format!(
+                "(f.missing_since IS NULL \
+                 AND f.kind != 'companion' \
+                 AND f.key NOT IN (SELECT file_key FROM file_bin) \
+                 AND NOT EXISTS (SELECT 1 FROM immich_asset ia WHERE ia.file_key = f.key AND ia.visibility = 'locked') \
+                 AND NOT EXISTS (SELECT 1 FROM root rt JOIN volume v ON v.id = rt.volume_id WHERE rt.key = f.root_key AND v.is_card = 1) \
+                 AND ({}))",
+                tree.sql
+            ),
             params: tree.params,
         }
     }

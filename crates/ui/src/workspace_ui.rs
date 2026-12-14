@@ -720,6 +720,7 @@ pub const fn normalize_tab_insertion_index(raw_index: usize, source_index: Optio
 struct CachedWorkspaceLayout {
     bounds: Rect,
     tab_pill_rects: HashMap<u64, Vec<Rect>>,
+    content_rects: HashMap<u64, Rect>,
 }
 
 impl Default for CachedWorkspaceLayout {
@@ -727,12 +728,21 @@ impl Default for CachedWorkspaceLayout {
         Self {
             bounds: Rect::NOTHING,
             tab_pill_rects: HashMap::new(),
+            content_rects: HashMap::new(),
         }
     }
 }
 
 fn last_layout_id() -> egui::Id {
     egui::Id::unique("workspace-last-layout-snapshot")
+}
+
+fn active_tab_drag_id() -> egui::Id {
+    egui::Id::unique("workspace-active-tab-drag")
+}
+
+fn active_asset_drag_pos_id() -> egui::Id {
+    egui::Id::unique("workspace-active-asset-drag-pos")
 }
 
 /// Returns the most recent workspace bounds recorded on `ctx`, if any.
@@ -912,6 +922,145 @@ struct ActiveTabDrag {
     last_emitted_pos: Option<Pos2>,
 }
 
+/// Starts a workspace tab/pane drag from any caller (e.g., single-tab `GridHeaderBar`
+/// or Viewer pane grip handle) using the shared global drag state on `ctx`.
+pub fn begin_pane_drag(
+    ctx: &egui::Context,
+    pane_id: u64,
+    tab_id: u64,
+    pane_tab_count: usize,
+    tab_index: usize,
+    title: String,
+) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            active_tab_drag_id(),
+            ActiveTabDrag {
+                tab_id,
+                source_pane_id: pane_id,
+                source_pane_tab_count: pane_tab_count,
+                source_index: tab_index,
+                title,
+                last_emitted_pos: None,
+            },
+        );
+    });
+}
+
+/// Returns `true` when `pane_id` sits in a multi-pane split and has its `LeafTabBar`
+/// hidden, so it should expose a compact grip handle for pane rearrangement.
+pub fn pane_needs_drag_handle(tree: &WorkspaceTreeUi, pane_id: u64) -> bool {
+    leaf_count(&tree.root) > 1 && !leaves_showing_tab_strip(&tree.root, Rect::NOTHING).contains(&pane_id)
+}
+
+/// Returns `(tab_id, tab_index, pane_tab_count, title)` for `pane_id`'s active tab.
+pub fn active_tab_info_for_pane(tree: &WorkspaceTreeUi, pane_id: u64) -> Option<(u64, usize, usize, String)> {
+    let leaf = collect_leaves(&tree.root).into_iter().find(|l| l.pane_id == pane_id)?;
+    let (tab_index, tab) = leaf
+        .tabs
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.id == leaf.active_tab_id)
+        .or_else(|| leaf.tabs.first().map(|t| (0, t)))?;
+    Some((tab.id, tab_index, leaf.tabs.len(), tab.title.clone()))
+}
+
+/// Horizontal space (in logical points) reserved at the top-right of a Viewer pane
+/// for the floating `[Grip | Link]` (`62 pt`) or `[Link]` (`36 pt`) capsule.
+pub fn viewer_top_right_reserved_width(tree: &WorkspaceTreeUi, pane_id: u64) -> f32 {
+    if leaf_count(&tree.root) <= 1 {
+        0.0
+    } else if pane_needs_drag_handle(tree, pane_id) {
+        62.0
+    } else {
+        36.0
+    }
+}
+
+fn split_divider_hit_rect(axis: WorkspaceSplitAxis, split_bounds: Rect, first_rect: Rect) -> Rect {
+    let half = DIVIDER_HIT_BAND * 0.5;
+    match axis {
+        WorkspaceSplitAxis::Horizontal => Rect::from_min_max(
+            Pos2::new(first_rect.max.x - half, split_bounds.min.y),
+            Pos2::new(first_rect.max.x + half, split_bounds.max.y),
+        ),
+        WorkspaceSplitAxis::Vertical => Rect::from_min_max(
+            Pos2::new(split_bounds.min.x, first_rect.max.y - half),
+            Pos2::new(split_bounds.max.x, first_rect.max.y + half),
+        ),
+    }
+}
+
+/// Returns `true` when `pos` lies inside any split divider's interactive resize band.
+pub fn point_hits_split_divider(root: &WorkspaceNodeUi, bounds: Rect, pos: Pos2) -> bool {
+    if !bounds.is_positive() {
+        return false;
+    }
+    match root {
+        WorkspaceNodeUi::Leaf { .. } => false,
+        WorkspaceNodeUi::Split { axis, ratio, first, second, .. } => {
+            let (first_rect, second_rect) = split_rects(*axis, *ratio, first, second, bounds);
+            split_divider_hit_rect(*axis, bounds, first_rect).contains(pos)
+                || point_hits_split_divider(first, first_rect, pos)
+                || point_hits_split_divider(second, second_rect, pos)
+        }
+    }
+}
+
+/// Returns `true` when `pos` lies inside any Viewer pane's top-right floating
+/// `[Grip | Link]` / `[Link]` controls pill.
+pub fn point_hits_viewer_pane_controls(
+    root: &WorkspaceNodeUi,
+    bounds: Rect,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    pos: Pos2,
+) -> bool {
+    if !bounds.is_positive() || st.focus_mode || st.has_open_modal() {
+        return false;
+    }
+    let leaves = collect_leaves(root);
+    if leaves.len() <= 1 {
+        return false;
+    }
+    let shown_strips = leaves_showing_tab_strip(root, bounds);
+    let rects = leaf_rects(root, bounds);
+    for leaf in &leaves {
+        let Some(&pane_rect) = rects.get(&leaf.pane_id) else {
+            continue;
+        };
+        let active_tab = leaf
+            .tabs
+            .iter()
+            .find(|t| t.id == leaf.active_tab_id)
+            .or_else(|| leaf.tabs.first());
+        if active_tab.is_none_or(|t| t.kind != PaneContentKind::Viewer) {
+            continue;
+        }
+        let show_strip = shown_strips.contains(&leaf.pane_id) && pane_rect.height() > LEAF_TAB_BAR_HEIGHT + 16.0;
+        let content_top = if show_strip {
+            pane_rect.min.y + LEAF_TAB_BAR_HEIGHT
+        } else {
+            pane_rect.min.y
+        };
+        let content_rect = Rect::from_min_max(Pos2::new(pane_rect.min.x, content_top), pane_rect.max);
+        if let Some((pill_rect, _)) = viewer_controls_pill_rect(
+            &leaves,
+            &shown_strips,
+            bounds,
+            content_rect,
+            leaf.pane_id,
+            leaf.linked_peer,
+            st,
+            f,
+        ) && pill_rect.contains(pos)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Renders the active `st.extra.workspace_tree` inside `bounds`, emitting
 /// `PaneGpuViewport` entries into `out.panes` (plus `out.content` and
 /// `out.split_secondary` for 1–2 pane compatibility), `GlassPill` link toggles,
@@ -922,7 +1071,8 @@ pub fn show_workspace_tree(ui: &mut Ui, bounds: Rect, st: &mut WindowUi, f: &Fra
     show_workspace_tree_with(ui, bounds, &tree, st, f, out);
 }
 
-/// Renders an explicit [`WorkspaceTreeUi`] inside `bounds`.
+/// Renders an explicit [`WorkspaceTreeUi`] inside `bounds` in a single pass
+/// (including split dividers, drag overlays, and floating Viewer pane controls).
 pub fn show_workspace_tree_with(
     ui: &mut Ui,
     bounds: Rect,
@@ -930,6 +1080,33 @@ pub fn show_workspace_tree_with(
     st: &mut WindowUi,
     f: &Frame<'_>,
     out: &mut Output,
+) {
+    show_workspace_tree_pass(ui, bounds, tree, st, f, out, false);
+}
+
+/// Pass 1 of the two-pass workspace renderer used by `chrome.rs`: lays out leaf
+/// rectangles, renders per-leaf `LeafTabBar` strips, and populates `out.panes`,
+/// deferring split dividers, focus indicators, drag overlays, and floating Viewer
+/// pane controls until [`show_workspace_post_leaf_overlays`] runs after leaf panes.
+pub fn show_workspace_tree_base(
+    ui: &mut Ui,
+    bounds: Rect,
+    tree: &WorkspaceTreeUi,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+) {
+    show_workspace_tree_pass(ui, bounds, tree, st, f, out, true);
+}
+
+fn show_workspace_tree_pass(
+    ui: &mut Ui,
+    bounds: Rect,
+    tree: &WorkspaceTreeUi,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+    defer_overlays: bool,
 ) {
     if !bounds.is_positive() {
         return;
@@ -949,7 +1126,7 @@ pub fn show_workspace_tree_with(
         .map(|l| l.active_tab_id);
     let titles = TabTitleFormatter::format_tabs(&all_tabs, f.sidebar_data, Some(f.filter.rating), active_tab_id);
 
-    let drag_state_id = ui.make_persistent_id("workspace-active-tab-drag");
+    let drag_state_id = active_tab_drag_id();
     let mut active_drag: Option<ActiveTabDrag> = ui.ctx().data(|d| d.get_temp(drag_state_id));
 
     let mut render_ctx = RenderCtx {
@@ -961,6 +1138,7 @@ pub fn show_workspace_tree_with(
         f,
         out,
         active_drag: &mut active_drag,
+        defer_overlays,
         content_rects: HashMap::new(),
         tab_bar_rects: HashMap::new(),
         tab_pill_rects: HashMap::new(),
@@ -970,23 +1148,144 @@ pub fn show_workspace_tree_with(
     let content_rects = render_ctx.content_rects;
     let tab_pill_rects = render_ctx.tab_pill_rects;
 
+    if let Some(drag) = active_drag {
+        ui.ctx().data_mut(|d| d.insert_temp(drag_state_id, drag));
+    }
+
     ui.ctx().data_mut(|d| {
         d.insert_temp(
             last_layout_id(),
             CachedWorkspaceLayout {
                 bounds,
-                tab_pill_rects: tab_pill_rects.clone(),
+                tab_pill_rects,
+                content_rects,
             },
         );
     });
 
+    // Populate backwards-compatible `content` & `split_secondary` from `out.panes`.
+    if let Some(first_pane) = out.panes.first() {
+        out.content = Some(first_pane.rect);
+    }
+    if let Some(second_pane) = out.panes.get(1) {
+        out.split_secondary = Some(second_pane.rect);
+    }
+
+    if !defer_overlays {
+        show_workspace_post_leaf_overlays(ui, bounds, tree, st, f, out);
+    }
+}
+
+/// Pass 2 of the two-pass workspace renderer called by `chrome.rs` AFTER all leaf
+/// panes have rendered so leaf widgets never shadow split dividers, drag overlays,
+/// active-pane focus bars, or floating Viewer pane controls.
+pub fn show_workspace_post_leaf_overlays(
+    ui: &mut Ui,
+    bounds: Rect,
+    tree: &WorkspaceTreeUi,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+) {
+    if !bounds.is_positive() {
+        return;
+    }
+
+    let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
+    theme::set_liquid_glass_active(ui.ctx(), glass_active);
+
+    let leaves = collect_leaves(&tree.root);
+    let total_leaves = leaves.len();
+    let shown_strips = leaves_showing_tab_strip(&tree.root, bounds);
+    let rects_by_pane = leaf_rects(&tree.root, bounds);
+
+    let cached = ui.ctx().data(|d| d.get_temp::<CachedWorkspaceLayout>(last_layout_id()));
+    let tab_pill_rects = cached
+        .as_ref()
+        .map(|c| c.tab_pill_rects.clone())
+        .unwrap_or_default();
+    let content_rects = cached
+        .as_ref()
+        .filter(|c| !c.content_rects.is_empty())
+        .map(|c| c.content_rects.clone())
+        .unwrap_or_else(|| {
+            let mut map = HashMap::with_capacity(leaves.len());
+            for leaf in &leaves {
+                if let Some(&pane_rect) = rects_by_pane.get(&leaf.pane_id) {
+                    let show_strip =
+                        shown_strips.contains(&leaf.pane_id) && !st.focus_mode && pane_rect.height() > LEAF_TAB_BAR_HEIGHT + 16.0;
+                    let content_top = if show_strip {
+                        pane_rect.min.y + LEAF_TAB_BAR_HEIGHT
+                    } else {
+                        pane_rect.min.y
+                    };
+                    map.insert(
+                        leaf.pane_id,
+                        Rect::from_min_max(Pos2::new(pane_rect.min.x, content_top), pane_rect.max),
+                    );
+                }
+            }
+            map
+        });
+
+    // 1. Crisp 2 pt top accent bar on the focused leaf when tab bars are hidden (UX Audit #1).
+    if total_leaves > 1
+        && !st.focus_mode
+        && !shown_strips.contains(&tree.focused_pane_id)
+        && let Some(&focused_rect) = rects_by_pane.get(&tree.focused_pane_id)
+        && focused_rect.width() > 4.0
+        && focused_rect.height() > 4.0
+    {
+        let accent_bar = Rect::from_min_max(
+            focused_rect.min,
+            Pos2::new(focused_rect.max.x, (focused_rect.min.y + 2.0).min(focused_rect.max.y)),
+        );
+        ui.painter().rect_filled(accent_bar, CornerRadius::ZERO, f.palette.accent);
+    }
+
+    // 2. Interactive split dividers in `Order::Middle` Areas so leaf widgets never shadow them.
+    render_split_dividers_rec(ui, &tree.root, bounds, st, f, out);
+
+    // 3. Floating Viewer pane controls (`[Grip | Link]` or `[Link]`) in `Order::Foreground`
+    //    (rendered BEFORE the drag handler so dragging the Viewer grip shows live overlays immediately).
+    if !st.focus_mode && !st.has_open_modal() && total_leaves > 1 {
+        for leaf in &leaves {
+            let active_tab = leaf
+                .tabs
+                .iter()
+                .find(|t| t.id == leaf.active_tab_id)
+                .or_else(|| leaf.tabs.first());
+            if active_tab.is_none_or(|t| t.kind != PaneContentKind::Viewer) {
+                continue;
+            }
+            let Some(&content_rect) = content_rects.get(&leaf.pane_id) else {
+                continue;
+            };
+            paint_link_pane_pill(
+                ui,
+                tree,
+                &leaves,
+                &shown_strips,
+                bounds,
+                content_rect,
+                leaf.pane_id,
+                leaf.linked_peer,
+                st,
+                f,
+                out,
+            );
+        }
+    }
+
+    let drag_state_id = active_tab_drag_id();
+    let active_drag: Option<ActiveTabDrag> = ui.ctx().data(|d| d.get_temp(drag_state_id));
     let pointer_pos = ui.ctx().input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
     let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
     let esc_cancel = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
     let window_rect = ui.ctx().content_rect();
-    let asset_pos_id = ui.make_persistent_id("workspace-active-asset-drag-pos");
+    let asset_pos_id = active_asset_drag_pos_id();
 
-    // 1. In-window Tab Drag (reorder, cross-pane move/split, tear-off & cross-window streaming).
+    // 4. In-window Tab / Pane Drag (reorder, cross-pane move/split, tear-off & cross-window streaming).
     if let Some(mut drag) = active_drag {
         let tab_still_exists = leaves.iter().any(|l| l.tabs.iter().any(|t| t.id == drag.tab_id));
         if !tab_still_exists || esc_cancel {
@@ -1104,7 +1403,18 @@ pub fn show_workspace_tree_with(
                 ui.ctx().data_mut(|d| d.remove_temp::<Pos2>(asset_pos_id));
                 out.actions.push(Action::CrossWindowDragEnd);
             }
-            if !pointer_down && !st.filmstrip_drag_keys.is_empty() {
+            if pointer_down {
+                if let Some(pos) = pointer_pos {
+                    let count = if !st.grid_drag_keys.is_empty() {
+                        st.grid_drag_keys.len()
+                    } else {
+                        st.filmstrip_drag_keys.len()
+                    };
+                    let label = if count == 1 { "1 photo".to_owned() } else { format!("{count} photos") };
+                    paint_drag_ghost_badge(ui.ctx(), f.palette, pos, &label, Icon::Camera);
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                }
+            } else if !st.filmstrip_drag_keys.is_empty() {
                 st.filmstrip_drag_keys.clear();
             }
         } else {
@@ -1201,14 +1511,6 @@ pub fn show_workspace_tree_with(
             }
         }
     }
-
-    // Populate backwards-compatible `content` & `split_secondary` from `out.panes`.
-    if let Some(first_pane) = out.panes.first() {
-        out.content = Some(first_pane.rect);
-    }
-    if let Some(second_pane) = out.panes.get(1) {
-        out.split_secondary = Some(second_pane.rect);
-    }
 }
 
 fn find_asset_source_pane_id(
@@ -1248,6 +1550,7 @@ struct RenderCtx<'a, 'f> {
     f: &'a Frame<'f>,
     out: &'a mut Output,
     active_drag: &'a mut Option<ActiveTabDrag>,
+    defer_overlays: bool,
     content_rects: HashMap<u64, Rect>,
     tab_bar_rects: HashMap<u64, Rect>,
     tab_pill_rects: HashMap<u64, Vec<Rect>>,
@@ -1258,89 +1561,110 @@ fn render_node(ui: &mut Ui, node: &WorkspaceNodeUi, rect: Rect, ctx: &mut Render
         WorkspaceNodeUi::Leaf { pane_id, tabs, active_tab_id, linked_peer } => {
             render_leaf(ui, rect, *pane_id, tabs, *active_tab_id, *linked_peer, ctx);
         }
-        WorkspaceNodeUi::Split { split_id, axis, ratio, first, second } => {
+        WorkspaceNodeUi::Split { axis, ratio, first, second, .. } => {
             let (first_rect, second_rect) = split_rects(*axis, *ratio, first, second, rect);
             render_node(ui, first, first_rect, ctx);
             render_node(ui, second, second_rect, ctx);
-            render_split_divider(ui, *split_id, *axis, rect, first_rect, ctx);
         }
     }
 }
 
-fn render_split_divider(
+fn render_split_dividers_rec(
+    ui: &mut Ui,
+    node: &WorkspaceNodeUi,
+    rect: Rect,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+) {
+    if let WorkspaceNodeUi::Split { split_id, axis, ratio, first, second } = node {
+        let (first_rect, second_rect) = split_rects(*axis, *ratio, first, second, rect);
+        render_split_dividers_rec(ui, first, first_rect, st, f, out);
+        render_split_dividers_rec(ui, second, second_rect, st, f, out);
+        render_split_divider_area(ui, *split_id, *axis, rect, first_rect, st, f, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_split_divider_area(
     ui: &mut Ui,
     split_id: u64,
     axis: WorkspaceSplitAxis,
     split_bounds: Rect,
     first_rect: Rect,
-    ctx: &mut RenderCtx<'_, '_>,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
 ) {
-    let p = ctx.f.palette;
-    let half = DIVIDER_HIT_BAND * 0.5;
-    let hit_rect = match axis {
-        WorkspaceSplitAxis::Horizontal => Rect::from_min_max(
-            Pos2::new(first_rect.max.x - half, split_bounds.min.y),
-            Pos2::new(first_rect.max.x + half, split_bounds.max.y),
-        ),
-        WorkspaceSplitAxis::Vertical => Rect::from_min_max(
-            Pos2::new(split_bounds.min.x, first_rect.max.y - half),
-            Pos2::new(split_bounds.max.x, first_rect.max.y + half),
-        ),
-    };
-
-    let resp = ui.interact(
-        hit_rect,
-        ui.make_persistent_id(("workspace-split-divider", split_id)),
-        Sense::click_and_drag(),
-    );
-
-    if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(match axis {
-            WorkspaceSplitAxis::Horizontal => CursorIcon::ResizeHorizontal,
-            WorkspaceSplitAxis::Vertical => CursorIcon::ResizeVertical,
-        });
+    let p = f.palette;
+    let hit_rect = split_divider_hit_rect(axis, split_bounds, first_rect);
+    if !hit_rect.is_positive() {
+        return;
     }
 
-    if resp.double_clicked() {
-        ctx.out.actions.push(Action::SetSplitRatio { split_id, ratio: 0.5 });
-    } else if resp.dragged()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        let raw_ratio = match axis {
-            WorkspaceSplitAxis::Horizontal => {
-                if split_bounds.width() > 1.0 {
-                    (pos.x - split_bounds.min.x) / split_bounds.width()
-                } else {
-                    0.5
+    let interactive = !st.has_open_modal() && !egui::Popup::is_any_open(ui.ctx());
+    let resize_cursor = match axis {
+        WorkspaceSplitAxis::Horizontal => CursorIcon::ResizeHorizontal,
+        WorkspaceSplitAxis::Vertical => CursorIcon::ResizeVertical,
+    };
+
+    // Rendered AFTER all leaf panes inside `CentralPanel`, so reverse-order egui hit-testing
+    // guarantees this divider sits above every leaf widget (`grid-header-drag`, `gpu-grid`,
+    // `date-timeline`, `viewer-canvas`) on Frame 0 with zero `Area` sizing-pass delay,
+    // while staying cleanly underneath `Order::Middle`/`Order::Foreground` modals and popups.
+    let resp = ui.interact(
+        hit_rect,
+        egui::Id::unique(("workspace-split-divider", split_id)),
+        if interactive { Sense::click_and_drag() } else { Sense::hover() },
+    );
+
+    let active = interactive && (resp.hovered() || resp.dragged());
+    if active {
+        ui.ctx().set_cursor_icon(resize_cursor);
+    }
+
+    if interactive {
+        if resp.double_clicked() {
+            out.actions.push(Action::SetSplitRatio { split_id, ratio: 0.5 });
+        } else if resp.dragged()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let raw_ratio = match axis {
+                WorkspaceSplitAxis::Horizontal => {
+                    if split_bounds.width() > 1.0 {
+                        (pos.x - split_bounds.min.x) / split_bounds.width()
+                    } else {
+                        0.5
+                    }
                 }
-            }
-            WorkspaceSplitAxis::Vertical => {
-                if split_bounds.height() > 1.0 {
-                    (pos.y - split_bounds.min.y) / split_bounds.height()
-                } else {
-                    0.5
+                WorkspaceSplitAxis::Vertical => {
+                    if split_bounds.height() > 1.0 {
+                        (pos.y - split_bounds.min.y) / split_bounds.height()
+                    } else {
+                        0.5
+                    }
                 }
-            }
-        };
-        ctx.out.actions.push(Action::SetSplitRatio {
-            split_id,
-            ratio: clamp_split_ratio(raw_ratio),
-        });
+            };
+            out.actions.push(Action::SetSplitRatio {
+                split_id,
+                ratio: clamp_split_ratio(raw_ratio),
+            });
+        }
     }
 
     let hov_t = theme::anim_bool(
         ui.ctx(),
         resp.id.with("hov"),
-        resp.hovered() || resp.dragged(),
+        active,
         theme::ChromeTiming::QUICK_FADE,
-        ctx.st.extra.reduce_motion,
+        st.extra.reduce_motion,
     );
-    let line_color = if hov_t > 0.05 {
-        p.accent.gamma_multiply(0.35 + 0.45 * hov_t)
+    let (stroke_w, line_color) = if hov_t > 0.05 {
+        (1.0 + hov_t, p.accent.gamma_multiply(0.35 + 0.50 * hov_t))
     } else {
-        p.hairline
+        (1.0, p.hairline)
     };
-    let stroke = Stroke::new(1.0, line_color);
+    let stroke = Stroke::new(stroke_w, line_color);
     match axis {
         WorkspaceSplitAxis::Horizontal => {
             ui.painter().vline(first_rect.max.x + 0.5, split_bounds.y_range(), stroke);
@@ -1377,8 +1701,9 @@ fn render_leaf(
     let content_rect = Rect::from_min_max(Pos2::new(pane_rect.min.x, content_top), pane_rect.max);
     ctx.content_rects.insert(pane_id, content_rect);
 
-    // Clicking inside an unfocused pane focuses it.
-    if !is_focused && ctx.total_leaves > 1 {
+    // Standalone single-pass focus handling (in two-pass mode `chrome.rs` handles focus
+    // after leaf layout with Primary/Secondary clicks and divider/pill guards).
+    if !ctx.defer_overlays && !is_focused && ctx.total_leaves > 1 {
         let focus_resp = ui.interact(
             content_rect,
             ui.make_persistent_id(("workspace-pane-focus", pane_id)),
@@ -1403,17 +1728,6 @@ fn render_leaf(
         focused: is_focused,
         linked: linked_peer.is_some(),
     });
-
-    // Floating Linked Grid <-> Viewer chain `GlassPill` ONLY on `PaneContentKind::Viewer` panes
-    // (NEVER on `PaneContentKind::Grid` panes where it would cover `GridHeaderBar` buttons!).
-    if kind == PaneContentKind::Viewer
-        && !ctx.st.focus_mode
-        && ctx.total_leaves > 1
-        && content_rect.width() >= 96.0
-        && content_rect.height() >= 64.0
-    {
-        paint_link_pane_pill(ui, content_rect, pane_id, linked_peer, ctx);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1786,7 +2100,10 @@ fn render_tab_pill(
     }
 
     let tooltip = formatted.map_or(tab.title.as_str(), |ft| ft.tooltip.as_str());
-    let resp = resp.on_hover_text(tooltip);
+    let resp = resp.on_hover_cursor(CursorIcon::Grab).on_hover_text(tooltip);
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    }
     resp.context_menu(|ui| {
         if ui.button("New Tab").clicked() {
             ctx.out.actions.push(Action::NewTabInPane(pane_id));
@@ -1834,45 +2151,41 @@ fn render_tab_pill(
     rect
 }
 
-fn paint_link_pane_pill(
-    ui: &mut Ui,
+#[allow(clippy::too_many_arguments)]
+fn viewer_controls_pill_rect(
+    leaves: &[LeafView<'_>],
+    shown_strips: &HashSet<u64>,
+    bounds: Rect,
     content_rect: Rect,
     pane_id: u64,
     linked_peer: Option<u64>,
-    ctx: &mut RenderCtx<'_, '_>,
-) {
-    if ctx.st.settings_open
-        || ctx.st.shortcuts_open
-        || ctx.st.about_open
-        || ctx.st.export_sheet.open
-        || ctx.st.paste_sheet.open
-        || ctx.st.multi_export_sheet.open
-    {
-        return;
+    st: &WindowUi,
+    f: &Frame<'_>,
+) -> Option<(Rect, bool)> {
+    if st.has_open_modal() || st.focus_mode || leaves.len() <= 1 {
+        return None;
     }
 
-    let linked = linked_peer.is_some();
-    let linked_to_grid = !ctx.st.focus_mode
-        && linked_peer.is_some_and(|peer_id| {
-            collect_leaves(&ctx.tree.root)
-                .iter()
-                .find(|l| l.pane_id == peer_id)
-                .is_some_and(|l| {
-                    l.tabs
-                        .iter()
-                        .find(|t| t.id == l.active_tab_id)
-                        .or_else(|| l.tabs.first())
-                        .is_some_and(|t| t.kind == PaneContentKind::Grid)
-                })
-        });
+    let linked_to_grid = linked_peer.is_some_and(|peer_id| {
+        leaves
+            .iter()
+            .find(|l| l.pane_id == peer_id)
+            .is_some_and(|l| {
+                l.tabs
+                    .iter()
+                    .find(|t| t.id == l.active_tab_id)
+                    .or_else(|| l.tabs.first())
+                    .is_some_and(|t| t.kind == PaneContentKind::Grid)
+            })
+    });
     let left_fs_docked = !linked_to_grid
-        && !ctx.f.items.is_empty()
-        && ctx.st.filmstrip_pinned
-        && !ctx.st.focus_mode
-        && ctx.st.filmstrip_edge == crate::state::FilmstripEdge::Left;
+        && !f.items.is_empty()
+        && st.filmstrip_pinned
+        && !st.focus_mode
+        && st.filmstrip_edge == crate::state::FilmstripEdge::Left;
     let left_fs_inset = if left_fs_docked {
         let left_max = (content_rect.width() - 120.0).clamp(70.0, 336.0);
-        ctx.st.filmstrip_left_width.clamp(70.0, left_max).round()
+        st.filmstrip_left_width.clamp(70.0, left_max).round()
     } else {
         0.0
     };
@@ -1881,67 +2194,164 @@ fn paint_link_pane_pill(
         content_rect.max,
     );
     if photo_rect.width() < 96.0 || photo_rect.height() < 64.0 {
-        return;
+        return None;
     }
 
-    let window_rect = ui.ctx().content_rect();
-    let sidebar_t = ui.ctx().animate_bool_with_time(
-        egui::Id::unique("sidebar-panel-slide"),
-        !ctx.st.focus_mode && ctx.st.sidebar,
-        0.20,
-    );
-    let lead_limit = window_rect.min.x + ctx.f.leading_inset.max(10.0) + 74.0;
-    let touches_top_left = photo_rect.min.y <= window_rect.min.y + 2.0
-        && !ctx.st.focus_mode
-        && !left_fs_docked
-        && ((sidebar_t < 0.98 && photo_rect.min.x < lead_limit)
-            || (photo_rect.min.x <= window_rect.min.x + 2.0 && !ctx.st.sidebar));
-    let pill_x = if touches_top_left {
-        lead_limit.max(photo_rect.min.x + 10.0)
-    } else {
-        photo_rect.min.x + 10.0
-    };
+    let needs_grip = !shown_strips.contains(&pane_id);
+    let pill_w = if needs_grip { 54.0 } else { 28.0 };
+    let pill_h = 24.0;
+
+    let mut right_edge = photo_rect.max.x - 10.0;
+    let touches_top_right_inspector_closed = !st.inspector
+        && !st.inspector_peeked
+        && (photo_rect.max.x - bounds.max.x).abs() < 2.0
+        && (photo_rect.min.y - bounds.min.y).abs() < 2.0;
+    if touches_top_right_inspector_closed {
+        right_edge -= 38.0;
+    }
+    let pill_x = (right_edge - pill_w).max(photo_rect.min.x + 6.0);
     let pill_y = photo_rect.min.y + 6.0;
-    let pill_size = Vec2::new(28.0, 24.0);
+    Some((Rect::from_min_size(Pos2::new(pill_x, pill_y), Vec2::new(pill_w, pill_h)), needs_grip))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_link_pane_pill(
+    ui: &mut Ui,
+    tree: &WorkspaceTreeUi,
+    leaves: &[LeafView<'_>],
+    shown_strips: &HashSet<u64>,
+    bounds: Rect,
+    content_rect: Rect,
+    pane_id: u64,
+    linked_peer: Option<u64>,
+    st: &WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+) {
+    let Some((target_rect, needs_grip)) =
+        viewer_controls_pill_rect(leaves, shown_strips, bounds, content_rect, pane_id, linked_peer, st, f)
+    else {
+        return;
+    };
+
+    let linked = linked_peer.is_some();
+    let is_light = theme::surround_is_light(f.surround_bg);
+    let scheme = SurroundScheme { is_light };
+    let tip = if linked { "Unlink Pane (Grid ↔ Viewer)" } else { "Link Pane (Grid ↔ Viewer)" };
 
     egui::Area::new(egui::Id::unique(("workspace-link-pane-area", pane_id)))
         .order(Order::Foreground)
-        .fixed_pos(Pos2::new(pill_x, pill_y))
+        .fixed_pos(target_rect.min)
         .interactable(true)
         .show(ui.ctx(), |ui| {
-            let (pill_rect, resp) = ui.allocate_exact_size(pill_size, Sense::click());
-            let hovered = resp.hovered();
-            let pressed = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
-            let hov_t = theme::anim_bool(
-                ui.ctx(),
-                resp.id.with("hov"),
-                hovered,
-                theme::ChromeTiming::QUICK_FADE,
-                ctx.st.extra.reduce_motion,
-            );
-            let is_light = theme::surround_is_light(ctx.f.surround_bg);
-            crate::widgets::paint_glass_pill_shell(
-                ui.painter(),
-                ctx.out,
-                pill_rect,
-                ui.ctx().pixels_per_point(),
-                is_light,
-                pressed,
-                hov_t,
-                1.0,
-            );
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let (pill_rect, _) = ui.allocate_exact_size(target_rect.size(), Sense::hover());
 
-            let scheme = SurroundScheme { is_light };
-            let icon_color = if linked { ctx.f.palette.accent } else { scheme.ink_primary() };
-            icons::paint(
-                ui.painter(),
-                Rect::from_center_size(pill_rect.center(), Vec2::splat(13.0)),
-                Icon::Link,
-                icon_color,
-            );
-            let tip = if linked { "Unlink Pane (Grid ↔ Viewer)" } else { "Link Pane (Grid ↔ Viewer)" };
-            if resp.on_hover_text(tip).clicked() {
-                ctx.out.actions.push(Action::ToggleLinkPanes(pane_id));
+            if needs_grip {
+                let grip_rect = Rect::from_min_size(pill_rect.min, Vec2::new(26.0, pill_rect.height()));
+                let link_rect = Rect::from_min_size(
+                    Pos2::new(pill_rect.min.x + 26.0, pill_rect.min.y),
+                    Vec2::new(28.0, pill_rect.height()),
+                );
+                let grip_resp = ui
+                    .interact(grip_rect, egui::Id::unique(("workspace-viewer-grip", pane_id)), Sense::click_and_drag())
+                    .on_hover_cursor(CursorIcon::Grab)
+                    .on_hover_text(f.tr.t("pane-drag-handle-tooltip"));
+                if grip_resp.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                }
+                let link_resp = ui
+                    .interact(link_rect, egui::Id::unique(("workspace-viewer-link", pane_id)), Sense::click())
+                    .on_hover_text(tip);
+
+                let hovered = grip_resp.hovered() || grip_resp.dragged() || link_resp.hovered();
+                let hov_t = theme::anim_bool(
+                    ui.ctx(),
+                    egui::Id::unique(("workspace-viewer-pill-hov", pane_id)),
+                    hovered,
+                    theme::ChromeTiming::QUICK_FADE,
+                    st.extra.reduce_motion,
+                );
+                // Multi-button capsule: interactive_press MUST be 0.0.
+                crate::widgets::paint_glass_pill_shell(
+                    ui.painter(),
+                    out,
+                    pill_rect,
+                    ui.ctx().pixels_per_point(),
+                    is_light,
+                    0.0,
+                    hov_t,
+                    1.0,
+                );
+
+                let grip_color = if grip_resp.hovered() || grip_resp.dragged() {
+                    scheme.ink_primary()
+                } else {
+                    scheme.ink_secondary()
+                };
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(grip_rect.center(), Vec2::splat(12.0)),
+                    Icon::Grip,
+                    grip_color,
+                );
+
+                ui.painter().vline(
+                    pill_rect.min.x + 26.0,
+                    (pill_rect.min.y + 5.0)..=(pill_rect.max.y - 5.0),
+                    Stroke::new(1.0, scheme.rim_color(0.0, 1.0)),
+                );
+
+                let link_color = if linked { f.palette.accent } else { scheme.ink_primary() };
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(link_rect.center(), Vec2::splat(13.0)),
+                    Icon::Link,
+                    link_color,
+                );
+
+                if grip_resp.drag_started()
+                    && let Some((tab_id, tab_index, pane_tab_count, title)) = active_tab_info_for_pane(tree, pane_id)
+                {
+                    begin_pane_drag(ui.ctx(), pane_id, tab_id, pane_tab_count, tab_index, title);
+                }
+                if link_resp.clicked() {
+                    out.actions.push(Action::ToggleLinkPanes(pane_id));
+                }
+            } else {
+                let resp = ui
+                    .interact(pill_rect, egui::Id::unique(("workspace-viewer-link", pane_id)), Sense::click())
+                    .on_hover_text(tip);
+                let hovered = resp.hovered();
+                let pressed = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+                let hov_t = theme::anim_bool(
+                    ui.ctx(),
+                    resp.id.with("hov"),
+                    hovered,
+                    theme::ChromeTiming::QUICK_FADE,
+                    st.extra.reduce_motion,
+                );
+                crate::widgets::paint_glass_pill_shell(
+                    ui.painter(),
+                    out,
+                    pill_rect,
+                    ui.ctx().pixels_per_point(),
+                    is_light,
+                    pressed,
+                    hov_t,
+                    1.0,
+                );
+
+                let icon_color = if linked { f.palette.accent } else { scheme.ink_primary() };
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(pill_rect.center(), Vec2::splat(13.0)),
+                    Icon::Link,
+                    icon_color,
+                );
+                if resp.clicked() {
+                    out.actions.push(Action::ToggleLinkPanes(pane_id));
+                }
             }
         });
 }
