@@ -533,7 +533,15 @@ pub fn header_bar_with_insets(
                     let search_w = (inner.width() * 0.24).clamp(112.0, 176.0);
                     let req = st.search_focus_requested;
                     let (_, search_rect) =
-                        header_search_field(ui, p, &mut next_filter.search, &f.tr.t("toolbar-search"), search_w, req);
+                        header_search_field(
+                            ui,
+                            p,
+                            &mut next_filter.search,
+                            &f.tr.t("toolbar-search"),
+                            search_w,
+                            req,
+                            &mut st.focus_area,
+                        );
                     interactive_rects.push(search_rect);
                     if req {
                         st.search_focus_requested = false;
@@ -557,6 +565,7 @@ pub fn header_bar_with_insets(
                                 &f.tr.t("toolbar-search"),
                                 180.0,
                                 req,
+                                &mut st.focus_area,
                             );
                             if req {
                                 st.search_focus_requested = false;
@@ -2731,13 +2740,14 @@ fn mini_tile_slider(
     changed
 }
 
-fn header_search_field(
+pub(crate) fn header_search_field(
     ui: &mut Ui,
     p: &Palette,
     text: &mut String,
     hint: &str,
     width: f32,
     request_focus: bool,
+    focus_area: &mut KeyboardFocusArea,
 ) -> (bool, Rect) {
     let h = 23.0;
     let (rect, bg_resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click_and_drag());
@@ -2787,9 +2797,27 @@ fn header_search_field(
     icons::paint(ui.painter(), icon_rect, Icon::Search, if focused { p.accent } else { p.tertiary });
 
     let mut dismissed = false;
-    if (focused || edit_resp.lost_focus()) && ui.input(|i| i.key_pressed(Key::Escape)) {
-        text.clear();
+    // macOS search-field behaviour: Escape clears first, a second Escape (or
+    // Return / ↓) hands keyboard focus back to the grid so arrows, 1–5 and
+    // Space work again.
+    let (esc, down, enter) = ui.input(|i| {
+        (i.key_pressed(Key::Escape), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter))
+    });
+    if (focused || edit_resp.lost_focus()) && esc {
+        if text.is_empty() {
+            edit_resp.surrender_focus();
+            *focus_area = KeyboardFocusArea::Grid;
+        } else {
+            text.clear();
+            // egui drops focus on Escape; the first Escape only clears.
+            edit_resp.request_focus();
+        }
         dismissed = true;
+    } else if (focused || edit_resp.lost_focus()) && (down || enter) {
+        edit_resp.surrender_focus();
+        *focus_area = KeyboardFocusArea::Grid;
+    } else if edit_resp.clicked() || edit_resp.gained_focus() {
+        *focus_area = KeyboardFocusArea::Grid;
     }
 
     if !text.is_empty() {

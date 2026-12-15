@@ -414,7 +414,9 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
         .into();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 4.0);
-        style.spacing.menu_margin = egui::Margin::same(6);
+        // macOS menu metrics: 22 pt rows (via `interact_size.y`), ~5 pt padding
+        // inside a 10 pt-radius hairline-bordered panel with a soft shadow.
+        style.spacing.menu_margin = egui::Margin::same(5);
         style.spacing.window_margin = egui::Margin::same(12);
         style.spacing.interact_size.y = 22.0;
         style.spacing.slider_width = 110.0;
@@ -431,7 +433,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
         v.window_fill = p.surface_elevated;
         v.window_stroke = Stroke::new(1.0, p.pill_stroke);
         v.window_corner_radius = CornerRadius::same(12);
-        v.menu_corner_radius = CornerRadius::same(9);
+        v.menu_corner_radius = CornerRadius::same(10);
         v.window_shadow = Shadow {
             offset: [0, 8],
             blur: 24,
@@ -439,10 +441,10 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
             color: Color32::from_black_alpha(if p.dark { 135 } else { 48 }),
         };
         v.popup_shadow = Shadow {
-            offset: [0, 5],
-            blur: 16,
+            offset: [0, 6],
+            blur: 20,
             spread: 0,
-            color: Color32::from_black_alpha(if p.dark { 120 } else { 38 }),
+            color: Color32::from_black_alpha(if p.dark { 130 } else { 44 }),
         };
         v.extreme_bg_color = if p.dark { Color32::from_rgb(0x18, 0x18, 0x1a) } else { Color32::WHITE };
         v.selection.bg_fill = p.accent.gamma_multiply(if p.dark { 0.55 } else { 0.32 });

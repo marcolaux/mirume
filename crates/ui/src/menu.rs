@@ -24,6 +24,8 @@ pub struct MenuBar {
     pub args: HashMap<MenuId, Vec<String>>,
     items_by_cmd: HashMap<CommandId, Vec<muda::MenuItem>>,
     submenus_by_cmd: HashMap<CommandId, Submenu>,
+    /// True while a modal sheet has greyed out the bar (see [`MenuBar::block_for_modal`]).
+    modal_blocked: std::cell::Cell<bool>,
     /// Kept so Window (0), Help (1), and nested Image submenus stay registered with AppKit.
     _submenus: Vec<Submenu>,
 }
@@ -466,6 +468,7 @@ pub fn build(tr: &Tr) -> Result<MenuBar, muda::Error> {
         args,
         items_by_cmd,
         submenus_by_cmd,
+        modal_blocked: std::cell::Cell::new(false),
         _submenus: vec![window, help, rate_submenu, label_submenu],
     })
 }
@@ -489,6 +492,43 @@ impl MenuBar {
     /// exact target argument instead of an empty slice.
     pub fn resolve(&self, menu_id: &MenuId) -> Option<(CommandId, Vec<String>)> {
         resolve_from_maps(&self.ids, &self.args, menu_id)
+    }
+
+    /// Call at the *start* of a menu-state sync: when a modal sheet just closed,
+    /// re-enables every command so the per-command pass that follows starts clean.
+    pub fn release_modal(&self, modal: bool) {
+        if !modal && self.modal_blocked.replace(false) {
+            for items in self.items_by_cmd.values() {
+                for item in items {
+                    item.set_enabled(true);
+                }
+            }
+            for submenu in self.submenus_by_cmd.values() {
+                submenu.set_enabled(true);
+            }
+        }
+    }
+
+    /// Call at the *end* of a menu-state sync: while a modal sheet is open,
+    /// disables every command `allowed` does not list (close/cancel, quit,
+    /// text editing stay live).
+    pub fn block_for_modal(&self, modal: bool, allowed: impl Fn(CommandId) -> bool) {
+        if !modal {
+            return;
+        }
+        self.modal_blocked.set(true);
+        for (cmd, items) in &self.items_by_cmd {
+            if !allowed(*cmd) {
+                for item in items {
+                    item.set_enabled(false);
+                }
+            }
+        }
+        for (cmd, submenu) in &self.submenus_by_cmd {
+            if !allowed(*cmd) {
+                submenu.set_enabled(false);
+            }
+        }
     }
 
     /// Dynamically enables or disables all menu items (and nested submenus)
