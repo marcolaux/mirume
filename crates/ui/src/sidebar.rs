@@ -203,12 +203,167 @@ fn emit_scope_activation(ui: &Ui, scope: SidebarScope, out: &mut Output) {
     }
 }
 
+// ── Keyboard navigation (Finder-style source list) ────────────────────────────
+
+/// What a row's disclosure triangle toggles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NavExpand {
+    Folder((i64, String)),
+    Group(i64),
+}
+
+/// One visible sidebar row, recorded while drawing so Up/Down/Left/Right can
+/// walk the list exactly as it is on screen.
+#[derive(Clone, Debug)]
+struct NavEntry {
+    /// `None` for rows that cannot be selected (album groups).
+    scope: Option<SidebarScope>,
+    depth: u8,
+    expand: Option<NavExpand>,
+    expanded: bool,
+    rect: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavKey {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavMove {
+    None,
+    Select(usize),
+    SetExpanded(usize, bool),
+}
+
+thread_local! {
+    static NAV_ROWS: std::cell::RefCell<Vec<NavEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn nav_push(scope: Option<SidebarScope>, indent: f32, expand: Option<NavExpand>, expanded: bool, rect: Rect) {
+    let depth = (indent / FOLDER_INDENT_STEP).round().clamp(0.0, 32.0) as u8;
+    NAV_ROWS.with(|n| n.borrow_mut().push(NavEntry { scope, depth, expand, expanded, rect }));
+}
+
+fn nav_parent(entries: &[NavEntry], idx: usize) -> Option<usize> {
+    let d = entries[idx].depth;
+    if d == 0 {
+        return None;
+    }
+    (0..idx).rev().find(|&i| entries[i].depth < d)
+}
+
+/// Pure key → move rule. `current` is the selected row.
+fn nav_move(entries: &[NavEntry], current: Option<usize>, key: NavKey) -> NavMove {
+    let selectable = |i: usize| entries[i].scope.is_some();
+    match key {
+        NavKey::Down | NavKey::Up => {
+            let found = match (key, current) {
+                (NavKey::Down, Some(c)) => (c + 1..entries.len()).find(|&i| selectable(i)),
+                (NavKey::Down, None) => (0..entries.len()).find(|&i| selectable(i)),
+                (_, Some(c)) => (0..c).rev().find(|&i| selectable(i)),
+                (_, None) => (0..entries.len()).rev().find(|&i| selectable(i)),
+            };
+            found.map_or(NavMove::None, NavMove::Select)
+        }
+        NavKey::Right => {
+            let Some(c) = current else { return NavMove::None };
+            let e = &entries[c];
+            if e.expand.is_some() && !e.expanded {
+                NavMove::SetExpanded(c, true)
+            } else if e.expand.is_some() && e.expanded {
+                // Already open: step into the first child.
+                match entries.get(c + 1) {
+                    Some(n) if n.depth > e.depth && selectable(c + 1) => NavMove::Select(c + 1),
+                    _ => NavMove::None,
+                }
+            } else {
+                NavMove::None
+            }
+        }
+        NavKey::Left => {
+            let Some(c) = current else { return NavMove::None };
+            let e = &entries[c];
+            if e.expand.is_some() && e.expanded {
+                NavMove::SetExpanded(c, false)
+            } else {
+                match nav_parent(entries, c) {
+                    Some(par) if selectable(par) => NavMove::Select(par),
+                    _ => NavMove::None,
+                }
+            }
+        }
+    }
+}
+
+/// Handles arrow keys for the sidebar when it holds keyboard focus. Called at
+/// the end of the scroll content, after every row has registered itself.
+fn handle_sidebar_keys(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let entries: Vec<NavEntry> = NAV_ROWS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    if st.focus_area != KeyboardFocusArea::Sidebar
+        || st.has_open_modal()
+        || Popup::is_any_open(ui.ctx())
+        || ui.ctx().egui_wants_keyboard_input()
+        || entries.is_empty()
+    {
+        return;
+    }
+    let mut pressed = None;
+    ui.ctx().input_mut(|i| {
+        if !i.modifiers.is_none() {
+            return;
+        }
+        for (k, nk) in [
+            (egui::Key::ArrowUp, NavKey::Up),
+            (egui::Key::ArrowDown, NavKey::Down),
+            (egui::Key::ArrowLeft, NavKey::Left),
+            (egui::Key::ArrowRight, NavKey::Right),
+        ] {
+            if i.consume_key(egui::Modifiers::NONE, k) {
+                pressed = Some(nk);
+            }
+        }
+    });
+    let Some(key) = pressed else { return };
+    let current = entries.iter().position(|e| e.scope.as_ref() == Some(f.scope));
+    match nav_move(&entries, current, key) {
+        NavMove::None => {}
+        NavMove::Select(i) => {
+            if let Some(scope) = entries[i].scope.clone() {
+                ui.scroll_to_rect(entries[i].rect, None);
+                out.actions.push(Action::SetScope(scope));
+            }
+        }
+        NavMove::SetExpanded(i, open) => match &entries[i].expand {
+            Some(NavExpand::Folder(k)) => {
+                if open {
+                    st.expanded_folders.insert(k.clone());
+                } else {
+                    st.expanded_folders.remove(k);
+                }
+            }
+            Some(NavExpand::Group(k)) => {
+                if open {
+                    st.expanded_album_groups.insert(*k);
+                } else {
+                    st.expanded_album_groups.remove(k);
+                }
+            }
+            None => {}
+        },
+    }
+}
+
 fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, panel_rect: Rect) {
     let p = f.palette;
     // Delicate 1 px right hairline matching macOS split view divider.
     ui.painter()
         .vline(panel_rect.max.x - 0.5, panel_rect.y_range(), Stroke::new(1.0, p.hairline.gamma_multiply(0.85)));
 
+    NAV_ROWS.with(|n| n.borrow_mut().clear());
     // ── Top 34 pt macOS header band aligned with traffic lights (centerY = 17 pt) ──
     sidebar_top_header_band(ui, p, f, out);
 
@@ -242,6 +397,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                         0.0,
                         None,
                     );
+                    nav_push(Some(SidebarScope::AllMedia), 0.0, None, false, all_row.response.rect);
                     if all_row.clicked {
                         emit_scope_activation(ui, SidebarScope::AllMedia, out);
                     }
@@ -262,7 +418,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                             .cloned()
                             .collect();
                         if !cards.is_empty() {
-                            ui.add_space(10.0);
+                            ui.add_space(12.0);
                             section_header(ui, p, "Import");
                             ui.add_space(2.0);
                             for card in &cards {
@@ -272,7 +428,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                     }
 
                     // ── Sources ────────────────────────────────────────────────
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     section_header(ui, p, &f.tr.t("sidebar-sources"));
                     ui.add_space(2.0);
 
@@ -324,6 +480,13 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                                 })
                                 .inner;
                             let row_rect = row.response.rect;
+                            nav_push(
+                                Some(scope.clone()),
+                                0.0,
+                                has_children.then(|| NavExpand::Folder(key.clone())),
+                                is_expanded,
+                                row_rect,
+                            );
                             if ui.is_rect_visible(row_rect) {
                                 if is_offline {
                                     let badge_galley = ui.painter().layout_no_wrap(
@@ -411,7 +574,12 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                                 }
                             });
 
-                            if has_children && is_expanded {
+                            let body_t = widgets::collapse_t(
+                                ui.ctx(),
+                                folder_body_id(ui, root.key, ""),
+                                has_children && is_expanded,
+                            );
+                            widgets::animated_body(ui, folder_body_id(ui, root.key, ""), body_t, |ui| {
                                 for child in &root.folders {
                                     render_folder_node(
                                         ui,
@@ -424,7 +592,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                                         root_matches,
                                     );
                                 }
-                            }
+                            });
                         }
                     }
 
@@ -507,7 +675,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                             .any(|(m, _)| query.is_empty() || matches_query(m, &query));
 
                         if any_camera || show_unknown {
-                            ui.add_space(10.0);
+                            ui.add_space(12.0);
                             section_header(ui, p, &f.tr.t("sidebar-cameras"));
                             ui.add_space(2.0);
 
@@ -527,6 +695,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                                     0.0,
                                     None,
                                 );
+                                nav_push(Some(scope.clone()), 0.0, None, false, row.response.rect);
                                 if row.clicked {
                                     emit_scope_activation(ui, scope.clone(), out);
                                 }
@@ -549,6 +718,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                                     0.0,
                                     None,
                                 );
+                                nav_push(Some(SidebarScope::UnknownCamera), 0.0, None, false, row.response.rect);
                                 if row.clicked {
                                     emit_scope_activation(ui, SidebarScope::UnknownCamera, out);
                                 }
@@ -573,6 +743,8 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                     let (blank_rect, _blank_resp) =
                         ui.allocate_exact_size(Vec2::new(remaining_w, remaining_h), Sense::click());
                     let _ = blank_rect;
+
+                    handle_sidebar_keys(ui, st, f, out);
                 });
         });
 }
@@ -1232,8 +1404,15 @@ fn render_folder_node(
         has_children.then_some(is_expanded),
     );
     paint_team_claim_pill(ui, p, row.response.rect, f, st, &scope);
+    nav_push(
+        Some(scope.clone()),
+        indent,
+        has_children.then(|| NavExpand::Folder(key.clone())),
+        is_expanded,
+        row.response.rect,
+    );
     if row.toggle_expanded {
-        toggle_expanded(&mut st.expanded_folders, key);
+        toggle_expanded(&mut st.expanded_folders, key.clone());
     }
     if row.clicked {
         emit_scope_activation(ui, scope.clone(), out);
@@ -1247,7 +1426,9 @@ fn render_folder_node(
         team_review_menu_items(ui, f, st, &scope, out);
     });
 
-    if has_children && is_expanded {
+    let body_id = folder_body_id(ui, key.0, &key.1);
+    let body_t = widgets::collapse_t(ui.ctx(), body_id, has_children && is_expanded);
+    widgets::animated_body(ui, body_id, body_t, |ui| {
         for child in &node.children {
             render_folder_node(
                 ui,
@@ -1260,7 +1441,12 @@ fn render_folder_node(
                 ancestor_matched || self_matches,
             );
         }
-    }
+    });
+}
+
+/// Stable animation id for the children of the folder `(root_key, rel_prefix)`.
+fn folder_body_id(ui: &Ui, root_key: i64, rel_prefix: &str) -> egui::Id {
+    ui.make_persistent_id(("sidebar-folder-body", root_key, rel_prefix.to_owned()))
 }
 
 fn render_smart_album_row(
@@ -1283,6 +1469,7 @@ fn render_smart_album_row(
         indent,
         None,
     );
+    nav_push(Some(scope.clone()), indent, None, false, row.response.rect);
     if row.response.double_clicked() {
         out.actions.push(Action::OpenSmartAlbumEditor(Some(smart.key)));
     } else if row.clicked {
@@ -1376,6 +1563,7 @@ fn render_album_group(
             indent,
             Some(is_open),
         );
+        nav_push(None, indent, Some(NavExpand::Group(group.key)), is_open, row.response.rect);
         if (row.toggle_expanded || row.clicked) && !st.expanded_album_groups.remove(&group.key) {
             st.expanded_album_groups.insert(group.key);
         }
@@ -1409,7 +1597,9 @@ fn render_album_group(
         });
     }
 
-    if has_children && is_open {
+    let body_id = ui.make_persistent_id(("sidebar-group-body", group.key));
+    let body_t = widgets::collapse_t(ui.ctx(), body_id, has_children && is_open);
+    widgets::animated_body(ui, body_id, body_t, |ui| {
         let next_indent = indent + FOLDER_INDENT_STEP;
         let matched = ancestor_matched || self_matches;
         for smart in child_smarts {
@@ -1425,7 +1615,7 @@ fn render_album_group(
                 render_album_row(ui, st, f, out, album, next_indent);
             }
         }
-    }
+    });
 }
 
 fn album_group_matches(f: &Frame<'_>, group: &AlbumGroupEntry, query_lower: &str) -> bool {
@@ -1473,6 +1663,7 @@ fn render_album_row(
         Sense::click_and_drag(),
     );
     let row_rect = row.response.rect;
+    nav_push(Some(scope.clone()), indent, None, false, row_rect);
     paint_team_claim_pill(ui, f.palette, row_rect, f, st, &scope);
 
     // Accept internal Grid (`st.grid_drag_keys`) or Filmstrip (`st.filmstrip_drag_keys`)
@@ -2464,5 +2655,44 @@ mod tests {
             "clicking a local album row must emit SetScope(Album(42)), got {:?}",
             out.actions
         );
+    }
+
+    fn nav_entry(scope: Option<SidebarScope>, depth: u8, expand: Option<NavExpand>, expanded: bool) -> NavEntry {
+        NavEntry { scope, depth, expand, expanded, rect: Rect::NOTHING }
+    }
+
+    #[test]
+    fn sidebar_arrow_navigation_follows_finder_source_list_rules() {
+        // 0 All Media · 1 Root (open) · 2 Folder (closed, has children) · 3 Group (no scope) · 4 Album in group
+        let root_key = (1, String::new());
+        let entries = vec![
+            nav_entry(Some(SidebarScope::AllMedia), 0, None, false),
+            nav_entry(Some(SidebarScope::Root(1)), 0, Some(NavExpand::Folder(root_key)), true),
+            nav_entry(
+                Some(SidebarScope::Folder { root_key: 1, rel_prefix: "a".into() }),
+                1,
+                Some(NavExpand::Folder((1, "a".into()))),
+                false,
+            ),
+            nav_entry(None, 0, Some(NavExpand::Group(9)), true),
+            nav_entry(Some(SidebarScope::Album(5)), 1, None, false),
+        ];
+        // Down/Up skip the non-selectable group and stop at the ends.
+        assert_eq!(nav_move(&entries, Some(0), NavKey::Down), NavMove::Select(1));
+        assert_eq!(nav_move(&entries, Some(2), NavKey::Down), NavMove::Select(4));
+        assert_eq!(nav_move(&entries, Some(4), NavKey::Up), NavMove::Select(2));
+        assert_eq!(nav_move(&entries, Some(0), NavKey::Up), NavMove::None);
+        assert_eq!(nav_move(&entries, Some(4), NavKey::Down), NavMove::None);
+        assert_eq!(nav_move(&entries, None, NavKey::Down), NavMove::Select(0));
+        assert_eq!(nav_move(&entries, None, NavKey::Up), NavMove::Select(4));
+        // Right expands a closed row, then steps into the first child of an open one.
+        assert_eq!(nav_move(&entries, Some(2), NavKey::Right), NavMove::SetExpanded(2, true));
+        assert_eq!(nav_move(&entries, Some(1), NavKey::Right), NavMove::Select(2));
+        assert_eq!(nav_move(&entries, Some(0), NavKey::Right), NavMove::None);
+        // Left collapses an open row, otherwise goes to the parent.
+        assert_eq!(nav_move(&entries, Some(1), NavKey::Left), NavMove::SetExpanded(1, false));
+        assert_eq!(nav_move(&entries, Some(2), NavKey::Left), NavMove::Select(1));
+        assert_eq!(nav_move(&entries, Some(4), NavKey::Left), NavMove::None, "parent group is not selectable");
+        assert_eq!(nav_move(&entries, Some(0), NavKey::Left), NavMove::None);
     }
 }

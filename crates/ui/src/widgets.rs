@@ -366,7 +366,7 @@ pub fn sidebar_row_with_sense(
         let mut x = rect.left() + 8.0 + indent;
 
         if let (Some(expanded), Some(cr)) = (disclosure, chevron_rect) {
-            let open_t = ui.ctx().animate_bool_with_time(resp.id.with("rot"), expanded, 0.15);
+            let open_t = collapse_t(ui.ctx(), resp.id.with("rot"), expanded);
             let chev_color = lerp_color(p.tertiary, p.secondary, sel_t.max(hov_t));
             paint_rotated_chevron(ui.painter(), cr.center(), open_t * FRAC_PI_2, 1.6, 2.8, chev_color);
             x = cr.right() + 2.0;
@@ -394,12 +394,9 @@ pub fn sidebar_row_with_sense(
         // Single-line truncated label
         let label_w = (right_limit - x).max(0.0);
         if label_w > 4.0 {
-            let text_color = lerp_color(p.text.gamma_multiply(0.90), p.text, sel_t.max(hov_t * 0.5));
-            let font = if selected {
-                FontId::new(12.5, semibold())
-            } else {
-                FontId::new(12.5, FontFamily::Proportional)
-            };
+            let text_color = lerp_color(p.text.gamma_multiply(0.88), p.text, sel_t.max(hov_t * 0.6));
+            // Same weight selected or not: a weight swap re-flows the text and makes it jump.
+            let font = FontId::new(12.5, FontFamily::Proportional);
             let mut job = LayoutJob::single_section(
                 label.to_owned(),
                 TextFormat { font_id: font, color: text_color, ..Default::default() },
@@ -443,6 +440,19 @@ pub enum SliderScale {
 /// Fixed numeric readout box width in points (`>= 56 pt`) so label & track rects
 /// never shift by even 1 px during drag or inline numeric editing.
 pub const SLIDER_READOUT_WIDTH: f32 = 58.0;
+/// Height of one compact single-row edit slider (label | track | readout).
+pub const SLIDER_ROW_H: f32 = 22.0;
+/// Gap between the label, track and readout columns of a slider row.
+const SLIDER_GAP: f32 = 6.0;
+
+/// `(label column width, readout column width)` for a slider row of `width`.
+/// The label column scales with the panel (76..=104 pt, Swift: 88 pt) so the
+/// track keeps at least ~60 pt even in a narrow inspector.
+pub fn slider_columns(width: f32) -> (f32, f32) {
+    let readout = SLIDER_READOUT_WIDTH;
+    let label = (width * 0.34).clamp(76.0, 104.0).min((width - readout - 2.0 * SLIDER_GAP - 40.0).max(40.0));
+    (label, readout)
+}
 
 /// Coalescing idle window for `⌥`-scroll wheel nudging so a wheel burst commits
 /// one single undo step.
@@ -709,13 +719,9 @@ pub fn edit_slider_v2(
     let nudge_state_id = base_id.with("scroll_nudge");
 
     let width = ui.available_width().max(110.0);
-    let header_h = 17.0;
-    let track_h = 16.0;
-    let total_h = header_h + track_h;
+    let total_h = SLIDER_ROW_H;
 
     let (full_rect, _) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::hover());
-    let header_rect = Rect::from_min_size(full_rect.min, Vec2::new(width, header_h));
-    let track_rect = Rect::from_min_size(Pos2::new(full_rect.left(), full_rect.top() + header_h), Vec2::new(width, track_h));
 
     let mut inline_edit: Option<InlineSliderEdit> = ui.ctx().data(|d| d.get_temp(edit_state_id));
     let is_modified = (*value - default_value).abs() > span * 1e-4;
@@ -724,15 +730,14 @@ pub fn edit_slider_v2(
     let readout_color = if is_modified { p.text.gamma_multiply(0.92) } else { p.secondary.gamma_multiply(0.84) };
     let readout_galley = ui.painter().layout_no_wrap(readout_text, readout_font, readout_color);
 
-    // Strictly fixed numeric readout box width (>= 56 pt) so label & track rects NEVER shift during drag!
-    let readout_w = SLIDER_READOUT_WIDTH.min((width * 0.45).max(SLIDER_READOUT_WIDTH));
-    let readout_rect = Rect::from_min_max(
-        Pos2::new((header_rect.right() - readout_w).max(header_rect.left() + 24.0), header_rect.top()),
-        header_rect.max,
-    );
-    let label_rect = Rect::from_min_max(
-        header_rect.min,
-        Pos2::new((readout_rect.left() - 4.0).max(header_rect.left()), header_rect.bottom()),
+    // Single compact row (Swift `EditSlider`): label | thin track | fixed readout.
+    // Readout box is strictly fixed width so label & track rects NEVER shift during drag.
+    let (label_w_cols, readout_w) = slider_columns(width);
+    let readout_rect = Rect::from_min_max(Pos2::new(full_rect.right() - readout_w, full_rect.top()), full_rect.max);
+    let label_rect = Rect::from_min_size(full_rect.min, Vec2::new(label_w_cols, total_h));
+    let track_rect = Rect::from_min_max(
+        Pos2::new(label_rect.right() + SLIDER_GAP, full_rect.top()),
+        Pos2::new((readout_rect.left() - SLIDER_GAP).max(label_rect.right() + SLIDER_GAP + 20.0), full_rect.bottom()),
     );
 
     let enabled = ui.is_enabled();
@@ -749,7 +754,7 @@ pub fn edit_slider_v2(
 
     let mut out = PrecisionSliderOut::default();
 
-    let track_pad = 6.2;
+    let track_pad = 6.0;
     let track_left = track_rect.left() + track_pad;
     let track_right = (track_rect.right() - track_pad).max(track_left + 1.0);
     let track_w = (track_right - track_left).max(1.0);
@@ -1036,22 +1041,23 @@ pub fn edit_slider_v2(
         let def_t = to_unit(default_value);
         let val_x = track_left + val_t * track_w;
         let def_x = track_left + def_t * track_w;
-        let groove = Rect::from_min_max(Pos2::new(track_left, cy - 1.5), Pos2::new(track_right, cy + 1.5));
+        let gh = if gradient == SliderGradient::None { 1.25 } else { 2.0 };
+        let groove = Rect::from_min_max(Pos2::new(track_left, cy - gh), Pos2::new(track_right, cy + gh));
 
         if gradient == SliderGradient::None {
             painter.rect_filled(groove, CornerRadius::same(2), p.slider_track);
 
             // Subtle default center tick mark
             painter.line_segment(
-                [Pos2::new(def_x, cy - 3.0), Pos2::new(def_x, cy + 3.0)],
+                [Pos2::new(def_x, cy - 2.5), Pos2::new(def_x, cy + 2.5)],
                 Stroke::new(1.0, p.tertiary.gamma_multiply(0.72)),
             );
 
             // Active accent bar from default_value to current value (bipolar centre-origin fill)
             if (val_x - def_x).abs() > 0.75 {
                 let fill_rect = Rect::from_min_max(
-                    Pos2::new(val_x.min(def_x), cy - 1.5),
-                    Pos2::new(val_x.max(def_x), cy + 1.5),
+                    Pos2::new(val_x.min(def_x), cy - 1.25),
+                    Pos2::new(val_x.max(def_x), cy + 1.25),
                 );
                 painter.rect_filled(fill_rect, CornerRadius::same(2), p.accent.gamma_multiply(0.92));
             }
@@ -1066,7 +1072,7 @@ pub fn edit_slider_v2(
         }
 
         // Smoothly animated circular thumb (5.0 -> 6.2 pt on hover/drag)
-        let r = 5.0 + 1.2 * hover_t;
+        let r = 4.5 + 1.0 * hover_t;
         let thumb_center = Pos2::new(val_x, cy);
         painter.circle_filled(
             Pos2::new(thumb_center.x, thumb_center.y + 0.8),
@@ -1299,6 +1305,47 @@ pub fn glass_card_frame<R>(
     inner
 }
 
+/// Duration of section open/close height animations (ease-out, clipped).
+pub const COLLAPSE_ANIM_S: f32 = 0.18;
+
+/// Open fraction (0..=1, eased out) of a collapsible region keyed by `id`.
+pub fn collapse_t(ctx: &egui::Context, id: egui::Id, open: bool) -> f32 {
+    ctx.animate_bool_with_time_and_easing(id, open, COLLAPSE_ANIM_S, egui::emath::easing::cubic_out)
+}
+
+/// Runs `add_body` while `open_t > 0`, clipping the body to `open_t ×` its
+/// natural height while animating (natural height is remembered per `id`, so
+/// the clip is exact from the second frame on). Returns `None` when closed.
+pub fn animated_body<R>(ui: &mut Ui, id: egui::Id, open_t: f32, add_body: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let h_id = id.with("natural_h");
+    if open_t <= 0.0 {
+        return None;
+    }
+    if open_t >= 1.0 {
+        let top = ui.cursor().min.y;
+        let res = ui.scope(add_body).inner;
+        let h = ui.cursor().min.y - top;
+        ui.ctx().data_mut(|d| d.insert_temp(h_id, h));
+        return Some(res);
+    }
+    let known: f32 = ui.ctx().data(|d| d.get_temp(h_id)).unwrap_or(160.0);
+    let width = ui.available_width();
+    let top = ui.cursor().min;
+    let clip = Rect::from_min_size(top, Vec2::new(width, (known * open_t).max(0.0)));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_size(top, Vec2::new(width, 10_000.0)))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.shrink_clip_rect(clip);
+    let res = add_body(&mut child);
+    let full_h = child.min_rect().height();
+    ui.ctx().data_mut(|d| d.insert_temp(h_id, full_h));
+    ui.allocate_space(Vec2::new(width, clip.height()));
+    ui.ctx().request_repaint();
+    Some(res)
+}
+
 /// Collapsible inspector section with hairline top divider, animated chevron,
 /// semibold title, optional right-side badge, and cleanly padded body.
 pub fn collapsible_section<R>(
@@ -1324,7 +1371,7 @@ pub fn collapsible_section<R>(
         ui.ctx().data_mut(|d| d.insert_persisted(section_id, is_open));
     }
 
-    let open_t = ui.ctx().animate_bool_with_time(section_id.with("rot"), is_open, 0.15);
+    let open_t = collapse_t(ui.ctx(), section_id.with("rot"), is_open);
     let hov_t = ui.ctx().animate_bool_with_time(section_id.with("hov"), resp.hovered(), 0.10);
 
     if ui.is_rect_visible(rect) {
@@ -1352,9 +1399,9 @@ pub fn collapsible_section<R>(
             title_pos,
             Align2::LEFT_CENTER,
             title,
-            FontId::new(12.0, semibold()),
-            p.text,
-        );
+            FontId::new(11.5, semibold()),
+            lerp_color(p.text.gamma_multiply(0.92), p.text, hov_t),
+            );
 
         // Optional right-side pill badge
         if let Some(badge_text) = badge
@@ -1381,20 +1428,14 @@ pub fn collapsible_section<R>(
         }
     }
 
-    if is_open {
-        let res = ui
-            .scope(|ui| {
-                ui.add_space(2.0);
-                let inner = egui::Frame::NONE
-                    .inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 8 })
-                    .show(ui, |ui| add_body(ui));
-                inner.inner
-            })
-            .inner;
-        Some(res)
-    } else {
-        None
-    }
+    let body_t = collapse_t(ui.ctx(), section_id.with("body"), is_open);
+    animated_body(ui, section_id, body_t, |ui| {
+        ui.add_space(2.0);
+        egui::Frame::NONE
+            .inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 8 })
+            .show(ui, |ui| add_body(ui))
+            .inner
+    })
 }
 
 /// Collapsible inspector section with an active-modification 5 pt accent dot
@@ -1444,7 +1485,7 @@ pub fn collapsible_section_reset(
         }
     }
 
-    let open_t = ui.ctx().animate_bool_with_time(section_id.with("rot"), is_open, 0.15);
+    let open_t = collapse_t(ui.ctx(), section_id.with("rot"), is_open);
     let hov_t = ui.ctx().animate_bool_with_time(section_id.with("hov"), toggle_resp.hovered(), 0.10);
     let reset_hov_t = ui
         .ctx()
@@ -1495,14 +1536,13 @@ pub fn collapsible_section_reset(
         }
     }
 
-    if is_open {
-        ui.scope(|ui| {
-            ui.add_space(2.0);
-            egui::Frame::NONE
-                .inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 8 })
-                .show(ui, |ui| add_body(ui));
-        });
-    }
+    let body_t = collapse_t(ui.ctx(), section_id.with("body"), is_open);
+    animated_body(ui, section_id, body_t, |ui| {
+        ui.add_space(2.0);
+        egui::Frame::NONE
+            .inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 8 })
+            .show(ui, |ui| add_body(ui));
+    });
 
     reset_clicked
 }
@@ -1997,5 +2037,52 @@ mod tests {
         assert_eq!(lerp_color(Color32::TRANSPARENT, hover, 1.0), hover);
         let mid = lerp_color(Color32::from_rgb(0, 100, 200), Color32::from_rgb(100, 200, 0), 0.5);
         assert_eq!(mid, Color32::from_rgb(50, 150, 100));
+    }
+}
+
+#[cfg(test)]
+mod slider_layout_tests {
+    use super::*;
+
+    #[test]
+    fn slider_row_is_compact_and_columns_leave_a_usable_track() {
+        const { assert!(SLIDER_ROW_H <= 24.0) }; // single-row slider must be ~22 pt
+        for width in [180.0_f32, 240.0, 292.0, 340.0, 480.0] {
+            let (label, readout) = slider_columns(width);
+            let track = width - label - readout - 2.0 * SLIDER_GAP;
+            assert!(track >= 40.0, "track {track} too short at width {width}");
+            assert!(readout >= 56.0);
+            assert!((40.0..=104.0).contains(&label));
+        }
+        // Normal inspector width (292 pt): ≥ 100 pt of track.
+        let (label, readout) = slider_columns(292.0);
+        assert!(292.0 - label - readout - 2.0 * SLIDER_GAP >= 100.0);
+    }
+
+    #[test]
+    fn animated_body_clips_to_open_fraction_and_skips_when_closed() {
+        let ctx = egui::Context::default();
+        let mut heights = Vec::new();
+        for t in [0.0_f32, 0.5, 1.0] {
+            let mut ran = false;
+            let mut h = 0.0;
+            // Several frames so the natural height is remembered by the clip.
+            for _ in 0..3 {
+                let mut full = ctx.run_ui(Default::default(), |ui| {
+                    let id = ui.make_persistent_id("body");
+                    let before = ui.cursor().min.y;
+                    ran |= animated_body(ui, id, t, |ui| {
+                        ui.allocate_space(Vec2::new(10.0, 100.0));
+                    })
+                    .is_some();
+                    h = ui.cursor().min.y - before;
+                });
+                full.textures_delta.clear();
+            }
+            heights.push((ran, h));
+        }
+        assert!(!heights[0].0);
+        assert!(heights[1].0 && heights[1].1 > 40.0 && heights[1].1 < 70.0, "{heights:?}");
+        assert!(heights[2].0 && heights[2].1 >= 100.0 && heights[2].1 < 108.0, "{heights:?}");
     }
 }
