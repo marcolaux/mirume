@@ -1387,6 +1387,8 @@ fn command_allowed_under_modal(id: CommandId) -> bool {
             | catalog::APP_SETTINGS
             | catalog::WINDOW_CLOSE
             | catalog::WINDOW_FULL_SCREEN
+            | catalog::VIEW_SHORTCUTS
+            | catalog::APP_ABOUT
             | catalog::EDIT_CUT
             | catalog::EDIT_COPY
             | catalog::EDIT_PASTE
@@ -2478,7 +2480,11 @@ impl Win {
         };
         let pos = self.ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
         let anchor = pos.map_or([vp[0] * 0.5, vp[1] * 0.5], |p| [(p.x - rect.min.x) * s, (p.y - rect.min.y) * s]);
-        self.viewer.animate_toggle_fit_or_actual(anchor, vp, img, Instant::now());
+        if self.ui.extra.reduce_motion {
+            self.viewer.toggle_fit_or_actual(anchor, vp, img);
+        } else {
+            self.viewer.animate_toggle_fit_or_actual(anchor, vp, img, Instant::now());
+        }
         self.dirty = true;
         self.window.request_redraw();
     }
