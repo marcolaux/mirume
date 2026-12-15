@@ -25,6 +25,7 @@ mod item;
 pub mod layout;
 mod loader;
 mod model;
+pub mod motion;
 pub mod nav;
 mod render;
 pub mod selection;
@@ -35,7 +36,7 @@ pub use edited_thumb::{
     render_edited_thumbnail_jpeg, render_edited_thumbnail_jpeg_with_context,
 };
 pub use item::{Item, MediaKind, Run, SortOrder, day_number, day_runs, find, locate};
-pub use layout::{Hit, Layout, LayoutOptions, Mode, Params, Placed, Rect, Section};
+pub use layout::{CAPTION_STRIP, Hit, Layout, LayoutOptions, Mode, Params, Placed, Rect, Section, caption_fade, caption_height};
 pub use loader::{Decoder, LoaderStats};
 pub use model::{Anchor, CopyGroupRole, GridModel, PlaceAnchor, View, ViewSlot};
 pub use nav::Nav;

@@ -331,6 +331,19 @@ pub fn show_grid_pane_with_insets(
     // 4. Interactive overlay & badges mapped identically onto `tiles_rect`
     grid_overlay_with_state(ui, tiles_rect, st, f, out);
 
+    // 5. Overlay scrollbar (the timeline scrubber is the scrollbar when shown).
+    if !show_timeline {
+        crate::grid_scrollbar::show(
+            ui,
+            tiles_rect,
+            p,
+            f.grid_scroll_fraction,
+            f.grid_visible_fraction,
+            reduce_motion,
+            out,
+        );
+    }
+
     tiles_rect
 }
 
@@ -769,6 +782,24 @@ fn render_sort_menu_rows(ui: &mut Ui, p: &Palette, f: &Frame<'_>, next_filter: &
         }
     }
 }
+
+/// Filename caption strip below a tile, points.
+pub const CAPTION_STRIP: f32 = 22.0;
+
+/// `0..=1` caption visibility at tile edge `tile`: a smoothstep from 72 pt to
+/// 100 pt so zooming never pops the caption. Mirrors `mirume_grid::caption_fade`
+/// (this crate does not depend on the grid engine; `crates/app/tests/caption_parity.rs`
+/// pins the two together).
+pub fn caption_fade(tile: f32) -> f32 {
+    let t = ((tile - 72.0) / (100.0 - 72.0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Eased tile hover transition, seconds.
+const TILE_HOVER_SECS: f32 = 0.12;
+
+/// Tile-size factor of one `⌘+` / `⌘−` press.
+const GRID_ZOOM_STEP: f32 = 1.2;
 
 fn render_tile_size_row(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Output, slider_w: f32) -> Rect {
     let btn_w = 18.0;
@@ -1727,10 +1758,15 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
     if resp.hovered() {
         let (scroll_y, zoom_delta, cmd_down) =
             ui.ctx().input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.modifiers.command));
+        let pointer = ui.ctx().input(|i| i.pointer.hover_pos()).map(to_local);
         if (zoom_delta - 1.0).abs() > 0.001 {
-            out.actions.push(Action::GridScroll { delta_y: (zoom_delta - 1.0) * 120.0, zoom: true });
+            out.actions.push(Action::GridZoom { factor: zoom_delta, pos: pointer });
         } else if scroll_y.abs() > 0.1 {
-            out.actions.push(Action::GridScroll { delta_y: scroll_y, zoom: cmd_down });
+            if cmd_down {
+                out.actions.push(Action::GridZoom { factor: 1.0 + scroll_y * 0.005, pos: pointer });
+            } else {
+                out.actions.push(Action::GridScroll { delta_y: scroll_y, zoom: false });
+            }
         }
     }
 
@@ -1752,6 +1788,17 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
             }
 
             let cmd_only = egui::Modifiers { command: true, ..Default::default() };
+            let cmd_shift = egui::Modifiers { command: true, shift: true, ..Default::default() };
+            // `⌘-` / `⌘+` step the tile size (eased in the app).
+            if input.consume_key(cmd_only, Key::Minus) {
+                out.actions.push(Action::GridZoom { factor: 1.0 / GRID_ZOOM_STEP, pos: None });
+            }
+            if input.consume_key(cmd_only, Key::Equals)
+                || input.consume_key(cmd_only, Key::Plus)
+                || input.consume_key(cmd_shift, Key::Equals)
+            {
+                out.actions.push(Action::GridZoom { factor: GRID_ZOOM_STEP, pos: None });
+            }
             for (k, idx) in [
                 (Key::Num1, 0usize),
                 (Key::Num2, 1),
@@ -1963,8 +2010,10 @@ fn paint_tile_overlay(
     thumb_aspect: Option<f32>,
     selected: bool,
 ) {
-    // 1. Filename caption cleanly BELOW the image
-    if cell.width() >= 84.0 {
+    // 1. Filename caption cleanly BELOW the image, faded in across a size range
+    //    (the image box shrinks by the same `caption_height`, so nothing pops).
+    let caption_fade = caption_fade(cell.width());
+    if caption_fade > 0.02 {
         let caption_strip = Rect::from_min_max(
             Pos2::new(cell.left() + 3.0, (cell.bottom() - 20.0).max(cell.top())),
             Pos2::new(cell.right() - 3.0, cell.bottom() - 2.0),
@@ -1980,6 +2029,7 @@ fn paint_tile_overlay(
                 let painter = ui.painter().with_clip_rect(clipped_cap);
                 let font = FontId::new(10.0, FontFamily::Proportional);
                 let color = if item.is_rejected { p.tertiary } else { p.secondary };
+                let color = color.gamma_multiply(caption_fade);
                 let truncated = middle_truncate_to_width(&painter, &filename, &font, caption_strip.width());
                 let galley = painter.layout_no_wrap(truncated, font, color);
                 let tx = caption_strip.center().x - galley.size().x * 0.5;
@@ -2004,8 +2054,11 @@ fn paint_tile_overlay(
 
     let tile_hov_id = ui.make_persistent_id(("grid-tile-hov", item.key));
     let tile_hovered = ui.rect_contains_pointer(clipped_img);
-    let tile_hov_t = theme::anim_bool(ui.ctx(), tile_hov_id, tile_hovered, 0.10, st.extra.reduce_motion);
+    let tile_hov_t = theme::anim_bool(ui.ctx(), tile_hov_id, tile_hovered, TILE_HOVER_SECS, st.extra.reduce_motion);
     if tile_hov_t > 0.01 {
+        // A soft lift: the photograph brightens a touch under the pointer.
+        let lift = if p.dark { Color32::from_white_alpha((tile_hov_t * 16.0).round() as u8) } else { Color32::from_black_alpha((tile_hov_t * 9.0).round() as u8) };
+        painter.rect_filled(img, CornerRadius::same(3), lift);
         let stroke_alpha = (tile_hov_t * if p.dark { 110.0 } else { 130.0 }).round().clamp(0.0, 255.0) as u8;
         let stroke_col = if p.dark {
             Color32::from_white_alpha(stroke_alpha)
@@ -2833,7 +2886,7 @@ fn fitted_image_rect(cell: Rect, item: &SessionItem, thumb_aspect: Option<f32>) 
         .filter(|a| a.is_finite() && *a > 0.05 && *a < 20.0)
         .unwrap_or_else(|| item_aspect(item));
     let tile_w = cell.width();
-    let caption_h = if tile_w >= 84.0 { 22.0 } else { 0.0 };
+    let caption_h = CAPTION_STRIP * caption_fade(tile_w);
     let img_h_box = (cell.height() - caption_h).max(16.0);
     let (w, h) = if tile_w / img_h_box <= aspect {
         (tile_w, tile_w / aspect)

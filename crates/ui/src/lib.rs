@@ -7,6 +7,7 @@
 pub mod chrome;
 pub mod design;
 pub mod dialogs;
+pub mod grid_scrollbar;
 pub mod grid_ui;
 pub mod i18n;
 pub mod icons;

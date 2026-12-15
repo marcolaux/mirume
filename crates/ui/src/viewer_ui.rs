@@ -3497,13 +3497,13 @@ fn handle_viewer_shortcuts(
                 out.actions.push(Action::ViewerSetFit);
             }
             if input.consume_key(cmd_only, Key::Minus) {
-                out.actions.push(Action::ViewerZoom { factor: 0.8, pos: center_local });
+                out.actions.push(Action::ViewerZoomStep { factor: 0.8, pos: center_local });
             }
             if input.consume_key(cmd_only, Key::Equals)
                 || input.consume_key(cmd_only, Key::Plus)
                 || input.consume_key(cmd_shift, Key::Equals)
             {
-                out.actions.push(Action::ViewerZoom { factor: 1.25, pos: center_local });
+                out.actions.push(Action::ViewerZoomStep { factor: 1.25, pos: center_local });
             }
         }
 
@@ -5890,8 +5890,8 @@ mod tests {
             out_sp.actions
         );
         assert!(
-            out_sp.actions.iter().any(|a| matches!(a, Action::ViewerZoom { factor, .. } if *factor < 1.0)),
-            "Cmd+- must emit zoom-out ViewerZoom action, got {:?}",
+            out_sp.actions.iter().any(|a| matches!(a, Action::ViewerZoomStep { factor, .. } if *factor < 1.0)),
+            "Cmd+- must emit zoom-out ViewerZoomStep action, got {:?}",
             out_sp.actions
         );
     }

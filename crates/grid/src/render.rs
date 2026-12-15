@@ -208,6 +208,7 @@ pub struct GridRenderer {
     /// Last rendered `w / h` aspect per `(item.id, show_original)` so tiles
     /// never jump vertically between `r.w / r.h` and fallback `item.aspect()`.
     last_aspect: HashMap<(i64, bool), f32>,
+    rings: RingFade,
 }
 
 impl GridRenderer {
@@ -304,6 +305,7 @@ impl GridRenderer {
             wants: Vec::new(),
             viewports: HashMap::new(),
             last_aspect: HashMap::new(),
+            rings: RingFade::default(),
         })
     }
 
@@ -363,7 +365,7 @@ impl GridRenderer {
     /// Whether another frame would show something new: thumbnails are still
     /// arriving for what is on screen.
     pub fn needs_frame(&self) -> bool {
-        self.pending || self.loader.settled_count() != self.settled_seen
+        self.pending || self.rings.active || self.loader.settled_count() != self.settled_seen
     }
 
     /// Switches the size class; rebuilds the cache only in comparison mode.
@@ -404,7 +406,7 @@ impl GridRenderer {
             self.items_seen = Some(view.items.clone());
         }
         let current = lock(&self.cache).class;
-        let class = class_for(layout.params.tile * view.scale, Some(current));
+        let class = class_for(layout.tile * view.scale, Some(current));
         if class != current {
             self.set_class(class);
         }
@@ -469,7 +471,10 @@ impl GridRenderer {
         // Instances.
         let instances_started = Instant::now();
         self.instances.clear();
+        self.rings.begin_frame();
         build_view_instances(
+            0,
+            &mut self.rings,
             view,
             viewport_px,
             &self.visible,
@@ -482,6 +487,7 @@ impl GridRenderer {
             &mut self.instances,
             &mut stats,
         );
+        self.rings.end_frame();
         stats.instances_ms = ms(instances_started);
 
         // The next wanted list.
@@ -547,7 +553,7 @@ impl GridRenderer {
         let mut class = 2u8;
         for (_, view, rect) in viewports {
             if !rect.is_empty() {
-                let c = class_for(view.layout.params.tile * view.scale, Some(current));
+                let c = class_for(view.layout.tile * view.scale, Some(current));
                 class = class.min(c);
             }
         }
@@ -658,6 +664,7 @@ impl GridRenderer {
 
         // Build and upload each pane's own uniform & instance buffers.
         let instances_started = Instant::now();
+        self.rings.begin_frame();
         for (pane_idx, (vp_id, view, rect)) in viewports.iter().enumerate() {
             let vp = self.viewports.entry(*vp_id).or_insert_with(|| {
                 let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -694,6 +701,8 @@ impl GridRenderer {
             }
             self.instances.clear();
             build_view_instances(
+                *vp_id,
+                &mut self.rings,
                 view,
                 (rect.w, rect.h),
                 &per_pane_visible[pane_idx],
@@ -715,6 +724,7 @@ impl GridRenderer {
             self.queue.write_buffer(&vp.instance_buffer, 0, bytemuck::cast_slice(&self.instances));
             vp.drawn = self.instances.len() as u32;
         }
+        self.rings.end_frame();
         stats.instances_ms = ms(instances_started);
 
         let wants_started = Instant::now();
@@ -780,6 +790,8 @@ impl GridRenderer {
 
 #[allow(clippy::too_many_arguments)]
 fn build_view_instances(
+    scope: u64,
+    rings: &mut RingFade,
     view: &View,
     viewport_px: (f32, f32),
     visible: &[Placed],
@@ -804,6 +816,7 @@ fn build_view_instances(
     let focus = view.selection.focus();
     let show_original = view.show_original;
     let gutter = (layout.params.gap as f32) * 0.5;
+    let sel_changed = rings.begin_scope(scope, Arc::as_ptr(&view.selection) as usize);
 
     for p in visible {
         match *p {
@@ -881,7 +894,7 @@ fn build_view_instances(
                 // Reserve a clean 22 pt caption strip below each tile (matching Swift
                 // `AssetCell`) when tiles are large enough for filenames, so captions
                 // never cover the photograph on either landscape or portrait frames.
-                let caption_h = if tile >= 84.0 { 22.0 } else { 0.0 };
+                let caption_h = crate::layout::caption_height(f64::from(tile)) as f32;
                 let img_h_box = (tile - caption_h).max(16.0);
                 let (w, h) = if tile / img_h_box <= aspect {
                     (tile, tile / aspect)
@@ -940,8 +953,10 @@ fn build_view_instances(
 
                 let selected = view.selection.contains(index);
                 let focused = focus == Some(index);
-                if selected || focused {
-                    let grow = 3.0 * scale;
+                let level = rings.level(scope, index, selected || focused, sel_changed);
+                if level > 0.0 {
+                    // Fades in settling from slightly outside (≈120 ms), fades out the same way.
+                    let grow = (3.0 + 1.5 * (1.0 - level)) * scale;
                     let ring = [px[0] - grow, px[1] - grow, px[2] + 2.0 * grow, px[3] + 2.0 * grow];
                     let (color, width) = match (selected, focused) {
                         (true, true) => (colors.accent, 3.5 * scale),
@@ -951,7 +966,7 @@ fn build_view_instances(
                     instances.push(Instance {
                         rect: ring,
                         uv: [0.0; 4],
-                        color,
+                        color: premul_alpha(color, level),
                         layer: 0,
                         kind: RING,
                         radius: 6.0 * scale,
@@ -959,6 +974,85 @@ fn build_view_instances(
                     });
                 }
             }
+        }
+    }
+}
+
+/// Seconds a selection ring takes to fade in or out.
+const RING_FADE_SECS: f32 = 0.12;
+
+/// Eases selection rings in and out instead of snapping them.
+///
+/// Rings of tiles that *become* selected or deselected while on screen fade;
+/// a selected tile that merely scrolls into view appears fully drawn.
+#[derive(Default)]
+struct RingFade {
+    levels: HashMap<(u64, u32), (f32, u64)>,
+    selections: HashMap<u64, usize>,
+    last: Option<Instant>,
+    dt: f32,
+    generation: u64,
+    /// A fade is still running (keeps the render thread drawing).
+    active: bool,
+    running: bool,
+}
+
+impl RingFade {
+    fn begin_frame(&mut self) {
+        let now = Instant::now();
+        self.dt = self.last.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().clamp(0.0, 0.05));
+        self.last = Some(now);
+        self.generation += 1;
+        self.running = false;
+    }
+
+    fn end_frame(&mut self) {
+        let generation = self.generation;
+        self.levels.retain(|_, (_, seen)| *seen == generation);
+        self.active = self.running;
+        if !self.active {
+            // Idle: the next frame must not inherit a long gap as `dt`.
+            self.last = None;
+        }
+    }
+
+    /// Notes this scope's selection identity; `true` when it changed since last frame.
+    fn begin_scope(&mut self, scope: u64, selection_id: usize) -> bool {
+        self.selections.insert(scope, selection_id).is_some_and(|prev| prev != selection_id)
+    }
+
+    /// Ring opacity `0..=1` for one tile this frame.
+    fn level(&mut self, scope: u64, index: u32, want: bool, sel_changed: bool) -> f32 {
+        let target = if want { 1.0 } else { 0.0 };
+        let generation = self.generation;
+        let step = self.dt / RING_FADE_SECS;
+        match self.levels.get_mut(&(scope, index)) {
+            Some((level, seen)) => {
+                *seen = generation;
+                if *level < target {
+                    *level = (*level + step).min(target);
+                } else if *level > target {
+                    *level = (*level - step).max(target);
+                }
+                let l = *level;
+                if l != target {
+                    self.running = true;
+                }
+                if l <= 0.0 && !want {
+                    self.levels.remove(&(scope, index));
+                }
+                // Ease-out so the ring lands softly.
+                1.0 - (1.0 - l) * (1.0 - l)
+            }
+            None if want => {
+                let start = if sel_changed { 0.0 } else { 1.0 };
+                self.levels.insert((scope, index), (start, generation));
+                if start < 1.0 {
+                    self.running = true;
+                }
+                1.0 - (1.0 - start) * (1.0 - start)
+            }
+            None => 0.0,
         }
     }
 }
@@ -1076,7 +1170,47 @@ mod tests {
     use crate::model::GridModel;
     use crate::source::{DualThumbnailSource, EditedThumbStore, MemoryThumbnails, SourceError, ThumbnailReader, ThumbnailSource};
 
-    use super::{Colors, GridRenderer, IMAGE, RING, RenderOptions, SOLID};
+    use super::{Colors, GridRenderer, IMAGE, RING, RenderOptions, RingFade, SOLID};
+
+    fn frame(r: &mut RingFade, dt: f32) {
+        r.end_frame();
+        r.begin_frame();
+        r.dt = dt;
+    }
+
+    #[test]
+    fn rings_fade_on_selection_change_but_not_when_scrolled_into_view() {
+        let mut r = RingFade::default();
+        r.begin_frame();
+        // First sight of a selected tile (scrolled into view): fully drawn at once.
+        let changed = r.begin_scope(0, 1);
+        assert!(!changed);
+        assert_eq!(r.level(0, 5, true, changed), 1.0);
+        frame(&mut r, 0.016);
+        // The selection identity changes: tile 6 fades in, tile 5 fades out.
+        let changed = r.begin_scope(0, 2);
+        assert!(changed);
+        let a = r.level(0, 6, true, changed);
+        let b = r.level(0, 5, false, changed);
+        assert_eq!(a, 0.0);
+        assert!(b > 0.5 && b < 1.0);
+        r.end_frame();
+        assert!(r.active, "a fade keeps the frame loop running");
+        let mut last = a;
+        for _ in 0..10 {
+            r.begin_frame();
+            r.dt = 0.016;
+            let changed = r.begin_scope(0, 2);
+            let lvl = r.level(0, 6, true, changed);
+            r.level(0, 5, false, changed);
+            assert!(lvl >= last);
+            last = lvl;
+            r.end_frame();
+        }
+        assert_eq!(last, 1.0);
+        assert!(!r.active, "settled: no more frames needed");
+        assert!(!r.levels.contains_key(&(0, 5)), "the faded-out ring is forgotten");
+    }
 
     #[test]
     fn colors_for_appearance_dark_light_and_accent() {

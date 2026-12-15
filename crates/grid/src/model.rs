@@ -9,9 +9,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::item::{Item, Run, SortOrder, day_runs};
 use crate::layout::{Hit, Layout, LayoutOptions, Mode, Params, Placed, Rect};
+use crate::motion::{Tween, ZOOM_SECS};
 use crate::nav::{self, Nav};
 use crate::selection::{Modifiers, Selection, nearest_surviving_index};
 
@@ -131,6 +133,8 @@ pub struct GridModel {
     /// series of relayouts (a resize, a zoom drag, scan ticks) never walks the
     /// place away (the Swift grid's `placeAnchor` rule).
     sticky: Option<PlaceAnchor>,
+    /// A running tile-size zoom (see [`GridModel::zoom_to`]).
+    tile_anim: Option<Tween>,
     selection: Arc<Selection>,
     copy_rails: Arc<HashMap<i64, CopyGroupRole>>,
     paired_items: Arc<HashSet<i64>>,
@@ -161,6 +165,7 @@ impl GridModel {
             top_inset: 0.0,
             group_by_day: true,
             sticky: None,
+            tile_anim: None,
             selection,
             copy_rails: Arc::new(HashMap::new()),
             paired_items: Arc::new(HashSet::new()),
@@ -662,12 +667,83 @@ impl GridModel {
         }
     }
 
+    /// Sets the target tile size at once (cancels a running zoom).
     pub fn set_tile(&mut self, tile: f64) {
+        self.tile_anim = None;
+        self.apply_tile(tile);
+    }
+
+    fn apply_tile(&mut self, tile: f64) {
         let mut p = self.layout.params;
         p.tile = tile.max(8.0);
         if p != self.layout.params {
             self.relayout(p, None);
         }
+    }
+
+    /// Where the tile size is heading: the end of a running zoom, else the
+    /// current size. Chrome (the slider) and accumulating gestures read this.
+    pub fn tile_target(&self) -> f64 {
+        self.tile_anim.map_or(self.layout.params.tile, |a| a.to)
+    }
+
+    /// Whether a zoom is still running (the caller keeps repainting).
+    pub fn is_animating(&self) -> bool {
+        self.tile_anim.is_some()
+    }
+
+    /// Eases the tile size to `target` over ~180 ms, keeping the place: the
+    /// item under `anchor` (a viewport point, points) stays at the same height
+    /// on screen; without one, the selected/centre item does (the sticky
+    /// anchor rule). `animate = false` jumps (reduced motion, tests).
+    pub fn zoom_to(&mut self, target: f64, anchor: Option<(f64, f64)>, animate: bool, now: Instant) {
+        let target = if target.is_finite() { target.max(8.0) } else { return };
+        let current = self.layout.params.tile;
+        if !animate || self.items.is_empty() || self.mode() != Mode::Grid {
+            self.set_tile(target);
+            return;
+        }
+        if (target - self.tile_target()).abs() < 1e-6 && self.tile_anim.is_some() {
+            return;
+        }
+        if let Some((x, y)) = anchor
+            && self.scroll > 1.0
+            && !(self.layout.max_scroll() > 1.0 && self.scroll >= self.layout.max_scroll() - 1.0)
+            && let Some(a) = self.anchor_at(x, y)
+        {
+            self.sticky = Some(a);
+        }
+        if (target - current).abs() < 1e-6 {
+            self.tile_anim = None;
+        } else {
+            self.tile_anim = Some(Tween::new(current, target, now, ZOOM_SECS));
+        }
+    }
+
+    /// The place anchor for the item under (or nearest) a viewport point.
+    fn anchor_at(&self, x: f64, y: f64) -> Option<PlaceAnchor> {
+        let (dx, dy) = self.to_document(x, y);
+        let index = match self.layout.hit(dx, dy) {
+            Some(Hit::Tile(i)) => i,
+            _ => self.layout.nearest(dx, dy)?,
+        };
+        let rect = self.layout.item_rect(index);
+        let (start, len) = self.layout.main_axis(&rect);
+        let (band_start, band_len) = self.layout.visible_band(self.scroll);
+        let fraction = ((start + len / 2.0 - band_start) / band_len).clamp(0.0, 1.0) as f32;
+        Some(PlaceAnchor::Item { id: self.items.get(index as usize)?.id, fraction })
+    }
+
+    /// Advances a running zoom to `now`. Returns `true` while it needs more
+    /// frames.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let Some(tw) = self.tile_anim else { return false };
+        let (v, done) = tw.at(now);
+        if done {
+            self.tile_anim = None;
+        }
+        self.apply_tile(v);
+        !done
     }
 
     /// Switches between grid and filmstrip. The focused item, if any, is
@@ -926,6 +1002,46 @@ mod tests {
     }
 
     #[test]
+    fn animated_zoom_keeps_the_anchor_item_fixed_and_settles() {
+        use std::time::Duration;
+        let mut m = model(&[400]);
+        m.set_scroll(4000.0);
+        let (idx, _) = m.layout().middle(m.scroll()).unwrap();
+        let r = m.layout().item_rect(idx);
+        let (ax, ay) = (r.x + 5.0, r.y + 5.0 - m.scroll());
+        let centre = |m: &GridModel| {
+            let r = m.layout().item_rect(idx);
+            r.y + r.h / 2.0 - m.scroll()
+        };
+        let before = centre(&m);
+        let t0 = Instant::now();
+        m.zoom_to(260.0, Some((ax, ay)), true, t0);
+        assert!(m.is_animating());
+        assert_eq!(m.tile_target(), 260.0);
+        assert_eq!(m.params().tile, 150.0, "nothing moves until the first tick");
+        let mut last = 150.0;
+        for ms in [20u64, 60, 100, 140] {
+            assert!(m.tick(t0 + Duration::from_millis(ms)));
+            let tile = m.params().tile;
+            assert!(tile > last && tile < 260.0);
+            last = tile;
+            // The anchor item keeps its height on screen throughout (f32 fraction slack).
+            assert!((centre(&m) - before).abs() < 1.0, "drift at {ms} ms");
+        }
+        assert!(!m.tick(t0 + Duration::from_millis(400)));
+        assert!(!m.is_animating());
+        assert_eq!(m.params().tile, 260.0);
+        // A direct set cancels a running zoom.
+        m.zoom_to(100.0, None, true, t0);
+        m.set_tile(120.0);
+        assert!(!m.is_animating());
+        assert_eq!(m.tile_target(), 120.0);
+        // Without animation it jumps.
+        m.zoom_to(200.0, None, false, t0);
+        assert_eq!((m.params().tile, m.is_animating()), (200.0, false));
+    }
+
+    #[test]
     fn anchor_survives_redelivery() {
         let mut m = model(&[50, 120, 7, 300]);
         m.set_scroll(5000.0);
@@ -1122,9 +1238,10 @@ mod tests {
         let s0 = m.layout().sections()[0];
         let s1 = m.layout().sections()[1];
         let exp0_start = (s0.top / extent) as f32;
-        let exp0_end = ((s0.top + 30.0 + 160.0) / extent) as f32;
+        let pitch = m.layout().pitch;
+        let exp0_end = ((s0.top + 30.0 + pitch) / extent) as f32;
         let exp1_start = (s1.top / extent) as f32;
-        let exp1_end = ((s1.top + 30.0 + 3.0 * 160.0) / extent) as f32;
+        let exp1_end = ((s1.top + 30.0 + 3.0 * pitch) / extent) as f32;
 
         assert!((spans[0].1 - exp0_start).abs() < 1e-6);
         assert!((spans[0].2 - exp0_end).abs() < 1e-6);
@@ -1324,12 +1441,17 @@ mod tests {
             other => panic!("expected Item anchor, got {other:?}"),
         };
         let upd_idx = m.items().iter().position(|it| it.id == updated.0).expect("idx") as u32;
-        let y_before_width_resize = m.layout().item_rect(upd_idx).y - m.scroll();
+        let centre_y = |m: &GridModel| {
+            let r = m.layout().item_rect(upd_idx);
+            r.y + r.h / 2.0 - m.scroll()
+        };
+        let y_before_width_resize = centre_y(&m);
 
         // Subsequent width resize preserves the updated anchor's screen Y (no jump from old 600 pt fraction).
         m.set_viewport(600.0, 900.0, 2.0);
-        let y_after_width_resize = m.layout().item_rect(upd_idx).y - m.scroll();
-        assert!((y_after_width_resize - y_before_width_resize).abs() < 1e-3);
+        let y_after_width_resize = centre_y(&m);
+        // The stored fraction is f32, so allow sub-point rounding.
+        assert!((y_after_width_resize - y_before_width_resize).abs() < 0.5);
 
         // 2) Selected visible item case: keeps the exact same selected item across height resize
         //    and rescales its fraction proportionally `(600 / 900)`.
@@ -1346,7 +1468,11 @@ mod tests {
         };
         assert_eq!(init_sel.0, sel_id);
         let sel_scroll_before = m.scroll();
-        let sel_y_before = m.layout().item_rect(sel_idx).y - sel_scroll_before;
+        let sel_centre = |m: &GridModel| {
+            let r = m.layout().item_rect(sel_idx);
+            r.y + r.h / 2.0 - m.scroll()
+        };
+        let sel_y_before = sel_centre(&m);
 
         m.set_viewport(780.0, 900.0, 2.0);
         assert_eq!(m.scroll(), sel_scroll_before);
@@ -1358,8 +1484,8 @@ mod tests {
         assert!((upd_sel.1 - init_sel.1 * (600.0 / 900.0)).abs() < 1e-4);
 
         m.set_viewport(600.0, 900.0, 2.0);
-        let sel_y_after = m.layout().item_rect(sel_idx).y - m.scroll();
-        assert!((sel_y_after - sel_y_before).abs() < 1e-3);
+        let sel_y_after = sel_centre(&m);
+        assert!((sel_y_after - sel_y_before).abs() < 0.5);
     }
 
     #[test]

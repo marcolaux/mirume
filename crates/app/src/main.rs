@@ -1133,7 +1133,7 @@ fn grid_tile_image_rect_px(
     })
     .unwrap_or_else(|| grid.items()[idx].aspect)
     .max(0.01);
-    let caption_h = if tile >= 84.0 { 22.0 } else { 0.0 };
+    let caption_h = mirume_grid::caption_height(f64::from(tile)) as f32;
     let img_h_box = (tile - caption_h).max(16.0);
     let (w, h) = if tile / img_h_box <= aspect {
         (tile, tile / aspect)
@@ -2435,6 +2435,30 @@ impl Win {
             self.ui.multi_export_sheet.sample_filename = name;
         }
         self.dirty = true;
+    }
+
+    /// Viewer viewport and image size in physical pixels, and the window scale.
+    fn viewer_zoom_geometry(&self) -> Option<([f32; 2], [f32; 2], f32)> {
+        let rect = self.viewer_rect_pts.or(self.content_rect_pts)?;
+        let s = self.window.scale_factor() as f32;
+        Some(([rect.width() * s, rect.height() * s], self.viewer_image_px(), s))
+    }
+
+    /// Two-finger double-tap (macOS smart zoom): toggles fit / 100 % at the
+    /// pointer, eased, like Preview.
+    fn smart_zoom_at_pointer(&mut self) {
+        if !self.is_viewing() {
+            return;
+        }
+        let (Some(rect), Some((vp, img, s))) = (self.viewer_rect_pts.or(self.content_rect_pts), self.viewer_zoom_geometry())
+        else {
+            return;
+        };
+        let pos = self.ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
+        let anchor = pos.map_or([vp[0] * 0.5, vp[1] * 0.5], |p| [(p.x - rect.min.x) * s, (p.y - rect.min.y) * s]);
+        self.viewer.animate_toggle_fit_or_actual(anchor, vp, img, Instant::now());
+        self.dirty = true;
+        self.window.request_redraw();
     }
 
     fn viewer_image_px(&self) -> [f32; 2] {
@@ -3844,7 +3868,7 @@ impl App {
                     push_item(it, vis_prio, snap, root_paths, demands, demand_pos, seeded, edited_to_seed);
                 }
             });
-            let ahead_len = (len * 0.5).max(layout.params.tile * 1.5);
+            let ahead_len = (len * 0.5).max(layout.tile * 1.5);
             let (a0, a1) = if *dir >= 0.0 { (to, to + ahead_len) } else { ((from - ahead_len).max(0.0), from) };
             let mut ahead_indices = Vec::new();
             layout.visit(a0, a1, |p| {
@@ -4896,6 +4920,16 @@ impl App {
         win.dirty = false;
         win.next_repaint = None;
 
+        // Eased grid zoom and viewer zoom: advance to now, keep frames coming until settled.
+        {
+            let now = Instant::now();
+            let grid_moving = win.grid.tick(now);
+            let viewer_moving = win.viewer.tick_zoom(now);
+            if grid_moving || viewer_moving {
+                win.dirty = true;
+            }
+        }
+
         if !self.first_present {
             trace(self.started, "chrome start");
         }
@@ -5165,7 +5199,7 @@ impl App {
         let viewer_img_px = win.viewer_image_px();
         let viewer_zoom_pct = win.viewer_zoom_pct();
 
-        let grid_tile = win.grid.params().tile as f32;
+        let grid_tile = win.grid.tile_target() as f32;
         let video_state = win.video_player.as_ref().map(|(_, p)| p.state());
         let video_playing = video_state.map(|s| s.playing);
         let video_time = video_state.map(|s| (s.position_secs, s.duration_secs));
@@ -6952,7 +6986,19 @@ impl App {
                 }
                 Action::GridTileSize(tile) => {
                     if let Some(win) = self.windows.get_mut(&id) {
-                        win.grid.set_tile(f64::from(tile).clamp(64.0, 320.0));
+                        let animate = !win.ui.extra.reduce_motion;
+                        win.grid.zoom_to(f64::from(tile).clamp(64.0, 320.0), None, animate, Instant::now());
+                        win.dirty = true;
+                        win.window.request_redraw();
+                    }
+                    self.sync_viewport_thumbnails(false);
+                }
+                Action::GridZoom { factor, pos } => {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let animate = !win.ui.extra.reduce_motion;
+                        let target = (win.grid.tile_target() * f64::from(factor)).clamp(64.0, 320.0);
+                        let anchor = pos.map(|p| (f64::from(p[0]), f64::from(p[1])));
+                        win.grid.zoom_to(target, anchor, animate, Instant::now());
                         win.dirty = true;
                         win.window.request_redraw();
                     }
@@ -7061,7 +7107,12 @@ impl App {
                             let s = win.window.scale_factor() as f32;
                             let vp = [rect.width() * s, rect.height() * s];
                             let img = win.viewer_image_px();
-                            win.viewer.toggle_fit_or_actual([pos[0] * s, pos[1] * s], vp, img);
+                            let anchor = [pos[0] * s, pos[1] * s];
+                            if win.ui.extra.reduce_motion {
+                                win.viewer.toggle_fit_or_actual(anchor, vp, img);
+                            } else {
+                                win.viewer.animate_toggle_fit_or_actual(anchor, vp, img, Instant::now());
+                            }
                             win.dirty = true;
                             win.window.request_redraw();
                         }
@@ -7069,14 +7120,24 @@ impl App {
                 }
                 Action::ViewerSetFit => {
                     if let Some(win) = self.windows.get_mut(&id) {
-                        win.viewer.set_fit();
+                        match win.viewer_zoom_geometry() {
+                            Some((vp, img, _)) if !win.ui.extra.reduce_motion => {
+                                win.viewer.animate_fit(vp, img, Instant::now());
+                            }
+                            _ => win.viewer.set_fit(),
+                        }
                         win.dirty = true;
                         win.window.request_redraw();
                     }
                 }
                 Action::ViewerSetActual => {
                     if let Some(win) = self.windows.get_mut(&id) {
-                        win.viewer.set_actual(1.0);
+                        match win.viewer_zoom_geometry() {
+                            Some((vp, img, _)) if !win.ui.extra.reduce_motion => {
+                                win.viewer.animate_actual([vp[0] * 0.5, vp[1] * 0.5], vp, img, Instant::now());
+                            }
+                            _ => win.viewer.set_actual(1.0),
+                        }
                         win.dirty = true;
                         win.window.request_redraw();
                     }
@@ -7104,6 +7165,24 @@ impl App {
                             let vp = [rect.width() * s, rect.height() * s];
                             let img = win.viewer_image_px();
                             win.viewer.zoom_by(factor, [pos[0] * s, pos[1] * s], vp, img);
+                            win.dirty = true;
+                            win.window.request_redraw();
+                        }
+                    }
+                }
+                Action::ViewerZoomStep { factor, pos } => {
+                    let snap_rev = self.library.revision();
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        if let Some(pid) = win.pane_at_pointer(Some(PaneContentKind::Viewer)) {
+                            win.focus_pane_preserving_state(&self.snapshot, snap_rev, pid);
+                        }
+                        if let Some((vp, img, s)) = win.viewer_zoom_geometry() {
+                            let anchor = [pos[0] * s, pos[1] * s];
+                            if win.ui.extra.reduce_motion {
+                                win.viewer.zoom_by(factor, anchor, vp, img);
+                            } else {
+                                win.viewer.animate_zoom_by(factor, anchor, vp, img, Instant::now());
+                            }
                             win.dirty = true;
                             win.window.request_redraw();
                         }
@@ -11679,7 +11758,12 @@ impl App {
                             let s = win.window.scale_factor() as f32;
                             let vp = [rect.width() * s, rect.height() * s];
                             let img = win.viewer_image_px();
-                            win.viewer.toggle_fit_or_actual([vp[0] * 0.5, vp[1] * 0.5], vp, img);
+                            let centre = [vp[0] * 0.5, vp[1] * 0.5];
+                            if win.ui.extra.reduce_motion {
+                                win.viewer.toggle_fit_or_actual(centre, vp, img);
+                            } else {
+                                win.viewer.animate_toggle_fit_or_actual(centre, vp, img, Instant::now());
+                            }
                             win.dirty = true;
                             win.window.request_redraw();
                         }
@@ -12422,6 +12506,7 @@ impl ApplicationHandler<UserEvent> for App {
                     win.ui.extra.scroll_event_is_precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
                 }
             }
+            WindowEvent::DoubleTapGesture { .. } => win.smart_zoom_at_pointer(),
             WindowEvent::CursorMoved { position, .. } => {
                 let w = f64::from(win.window.inner_size().width.max(1));
                 win.last_cursor_x_frac = (position.x / w).clamp(0.0, 1.0) as f32;
