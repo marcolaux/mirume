@@ -55,7 +55,7 @@ half = { version = "2.7", features = ["bytemuck", "std"] }
 moxcms = "0.8"
 quick-xml = "0.41"
 img-parts = "0.4"
-ureq = { version = "3.6", default-features = false, features = ["platform-verifier", "gzip", "json"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier", "gzip", "json"] }
 keyring = "4.2"
 objc2 = "0.6"
 block2 = "0.6"

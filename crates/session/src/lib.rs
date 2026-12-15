@@ -25,8 +25,8 @@ pub use immich_service::{ImmichConfigInput, is_under_immich_marker};
 pub use team_folder::{SegmentContents, TeamFolder, TeamFolderError};
 pub use team_sync::{ClaimOutcome, TeamPhase, TeamStatus, TeamSync};
 pub use workflow::{
-    CardImportReport, CardImportRequest, ForeignXmpInfo, ProjectInfo, QueryScope, TrashHistory, file_modified_secs,
-    smart_album_matching_keys,
+    CardImportReport, CardImportRequest, ForeignXmpInfo, ProjectInfo, QueryScope, TrashHistory,
+    detect_foreign_xmp_with, detect_log_profile_with, file_modified_secs, smart_album_matching_keys,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -140,7 +140,7 @@ pub struct Session {
     library: Arc<Library>,
     thumbs: Arc<ThumbnailStore>,
     team: TeamSync,
-    scheduler: Scheduler,
+    scheduler: Arc<Scheduler>,
     cancel_handle: SessionCancelHandle,
     roots: Vec<PathBuf>,
     items: Vec<Item>,
@@ -211,7 +211,7 @@ impl Session {
             library,
             thumbs,
             team,
-            scheduler: Scheduler::new(),
+            scheduler: Arc::new(Scheduler::new()),
             cancel_handle: SessionCancelHandle::new(),
             roots: Vec::new(),
             items: Vec::new(),
@@ -252,6 +252,9 @@ impl Session {
     pub fn thumbnails_arc(&self) -> Arc<ThumbnailStore> {
         Arc::clone(&self.thumbs)
     }
+    pub fn scheduler_arc(&self) -> Arc<Scheduler> {
+        Arc::clone(&self.scheduler)
+    }
     pub fn team(&self) -> &TeamSync {
         &self.team
     }
@@ -291,7 +294,14 @@ impl Session {
         }
     }
 
+    fn sync_roots_from_library(&mut self) {
+        if let Ok(db_roots) = self.library.roots() {
+            self.roots = db_roots.into_iter().map(|r| PathBuf::from(r.path)).collect();
+        }
+    }
+
     fn add_folder(&mut self, folder: &Path) -> Result<bool, CommandError> {
+        self.sync_roots_from_library();
         let canon = folder.canonicalize().map_err(|e| CommandError::Failed(format!("{}: {e}", folder.display())))?;
         if !canon.is_dir() {
             return Err(CommandError::BadArguments(format!("{} is not a folder", folder.display())));
@@ -340,15 +350,27 @@ impl Session {
     }
 
     fn remove_folder(&mut self, folder: &Path) -> Result<bool, CommandError> {
-        let folder = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
-        let Some(pos) = self.roots.iter().position(|r| *r == folder) else { return Ok(false) };
-        let text = folder.to_string_lossy();
+        let canon = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+        let raw_text = folder.to_string_lossy();
+        let canon_text = canon.to_string_lossy();
+        let mut removed_any = false;
         for r in self.library.roots().map_err(db_error)? {
-            if r.path == text {
-                self.library.remove_root(r.key).map_err(db_error)?;
+            let rp = PathBuf::from(&r.path);
+            let r_canon = rp.canonicalize().unwrap_or_else(|_| rp.clone());
+            if (r.path == raw_text || r.path == canon_text || r_canon == canon)
+                && self.library.remove_root(r.key).map_err(db_error)?
+            {
+                removed_any = true;
             }
         }
-        self.roots.remove(pos);
+        let prev_len = self.roots.len();
+        self.roots.retain(|r| {
+            let rc = r.canonicalize().unwrap_or_else(|_| r.clone());
+            *r != folder && *r != canon && rc != canon
+        });
+        if !removed_any && self.roots.len() == prev_len {
+            return Ok(false);
+        }
         self.reload_items();
         Ok(true)
     }
@@ -406,19 +428,28 @@ impl Session {
     /// volume-ID unmount safety, `export_folder` exclusion, and read-only `.xmp`
     /// sidecar ingestion as [`Self::scan`].
     pub fn scan_root(&mut self, root_key: i64) -> Result<ScanStats, CommandError> {
-        self.scan_roots_internal(Some(root_key))
+        self.scan_roots_internal(Some(&[root_key]))
     }
 
-    fn scan_roots_internal(&mut self, only_root_key: Option<i64>) -> Result<ScanStats, CommandError> {
+    /// Scans a specific subset of library roots (e.g. the mounted roots of an opened project).
+    pub fn scan_roots(&mut self, root_keys: &[i64]) -> Result<ScanStats, CommandError> {
+        if root_keys.is_empty() {
+            return Ok(ScanStats::default());
+        }
+        self.scan_roots_internal(Some(root_keys))
+    }
+
+    fn scan_roots_internal(&mut self, only_root_keys: Option<&[i64]>) -> Result<ScanStats, CommandError> {
         let t0 = Instant::now();
         let token = self.cancel_handle.current();
         let mut stats = ScanStats::default();
         let all_roots = self.library.roots().map_err(db_error)?;
-        let roots: Vec<_> = match only_root_key {
+        self.roots = all_roots.iter().map(|r| PathBuf::from(&r.path)).collect();
+        let roots: Vec<_> = match only_root_keys {
             Some(wanted) => {
-                let matched: Vec<_> = all_roots.into_iter().filter(|r| r.key == wanted).collect();
+                let matched: Vec<_> = all_roots.into_iter().filter(|r| wanted.contains(&r.key)).collect();
                 if matched.is_empty() {
-                    return Err(CommandError::BadArguments(format!("unknown root key {wanted}")));
+                    return Err(CommandError::BadArguments(format!("unknown root keys {wanted:?}")));
                 }
                 matched
             }

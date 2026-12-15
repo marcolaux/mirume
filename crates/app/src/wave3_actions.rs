@@ -56,8 +56,8 @@ pub fn classify_opened_path(path: &Path) -> OpenedFileKind {
         return OpenedFileKind::FolderOrMedia;
     }
     match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("mirume") => OpenedFileKind::Project,
-        Some("mirumestyle") => OpenedFileKind::Style,
+        Some("mirume" | "imagelancer") => OpenedFileKind::Project,
+        Some("mirumestyle" | "imagelancerstyle") => OpenedFileKind::Style,
         Some("cube") => OpenedFileKind::CubeLut,
         _ => OpenedFileKind::FolderOrMedia,
     }

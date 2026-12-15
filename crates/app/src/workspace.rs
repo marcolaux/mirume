@@ -2,7 +2,6 @@
 //! pipeline, selective recipe paste, XMP rating helper, and gated batch/resized export.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -31,11 +30,22 @@ use mirume_ui::i18n::Tr;
 use mirume_viewer::{CompareMode, ViewerBackground};
 use serde::{Deserialize, Serialize};
 
+/// In-memory triage state patch for `LibrarySnapshot::patch_triage_in_memory`.
+pub struct TriagePatch {
+    pub item_key: i64,
+    pub rating: Option<u8>,
+    pub is_rejected: bool,
+    pub label: Option<String>,
+    pub is_binned: bool,
+}
+
 /// Read-only snapshot of the library pulled off WAL readers for non-blocking UI frames.
 #[derive(Default)]
 pub struct LibrarySnapshot {
     pub roots: Vec<PathBuf>,
     pub items: Vec<SessionItem>,
+    /// O(1) `item.key -> index` lookup into `items` (eliminates O(N) linear scans on huge libraries).
+    pub key_to_index: HashMap<i64, usize>,
     pub missing_items: Vec<SessionItem>,
     /// Synthetic negative virtual-copy item key -> `(master_file_key, copy_id, copy_number)`.
     pub virtual_copy_map: HashMap<i64, (i64, String, i64)>,
@@ -44,6 +54,8 @@ pub struct LibrarySnapshot {
     pub smart_album_counts: HashMap<i64, usize>,
     pub offline_roots: HashSet<i64>,
     pub raw_jpg_paired_keys: HashSet<i64>,
+    /// Pre-shared `Arc` copy of `raw_jpg_paired_keys` for O(1) pointer-checked handoff to `GridModel`.
+    pub raw_jpg_paired_arc: Arc<HashSet<i64>>,
     pub raw_to_jpeg_companion: HashMap<i64, PathBuf>,
     /// Full-library Virtual Copy rail roles (`[master, copy_1, …]` runs). The grid renders
     /// per-tab roles from `compute_visible_copy_rail_roles`; this snapshot-wide map backs tests.
@@ -56,6 +68,13 @@ pub struct LibrarySnapshot {
     pub immich_all_keys: HashSet<i64>,
     pub immich_bin_keys: HashSet<i64>,
     pub immich_album_keys: HashMap<String, HashSet<i64>>,
+    /// Unlinked remote Immich assets (`immich_asset.file_key IS NULL`) displayed
+    /// in Immich scopes using deterministic negative synthetic keys (`root_key == IMMICH_REMOTE_ROOT_KEY`).
+    pub immich_remote_items: Vec<SessionItem>,
+    /// Synthetic negative key -> Immich `asset_id` for remote-only Immich assets.
+    pub immich_remote_asset_ids: HashMap<i64, String>,
+    /// Whether `immich_remote_items` was populated for this snapshot (loaded on demand when an Immich scope is active).
+    pub immich_remote_loaded: bool,
     pub file_tags: HashMap<i64, Vec<String>>,
     pub styles: Vec<EditStyleRecord>,
     pub style_entries: Vec<StyleEntry>,
@@ -64,6 +83,15 @@ pub struct LibrarySnapshot {
     pub thumb_sizes: HashMap<i64, (u32, u32)>,
     pub cache_bytes: u64,
     pub last_scan: Option<ScanStats>,
+}
+
+impl std::fmt::Debug for LibrarySnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibrarySnapshot")
+            .field("roots", &self.roots.len())
+            .field("items", &self.items.len())
+            .finish()
+    }
 }
 
 impl LibrarySnapshot {
@@ -90,6 +118,175 @@ impl LibrarySnapshot {
             .map(|(&vc_key, &(master_key, _, _))| (vc_key, master_key))
             .collect()
     }
+
+    /// O(1) lookup of an item in `self.items` by `item.key`.
+    pub fn item_by_key(&self, item_key: i64) -> Option<&SessionItem> {
+        self.key_to_index.get(&item_key).and_then(|&idx| self.items.get(idx))
+    }
+
+    /// O(1) mutable lookup of an item in `self.items` by `item.key`.
+    pub fn item_by_key_mut(&mut self, item_key: i64) -> Option<&mut SessionItem> {
+        let idx = *self.key_to_index.get(&item_key)?;
+        self.items.get_mut(idx)
+    }
+
+    /// Rebuilds `self.key_to_index` after `self.items` is filtered or reordered.
+    pub fn rebuild_key_index(&mut self) {
+        self.key_to_index.clear();
+        self.key_to_index.reserve(self.items.len());
+        for (idx, it) in self.items.iter().enumerate() {
+            self.key_to_index.insert(it.key, idx);
+        }
+    }
+
+    /// Optimistically removes `root_key` and all of its items from the in-memory snapshot
+    /// so the UI responds immediately while chunked SQLite deletion runs off-thread.
+    pub fn remove_root_in_memory(&mut self, root_key: i64) {
+        let removed_path = self
+            .sidebar_data
+            .roots
+            .iter()
+            .find(|r| r.key == root_key)
+            .map(|r| r.path.clone());
+        self.sidebar_data.roots.retain(|r| r.key != root_key);
+        if let Some(p) = removed_path {
+            self.roots.retain(|rp| *rp != p);
+        }
+        self.offline_roots.remove(&root_key);
+        let mut removed_keys: HashSet<i64> = HashSet::new();
+        self.items.retain(|it| {
+            if it.root_key == root_key {
+                removed_keys.insert(it.key);
+                false
+            } else {
+                true
+            }
+        });
+        self.missing_items.retain(|it| it.root_key != root_key);
+        self.virtual_copy_map.retain(|k, _| !removed_keys.contains(k));
+        if !removed_keys.is_empty() {
+            self.raw_jpg_paired_keys.retain(|k| !removed_keys.contains(k));
+            self.raw_jpg_paired_arc = Arc::new(self.raw_jpg_paired_keys.clone());
+            self.raw_to_jpeg_companion.retain(|k, _| !removed_keys.contains(k));
+            for members in self.album_memberships.values_mut() {
+                members.retain(|k| !removed_keys.contains(k));
+            }
+            for (sa_key, members) in &mut self.smart_album_memberships {
+                members.retain(|k| !removed_keys.contains(k));
+                self.smart_album_counts.insert(*sa_key, members.len());
+            }
+        }
+        self.rebuild_key_index();
+        self.recompute_sidebar_item_counts();
+    }
+
+    /// Applies triage changes (`rating`, `is_rejected`, `label`, `is_binned`) in memory so
+    /// interactive rating/binning reflects instantly without a full 300k-row SQLite reload.
+    pub fn patch_triage_in_memory(&mut self, updates: &[TriagePatch]) {
+        let mut bin_changed = false;
+        for patch in updates {
+            if let Some(it) = self.item_by_key_mut(patch.item_key) {
+                if it.is_binned != patch.is_binned {
+                    bin_changed = true;
+                }
+                it.rating = patch.rating;
+                it.is_rejected = patch.is_rejected;
+                it.label = patch.label.clone();
+                it.is_binned = patch.is_binned;
+            }
+        }
+        if bin_changed {
+            self.recompute_sidebar_item_counts();
+        }
+    }
+
+    /// Updates `has_edit` flags in place on `self.items`.
+    pub fn patch_has_edit_in_memory(&mut self, updates: &[(i64, bool)]) {
+        for &(item_key, has_edit) in updates {
+            if let Some(it) = self.item_by_key_mut(item_key) {
+                it.has_edit = has_edit;
+            }
+        }
+    }
+
+    /// Updates `has_note` flag in place on `self.items`.
+    pub fn patch_has_note_in_memory(&mut self, item_key: i64, has_note: bool) {
+        if let Some(it) = self.item_by_key_mut(item_key) {
+            it.has_note = has_note;
+        }
+    }
+
+    /// Updates `file_tags` and sidebar tag counts in place for a batch tag add/remove.
+    pub fn patch_tag_in_memory(&mut self, master_keys: &[i64], tag: &str, add: bool) {
+        let key_lower = tag.to_lowercase();
+        for &mk in master_keys {
+            let entry = self.file_tags.entry(mk).or_default();
+            if add {
+                if !entry.iter().any(|t| t.to_lowercase() == key_lower) {
+                    entry.push(tag.to_owned());
+                    entry.sort_by_key(|a| a.to_lowercase());
+                }
+            } else {
+                entry.retain(|t| t.to_lowercase() != key_lower);
+                if entry.is_empty() {
+                    self.file_tags.remove(&mk);
+                }
+            }
+        }
+    }
+
+    /// Updates `album_memberships` and sidebar album counts in place for a batch add/remove.
+    pub fn patch_album_members_in_memory(&mut self, album_key: i64, master_keys: &[i64], add: bool) {
+        let key_to_index = &self.key_to_index;
+        let items = &self.items;
+        let set = self.album_memberships.entry(album_key).or_default();
+        if add {
+            for &mk in master_keys {
+                set.insert(mk);
+            }
+        } else {
+            for &mk in master_keys {
+                set.remove(&mk);
+            }
+        }
+        let present_count = set
+            .iter()
+            .filter(|&&mk| key_to_index.get(&mk).and_then(|&idx| items.get(idx)).is_some_and(|it| !it.is_binned))
+            .count();
+        if let Some(alb) = self.sidebar_data.albums.iter_mut().find(|a| a.key == album_key) {
+            alb.count = present_count;
+        }
+    }
+
+    fn recompute_sidebar_item_counts(&mut self) {
+        let mut all_count = 0usize;
+        let mut binned_count = 0usize;
+        let mut root_counts: HashMap<i64, usize> = HashMap::new();
+        let mut camera_counts: HashMap<String, usize> = HashMap::new();
+        let mut unknown_camera_count = 0usize;
+        for it in &self.items {
+            if it.is_binned {
+                binned_count += 1;
+                continue;
+            }
+            all_count += 1;
+            *root_counts.entry(it.root_key).or_default() += 1;
+            match item_camera_label(it) {
+                Some(cam) => *camera_counts.entry(cam).or_default() += 1,
+                None => unknown_camera_count += 1,
+            }
+        }
+        self.sidebar_data.all_count = all_count;
+        self.sidebar_data.binned_count = binned_count;
+        self.sidebar_data.missing_count = self.missing_items.len();
+        self.sidebar_data.unknown_camera_count = unknown_camera_count;
+        for r in &mut self.sidebar_data.roots {
+            r.count = root_counts.get(&r.key).copied().unwrap_or(0);
+        }
+        let mut cameras: Vec<(String, usize)> = camera_counts.into_iter().collect();
+        cameras.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        self.sidebar_data.cameras = cameras;
+    }
 }
 
 /// Deterministic negative synthetic key for a virtual copy (`< 0`, never collides with `file.key >= 1`).
@@ -111,50 +308,295 @@ pub fn synthetic_virtual_copy_key(master_file_key: i64, copy_id: &str, copy_numb
     -mag
 }
 
+/// Sentinel negative `root_key` for remote-only (unlinked) Immich assets.
+pub const IMMICH_REMOTE_ROOT_KEY: i64 = -100;
+
+/// Deterministic negative synthetic key for an unlinked Immich asset (`< 0`, distinct domain from virtual copies).
+pub fn synthetic_immich_asset_key(asset_id: &str) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in b"immich-asset:".iter().chain(asset_id.as_bytes()) {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mag = ((h & 0x3FFF_FFFF_FFFF_FFFF).max(1)) as i64;
+    -mag
+}
+
+/// Active `.mirume` / legacy `.imagelancer` project filter passed into snapshot builds.
+///
+/// Matches library roots by stored `project_root.id`, exact/descendant/ancestor root paths
+/// (so subfolder project roots inside a broader library root still load), and materialized
+/// `membership` `file.id` UUIDs (so old macOS projects open instantly against upgraded
+/// libraries even when a root was unmounted or removed from `project_root`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveProjectScope {
+    pub roots: Vec<PathBuf>,
+    pub root_ids: HashSet<String>,
+    pub member_file_keys: HashSet<i64>,
+}
+
+fn normalize_scope_path(p: &Path) -> PathBuf {
+    if let Ok(canon) = p.canonicalize() {
+        return canon;
+    }
+    let s = p.to_string_lossy();
+    let cleaned = if s.len() > 1 { s.trim_end_matches(['/', '\\']) } else { &s };
+    PathBuf::from(cleaned)
+}
+
 #[cfg(test)]
 pub fn read_snapshot(library: &Library, thumbs: &ThumbnailStore, last_scan: Option<ScanStats>) -> LibrarySnapshot {
     read_snapshot_with_project(library, thumbs, last_scan, None)
 }
 
+#[cfg(test)]
 pub fn read_snapshot_with_project(
     library: &Library,
     thumbs: &ThumbnailStore,
     last_scan: Option<ScanStats>,
-    active_project_roots: Option<&[PathBuf]>,
+    active_project: Option<&ActiveProjectScope>,
 ) -> LibrarySnapshot {
-    let all_db_roots = library.roots().unwrap_or_default();
-    let db_roots: Vec<Root> = match active_project_roots {
-        Some(proj_roots) => {
-            let proj_set: Vec<PathBuf> = proj_roots
-                .iter()
-                .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
-                .collect();
-            all_db_roots
+    read_snapshot_with_options(library, thumbs, last_scan, active_project, true)
+}
+
+#[cfg(test)]
+pub fn read_snapshot_with_options(
+    library: &Library,
+    thumbs: &ThumbnailStore,
+    last_scan: Option<ScanStats>,
+    active_project: Option<&ActiveProjectScope>,
+    load_immich_remote: bool,
+) -> LibrarySnapshot {
+    read_snapshot_with_exclusions(library, thumbs, last_scan, active_project, load_immich_remote, &HashSet::new())
+}
+
+pub fn read_snapshot_with_exclusions(
+    library: &Library,
+    thumbs: &ThumbnailStore,
+    last_scan: Option<ScanStats>,
+    active_project: Option<&ActiveProjectScope>,
+    load_immich_remote: bool,
+    excluded_root_keys: &HashSet<i64>,
+) -> LibrarySnapshot {
+    let all_db_roots: Vec<Root> = library
+        .roots()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| !excluded_root_keys.contains(&r.key))
+        .collect();
+    let all_root_paths: HashMap<i64, PathBuf> =
+        all_db_roots.iter().map(|r| (r.key, PathBuf::from(&r.path))).collect();
+    let all_root_norm_paths: HashMap<i64, PathBuf> =
+        all_db_roots.iter().map(|r| (r.key, normalize_scope_path(Path::new(&r.path)))).collect();
+
+    let (full_root_keys, ancestor_root_keys, proj_norm_roots): (
+        Option<HashSet<i64>>,
+        HashSet<i64>,
+        Vec<PathBuf>,
+    ) = match active_project {
+        Some(scope) => {
+            let proj_norms: Vec<PathBuf> = scope.roots.iter().map(|p| normalize_scope_path(p)).collect();
+            let mut full = HashSet::new();
+            let mut ancestors = HashSet::new();
+            for r in &all_db_roots {
+                let Some(rn) = all_root_norm_paths.get(&r.key) else { continue };
+                if scope.root_ids.contains(&r.id)
+                    || proj_norms.iter().any(|pn| rn == pn || rn.starts_with(pn))
+                {
+                    full.insert(r.key);
+                } else if proj_norms.iter().any(|pn| pn.starts_with(rn)) {
+                    ancestors.insert(r.key);
+                }
+            }
+            (Some(full), ancestors, proj_norms)
+        }
+        None => (None, HashSet::new(), Vec::new()),
+    };
+
+    let row_in_project = |file_key: i64, root_key: i64, rel: &str| -> bool {
+        let Some(scope) = active_project else { return true };
+        if full_root_keys.as_ref().is_some_and(|s| s.contains(&root_key)) {
+            return true;
+        }
+        if scope.member_file_keys.contains(&file_key) {
+            return true;
+        }
+        if ancestor_root_keys.contains(&root_key)
+            && let Some(rn) = all_root_norm_paths.get(&root_key)
+        {
+            let full = rn.join(rel);
+            return proj_norm_roots.iter().any(|pn| full.starts_with(pn));
+        }
+        false
+    };
+
+    let (
+        (rich_rows_raw, missing_rows_raw),
+        (album_groups, albums, album_memberships, file_tags, user_tags, styles, team_status, thumb_sizes_raw, cache_bytes),
+        (smart_albums, smart_album_raw_keys),
+        (offline_roots_all, immich_base),
+    ) = std::thread::scope(|s| {
+        let h_rows = s.spawn(|| {
+            let rich = library.rich_grid_rows().unwrap_or_default();
+            let missing = library.missing_rows().unwrap_or_default();
+            (rich, missing)
+        });
+
+        let h_aux = s.spawn(|| {
+            let album_groups = library.album_groups().unwrap_or_default();
+            let albums = library.albums().unwrap_or_default();
+            let album_memberships: HashMap<i64, HashSet<i64>> = library
+                .all_album_memberships()
+                .unwrap_or_default()
                 .into_iter()
-                .filter(|r| {
-                    let rp = PathBuf::from(&r.path);
-                    let rc = rp.canonicalize().unwrap_or_else(|_| rp.clone());
-                    proj_roots.contains(&rp) || proj_set.contains(&rc)
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect();
+            let file_tags = library.all_file_tags().unwrap_or_default();
+            let user_tags = library.all_user_tags().unwrap_or_default();
+            let styles = library.edit_styles().unwrap_or_default();
+            let team_status = match library.team_membership().ok().flatten() {
+                Some(m) => TeamStatusUi {
+                    connected: true,
+                    team_name: m.team_name,
+                    author: m.author,
+                    folder: Some(PathBuf::from(m.folder_path)),
+                    pending_ops: library.team_outbox_count().unwrap_or(0),
+                    synced_roots: library.team_roots().map_or(0, |r| r.len()),
+                    last_message: None,
+                },
+                None => TeamStatusUi::default(),
+            };
+            let thumb_sizes = thumbs.dimensions().unwrap_or_default();
+            let cache_bytes = thumbs.total_bytes().unwrap_or(0);
+            (
+                album_groups,
+                albums,
+                album_memberships,
+                file_tags,
+                user_tags,
+                styles,
+                team_status,
+                thumb_sizes,
+                cache_bytes,
+            )
+        });
+
+        let h_smart = s.spawn(|| {
+            let smart_albums = library.smart_albums().unwrap_or_default();
+            // Evaluate smart albums across up to 2 parallel reader threads so large
+            // libraries with 10+ smart albums don't serialize all full-table scans.
+            let raw_keys: Vec<(i64, HashSet<i64>)> = if smart_albums.len() <= 2 {
+                smart_albums
+                    .iter()
+                    .map(|sa| (sa.key, smart_album_matching_keys(library, sa.key)))
+                    .collect()
+            } else {
+                let mid = smart_albums.len() / 2;
+                let (left, right) = smart_albums.split_at(mid);
+                std::thread::scope(|s2| {
+                    let h_r = s2.spawn(|| {
+                        right
+                            .iter()
+                            .map(|sa| (sa.key, smart_album_matching_keys(library, sa.key)))
+                            .collect::<Vec<_>>()
+                    });
+                    let mut out: Vec<(i64, HashSet<i64>)> = left
+                        .iter()
+                        .map(|sa| (sa.key, smart_album_matching_keys(library, sa.key)))
+                        .collect();
+                    out.extend(h_r.join().unwrap_or_default());
+                    out
+                })
+            };
+            (smart_albums, raw_keys)
+        });
+
+        let offline: HashSet<i64> = all_db_roots
+            .iter()
+            .filter(|r| !Path::new(&r.path).exists())
+            .map(|r| r.key)
+            .collect();
+        let (immich_connected, immich_account_id, immich_all_count, immich_bin_count, immich_albums) =
+            read_immich_snapshot(library);
+        let immich_all_keys = if immich_connected { library.immich_all_file_keys() } else { HashSet::new() };
+        let immich_bin_keys = if immich_connected { library.immich_trashed_file_keys() } else { HashSet::new() };
+        let immich_unlinked = if immich_connected && load_immich_remote {
+            immich_account_id
+                .as_deref()
+                .and_then(|acc_id| library.immich_unlinked_assets(acc_id).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let immich_album_raw: Vec<(String, HashSet<i64>, Vec<String>)> = if immich_connected {
+            immich_albums
+                .iter()
+                .map(|alb| {
+                    let keys = library.immich_album_file_keys(&alb.id);
+                    let unlinked_ids = if load_immich_remote {
+                        library.immich_album_unlinked_asset_ids(&alb.id)
+                    } else {
+                        Vec::new()
+                    };
+                    (alb.id.clone(), keys, unlinked_ids)
                 })
                 .collect()
+        } else {
+            Vec::new()
+        };
+
+        (
+            h_rows.join().unwrap_or_default(),
+            h_aux.join().unwrap_or_default(),
+            h_smart.join().unwrap_or_default(),
+            (
+                offline,
+                (
+                    immich_connected,
+                    immich_all_count,
+                    immich_bin_count,
+                    immich_albums,
+                    immich_all_keys,
+                    immich_bin_keys,
+                    immich_unlinked,
+                    immich_album_raw,
+                ),
+            ),
+        )
+    });
+
+    let rich_rows: Vec<RichGridRow> = rich_rows_raw
+        .into_iter()
+        .filter(|r| all_root_paths.contains_key(&r.root_key) && row_in_project(r.key, r.root_key, &r.rel))
+        .collect();
+
+    let missing_rows_raw: Vec<_> = missing_rows_raw
+        .into_iter()
+        .filter(|r| all_root_paths.contains_key(&r.root_key) && row_in_project(r.key, r.root_key, &r.rel))
+        .collect();
+
+    let db_roots: Vec<Root> = match active_project {
+        Some(_) => {
+            let mut keep_keys: HashSet<i64> = full_root_keys.unwrap_or_default();
+            keep_keys.extend(ancestor_root_keys.iter().copied());
+            for r in &rich_rows {
+                keep_keys.insert(r.root_key);
+            }
+            for r in &missing_rows_raw {
+                keep_keys.insert(r.root_key);
+            }
+            all_db_roots.into_iter().filter(|r| keep_keys.contains(&r.key)).collect()
         }
         None => all_db_roots,
     };
 
     let offline_roots: HashSet<i64> = db_roots
         .iter()
-        .filter(|r| !Path::new(&r.path).exists())
+        .filter(|r| offline_roots_all.contains(&r.key))
         .map(|r| r.key)
         .collect();
     let root_paths: HashMap<i64, PathBuf> = db_roots.iter().map(|r| (r.key, PathBuf::from(&r.path))).collect();
     let roots: Vec<PathBuf> = db_roots.iter().map(|r| PathBuf::from(&r.path)).collect();
-
-    let rich_rows: Vec<RichGridRow> = library
-        .rich_grid_rows()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| root_paths.contains_key(&r.root_key))
-        .collect();
 
     // Collapse RAW+JPEG stem pairs in the same folder:
     // keep the RAW row (tagged with `RAW+JPG` badge + companion path for `J` toggle)
@@ -233,9 +675,7 @@ pub fn read_snapshot_with_project(
         assign_copy_rail_roles_for_run(group, &mut copy_group_positions);
     }
 
-    let missing_items: Vec<SessionItem> = library
-        .missing_rows()
-        .unwrap_or_default()
+    let missing_items: Vec<SessionItem> = missing_rows_raw
         .into_iter()
         .filter_map(|r| {
             let root = root_paths.get(&r.root_key)?;
@@ -270,40 +710,109 @@ pub fn read_snapshot_with_project(
         .map(|it| virtual_copy_map.get(&it.key).map_or(it.key, |&(mk, _, _)| mk))
         .collect();
 
-    let album_groups = library.album_groups().unwrap_or_default();
-    let albums = library.albums().unwrap_or_default();
-    let smart_albums = library.smart_albums().unwrap_or_default();
     let mut smart_album_memberships: HashMap<i64, HashSet<i64>> = HashMap::with_capacity(smart_albums.len());
     let mut smart_album_counts: HashMap<i64, usize> = HashMap::with_capacity(smart_albums.len());
-    for sa in &smart_albums {
-        let mut keys = smart_album_matching_keys(library, sa.key);
-        if active_project_roots.is_some() {
+    for (sa_key, mut keys) in smart_album_raw_keys {
+        if active_project.is_some() {
             keys.retain(|k| present_master_keys.contains(k));
         }
-        smart_album_counts.insert(sa.key, keys.len());
-        smart_album_memberships.insert(sa.key, keys);
+        smart_album_counts.insert(sa_key, keys.len());
+        smart_album_memberships.insert(sa_key, keys);
     }
     let missing_count = missing_items.len();
 
-    let (immich_connected, immich_all_count, immich_bin_count, immich_albums) = read_immich_snapshot(library);
-    let immich_all_keys = if immich_connected { library.immich_all_file_keys() } else { HashSet::new() };
-    let immich_bin_keys = if immich_connected { library.immich_trashed_file_keys() } else { HashSet::new() };
-    let mut immich_album_keys = HashMap::new();
+    let (
+        immich_connected,
+        immich_all_count,
+        immich_bin_count,
+        immich_albums,
+        mut immich_all_keys,
+        mut immich_bin_keys,
+        immich_unlinked,
+        immich_album_raw,
+    ) = immich_base;
+    let mut immich_album_keys = HashMap::with_capacity(immich_album_raw.len());
+    let mut immich_remote_items = Vec::new();
+    let mut immich_remote_asset_ids = HashMap::new();
+    let immich_remote_loaded = immich_connected && load_immich_remote;
     if immich_connected {
-        for alb in &immich_albums {
-            immich_album_keys.insert(alb.id.clone(), library.immich_album_file_keys(&alb.id));
+        let mut asset_id_to_key: HashMap<String, i64> = HashMap::new();
+        if load_immich_remote && !immich_unlinked.is_empty() {
+            immich_remote_items.reserve(immich_unlinked.len());
+            for a in immich_unlinked {
+                let mut sk = synthetic_immich_asset_key(&a.asset_id);
+                while virtual_copy_map.contains_key(&sk) || immich_remote_asset_ids.contains_key(&sk) {
+                    sk = sk.saturating_sub(1);
+                }
+                immich_remote_asset_ids.insert(sk, a.asset_id.clone());
+                asset_id_to_key.insert(a.asset_id.clone(), sk);
+                if a.is_trashed {
+                    immich_bin_keys.insert(sk);
+                } else {
+                    immich_all_keys.insert(sk);
+                }
+                let kind = if a.asset_type.eq_ignore_ascii_case("VIDEO") {
+                    MediaKind::Video
+                } else {
+                    let fname = Path::new(&a.original_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    match MediaKind::from_name(fname) {
+                        Some(k) if k != MediaKind::Sidecar => k,
+                        _ => MediaKind::Image,
+                    }
+                };
+                let eff_date = a
+                    .date_time_original
+                    .or_else(|| (a.file_created_at > 0.0).then_some(a.file_created_at))
+                    .or_else(|| (a.file_modified_at > 0.0).then_some(a.file_modified_at))
+                    .or(Some(a.updated_at));
+                let pixel_size = a
+                    .width
+                    .and_then(|w| u32::try_from(w).ok())
+                    .filter(|&w| w > 0)
+                    .zip(a.height.and_then(|h| u32::try_from(h).ok()).filter(|&h| h > 0));
+                let display_path = a.local_path.as_deref().unwrap_or(&a.original_path);
+                let rel_path = Path::new(display_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| a.asset_id.clone());
+                immich_remote_items.push(SessionItem {
+                    key: sk,
+                    root_key: IMMICH_REMOTE_ROOT_KEY,
+                    path: PathBuf::from(display_path),
+                    rel_path,
+                    kind,
+                    size: 0,
+                    modified: eff_date.and_then(to_system_time),
+                    modified_secs: eff_date,
+                    pixel_size,
+                    orientation: None,
+                    rating: a.rating.and_then(|r| u8::try_from(r).ok()),
+                    is_rejected: false,
+                    label: None,
+                    camera_make: a.make,
+                    camera_model: a.model,
+                    has_edit: false,
+                    has_note: a.description.as_deref().is_some_and(|d| !d.trim().is_empty()),
+                    is_binned: a.is_trashed,
+                    duration_seconds: a.duration_ms.map(|ms| ms as f64 / 1000.0),
+                });
+            }
+        }
+        for (alb_id, mut keys, unlinked_ids) in immich_album_raw {
+            if load_immich_remote {
+                for aid in unlinked_ids {
+                    if let Some(&sk) = asset_id_to_key.get(&aid) {
+                        keys.insert(sk);
+                    }
+                }
+            }
+            immich_album_keys.insert(alb_id, keys);
         }
     }
 
-    let album_memberships: HashMap<i64, HashSet<i64>> = library
-        .all_album_memberships()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(k, v)| (k, v.into_iter().collect()))
-        .collect();
-    let file_tags = library.all_file_tags().unwrap_or_default();
-    let user_tags = library.all_user_tags().unwrap_or_default();
-    let styles = library.edit_styles().unwrap_or_default();
     let style_entries: Vec<StyleEntry> = styles
         .iter()
         .map(|s| StyleEntry { id: s.id.clone(), name: s.name.clone(), kind: s.kind.clone() })
@@ -312,29 +821,23 @@ pub fn read_snapshot_with_project(
     let sidebar_data =
         build_sidebar_data(&db_roots, &items, &album_groups, &albums, &smart_albums, &user_tags, missing_count);
 
-    let team_status = match library.team_membership().ok().flatten() {
-        Some(m) => TeamStatusUi {
-            connected: true,
-            team_name: m.team_name,
-            author: m.author,
-            folder: Some(PathBuf::from(m.folder_path)),
-            pending_ops: library.team_outbox_count().unwrap_or(0),
-            synced_roots: library.team_roots().map_or(0, |r| r.len()),
-            last_message: None,
-        },
-        None => TeamStatusUi::default(),
-    };
-    let mut thumb_sizes = thumbs.dimensions().unwrap_or_default();
+    let mut thumb_sizes = thumb_sizes_raw;
     for (&vc_key, &(master_key, _, _)) in &virtual_copy_map {
         if let Some(&sz) = thumb_sizes.get(&master_key) {
             thumb_sizes.insert(vc_key, sz);
         }
     }
-    let cache_bytes = thumbs.total_bytes().unwrap_or(0);
+
+    let mut key_to_index = HashMap::with_capacity(items.len());
+    for (idx, it) in items.iter().enumerate() {
+        key_to_index.insert(it.key, idx);
+    }
+    let raw_jpg_paired_arc = Arc::new(raw_jpg_paired_keys.clone());
 
     LibrarySnapshot {
         roots,
         items,
+        key_to_index,
         missing_items,
         virtual_copy_map,
         album_memberships,
@@ -342,6 +845,7 @@ pub fn read_snapshot_with_project(
         smart_album_counts,
         offline_roots,
         raw_jpg_paired_keys,
+        raw_jpg_paired_arc,
         raw_to_jpeg_companion,
         copy_group_positions,
         immich_connected,
@@ -351,6 +855,9 @@ pub fn read_snapshot_with_project(
         immich_all_keys,
         immich_bin_keys,
         immich_album_keys,
+        immich_remote_items,
+        immich_remote_asset_ids,
+        immich_remote_loaded,
         file_tags,
         styles,
         style_entries,
@@ -403,35 +910,63 @@ pub fn compute_visible_copy_rail_roles(
 }
 
 type JpegStemKey = (i64, String, String, bool);
-type JpegStemEntry = (i64, PathBuf, bool);
+
+/// Splits `rel` into `(dir_slice, filename_slice)` without allocating.
+#[inline]
+fn split_rel_dir_file(rel: &str) -> (&str, &str) {
+    match rel.rfind(['/', '\\']) {
+        Some(idx) => (&rel[..idx], &rel[idx + 1..]),
+        None => ("", rel),
+    }
+}
+
+/// Normalises directory path separators (`\` -> `/`) and ASCII-lowercases into a
+/// compact key, allocating only once.
+#[inline]
+fn norm_dir_key(dir: &str) -> String {
+    if dir.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(dir.len());
+    for ch in dir.chars() {
+        if ch == '\\' {
+            out.push('/');
+        } else if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
 
 fn compute_raw_jpg_collapse(
     rows: &[RichGridRow],
     root_paths: &HashMap<i64, PathBuf>,
 ) -> (HashSet<i64>, HashMap<i64, PathBuf>, HashSet<i64>) {
-    let mut jpegs_by_stem: HashMap<JpegStemKey, JpegStemEntry> = HashMap::new();
+    let mut jpegs_by_stem: HashMap<JpegStemKey, (i64, usize, bool)> = HashMap::new();
     let mut jpeg_vc_masters: HashSet<i64> = HashSet::new();
     for r in rows {
         if r.copy_id.is_some() && r.kind == MediaKind::Image {
             jpeg_vc_masters.insert(r.key);
         }
     }
-    for r in rows {
+    for (row_idx, r) in rows.iter().enumerate() {
         if r.copy_id.is_none()
             && r.kind == MediaKind::Image
-            && let Some(root) = root_paths.get(&r.root_key)
+            && root_paths.contains_key(&r.root_key)
         {
-            let full_path = root.join(&r.rel);
-            if let Some(ext) = full_path.extension().and_then(|e| e.to_str())
+            let (dir, fname) = split_rel_dir_file(&r.rel);
+            if let Some((stem, ext)) = fname.rsplit_once('.')
                 && (ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
-                && let Some(stem) = full_path.file_stem().and_then(|s| s.to_str())
+                && !stem.is_empty()
             {
-                let norm_rel = r.rel.replace('\\', "/");
-                let dir = norm_rel.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_lowercase());
                 let keep_separate = r.has_edit || jpeg_vc_masters.contains(&r.key);
                 jpegs_by_stem.insert(
-                    (r.root_key, dir, stem.to_lowercase(), r.is_binned),
-                    (r.key, full_path, keep_separate),
+                    (r.root_key, norm_dir_key(dir), stem.to_lowercase(), r.is_binned),
+                    (r.key, row_idx, keep_separate),
                 );
             }
         }
@@ -441,23 +976,25 @@ fn compute_raw_jpg_collapse(
     let mut raw_to_jpg = HashMap::new();
     let mut collapsed_jpegs = HashSet::new();
 
+    if jpegs_by_stem.is_empty() {
+        return (paired_raws, raw_to_jpg, collapsed_jpegs);
+    }
+
     for r in rows {
         if r.copy_id.is_none()
             && r.kind == MediaKind::Raw
             && let Some(root) = root_paths.get(&r.root_key)
         {
-            let full_path = root.join(&r.rel);
-            if let Some(stem) = full_path.file_stem().and_then(|s| s.to_str()) {
-                let norm_rel = r.rel.replace('\\', "/");
-                let dir = norm_rel.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_lowercase());
-                if let Some((jpg_key, jpg_path, keep_separate)) =
-                    jpegs_by_stem.get(&(r.root_key, dir, stem.to_lowercase(), r.is_binned))
-                {
-                    paired_raws.insert(r.key);
-                    raw_to_jpg.insert(r.key, jpg_path.clone());
-                    if !keep_separate {
-                        collapsed_jpegs.insert(*jpg_key);
-                    }
+            let (dir, fname) = split_rel_dir_file(&r.rel);
+            let stem = fname.rsplit_once('.').map_or(fname, |(s, _)| s);
+            if !stem.is_empty()
+                && let Some(&(jpg_key, jpg_row_idx, keep_separate)) =
+                    jpegs_by_stem.get(&(r.root_key, norm_dir_key(dir), stem.to_lowercase(), r.is_binned))
+            {
+                paired_raws.insert(r.key);
+                raw_to_jpg.insert(r.key, root.join(&rows[jpg_row_idx].rel));
+                if !keep_separate {
+                    collapsed_jpegs.insert(jpg_key);
                 }
             }
         }
@@ -495,10 +1032,48 @@ fn compute_raw_jpg_pairs(items: &[SessionItem]) -> (HashSet<i64>, HashMap<i64, P
     (paired, map)
 }
 
-fn read_immich_snapshot(library: &Library) -> (bool, usize, usize, Vec<ImmichAlbumUi>) {
+/// Picks the primary Immich account when multiple rows exist (e.g. a real
+/// upgraded Swift account with synced/linked assets and albums alongside a
+/// newer empty `"default"` row). Prefers the account with the most linked
+/// assets, then total synced assets, then non-empty `user_id`, then most
+/// recent `last_sync_at`.
+pub fn primary_immich_account(library: &Library) -> Option<mirume_db::ImmichAccountRecord> {
     let accounts = library.immich_accounts().unwrap_or_default();
-    let Some(acct) = accounts.first() else {
-        return (false, 0, 0, Vec::new());
+    if accounts.len() <= 1 {
+        return accounts.into_iter().next();
+    }
+    let counts: HashMap<String, (i64, i64)> = library
+        .read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT account_id, COUNT(file_key), COUNT(*) FROM immich_asset GROUP BY account_id",
+            )?;
+            let mut out = HashMap::new();
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                out.insert(r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?));
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+    accounts.into_iter().max_by(|a, b| {
+        let (la, ta) = counts.get(&a.id).copied().unwrap_or((0, 0));
+        let (lb, tb) = counts.get(&b.id).copied().unwrap_or((0, 0));
+        (ta > 0)
+            .cmp(&(tb > 0))
+            .then_with(|| la.cmp(&lb))
+            .then_with(|| ta.cmp(&tb))
+            .then_with(|| (!a.user_id.is_empty()).cmp(&!b.user_id.is_empty()))
+            .then_with(|| {
+                a.last_sync_at
+                    .unwrap_or(0.0)
+                    .total_cmp(&b.last_sync_at.unwrap_or(0.0))
+            })
+    })
+}
+
+fn read_immich_snapshot(library: &Library) -> (bool, Option<String>, usize, usize, Vec<ImmichAlbumUi>) {
+    let Some(acct) = primary_immich_account(library) else {
+        return (false, None, 0, 0, Vec::new());
     };
     let (all_count, bin_count) = library
         .read(|c| {
@@ -535,7 +1110,7 @@ fn read_immich_snapshot(library: &Library) -> (bool, usize, usize, Vec<ImmichAlb
             Ok(rows)
         })
         .unwrap_or_default();
-    (true, all_count, bin_count, albums)
+    (true, Some(acct.id.clone()), all_count, bin_count, albums)
 }
 
 pub fn to_system_time(secs: f64) -> Option<SystemTime> {
@@ -564,11 +1139,19 @@ struct FolderBuilder {
 }
 
 impl FolderBuilder {
-    fn insert(&mut self, segments: &[&str]) {
-        if let Some((first, rest)) = segments.split_first() {
-            let child = self.children.entry((*first).to_owned()).or_default();
+    /// Zero-allocation folder insertion for existing folder segments.
+    fn insert_dir_path(&mut self, dir: &str) {
+        let mut node = self;
+        for seg in dir.split(['/', '\\']) {
+            if seg.is_empty() {
+                continue;
+            }
+            if !node.children.contains_key(seg) {
+                node.children.insert(seg.to_owned(), FolderBuilder::default());
+            }
+            let child = node.children.get_mut(seg).expect("just inserted");
             child.count += 1;
-            child.insert(rest);
+            node = child;
         }
     }
 
@@ -612,10 +1195,9 @@ pub fn build_sidebar_data(
         all_count += 1;
         *root_counts.entry(it.root_key).or_default() += 1;
 
-        let normalized = it.rel_path.replace('\\', "/");
-        let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.len() > 1 {
-            root_trees.entry(it.root_key).or_default().insert(&parts[..parts.len() - 1]);
+        let (dir, _) = split_rel_dir_file(&it.rel_path);
+        if !dir.is_empty() {
+            root_trees.entry(it.root_key).or_default().insert_dir_path(dir);
         }
 
         match item_camera_label(it) {
@@ -796,6 +1378,20 @@ impl WorkspaceTab {
         self.title_with_items(sidebar, immich_albums, &[], tr)
     }
 
+    pub fn title_with_snapshot(&self, snap: &LibrarySnapshot, tr: &Tr) -> String {
+        if self.viewing
+            && let Some(key) = self.selected_key
+            && let Some(name) = snap
+                .item_by_key(key)
+                .and_then(|it| it.path.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+        {
+            return name;
+        }
+        self.title_without_item_scan(&snap.sidebar_data, &snap.immich_albums, tr)
+    }
+
     pub fn title_with_items(
         &self,
         sidebar: &SidebarData,
@@ -809,6 +1405,10 @@ impl WorkspaceTab {
         {
             return name;
         }
+        self.title_without_item_scan(sidebar, immich_albums, tr)
+    }
+
+    fn title_without_item_scan(&self, sidebar: &SidebarData, immich_albums: &[ImmichAlbumUi], tr: &Tr) -> String {
         if let Some(custom) = self.custom_title.as_deref().filter(|s| !s.is_empty())
             && (self.viewing || self.custom_title_scope.as_ref() == Some(&self.scope))
         {
@@ -869,6 +1469,16 @@ impl WorkspaceTab {
         self.header_with_items(active, sidebar, immich_albums, &[], tr)
     }
 
+    pub fn header_with_snapshot(&self, active: bool, snap: &LibrarySnapshot, tr: &Tr) -> TabHeader {
+        TabHeader {
+            id: self.id,
+            title: self.title_with_snapshot(snap, tr),
+            kind: self.kind(),
+            active,
+            filtered: self.filter.has_active_filters(),
+        }
+    }
+
     pub fn header_with_items(
         &self,
         active: bool,
@@ -907,227 +1517,314 @@ pub fn filter_and_sort_items(
     filter_and_sort_items_multi(snap, scope, &[], filter)
 }
 
+/// Borrowed camera label (model, else make) for scope matching without allocating.
+fn item_camera_label_ref(item: &SessionItem) -> Option<&str> {
+    let model = item.camera_model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let make = item.camera_make.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    model.or(make)
+}
+
+/// True when `rel` (either separator) equals `prefix` or lies under it, without allocating.
+fn rel_under_prefix(rel: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    if rel.len() < prefix.len() {
+        return false;
+    }
+    let (head, tail) = rel.as_bytes().split_at(prefix.len());
+    let head_ok = head
+        .iter()
+        .zip(prefix.as_bytes())
+        .all(|(&a, &b)| a == b || (a == b'\\' && b == b'/'));
+    head_ok && (tail.is_empty() || tail[0] == b'/' || tail[0] == b'\\')
+}
+
+/// ASCII-case-insensitive substring test; `needle` must already be ASCII-lowercased.
+fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    if n.is_empty() {
+        return true;
+    }
+    if !needle.is_ascii() {
+        return hay.to_lowercase().contains(needle);
+    }
+    h.len() >= n.len() && h.windows(n.len()).any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
 fn item_matches_scope(snap: &LibrarySnapshot, it: &SessionItem, scope: &SidebarScope) -> bool {
-    let master_key = snap.master_file_key(it.key);
+    let master_key = || snap.master_file_key(it.key);
     match scope {
         SidebarScope::Bin => it.is_binned,
         SidebarScope::MissingFiles => false,
         SidebarScope::AllMedia => !it.is_binned,
         SidebarScope::Root(rk) => !it.is_binned && it.root_key == *rk,
         SidebarScope::Folder { root_key, rel_prefix } => {
-            if it.is_binned || it.root_key != *root_key {
-                false
-            } else {
-                let norm = it.rel_path.replace('\\', "/");
-                let prefix = format!("{}/", rel_prefix.trim_end_matches('/'));
-                norm == *rel_prefix || norm.starts_with(&prefix)
-            }
+            !it.is_binned && it.root_key == *root_key && rel_under_prefix(&it.rel_path, rel_prefix)
         }
         SidebarScope::Album(ak) => {
-            !it.is_binned && snap.album_memberships.get(ak).is_some_and(|s| s.contains(&master_key))
+            !it.is_binned && snap.album_memberships.get(ak).is_some_and(|s| s.contains(&master_key()))
         }
         SidebarScope::SmartAlbum(sk) => {
-            !it.is_binned && snap.smart_album_memberships.get(sk).is_some_and(|s| s.contains(&master_key))
+            !it.is_binned && snap.smart_album_memberships.get(sk).is_some_and(|s| s.contains(&master_key()))
         }
-        SidebarScope::Camera(cam) => !it.is_binned && item_camera_label(it).as_deref() == Some(cam.as_str()),
-        SidebarScope::UnknownCamera => !it.is_binned && item_camera_label(it).is_none(),
+        SidebarScope::Camera(cam) => !it.is_binned && item_camera_label_ref(it) == Some(cam.as_str()),
+        SidebarScope::UnknownCamera => !it.is_binned && item_camera_label_ref(it).is_none(),
         SidebarScope::CameraCard(mount) => !it.is_binned && it.path.starts_with(mount),
-        SidebarScope::ImmichAll => !it.is_binned && snap.immich_all_keys.contains(&master_key),
+        SidebarScope::ImmichAll => !it.is_binned && snap.immich_all_keys.contains(&master_key()),
         SidebarScope::ImmichAlbum(id) => {
-            !it.is_binned && snap.immich_album_keys.get(id).is_some_and(|s| s.contains(&master_key))
+            !it.is_binned && snap.immich_album_keys.get(id).is_some_and(|s| s.contains(&master_key()))
         }
-        SidebarScope::ImmichBin => snap.immich_bin_keys.contains(&master_key),
+        SidebarScope::ImmichBin => snap.immich_bin_keys.contains(&master_key()),
+    }
+}
+
+/// Zero-allocation ASCII-case-insensitive filename comparator, falling back to
+/// Unicode `to_lowercase()` only when non-ASCII bytes are present.
+fn cmp_filename_case_insensitive(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let sa = a.file_name().and_then(|n| n.to_str());
+    let sb = b.file_name().and_then(|n| n.to_str());
+    match (sa, sb) {
+        (Some(xa), Some(xb)) if xa.is_ascii() && xb.is_ascii() => {
+            for (ba, bb) in xa.bytes().zip(xb.bytes()) {
+                let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            xa.len().cmp(&xb.len())
+        }
+        _ => {
+            let na = a.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let nb = b.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            na.cmp(&nb)
+        }
+    }
+}
+
+/// The scope and filter predicate of one grid, built once per refilter and reusable per item
+/// (e.g. to decide whether a rating change can alter what a grid shows).
+pub struct ItemPredicate<'a> {
+    filter: &'a GridFilter,
+    query: String,
+    scope_groups: [Vec<&'a SidebarScope>; 5],
+    include_missing: bool,
+    include_immich_remote: bool,
+}
+
+impl<'a> ItemPredicate<'a> {
+    pub fn new(primary_scope: &'a SidebarScope, multi_scopes: &'a [SidebarScope], filter: &'a GridFilter) -> Self {
+        let scopes: Vec<&SidebarScope> =
+            if multi_scopes.is_empty() { vec![primary_scope] } else { multi_scopes.iter().collect() };
+        // Multi-scope algebra (Swift `LibraryScopeFilter` parity):
+        // Union within the same category (e.g. Folder A OR Folder B, Camera A OR Camera B)
+        // and intersect across distinct categories (e.g. (Folder A OR Folder B) AND Camera Sony).
+        let scope_category = |s: &SidebarScope| -> usize {
+            match s {
+                SidebarScope::AllMedia | SidebarScope::Root(_) | SidebarScope::Folder { .. } | SidebarScope::CameraCard(_) => 0,
+                SidebarScope::Album(_) | SidebarScope::SmartAlbum(_) => 1,
+                SidebarScope::Camera(_) | SidebarScope::UnknownCamera => 2,
+                SidebarScope::Bin | SidebarScope::MissingFiles => 3,
+                SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) | SidebarScope::ImmichBin => 4,
+            }
+        };
+        let mut scope_groups: [Vec<&SidebarScope>; 5] = Default::default();
+        for s in &scopes {
+            scope_groups[scope_category(s)].push(*s);
+        }
+        Self {
+            filter,
+            query: filter.search.trim().to_ascii_lowercase(),
+            include_missing: scopes.iter().any(|s| matches!(s, SidebarScope::MissingFiles)),
+            include_immich_remote: scopes.iter().any(|s| {
+                matches!(s, SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) | SidebarScope::ImmichBin)
+            }),
+            scope_groups,
+        }
+    }
+
+    /// Whether the sort order depends on an item's rating (so a rating change can reorder the grid).
+    pub fn sort_depends_on_rating(&self) -> bool {
+        self.filter.sort == SortMode::Rating
+    }
+
+    fn matches_scope(&self, snap: &LibrarySnapshot, it: &SessionItem) -> bool {
+        self.scope_groups
+            .iter()
+            .filter(|g| !g.is_empty())
+            .all(|group| group.iter().any(|s| item_matches_scope(snap, it, s)))
+    }
+
+    fn matches_filter(&self, snap: &LibrarySnapshot, it: &SessionItem) -> bool {
+        let filter = self.filter;
+        let rating_ok = match filter.rating {
+            RatingFilter::Any => true,
+            RatingFilter::AtLeast(n) => it.rating.unwrap_or(0) >= n,
+            RatingFilter::Unrated => it.rating.is_none(),
+            RatingFilter::RejectedOnly => it.is_rejected,
+        };
+        if !rating_ok {
+            return false;
+        }
+        if filter.hide_rejected && filter.rating != RatingFilter::RejectedOnly && it.is_rejected {
+            return false;
+        }
+        let kind_ok = match filter.kind {
+            KindFilter::All => true,
+            KindFilter::PhotosOnly => matches!(it.kind, MediaKind::Image | MediaKind::Raw),
+            KindFilter::RawOnly => it.kind == MediaKind::Raw,
+            KindFilter::VideosOnly => it.kind == MediaKind::Video,
+        };
+        if !kind_ok {
+            return false;
+        }
+        if !filter.labels.is_empty() {
+            let matched = it
+                .label
+                .as_deref()
+                .is_some_and(|l| filter.labels.iter().any(|want| want.eq_ignore_ascii_case(l)));
+            if !matched {
+                return false;
+            }
+        }
+        if !filter.tags.is_empty() {
+            let master_key = snap.master_file_key(it.key);
+            let matched = snap.file_tags.get(&master_key).is_some_and(|item_tags| {
+                filter.tags.iter().all(|want| item_tags.iter().any(|t| t.eq_ignore_ascii_case(want)))
+            });
+            if !matched {
+                return false;
+            }
+        }
+        if filter.edited_only && !it.has_edit {
+            return false;
+        }
+        if !self.query.is_empty() {
+            let rel_match = contains_ascii_ci(&it.rel_path, &self.query);
+            let name_match = || {
+                it.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| contains_ascii_ci(n, &self.query))
+            };
+            if !rel_match && !name_match() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether a library item (from `snap.items` or Immich remote items) belongs in this grid.
+    /// Missing items are handled by the scope, not here.
+    pub fn passes(&self, snap: &LibrarySnapshot, it: &SessionItem) -> bool {
+        self.matches_scope(snap, it) && self.matches_filter(snap, it)
     }
 }
 
 /// Filters and sorts `snap.items` (and `snap.missing_items` when `MissingFiles` is selected)
 /// for `primary_scope` unioned with any `multi_scopes`.
+///
+/// Filters by reference, sorts small precomputed keys, and clones only the survivors in their
+/// final order (300k items: ~100 ms → a few tens of ms, see `refilter_bench`).
 pub fn filter_and_sort_items_multi(
     snap: &LibrarySnapshot,
     primary_scope: &SidebarScope,
     multi_scopes: &[SidebarScope],
     filter: &GridFilter,
 ) -> (Vec<SessionItem>, SortOrder) {
-    let q = filter.search.trim().to_ascii_lowercase();
-    let scopes: Vec<&SidebarScope> = if multi_scopes.is_empty() {
-        vec![primary_scope]
-    } else {
-        multi_scopes.iter().collect()
-    };
-    let include_missing = scopes.iter().any(|s| matches!(s, SidebarScope::MissingFiles));
-
-    // Multi-scope algebra (Swift `LibraryScopeFilter` parity):
-    // Union within the same category (e.g. Folder A OR Folder B, Camera A OR Camera B)
-    // and intersect across distinct categories (e.g. (Folder A OR Folder B) AND Camera Sony).
-    let scope_category = |s: &SidebarScope| -> u8 {
-        match s {
-            SidebarScope::AllMedia | SidebarScope::Root(_) | SidebarScope::Folder { .. } | SidebarScope::CameraCard(_) => 0,
-            SidebarScope::Album(_) | SidebarScope::SmartAlbum(_) => 1,
-            SidebarScope::Camera(_) | SidebarScope::UnknownCamera => 2,
-            SidebarScope::Bin | SidebarScope::MissingFiles => 3,
-            SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) | SidebarScope::ImmichBin => 4,
-        }
-    };
-    let mut scope_groups: [Vec<&SidebarScope>; 5] = Default::default();
-    for s in &scopes {
-        scope_groups[scope_category(s) as usize].push(*s);
-    }
-    let matches_all_scope_categories = |it: &SessionItem| -> bool {
-        scope_groups
-            .iter()
-            .filter(|g| !g.is_empty())
-            .all(|group| group.iter().any(|s| item_matches_scope(snap, it, s)))
-    };
+    let pred = ItemPredicate::new(primary_scope, multi_scopes, filter);
 
     let source_iter = snap
         .items
         .iter()
-        .filter(|it| matches_all_scope_categories(it))
-        .chain(if include_missing { snap.missing_items.iter() } else { [].iter() });
+        .chain(if pred.include_immich_remote { snap.immich_remote_items.iter() } else { [].iter() })
+        .filter(|it| pred.matches_scope(snap, it))
+        .chain(if pred.include_missing { snap.missing_items.iter() } else { [].iter() });
 
+    // Duplicate keys only arise when several sources are chained.
+    let needs_dedup = pred.include_immich_remote || pred.include_missing;
     let mut seen_keys = HashSet::new();
-    let mut out: Vec<SessionItem> = source_iter
-        .filter(|it| {
-            if !seen_keys.insert(it.key) {
-                return false;
-            }
-
-            let rating_ok = match filter.rating {
-                RatingFilter::Any => true,
-                RatingFilter::AtLeast(n) => it.rating.unwrap_or(0) >= n,
-                RatingFilter::Unrated => it.rating.is_none(),
-                RatingFilter::RejectedOnly => it.is_rejected,
-            };
-            if !rating_ok {
-                return false;
-            }
-
-            if filter.hide_rejected && filter.rating != RatingFilter::RejectedOnly && it.is_rejected {
-                return false;
-            }
-
-            let kind_ok = match filter.kind {
-                KindFilter::All => true,
-                KindFilter::PhotosOnly => matches!(it.kind, MediaKind::Image | MediaKind::Raw),
-                KindFilter::RawOnly => it.kind == MediaKind::Raw,
-                KindFilter::VideosOnly => it.kind == MediaKind::Video,
-            };
-            if !kind_ok {
-                return false;
-            }
-
-            if !filter.labels.is_empty() {
-                let matched = it
-                    .label
-                    .as_deref()
-                    .is_some_and(|l| filter.labels.iter().any(|want| want.eq_ignore_ascii_case(l)));
-                if !matched {
-                    return false;
-                }
-            }
-
-            if !filter.tags.is_empty() {
-                let master_key = snap.master_file_key(it.key);
-                let matched = snap.file_tags.get(&master_key).is_some_and(|item_tags| {
-                    filter.tags.iter().all(|want| item_tags.iter().any(|t| t.eq_ignore_ascii_case(want)))
-                });
-                if !matched {
-                    return false;
-                }
-            }
-
-            if filter.edited_only && !it.has_edit {
-                return false;
-            }
-
-            if !q.is_empty() {
-                let name_match = it
-                    .path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains(&q));
-                let rel_match = it.rel_path.to_ascii_lowercase().contains(&q);
-                if !name_match && !rel_match {
-                    return false;
-                }
-            }
-
-            true
-        })
-        .cloned()
+    let refs: Vec<&SessionItem> = source_iter
+        .filter(|it| !needs_dedup || seen_keys.insert(it.key))
+        .filter(|it| pred.matches_filter(snap, it))
         .collect();
 
-    let item_sort_meta = |it: &SessionItem| -> (i64, i64) {
-        let (mk, _, copy_num) = snap.resolve_item_target(it.key);
-        (mk, copy_num)
-    };
+    // (master_key, copy_number) once per item instead of twice per comparison.
+    let meta: Vec<(i64, i64)> = refs
+        .iter()
+        .map(|it| {
+            let (mk, _, copy_num) = snap.resolve_item_target(it.key);
+            (mk, copy_num)
+        })
+        .collect();
+    let date = |i: usize| refs[i].modified_secs.unwrap_or(f64::NEG_INFINITY);
+    let mut order_idx: Vec<u32> = (0..refs.len() as u32).collect();
 
     let order = match filter.sort {
         SortMode::DateOldest => {
-            out.sort_by(|a, b| {
-                let da = a.modified_secs.unwrap_or(f64::NEG_INFINITY);
-                let db = b.modified_secs.unwrap_or(f64::NEG_INFINITY);
-                let (ma, ca) = item_sort_meta(a);
-                let (mb, cb) = item_sort_meta(b);
-                da.total_cmp(&db).then_with(|| ma.cmp(&mb)).then_with(|| ca.cmp(&cb))
+            let keys: Vec<(f64, i64, i64)> = (0..refs.len()).map(|i| (date(i), meta[i].0, meta[i].1)).collect();
+            order_idx.sort_unstable_by(|&a, &b| {
+                let (ka, kb) = (&keys[a as usize], &keys[b as usize]);
+                ka.0.total_cmp(&kb.0).then(ka.1.cmp(&kb.1)).then(ka.2.cmp(&kb.2)).then(a.cmp(&b))
             });
             SortOrder::OldestFirst
         }
         SortMode::DateNewest => {
             // Keep `[master, copy_1, copy_2]` in `[Leading, Middle, Trailing]` order left-to-right!
-            out.sort_by(|a, b| {
-                let da = a.modified_secs.unwrap_or(f64::NEG_INFINITY);
-                let db = b.modified_secs.unwrap_or(f64::NEG_INFINITY);
-                let (ma, ca) = item_sort_meta(a);
-                let (mb, cb) = item_sort_meta(b);
-                db.total_cmp(&da).then_with(|| mb.cmp(&ma)).then_with(|| ca.cmp(&cb))
+            let keys: Vec<(f64, i64, i64)> = (0..refs.len()).map(|i| (date(i), meta[i].0, meta[i].1)).collect();
+            order_idx.sort_unstable_by(|&a, &b| {
+                let (ka, kb) = (&keys[a as usize], &keys[b as usize]);
+                kb.0.total_cmp(&ka.0).then(kb.1.cmp(&ka.1)).then(ka.2.cmp(&kb.2)).then(a.cmp(&b))
             });
             SortOrder::NewestFirst
         }
         SortMode::Filename => {
-            out.sort_by(|a, b| {
-                let na = a.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-                let nb = b.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-                let (ma, ca) = item_sort_meta(a);
-                let (mb, cb) = item_sort_meta(b);
-                na.cmp(&nb).then_with(|| ma.cmp(&mb)).then_with(|| ca.cmp(&cb))
+            order_idx.sort_by(|&a, &b| {
+                let (a, b) = (a as usize, b as usize);
+                cmp_filename_case_insensitive(&refs[a].path, &refs[b].path)
+                    .then(meta[a].0.cmp(&meta[b].0))
+                    .then(meta[a].1.cmp(&meta[b].1))
             });
             SortOrder::OldestFirst
         }
         SortMode::Size => {
-            out.sort_by(|a, b| {
-                let (ma, ca) = item_sort_meta(a);
-                let (mb, cb) = item_sort_meta(b);
-                b.size.cmp(&a.size).then_with(|| ma.cmp(&mb)).then_with(|| ca.cmp(&cb))
+            order_idx.sort_unstable_by(|&a, &b| {
+                let (ia, ib) = (a as usize, b as usize);
+                refs[ib]
+                    .size
+                    .cmp(&refs[ia].size)
+                    .then(meta[ia].0.cmp(&meta[ib].0))
+                    .then(meta[ia].1.cmp(&meta[ib].1))
+                    .then(a.cmp(&b))
             });
             SortOrder::OldestFirst
         }
         SortMode::Rating => {
             // Sort by the master item's rating so virtual copy rails always remain contiguous!
-            let master_ratings: HashMap<i64, u8> = out
+            let master_ratings: HashMap<i64, u8> = refs
                 .iter()
-                .filter_map(|it| {
-                    let (mk, _, copy_num) = snap.resolve_item_target(it.key);
-                    (copy_num == 0).then_some((mk, it.rating.unwrap_or(0)))
+                .zip(&meta)
+                .filter(|(_, m)| m.1 == 0)
+                .map(|(it, m)| (m.0, it.rating.unwrap_or(0)))
+                .collect();
+            let keys: Vec<(u8, f64)> = (0..refs.len())
+                .map(|i| {
+                    let r = master_ratings.get(&meta[i].0).copied().unwrap_or_else(|| refs[i].rating.unwrap_or(0));
+                    (r, date(i))
                 })
                 .collect();
-            out.sort_by(|a, b| {
-                let (ma, ca) = item_sort_meta(a);
-                let (mb, cb) = item_sort_meta(b);
-                let ra = master_ratings.get(&ma).copied().unwrap_or_else(|| a.rating.unwrap_or(0));
-                let rb = master_ratings.get(&mb).copied().unwrap_or_else(|| b.rating.unwrap_or(0));
-                rb.cmp(&ra)
-                    .then_with(|| {
-                        b.modified_secs
-                            .unwrap_or(f64::NEG_INFINITY)
-                            .total_cmp(&a.modified_secs.unwrap_or(f64::NEG_INFINITY))
-                    })
-                    .then_with(|| ma.cmp(&mb))
-                    .then_with(|| ca.cmp(&cb))
+            order_idx.sort_unstable_by(|&a, &b| {
+                let (ia, ib) = (a as usize, b as usize);
+                let (ka, kb) = (&keys[ia], &keys[ib]);
+                kb.0.cmp(&ka.0)
+                    .then(kb.1.total_cmp(&ka.1))
+                    .then(meta[ia].0.cmp(&meta[ib].0))
+                    .then(meta[ia].1.cmp(&meta[ib].1))
+                    .then(a.cmp(&b))
             });
             SortOrder::OldestFirst
         }
     };
 
+    let out: Vec<SessionItem> = order_idx.into_iter().map(|i| refs[i as usize].clone()).collect();
     (out, order)
 }
 
@@ -1193,9 +1890,21 @@ pub fn compute_multi_exif_summary(
     let mut camera_seen = BTreeSet::new();
     let mut lenses = Vec::new();
     let mut lens_seen = BTreeSet::new();
-    let mut meta_cache: HashMap<i64, Option<mirume_core::FileMetadata>> = HashMap::new();
 
-    for it in selected_items {
+    // Collect unique master keys once and fetch EXIF metadata in a single batched SQLite query
+    // (capped to avoid stalling on gigantic 100k+ Cmd+A selections).
+    const MAX_EXIF_SUMMARY_ITEMS: usize = 2_048;
+    let mut unique_masters: Vec<i64> = Vec::with_capacity(selected_items.len().min(MAX_EXIF_SUMMARY_ITEMS));
+    let mut seen_masters: HashSet<i64> = HashSet::with_capacity(selected_items.len().min(MAX_EXIF_SUMMARY_ITEMS));
+    for it in selected_items.iter().take(MAX_EXIF_SUMMARY_ITEMS) {
+        let mk = snap.master_file_key(it.key);
+        if seen_masters.insert(mk) {
+            unique_masters.push(mk);
+        }
+    }
+    let meta_map = library.metadata_batch(&unique_masters).unwrap_or_default();
+
+    for it in selected_items.iter().take(MAX_EXIF_SUMMARY_ITEMS) {
         if let Some(cam) = item_camera_label(it) {
             let key = cam.to_ascii_lowercase();
             if camera_seen.insert(key) {
@@ -1207,10 +1916,7 @@ pub fn compute_multi_exif_summary(
             max_date = Some(max_date.map_or(d, |m| m.max(d)));
         }
         let mk = snap.master_file_key(it.key);
-        let meta_opt = meta_cache
-            .entry(mk)
-            .or_insert_with(|| library.metadata(mk).ok().flatten());
-        if let Some(meta) = meta_opt.as_ref() {
+        if let Some(meta) = meta_map.get(&mk) {
             if let Some(cd) = meta.capture_date.filter(|v| v.is_finite()) {
                 min_date = Some(min_date.map_or(cd, |m| m.min(cd)));
                 max_date = Some(max_date.map_or(cd, |m| m.max(cd)));
@@ -1407,40 +2113,6 @@ pub fn to_viewer_bg(bg: SurroundBg) -> ViewerBackground {
         SurroundBg::LightGrey => ViewerBackground::LightGrey,
         SurroundBg::White => ViewerBackground::White,
     }
-}
-
-/// Persists a star rating (`0` clears) to the library and optionally writes the
-/// adjacent `.xmp` sidecar through [`WriteGate`] (CLAUDE.md invariant 3: never
-/// embed ratings into originals).
-pub fn rate_file_with_xmp(
-    fs: &dyn SourceFs,
-    gate: &WriteGate,
-    library: &Library,
-    media_path: &Path,
-    file_key: i64,
-    rating: u8,
-    write_xmp: bool,
-) -> Result<(), String> {
-    let clamped = rating.min(5);
-    if write_xmp {
-        let sidecar = mirume_media::xmp::sidecar_path_for(media_path);
-        let existing = match fs.open(&sidecar) {
-            Ok(mut f) => {
-                let mut buf = String::new();
-                f.read_to_string(&mut buf).map_err(|e| format!("read {}: {e}", sidecar.display()))?;
-                Some(buf)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("open {}: {e}", sidecar.display())),
-        };
-        let xmp_rating = (clamped > 0).then_some(clamped as i8);
-        if let Some(updated) = mirume_media::xmp::merge_rating(existing.as_deref(), xmp_rating, None)
-            .map_err(|e| e.to_string())?
-        {
-            gate.write_xmp_sidecar(media_path, &sidecar, updated.as_bytes()).map_err(|e| e.to_string())?;
-        }
-    }
-    library.set_rating(file_key, (clamped > 0).then_some(clamped)).map_err(|e| e.to_string())
 }
 
 /// One item queued inside an export job.
@@ -1750,6 +2422,34 @@ impl PaneNode {
         self.to_ui_with_items(sidebar, immich_albums, &[], tr)
     }
 
+    fn to_ui_with_snapshot(&self, snap: &LibrarySnapshot, tr: &Tr) -> WorkspaceNodeUi {
+        match self {
+            Self::Leaf { pane_id, tabs, active_tab_id, linked_peer } => WorkspaceNodeUi::Leaf {
+                pane_id: *pane_id,
+                tabs: tabs
+                    .iter()
+                    .map(|t| WorkspaceLeafTab {
+                        id: t.id,
+                        title: t.title_with_snapshot(snap, tr),
+                        kind: t.pane_kind(),
+                        scope: t.scope.clone(),
+                        filtered: t.filter.has_active_filters(),
+                    })
+                    .collect(),
+                active_tab_id: *active_tab_id,
+                linked_peer: *linked_peer,
+            },
+            Self::Split { split_id, axis, ratio, first, second } => WorkspaceNodeUi::Split {
+                split_id: *split_id,
+                axis: *axis,
+                ratio: *ratio,
+                first: Box::new(first.to_ui_with_snapshot(snap, tr)),
+                second: Box::new(second.to_ui_with_snapshot(snap, tr)),
+            },
+        }
+    }
+
+    #[allow(dead_code)]
     fn to_ui_with_items(
         &self,
         sidebar: &SidebarData,
@@ -2154,8 +2854,21 @@ impl WorkspaceManager {
     }
 
     pub fn to_persisted(&self) -> PersistedWorkspace {
+        const MAX_PERSISTED_SELECTED_KEYS: usize = 64;
+        let mut root = self.root.clone();
+        root.for_each_tab_mut(&mut |tab| {
+            if tab.selected_keys.len() > MAX_PERSISTED_SELECTED_KEYS {
+                tab.selected_keys.truncate(MAX_PERSISTED_SELECTED_KEYS);
+                if let Some(pk) = tab.selected_key
+                    && !tab.selected_keys.contains(&pk)
+                    && let Some(last) = tab.selected_keys.last_mut()
+                {
+                    *last = pk;
+                }
+            }
+        });
         PersistedWorkspace {
-            root: self.root.clone(),
+            root,
             focused_pane_id: self.focused_pane_id,
         }
     }
@@ -2377,6 +3090,15 @@ impl WorkspaceManager {
         self.to_tree_ui_with_items(sidebar, immich_albums, &[], tr)
     }
 
+    pub fn to_tree_ui_with_snapshot(&self, snap: &LibrarySnapshot, tr: &Tr) -> WorkspaceTreeUi {
+        WorkspaceTreeUi {
+            root: self.root.to_ui_with_snapshot(snap, tr),
+            focused_pane_id: self.focused_pane_id,
+            closed_tabs_count: self.closed_tabs.len(),
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn to_tree_ui_with_items(
         &self,
         sidebar: &SidebarData,
@@ -2406,6 +3128,15 @@ impl WorkspaceManager {
         self.tab_headers_for_focused_pane_with_items(sidebar, immich_albums, &[], tr)
     }
 
+    pub fn tab_headers_for_focused_pane_with_snapshot(&self, snap: &LibrarySnapshot, tr: &Tr) -> Vec<TabHeader> {
+        let active_id = self.focused_pane_active_tab_id();
+        self.focused_pane_tabs()
+            .iter()
+            .map(|t| t.header_with_snapshot(t.id == active_id, snap, tr))
+            .collect()
+    }
+
+    #[allow(dead_code)]
     pub fn tab_headers_for_focused_pane_with_items(
         &self,
         sidebar: &SidebarData,
@@ -3847,5 +4578,399 @@ mod tests {
         assert!(ws.active_tab().viewing);
         assert_eq!(ws.active_tab().selected_key, Some(201));
         assert_eq!(ws.active_tab().selected_keys, vec![201]);
+    }
+
+    #[test]
+    fn project_scope_supports_subfolder_roots_and_materialized_membership() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        let photos = base.join("Photos");
+        let shoot_a = photos.join("ShootA");
+        let shoot_b = photos.join("ShootB");
+        std::fs::create_dir_all(&shoot_a).expect("mkdir a");
+        std::fs::create_dir_all(&shoot_b).expect("mkdir b");
+
+        let lib = Library::open_in_memory().expect("lib");
+        let thumbs = ThumbnailStore::open_in_memory().expect("thumbs");
+        let vol = mirume_fsio::Volume {
+            id: "vol-test".into(),
+            mount_point: base.clone(),
+            is_local: true,
+            fs_type: "apfs".into(),
+        };
+        let parent_root = lib.add_root(&photos.to_string_lossy(), &vol).expect("add parent root");
+        let keys = lib
+            .apply_listing(
+                parent_root.key,
+                &vol.id,
+                &[
+                    mirume_core::ObservedFile {
+                        rel: "ShootA/a1.jpg".into(),
+                        kind: MediaKind::Image,
+                        size: 100,
+                        modified: Some(10.0),
+                    },
+                    mirume_core::ObservedFile {
+                        rel: "ShootB/b1.jpg".into(),
+                        kind: MediaKind::Image,
+                        size: 100,
+                        modified: Some(20.0),
+                    },
+                ],
+                &[],
+            )
+            .expect("listing");
+
+        // 1. Subfolder project root inside an ancestor library root includes ONLY ShootA.
+        let sub_scope = ActiveProjectScope {
+            roots: vec![shoot_a.clone()],
+            root_ids: HashSet::new(),
+            member_file_keys: HashSet::new(),
+        };
+        let snap_sub = read_snapshot_with_project(&lib, &thumbs, None, Some(&sub_scope));
+        assert_eq!(snap_sub.items.len(), 1);
+        assert_eq!(snap_sub.items[0].key, keys[0]);
+
+        // 2. Materialized `membership` matches files even when `project_root` is empty.
+        let mem_scope = ActiveProjectScope {
+            roots: Vec::new(),
+            root_ids: HashSet::new(),
+            member_file_keys: HashSet::from([keys[1]]),
+        };
+        let snap_mem = read_snapshot_with_project(&lib, &thumbs, None, Some(&mem_scope));
+        assert_eq!(snap_mem.items.len(), 1);
+        assert_eq!(snap_mem.items[0].key, keys[1]);
+        assert_eq!(snap_mem.sidebar_data.roots.len(), 1);
+
+        // 3. Classify legacy `.imagelancer` & `.imagelancerstyle` paths.
+        assert_eq!(
+            crate::wave3_actions::classify_opened_path(Path::new("/tmp/Old.imagelancer")),
+            crate::wave3_actions::OpenedFileKind::Project
+        );
+        assert_eq!(
+            crate::wave3_actions::classify_opened_path(Path::new("/tmp/Film.imagelancerstyle")),
+            crate::wave3_actions::OpenedFileKind::Style
+        );
+    }
+
+    #[test]
+    fn unlinked_immich_assets_appear_in_immich_scopes_only() {
+        let lib = Library::open_in_memory().expect("lib");
+        let thumbs = ThumbnailStore::open_in_memory().expect("thumbs");
+        lib.upsert_immich_account(&mirume_db::ImmichAccountRecord {
+            id: "acc-uuid-1".into(),
+            server_url: "https://photos.example.com".into(),
+            user_id: "user-1".into(),
+            display_name: "Marco".into(),
+            is_admin: false,
+            last_sync_at: Some(1_700_000_000.0),
+            last_asset_updated_at: Some(1_700_000_000.0),
+        })
+        .expect("account");
+        lib.upsert_immich_assets(&[
+            mirume_db::ImmichAssetRecord {
+                asset_id: "immich-asset-live-1".into(),
+                account_id: "acc-uuid-1".into(),
+                owner_id: "user-1".into(),
+                library_id: None,
+                original_path: "/usr/src/app/upload/2026/IMG_0001.HEIC".into(),
+                local_path: None,
+                checksum: None,
+                asset_type: "IMAGE".into(),
+                is_trashed: false,
+                is_favorite: false,
+                rating: Some(4),
+                description: None,
+                width: Some(4032),
+                height: Some(3024),
+                make: Some("Apple".into()),
+                model: Some("iPhone 16 Pro".into()),
+                lens_model: None,
+                date_time_original: Some(1_700_000_100.0),
+                time_zone: None,
+                iso: None,
+                f_number: None,
+                exposure_time_s: None,
+                focal_length_mm: None,
+                duration_ms: None,
+                file_created_at: 1_700_000_100.0,
+                file_modified_at: 1_700_000_100.0,
+                updated_at: 1_700_000_100.0,
+                file_key: None,
+                visibility: Some("timeline".into()),
+            },
+            mirume_db::ImmichAssetRecord {
+                asset_id: "immich-asset-bin-1".into(),
+                account_id: "acc-uuid-1".into(),
+                owner_id: "user-1".into(),
+                library_id: None,
+                original_path: "/usr/src/app/upload/2026/TRASH.JPG".into(),
+                local_path: None,
+                checksum: None,
+                asset_type: "IMAGE".into(),
+                is_trashed: true,
+                is_favorite: false,
+                rating: None,
+                description: None,
+                width: Some(2000),
+                height: Some(1500),
+                make: None,
+                model: None,
+                lens_model: None,
+                date_time_original: Some(1_700_000_200.0),
+                time_zone: None,
+                iso: None,
+                f_number: None,
+                exposure_time_s: None,
+                focal_length_mm: None,
+                duration_ms: None,
+                file_created_at: 1_700_000_200.0,
+                file_modified_at: 1_700_000_200.0,
+                updated_at: 1_700_000_200.0,
+                file_key: None,
+                visibility: Some("timeline".into()),
+            },
+        ])
+        .expect("assets");
+        lib.upsert_immich_album(&mirume_db::ImmichAlbumRecord {
+            id: "alb-1".into(),
+            account_id: "acc-uuid-1".into(),
+            name: "Kyoto".into(),
+            owner_user_id: "user-1".into(),
+            owner_name: "Marco".into(),
+            role: "owner".into(),
+            is_shared: false,
+            asset_count: 1,
+            updated_at: 1_700_000_100.0,
+            last_modified_asset_at: Some(1_700_000_100.0),
+        })
+        .expect("album");
+        lib.set_immich_album_assets("alb-1", &["immich-asset-live-1".into()]).expect("album members");
+
+        let snap = read_snapshot_with_project(&lib, &thumbs, None, None);
+        assert!(snap.immich_connected);
+        assert_eq!(snap.immich_remote_items.len(), 2);
+        assert_eq!(snap.immich_remote_asset_ids.len(), 2);
+
+        let filter = GridFilter::default();
+        // Local `AllMedia` stays empty (remote-only Immich items don't pollute local folders).
+        let (all_local, _) = filter_and_sort_items(&snap, &SidebarScope::AllMedia, &filter);
+        assert!(all_local.is_empty());
+
+        // `ImmichAll` and `ImmichAlbum("alb-1")` show the live remote asset!
+        let (immich_all, _) = filter_and_sort_items(&snap, &SidebarScope::ImmichAll, &filter);
+        assert_eq!(immich_all.len(), 1);
+        assert_eq!(
+            snap.immich_remote_asset_ids.get(&immich_all[0].key).map(String::as_str),
+            Some("immich-asset-live-1")
+        );
+
+        let (immich_alb, _) = filter_and_sort_items(&snap, &SidebarScope::ImmichAlbum("alb-1".into()), &filter);
+        assert_eq!(immich_alb.len(), 1);
+        assert_eq!(immich_alb[0].key, immich_all[0].key);
+
+        // `ImmichBin` shows the trashed remote asset!
+        let (immich_bin, _) = filter_and_sort_items(&snap, &SidebarScope::ImmichBin, &filter);
+        assert_eq!(immich_bin.len(), 1);
+        assert_eq!(
+            snap.immich_remote_asset_ids.get(&immich_bin[0].key).map(String::as_str),
+            Some("immich-asset-bin-1")
+        );
+
+        // Adding a newer empty `"default"` ("Immich") row must NOT shadow the real synced account!
+        lib.upsert_immich_account(&mirume_db::ImmichAccountRecord {
+            id: "default".into(),
+            server_url: "https://photos.example.com".into(),
+            user_id: String::new(),
+            display_name: "Immich".into(),
+            is_admin: false,
+            last_sync_at: None,
+            last_asset_updated_at: None,
+        })
+        .expect("default account");
+        let primary = primary_immich_account(&lib).expect("primary account");
+        assert_eq!(primary.id, "acc-uuid-1");
+    }
+
+    #[test]
+    fn in_memory_root_removal_triage_patch_and_persisted_selection_cap() {
+        let lib = Library::open_in_memory().expect("db");
+        let thumbs = ThumbnailStore::open_in_memory().expect("thumbs");
+        let vol = mirume_fsio::Volume {
+            id: "vol-1".into(),
+            mount_point: PathBuf::from("/"),
+            is_local: true,
+            fs_type: "apfs".into(),
+        };
+        let r1 = lib.add_root("/shoot-one", &vol).expect("r1");
+        let r2 = lib.add_root("/shoot-two", &vol).expect("r2");
+        let k1 = lib
+            .apply_listing(
+                r1.key,
+                &vol.id,
+                &[
+                    mirume_core::ObservedFile { rel: "a.jpg".into(), kind: MediaKind::Image, size: 10, modified: Some(1.0) },
+                    mirume_core::ObservedFile { rel: "b.jpg".into(), kind: MediaKind::Image, size: 20, modified: Some(2.0) },
+                ],
+                &[],
+            )
+            .expect("k1");
+        let k2 = lib
+            .apply_listing(
+                r2.key,
+                &vol.id,
+                &[mirume_core::ObservedFile { rel: "c.jpg".into(), kind: MediaKind::Image, size: 30, modified: Some(3.0) }],
+                &[],
+            )
+            .expect("k2");
+
+        let mut snap = read_snapshot_with_project(&lib, &thumbs, None, None);
+        assert_eq!(snap.items.len(), 3);
+        assert_eq!(snap.sidebar_data.all_count, 3);
+        assert_eq!(snap.sidebar_data.roots.len(), 2);
+
+        // Instant in-memory triage patch updates rating + bin counts without reloading SQLite.
+        snap.patch_triage_in_memory(&[TriagePatch {
+            item_key: k2[0],
+            rating: Some(5),
+            is_rejected: false,
+            label: Some("Green".into()),
+            is_binned: true,
+        }]);
+        let patched = snap.item_by_key(k2[0]).expect("item_by_key");
+        assert_eq!(patched.rating, Some(5));
+        assert_eq!(patched.label.as_deref(), Some("Green"));
+        assert!(patched.is_binned);
+        assert_eq!(snap.sidebar_data.binned_count, 1);
+        assert_eq!(snap.sidebar_data.all_count, 2);
+
+        // Instant in-memory root removal hides r1 immediately while keeping r2 intact.
+        snap.remove_root_in_memory(r1.key);
+        assert_eq!(snap.items.len(), 1);
+        assert!(snap.item_by_key(k1[0]).is_none());
+        assert!(snap.item_by_key(k2[0]).is_some());
+        assert_eq!(snap.sidebar_data.roots.len(), 1);
+        assert_eq!(snap.sidebar_data.roots[0].key, r2.key);
+
+        // Workspace persistence caps huge multi-selections (e.g. Cmd+A on 300k items) to 64 keys.
+        let mut ws = WorkspaceManager::new(WorkspaceTab::new(1, SidebarScope::AllMedia));
+        ws.active_tab_mut().selected_key = Some(999);
+        ws.active_tab_mut().selected_keys = (1..=500).collect();
+        let persisted = ws.to_persisted();
+        let saved_keys = match &persisted.root {
+            PaneNode::Leaf { tabs, .. } => &tabs[0].selected_keys,
+            PaneNode::Split { .. } => panic!("expected leaf"),
+        };
+        assert_eq!(saved_keys.len(), 64);
+        assert!(saved_keys.contains(&999), "primary selected_key must be preserved in persisted cap");
+    }
+}
+
+/// Timing harness for the culling and search hot path on a 300k-item library.
+/// Run with `cargo test -p mirume-app --release -- --ignored --nocapture refilter_bench`.
+#[cfg(test)]
+mod refilter_bench {
+    use super::*;
+    use std::time::Instant;
+
+    fn big_snapshot(n: i64) -> LibrarySnapshot {
+        let items = (0..n)
+            .map(|key| SessionItem {
+                key,
+                root_key: 1,
+                path: PathBuf::from(format!("/Volumes/NAS/Photos/2026/{:03}/IMG_{key:07}.ARW", key / 500)),
+                rel_path: format!("2026/{:03}/IMG_{key:07}.ARW", key / 500),
+                kind: MediaKind::Raw,
+                size: 24_000_000 + (key as u64 % 1000),
+                modified: None,
+                // Scan order roughly follows capture time, with local shuffles (bursts, two cameras).
+                modified_secs: Some(1_700_000_000.0 + (key * 10) as f64 + ((key * 7919) % 97) as f64),
+                pixel_size: Some((6000, 4000)),
+                orientation: Some(1),
+                rating: (key % 7 == 0).then_some(3),
+                is_rejected: false,
+                label: (key % 11 == 0).then(|| "red".to_owned()),
+                camera_make: Some("SONY".into()),
+                camera_model: Some("ILCE-7M4".into()),
+                has_edit: false,
+                has_note: false,
+                is_binned: false,
+                duration_seconds: None,
+            })
+            .collect();
+        let mut snap = LibrarySnapshot { items, ..Default::default() };
+        snap.rebuild_key_index();
+        snap
+    }
+
+    /// The in-place culling path decides membership with `ItemPredicate::passes`; it must agree
+    /// with the full refilter for every scope and filter, or a rating change could leave a stale grid.
+    #[test]
+    fn item_predicate_agrees_with_full_refilter() {
+        let mut snap = big_snapshot(3_000);
+        for it in snap.items.iter_mut() {
+            it.is_binned = it.key % 13 == 0;
+            it.is_rejected = it.key % 17 == 0;
+            if it.key % 5 == 0 {
+                it.camera_model = None;
+            }
+        }
+        snap.rebuild_key_index();
+        let scopes = [
+            SidebarScope::AllMedia,
+            SidebarScope::Bin,
+            SidebarScope::Root(1),
+            SidebarScope::Folder { root_key: 1, rel_prefix: "2026/003".into() },
+            SidebarScope::Folder { root_key: 1, rel_prefix: "2026/003/".into() },
+            SidebarScope::Camera("ILCE-7M4".into()),
+            SidebarScope::UnknownCamera,
+        ];
+        let filters = [
+            GridFilter::default(),
+            GridFilter { rating: RatingFilter::AtLeast(3), ..Default::default() },
+            GridFilter { rating: RatingFilter::Unrated, hide_rejected: true, ..Default::default() },
+            GridFilter { rating: RatingFilter::RejectedOnly, ..Default::default() },
+            GridFilter { labels: vec!["Red".into()], ..Default::default() },
+            GridFilter { search: "IMG_00012".into(), ..Default::default() },
+            GridFilter { search: "2026/004".into(), sort: SortMode::Rating, ..Default::default() },
+        ];
+        for scope in &scopes {
+            for filter in &filters {
+                let (full, _) = filter_and_sort_items_multi(&snap, scope, &[], filter);
+                let mut full_keys: Vec<i64> = full.iter().map(|i| i.key).collect();
+                full_keys.sort_unstable();
+                let pred = ItemPredicate::new(scope, &[], filter);
+                let pred_keys: Vec<i64> =
+                    snap.items.iter().filter(|it| pred.passes(&snap, it)).map(|it| it.key).collect();
+                assert_eq!(full_keys, pred_keys, "{scope:?} {filter:?}");
+            }
+        }
+        // Folder scope with Windows separators and a sibling that only shares the prefix.
+        assert!(rel_under_prefix("2026\\003\\a.jpg", "2026/003"));
+        assert!(rel_under_prefix("2026/003", "2026/003/"));
+        assert!(!rel_under_prefix("2026/0030/a.jpg", "2026/003"));
+        assert!(contains_ascii_ci("2026/IMG_0001.ARW", "img_0001"));
+        assert!(!contains_ascii_ci("IMG", "img_"));
+    }
+
+    #[test]
+    #[ignore = "timing harness, run explicitly in release"]
+    fn refilter_bench() {
+        let snap = big_snapshot(300_000);
+        for (name, filter) in [
+            ("all, date newest", GridFilter { sort: SortMode::DateNewest, ..Default::default() }),
+            ("all, rating sort", GridFilter { sort: SortMode::Rating, ..Default::default() }),
+            ("search 'img_01'", GridFilter { search: "img_01".into(), ..Default::default() }),
+        ] {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = Instant::now();
+                let (items, _) = filter_and_sort_items_multi(&snap, &SidebarScope::AllMedia, &[], &filter);
+                let roles = compute_visible_copy_rail_roles(&snap, &items);
+                std::hint::black_box((&items, &roles));
+                best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            println!("refilter_bench {name}: {best:.1} ms (best of 5)");
+        }
     }
 }

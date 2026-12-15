@@ -229,6 +229,14 @@ impl GridModel {
         }
     }
 
+    /// Installs a pre-shared `Arc` of Virtual-Copy rail roles in O(1) using pointer identity.
+    pub fn set_copy_rail_roles_arc(&mut self, roles: Arc<HashMap<i64, CopyGroupRole>>) {
+        if !Arc::ptr_eq(&self.copy_rails, &roles) {
+            self.copy_rails = roles;
+            self.dirty = true;
+        }
+    }
+
     /// Returns the Virtual-Copy rail role for `id` (`Solo` when absent).
     pub fn copy_rail_role(&self, id: i64) -> CopyGroupRole {
         self.copy_rails.get(&id).copied().unwrap_or(CopyGroupRole::Solo)
@@ -238,6 +246,14 @@ impl GridModel {
     pub fn set_paired_items(&mut self, paired: HashSet<i64>) {
         if *self.paired_items != paired {
             self.paired_items = Arc::new(paired);
+            self.dirty = true;
+        }
+    }
+
+    /// Installs a pre-shared `Arc` of paired RAW+JPG item ids in O(1) using pointer identity.
+    pub fn set_paired_items_arc(&mut self, paired: Arc<HashSet<i64>>) {
+        if !Arc::ptr_eq(&self.paired_items, &paired) {
+            self.paired_items = paired;
             self.dirty = true;
         }
     }

@@ -534,6 +534,25 @@ pub fn sync_sidebar_vibrancy_frame(window: &Window, enabled: bool, sidebar_width
     });
 }
 
+/// Configures a secondary window to behave like a native macOS Preferences window:
+/// zoom/fullscreen disabled, window tabbing disallowed, and able to appear over a
+/// full-screen library window on the active Space.
+pub fn configure_preferences_window(window: &Window) {
+    let Some(w) = ns_window(window) else { return };
+    if let Some(zoom) = w.standardWindowButton(NSWindowButton::ZoomButton) {
+        zoom.setEnabled(false);
+    }
+    // `NSWindowTabbingModeDisallowed = 2`
+    // `NSWindowCollectionBehaviorMoveToActiveSpace = 1 << 1`,
+    // `NSWindowCollectionBehaviorFullScreenAuxiliary = 1 << 8`.
+    // SAFETY: standard `NSWindow` setters on the main thread.
+    unsafe {
+        let _: () = msg_send![&w, setTabbingMode: 2isize];
+        let behavior: usize = (1usize << 1) | (1usize << 8);
+        let _: () = msg_send![&w, setCollectionBehavior: behavior];
+    }
+}
+
 /// Releases any tracked behind-window vibrancy view when a window closes.
 pub fn remove_window_vibrancy(window: &Window) {
     let Some(w) = ns_window(window) else { return };

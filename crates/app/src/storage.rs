@@ -37,7 +37,7 @@ pub fn default_data_dir() -> Option<PathBuf> {
     }
 }
 
-fn is_release_channel_bundle() -> bool {
+pub(crate) fn is_release_channel_bundle() -> bool {
     #[cfg(target_os = "macos")]
     {
         if let Ok(exe) = std::env::current_exe()

@@ -221,7 +221,8 @@ impl<'a> ImmichMirror<'a> {
 
         // 3. Albums & shared album membership.
         on_progress(SyncPhase::Albums);
-        let (album_count, albums_refreshed) = self.refresh_albums(&account.user_id, &mapper)?;
+        let (album_count, albums_refreshed) =
+            self.refresh_albums(&account.user_id, report.was_initial_sync, &mapper)?;
         report.albums = album_count;
         report.albums_refreshed = albums_refreshed;
 
@@ -245,15 +246,37 @@ impl<'a> ImmichMirror<'a> {
             .map(|m| (m.server_prefix.as_str(), m.local_prefix.as_str()))
             .collect();
         let mapper = ImmichPathMapper::from_pairs(&pairs);
-        self.refresh_albums(&account.user_id, &mapper)
+        self.refresh_albums(&account.user_id, false, &mapper)
     }
 
-    fn refresh_albums(&self, user_id: &str, mapper: &ImmichPathMapper) -> Result<(usize, usize)> {
+    fn refresh_albums(
+        &self,
+        user_id: &str,
+        was_initial_sync: bool,
+        mapper: &ImmichPathMapper,
+    ) -> Result<(usize, usize)> {
+        let known: HashMap<String, ImmichAlbumRecord> = self
+            .library
+            .immich_albums(&self.account_id)?
+            .into_iter()
+            .map(|a| (a.id.clone(), a))
+            .collect();
+        let member_counts = self.library.immich_album_member_counts(&self.account_id)?;
         let listed = self.client.list_albums(None, None)?;
         let mut refreshed = 0usize;
         for dto in &listed {
             let record = album_record_from_dto(dto, &self.account_id, user_id);
+            let unchanged = !was_initial_sync
+                && known.get(&record.id).is_some_and(|prev| {
+                    prev.updated_at == record.updated_at
+                        && prev.asset_count == record.asset_count
+                        && prev.last_modified_asset_at == record.last_modified_asset_at
+                        && member_counts.get(&record.id).copied() == Some(record.asset_count)
+                });
             self.library.upsert_immich_album(&record)?;
+            if unchanged {
+                continue;
+            }
             let members = self.client.album_assets(&dto.id, true)?;
             let foreign: Vec<ImmichAssetRecord> = members
                 .iter()

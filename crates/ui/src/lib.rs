@@ -5,6 +5,7 @@
 //! layer goes ([`chrome::Output::content`]).
 
 pub mod chrome;
+pub mod design;
 pub mod dialogs;
 pub mod grid_ui;
 pub mod i18n;

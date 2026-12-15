@@ -1558,4 +1558,97 @@ mod tests {
         let p_after = h.px(&buf_after, cx, cy);
         assert!(p_after[2] > 140 && p_after[1] < 60, "late gen 0 green must not overwrite gen 1 blue, got {p_after:?}");
     }
+
+    #[test]
+    fn scroll_away_skips_decode_and_upload_for_offscreen_in_flight_tile() {
+        let Some(h) = Harness::new(260, 140) else { return };
+
+        struct GateSource {
+            jpeg: Vec<u8>,
+            first_entered: Arc<(Mutex<bool>, Condvar)>,
+            release_first: Arc<(Mutex<bool>, Condvar)>,
+        }
+        struct SharedGateSource(Arc<GateSource>);
+        struct SharedGateReader(Arc<GateSource>);
+        impl ThumbnailSource for SharedGateSource {
+            fn open_reader(&self) -> Result<Box<dyn ThumbnailReader>, SourceError> {
+                Ok(Box::new(SharedGateReader(self.0.clone())))
+            }
+        }
+        impl ThumbnailReader for SharedGateReader {
+            fn read(&mut self, id: i64, out: &mut Vec<u8>) -> Result<bool, SourceError> {
+                out.clear();
+                if id == 1 {
+                    {
+                        let (lk, cv) = &*self.0.first_entered;
+                        *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        cv.notify_all();
+                    }
+                    let (lk, cv) = &*self.0.release_first;
+                    let mut go = lk.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*go {
+                        go = cv.wait(go).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                out.extend_from_slice(&self.0.jpeg);
+                Ok(true)
+            }
+        }
+
+        let first_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let source = SharedGateSource(Arc::new(GateSource {
+            jpeg: solid_jpeg(64, 48, [40, 200, 60]),
+            first_entered: first_entered.clone(),
+            release_first: release_first.clone(),
+        }));
+
+        let params = Params { viewport_w: h.w as f64, viewport_h: h.h as f64, tile: 100.0, ..Params::default() };
+        let items: Vec<Item> = (1..=400)
+            .map(|id| Item { id, key: 1000 - id, day: 7, aspect: 4.0 / 3.0, kind: MediaKind::Image })
+            .collect();
+        let mut model = GridModel::new(items, SortOrder::NewestFirst, params, 1.0);
+        let mut renderer = GridRenderer::new(
+            &h.gpu.device,
+            &h.gpu.queue,
+            h.format,
+            &source,
+            RenderOptions { threads: 1, ahead: 0.0, behind: 0.0, ..Default::default() },
+        )
+        .expect("renderer");
+
+        // Start reading tile 1 at the top, and wait for the single worker to enter `read(1)`.
+        let _ = h.step(&model, &mut renderer);
+        {
+            let (lk, cv) = &*first_entered;
+            let mut entered = lk.lock().unwrap_or_else(|e| e.into_inner());
+            while !*entered {
+                entered = cv.wait(entered).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        // Scroll all the way to the bottom BEFORE tile 1 finishes reading!
+        model.set_scroll_fraction(1.0);
+        let _ = h.step(&model, &mut renderer);
+
+        // Release tile 1's blocked read: it must skip decode & upload because it scrolled off-screen!
+        {
+            let (lk, cv) = &*release_first;
+            *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        let _ = h.render_settled(&model, &mut renderer);
+
+        // Tile 1 must NOT have been uploaded into the GPU cache; bottom tiles must be resident.
+        let cache = super::lock(&renderer.cache);
+        let class = cache.class;
+        assert!(
+            !cache.pool.has_variant(1, class, false),
+            "scrolled-away in-flight tile 1 must skip decode and GPU upload"
+        );
+        assert!(
+            cache.pool.has_variant(400, class, false),
+            "bottom visible tile 400 must be uploaded after scrolling"
+        );
+    }
 }

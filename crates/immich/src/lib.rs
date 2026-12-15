@@ -27,7 +27,7 @@ pub use mirror::{
     ALBUM_BULK_CHUNK_LIMIT, AlbumWriteOutcome, DEFAULT_SYNC_INTERVAL_SECS, DELTA_SYNC_OVERLAP_SECS, ImmichAlbumWriter,
     ImmichMirror, SyncPhase, SyncReport, album_record_from_dto, asset_record_from_dto, lookup_mirrored_metadata,
 };
-pub use preview::{ImmichPreviewResolver, PreviewOrigin, ResolvedPreview};
+pub use preview::{ImmichPreviewResolver, PreviewDiscoveryCache, PreviewOrigin, ResolvedPreview};
 pub use publisher::{
     ImmichEditPublisher, ImmichPublishGuard, PublishCandidate, PublishConfig, PublishFormat, PublishOutcome,
     RootProblem,

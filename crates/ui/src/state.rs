@@ -2184,6 +2184,7 @@ pub enum Action {
     TearOffTabToNewWindow(u64),
     // Settings / Cache / Immich / Team
     ClearThumbnailCache,
+    RevealDebugLog,
     ImmichSaveConfig {
         server_url: String,
         api_key: Option<String>,

@@ -950,3 +950,24 @@ fn edit_publisher_guard_write_gate_stacking_and_reset_removal() {
     // Original RAW is 100% untouched.
     assert_eq!(std::fs::read(&orig_path).expect("read original"), b"ORIGINAL-RAW-DATA");
 }
+
+#[test]
+fn https_client_attempts_tls_instead_of_unsecured_transport_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.write_all(b"not-tls-handshake\r\n");
+            let _ = stream.flush();
+        }
+    });
+
+    let client = ImmichClient::new(&format!("https://127.0.0.1:{}", addr.port()), "test-key").expect("https client");
+    let err = client.ping().expect_err("non-TLS server must fail TLS handshake");
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("TLS required, but transport is unsecured"),
+        "ureq must have rustls TLS transport enabled, got: {msg}"
+    );
+    let _ = srv.join();
+}

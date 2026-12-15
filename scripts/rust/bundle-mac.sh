@@ -363,15 +363,15 @@ DOC_TYPES='  <key>CFBundleDocumentTypes</key>
       <key>CFBundleTypeName</key><string>Mirume Project</string>
       <key>CFBundleTypeRole</key><string>Editor</string>
       <key>LSHandlerRank</key><string>Owner</string>
-      <key>LSItemContentTypes</key><array><string>wtf.laux.mirume.project</string></array>
-      <key>CFBundleTypeExtensions</key><array><string>mirume</string></array>
+      <key>LSItemContentTypes</key><array><string>wtf.laux.mirume.project</string><string>wtf.laux.imagelancer.project</string></array>
+      <key>CFBundleTypeExtensions</key><array><string>mirume</string><string>imagelancer</string></array>
     </dict>
     <dict>
       <key>CFBundleTypeName</key><string>Mirume Style</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>LSHandlerRank</key><string>Owner</string>
-      <key>LSItemContentTypes</key><array><string>wtf.laux.mirume.style</string></array>
-      <key>CFBundleTypeExtensions</key><array><string>mirumestyle</string></array>
+      <key>LSItemContentTypes</key><array><string>wtf.laux.mirume.style</string><string>wtf.laux.imagelancer.style</string></array>
+      <key>CFBundleTypeExtensions</key><array><string>mirumestyle</string><string>imagelancerstyle</string></array>
     </dict>
     <dict>
       <key>CFBundleTypeName</key><string>Folder</string>

@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use mirume_db::Library;
 use mirume_fsio::SourceFs;
@@ -48,26 +48,48 @@ struct DiscoveredNasRoot {
     extension: String,
 }
 
+/// Thread-safe shared cache of discovered per-account NAS `thumbs_root` paths
+/// and preview extensions, so short-lived [`ImmichPreviewResolver`] instances
+/// across worker threads avoid repeated SQLite and SMB extension probes.
+#[derive(Debug, Default)]
+pub struct PreviewDiscoveryCache {
+    discovered: RwLock<HashMap<String, DiscoveredNasRoot>>,
+}
+
+impl PreviewDiscoveryCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        self.discovered.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 /// Resolves 1440px Immich previews from `thumbs.sqlite`, mounted NAS `thumbs_root`,
 /// or HTTP fallback.
 pub struct ImmichPreviewResolver<'a> {
     library: &'a Library,
     fs: &'a dyn SourceFs,
-    discovered: RwLock<HashMap<String, DiscoveredNasRoot>>,
+    cache: Arc<PreviewDiscoveryCache>,
 }
 
 impl<'a> ImmichPreviewResolver<'a> {
     pub fn new(library: &'a Library, fs: &'a dyn SourceFs) -> Self {
-        Self {
-            library,
-            fs,
-            discovered: RwLock::new(HashMap::new()),
-        }
+        Self::with_shared_cache(library, fs, Arc::new(PreviewDiscoveryCache::new()))
+    }
+
+    pub fn with_shared_cache(
+        library: &'a Library,
+        fs: &'a dyn SourceFs,
+        cache: Arc<PreviewDiscoveryCache>,
+    ) -> Self {
+        Self { library, fs, cache }
     }
 
     /// Clears cached per-account NAS root/extension hints (e.g. after remount).
     pub fn reset(&self) {
-        self.discovered.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.cache.clear();
     }
 
     /// Resolves preview bytes for `asset_id`.
@@ -140,11 +162,11 @@ impl<'a> ImmichPreviewResolver<'a> {
         owner_id: &str,
         asset_id: &str,
     ) -> Option<(PathBuf, Vec<u8>)> {
-        if asset_id.len() < 4 || owner_id.is_empty() {
+        if asset_id.len() < 4 || !asset_id.is_ascii() || owner_id.is_empty() {
             return None;
         }
         // Fast path: reuse previously discovered media root & extension for this account.
-        if let Some(hint) = self.discovered.read().unwrap_or_else(|e| e.into_inner()).get(account_id).cloned() {
+        if let Some(hint) = self.cache.discovered.read().unwrap_or_else(|e| e.into_inner()).get(account_id).cloned() {
             let path = PathBuf::from(&hint.media_root_local)
                 .join("thumbs")
                 .join(owner_id)
@@ -163,7 +185,7 @@ impl<'a> ImmichPreviewResolver<'a> {
         for candidate in ImmichPreviewLocator::candidates(&root, owner_id, asset_id) {
             if let Some(bytes) = read_source_file(self.fs, &candidate) {
                 if let Some(ext) = candidate.extension().and_then(|e| e.to_str()) {
-                    self.discovered.write().unwrap_or_else(|e| e.into_inner()).insert(
+                    self.cache.discovered.write().unwrap_or_else(|e| e.into_inner()).insert(
                         account_id.to_owned(),
                         DiscoveredNasRoot {
                             media_root_local: root.clone(),

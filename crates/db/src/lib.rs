@@ -38,7 +38,7 @@ pub use smart_album::{CompiledSql, SmartAlbumSqlCompiler};
 pub use team::{TeamApplyReport, TeamMembership, TeamRootMappedBy, TeamRootState};
 pub use upgrade::UpgradeReport;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -49,6 +49,18 @@ use mirume_core::{FileMetadata, MediaKind, ObservedFile};
 use mirume_fsio::write::WriteGate;
 use rusqlite::hooks::Action;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+
+/// Batch edit entry for a master file: `(file_key, Some((recipe_bytes, recipe_hash)) | None)`.
+pub type MasterEditBatchEntry<'a> = (i64, Option<(&'a [u8], &'a str)>);
+
+/// Batch edit entry for a virtual copy: `(copy_id, Some((recipe_bytes, recipe_hash)) | None)`.
+pub type CopyEditBatchEntry<'a> = (&'a str, Option<(&'a [u8], &'a str)>);
+
+/// Batch triage entry for a master file: `(file_key, rating, is_rejected, label, is_binned)`.
+pub type MasterTriageBatchEntry<'a> = (i64, Option<u8>, bool, Option<&'a str>, bool);
+
+/// Batch triage entry for a virtual copy: `(copy_id, rating, is_rejected, label, is_binned)`.
+pub type CopyTriageBatchEntry<'a> = (&'a str, Option<u8>, bool, Option<&'a str>, bool);
 
 #[derive(Debug)]
 pub enum DbError {
@@ -151,16 +163,30 @@ pub struct ChangeBatch {
     pub rows: Vec<(String, Op, i64)>,
 }
 
+/// Lightweight post-commit notification listing only the tables touched by a transaction.
+///
+/// Unlike [`ChangeBatch`], table-only subscribers never allocate a per-row entry in the
+/// SQLite `update_hook`, keeping 100k–300k-row scans and folder removals allocation-free.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableChangeBatch {
+    pub revision: u64,
+    pub tables: BTreeSet<String>,
+}
+
 type Pending = Arc<Mutex<Vec<(String, Op, i64)>>>;
+type PendingTables = Arc<Mutex<BTreeSet<String>>>;
 
 pub struct Library {
     writer: Mutex<Connection>,
     readers: Vec<Mutex<Connection>>,
     next_reader: AtomicU64,
     pending: Pending,
+    pending_tables: PendingTables,
     tx_dirty: Arc<AtomicBool>,
     subscriber_count: Arc<AtomicUsize>,
+    table_subscriber_count: Arc<AtomicUsize>,
     subscribers: Mutex<Vec<mpsc::Sender<Arc<ChangeBatch>>>>,
+    table_subscribers: Mutex<Vec<mpsc::Sender<Arc<TableChangeBatch>>>>,
     revision: AtomicU64,
     path: Option<PathBuf>,
 }
@@ -227,14 +253,24 @@ impl Library {
 
     fn assemble(mut writer: Connection, readers: Vec<Mutex<Connection>>, path: Option<PathBuf>) -> Result<Self> {
         let pending: Pending = Arc::new(Mutex::new(Vec::new()));
+        let pending_tables: PendingTables = Arc::new(Mutex::new(BTreeSet::new()));
         let tx_dirty = Arc::new(AtomicBool::new(false));
         let subscriber_count = Arc::new(AtomicUsize::new(0));
+        let table_subscriber_count = Arc::new(AtomicUsize::new(0));
         let sink = Arc::clone(&pending);
+        let tables_sink = Arc::clone(&pending_tables);
         let dirty_hook = Arc::clone(&tx_dirty);
         let sub_count_hook = Arc::clone(&subscriber_count);
+        let table_sub_count_hook = Arc::clone(&table_subscriber_count);
         writer.update_hook(Some(move |action: Action, _db: &str, table: &str, rowid: i64| {
             dirty_hook.store(true, Ordering::Relaxed);
-            // Zero per-row mutex lock or String allocation during 300k scans when 0 subscribers listen.
+            if table_sub_count_hook.load(Ordering::Relaxed) > 0 {
+                let mut set = lock(&tables_sink);
+                if !set.contains(table) {
+                    set.insert(table.to_owned());
+                }
+            }
+            // Zero per-row mutex lock or String allocation during 300k scans/deletes when 0 row subscribers listen.
             if sub_count_hook.load(Ordering::Relaxed) == 0 {
                 return;
             }
@@ -250,9 +286,12 @@ impl Library {
             readers,
             next_reader: AtomicU64::new(0),
             pending,
+            pending_tables,
             tx_dirty,
             subscriber_count,
+            table_subscriber_count,
             subscribers: Mutex::new(Vec::new()),
+            table_subscribers: Mutex::new(Vec::new()),
             revision: AtomicU64::new(0),
             path,
         })
@@ -262,12 +301,22 @@ impl Library {
         self.path.as_deref()
     }
 
-    /// Receives every committed change from now on.
+    /// Receives every committed change (including per-row IDs) from now on.
     pub fn subscribe(&self) -> mpsc::Receiver<Arc<ChangeBatch>> {
         let (tx, rx) = mpsc::channel();
         let mut subs = lock(&self.subscribers);
         subs.push(tx);
         self.subscriber_count.store(subs.len(), Ordering::Relaxed);
+        rx
+    }
+
+    /// Receives lightweight table-only committed change notifications (zero per-row allocation
+    /// in SQLite's `update_hook`).
+    pub fn subscribe_tables(&self) -> mpsc::Receiver<Arc<TableChangeBatch>> {
+        let (tx, rx) = mpsc::channel();
+        let mut subs = lock(&self.table_subscribers);
+        subs.push(tx);
+        self.table_subscriber_count.store(subs.len(), Ordering::Relaxed);
         rx
     }
 
@@ -284,6 +333,9 @@ impl Library {
         if self.subscriber_count.load(Ordering::Relaxed) > 0 {
             lock(&self.pending).clear();
         }
+        if self.table_subscriber_count.load(Ordering::Relaxed) > 0 {
+            lock(&self.pending_tables).clear();
+        }
         let tx = conn.transaction()?;
         let out = match f(&tx) {
             Ok(v) => v,
@@ -293,6 +345,9 @@ impl Library {
                 if self.subscriber_count.load(Ordering::Relaxed) > 0 {
                     lock(&self.pending).clear();
                 }
+                if self.table_subscriber_count.load(Ordering::Relaxed) > 0 {
+                    lock(&self.pending_tables).clear();
+                }
                 return Err(e);
             }
         };
@@ -300,6 +355,9 @@ impl Library {
             self.tx_dirty.store(false, Ordering::Relaxed);
             if self.subscriber_count.load(Ordering::Relaxed) > 0 {
                 lock(&self.pending).clear();
+            }
+            if self.table_subscriber_count.load(Ordering::Relaxed) > 0 {
+                lock(&self.pending_tables).clear();
             }
             return Err(e.into());
         }
@@ -309,8 +367,13 @@ impl Library {
         } else {
             Vec::new()
         };
+        let touched_tables = if self.table_subscriber_count.load(Ordering::Relaxed) > 0 {
+            std::mem::take(&mut *lock(&self.pending_tables))
+        } else {
+            BTreeSet::new()
+        };
         drop(conn);
-        if changed || !rows.is_empty() {
+        if changed || !rows.is_empty() || !touched_tables.is_empty() {
             let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
             if !rows.is_empty() {
                 let tables = rows.iter().map(|r| r.0.clone()).collect();
@@ -318,6 +381,12 @@ impl Library {
                 let mut subs = lock(&self.subscribers);
                 subs.retain(|s| s.send(Arc::clone(&batch)).is_ok());
                 self.subscriber_count.store(subs.len(), Ordering::Relaxed);
+            }
+            if !touched_tables.is_empty() {
+                let batch = Arc::new(TableChangeBatch { revision, tables: touched_tables });
+                let mut subs = lock(&self.table_subscribers);
+                subs.retain(|s| s.send(Arc::clone(&batch)).is_ok());
+                self.table_subscriber_count.store(subs.len(), Ordering::Relaxed);
             }
         }
         Ok(out)
@@ -369,12 +438,101 @@ impl Library {
         })
     }
 
+    /// Resolves persistent `file.id` UUIDs (from a `.mirume` / `.imagelancer`
+    /// project document's materialized `membership` table) to local `file.key`s.
+    pub fn file_keys_for_ids(&self, file_ids: &[String]) -> Result<HashSet<i64>> {
+        if file_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        self.read(|c| {
+            let mut out = HashSet::with_capacity(file_ids.len());
+            for chunk in file_ids.chunks(500) {
+                let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                let sql = format!("SELECT key FROM file WHERE id IN ({placeholders})");
+                let mut st = c.prepare(&sql)?;
+                let mut rows = st.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    out.insert(r.get::<_, i64>(0)?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Removes a root and every file under it in bounded transactions of `batch_size`
+    /// files so huge removals never starve interactive writes on `Library.writer`.
+    /// Returns `(root_removed, deleted_file_keys)` so callers can also prune orphaned
+    /// thumbnails from `thumbs.sqlite`.
+    pub fn remove_root_chunked(
+        &self,
+        key: i64,
+        batch_size: usize,
+        mut on_progress: impl FnMut(usize, usize),
+    ) -> Result<(bool, Vec<i64>)> {
+        let batch_size = batch_size.max(1);
+        let total: usize = self.read(|c| {
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM file WHERE root_key = ?1", [key], |r| r.get(0))?;
+            Ok(n.max(0) as usize)
+        })?;
+        let mut deleted_keys = Vec::with_capacity(total);
+        let removed = loop {
+            let (batch, done_root) = self.write(|tx| {
+                let mut sel = tx.prepare_cached("SELECT key FROM file WHERE root_key = ?1 LIMIT ?2")?;
+                let keys: Vec<i64> = sel
+                    .query_map(params![key, batch_size as i64], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?;
+                for chunk in keys.chunks(500) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                    let sql = format!("DELETE FROM file WHERE key IN ({placeholders})");
+                    tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+                }
+                if keys.len() < batch_size {
+                    let root_deleted = tx.execute("DELETE FROM root WHERE key = ?1", [key])? > 0;
+                    Ok((keys, Some(root_deleted)))
+                } else {
+                    Ok((keys, None))
+                }
+            })?;
+            if !batch.is_empty() {
+                deleted_keys.extend_from_slice(&batch);
+                on_progress(deleted_keys.len(), total.max(deleted_keys.len()));
+            }
+            if let Some(root_deleted) = done_root {
+                break root_deleted;
+            }
+            std::thread::yield_now();
+        };
+        Ok((removed, deleted_keys))
+    }
+
     /// Removes a root and every file under it (metadata goes by cascade).
     pub fn remove_root(&self, key: i64) -> Result<bool> {
-        self.write(|tx| {
-            tx.execute("DELETE FROM file WHERE root_key = ?1", [key])?;
-            Ok(tx.execute("DELETE FROM root WHERE key = ?1", [key])? > 0)
-        })
+        self.remove_root_chunked(key, 2_000, |_, _| {}).map(|(removed, _)| removed)
+    }
+
+    /// Deletes arbitrary `file.key` rows in bounded transactions so bulk catalog removals
+    /// never starve interactive writes.
+    pub fn delete_files_chunked(&self, keys: &[i64], batch_size: usize) -> Result<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let batch_size = batch_size.max(1);
+        let mut deleted = 0usize;
+        for batch in keys.chunks(batch_size) {
+            deleted += self.write(|tx| {
+                let mut n = 0usize;
+                for chunk in batch.chunks(500) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                    let sql = format!("DELETE FROM file WHERE key IN ({placeholders})");
+                    n += tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+                }
+                Ok(n)
+            })?;
+            if keys.len() > batch_size {
+                std::thread::yield_now();
+            }
+        }
+        Ok(deleted)
     }
 
     pub fn mark_scanned(&self, root_key: i64, at: f64) -> Result<()> {
@@ -704,12 +862,42 @@ impl Library {
         })
     }
 
+    pub fn add_to_album_batch(&self, album_key: i64, file_keys: &[i64]) -> Result<()> {
+        if file_keys.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let mut st = tx.prepare_cached(
+                "INSERT OR IGNORE INTO album_member (album_key, file_key) VALUES (?1, ?2)",
+            )?;
+            for &fk in file_keys {
+                st.execute(params![album_key, fk])?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn remove_from_album(&self, album_key: i64, file_key: i64) -> Result<()> {
         self.write(|tx| {
             tx.execute(
                 "DELETE FROM album_member WHERE album_key = ?1 AND file_key = ?2",
                 params![album_key, file_key],
             )?;
+            Ok(())
+        })
+    }
+
+    pub fn remove_from_album_batch(&self, album_key: i64, file_keys: &[i64]) -> Result<()> {
+        if file_keys.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let mut st = tx.prepare_cached(
+                "DELETE FROM album_member WHERE album_key = ?1 AND file_key = ?2",
+            )?;
+            for &fk in file_keys {
+                st.execute(params![album_key, fk])?;
+            }
             Ok(())
         })
     }
@@ -870,6 +1058,120 @@ impl Library {
     pub fn delete_virtual_copy(&self, id: &str) -> Result<()> {
         self.write(|tx| {
             tx.execute("DELETE FROM virtual_copy WHERE id = ?1", [id])?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_virtual_copies_batch(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let mut st = tx.prepare_cached("DELETE FROM virtual_copy WHERE id = ?1")?;
+            for id in ids {
+                st.execute([id])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Persists master and/or virtual-copy edit recipes in a single transaction.
+    pub fn set_file_edits_batch(
+        &self,
+        master_edits: &[MasterEditBatchEntry<'_>],
+        copy_edits: &[CopyEditBatchEntry<'_>],
+    ) -> Result<()> {
+        if master_edits.is_empty() && copy_edits.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let t = now();
+            let mut ins_master = tx.prepare_cached(
+                "INSERT INTO file_edit (file_key, recipe, recipe_hash, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(file_key) DO UPDATE SET recipe = excluded.recipe, recipe_hash = excluded.recipe_hash,
+                   updated_at = excluded.updated_at",
+            )?;
+            let mut del_master = tx.prepare_cached("DELETE FROM file_edit WHERE file_key = ?1")?;
+            for &(file_key, edit_opt) in master_edits {
+                match edit_opt {
+                    Some((bytes, hash)) => {
+                        ins_master.execute(params![file_key, bytes, hash, t])?;
+                    }
+                    None => {
+                        del_master.execute([file_key])?;
+                    }
+                }
+            }
+            let mut upd_vc = tx.prepare_cached(
+                "UPDATE virtual_copy
+                 SET edit_recipe = ?2, edit_recipe_hash = ?3, edit_updated_at = ?4
+                 WHERE id = ?1",
+            )?;
+            for &(copy_id, edit_opt) in copy_edits {
+                match edit_opt {
+                    Some((bytes, hash)) => {
+                        upd_vc.execute(params![copy_id, Some(bytes), Some(hash), Some(t)])?;
+                    }
+                    None => {
+                        upd_vc.execute(params![copy_id, Option::<&[u8]>::None, Option::<&str>::None, Option::<f64>::None])?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Persists rating, rejected flag, color label, and bin state for masters and virtual copies
+    /// in a single transaction instead of 4 separate transactions per item.
+    pub fn set_triage_batch(
+        &self,
+        masters: &[MasterTriageBatchEntry<'_>],
+        copies: &[CopyTriageBatchEntry<'_>],
+    ) -> Result<()> {
+        if masters.is_empty() && copies.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let t = now();
+            if !masters.is_empty() {
+                let mut ups_rating = tx.prepare_cached(
+                    "INSERT INTO rating (file_key, stars, is_rejected, label, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(file_key) DO UPDATE SET
+                        stars = excluded.stars,
+                        is_rejected = excluded.is_rejected,
+                        label = excluded.label,
+                        updated_at = excluded.updated_at",
+                )?;
+                let mut ins_bin = tx.prepare_cached(
+                    "INSERT INTO file_bin (file_key, binned_at) VALUES (?1, ?2)
+                     ON CONFLICT(file_key) DO UPDATE SET binned_at = excluded.binned_at",
+                )?;
+                let mut del_bin = tx.prepare_cached("DELETE FROM file_bin WHERE file_key = ?1")?;
+                for &(file_key, rating, is_rejected, label, is_binned) in masters {
+                    let stars = rating.filter(|&v| v > 0).map(|v| i64::from(v.min(5)));
+                    let clean_label = label.map(str::trim).filter(|s| !s.is_empty());
+                    ups_rating.execute(params![file_key, stars, is_rejected, clean_label, t])?;
+                    if is_binned {
+                        ins_bin.execute(params![file_key, t])?;
+                    } else {
+                        del_bin.execute([file_key])?;
+                    }
+                }
+            }
+            if !copies.is_empty() {
+                let mut upd_vc = tx.prepare_cached(
+                    "UPDATE virtual_copy
+                     SET stars = ?2, is_rejected = ?3, label = ?4, rating_updated_at = ?5, binned_at = ?6
+                     WHERE id = ?1",
+                )?;
+                for &(cid, rating, is_rejected, label, is_binned) in copies {
+                    let stars = rating.filter(|&v| v > 0).map(|v| i64::from(v.min(5)));
+                    let clean_label = label.map(str::trim).filter(|s| !s.is_empty());
+                    let binned_at = is_binned.then_some(t);
+                    upd_vc.execute(params![cid, stars, is_rejected, clean_label, t, binned_at])?;
+                }
+            }
             Ok(())
         })
     }
@@ -1146,6 +1448,13 @@ impl Library {
     }
 
     pub fn set_user_tag(&self, file_key: i64, name: &str, present: bool) -> Result<()> {
+        self.set_user_tag_batch(&[file_key], name, present)
+    }
+
+    pub fn set_user_tag_batch(&self, file_keys: &[i64], name: &str, present: bool) -> Result<()> {
+        if file_keys.is_empty() {
+            return Ok(());
+        }
         let trimmed = name.trim();
         let key = trimmed.to_lowercase();
         if key.is_empty() {
@@ -1159,18 +1468,34 @@ impl Library {
                     params![new_id(), trimmed, key, t],
                 )?;
                 let tag_key: i64 = tx.query_row("SELECT key FROM tag WHERE name_key = ?1", [&key], |r| r.get(0))?;
-                tx.execute(
+                let mut st = tx.prepare_cached(
                     "INSERT INTO file_tag (file_key, tag_key, source, updated_at) VALUES (?1, ?2, 1, ?3)
                      ON CONFLICT(file_key, tag_key) DO UPDATE SET source = 1, updated_at = excluded.updated_at",
-                    params![file_key, tag_key, t],
                 )?;
+                for &file_key in file_keys {
+                    st.execute(params![file_key, tag_key, t])?;
+                }
             } else {
-                tx.execute(
-                    "DELETE FROM file_tag WHERE file_key = ?1
-                     AND tag_key IN (SELECT key FROM tag WHERE name_key = ?2)",
-                    params![file_key, key],
-                )?;
-                tx.execute("DELETE FROM tag WHERE key NOT IN (SELECT DISTINCT tag_key FROM file_tag)", [])?;
+                let tag_key_opt: Option<i64> = tx
+                    .prepare_cached("SELECT key FROM tag WHERE name_key = ?1")?
+                    .query_row([&key], |r| r.get(0))
+                    .optional()?;
+                if let Some(tag_key) = tag_key_opt {
+                    let mut del = tx.prepare_cached(
+                        "DELETE FROM file_tag WHERE file_key = ?1 AND tag_key = ?2",
+                    )?;
+                    for &file_key in file_keys {
+                        del.execute(params![file_key, tag_key])?;
+                    }
+                    let remaining: i64 = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM file_tag WHERE tag_key = ?1)",
+                        [tag_key],
+                        |r| r.get(0),
+                    )?;
+                    if remaining == 0 {
+                        tx.execute("DELETE FROM tag WHERE key = ?1", [tag_key])?;
+                    }
+                }
             }
             Ok(())
         })
@@ -1301,15 +1626,28 @@ impl Library {
     }
 
     pub fn set_binned(&self, file_key: i64, binned: bool) -> Result<()> {
+        self.set_binned_batch(&[file_key], binned)
+    }
+
+    pub fn set_binned_batch(&self, file_keys: &[i64], binned: bool) -> Result<()> {
+        if file_keys.is_empty() {
+            return Ok(());
+        }
         self.write(|tx| {
             if binned {
-                tx.execute(
+                let t = now();
+                let mut st = tx.prepare_cached(
                     "INSERT INTO file_bin (file_key, binned_at) VALUES (?1, ?2)
                      ON CONFLICT(file_key) DO UPDATE SET binned_at = excluded.binned_at",
-                    params![file_key, now()],
                 )?;
+                for &fk in file_keys {
+                    st.execute(params![fk, t])?;
+                }
             } else {
-                tx.execute("DELETE FROM file_bin WHERE file_key = ?1", [file_key])?;
+                let mut st = tx.prepare_cached("DELETE FROM file_bin WHERE file_key = ?1")?;
+                for &fk in file_keys {
+                    st.execute([fk])?;
+                }
             }
             Ok(())
         })
@@ -1755,6 +2093,52 @@ impl Library {
                     })
                 })
                 .optional()?)
+        })
+    }
+
+    /// Loads `file_metadata` rows for `keys` in chunked `IN (...)` queries instead of one
+    /// round-trip per key.
+    pub fn metadata_batch(&self, keys: &[i64]) -> Result<HashMap<i64, FileMetadata>> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.read(|c| {
+            let mut out = HashMap::with_capacity(keys.len());
+            for chunk in keys.chunks(500) {
+                let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                let sql = format!(
+                    "SELECT file_key, capture_date, capture_date_source, utc_offset_seconds, camera_make, camera_model,
+                            lens_model, pixel_width, pixel_height, orientation, iso, exposure_time_seconds, f_number,
+                            focal_length_mm, duration_seconds, codec_four_cc
+                     FROM file_metadata WHERE file_key IN ({placeholders})"
+                );
+                let mut st = c.prepare(&sql)?;
+                let mut rows = st.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let fk: i64 = r.get(0)?;
+                    out.insert(
+                        fk,
+                        FileMetadata {
+                            capture_date: r.get(1)?,
+                            capture_date_source: r.get(2)?,
+                            utc_offset_seconds: r.get(3)?,
+                            camera_make: r.get(4)?,
+                            camera_model: r.get(5)?,
+                            lens_model: r.get(6)?,
+                            pixel_width: r.get(7)?,
+                            pixel_height: r.get(8)?,
+                            orientation: r.get(9)?,
+                            iso: r.get(10)?,
+                            exposure_time_seconds: r.get(11)?,
+                            f_number: r.get(12)?,
+                            focal_length_mm: r.get(13)?,
+                            duration_seconds: r.get(14)?,
+                            codec_four_cc: r.get(15)?,
+                        },
+                    );
+                }
+            }
+            Ok(out)
         })
     }
 

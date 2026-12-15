@@ -792,6 +792,20 @@ impl Library {
         })
     }
 
+    /// Returns the number of present, non-card media rows matching `predicate` without
+    /// materialising or sorting every matching `file.key`.
+    pub fn smart_album_match_count(&self, predicate: &SmartAlbumPredicate) -> Result<usize> {
+        let compiled = SmartAlbumSqlCompiler::compile(predicate, now());
+        let sql = format!(
+            "SELECT COUNT(*) FROM {SMART_ALBUM_FROM} WHERE ({SMART_ALBUM_BASE_WHERE}) AND ({})",
+            compiled.sql
+        );
+        self.read(|c| {
+            let n: i64 = c.query_row(&sql, params_from_iter(compiled.params.iter()), |r| r.get(0))?;
+            Ok(n.max(0) as usize)
+        })
+    }
+
     /// Evaluates live item counts for every stored smart album, keyed by `smart_album.key`.
     pub fn smart_album_counts(&self) -> Result<HashMap<i64, i64>> {
         self.smart_album_counts_at(now())

@@ -775,7 +775,11 @@ mod imp {
 
     fn fetch_manifest(url: &str, allow_local: bool) -> Result<UpdateManifest, String> {
         validate_download_url(url, allow_local)?;
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
         let agent = ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_global(Some(Duration::from_secs(20)))
             .build()
             .new_agent();
@@ -823,7 +827,11 @@ mod imp {
         };
 
         let _ = std::fs::remove_file(&part_path);
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
         let agent = ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_recv_body(Some(Duration::from_secs(600)))
             .build()

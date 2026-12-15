@@ -1073,6 +1073,100 @@ fn mirume_project_document_uses_delete_journal_advisory_lock_and_save_as() {
 }
 
 #[test]
+fn legacy_imagelancer_v1_project_opens_migrates_collection_member_and_resolves_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let legacy_path = dir.path().join("OldMacShoot.imagelancer");
+
+    // Create a genuine Swift-era `v1.initial` `.imagelancer` project document
+    // (no `workspace`/`workspace_layout`, `collection_member` without `copy_id`).
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).expect("seed legacy sqlite");
+        conn.execute_batch(
+            "
+            CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+            INSERT INTO grdb_migrations (identifier) VALUES ('v1.initial');
+            CREATE TABLE project_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+            INSERT INTO project_meta (key, value) VALUES ('created_at', '1700000000.0');
+            CREATE TABLE project_root (
+                id TEXT PRIMARY KEY NOT NULL,
+                path TEXT NOT NULL,
+                display_name TEXT,
+                bookmark BLOB,
+                added_at DOUBLE NOT NULL,
+                sort_order INTEGER NOT NULL
+            );
+            INSERT INTO project_root (id, path, display_name, bookmark, added_at, sort_order)
+            VALUES ('root-uuid-1', '/Volumes/Photos/Iceland/', 'Iceland', NULL, 1700000000.0, 0);
+            CREATE TABLE membership (
+                file_id TEXT PRIMARY KEY NOT NULL,
+                position INTEGER NOT NULL,
+                added_at DOUBLE NOT NULL
+            );
+            INSERT INTO membership (file_id, position, added_at)
+            VALUES ('FILE-UUID-1', 0, 1700000000.0), ('FILE-UUID-2', 1, 1700000001.0);
+            CREATE TABLE collection (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                view_mode TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                created_at DOUBLE NOT NULL
+            );
+            INSERT INTO collection (id, name, view_mode, sort_order, created_at)
+            VALUES ('col-1', 'Selects', 'grid', 0, 1700000000.0);
+            CREATE TABLE collection_member (
+                collection_id TEXT NOT NULL REFERENCES collection(id) ON DELETE CASCADE,
+                file_id TEXT NOT NULL REFERENCES membership(file_id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                added_at DOUBLE NOT NULL,
+                PRIMARY KEY (collection_id, file_id)
+            );
+            INSERT INTO collection_member (collection_id, file_id, position, added_at)
+            VALUES ('col-1', 'FILE-UUID-1', 0, 1700000000.0);
+            CREATE TABLE canvas_item (
+                scope_id TEXT NOT NULL,
+                file_id TEXT NOT NULL REFERENCES membership(file_id) ON DELETE CASCADE,
+                x DOUBLE NOT NULL, y DOUBLE NOT NULL,
+                width DOUBLE NOT NULL, height DOUBLE NOT NULL,
+                z INTEGER NOT NULL, rotation DOUBLE NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope_id, file_id)
+            );
+            CREATE TABLE view_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                state_json TEXT NOT NULL,
+                updated_at DOUBLE NOT NULL
+            );
+            ",
+        )
+        .expect("seed v1 schema");
+    }
+
+    let gate = mirume_fsio::write::WriteGate::new();
+    gate.allow_project_document(&legacy_path).expect("WriteGate must allow .imagelancer");
+    let doc = ProjectDocument::open_at(&legacy_path, &gate, 2000.0, 60.0).expect("open legacy .imagelancer");
+    assert_eq!(doc.roots().expect("roots").len(), 1);
+    assert_eq!(doc.membership().expect("membership"), vec!["FILE-UUID-1", "FILE-UUID-2"]);
+    // v3 migration must have added `copy_id` while preserving the v1 collection member row!
+    assert_eq!(doc.collection_members("col-1").expect("collection_members"), vec![("FILE-UUID-1".into(), "".into())]);
+    assert!(doc.project_id().is_some());
+    doc.release_lock().expect("release legacy");
+
+    // Verify `Library::file_keys_for_ids` resolves persistent file UUIDs to local keys.
+    let lib = Library::open_in_memory().expect("mem lib");
+    let vol = volume();
+    let root = lib.add_root("/Volumes/Photos/Iceland", &vol).expect("root");
+    let keys = lib
+        .apply_listing(root.key, &vol.id, &[obs("a.jpg", MediaKind::Image, 100, Some(1.0))], &[])
+        .expect("listing");
+    let file_uuid: String = lib
+        .read(|c| Ok(c.query_row("SELECT id FROM file WHERE key = ?1", [keys[0]], |r| r.get(0))?))
+        .expect("uuid query");
+    let resolved = lib
+        .file_keys_for_ids(&[file_uuid, "MISSING-UUID".into()])
+        .expect("resolve ids");
+    assert_eq!(resolved, std::collections::HashSet::from([keys[0]]));
+}
+
+#[test]
 fn relink_engine_and_duplicates_match_swift() {
     let lib = Library::open_in_memory().expect("open");
     let vol = volume();
@@ -1470,4 +1564,113 @@ fn rich_grid_rows_virtual_copy_grid_rows_faceted_counts_smart_albums_and_grdb_ti
         .expect("tag op");
     // 2026-06-15T14:30:00.500Z = 1781533800500 ms
     assert!(tag_op.stamp.wall_ms >= 1_781_533_800_500, "stamp={:?}", tag_op.stamp);
+}
+
+#[test]
+fn remove_root_chunked_deletes_multi_batch_and_has_copy_snapshot_index() {
+    let lib = Library::open_in_memory().unwrap();
+    let r1 = lib.add_root("/shoot-a", &volume()).unwrap();
+    let r2 = lib.add_root("/shoot-b", &volume()).unwrap();
+
+    let files_a: Vec<_> = (0..12).map(|i| file(&format!("a_{i:02}.arw"), 100 + i as u64, 1.0)).collect();
+    let files_b: Vec<_> = (0..3).map(|i| file(&format!("b_{i:02}.arw"), 200 + i as u64, 2.0)).collect();
+    let keys_a = lib.apply_listing(r1.key, &r1.volume_id, &files_a, &[]).unwrap();
+    let keys_b = lib.apply_listing(r2.key, &r2.volume_id, &files_b, &[]).unwrap();
+
+    // Attach virtual copies + edit snapshots to verify ON DELETE CASCADE across chunks and the new partial index.
+    let vc = lib.create_virtual_copy(keys_a[0], Some(b"{}"), Some("h-vc")).unwrap();
+    lib.create_edit_snapshot(keys_a[0], Some(&vc.id), "v1", Some(b"{}")).unwrap();
+
+    let has_index: bool = lib
+        .read(|c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'edit_snapshot_on_copy'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(n == 1)
+        })
+        .unwrap();
+    assert!(has_index, "rust.v5.perf_indexes must create edit_snapshot_on_copy");
+
+    let mut progress_steps = Vec::new();
+    let (removed, deleted_keys) = lib
+        .remove_root_chunked(r1.key, 5, |done, total| progress_steps.push((done, total)))
+        .unwrap();
+    assert!(removed);
+    assert_eq!(deleted_keys.len(), 12);
+    assert!(progress_steps.len() >= 3, "expected multi-chunk progress: {progress_steps:?}");
+    assert_eq!(progress_steps.last(), Some(&(12, 12)));
+
+    assert_eq!(lib.roots().unwrap().len(), 1);
+    assert_eq!(lib.roots().unwrap()[0].key, r2.key);
+    assert_eq!(lib.grid_rows().unwrap().len(), keys_b.len());
+    assert!(lib.all_virtual_copies().unwrap().is_empty());
+}
+
+#[test]
+fn table_change_subscription_and_batch_mutations_and_smart_album_count() {
+    let lib = Library::open_in_memory().unwrap();
+    let rx = lib.subscribe_tables();
+    let root = lib.add_root("/batch", &volume()).unwrap();
+    let files: Vec<_> = (0..6).map(|i| file(&format!("p_{i}.jpg"), 50 + i as u64, 1.0)).collect();
+    let keys = lib.apply_listing(root.key, &root.volume_id, &files, &[]).unwrap();
+    let vc = lib.create_virtual_copy(keys[0], None, None).unwrap();
+
+    // Drain initial notifications and confirm table-level feed saw `root` and `file`.
+    let mut seen_tables = std::collections::BTreeSet::new();
+    while let Ok(batch) = rx.try_recv() {
+        seen_tables.extend(batch.tables.iter().cloned());
+    }
+    assert!(seen_tables.contains("root"));
+    assert!(seen_tables.contains("file"));
+
+    // Batch triage + edits + tags + album membership.
+    lib.set_triage_batch(
+        &[
+            (keys[0], Some(5), false, Some("Green"), false),
+            (keys[1], Some(4), false, None, true),
+        ],
+        &[(vc.id.as_str(), Some(3), true, Some("Red"), false)],
+    )
+    .unwrap();
+    lib.set_file_edits_batch(
+        &[(keys[0], Some((b"{}", "h0"))), (keys[1], None)],
+        &[(vc.id.as_str(), Some((b"{}", "hvc")))],
+    )
+    .unwrap();
+    lib.set_user_tag_batch(&[keys[0], keys[1]], "Keeper", true).unwrap();
+    assert_eq!(lib.file_keys_with_tag("keeper").unwrap().len(), 2);
+    lib.set_user_tag_batch(&[keys[0], keys[1]], "Keeper", false).unwrap();
+    assert!(lib.all_user_tags().unwrap().is_empty(), "orphan tag should be cleaned up once");
+
+    let alb = lib.create_album("Batch", None).unwrap();
+    lib.add_to_album_batch(alb.key, &keys[0..3]).unwrap();
+    assert_eq!(lib.all_album_memberships().unwrap()[&alb.key].len(), 3);
+    lib.remove_from_album_batch(alb.key, &keys[1..2]).unwrap();
+    assert_eq!(lib.all_album_memberships().unwrap()[&alb.key].len(), 2);
+
+    // Batch metadata lookup and O(1)-materialization smart_album_match_count.
+    lib.write_metadata(&[(
+        keys[0],
+        FileMetadata { camera_make: Some("Nikon".into()), camera_model: Some("Z8".into()), ..Default::default() },
+    )])
+    .unwrap();
+    let meta = lib.metadata_batch(&keys).unwrap();
+    assert_eq!(meta.len(), 1);
+    assert_eq!(meta[&keys[0]].camera_model.as_deref(), Some("Z8"));
+
+    let pred = mirume_core::smart_album::SmartAlbumPredicate::all([
+        mirume_core::smart_album::SmartAlbumRule::new(
+            mirume_core::smart_album::SmartAlbumField::Rating,
+            mirume_core::smart_album::SmartAlbumOperator::GreaterThanOrEqual,
+            mirume_core::smart_album::SmartAlbumValue::Int(4),
+        ),
+    ]);
+    assert_eq!(lib.smart_album_match_count(&pred).unwrap(), 1); // keys[1] is binned so excluded
+
+    // Chunked catalog-only file deletion.
+    let deleted = lib.delete_files_chunked(&keys[2..6], 2).unwrap();
+    assert_eq!(deleted, 4);
+    assert_eq!(lib.grid_rows().unwrap().len(), 2);
 }

@@ -15,6 +15,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod layer;
+mod logging;
 mod look_previews;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -28,8 +29,8 @@ mod workspace;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use egui_winit::accesskit_winit;
@@ -56,17 +57,24 @@ use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{CHROME_FORMAT, FrameUpdate, GpuContext, PxRect, SurfaceOptions, WindowRenderer, wgpu};
 use mirume_grid::{
     Colors as GridColors, CopyGroupRole, EDITED_THUMB_MAX_EDGE, EditedThumbStore, GridModel, Hit, Item as GridItem,
-    Modifiers as GridModifiers, Nav, Params, PlaceAnchor, Selection as GridSelection, day_number,
+    Modifiers as GridModifiers, Nav, Params, PlaceAnchor, Placed, Selection as GridSelection, day_number,
     render_edited_thumbnail_jpeg_with_context,
 };
-use mirume_immich::{PublishCandidate, PublishConfig, PublishFormat};
+use mirume_immich::{
+    ImmichClient, ImmichClientConfig, ImmichMirror, ImmichPreviewResolver, PreviewDiscoveryCache, PreviewOrigin,
+    PublishCandidate, PublishConfig, PublishFormat, SecretStore, SyncPhase,
+};
 use mirume_media::log_color::LogProfile;
 use mirume_media::log_detect::LogDetectionOutcome;
-use mirume_media::{DecoderScratch, ThumbnailStore};
+use mirume_media::{
+    DecoderScratch, PRIORITY_AHEAD, PRIORITY_VISIBLE, ThumbJob, ThumbOptions, ThumbnailStore, ViewportThumbHooks,
+    ViewportThumbProgress, ViewportThumbRequest, ViewportThumbService, ViewportThumbUpdate,
+};
 use mirume_ml::{AiMaskCache, Rgba8ImageView};
 use mirume_session::{
     CardImportRequest, ImmichConfigInput, Item as SessionItem, ScanStats, Session, SessionAiMaskKind,
-    SessionCancelHandle, estimate_auto_wb_relative, pick_white_balance_at_relative, sample_color_range_at,
+    SessionCancelHandle, detect_foreign_xmp_with, detect_log_profile_with, estimate_auto_wb_relative,
+    pick_white_balance_at_relative, sample_color_range_at,
 };
 use mirume_ui::chrome::{
     self, Action, ActiveMagnifierUi, ActivityEntryUi, AiMaskRequestKind, AlbumEntry, AlbumGroupEntry, Appearance,
@@ -107,10 +115,10 @@ use crate::wave3_actions::{
     set_luminance_range_on_recipe,
 };
 use crate::workspace::{
-    ExportItemSpec, ExportRequest, LibrarySnapshot, WorkspaceManager, WorkspaceTab, apply_selective_paste,
-    compute_multi_exif_summary, compute_multi_tag_counts, compute_visible_copy_rail_roles,
-    filter_and_sort_items_multi, rate_file_with_xmp, read_snapshot_with_project, run_export_job, to_viewer_bg,
-    to_viewer_compare,
+    ActiveProjectScope, ExportItemSpec, ExportRequest, ItemPredicate, LibrarySnapshot, TriagePatch, WorkspaceManager, WorkspaceTab,
+    apply_selective_paste, compute_multi_exif_summary, compute_multi_tag_counts, compute_visible_copy_rail_roles,
+    filter_and_sort_items_multi, primary_immich_account, read_snapshot_with_exclusions,
+    run_export_job, to_viewer_bg, to_viewer_compare,
 };
 
 /// Resolves the live GPU mask overlay `(layer_idx, style, alpha_pct)` matching Swift `DevelopMaskPreview`:
@@ -221,14 +229,27 @@ impl Args {
 // ---- events ----------------------------------------------------------------------
 
 #[derive(Debug)]
+struct CaptureOneInspectionUi {
+    total_images: usize,
+    collection_count: usize,
+    mappings: Vec<(String, Option<PathBuf>)>,
+}
+
+#[derive(Debug)]
 enum UserEvent {
     #[cfg(target_os = "macos")]
     Menu(muda::MenuId),
     AccessKit(accesskit_winit::Event),
     /// A background library commit landed (Pass A / Pass B).
     DbChanged,
+    /// Only our own culling or edit writes committed: reload once the burst settles.
+    OwnWritesCommitted,
+    /// Every write queued before a settled burst has committed; reload once.
+    OwnWritesSettled,
     /// A batch of thumbnails committed to `thumbs.sqlite`.
     ThumbnailsUpdated,
+    /// Incremental viewport-driven Pass C thumbnails committed to `thumbs.sqlite`.
+    ViewportThumbnails(ViewportThumbUpdate),
     /// Background scan or thumbnail progress update.
     Progress(Option<ProgressState>),
     /// A session job finished.
@@ -246,7 +267,131 @@ enum UserEvent {
     /// Background Immich status update.
     ImmichStatus { window: Option<WindowId>, connected: Option<bool>, status: String, refresh: bool },
     /// Background 10s TeamSync tick finished.
-    TeamSyncFinished,
+    TeamSyncFinished { applied: usize },
+    /// Background coalesced `LibrarySnapshot` finished building off the main thread.
+    SnapshotReady {
+        generation: u64,
+        snapshot: Box<LibrarySnapshot>,
+        load_immich_remote: bool,
+        select_path: Option<PathBuf>,
+    },
+    /// Background chunked root removal + thumbnail prune finished.
+    RootRemoved {
+        root_key: i64,
+        activity_id: u64,
+        removed_files: usize,
+        error: Option<String>,
+    },
+    /// Background `thumbs.sqlite` clear finished.
+    ThumbCacheCleared { ok: bool },
+    /// Background Smart Album live match count finished.
+    SmartAlbumCountReady {
+        window: WindowId,
+        predicate_json: String,
+        db_revision: u64,
+        count: Option<usize>,
+    },
+    /// Background per-selection foreign XMP & video LOG probe finished.
+    SelectionProbeReady {
+        window: WindowId,
+        item_key: i64,
+        foreign_xmp: Option<ForeignXmpBannerUi>,
+        log_profile: Option<LogProfile>,
+    },
+    /// Background import-source discovery finished.
+    ImportDiscoveryReady {
+        window: WindowId,
+        source: PathBuf,
+        count: usize,
+    },
+    /// Background relink finished.
+    RelinkFinished {
+        window: WindowId,
+        activity_id: u64,
+        folder: PathBuf,
+        relinked: usize,
+        missing_left: usize,
+        error: Option<String>,
+    },
+    /// Background Capture One catalog inspection finished.
+    CaptureOneInspected {
+        window: WindowId,
+        catalog_path: PathBuf,
+        result: Result<CaptureOneInspectionUi, String>,
+    },
+    /// Background Capture One catalog import finished.
+    CaptureOneImported {
+        window: WindowId,
+        activity_id: u64,
+        result: Result<mirume_db::CaptureOneImportReport, String>,
+    },
+    /// Background OS Trash move (Empty Bin / Move to Trash / Trash Duplicates) finished.
+    TrashFinished {
+        window: Option<WindowId>,
+        activity_id: u64,
+        trashed: usize,
+        duplicates_sheet: bool,
+        error: Option<String>,
+    },
+    /// Background Put Back from Trash finished.
+    PutBackFinished {
+        activity_id: u64,
+        restored: usize,
+        error: Option<String>,
+    },
+    /// Background Immich "Find Mine" local mapping discovery finished.
+    ImmichMappingsDiscovered {
+        window: WindowId,
+        discovered: Vec<(String, PathBuf)>,
+    },
+    /// Background Immich `__edit` batch publish finished.
+    ImmichPublishFinished {
+        window: WindowId,
+        activity_id: u64,
+        published: usize,
+        last_err: Option<String>,
+    },
+    /// Background `.cube` LUT export finished.
+    LutExportFinished {
+        window: WindowId,
+        status: String,
+    },
+    /// Background Develop solver / AI mask / LookMatch / foreign XMP import finished.
+    DevelopComputeFinished {
+        window: WindowId,
+        item_key: i64,
+        recipe: Option<Box<EditRecipe>>,
+        external_masks: Option<ExternalMaskProvider>,
+        face_count: Option<usize>,
+        clear_foreign_xmp: bool,
+    },
+    /// Background LookMatch reference image extraction finished.
+    LookReferenceReady {
+        window: WindowId,
+        name: String,
+        profile: LookMatchReferenceProfile,
+    },
+    /// Background Portrait face detection + per-part mask generation finished.
+    PortraitFacesReady {
+        window: WindowId,
+        item_key: i64,
+        face_count: usize,
+        faces: Vec<(FaceRegion, mirume_develop::masks::ExternalMask)>,
+    },
+    /// Background `.mirume` project open finished.
+    ProjectOpened {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
+    /// Background catalog-only file removal (Duplicates sheet) finished.
+    CatalogFilesRemoved {
+        window: WindowId,
+        activity_id: u64,
+        keys: Vec<i64>,
+        error: Option<String>,
+    },
+    /// Background team operation (force-read-again / locate root) finished.
+    TeamActionFinished,
     /// Cross-platform updater state changed (check result, download progress, ready to install).
     UpdaterChanged,
     /// Background single-root rescan finished.
@@ -290,18 +435,35 @@ fn apply_grid_selection(
     let len = items.len() as u32;
     let mut sel = GridSelection::new(len);
     let mut first_idx: Option<u32> = None;
-    for &k in selected_keys {
-        if let Some(pos) = items.iter().position(|it| it.key == k) {
-            let idx = pos as u32;
-            sel.set_selected(idx, true);
-            if first_idx.is_none() {
-                first_idx = Some(idx);
+    let primary_idx = if selected_keys.len() <= 2 {
+        for &k in selected_keys {
+            if let Some(pos) = items.iter().position(|it| it.key == k) {
+                let idx = pos as u32;
+                sel.set_selected(idx, true);
+                if first_idx.is_none() {
+                    first_idx = Some(idx);
+                }
             }
         }
-    }
-    let primary_idx = primary_key
-        .and_then(|pk| items.iter().position(|it| it.key == pk))
-        .map(|i| i as u32);
+        primary_key
+            .and_then(|pk| items.iter().position(|it| it.key == pk))
+            .map(|i| i as u32)
+    } else {
+        // O(N + S) index map instead of O(S * N) linear scan on large selections (e.g. Cmd+A).
+        let mut key_to_idx: HashMap<i64, u32> = HashMap::with_capacity(items.len());
+        for (pos, it) in items.iter().enumerate() {
+            key_to_idx.entry(it.key).or_insert(pos as u32);
+        }
+        for &k in selected_keys {
+            if let Some(&idx) = key_to_idx.get(&k) {
+                sel.set_selected(idx, true);
+                if first_idx.is_none() {
+                    first_idx = Some(idx);
+                }
+            }
+        }
+        primary_key.and_then(|pk| key_to_idx.get(&pk).copied())
+    };
     if let Some(pidx) = primary_idx {
         if sel.is_empty() {
             sel.set_selected(pidx, true);
@@ -384,6 +546,12 @@ impl FilmstripThumbCache {
 
     fn reset_missing(&mut self) {
         self.missing.clear();
+    }
+
+    fn clear_missing_for(&mut self, ids: &[i64]) {
+        for id in ids {
+            self.missing.remove(id);
+        }
     }
 
     /// Lazily decodes up to [`FILMSTRIP_DECODE_BUDGET_PER_FRAME`] visible filmstrip
@@ -509,6 +677,217 @@ impl LiveThumbPreviewWorker {
         let (lock, cvar) = &*self.slot;
         if let Ok(mut guard) = lock.lock() {
             *guard = Some(job);
+            cvar.notify_one();
+        }
+    }
+}
+
+/// Bounded worker pool for batch/seeded edited grid thumbnails (replaces unbounded per-item
+/// OS thread spawning when pasting edits onto thousands of selected photos).
+struct EditedThumbPool {
+    queue: Arc<(Mutex<VecDeque<LiveThumbJob>>, Condvar)>,
+}
+
+impl EditedThumbPool {
+    const WORKERS: usize = 2;
+    const MAX_QUEUED: usize = 512;
+
+    fn spawn(thumbs: Arc<ThumbnailStore>, proxy: EventLoopProxy<UserEvent>) -> Self {
+        let queue: Arc<(Mutex<VecDeque<LiveThumbJob>>, Condvar)> =
+            Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        for idx in 0..Self::WORKERS {
+            let q = Arc::clone(&queue);
+            let t = Arc::clone(&thumbs);
+            let p = proxy.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("mirume-edited-thumb-{idx}"))
+                .spawn(move || {
+                    let (lock, cvar) = &*q;
+                    loop {
+                        let job = {
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.is_empty() {
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            guard.pop_front()
+                        };
+                        if let Some(job) = job {
+                            render_and_send_edited_thumb(&t, &p, job);
+                        }
+                    }
+                });
+        }
+        Self { queue }
+    }
+
+    fn submit(&self, job: LiveThumbJob) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut guard) = lock.lock() {
+            // Coalesce duplicate pending renders for the same item.
+            if let Some(existing) = guard.iter_mut().find(|j| j.item_key == job.item_key) {
+                *existing = job;
+            } else {
+                if guard.len() >= Self::MAX_QUEUED {
+                    guard.pop_front();
+                }
+                guard.push_back(job);
+            }
+            cvar.notify_one();
+        }
+    }
+}
+
+/// Latest-wins coalescing background worker that builds `LibrarySnapshot` off the UI thread.
+struct SnapshotRequest {
+    generation: u64,
+    last_scan: Option<ScanStats>,
+    active_project: Option<ActiveProjectScope>,
+    load_immich_remote: bool,
+    excluded_roots: HashSet<i64>,
+    select_path: Option<PathBuf>,
+}
+
+struct SnapshotWorker {
+    slot: Arc<(Mutex<Option<SnapshotRequest>>, Condvar)>,
+}
+
+/// Tables that culling (rating, label, reject, bin) and edit commits write. The UI patches those
+/// changes into memory itself, so a committed batch touching only these, right after one of our
+/// own writes, defers the library reload instead of triggering a full one per keypress or slider
+/// release.
+const OWN_WRITE_TABLES: [&str; 4] = ["rating", "file_bin", "virtual_copy", "file_edit"];
+
+/// How long after our own write the DB watcher treats an own-tables-only batch as ours.
+const OWN_WRITE_WINDOW_MS: u64 = 3_000;
+
+/// When the UI thread last wrote culling or edit state ([`unix_millis`]); read by the DB watcher.
+static OWN_WRITE_AT: AtomicU64 = AtomicU64::new(0);
+
+fn mark_own_write() {
+    OWN_WRITE_AT.store(unix_millis(), Ordering::Release);
+}
+
+/// Pause in typing after which the search field refilters the grid.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Delay after the last culling keypress or edit commit before the library is reloaded from
+/// SQLite once (smart album memberships, counts and edit badges follow). Coalesces a burst.
+const OWN_WRITE_RELOAD_DELAY: Duration = Duration::from_millis(1_200);
+
+type DbJob = Box<dyn FnOnce(&Library) + Send>;
+
+/// One background thread that runs library writes in submission order, so the UI thread never
+/// waits on SQLite and later writes (and reload barriers) never overtake earlier ones.
+struct DbWriter {
+    tx: std::sync::mpsc::Sender<DbJob>,
+}
+
+impl DbWriter {
+    fn spawn(library: Arc<Library>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<DbJob>();
+        let _ = std::thread::Builder::new().name("mirume-db-writer".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job(&library);
+            }
+        });
+        Self { tx }
+    }
+
+    /// Blocks until every job queued so far has run, or `timeout` passes. Used at quit.
+    fn flush(&self, timeout: Duration) -> bool {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        if self.tx.send(Box::new(move |_| {
+            let _ = done_tx.send(());
+        })).is_err()
+        {
+            return true;
+        }
+        done_rx.recv_timeout(timeout).is_ok()
+    }
+
+    /// Queues `job`; if the writer thread is gone, runs it here so no write is lost.
+    fn submit(&self, library: &Library, job: impl FnOnce(&Library) + Send + 'static) {
+        if let Err(std::sync::mpsc::SendError(job)) = self.tx.send(Box::new(job)) {
+            job(library);
+        }
+    }
+}
+
+/// Milliseconds since the Unix epoch, for cross-thread "recently" checks.
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl SnapshotWorker {
+    fn spawn(library: Arc<Library>, thumbs: Arc<ThumbnailStore>, proxy: EventLoopProxy<UserEvent>) -> Self {
+        let slot: Arc<(Mutex<Option<SnapshotRequest>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
+        let slot_bg = Arc::clone(&slot);
+        let _ = std::thread::Builder::new()
+            .name("mirume-snapshot".into())
+            .spawn(move || {
+                let (lock, cvar) = &*slot_bg;
+                loop {
+                    let req = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_none() {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.take()
+                    };
+                    let Some(req) = req else { continue };
+                    let t0 = Instant::now();
+                    let snap = read_snapshot_with_exclusions(
+                        &library,
+                        &thumbs,
+                        req.last_scan,
+                        req.active_project.as_ref(),
+                        req.load_immich_remote,
+                        &req.excluded_roots,
+                    );
+                    let elapsed = t0.elapsed();
+                    if elapsed >= Duration::from_millis(500) {
+                        logging::info(
+                            "app",
+                            format!(
+                                "bg snapshot gen={} took {:.2}s (items={} immich_remote={} loaded_remote={})",
+                                req.generation,
+                                elapsed.as_secs_f64(),
+                                snap.items.len(),
+                                snap.immich_remote_items.len(),
+                                req.load_immich_remote
+                            ),
+                        );
+                    }
+                    let _ = proxy.send_event(UserEvent::SnapshotReady {
+                        generation: req.generation,
+                        snapshot: Box::new(snap),
+                        load_immich_remote: req.load_immich_remote,
+                        select_path: req.select_path,
+                    });
+                }
+            });
+        Self { slot }
+    }
+
+    fn submit(&self, req: SnapshotRequest) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            // Preserve any pending `last_scan` or `select_path` from a coalesced request if the newer one is None.
+            let merged = if let Some(prev) = guard.take() {
+                SnapshotRequest {
+                    generation: req.generation,
+                    last_scan: req.last_scan.or(prev.last_scan),
+                    active_project: req.active_project,
+                    load_immich_remote: req.load_immich_remote || prev.load_immich_remote,
+                    excluded_roots: req.excluded_roots,
+                    select_path: req.select_path.or(prev.select_path),
+                }
+            } else {
+                req
+            };
+            *guard = Some(merged);
             cvar.notify_one();
         }
     }
@@ -954,6 +1333,9 @@ struct SecondaryGridPane {
     snapshot_rev: u64,
     items: Arc<[SessionItem]>,
     grid: GridModel,
+    rail_roles_grid: Arc<HashMap<i64, CopyGroupRole>>,
+    last_thumb_scroll: f64,
+    thumb_scroll_dir: f64,
     anchor_restored: bool,
     cached_view: Option<Arc<mirume_grid::View>>,
 }
@@ -997,6 +1379,21 @@ struct ChromeTarget {
     size: (u32, u32),
 }
 
+/// Dedicated single-instance native macOS Preferences / Settings window.
+struct SettingsWin {
+    window: Arc<Window>,
+    renderer: WindowRenderer,
+    ctx: egui::Context,
+    state: egui_winit::State,
+    egui: egui_wgpu::Renderer,
+    chrome: Option<ChromeTarget>,
+    ui: WindowUi,
+    dirty: bool,
+    next_repaint: Option<Instant>,
+    last_ticket: u64,
+    want_present: Arc<AtomicBool>,
+}
+
 struct SelectedMeta {
     item_key: i64,
     db_revision: u64,
@@ -1024,6 +1421,8 @@ struct Win {
     renderer: WindowRenderer,
     layer: LayerHandle,
     grid: GridModel,
+    last_thumb_scroll: f64,
+    thumb_scroll_dir: f64,
     viewer: ViewerModel,
     extra_grids: HashMap<u64, SecondaryGridPane>,
     extra_viewers: HashMap<u64, SecondaryViewerPane>,
@@ -1032,6 +1431,17 @@ struct Win {
     workspace: WorkspaceManager,
     /// Filtered & sorted view of `App::snapshot.items` shown in the active tab.
     items: Vec<SessionItem>,
+    /// Cached copy-rail roles for `self.items`, recomputed only when `self.items` changes.
+    visible_rail_roles: HashMap<i64, CopyRailRole>,
+    visible_rail_roles_grid: Arc<HashMap<i64, CopyGroupRole>>,
+    /// Last `App::snapshot_gen` synced into `self.ui.extra` (avoids cloning 100k-key sets per frame).
+    last_synced_snapshot_gen: u64,
+    /// When a debounced search refilter is due (see `SEARCH_DEBOUNCE`).
+    filter_sync_due: Option<Instant>,
+    /// Last `(predicate_json, db_revision)` requested for Smart Album live match count.
+    smart_album_count_sig: Option<(String, u64)>,
+    /// Avoids spawning redundant background face-detection jobs for the same item.
+    portrait_probe_key: Option<i64>,
     selected: Option<usize>,
     video_player: Option<(i64, VideoPlayer)>,
     battery_saver: bool,
@@ -1240,6 +1650,7 @@ impl Win {
         self.active_copy_id = None;
         self.foreign_xmp = None;
         self.foreign_xmp_checked_key = None;
+        self.portrait_probe_key = None;
         self.has_faces = false;
         self.detected_face_count = 0;
         self.active_brush_stroke_open = false;
@@ -1266,10 +1677,54 @@ impl Win {
     }
 
     fn sync_items(&mut self, snap: &LibrarySnapshot) {
+        self.filter_sync_due = None;
         self.sync_items_inner(snap, false);
     }
 
+    /// Applies triage `patches` (already written into `snap`) to this window's items in place,
+    /// without refiltering, when they cannot change which items the grid shows or their order.
+    /// Returns `false` when a full [`Self::sync_items`] is needed instead.
+    fn try_patch_triage_in_place(&mut self, snap: &LibrarySnapshot, patches: &[TriagePatch]) -> bool {
+        // A big batch (e.g. rate everything) costs no more as a full pass.
+        if patches.len() > 2048 {
+            return false;
+        }
+        let tab = self.tab();
+        let pred = ItemPredicate::new(&tab.scope, &tab.multi_scopes, &tab.filter);
+        let index: Option<HashMap<i64, usize>> =
+            (patches.len() > 8).then(|| self.items.iter().enumerate().map(|(i, it)| (it.key, i)).collect());
+        let position = |key: i64| match &index {
+            Some(map) => map.get(&key).copied(),
+            None => self.items.iter().position(|it| it.key == key),
+        };
+        let mut updates: Vec<(usize, &SessionItem)> = Vec::with_capacity(patches.len());
+        for p in patches {
+            let Some(it) = snap.item_by_key(p.item_key) else { return false };
+            let idx = position(p.item_key);
+            if pred.passes(snap, it) != idx.is_some() {
+                return false;
+            }
+            if let Some(i) = idx {
+                if pred.sort_depends_on_rating() && self.items[i].rating != it.rating {
+                    return false;
+                }
+                updates.push((i, it));
+            }
+        }
+        for (i, it) in updates {
+            let dst = &mut self.items[i];
+            dst.rating = it.rating;
+            dst.is_rejected = it.is_rejected;
+            dst.label.clone_from(&it.label);
+            dst.is_binned = it.is_binned;
+        }
+        self.dirty = true;
+        self.window.request_redraw();
+        true
+    }
+
     fn sync_items_for_tab_switch(&mut self, snap: &LibrarySnapshot) {
+        self.filter_sync_due = None;
         self.sync_items_inner(snap, true);
     }
 
@@ -1289,6 +1744,22 @@ impl Win {
 
         let (filtered, grid_order) = filter_and_sort_items_multi(snap, &scope, &multi_scopes, &filter);
         self.items = filtered;
+        self.visible_rail_roles = compute_visible_copy_rail_roles(snap, &self.items);
+        self.visible_rail_roles_grid = Arc::new(
+            self.visible_rail_roles
+                .iter()
+                .map(|(&k, role)| {
+                    let r = match role {
+                        CopyRailRole::Solo => CopyGroupRole::Solo,
+                        CopyRailRole::Leading => CopyGroupRole::Leading,
+                        CopyRailRole::Middle => CopyGroupRole::Middle,
+                        CopyRailRole::Trailing => CopyGroupRole::Trailing,
+                    };
+                    (k, r)
+                })
+                .collect(),
+        );
+        self.ui.extra.copy_group_positions = self.visible_rail_roles.clone();
 
         let grid_items: Vec<GridItem> = self.items.iter().map(to_grid_item).collect();
         self.grid.set_group_by_day(filter.sort.groups_by_day());
@@ -1298,11 +1769,20 @@ impl Win {
         }
         self.grid.set_items(grid_items, grid_order);
 
+        let key_set_opt: Option<HashSet<i64>> = (target_keys.len() > 2)
+            .then(|| self.items.iter().map(|it| it.key).collect());
+        let has_key = |k: i64| -> bool {
+            match &key_set_opt {
+                Some(set) => set.contains(&k),
+                None => self.items.iter().any(|it| it.key == k),
+            }
+        };
+
         if use_tab_selection {
-            let valid_target_key = target_key.filter(|k| self.items.iter().any(|it| it.key == *k));
+            let valid_target_key = target_key.filter(|&k| has_key(k));
             let valid_target_keys: Vec<i64> = target_keys
                 .into_iter()
-                .filter(|k| self.items.iter().any(|it| it.key == *k))
+                .filter(|&k| has_key(k))
                 .collect();
             if valid_target_key.is_some() || !valid_target_keys.is_empty() {
                 apply_grid_selection(&mut self.grid, &self.items, valid_target_key, &valid_target_keys);
@@ -1317,7 +1797,7 @@ impl Win {
             if target_keys.len() >= 2 && self.grid.selection().count() <= 1 {
                 let valid_saved: Vec<i64> = target_keys
                     .into_iter()
-                    .filter(|k| self.items.iter().any(|it| it.key == *k))
+                    .filter(|&k| has_key(k))
                     .collect();
                 if valid_saved.len() >= 2 {
                     apply_grid_selection(&mut self.grid, &self.items, target_key, &valid_saved);
@@ -1460,21 +1940,45 @@ impl Win {
     }
 
     fn selected_items_cloned(&self) -> Vec<SessionItem> {
+        self.selected_items_cloned_capped(usize::MAX)
+    }
+
+    /// Like [`Self::selected_items_cloned`], capping the cloned items to `limit` for per-frame
+    /// UI summaries so `⌘A` on 100k+ items never clones the whole library on every repaint.
+    fn selected_items_cloned_capped(&self, limit: usize) -> Vec<SessionItem> {
         if self.is_viewing()
             && let Some(grid_pid) = self.workspace.linked_grid_for_viewer(self.workspace.focused_pane_id)
             && let Some((grid_tab, _)) = self.workspace.pane_active_tab(grid_pid)
             && grid_tab.selected_keys.len() >= 2
         {
             let grid_items = self.extra_grids.get(&grid_pid).map(|g| &*g.items);
-            let mut out = Vec::with_capacity(grid_tab.selected_keys.len());
-            for &k in &grid_tab.selected_keys {
-                if let Some(it) = self
-                    .items
-                    .iter()
-                    .find(|it| it.key == k)
-                    .or_else(|| grid_items.and_then(|gi| gi.iter().find(|it| it.key == k)))
-                {
-                    out.push(it.clone());
+            let want = grid_tab.selected_keys.len().min(limit);
+            let mut out = Vec::with_capacity(want);
+            if want <= 4 {
+                for &k in grid_tab.selected_keys.iter().take(want) {
+                    if let Some(it) = self
+                        .items
+                        .iter()
+                        .find(|it| it.key == k)
+                        .or_else(|| grid_items.and_then(|gi| gi.iter().find(|it| it.key == k)))
+                    {
+                        out.push(it.clone());
+                    }
+                }
+            } else {
+                let mut by_key: HashMap<i64, &SessionItem> = HashMap::with_capacity(self.items.len());
+                if let Some(gi) = grid_items {
+                    for it in gi {
+                        by_key.entry(it.key).or_insert(it);
+                    }
+                }
+                for it in &self.items {
+                    by_key.insert(it.key, it);
+                }
+                for &k in grid_tab.selected_keys.iter().take(want) {
+                    if let Some(it) = by_key.get(&k) {
+                        out.push((*it).clone());
+                    }
                 }
             }
             if !out.is_empty() {
@@ -1485,6 +1989,7 @@ impl Win {
             .grid
             .selection()
             .iter()
+            .take(limit)
             .filter_map(|i| self.items.get(i as usize).cloned())
             .collect();
         if items.is_empty()
@@ -1796,6 +2301,7 @@ impl Win {
     }
 
     fn persist_edit(library: &Library, file_key: i64, copy_id: Option<&str>, recipe: &EditRecipe) {
+        mark_own_write();
         let norm = recipe.normalized();
         if let Some(cid) = copy_id {
             if norm.is_identity() {
@@ -2090,13 +2596,15 @@ impl Win {
         let old_scroll = self.grid.scroll();
         let old_anchor = self.grid.place_anchor();
         let scale = self.window.scale_factor();
-        let (p_items, p_order) =
-            filter_and_sort_items_multi(snap, &old_tab.scope, &old_tab.multi_scopes, &old_tab.filter);
+        let p_items = self.items.clone();
+        let p_order = self.grid.order();
         let mut gm = GridModel::new(p_items.iter().map(to_grid_item).collect(), p_order, old_params, scale);
         gm.set_group_by_day(old_tab.filter.sort.groups_by_day());
         apply_grid_selection(&mut gm, &p_items, old_tab.selected_key, &old_tab.selected_keys);
         gm.set_scroll(old_scroll);
         gm.set_place_anchor(old_anchor);
+        let rail_roles_grid = Arc::clone(&self.visible_rail_roles_grid);
+        let _ = snap;
         self.extra_grids.insert(
             old_pid,
             SecondaryGridPane {
@@ -2108,6 +2616,9 @@ impl Win {
                 snapshot_rev: snap_rev,
                 items: Arc::from(p_items),
                 grid: gm,
+                rail_roles_grid,
+                last_thumb_scroll: old_scroll,
+                thumb_scroll_dir: 1.0,
                 anchor_restored: true,
                 cached_view: None,
             },
@@ -2212,7 +2723,7 @@ impl Win {
 
         let tile_sz = self.grid.params().tile;
         let show_orig = self.ui.diagnostics.grid_show_original;
-        let paired = snap.raw_jpg_paired_keys.clone();
+        let paired_arc = Arc::clone(&snap.raw_jpg_paired_arc);
         let focused_item_key = self.selected.and_then(|i| self.items.get(i)).map(|it| it.key);
         let focused_live_recipe = self.active_edit.as_ref().map(|e| (e.item_key, e.recipe.clone()));
         let focused_live_masks = self.active_edit.as_ref().map(|e| (e.item_key, self.external_masks.clone()));
@@ -2272,6 +2783,20 @@ impl Win {
                         } else {
                             gm.set_place_anchor(Some(PlaceAnchor::Top));
                         }
+                        let rail_roles_grid = Arc::new(
+                            compute_visible_copy_rail_roles(snap, &p_items)
+                                .into_iter()
+                                .map(|(k, role)| {
+                                    let r = match role {
+                                        CopyRailRole::Solo => CopyGroupRole::Solo,
+                                        CopyRailRole::Leading => CopyGroupRole::Leading,
+                                        CopyRailRole::Middle => CopyGroupRole::Middle,
+                                        CopyRailRole::Trailing => CopyGroupRole::Trailing,
+                                    };
+                                    (k, r)
+                                })
+                                .collect(),
+                        );
                         SecondaryGridPane {
                             scope: pane_tab.scope.clone(),
                             multi_scopes: pane_tab.multi_scopes.clone(),
@@ -2281,6 +2806,9 @@ impl Win {
                             snapshot_rev: snap_rev,
                             items: Arc::from(p_items),
                             grid: gm,
+                            rail_roles_grid,
+                            last_thumb_scroll: 0.0,
+                            thumb_scroll_dir: 1.0,
                             anchor_restored: true,
                             cached_view: None,
                         }
@@ -2302,6 +2830,20 @@ impl Win {
                         );
                         entry.grid.set_group_by_day(pane_tab.filter.sort.groups_by_day());
                         entry.grid.set_items(p_items.iter().map(to_grid_item).collect(), p_order);
+                        entry.rail_roles_grid = Arc::new(
+                            compute_visible_copy_rail_roles(snap, &p_items)
+                                .into_iter()
+                                .map(|(k, role)| {
+                                    let r = match role {
+                                        CopyRailRole::Solo => CopyGroupRole::Solo,
+                                        CopyRailRole::Leading => CopyGroupRole::Leading,
+                                        CopyRailRole::Middle => CopyGroupRole::Middle,
+                                        CopyRailRole::Trailing => CopyGroupRole::Trailing,
+                                    };
+                                    (k, r)
+                                })
+                                .collect(),
+                        );
                         entry.items = Arc::from(p_items);
                         entry.scope = pane_tab.scope.clone();
                         entry.multi_scopes = pane_tab.multi_scopes.clone();
@@ -2326,20 +2868,8 @@ impl Win {
                     entry.grid.set_tile(tile_sz);
                     entry.grid.set_viewport(pane_rect.width() as f64, pane_rect.height() as f64, ppp);
                     entry.grid.set_show_original(show_orig);
-                    entry.grid.set_paired_items(paired.clone());
-                    let sec_rails = compute_visible_copy_rail_roles(snap, &entry.items)
-                        .into_iter()
-                        .map(|(k, role)| {
-                            let r = match role {
-                                CopyRailRole::Solo => CopyGroupRole::Solo,
-                                CopyRailRole::Leading => CopyGroupRole::Leading,
-                                CopyRailRole::Middle => CopyGroupRole::Middle,
-                                CopyRailRole::Trailing => CopyGroupRole::Trailing,
-                            };
-                            (k, r)
-                        })
-                        .collect();
-                    entry.grid.set_copy_rail_roles(sec_rails);
+                    entry.grid.set_paired_items_arc(Arc::clone(&paired_arc));
+                    entry.grid.set_copy_rail_roles_arc(Arc::clone(&entry.rail_roles_grid));
                     if (entry.grid.params(), entry.grid.scroll()) != before {
                         any_changed = true;
                     }
@@ -2496,7 +3026,7 @@ impl Win {
                     let mut active_companion = false;
                     if need_viewer_update
                         && let Some(tk) = target_key
-                        && let Some(item) = snap.items.iter().find(|it| it.key == tk).cloned()
+                        && let Some(item) = snap.item_by_key(tk).cloned()
                     {
                         let use_comp = showing_companion && snap.raw_to_jpeg_companion.contains_key(&item.key);
                         active_companion = use_comp;
@@ -2668,6 +3198,8 @@ impl Win {
 
 // ---- the app ---------------------------------------------------------------------
 
+type ImmichClientCache = Arc<Mutex<Option<(String, String, Arc<ImmichClient>)>>>;
+
 struct App {
     args: Args,
     /// The device being created on a background thread at launch.
@@ -2676,6 +3208,7 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     gpu: Option<Arc<GpuContext>>,
     windows: HashMap<WindowId, Win>,
+    settings_window: Option<SettingsWin>,
     order: Vec<WindowId>,
     focused: Option<WindowId>,
     fs: Arc<dyn SourceFs>,
@@ -2683,10 +3216,23 @@ struct App {
     library: Arc<Library>,
     thumbs: Arc<ThumbnailStore>,
     thumbs_path: Option<PathBuf>,
+    viewport_thumbs: ViewportThumbService,
+    last_viewport_demand_sig: Vec<(i64, u64, Option<u64>, u8)>,
+    viewport_thumb_progress: Option<ViewportThumbProgress>,
     prefs_path: Option<PathBuf>,
     prefs: UiPrefs,
     prefs_last_saved: Instant,
     snapshot: LibrarySnapshot,
+    snapshot_gen: u64,
+    applied_snapshot_gen: u64,
+    loading_initial_snapshot: bool,
+    snapshot_worker: SnapshotWorker,
+    /// Ordered background writer for culling writes (see [`DbWriter`]).
+    db_writer: DbWriter,
+    /// When to reload the library after a burst of our own culling or edit writes.
+    own_write_reload_due: Option<Instant>,
+    removing_roots: Arc<Mutex<HashSet<i64>>>,
+    removing_roots_count: Arc<std::sync::atomic::AtomicUsize>,
     copied_recipe: Option<EditRecipe>,
     progress: Option<ProgressState>,
     session: Arc<Mutex<Session>>,
@@ -2721,7 +3267,7 @@ struct App {
     recent_projects: Vec<PathBuf>,
     project_name: Option<String>,
     project_path: Option<PathBuf>,
-    active_project_roots: Option<Vec<PathBuf>>,
+    active_project: Option<ActiveProjectScope>,
     team_claim: Option<TeamClaimBannerUi>,
     team_shared_roots: Vec<TeamSharedRootUi>,
     team_people: Vec<TeamPersonUi>,
@@ -2739,12 +3285,17 @@ struct App {
     last_project_lock_refresh: Instant,
     last_immich_due_check: Instant,
     immich_sync_in_flight: Arc<AtomicBool>,
+    db_changed_pending: Arc<AtomicBool>,
+    immich_secrets: Arc<dyn SecretStore>,
+    immich_remote_assets: Arc<RwLock<HashMap<i64, String>>>,
+    immich_client_cache: ImmichClientCache,
     volume_watcher: VolumeWatcher,
     last_volume_poll: Instant,
     custom_luts: Arc<SharedLutResolver>,
     lut_resolver: Arc<CombinedLutResolver>,
     ai_cache: Arc<AiMaskCache>,
     live_thumb_worker: LiveThumbPreviewWorker,
+    edited_thumb_pool: EditedThumbPool,
     seeded_edited_thumbs: HashSet<i64>,
     triage_undo: VecDeque<TriageBatchOp>,
     triage_redo: VecDeque<TriageBatchOp>,
@@ -2796,13 +3347,24 @@ impl App {
     }
 
     fn progress_text(&self) -> Option<String> {
-        match self.progress.as_ref()? {
-            ProgressState::Scanning => Some(self.tr.t("status-scanning")),
-            ProgressState::Thumbnails { done, total } => Some(self.tr.t_args(
-                "status-thumbnails",
-                &[("done", (*done).into()), ("total", (*total).into())],
-            )),
+        if self.loading_initial_snapshot {
+            return Some("Opening library…".to_owned());
         }
+        if let Some(p) = self.progress.as_ref() {
+            return match p {
+                ProgressState::Scanning => Some(self.tr.t("status-scanning")),
+                ProgressState::Thumbnails { done, total } => Some(self.tr.t_args(
+                    "status-thumbnails",
+                    &[("done", (*done).into()), ("total", (*total).into())],
+                )),
+            };
+        }
+        self.viewport_thumb_progress.map(|p| {
+            self.tr.t_args(
+                "status-thumbnails",
+                &[("done", p.done.into()), ("total", p.total.into())],
+            )
+        })
     }
 
     fn refresh_session_views(&mut self) {
@@ -2817,11 +3379,15 @@ impl App {
             if let Some(info) = s.project_info() {
                 self.project_name = Some(info.name);
                 self.project_path = Some(info.path);
-                self.active_project_roots = s.active_project_roots();
+                self.active_project = Some(ActiveProjectScope {
+                    roots: s.active_project_roots().unwrap_or_default(),
+                    root_ids: s.active_project_root_ids().unwrap_or_default(),
+                    member_file_keys: s.active_project_member_file_keys().unwrap_or_default(),
+                });
             } else {
                 self.project_name = None;
                 self.project_path = None;
-                self.active_project_roots = None;
+                self.active_project = None;
             }
             if !s.recent_projects().is_empty() {
                 self.recent_projects = s.recent_projects().to_vec();
@@ -2976,22 +3542,26 @@ impl App {
         };
     }
 
-    fn sync_immich_settings_into_window(&self, win: &mut Win) {
-        if let Ok(accounts) = self.library.immich_accounts()
-            && let Some(acc) = accounts.into_iter().next()
-        {
-            win.ui.immich_settings.server_url = acc.server_url;
-            win.ui.immich_settings.connected = self.snapshot.immich_connected;
-            win.ui.immich_settings.asset_count = self.snapshot.immich_all_count;
+    fn sync_immich_settings_into_ui(&self, ui: &mut WindowUi) {
+        if let Some(acc) = primary_immich_account(&self.library) {
+            ui.immich_settings.server_url = acc.server_url;
+            ui.immich_settings.connected = self.snapshot.immich_connected;
+            ui.immich_settings.asset_count = self.snapshot.immich_all_count;
             if let Ok(mappings) = self.library.immich_path_mappings(&acc.id) {
-                win.ui.immich_settings.path_mappings = mappings
+                ui.immich_settings.path_mappings = mappings
                     .into_iter()
                     .map(|m| (m.server_prefix, PathBuf::from(m.local_prefix)))
                     .collect();
             }
-            if let Ok(s) = self.session.try_lock() {
-                win.ui.immich_settings.has_saved_key = s.immich_has_saved_key(&acc.id);
-            }
+            ui.immich_settings.has_saved_key = lookup_immich_api_key(
+                &*self.immich_secrets,
+                &self.library,
+                &acc.id,
+                &ui.immich_settings.server_url,
+            )
+            .ok()
+            .flatten()
+            .is_some();
         }
     }
 
@@ -3052,20 +3622,46 @@ impl App {
         self.mark_all_dirty();
     }
 
+    fn any_window_uses_immich_scope(&self) -> bool {
+        let is_immich = |s: &SidebarScope| {
+            matches!(s, SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) | SidebarScope::ImmichBin)
+        };
+        self.windows.values().any(|win| {
+            let tab = win.tab();
+            is_immich(&tab.scope) || tab.multi_scopes.iter().any(is_immich)
+        })
+    }
+
+    /// Queues a coalesced background `LibrarySnapshot` rebuild without blocking the UI thread.
     fn refresh_snapshot(&mut self, last_scan: Option<ScanStats>) {
+        self.refresh_snapshot_selecting(last_scan, None);
+    }
+
+    fn refresh_snapshot_selecting(&mut self, last_scan: Option<ScanStats>, select_path: Option<PathBuf>) {
         self.refresh_session_views();
         let scan = last_scan.or_else(|| self.snapshot.last_scan.clone());
-        self.snapshot = read_snapshot_with_project(
-            &self.library,
-            &self.thumbs,
-            scan,
-            self.active_project_roots.as_deref(),
-        );
-        for root in &self.snapshot.roots {
-            let _ = self.gate.protect(root);
-        }
-        // Re-sync Team claims after snapshot reload in case `team_status.connected` changed.
-        self.refresh_session_views();
+        let load_immich_remote = self.any_window_uses_immich_scope();
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+        let excluded_roots = self
+            .removing_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.snapshot_worker.submit(SnapshotRequest {
+            generation: self.snapshot_gen,
+            last_scan: scan,
+            active_project: self.active_project.clone(),
+            load_immich_remote,
+            excluded_roots,
+            select_path,
+        });
+    }
+
+    /// Syncs every open window immediately after an in-memory mutation to `self.snapshot`
+    /// (rating, binning, tagging, album update, optimistic root removal) without blocking on SQLite.
+    fn sync_windows_from_current_snapshot(&mut self) {
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+        self.applied_snapshot_gen = self.snapshot_gen;
         let vc_masters = self.snapshot.virtual_copy_masters();
         for win in self.windows.values_mut() {
             win.last_thumb_refresh_rev = win.last_thumb_refresh_rev.wrapping_add(1);
@@ -3073,27 +3669,280 @@ impl App {
             win.layer.set_virtual_copy_masters(vc_masters.clone());
             win.sync_items(&self.snapshot);
         }
-        self.seed_pending_edited_thumbnails();
+        self.sync_viewport_thumbnails(false);
     }
 
-    fn seed_pending_edited_thumbnails(&mut self) {
-        let mut to_render: Vec<(i64, i64, bool)> = Vec::new();
-        for it in &self.snapshot.items {
-            if it.has_edit && !self.seeded_edited_thumbs.contains(&it.key) {
-                let mk = self.snapshot.master_file_key(it.key);
-                if self.snapshot.thumb_sizes.contains_key(&mk) {
-                    self.seeded_edited_thumbs.insert(it.key);
-                    to_render.push((it.key, mk, it.kind == MediaKind::Raw));
-                    if to_render.len() >= 64 {
-                        break;
-                    }
+    /// Installs a completed background `LibrarySnapshot` on the main thread.
+    fn apply_ready_snapshot(
+        &mut self,
+        generation: u64,
+        snapshot: LibrarySnapshot,
+        load_immich_remote: bool,
+        select_path: Option<PathBuf>,
+    ) {
+        if generation < self.applied_snapshot_gen {
+            return;
+        }
+        let was_loading_initial = std::mem::take(&mut self.loading_initial_snapshot);
+        self.applied_snapshot_gen = generation;
+        if was_loading_initial {
+            logging::info(
+                "app",
+                format!(
+                    "initial snapshot ready at +{:.3}s roots={} items={} immich_connected={} immich_assets={} immich_albums={}",
+                    self.started.elapsed().as_secs_f64(),
+                    snapshot.roots.len(),
+                    snapshot.items.len(),
+                    snapshot.immich_connected,
+                    snapshot.immich_all_count,
+                    snapshot.immich_albums.len()
+                ),
+            );
+        }
+        let prev_connected = self.snapshot.team_status.connected;
+        self.snapshot = snapshot;
+        if load_immich_remote {
+            let mut guard = self.immich_remote_assets.write().unwrap_or_else(|e| e.into_inner());
+            *guard = self.snapshot.immich_remote_asset_ids.clone();
+        }
+        for root in &self.snapshot.roots {
+            let _ = self.gate.protect(root);
+        }
+        if self.snapshot.team_status.connected != prev_connected || was_loading_initial {
+            self.refresh_session_views();
+        }
+        let vc_masters = self.snapshot.virtual_copy_masters();
+        for win in self.windows.values_mut() {
+            win.last_thumb_refresh_rev = win.last_thumb_refresh_rev.wrapping_add(1);
+            win.pending_grid_hist_sig = None;
+            win.layer.set_virtual_copy_masters(vc_masters.clone());
+            if was_loading_initial {
+                win.sync_items_for_tab_switch(&self.snapshot);
+            } else {
+                win.sync_items(&self.snapshot);
+            }
+        }
+        if let Some(path) = select_path
+            && let Some(win) = self.focused.and_then(|f| self.windows.get_mut(&f))
+            && let Some(idx) = win.items.iter().position(|it| it.path == path)
+        {
+            win.set_selected(&self.snapshot, Some(idx), true);
+        }
+        self.sync_viewport_thumbnails(was_loading_initial);
+    }
+
+    /// Reconciles Pass C thumbnail generation and edited-thumbnail seeding with
+    /// the exact currently visible grid/filmstrip viewports (plus a tight
+    /// look-ahead buffer in the scroll direction). Whenever the user scrolls,
+    /// unstarted reads for the previous viewport are cancelled immediately.
+    fn sync_viewport_thumbnails(&mut self, force: bool) {
+        if self.args.bench.is_some() {
+            return;
+        }
+        const MAX_AHEAD_THUMB_ITEMS: usize = 48;
+        const SECONDARY_VISIBLE_PRIO: u8 = PRIORITY_VISIBLE - 20;
+        const SECONDARY_AHEAD_PRIO: u8 = PRIORITY_AHEAD - 20;
+
+        let root_paths: HashMap<i64, PathBuf> = self
+            .snapshot
+            .sidebar_data
+            .roots
+            .iter()
+            .map(|r| (r.key, r.path.clone()))
+            .collect();
+
+        let mut win_ids: Vec<WindowId> = Vec::with_capacity(self.windows.len());
+        if let Some(fid) = self.focused
+            && self.windows.contains_key(&fid)
+        {
+            win_ids.push(fid);
+        }
+        for &wid in &self.order {
+            if !win_ids.contains(&wid) && self.windows.contains_key(&wid) {
+                win_ids.push(wid);
+            }
+        }
+
+        let mut demands: Vec<ViewportThumbRequest> = Vec::new();
+        let mut demand_pos: HashMap<i64, usize> = HashMap::new();
+        let mut edited_to_seed: Vec<(i64, i64, bool)> = Vec::new();
+
+        let push_item = |it: &SessionItem,
+                         prio: u8,
+                         snap: &LibrarySnapshot,
+                         root_paths: &HashMap<i64, PathBuf>,
+                         demands: &mut Vec<ViewportThumbRequest>,
+                         demand_pos: &mut HashMap<i64, usize>,
+                         seeded: &mut HashSet<i64>,
+                         edited_to_seed: &mut Vec<(i64, i64, bool)>| {
+            let master_key = snap.master_file_key(it.key);
+            if snap.offline_roots.contains(&it.root_key)
+                && !snap.immich_all_keys.contains(&master_key)
+                && !snap.immich_bin_keys.contains(&master_key)
+            {
+                return;
+            }
+            if it.has_edit && !seeded.contains(&it.key) && snap.thumb_sizes.contains_key(&master_key) {
+                seeded.insert(it.key);
+                edited_to_seed.push((it.key, master_key, it.kind == MediaKind::Raw));
+            }
+            if let Some(&pos) = demand_pos.get(&master_key) {
+                if prio > demands[pos].priority {
+                    demands[pos].priority = prio;
+                }
+                return;
+            }
+            let root_path = root_paths
+                .get(&it.root_key)
+                .cloned()
+                .or_else(|| it.path.parent().map(PathBuf::from))
+                .unwrap_or_else(|| it.path.clone());
+            demand_pos.insert(master_key, demands.len());
+            demands.push(ViewportThumbRequest {
+                job: ThumbJob {
+                    key: master_key,
+                    path: it.path.clone(),
+                    kind: it.kind,
+                    size: it.size,
+                    modified: it.modified_secs,
+                    orientation: it.orientation,
+                },
+                root_key: it.root_key,
+                root_path,
+                priority: prio,
+            });
+        };
+
+        let collect_grid = |grid: &GridModel,
+                            items: &[SessionItem],
+                            last_scroll: &mut f64,
+                            dir: &mut f64,
+                            vis_prio: u8,
+                            ahead_prio: u8,
+                            snap: &LibrarySnapshot,
+                            root_paths: &HashMap<i64, PathBuf>,
+                            demands: &mut Vec<ViewportThumbRequest>,
+                            demand_pos: &mut HashMap<i64, usize>,
+                            seeded: &mut HashSet<i64>,
+                            edited_to_seed: &mut Vec<(i64, i64, bool)>| {
+            let layout = grid.layout();
+            let len = layout.viewport_len();
+            if len <= 1.0 || items.is_empty() {
+                return;
+            }
+            let scroll = grid.scroll();
+            let delta = scroll - *last_scroll;
+            if delta.abs() > 0.5 {
+                *dir = delta.signum();
+            }
+            *last_scroll = scroll;
+            let (from, to) = (scroll, scroll + len);
+            layout.visit(from, to, |p| {
+                if let Placed::Tile { index, .. } = p
+                    && let Some(it) = items.get(index as usize)
+                {
+                    push_item(it, vis_prio, snap, root_paths, demands, demand_pos, seeded, edited_to_seed);
+                }
+            });
+            let ahead_len = (len * 0.5).max(layout.params.tile * 1.5);
+            let (a0, a1) = if *dir >= 0.0 { (to, to + ahead_len) } else { ((from - ahead_len).max(0.0), from) };
+            let mut ahead_indices = Vec::new();
+            layout.visit(a0, a1, |p| {
+                if let Placed::Tile { index, .. } = p {
+                    ahead_indices.push(index);
+                }
+            });
+            if *dir < 0.0 {
+                ahead_indices.reverse();
+            }
+            for index in ahead_indices.into_iter().take(MAX_AHEAD_THUMB_ITEMS) {
+                if let Some(it) = items.get(index as usize) {
+                    push_item(it, ahead_prio, snap, root_paths, demands, demand_pos, seeded, edited_to_seed);
+                }
+            }
+        };
+
+        for (win_idx, wid) in win_ids.into_iter().enumerate() {
+            let Some(win) = self.windows.get_mut(&wid) else { continue };
+            let (vis_p, ahead_p) = if win_idx == 0 {
+                (PRIORITY_VISIBLE, PRIORITY_AHEAD)
+            } else {
+                (SECONDARY_VISIBLE_PRIO, SECONDARY_AHEAD_PRIO)
+            };
+            let primary_grid_visible = !win.is_viewing() || win.tab().split;
+            if primary_grid_visible {
+                collect_grid(
+                    &win.grid,
+                    &win.items,
+                    &mut win.last_thumb_scroll,
+                    &mut win.thumb_scroll_dir,
+                    vis_p,
+                    ahead_p,
+                    &self.snapshot,
+                    &root_paths,
+                    &mut demands,
+                    &mut demand_pos,
+                    &mut self.seeded_edited_thumbs,
+                    &mut edited_to_seed,
+                );
+            }
+            if win.workspace.has_split() {
+                for sec in win.extra_grids.values_mut() {
+                    collect_grid(
+                        &sec.grid,
+                        &sec.items,
+                        &mut sec.last_thumb_scroll,
+                        &mut sec.thumb_scroll_dir,
+                        SECONDARY_VISIBLE_PRIO,
+                        SECONDARY_AHEAD_PRIO,
+                        &self.snapshot,
+                        &root_paths,
+                        &mut demands,
+                        &mut demand_pos,
+                        &mut self.seeded_edited_thumbs,
+                        &mut edited_to_seed,
+                    );
+                }
+            }
+            let need_filmstrip = (win.is_viewing()
+                && !win.ui.focus_mode
+                && (win.ui.filmstrip_pinned || win.ui.filmstrip_peeked))
+                || (win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit && win.ui.navigator_open);
+            if need_filmstrip && !win.items.is_empty() {
+                let center = win.selected.unwrap_or(0).min(win.items.len() - 1);
+                let start = center.saturating_sub(10);
+                let end = (center + 14).min(win.items.len());
+                let mut indices: Vec<usize> = (start..end).collect();
+                indices.sort_by_key(|&i| i.abs_diff(center));
+                for idx in indices {
+                    let prio = if idx.abs_diff(center) <= 6 { vis_p } else { ahead_p };
+                    push_item(
+                        &win.items[idx],
+                        prio,
+                        &self.snapshot,
+                        &root_paths,
+                        &mut demands,
+                        &mut demand_pos,
+                        &mut self.seeded_edited_thumbs,
+                        &mut edited_to_seed,
+                    );
                 }
             }
         }
-        if to_render.is_empty() {
-            return;
+
+        // Highest priority first while preserving visual/proximity order within each tier.
+        demands.sort_by_key(|r| std::cmp::Reverse(r.priority));
+
+        let sig: Vec<(i64, u64, Option<u64>, u8)> = demands
+            .iter()
+            .map(|r| (r.job.key, r.job.size, r.job.modified.map(f64::to_bits), r.priority))
+            .collect();
+        if force || sig != self.last_viewport_demand_sig {
+            self.last_viewport_demand_sig = sig;
+            self.viewport_thumbs.set_demand(demands);
         }
-        for (item_key, master_key, is_raw) in to_render {
+
+        for (item_key, master_key, is_raw) in edited_to_seed {
             let recipe = self.item_recipe(item_key);
             self.schedule_edited_thumb_with_context(item_key, master_key, recipe, None, is_raw, None, false);
         }
@@ -3138,7 +3987,7 @@ impl App {
     }
 
     fn save_prefs_from_focused(&mut self, force: bool) {
-        if self.prefs_path.is_none() {
+        if self.prefs_path.is_none() || self.loading_initial_snapshot {
             return;
         }
         if !force && self.prefs_last_saved.elapsed() < Duration::from_millis(500) {
@@ -3475,6 +4324,8 @@ impl App {
             renderer,
             layer: layer_handle,
             grid,
+            last_thumb_scroll: 0.0,
+            thumb_scroll_dir: 1.0,
             viewer,
             extra_grids: HashMap::new(),
             extra_viewers: HashMap::new(),
@@ -3482,6 +4333,12 @@ impl App {
             edited_preview_tex: None,
             workspace,
             items: initial_items,
+            visible_rail_roles: HashMap::new(),
+            visible_rail_roles_grid: Arc::new(HashMap::new()),
+            last_synced_snapshot_gen: 0,
+            filter_sync_due: None,
+            smart_album_count_sig: None,
+            portrait_probe_key: None,
             selected: initial_selected,
             video_player: None,
             battery_saver: self.battery_saver,
@@ -3546,10 +4403,11 @@ impl App {
             last_ticket: 0,
             want_present,
         };
-        win.sync_items_for_tab_switch(&self.snapshot);
-        win.sync_video_player();
+        if !self.loading_initial_snapshot {
+            win.sync_items_for_tab_switch(&self.snapshot);
+            win.sync_video_player();
+        }
         win.sync_frame_rate(self.battery_saver);
-        self.sync_immich_settings_into_window(&mut win);
         self.windows.insert(id, win);
         self.order.push(id);
         self.focused = Some(id);
@@ -3578,13 +4436,335 @@ impl App {
             self.focused = self.order.last().copied();
         }
         if self.windows.is_empty() {
+            self.close_settings_window();
             event_loop.exit();
+        } else {
+            self.sync_viewport_thumbnails(false);
         }
+    }
+
+    fn open_or_focus_settings_window(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(sw) = self.settings_window.as_mut() {
+            let mut ui_sync = std::mem::take(&mut sw.ui);
+            self.sync_immich_settings_into_ui(&mut ui_sync);
+            ui_sync.settings_open = true;
+            if let Some(sw) = self.settings_window.as_mut() {
+                sw.ui = ui_sync;
+                sw.window.set_visible(true);
+                sw.window.focus_window();
+                sw.dirty = true;
+            }
+            return;
+        }
+
+        let Some(gpu) = self.gpu.clone() else { return };
+        let prefs_w = 600.0_f64;
+        let prefs_h = 560.0_f64;
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
+            .with_title(self.tr.t("settings-title"))
+            .with_inner_size(winit::dpi::LogicalSize::new(prefs_w, prefs_h))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(520.0, 440.0))
+            .with_resizable(true)
+            .with_visible(false);
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some((rgba, w, h)) = decoded_app_icon()
+                && let Ok(icon) = winit::window::Icon::from_rgba(rgba.clone(), w, h)
+            {
+                attrs = attrs.with_window_icon(Some(icon));
+            }
+        }
+        // Center over the focused library window when available.
+        if let Some(parent) = self
+            .focused
+            .and_then(|fid| self.windows.get(&fid))
+            .or_else(|| self.order.first().and_then(|fid| self.windows.get(fid)))
+            && let Ok(pos) = parent.window.outer_position()
+        {
+            let scale = parent.window.scale_factor().max(1.0);
+            let psz = parent.window.outer_size();
+            let px = pos.x as f64 / scale + (psz.width as f64 / scale - prefs_w) * 0.5;
+            let py = pos.y as f64 / scale + (psz.height as f64 / scale - prefs_h) * 0.42;
+            attrs = attrs.with_position(winit::dpi::LogicalPosition::new(px.max(20.0), py.max(40.0)));
+        }
+
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("mirume: cannot open settings window: {e}");
+                return;
+            }
+        };
+        window.set_theme(match self.settings.appearance {
+            Appearance::System => None,
+            Appearance::Light => Some(winit::window::Theme::Light),
+            Appearance::Dark => Some(winit::window::Theme::Dark),
+        });
+        #[cfg(target_os = "macos")]
+        mac::configure_preferences_window(&window);
+
+        let surface = match gpu.create_surface(window.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("mirume: settings surface: {e}");
+                return;
+            }
+        };
+        let size = window.inner_size();
+        let options = SurfaceOptions { hdr: false, present_mode: wgpu::PresentMode::Fifo };
+        let renderer = match WindowRenderer::new(
+            gpu.clone(),
+            surface,
+            (size.width.max(1), size.height.max(1)),
+            options,
+            |_, _, _| Box::new(mirume_gpu::EmptyLayer),
+            "settings",
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("mirume: settings renderer: {e}");
+                return;
+            }
+        };
+
+        let want_present = Arc::new(AtomicBool::new(false));
+        {
+            let proxy = self.proxy.clone();
+            let want = want_present.clone();
+            renderer.set_present_hook(move |_| {
+                if want.swap(false, Ordering::AcqRel) {
+                    let _ = proxy.send_event(UserEvent::Presented);
+                }
+            });
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, SystemFonts { proportional: self.fonts.0.clone(), monospace: self.fonts.1.clone() });
+        theme::apply(&ctx, &self.palette);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let mut state = egui_winit::State::new(
+            ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(gpu.device.limits().max_texture_dimension_2d as usize),
+        );
+        state.init_accesskit(event_loop, &window, self.proxy.clone());
+        let egui = egui_wgpu::Renderer::new(&gpu.device, CHROME_FORMAT, egui_wgpu::RendererOptions::default());
+
+        let mut ui = WindowUi { settings_open: true, ..WindowUi::default() };
+        self.sync_immich_settings_into_ui(&mut ui);
+        if let Some(src) = self.focused.and_then(|fid| self.windows.get(&fid)) {
+            ui.settings_tab = src.ui.settings_tab;
+            ui.immich_settings.publish_edits = src.ui.immich_settings.publish_edits;
+            ui.immich_settings.edits_root = src.ui.immich_settings.edits_root.clone();
+        }
+        window.set_visible(true);
+        window.focus_window();
+
+        self.settings_window = Some(SettingsWin {
+            window,
+            renderer,
+            ctx,
+            state,
+            egui,
+            chrome: None,
+            ui,
+            dirty: true,
+            next_repaint: None,
+            last_ticket: 0,
+            want_present,
+        });
+    }
+
+    fn close_settings_window(&mut self) {
+        if let Some(mut sw) = self.settings_window.take() {
+            sw.renderer.stop();
+        }
+    }
+
+    fn render_settings_window(&mut self) -> Option<(u64, Vec<Action>, bool)> {
+        let gpu = self.gpu.clone()?;
+        let selected_count = self
+            .focused
+            .and_then(|fid| self.windows.get(&fid))
+            .or_else(|| self.order.first().and_then(|fid| self.windows.get(fid)))
+            .map_or(0, |w| w.selected_count_and_bytes().0);
+        let cache_bytes = self.snapshot.cache_bytes;
+        let team_status = &self.snapshot.team_status;
+        let updater_state = self.updater.state();
+        #[cfg(target_os = "macos")]
+        let (reduce_transparency, reduce_motion) = (mac::reduce_transparency(), mac::reduce_motion());
+        #[cfg(not(target_os = "macos"))]
+        let (reduce_transparency, reduce_motion) = (false, false);
+
+        let sw = self.settings_window.as_mut()?;
+        sw.dirty = false;
+        sw.next_repaint = None;
+
+        sw.ui.extra.reduce_transparency = reduce_transparency;
+        sw.ui.extra.reduce_motion = reduce_motion;
+        sw.ui.extra.team_shared_roots = self.team_shared_roots.clone();
+        sw.ui.extra.team_people = self.team_people.clone();
+        sw.ui.extra.team_reviews = self.team_reviews.clone();
+        sw.ui.immich_settings.connected = self.snapshot.immich_connected;
+        sw.ui.immich_settings.asset_count = self.snapshot.immich_all_count;
+        sw.ui.update_ui = updater_state.to_ui_state(false);
+
+        let raw = sw.state.take_egui_input(&sw.window);
+        let default_scope = SidebarScope::AllMedia;
+        let default_filter = GridFilter::default();
+        let empty_roots: &[PathBuf] = &[];
+        let empty_tabs: &[chrome::TabHeader] = &[];
+        let empty_items: &[SessionItem] = &[];
+        let empty_headers: &[GridHeader] = &[];
+        let empty_tiles: &[VisibleTile] = &[];
+        let empty_bands: &[DayBand] = &[];
+        let empty_filmstrip: HashMap<i64, egui::TextureId> = HashMap::new();
+        let empty_filmstrip_sizes: HashMap<i64, [u32; 2]> = HashMap::new();
+        let empty_styles: &[chrome::StyleEntry] = &[];
+        let empty_history: &[String] = &[];
+
+        let frame = chrome::Frame {
+            tr: &self.tr,
+            palette: &self.palette,
+            roots: empty_roots,
+            sidebar_data: &self.snapshot.sidebar_data,
+            scope: &default_scope,
+            filter: &default_filter,
+            tabs: empty_tabs,
+            items: empty_items,
+            total_items: 0,
+            selected_index: None,
+            selected_count,
+            selected_total_bytes: 0,
+            selected_items: empty_items,
+            selected_item: None,
+            selected_exif: None,
+            selected_note: None,
+            selected_tags: &[],
+            selected_snapshots: &[],
+            selected_copies: &[],
+            active_copy_id: None,
+            styles: empty_styles,
+            has_copied_recipe: false,
+            history_entries: empty_history,
+            history_cursor: 0,
+            viewing: false,
+            split_active: false,
+            last_scan: None,
+            progress: None,
+            grid_headers: empty_headers,
+            visible_tiles: empty_tiles,
+            day_bands: empty_bands,
+            grid_visible_fraction: 1.0,
+            grid_tile: 180.0,
+            grid_scroll_fraction: 0.0,
+            grid_date_range: None,
+            filmstrip_thumbs: &empty_filmstrip,
+            filmstrip_thumb_sizes: &empty_filmstrip_sizes,
+            viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+            compare: CompareChoice::Off,
+            surround_bg: self.settings.default_surround_bg,
+            histogram: None,
+            video_playing: None,
+            video_time: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_label: None,
+            recipe: None,
+            can_undo_edit: false,
+            can_redo_edit: false,
+            full_screen: false,
+            mac: cfg!(target_os = "macos"),
+            leading_inset: 0.0,
+            surface: "",
+            headroom: None,
+            fps: None,
+            cache_bytes,
+            team_status: Some(team_status),
+            updates_available: updater_state.available,
+            app_version: &updater_state.version_description,
+            settings: self.settings,
+        };
+
+        let mut output = chrome::Output::default();
+        let full = sw.ctx.run_ui(raw, |ui| {
+            output = mirume_ui::dialogs::settings_window_ui(ui, &mut sw.ui, &frame);
+        });
+        sw.state.handle_platform_output(&sw.window, full.platform_output);
+        if let Some(vp) = full.viewport_output.get(&egui::ViewportId::ROOT) {
+            if vp.repaint_delay.is_zero() {
+                sw.dirty = true;
+            } else if vp.repaint_delay < Duration::from_secs(3600) {
+                sw.next_repaint = Some(Instant::now() + vp.repaint_delay);
+            }
+        }
+
+        let size = sw.window.inner_size();
+        let (w, h) = (size.width.max(1), size.height.max(1));
+        if sw.chrome.as_ref().is_none_or(|c| c.size != (w, h)) {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("settings-chrome"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: CHROME_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = Arc::new(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            sw.chrome = Some(ChromeTarget { _texture: texture, view, size: (w, h) });
+        }
+        let target = sw.chrome.as_ref()?.view.clone();
+        let jobs = sw.ctx.tessellate(full.shapes, full.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: full.pixels_per_point };
+        for (tid, deltas) in &full.textures_delta.set {
+            for delta in deltas {
+                sw.egui.update_texture(&gpu.device, &gpu.queue, *tid, delta);
+            }
+        }
+        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("settings-chrome") });
+        let mut buffers = sw.egui.update_buffers(&gpu.device, &gpu.queue, &mut enc, &jobs, &screen);
+        {
+            let mut pass = enc
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("settings-chrome"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            sw.egui.render(&mut pass, &jobs, &screen);
+        }
+        for tid in &full.textures_delta.free {
+            sw.egui.free_texture(tid);
+        }
+        buffers.push(enc.finish());
+        gpu.queue.submit(buffers);
+
+        let ticket = sw
+            .renderer
+            .update(FrameUpdate { size: Some((w, h)), chrome: Some(target), content: None });
+        sw.last_ticket = ticket;
+        let wants_close = !sw.ui.settings_open;
+        Some((ticket, output.actions, wants_close))
     }
 
     fn mark_all_dirty(&mut self) {
         for win in self.windows.values_mut() {
             win.dirty = true;
+        }
+        if let Some(sw) = self.settings_window.as_mut() {
+            sw.dirty = true;
         }
     }
 
@@ -3614,6 +4794,12 @@ impl App {
             win.dirty = true;
             win.renderer.request_frame();
         }
+        if let Some(sw) = self.settings_window.as_mut() {
+            sw.window.set_theme(winit_theme);
+            theme::apply(&sw.ctx, &self.palette);
+            sw.dirty = true;
+            sw.renderer.request_frame();
+        }
     }
 
     fn refresh_power_state(&mut self) {
@@ -3640,6 +4826,11 @@ impl App {
                 win.layer.set_grid_colors(grid_colors);
                 win.dirty = true;
                 win.renderer.request_frame();
+            }
+            if let Some(sw) = self.settings_window.as_mut() {
+                theme::apply(&sw.ctx, &self.palette);
+                sw.dirty = true;
+                sw.renderer.request_frame();
             }
         }
         #[cfg(target_os = "macos")]
@@ -3684,7 +4875,9 @@ impl App {
         let library = Arc::clone(&self.library);
         let thumbs = Arc::clone(&self.thumbs);
         let read_foreign_xmp = self.settings.read_foreign_xmp;
-        let session_arc = Arc::clone(&self.session);
+        let fs_arc = Arc::clone(&self.fs);
+        let proxy_clone = self.proxy.clone();
+        let cur_snap_gen = self.applied_snapshot_gen;
         #[cfg(target_os = "macos")]
         let (reduce_transparency, reduce_motion) = (mac::reduce_transparency(), mac::reduce_motion());
         #[cfg(not(target_os = "macos"))]
@@ -3736,51 +4929,58 @@ impl App {
         let context_title = self
             .project_name
             .clone()
-            .unwrap_or_else(|| {
-                win.tab().title_with_items(
-                    sidebar_data,
-                    &self.snapshot.immich_albums,
-                    &self.snapshot.items,
-                    &self.tr,
-                )
-            });
+            .unwrap_or_else(|| win.tab().title_with_snapshot(&self.snapshot, &self.tr));
         let desired_title = format!("Mirume — {context_title}");
         if desired_title != win.last_window_title {
             win.window.set_title(&desired_title);
             win.last_window_title = desired_title;
         }
 
-        // Non-blocking foreign XMP detection (Lightroom crs:) & automatic video LOG detection.
+        // Background foreign XMP detection (Lightroom crs:) & automatic video LOG detection
+        // so selecting items on a slow/sleeping NAS never blocks the main UI thread.
         if let Some(item) = win.selected.and_then(|i| win.items.get(i)) {
             if win.foreign_xmp_checked_key != Some(item.key) {
                 win.foreign_xmp_checked_key = Some(item.key);
-                if let Ok(s) = session_arc.try_lock() {
-                    if read_foreign_xmp {
-                        let master_key = self.snapshot.master_file_key(item.key);
-                        win.foreign_xmp = s
-                            .detect_foreign_xmp_for_item(master_key, &item.path)
-                            .ok()
-                            .flatten()
-                            .map(|info| ForeignXmpBannerUi {
-                                item_key: item.key,
-                                source_app: info.source_app,
+                win.foreign_xmp = None;
+                let need_log = item.kind == MediaKind::Video && applies_log_correction && win.log_profile.is_none();
+                if read_foreign_xmp || need_log {
+                    let item_key = item.key;
+                    let master_key = self.snapshot.master_file_key(item.key);
+                    let item_path = item.path.clone();
+                    let fs_bg = Arc::clone(&fs_arc);
+                    let lib_bg = Arc::clone(&library);
+                    let proxy_bg = proxy_clone.clone();
+                    let _ = std::thread::Builder::new().name("mirume-sel-probe".into()).spawn(move || {
+                        let foreign_xmp = if read_foreign_xmp {
+                            detect_foreign_xmp_with(&*fs_bg, &lib_bg, Some(master_key), &item_path)
+                                .ok()
+                                .flatten()
+                                .map(|info| ForeignXmpBannerUi {
+                                    item_key,
+                                    source_app: info.source_app,
+                                })
+                        } else {
+                            None
+                        };
+                        let log_profile = if need_log {
+                            match detect_log_profile_with(&*fs_bg, &item_path, None) {
+                                LogDetectionOutcome::Log(det) if det.confidence.applies_automatically() => {
+                                    Some(det.profile)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if foreign_xmp.is_some() || log_profile.is_some() {
+                            let _ = proxy_bg.send_event(UserEvent::SelectionProbeReady {
+                                window: id,
+                                item_key,
+                                foreign_xmp,
+                                log_profile,
                             });
-                    } else {
-                        win.foreign_xmp = None;
-                    }
-                    if item.kind == MediaKind::Video
-                        && applies_log_correction
-                        && win.log_profile.is_none()
-                        && let LogDetectionOutcome::Log(det) = s.detect_log_profile(&item.path, None)
-                        && det.confidence.applies_automatically()
-                    {
-                        win.log_profile = Some(det.profile);
-                        win.last_log_profile = Some(det.profile);
-                        if let Some((_, p)) = &mut win.video_player {
-                            p.set_log_profile(Some(det.profile));
                         }
-                        win.viewer.set_log_profile(Some(det.profile));
-                    }
+                    });
                 }
             }
         } else {
@@ -3930,21 +5130,13 @@ impl App {
             (focused_multi_items.clone(), focused_multi_items.len(), bytes)
         } else {
             let (c, b) = win.selected_count_and_bytes();
-            (win.selected_items_cloned(), c, b)
+            // Cap cloned items for per-frame UI summaries so `⌘A` on 100k+ items stays 120 Hz.
+            (win.selected_items_cloned_capped(2_048), c, b)
         };
 
-        let tab_headers: Vec<chrome::TabHeader> = win.workspace.tab_headers_for_focused_pane_with_items(
-            sidebar_data,
-            &self.snapshot.immich_albums,
-            &self.snapshot.items,
-            &self.tr,
-        );
-        let workspace_tree = win.workspace.to_tree_ui_with_items(
-            sidebar_data,
-            &self.snapshot.immich_albums,
-            &self.snapshot.items,
-            &self.tr,
-        );
+        let tab_headers: Vec<chrome::TabHeader> =
+            win.workspace.tab_headers_for_focused_pane_with_snapshot(&self.snapshot, &self.tr);
+        let workspace_tree = win.workspace.to_tree_ui_with_snapshot(&self.snapshot, &self.tr);
         let multi_scopes = win.tab().multi_scopes.clone();
 
         let latest_histogram = win.layer.histogram_slot().latest();
@@ -4019,27 +5211,28 @@ impl App {
             win.cached_multi_exif = None;
             None
         };
-        let visible_rail_roles = compute_visible_copy_rail_roles(&self.snapshot, &win.items);
-        let rail_roles_grid: HashMap<i64, CopyGroupRole> = visible_rail_roles
-            .iter()
-            .map(|(&k, role)| {
-                let r = match role {
-                    CopyRailRole::Solo => CopyGroupRole::Solo,
-                    CopyRailRole::Leading => CopyGroupRole::Leading,
-                    CopyRailRole::Middle => CopyGroupRole::Middle,
-                    CopyRailRole::Trailing => CopyGroupRole::Trailing,
-                };
-                (k, r)
-            })
-            .collect();
-
         // If PasteEditsSheet was opened directly via UI state toggle, seed 28-tool mask from copied recipe.
         let paste_was_open = win.ui.paste_sheet.open;
         if win.ui.smart_album_sheet.open {
-            win.ui.smart_album_sheet.live_match_count = library
-                .smart_album_file_keys(&win.ui.smart_album_sheet.predicate)
-                .ok()
-                .map(|v| v.len());
+            let pred_json = serde_json::to_string(&win.ui.smart_album_sheet.predicate).unwrap_or_default();
+            let sig = (pred_json.clone(), snap_rev);
+            if win.smart_album_count_sig.as_ref() != Some(&sig) {
+                win.smart_album_count_sig = Some(sig);
+                let pred = win.ui.smart_album_sheet.predicate.clone();
+                let lib_bg = Arc::clone(&library);
+                let proxy_bg = proxy_clone.clone();
+                let _ = std::thread::Builder::new().name("mirume-smart-count".into()).spawn(move || {
+                    let count = lib_bg.smart_album_match_count(&pred).ok();
+                    let _ = proxy_bg.send_event(UserEvent::SmartAlbumCountReady {
+                        window: id,
+                        predicate_json: pred_json,
+                        db_revision: snap_rev,
+                        count,
+                    });
+                });
+            }
+        } else {
+            win.smart_album_count_sig = None;
         }
 
         let initial_desired = win.desired_mode(roots.is_empty());
@@ -4058,6 +5251,15 @@ impl App {
         );
 
         // Populate Wave-3 `WindowSnapshotExtra` before running chrome::show.
+        // Only clone large snapshot-wide maps (`raw_jpg_paired_keys`, `smart_album_counts`,
+        // `offline_roots`, `immich_albums`) when `applied_snapshot_gen` actually advances.
+        if win.last_synced_snapshot_gen != cur_snap_gen {
+            win.last_synced_snapshot_gen = cur_snap_gen;
+            win.ui.extra.raw_jpg_paired_keys = self.snapshot.raw_jpg_paired_keys.clone();
+            win.ui.extra.smart_album_counts = self.snapshot.smart_album_counts.clone();
+            win.ui.extra.offline_roots = self.snapshot.offline_roots.clone();
+            win.ui.extra.immich_albums = self.snapshot.immich_albums.clone();
+        }
         win.ui.activity_sheet.entries = self.activities.clone();
         win.ui.extra.workspace_tree = workspace_tree;
         win.ui.extra.multi_scopes = multi_scopes;
@@ -4065,7 +5267,6 @@ impl App {
         win.ui.extra.immich_connected = self.snapshot.immich_connected;
         win.ui.extra.immich_all_count = self.snapshot.immich_all_count;
         win.ui.extra.immich_bin_count = self.snapshot.immich_bin_count;
-        win.ui.extra.immich_albums = self.snapshot.immich_albums.clone();
         win.ui.extra.foreign_xmp = win.foreign_xmp.clone();
         win.ui.extra.team_claim = self.team_claim.clone();
         win.ui.extra.film_luts = self.film_luts_ui.clone();
@@ -4081,13 +5282,9 @@ impl App {
         win.ui.extra.project_name = self.project_name.clone();
         win.ui.extra.project_path = self.project_path.clone();
         win.ui.extra.recent_projects = self.recent_projects.clone();
-        win.ui.extra.raw_jpg_paired_keys = self.snapshot.raw_jpg_paired_keys.clone();
         win.ui.extra.showing_jpeg_companion = win.showing_jpeg_companion;
-        win.ui.extra.copy_group_positions = visible_rail_roles;
         win.ui.extra.video_shuttle_rate = video_shuttle_rate;
         win.ui.extra.can_put_back_trash = self.can_put_back_trash;
-        win.ui.extra.smart_album_counts = self.snapshot.smart_album_counts.clone();
-        win.ui.extra.offline_roots = self.snapshot.offline_roots.clone();
         win.ui.extra.scanning_roots = self.scanning_roots.clone();
         win.ui.extra.as_shot_wb = as_shot_wb;
         win.ui.extra.is_raw_selected = is_raw_selected;
@@ -4382,8 +5579,8 @@ impl App {
             let desired = win.desired_mode(roots.is_empty());
 
             win.grid.set_show_original(win.ui.diagnostics.grid_show_original);
-            win.grid.set_paired_items(self.snapshot.raw_jpg_paired_keys.clone());
-            win.grid.set_copy_rail_roles(rail_roles_grid.clone());
+            win.grid.set_paired_items_arc(Arc::clone(&self.snapshot.raw_jpg_paired_arc));
+            win.grid.set_copy_rail_roles_arc(Arc::clone(&win.visible_rail_roles_grid));
 
             let split_rects_pts = match (output.content, output.split_secondary) {
                 (Some(l), Some(r)) => Some((l, r)),
@@ -4779,6 +5976,7 @@ impl App {
         if self.focused == Some(id) {
             self.sync_menu_state();
         }
+        self.sync_viewport_thumbnails(false);
         Some((ticket, saved_actions, saved_keys))
     }
 
@@ -4787,7 +5985,7 @@ impl App {
         let Some(menu) = &self.menu else { return };
         let win = self.focused.and_then(|id| self.windows.get(&id));
         let text_focus = win.is_some_and(|w| w.ctx.egui_wants_keyboard_input());
-        let has_selection = win.is_some_and(|w| !w.selected_file_keys().is_empty());
+        let has_selection = win.is_some_and(|w| !w.grid.selection().is_empty() || w.selected.is_some());
         let selected_item = win.and_then(|w| w.selected.and_then(|i| w.items.get(i)));
         let in_viewer = win.is_some_and(|w| w.is_viewing() || w.is_split());
         let is_video = selected_item.is_some_and(|it| it.kind == MediaKind::Video);
@@ -4887,6 +6085,24 @@ impl App {
     }
 
     fn handle_actions(&mut self, event_loop: &ActiveEventLoop, id: WindowId, actions: Vec<Action>, keys: Vec<CommandId>) {
+        // Anything that acts on the grid's items sees the search the user has typed so far.
+        let acts_on_items = !keys.is_empty()
+            || actions.iter().any(|a| {
+                matches!(
+                    a,
+                    Action::Command(..)
+                        | Action::GridClick { .. }
+                        | Action::GridMarqueeSelect { .. }
+                        | Action::GridSelectIndex(_)
+                        | Action::GridDragStart { .. }
+                        | Action::GridContextReveal { .. }
+                        | Action::GridNav { .. }
+                        | Action::DragOut(_)
+                )
+            });
+        if acts_on_items {
+            self.flush_pending_filter_sync(id);
+        }
         for key in keys {
             self.dispatch(event_loop, Some(id), key, Vec::new());
         }
@@ -4957,19 +6173,11 @@ impl App {
                     let picked = path_opt.or_else(|| {
                         rfd::FileDialog::new()
                             .set_title(self.tr.t("cmd-project-open"))
-                            .add_filter("Mirume Project", &["mirume"])
+                            .add_filter("Mirume Project", &["mirume", "imagelancer"])
                             .pick_file()
                     });
                     if let Some(path) = picked {
-                        if let Ok(mut s) = self.session.lock()
-                            && let Err(e) = s.open_project(&path)
-                        {
-                            eprintln!("mirume: open_project: {e}");
-                        }
-                        self.refresh_snapshot(None);
-                        self.prefs.recent_projects = self.recent_projects.clone();
-                        self.save_prefs_from_focused(true);
-                        self.mark_all_dirty();
+                        self.open_project_path(path);
                     }
                 }
                 Action::SaveProjectAs => {
@@ -4993,6 +6201,11 @@ impl App {
 
                 // ---- Sidebar, Multi-Scope, Albums, Album Groups & Smart Albums ----
                 Action::SetScope(scope) => {
+                    let needs_remote = matches!(
+                        scope,
+                        SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) | SidebarScope::ImmichBin
+                    ) && self.snapshot.immich_connected
+                        && !self.snapshot.immich_remote_loaded;
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.save_current_scroll_anchor();
                         win.last_scope_anchor = scope.clone();
@@ -5000,9 +6213,17 @@ impl App {
                         tab.scope = scope;
                         tab.multi_scopes.clear();
                         tab.viewing = false;
-                        win.sync_items(&self.snapshot);
-                        win.restore_tab_scroll_anchor(true);
+                        if !needs_remote {
+                            win.sync_items(&self.snapshot);
+                            win.restore_tab_scroll_anchor(true);
+                        }
+                        win.dirty = true;
+                        win.window.request_redraw();
                     }
+                    if needs_remote {
+                        self.refresh_snapshot(None);
+                    }
+                    self.sync_viewport_thumbnails(false);
                 }
                 Action::ToggleMultiScope { scope, range } => {
                     if let Some(win) = self.windows.get_mut(&id) {
@@ -5051,7 +6272,16 @@ impl App {
                         win.tab_mut().viewing = false;
                         win.sync_items(&self.snapshot);
                         win.restore_tab_scroll_anchor(true);
+                        win.dirty = true;
+                        win.window.request_redraw();
                     }
+                    if self.snapshot.immich_connected
+                        && !self.snapshot.immich_remote_loaded
+                        && self.any_window_uses_immich_scope()
+                    {
+                        self.refresh_snapshot(None);
+                    }
+                    self.sync_viewport_thumbnails(false);
                 }
                 Action::OpenInNewTab(scope) => {
                     if let Some(win) = self.windows.get_mut(&id) {
@@ -5059,7 +6289,16 @@ impl App {
                         win.workspace.new_tab(scope.clone());
                         win.last_scope_anchor = scope;
                         win.activate_current_tab(&self.snapshot, false);
+                        win.dirty = true;
+                        win.window.request_redraw();
                     }
+                    if self.snapshot.immich_connected
+                        && !self.snapshot.immich_remote_loaded
+                        && self.any_window_uses_immich_scope()
+                    {
+                        self.refresh_snapshot(None);
+                    }
+                    self.sync_viewport_thumbnails(false);
                 }
                 Action::OpenInSplit(scope) => {
                     let snap_rev = self.library.revision();
@@ -5073,13 +6312,28 @@ impl App {
                 }
                 Action::SetFilter(filter) => {
                     if let Some(win) = self.windows.get_mut(&id) {
+                        // Typing in search refilters once the keystrokes pause, not per key
+                        // (a 300k-item refilter per keystroke stutters the field).
+                        let search_only = {
+                            let cur = &win.tab().filter;
+                            cur.search != filter.search
+                                && GridFilter { search: cur.search.clone(), ..filter.clone() } == *cur
+                        };
+                        let debounce = search_only && !filter.search.trim().is_empty();
                         win.tab_mut().filter = filter;
-                        win.sync_items(&self.snapshot);
+                        if debounce {
+                            win.filter_sync_due = Some(Instant::now() + SEARCH_DEBOUNCE);
+                            win.dirty = true;
+                        } else {
+                            win.filter_sync_due = None;
+                            win.sync_items(&self.snapshot);
+                        }
                     }
                 }
                 Action::SearchChanged(q) => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.tab_mut().filter.search = q;
+                        win.filter_sync_due = None;
                         win.sync_items(&self.snapshot);
                     }
                 }
@@ -5122,10 +6376,13 @@ impl App {
                     if !trimmed.is_empty()
                         && let Ok(rec) = self.library.create_album(trimmed, None)
                     {
-                        let masters: HashSet<i64> = keys.into_iter().map(|k| self.snapshot.master_file_key(k)).collect();
-                        for k in masters {
-                            let _ = self.library.add_to_album(rec.key, k);
-                        }
+                        let mut seen = HashSet::with_capacity(keys.len());
+                        let masters: Vec<i64> = keys
+                            .into_iter()
+                            .map(|k| self.snapshot.master_file_key(k))
+                            .filter(|k| seen.insert(*k))
+                            .collect();
+                        let _ = self.library.add_to_album_batch(rec.key, &masters);
                         self.refresh_snapshot(None);
                     }
                 }
@@ -5159,18 +6416,28 @@ impl App {
                 }
                 Action::AddSelectedToAlbum(album_key) => {
                     let keys = self.windows.get(&id).map(Win::selected_file_keys).unwrap_or_default();
-                    let masters: HashSet<i64> = keys.into_iter().map(|k| self.snapshot.master_file_key(k)).collect();
-                    for k in masters {
-                        let _ = self.library.add_to_album(album_key, k);
-                    }
+                    let mut seen = HashSet::with_capacity(keys.len());
+                    let masters: Vec<i64> = keys
+                        .into_iter()
+                        .map(|k| self.snapshot.master_file_key(k))
+                        .filter(|k| seen.insert(*k))
+                        .collect();
+                    let _ = self.library.add_to_album_batch(album_key, &masters);
+                    self.snapshot.patch_album_members_in_memory(album_key, &masters, true);
+                    self.sync_windows_from_current_snapshot();
                     self.refresh_snapshot(None);
                 }
                 Action::RemoveSelectedFromAlbum(album_key) => {
                     let keys = self.windows.get(&id).map(Win::selected_file_keys).unwrap_or_default();
-                    let masters: HashSet<i64> = keys.into_iter().map(|k| self.snapshot.master_file_key(k)).collect();
-                    for k in masters {
-                        let _ = self.library.remove_from_album(album_key, k);
-                    }
+                    let mut seen = HashSet::with_capacity(keys.len());
+                    let masters: Vec<i64> = keys
+                        .into_iter()
+                        .map(|k| self.snapshot.master_file_key(k))
+                        .filter(|k| seen.insert(*k))
+                        .collect();
+                    let _ = self.library.remove_from_album_batch(album_key, &masters);
+                    self.snapshot.patch_album_members_in_memory(album_key, &masters, false);
+                    self.sync_windows_from_current_snapshot();
                     self.refresh_snapshot(None);
                 }
                 Action::OpenSmartAlbumEditor(key_opt) => {
@@ -5236,37 +6503,13 @@ impl App {
 
                 // ---- Camera Cards & Import / Relink / Duplicates / Capture One / Trash ----
                 Action::OpenImportSheet(src_opt) => {
-                    let discovered = src_opt.as_ref().and_then(|p| {
-                        self.session.try_lock().ok().and_then(|s| s.discover_import_groups(p).ok()).map(|g| g.len())
-                    });
-                    if let Some(win) = self.windows.get_mut(&id) {
-                        win.ui.import_sheet.open = true;
-                        if let Some(src) = src_opt {
-                            win.ui.import_sheet.source = Some(src);
-                        }
-                        if let Some(cnt) = discovered {
-                            win.ui.import_sheet.discovered_count = cnt;
-                        }
-                        win.ui.import_sheet.status = None;
-                        win.dirty = true;
-                    }
+                    self.open_import_sheet_for(id, src_opt);
                 }
                 Action::PickImportSource => {
                     if let Some(folder) =
                         rfd::FileDialog::new().set_title(self.tr.t("cmd-library-import-media")).pick_folder()
                     {
-                        let count = self
-                            .session
-                            .try_lock()
-                            .ok()
-                            .and_then(|s| s.discover_import_groups(&folder).ok())
-                            .map_or(0, |g| g.len());
-                        if let Some(win) = self.windows.get_mut(&id) {
-                            win.ui.import_sheet.source = Some(folder);
-                            win.ui.import_sheet.discovered_count = count;
-                            win.ui.import_sheet.status = None;
-                            win.dirty = true;
-                        }
+                        self.open_import_sheet_for(id, Some(folder));
                     }
                 }
                 Action::PickImportDestination => {
@@ -5330,11 +6573,13 @@ impl App {
                     });
                 }
                 Action::EjectVolume(mount_path) => {
-                    if let Err(e) = mirume_fsio::volume::eject_volume(&mount_path) {
-                        eprintln!("mirume: eject {}: {e}", mount_path.display());
-                    }
-                    self.refresh_session_views();
-                    self.mark_all_dirty();
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-eject".into()).spawn(move || {
+                        if let Err(e) = mirume_fsio::volume::eject_volume(&mount_path) {
+                            eprintln!("mirume: eject {}: {e}", mount_path.display());
+                        }
+                        let _ = proxy.send_event(UserEvent::TeamActionFinished);
+                    });
                 }
                 Action::OpenRelinkSheet => {
                     let missing = self.snapshot.missing_items.len();
@@ -5356,29 +6601,7 @@ impl App {
                     }
                 }
                 Action::RunRelink(folder) => {
-                    let outcome = self.session.lock().ok().map(|mut s| s.relink_all_missing_from_folder(&folder));
-                    if let Some(res) = outcome {
-                        match res {
-                            Ok(reports) => {
-                                let relinked: usize = reports.iter().map(|r| r.relinked.len()).sum();
-                                let missing_left: usize = reports.iter().map(|r| r.still_missing.len()).sum();
-                                self.refresh_snapshot(None);
-                                if let Some(win) = self.windows.get_mut(&id) {
-                                    win.ui.relink_sheet.matched_count = relinked;
-                                    win.ui.relink_sheet.missing_count = self.snapshot.missing_items.len();
-                                    win.ui.relink_sheet.status =
-                                        Some(format!("Relinked {relinked} files ({missing_left} remaining)"));
-                                    win.dirty = true;
-                                }
-                            }
-                            Err(e) => {
-                                if let Some(win) = self.windows.get_mut(&id) {
-                                    win.ui.relink_sheet.status = Some(format!("Relink error: {e}"));
-                                    win.dirty = true;
-                                }
-                            }
-                        }
-                    }
+                    self.spawn_relink_folder(id, folder);
                 }
                 Action::OpenDuplicatesSheet => {
                     if let Some(win) = self.windows.get_mut(&id) {
@@ -5411,16 +6634,11 @@ impl App {
                 }
                 Action::TrashDuplicates(keys) => {
                     if !keys.is_empty() {
-                        let res = self.session.lock().ok().map(|mut s| s.move_items_to_trash(&keys, None));
-                        self.refresh_snapshot(None);
-                        if let Some(Ok(outcome)) = res
-                            && let Some(win) = self.windows.get_mut(&id)
-                        {
-                            let trashed = outcome.moves.len();
-                            win.ui.duplicates_sheet.selected_trash_keys.clear();
-                            win.ui.duplicates_sheet.status = Some(format!("Moved {trashed} duplicate files to Trash"));
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.ui.duplicates_sheet.status = Some(format!("Moving {} duplicates to Trash…", keys.len()));
                             win.dirty = true;
                         }
+                        self.spawn_trash_items(Some(id), keys, Vec::new(), true);
                     }
                 }
                 Action::OpenCaptureOneSheet => {
@@ -5436,69 +6654,85 @@ impl App {
                         .add_filter("Capture One Catalog", &["cocatalogdb", "cocatalog"])
                         .pick_file()
                     {
-                        let inspection = self.session.lock().ok().map(|s| s.inspect_capture_one(&file));
                         if let Some(win) = self.windows.get_mut(&id) {
-                            win.ui.capture_one_sheet.catalog_path = Some(file);
-                            match inspection {
-                                Some(Ok(insp)) => {
-                                    let collection_count =
-                                        insp.albums.len() + insp.smart_albums.len() + insp.groups.len();
-                                    win.ui.capture_one_sheet.folder_mappings = insp
-                                        .roots
-                                        .into_iter()
-                                        .map(|r| (r.prefix, r.suggested_local_path.map(PathBuf::from)))
-                                        .collect();
-                                    win.ui.capture_one_sheet.status = Some(format!(
-                                        "Catalog: {} images, {} collections",
-                                        insp.total_images, collection_count
-                                    ));
-                                }
-                                Some(Err(e)) => {
-                                    win.ui.capture_one_sheet.folder_mappings.clear();
-                                    win.ui.capture_one_sheet.status = Some(format!("Catalog error: {e}"));
-                                }
-                                None => {
-                                    win.ui.capture_one_sheet.status = None;
-                                }
-                            }
+                            win.ui.capture_one_sheet.catalog_path = Some(file.clone());
+                            win.ui.capture_one_sheet.folder_mappings.clear();
+                            win.ui.capture_one_sheet.status = Some("Inspecting Capture One catalog…".to_owned());
                             win.dirty = true;
                         }
+                        let session = Arc::clone(&self.session);
+                        let proxy = self.proxy.clone();
+                        let _ = std::thread::Builder::new().name("mirume-c1-inspect".into()).spawn(move || {
+                            let result = {
+                                let s = session.lock().unwrap_or_else(|e| e.into_inner());
+                                s.inspect_capture_one(&file)
+                                    .map(|insp| {
+                                        let collection_count =
+                                            insp.albums.len() + insp.smart_albums.len() + insp.groups.len();
+                                        let mappings = insp
+                                            .roots
+                                            .into_iter()
+                                            .map(|r| (r.prefix, r.suggested_local_path.map(PathBuf::from)))
+                                            .collect();
+                                        CaptureOneInspectionUi {
+                                            total_images: insp.total_images,
+                                            collection_count,
+                                            mappings,
+                                        }
+                                    })
+                                    .map_err(|e| e.to_string())
+                            };
+                            let _ = proxy.send_event(UserEvent::CaptureOneInspected {
+                                window: id,
+                                catalog_path: file,
+                                result,
+                            });
+                        });
                     }
                 }
                 Action::RunCaptureOneImport(catalog_path) => {
-                    let res = self.session.lock().ok().map(|mut s| {
-                        s.import_capture_one(&catalog_path, None, &CaptureOneImportOptions::default())
-                    });
-                    if let Some(res) = res {
-                        self.refresh_snapshot(None);
-                        if let Some(win) = self.windows.get_mut(&id) {
-                            match res {
-                                Ok(rep) => {
-                                    win.ui.capture_one_sheet.imported_items = rep.matched_images;
-                                    win.ui.capture_one_sheet.imported_recipes = rep.ratings_applied;
-                                    win.ui.capture_one_sheet.status = Some(format!(
-                                        "Matched {} images · {} ratings, {} albums, {} keywords",
-                                        rep.matched_images,
-                                        rep.ratings_applied,
-                                        rep.albums_created + rep.albums_updated,
-                                        rep.keyword_links_added
-                                    ));
-                                }
-                                Err(e) => {
-                                    win.ui.capture_one_sheet.status = Some(format!("Capture One import error: {e}"));
-                                }
-                            }
-                            win.dirty = true;
-                        }
+                    let (activity_id, _) = self.begin_activity(
+                        self.tr.t("cmd-library-import-capture-one"),
+                        catalog_path.display().to_string(),
+                        false,
+                    );
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.capture_one_sheet.status = Some("Importing Capture One catalog…".to_owned());
+                        win.dirty = true;
                     }
+                    let session = Arc::clone(&self.session);
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-c1-import".into()).spawn(move || {
+                        let result = {
+                            let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                            s.import_capture_one(&catalog_path, None, &CaptureOneImportOptions::default())
+                                .map_err(|e| e.to_string())
+                        };
+                        let _ = proxy.send_event(UserEvent::CaptureOneImported {
+                            window: id,
+                            activity_id,
+                            result,
+                        });
+                    });
                 }
                 Action::PutBackFromTrash => {
-                    if let Ok(mut s) = self.session.lock()
-                        && let Err(e) = s.put_back_last_trash()
-                    {
-                        eprintln!("mirume: put_back_last_trash: {e}");
-                    }
-                    self.refresh_snapshot(None);
+                    let (activity_id, _) = self.begin_activity("Put Back from Trash", "Restoring files…", false);
+                    let session = Arc::clone(&self.session);
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-putback".into()).spawn(move || {
+                        let (restored, error) = {
+                            let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                            match s.put_back_last_trash() {
+                                Ok((restored, _)) => (restored, None),
+                                Err(e) => (0, Some(e.to_string())),
+                            }
+                        };
+                        let _ = proxy.send_event(UserEvent::PutBackFinished {
+                            activity_id,
+                            restored,
+                            error,
+                        });
+                    });
                 }
                 Action::MoveSelectedToOsTrash => {
                     let keys = self.windows.get(&id).map(Win::selected_file_keys).unwrap_or_default();
@@ -5516,17 +6750,7 @@ impl App {
                                 }
                             }
                         }
-                        for cid in copy_ids {
-                            let _ = self.library.delete_virtual_copy(&cid);
-                        }
-                        if !master_keys.is_empty()
-                            && let Ok(mut s) = self.session.lock()
-                            && let Err(e) = s.move_items_to_trash(&master_keys, None)
-                        {
-                            eprintln!("mirume: move_items_to_trash: {e}");
-                        }
-                        self.refresh_session_views();
-                        self.refresh_snapshot(None);
+                        self.spawn_trash_items(Some(id), master_keys, copy_ids, false);
                     }
                 }
 
@@ -5534,37 +6758,31 @@ impl App {
                 Action::ResolveForeignXmp { item_key, import_theirs } => {
                     let master_key = self.snapshot.master_file_key(item_key);
                     let path_opt = self
-                        .windows
-                        .get(&id)
-                        .and_then(|w| {
-                            w.items
-                                .iter()
-                                .find(|it| it.key == item_key || it.key == master_key)
-                                .map(|it| it.path.clone())
-                        })
-                        .or_else(|| {
-                            self.snapshot
-                                .items
-                                .iter()
-                                .find(|it| it.key == item_key || it.key == master_key)
-                                .map(|it| it.path.clone())
-                        });
+                        .snapshot
+                        .item_by_key(item_key)
+                        .or_else(|| self.snapshot.item_by_key(master_key))
+                        .map(|it| it.path.clone());
                     if let Some(path) = path_opt {
-                        let imported = self
-                            .session
-                            .lock()
-                            .ok()
-                            .and_then(|mut s| s.resolve_foreign_xmp(master_key, &path, import_theirs).ok())
-                            .flatten();
-                        let lib = Arc::clone(&self.library);
                         if let Some(win) = self.windows.get_mut(&id) {
                             win.foreign_xmp = None;
-                            if let Some(recipe) = imported {
-                                win.commit_recipe(&lib, recipe);
-                            }
                             win.dirty = true;
                         }
-                        self.refresh_snapshot(None);
+                        let session = Arc::clone(&self.session);
+                        let proxy = self.proxy.clone();
+                        let _ = std::thread::Builder::new().name("mirume-foreign-xmp".into()).spawn(move || {
+                            let imported = {
+                                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                                s.resolve_foreign_xmp(master_key, &path, import_theirs).ok().flatten()
+                            };
+                            let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                                window: id,
+                                item_key,
+                                recipe: imported.map(Box::new),
+                                external_masks: None,
+                                face_count: None,
+                                clear_foreign_xmp: true,
+                            });
+                        });
                     }
                 }
 
@@ -5713,6 +6931,7 @@ impl App {
                         win.dirty = true;
                         win.window.request_redraw();
                     }
+                    self.sync_viewport_thumbnails(false);
                 }
                 Action::GridScrollFraction(frac) => {
                     if let Some(win) = self.windows.get_mut(&id) {
@@ -5729,6 +6948,7 @@ impl App {
                         win.dirty = true;
                         win.window.request_redraw();
                     }
+                    self.sync_viewport_thumbnails(false);
                 }
                 Action::GridTileSize(tile) => {
                     if let Some(win) = self.windows.get_mut(&id) {
@@ -5736,6 +6956,7 @@ impl App {
                         win.dirty = true;
                         win.window.request_redraw();
                     }
+                    self.sync_viewport_thumbnails(false);
                 }
                 Action::GridNav { key, shift, toggle } => {
                     if let Some(win) = self.windows.get_mut(&id) {
@@ -5753,7 +6974,10 @@ impl App {
                             win.set_selected(&self.snapshot, Some(target as usize), false);
                         }
                         win.ui.focus_area = KeyboardFocusArea::Grid;
+                        win.dirty = true;
+                        win.window.request_redraw();
                     }
+                    self.sync_viewport_thumbnails(false);
                 }
                 Action::ToggleGridShowOriginal => {
                     if let Some(win) = self.windows.get_mut(&id) {
@@ -6051,8 +7275,23 @@ impl App {
                 }
                 Action::DevelopCommit(recipe) => {
                     let lib = Arc::clone(&self.library);
-                    if let Some(win) = self.windows.get_mut(&id) {
-                        win.commit_recipe(&lib, recipe);
+                    let mut edited: Option<(i64, bool)> = None;
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && win.commit_recipe(&lib, recipe).is_some()
+                    {
+                        edited = win.active_edit.as_ref().map(|e| (e.item_key, !e.recipe.normalized().is_identity()));
+                    }
+                    // The edit badge follows at once; the library reload waits for the burst to settle.
+                    if let Some((item_key, has_edit)) = edited {
+                        self.snapshot.patch_has_edit_in_memory(&[(item_key, has_edit)]);
+                        for win in self.windows.values_mut() {
+                            if let Some(it) = win.items.iter_mut().find(|it| it.key == item_key)
+                                && it.has_edit != has_edit
+                            {
+                                it.has_edit = has_edit;
+                                win.dirty = true;
+                            }
+                        }
                     }
                 }
                 Action::DevelopUndo => {
@@ -6430,7 +7669,7 @@ impl App {
                 Action::ImportStyleFile => {
                     if let Some(file) = rfd::FileDialog::new()
                         .set_title("Import Mirume Style")
-                        .add_filter("Mirume Style", &["mirumestyle"])
+                        .add_filter("Mirume Style", &["mirumestyle", "imagelancerstyle"])
                         .pick_file()
                     {
                         if let Ok(mut s) = self.session.lock()
@@ -6920,66 +8159,190 @@ impl App {
 
                 // ---- Settings: Cache, Immich & Team ----
                 Action::ClearThumbnailCache => {
-                    if self.thumbs.clear().is_ok() {
-                        for win in self.windows.values_mut() {
-                            win.filmstrip_thumbs.clear();
-                            win.layer.refresh_thumbnails();
-                            win.renderer.request_frame();
-                        }
-                        self.refresh_snapshot(None);
-                        self.spawn_session_job(vec![(catalog::LIBRARY_THUMBNAILS, vec![])]);
-                    }
+                    let thumbs = Arc::clone(&self.thumbs);
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-clear-thumbs".into()).spawn(move || {
+                        let ok = thumbs.clear().is_ok();
+                        let _ = proxy.send_event(UserEvent::ThumbCacheCleared { ok });
+                    });
+                }
+                Action::RevealDebugLog => {
+                    let path = logging::log_path();
+                    logging::info("app", format!("revealing diagnostic log: {}", path.display()));
+                    reveal_path(&path);
                 }
                 Action::ImmichSaveConfig { server_url, api_key, publish_edits, edits_root, path_mappings } => {
+                    let account_id = self.active_immich_account_id();
+                    let provided_key = api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
                     let cfg = ImmichConfigInput {
-                        account_id: "default".to_owned(),
+                        account_id: account_id.clone(),
                         server_url: server_url.clone(),
                         api_key,
                         path_mappings: path_mappings.clone(),
                     };
                     let res = self.session.lock().ok().map(|mut s| s.immich_save_config(&cfg));
+                    *self.immich_client_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let has_saved_key =
+                        lookup_immich_api_key(&*self.immich_secrets, &self.library, &account_id, &server_url)
+                            .ok()
+                            .flatten()
+                            .is_some();
+                    let saved_ok = matches!(res, Some(Ok(_)));
+                    match &res {
+                        Some(Ok(_)) => logging::info(
+                            "immich",
+                            format!(
+                                "saved config account={} url={} provided_key={} has_saved_key={} mappings={}",
+                                account_id,
+                                server_url,
+                                provided_key,
+                                has_saved_key,
+                                path_mappings.len()
+                            ),
+                        ),
+                        Some(Err(e)) => logging::error(
+                            "immich",
+                            format!("save config failed account={} url={}: {e}", account_id, server_url),
+                        ),
+                        None => logging::error("immich", "save config failed: session lock unavailable"),
+                    }
+                    let status_msg = match &res {
+                        Some(Ok(_)) => Some("Saved Immich configuration".to_owned()),
+                        Some(Err(e)) => Some(format!("Immich save error: {e}")),
+                        None => None,
+                    };
                     if let Some(win) = self.windows.get_mut(&id) {
-                        win.ui.immich_settings.server_url = server_url;
+                        win.ui.immich_settings.server_url = server_url.clone();
                         win.ui.immich_settings.publish_edits = publish_edits;
-                        win.ui.immich_settings.edits_root = edits_root;
-                        win.ui.immich_settings.path_mappings = path_mappings;
+                        win.ui.immich_settings.edits_root = edits_root.clone();
+                        win.ui.immich_settings.path_mappings = path_mappings.clone();
                         win.ui.immich_settings.api_key_draft.clear();
-                        match res {
-                            Some(Ok(_)) => {
-                                win.ui.immich_settings.has_saved_key = true;
-                                win.ui.immich_settings.status = Some("Saved Immich configuration".to_owned());
-                            }
-                            Some(Err(e)) => {
-                                win.ui.immich_settings.status = Some(format!("Immich save error: {e}"));
-                            }
-                            None => {}
+                        win.ui.immich_settings.has_saved_key = has_saved_key;
+                        if let Some(msg) = &status_msg {
+                            win.ui.immich_settings.status = Some(msg.clone());
                         }
                         win.dirty = true;
                     }
+                    if let Some(sw) = self.settings_window.as_mut() {
+                        sw.ui.immich_settings.server_url = server_url.clone();
+                        sw.ui.immich_settings.publish_edits = publish_edits;
+                        sw.ui.immich_settings.edits_root = edits_root;
+                        sw.ui.immich_settings.path_mappings = path_mappings;
+                        sw.ui.immich_settings.api_key_draft.clear();
+                        sw.ui.immich_settings.has_saved_key = has_saved_key;
+                        if let Some(msg) = status_msg {
+                            sw.ui.immich_settings.status = Some(msg);
+                        }
+                        sw.dirty = true;
+                    }
                     self.refresh_snapshot(None);
+                    if saved_ok && !server_url.trim().is_empty() && has_saved_key {
+                        self.spawn_immich_sync(Some(id), "save");
+                    }
                 }
                 Action::ImmichTestConnection => {
+                    let account_id = self.active_immich_account_id();
                     let (server_url, key_opt) = self
-                        .windows
-                        .get(&id)
-                        .map(|w| {
-                            let draft = w.ui.immich_settings.api_key_draft.trim().to_owned();
-                            (w.ui.immich_settings.server_url.clone(), (!draft.is_empty()).then_some(draft))
+                        .settings_window
+                        .as_ref()
+                        .map(|sw| {
+                            let draft = sw.ui.immich_settings.api_key_draft.trim().to_owned();
+                            (sw.ui.immich_settings.server_url.clone(), (!draft.is_empty()).then_some(draft))
+                        })
+                        .or_else(|| {
+                            self.windows.get(&id).map(|w| {
+                                let draft = w.ui.immich_settings.api_key_draft.trim().to_owned();
+                                (w.ui.immich_settings.server_url.clone(), (!draft.is_empty()).then_some(draft))
+                            })
                         })
                         .unwrap_or_default();
-                    let session = Arc::clone(&self.session);
+                    let library = Arc::clone(&self.library);
+                    let secrets = Arc::clone(&self.immich_secrets);
+                    let client_cache = Arc::clone(&self.immich_client_cache);
                     let proxy = self.proxy.clone();
+                    logging::info(
+                        "immich",
+                        format!(
+                            "testing connection account={} url={} using_draft_key={}",
+                            account_id,
+                            server_url,
+                            key_opt.is_some()
+                        ),
+                    );
                     let _ = std::thread::Builder::new().name("mirume-immich-test".into()).spawn(move || {
-                        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                        let (connected, status) = match s.immich_test_connection("default", &server_url, key_opt.as_deref()) {
-                            Ok((about, user)) => (
-                                Some(true),
+                        let t0 = Instant::now();
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(String, String), String> {
+                            let key = match key_opt.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                                Some(k) => k.to_owned(),
+                                None => lookup_immich_api_key(&*secrets, &library, &account_id, &server_url)
+                                    .map_err(|e| format!("read Keychain API key: {e}"))?
+                                    .ok_or_else(|| "Immich API key is required".to_owned())?,
+                            };
+                            let client = ImmichClient::new(&server_url, key).map_err(|e| e.to_string())?;
+                            let (about, user) = client.validate_connection().map_err(|e| e.to_string())?;
+                            let normalized_url = server_url.trim().trim_end_matches('/').to_owned();
+                            let existing = library
+                                .immich_accounts()
+                                .map_err(|e| e.to_string())?
+                                .into_iter()
+                                .find(|a| a.id == account_id);
+                            let preserve_watermarks = existing.as_ref().is_some_and(|ex| {
+                                ex.server_url == normalized_url && (ex.user_id.is_empty() || ex.user_id == user.id)
+                            });
+                            let display_name = if user.name.trim().is_empty() {
+                                user.email.clone().unwrap_or_else(|| "Immich".to_owned())
+                            } else {
+                                user.name.clone()
+                            };
+                            let account = mirume_db::ImmichAccountRecord {
+                                id: account_id.clone(),
+                                server_url: normalized_url,
+                                user_id: user.id.clone(),
+                                display_name: display_name.clone(),
+                                is_admin: about.is_admin,
+                                last_sync_at: if preserve_watermarks {
+                                    existing.as_ref().and_then(|a| a.last_sync_at)
+                                } else {
+                                    None
+                                },
+                                last_asset_updated_at: if preserve_watermarks {
+                                    existing.as_ref().and_then(|a| a.last_asset_updated_at)
+                                } else {
+                                    None
+                                },
+                            };
+                            library.upsert_immich_account(&account).map_err(|e| e.to_string())?;
+                            *client_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            Ok((
                                 format!(
                                     "Connected as {} (Immich {}.{}.{})",
-                                    user.name, about.version.major, about.version.minor, about.version.patch
+                                    display_name, about.version.major, about.version.minor, about.version.patch
                                 ),
-                            ),
-                            Err(e) => (Some(false), format!("Connection failed: {e}")),
+                                format!(
+                                    "user_id={} admin={} version={}.{}.{}",
+                                    user.id, about.is_admin, about.version.major, about.version.minor, about.version.patch
+                                ),
+                            ))
+                        }));
+                        let (connected, status) = match outcome {
+                            Ok(Ok((msg, detail))) => {
+                                logging::info(
+                                    "immich",
+                                    format!("connection test ok in {:.2}s ({detail})", t0.elapsed().as_secs_f64()),
+                                );
+                                (Some(true), msg)
+                            }
+                            Ok(Err(e)) => {
+                                logging::error(
+                                    "immich",
+                                    format!("connection test failed in {:.2}s: {e}", t0.elapsed().as_secs_f64()),
+                                );
+                                (Some(false), format!("Connection failed: {e}"))
+                            }
+                            Err(_) => {
+                                logging::error("immich", "connection test panicked (see PANIC entry above)");
+                                (Some(false), "Connection failed: internal panic (see log)".to_owned())
+                            }
                         };
                         let _ = proxy.send_event(UserEvent::ImmichStatus {
                             window: Some(id),
@@ -6990,64 +8353,55 @@ impl App {
                     });
                 }
                 Action::ImmichSyncNow => {
+                    self.spawn_immich_sync(Some(id), "manual");
+                }
+                Action::ImmichFindMyMappings => {
+                    let account_id = self.active_immich_account_id();
                     if let Some(win) = self.windows.get_mut(&id) {
-                        win.ui.immich_settings.syncing = true;
-                        win.ui.immich_settings.status = Some("Syncing Immich mirror…".to_owned());
+                        win.ui.immich_settings.status = Some("Scanning local mounts…".to_owned());
                         win.dirty = true;
+                    }
+                    if let Some(sw) = self.settings_window.as_mut() {
+                        sw.ui.immich_settings.status = Some("Scanning local mounts…".to_owned());
+                        sw.dirty = true;
                     }
                     let session = Arc::clone(&self.session);
                     let proxy = self.proxy.clone();
-                    let _ = std::thread::Builder::new().name("mirume-immich-sync".into()).spawn(move || {
-                        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                        let (connected, status) = match s.immich_sync_now("default") {
-                            Ok(rep) => (
-                                Some(true),
-                                format!(
-                                    "Synced {} assets, {} albums ({} deleted)",
-                                    rep.assets_seen, rep.albums, rep.assets_deleted
-                                ),
-                            ),
-                            Err(e) => (None, format!("Immich sync failed: {e}")),
+                    let _ = std::thread::Builder::new().name("mirume-immich-map".into()).spawn(move || {
+                        let discovered: Vec<(String, PathBuf)> = {
+                            let s = session.lock().unwrap_or_else(|e| e.into_inner());
+                            s.immich_find_my_mappings(&account_id, &[])
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|d| (d.mapping.server_prefix, PathBuf::from(d.mapping.local_prefix)))
+                                .collect()
                         };
-                        let _ = proxy.send_event(UserEvent::ImmichStatus {
-                            window: Some(id),
-                            connected,
-                            status,
-                            refresh: true,
+                        logging::info(
+                            "immich",
+                            format!("find-mine account={} discovered={} mappings", account_id, discovered.len()),
+                        );
+                        let _ = proxy.send_event(UserEvent::ImmichMappingsDiscovered {
+                            window: id,
+                            discovered,
                         });
                     });
                 }
-                Action::ImmichFindMyMappings => {
-                    let discovered = self
-                        .session
-                        .lock()
-                        .ok()
-                        .and_then(|s| s.immich_find_my_mappings("default", &[]).ok())
-                        .unwrap_or_default();
-                    if let Some(win) = self.windows.get_mut(&id) {
-                        let found = discovered.len();
-                        for d in discovered {
-                            let pair = (d.mapping.server_prefix, PathBuf::from(d.mapping.local_prefix));
-                            if !win.ui.immich_settings.path_mappings.contains(&pair) {
-                                win.ui.immich_settings.path_mappings.push(pair);
-                            }
-                        }
-                        win.ui.immich_settings.status = Some(format!("Discovered {found} local mount mappings"));
-                        win.dirty = true;
-                    }
-                }
                 Action::ImmichPublishSelectedEdits => {
+                    let sw_edits_root = self
+                        .settings_window
+                        .as_ref()
+                        .and_then(|sw| sw.ui.immich_settings.edits_root.clone());
                     let info = self.windows.get(&id).and_then(|w| {
                         let items = w.selected_items_cloned();
-                        (!items.is_empty()).then_some((w.ui.immich_settings.edits_root.clone(), items))
+                        (!items.is_empty()).then_some((sw_edits_root.or_else(|| w.ui.immich_settings.edits_root.clone()), items))
                     });
                     if let Some((configured_edits_root, items)) = info {
                         let root_map: HashMap<i64, PathBuf> = self
-                            .library
-                            .roots()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|r| (r.key, PathBuf::from(r.path)))
+                            .snapshot
+                            .sidebar_data
+                            .roots
+                            .iter()
+                            .map(|r| (r.key, r.path.clone()))
                             .collect();
                         let edits_root = configured_edits_root.or_else(|| {
                             items
@@ -7066,17 +8420,8 @@ impl App {
                                 })
                         });
                         if let Some(edits_root) = edits_root {
-                            let mut published = 0usize;
-                            let mut last_err = None;
-                            let cfg = PublishConfig {
-                                edits_root,
-                                enabled: true,
-                                paused: false,
-                                format: PublishFormat::Jpeg,
-                                rest_seconds: 0.0,
-                                library_id: None,
-                            };
-                            for item in &items {
+                            let mut jobs = Vec::new();
+                            for item in items {
                                 let Some(root_path) = root_map.get(&item.root_key).cloned() else {
                                     continue;
                                 };
@@ -7085,38 +8430,91 @@ impl App {
                                 if recipe.is_identity() {
                                     continue;
                                 }
-                                let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, item, u32::MAX) else {
-                                    continue;
-                                };
-                                let tiles = mirume_develop::TileImage::from_rgba8_srgb(w, h, &rgba);
-                                let cand = PublishCandidate {
-                                    file_id: master_key.to_string(),
-                                    copy_id: copy_id.unwrap_or_default().to_owned(),
-                                    copy_number: copy_num.max(0) as u32,
+                                jobs.push((
+                                    item,
                                     root_path,
-                                    relative_path: item.rel_path.clone(),
-                                    original_immich_asset_id: None,
-                                    recipe_hash: recipe.content_hash(),
+                                    master_key,
+                                    copy_id.unwrap_or_default().to_owned(),
+                                    copy_num.max(0) as u32,
                                     recipe,
-                                };
-                                if let Ok(s) = self.session.lock() {
-                                    match s.immich_publish_edit("default", &cand, &tiles, &cfg) {
-                                        Ok(_) => published += 1,
-                                        Err(e) => last_err = Some(e.to_string()),
-                                    }
-                                }
+                                ));
                             }
+                            let (activity_id, _) = self.begin_activity(
+                                "Publish Immich Edits",
+                                format!("Publishing {} edited file(s)…", jobs.len()),
+                                false,
+                            );
                             if let Some(win) = self.windows.get_mut(&id) {
-                                win.ui.immich_settings.status = Some(match last_err {
-                                    Some(e) if published == 0 => format!("Publish error: {e}"),
-                                    _ => format!("Published {published} __edit renders"),
-                                });
+                                win.ui.immich_settings.status = Some(format!("Publishing {} __edit renders…", jobs.len()));
                                 win.dirty = true;
                             }
-                        } else if let Some(win) = self.windows.get_mut(&id) {
-                            win.ui.immich_settings.status =
-                                Some("No edits folder configured or source root available".to_owned());
-                            win.dirty = true;
+                            let publish_account_id = self.active_immich_account_id();
+                            let fs = Arc::clone(&self.fs);
+                            let session = Arc::clone(&self.session);
+                            let proxy = self.proxy.clone();
+                            let _ = std::thread::Builder::new().name("mirume-immich-pub".into()).spawn(move || {
+                                let cfg = PublishConfig {
+                                    edits_root,
+                                    enabled: true,
+                                    paused: false,
+                                    format: PublishFormat::Jpeg,
+                                    rest_seconds: 0.0,
+                                    library_id: None,
+                                };
+                                let total = jobs.len();
+                                let mut published = 0usize;
+                                let mut last_err = None;
+                                for (idx, (item, root_path, master_key, copy_id, copy_number, recipe)) in jobs.into_iter().enumerate() {
+                                    let Ok((w, h, _, rgba)) = decode_item_pixels(&*fs, &item, u32::MAX) else {
+                                        continue;
+                                    };
+                                    let tiles = mirume_develop::TileImage::from_rgba8_srgb(w, h, &rgba);
+                                    let cand = PublishCandidate {
+                                        file_id: master_key.to_string(),
+                                        copy_id,
+                                        copy_number,
+                                        root_path,
+                                        relative_path: item.rel_path.clone(),
+                                        original_immich_asset_id: None,
+                                        recipe_hash: recipe.content_hash(),
+                                        recipe,
+                                    };
+                                    let res = {
+                                        let s = session.lock().unwrap_or_else(|e| e.into_inner());
+                                        s.immich_publish_edit(&publish_account_id, &cand, &tiles, &cfg)
+                                    };
+                                    match res {
+                                        Ok(_) => published += 1,
+                                        Err(e) => {
+                                            logging::error("immich", format!("publish edit failed: {e}"));
+                                            last_err = Some(e.to_string());
+                                        }
+                                    }
+                                    let _ = proxy.send_event(UserEvent::ActivityUpdate {
+                                        id: activity_id,
+                                        title: "Publish Immich Edits".to_owned(),
+                                        detail: format!("{} / {} published", idx + 1, total),
+                                        fraction: (total > 0).then_some((idx + 1) as f32 / total as f32),
+                                        finished: false,
+                                    });
+                                }
+                                let _ = proxy.send_event(UserEvent::ImmichPublishFinished {
+                                    window: id,
+                                    activity_id,
+                                    published,
+                                    last_err,
+                                });
+                            });
+                        } else {
+                            let msg = "No edits folder configured or source root available".to_owned();
+                            if let Some(win) = self.windows.get_mut(&id) {
+                                win.ui.immich_settings.status = Some(msg.clone());
+                                win.dirty = true;
+                            }
+                            if let Some(sw) = self.settings_window.as_mut() {
+                                sw.ui.immich_settings.status = Some(msg);
+                                sw.dirty = true;
+                            }
                         }
                     }
                 }
@@ -7189,10 +8587,13 @@ impl App {
                     self.mark_all_dirty();
                 }
                 Action::TeamForceReadAgain => {
-                    if let Ok(mut s) = self.session.lock() {
+                    let session = Arc::clone(&self.session);
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-team-reread".into()).spawn(move || {
+                        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
                         let _ = s.team_mut().force_read_again();
-                    }
-                    self.refresh_snapshot(None);
+                        let _ = proxy.send_event(UserEvent::TeamActionFinished);
+                    });
                 }
                 Action::TeamLeave => {
                     self.spawn_session_job(vec![(catalog::TEAM_LEAVE, vec![])]);
@@ -7232,10 +8633,15 @@ impl App {
                 }
                 Action::EmptyBin => self.empty_bin(),
                 Action::AddItemsToAlbum { album_key, item_keys } => {
-                    let masters: HashSet<i64> = item_keys.iter().map(|k| self.snapshot.master_file_key(*k)).collect();
-                    for k in masters {
-                        let _ = self.library.add_to_album(album_key, k);
-                    }
+                    let mut seen = HashSet::with_capacity(item_keys.len());
+                    let masters: Vec<i64> = item_keys
+                        .iter()
+                        .map(|k| self.snapshot.master_file_key(*k))
+                        .filter(|k| seen.insert(*k))
+                        .collect();
+                    let _ = self.library.add_to_album_batch(album_key, &masters);
+                    self.snapshot.patch_album_members_in_memory(album_key, &masters, true);
+                    self.sync_windows_from_current_snapshot();
                     self.refresh_snapshot(None);
                 }
                 Action::OpenItemInNewTab(item_key) => {
@@ -7404,11 +8810,15 @@ impl App {
                     self.save_note_for_item(item_key, copy_override.as_deref(), &text);
                 }
                 Action::PickImmichEditsRoot => {
-                    if let Some(folder) = rfd::FileDialog::new().set_title("Choose Immich Edits Folder").pick_folder()
-                        && let Some(win) = self.windows.get_mut(&id)
-                    {
-                        win.ui.immich_settings.edits_root = Some(folder);
-                        win.dirty = true;
+                    if let Some(folder) = rfd::FileDialog::new().set_title("Choose Immich Edits Folder").pick_folder() {
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.ui.immich_settings.edits_root = Some(folder.clone());
+                            win.dirty = true;
+                        }
+                        if let Some(sw) = self.settings_window.as_mut() {
+                            sw.ui.immich_settings.edits_root = Some(folder);
+                            sw.dirty = true;
+                        }
                     }
                 }
                 Action::PickCaptureOneFolderMapping { index } => {
@@ -7440,29 +8850,29 @@ impl App {
                         .into_iter()
                         .map(|(prefix, local)| (prefix, local.to_string_lossy().into_owned()))
                         .collect();
-                    let res = self.session.lock().ok().map(|mut s| {
-                        s.import_capture_one(&catalog_path, (!map.is_empty()).then_some(&map), &opts)
-                    });
-                    if let Some(res) = res {
-                        self.refresh_snapshot(None);
-                        if let Some(win) = self.windows.get_mut(&id) {
-                            win.ui.capture_one_sheet.status = Some(match res {
-                                Ok(rep) => {
-                                    win.ui.capture_one_sheet.imported_items = rep.matched_images;
-                                    win.ui.capture_one_sheet.imported_recipes = rep.ratings_applied;
-                                    format!(
-                                        "Matched {} images · {} ratings, {} albums, {} keywords",
-                                        rep.matched_images,
-                                        rep.ratings_applied,
-                                        rep.albums_created + rep.albums_updated,
-                                        rep.keyword_links_added
-                                    )
-                                }
-                                Err(e) => format!("Capture One import error: {e}"),
-                            });
-                            win.dirty = true;
-                        }
+                    let (activity_id, _) = self.begin_activity(
+                        self.tr.t("cmd-library-import-capture-one"),
+                        catalog_path.display().to_string(),
+                        false,
+                    );
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ui.capture_one_sheet.status = Some("Importing Capture One catalog…".to_owned());
+                        win.dirty = true;
                     }
+                    let session = Arc::clone(&self.session);
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("mirume-c1-import".into()).spawn(move || {
+                        let result = {
+                            let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                            s.import_capture_one(&catalog_path, (!map.is_empty()).then_some(&map), &opts)
+                                .map_err(|e| e.to_string())
+                        };
+                        let _ = proxy.send_event(UserEvent::CaptureOneImported {
+                            window: id,
+                            activity_id,
+                            result,
+                        });
+                    });
                 }
                 Action::SetDuplicateKeeper { group_idx, key } => {
                     if let Some(win) = self.windows.get_mut(&id)
@@ -7482,13 +8892,15 @@ impl App {
                 Action::RemoveDuplicatesFromLibrary(keys) => self.remove_files_from_library(id, &keys),
                 Action::TeamLocateSharedRoot(root_id) => {
                     if let Some(folder) = rfd::FileDialog::new().set_title(self.tr.t("team-add-root")).pick_folder() {
-                        if let Ok(mut s) = self.session.lock()
-                            && let Err(e) = s.team_mut().map_root(&TeamRootId::new(root_id), Some(&folder))
-                        {
-                            eprintln!("mirume: team map_root: {e}");
-                        }
-                        self.refresh_session_views();
-                        self.refresh_snapshot(None);
+                        let session = Arc::clone(&self.session);
+                        let proxy = self.proxy.clone();
+                        let _ = std::thread::Builder::new().name("mirume-team-root".into()).spawn(move || {
+                            let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Err(e) = s.team_mut().map_root(&TeamRootId::new(root_id), Some(&folder)) {
+                                eprintln!("mirume: team map_root: {e}");
+                            }
+                            let _ = proxy.send_event(UserEvent::TeamActionFinished);
+                        });
                     }
                 }
                 Action::TeamSetAuthor(author) => {
@@ -7512,12 +8924,7 @@ impl App {
                             .pane_active_tab(pane_id)
                             .map(|(t, _)| t.scope.clone())
                             .unwrap_or(SidebarScope::AllMedia);
-                        let title = WorkspaceTab::new(0, scope.clone()).title_with_items(
-                            &self.snapshot.sidebar_data,
-                            &self.snapshot.immich_albums,
-                            &self.snapshot.items,
-                            &self.tr,
-                        );
+                        let title = WorkspaceTab::new(0, scope.clone()).title_with_snapshot(&self.snapshot, &self.tr);
                         if win.workspace.new_tab_in_pane(pane_id, scope, title).is_some() {
                             if win.workspace.focused_pane_id != old_pid || win.workspace.focused_pane_id == pane_id {
                                 win.activate_current_tab(&self.snapshot, false);
@@ -7601,14 +9008,7 @@ impl App {
                             .windows
                             .get(&id)
                             .and_then(|w| w.workspace.pane_id_of_tab(tab_id).and_then(|pid| w.workspace.pane_active_tab(pid)))
-                            .map(|(t, _)| {
-                                t.title_with_items(
-                                    &self.snapshot.sidebar_data,
-                                    &self.snapshot.immich_albums,
-                                    &self.snapshot.items,
-                                    &self.tr,
-                                )
-                            })
+                            .map(|(t, _)| t.title_with_snapshot(&self.snapshot, &self.tr))
                             .unwrap_or_default();
                         let torn = self.windows.get_mut(&id).and_then(|src| {
                             src.save_current_scroll_anchor();
@@ -7957,31 +9357,58 @@ impl App {
         let Some(folder) = rfd::FileDialog::new().set_title(format!("Relink “{root_name}”…")).pick_folder() else {
             return;
         };
-        let outcome = self.session.lock().ok().map(|mut s| s.relink_all_missing_from_folder(&folder));
-        self.refresh_snapshot(None);
+        self.spawn_relink_folder(id, folder);
+    }
+
+    fn spawn_relink_folder(&mut self, id: WindowId, folder: PathBuf) {
+        let (activity_id, _) = self.begin_activity("Relink Missing Files", folder.display().to_string(), false);
         if let Some(win) = self.windows.get_mut(&id) {
             win.ui.relink_sheet.open = true;
-            win.ui.relink_sheet.search_folder = Some(folder);
-            win.ui.relink_sheet.missing_count = self.snapshot.missing_items.len();
-            win.ui.relink_sheet.status = Some(match outcome {
-                Some(Ok(reports)) => {
-                    let relinked: usize = reports.iter().map(|r| r.relinked.len()).sum();
-                    win.ui.relink_sheet.matched_count = relinked;
-                    format!("Relinked {relinked} files")
-                }
-                Some(Err(e)) => format!("Relink error: {e}"),
-                None => "Library busy — try again".to_owned(),
-            });
+            win.ui.relink_sheet.search_folder = Some(folder.clone());
+            win.ui.relink_sheet.status = Some("Searching folder…".to_owned());
             win.dirty = true;
         }
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-relink".into()).spawn(move || {
+            let res = {
+                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                s.relink_all_missing_from_folder(&folder)
+            };
+            let (relinked, missing_left, error) = match res {
+                Ok(reports) => {
+                    let count: usize = reports.iter().map(|r| r.relinked.len()).sum();
+                    let missing: usize = reports.iter().map(|r| r.still_missing.len()).sum();
+                    (count, missing, None)
+                }
+                Err(e) => (0, 0, Some(e.to_string())),
+            };
+            let _ = proxy.send_event(UserEvent::RelinkFinished {
+                window: id,
+                activity_id,
+                folder,
+                relinked,
+                missing_left,
+                error,
+            });
+        });
     }
 
     /// Removes a source folder from the library (database only — files on disk are never touched).
+    /// Immediately hides the root from the in-memory snapshot and deletes its SQLite rows and
+    /// cached thumbnails in bounded background chunks so huge folders never freeze the UI.
     fn remove_root(&mut self, root_key: i64) {
-        let Some(path) = self.snapshot.sidebar_data.roots.iter().find(|r| r.key == root_key).map(|r| r.path.clone())
-        else {
+        let Some(root_entry) = self.snapshot.sidebar_data.roots.iter().find(|r| r.key == root_key).cloned() else {
             return;
         };
+        {
+            let mut rem = self.removing_roots.lock().unwrap_or_else(|e| e.into_inner());
+            if !rem.insert(root_key) {
+                return;
+            }
+        }
+        self.removing_roots_count.fetch_add(1, Ordering::AcqRel);
+
         for win in self.windows.values_mut() {
             win.workspace.for_each_tab_mut(|tab| {
                 let stale = |s: &SidebarScope| match s {
@@ -7995,11 +9422,72 @@ impl App {
                 tab.multi_scopes.retain(|s| !stale(s));
             });
         }
-        self.spawn_session_job(vec![(catalog::LIBRARY_REMOVE_FOLDER, vec![path.to_string_lossy().into_owned()])]);
+
+        // Immediately remove from the live snapshot so the sidebar & grid update on the very next frame.
+        self.snapshot.remove_root_in_memory(root_key);
+        self.sync_windows_from_current_snapshot();
+
+        let (activity_id, _) = self.begin_activity(
+            format!("Removing “{}”", root_entry.name),
+            "Removing catalog entries…",
+            false,
+        );
+        let library = Arc::clone(&self.library);
+        let thumbs = Arc::clone(&self.thumbs);
+        let removing_roots = Arc::clone(&self.removing_roots);
+        let removing_roots_count = Arc::clone(&self.removing_roots_count);
+        let proxy = self.proxy.clone();
+        let root_name = root_entry.name;
+
+        let spawned = std::thread::Builder::new().name("mirume-remove-root".into()).spawn(move || {
+            let mut last_report = Instant::now() - Duration::from_secs(1);
+            let res = library.remove_root_chunked(root_key, 2_000, |done, total| {
+                if total > 0 && last_report.elapsed() >= Duration::from_millis(120) {
+                    last_report = Instant::now();
+                    let frac = (done as f32 / total as f32).clamp(0.0, 0.9);
+                    let _ = proxy.send_event(UserEvent::ActivityUpdate {
+                        id: activity_id,
+                        title: format!("Removing “{root_name}”"),
+                        detail: format!("Removed {done} of {total} catalog entries…"),
+                        fraction: Some(frac),
+                        finished: false,
+                    });
+                }
+            });
+            let (removed_files, error) = match res {
+                Ok((_, deleted_keys)) => {
+                    let count = deleted_keys.len();
+                    if !deleted_keys.is_empty() {
+                        let _ = proxy.send_event(UserEvent::ActivityUpdate {
+                            id: activity_id,
+                            title: format!("Removing “{root_name}”"),
+                            detail: format!("Cleaning up {count} cached thumbnails…"),
+                            fraction: Some(0.95),
+                            finished: false,
+                        });
+                        let _ = thumbs.remove_chunked(&deleted_keys, 2_000);
+                    }
+                    (count, None)
+                }
+                Err(e) => (0, Some(e.to_string())),
+            };
+            removing_roots.lock().unwrap_or_else(|e| e.into_inner()).remove(&root_key);
+            removing_roots_count.fetch_sub(1, Ordering::AcqRel);
+            let _ = proxy.send_event(UserEvent::RootRemoved {
+                root_key,
+                activity_id,
+                removed_files,
+                error,
+            });
+        });
+        if spawned.is_err() {
+            self.removing_roots.lock().unwrap_or_else(|e| e.into_inner()).remove(&root_key);
+            self.removing_roots_count.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// `Empty Bin…`: moves binned masters to the macOS Trash (recoverable via Finder / Put Back)
-    /// and deletes binned virtual copies (database rows only).
+    /// and deletes binned virtual copies (database rows only), off the main thread.
     fn empty_bin(&mut self) {
         let mut master_keys = Vec::new();
         let mut copy_ids = Vec::new();
@@ -8009,17 +9497,52 @@ impl App {
                 (mk, None, _) => master_keys.push(mk),
             }
         }
-        for cid in copy_ids {
-            let _ = self.library.delete_virtual_copy(&cid);
+        if master_keys.is_empty() && copy_ids.is_empty() {
+            return;
         }
-        if !master_keys.is_empty()
-            && let Ok(mut s) = self.session.lock()
-            && let Err(e) = s.move_items_to_trash(&master_keys, None)
-        {
-            eprintln!("mirume: empty bin: {e}");
-        }
-        self.refresh_session_views();
-        self.refresh_snapshot(None);
+        self.spawn_trash_items(None, master_keys, copy_ids, false);
+    }
+
+    fn spawn_trash_items(
+        &mut self,
+        window: Option<WindowId>,
+        master_keys: Vec<i64>,
+        copy_ids: Vec<String>,
+        duplicates_sheet: bool,
+    ) {
+        let total = master_keys.len() + copy_ids.len();
+        let (activity_id, _) = self.begin_activity(
+            "Move to Trash",
+            format!("Moving {total} item(s) to Trash…"),
+            false,
+        );
+        let library = Arc::clone(&self.library);
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-trash".into()).spawn(move || {
+            let mut trashed = 0usize;
+            let mut error = None;
+            if !copy_ids.is_empty() {
+                match library.delete_virtual_copies_batch(&copy_ids) {
+                    Ok(()) => trashed += copy_ids.len(),
+                    Err(e) => error = Some(e.to_string()),
+                }
+            }
+            if !master_keys.is_empty() {
+                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                match s.move_items_to_trash(&master_keys, None) {
+                    Ok(rep) => trashed += rep.moves.len(),
+                    Err(e) => error = Some(e.to_string()),
+                }
+            }
+            let _ = proxy.send_event(UserEvent::TrashFinished {
+                window,
+                activity_id,
+                trashed,
+                duplicates_sheet,
+                error,
+            });
+        });
     }
 
     fn run_pick_skin_tone(&mut self, id: WindowId, pt: mirume_develop::NormalizedPoint) {
@@ -8030,14 +9553,23 @@ impl App {
         }) else {
             return;
         };
-        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let mut next = base;
-            pick_skin_tone_at(&linear, w, h, pt, &mut next);
-            let lib = Arc::clone(&self.library);
-            if let Some(win) = self.windows.get_mut(&id) {
-                win.commit_recipe(&lib, next);
+        let fs = Arc::clone(&self.fs);
+        let proxy = self.proxy.clone();
+        let item_key = item.key;
+        let _ = std::thread::Builder::new().name("mirume-dev-skin".into()).spawn(move || {
+            if let Ok((w, h, linear, _)) = decode_item_pixels(&*fs, &item, 512) {
+                let mut next = base;
+                pick_skin_tone_at(&linear, w, h, pt, &mut next);
+                let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                    window: id,
+                    item_key,
+                    recipe: Some(Box::new(next)),
+                    external_masks: None,
+                    face_count: None,
+                    clear_foreign_xmp: false,
+                });
             }
-        }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8053,6 +9585,10 @@ impl App {
         let Some(recipe) = self.windows.get(&id).and_then(|w| w.active_edit.as_ref().map(|e| e.recipe.clone())) else {
             return;
         };
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.ui.export_lut_sheet.status = Some("Exporting .cube LUT…".to_owned());
+            win.dirty = true;
+        }
         let opts = ExportLutOptions {
             size: cube_size.clamp(2, 65) as usize,
             lumix_realtime_lut: lumix_photo_style,
@@ -8060,49 +9596,56 @@ impl App {
             domain: log_domain,
             ..ExportLutOptions::default()
         };
-        let gate = WriteGate::new();
-        for root in &self.snapshot.roots {
-            let _ = gate.protect(root);
-        }
-        let parent = destination.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        let status = match crate::workspace::allow_and_register_export_dir(
-            &gate,
-            Some(&self.library),
-            &self.snapshot.roots,
-            &parent,
-        ) {
-            Err(e) => format!("LUT export error: {e}"),
-            Ok(()) => match write_export_lut(&destination, &recipe, &opts, Some(&*self.lut_resolver as &dyn LutResolver), &gate) {
-                Ok((bytes, warnings)) if warnings.is_empty() => {
-                    format!("Exported {} ({:.1} KB)", destination.display(), bytes as f64 / 1024.0)
-                }
-                Ok((bytes, warnings)) => format!("Exported ({:.1} KB) · {}", bytes as f64 / 1024.0, warnings.join("; ")),
+        let roots = self.snapshot.roots.clone();
+        let library = Arc::clone(&self.library);
+        let lut_resolver = Arc::clone(&self.lut_resolver);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-lut-export".into()).spawn(move || {
+            let gate = WriteGate::new();
+            for root in &roots {
+                let _ = gate.protect(root);
+            }
+            let parent = destination.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+            let status = match crate::workspace::allow_and_register_export_dir(
+                &gate,
+                Some(&library),
+                &roots,
+                &parent,
+            ) {
                 Err(e) => format!("LUT export error: {e}"),
-            },
-        };
-        if let Some(win) = self.windows.get_mut(&id) {
-            win.ui.export_lut_sheet.status = Some(status);
-            win.dirty = true;
-        }
-    }
-
-    fn set_look_reference(&mut self, id: WindowId, name: String, hash: &str, w: u32, h: u32, rgba: &[u8]) {
-        let view = Rgba8ImageView { width: w, height: h, data: rgba };
-        let profile = self.session.lock().ok().map(|mut s| s.extract_reference_look(hash, 1, &view));
-        if let Some(profile) = profile
-            && let Some(win) = self.windows.get_mut(&id)
-        {
-            win.active_look_profile = Some((name, profile));
-            win.dirty = true;
-        }
+                Ok(()) => match write_export_lut(&destination, &recipe, &opts, Some(&*lut_resolver as &dyn LutResolver), &gate) {
+                    Ok((bytes, warnings)) if warnings.is_empty() => {
+                        format!("Exported {} ({:.1} KB)", destination.display(), bytes as f64 / 1024.0)
+                    }
+                    Ok((bytes, warnings)) => format!("Exported ({:.1} KB) · {}", bytes as f64 / 1024.0, warnings.join("; ")),
+                    Err(e) => format!("LUT export error: {e}"),
+                },
+            };
+            let _ = proxy.send_event(UserEvent::LutExportFinished { window: id, status });
+        });
     }
 
     fn load_look_reference_from_file(&mut self, id: WindowId, file: &Path) {
         let ref_name = file.file_stem().map_or_else(|| "Reference".to_owned(), |s| s.to_string_lossy().into_owned());
-        if let Ok((w, h, rgba)) = decode_image_file_srgb(&*self.fs, file, 512) {
-            let hash = format!("ref:{}:{w}x{h}", file.display());
-            self.set_look_reference(id, ref_name, &hash, w, h, &rgba);
-        }
+        let file = file.to_path_buf();
+        let fs = Arc::clone(&self.fs);
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-look-ref".into()).spawn(move || {
+            if let Ok((w, h, rgba)) = decode_image_file_srgb(&*fs, &file, 512) {
+                let hash = format!("ref:{}:{w}x{h}", file.display());
+                let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+                let profile = {
+                    let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                    s.extract_reference_look(&hash, 1, &view)
+                };
+                let _ = proxy.send_event(UserEvent::LookReferenceReady {
+                    window: id,
+                    name: ref_name,
+                    profile,
+                });
+            }
+        });
     }
 
     fn paste_look_reference(&mut self, id: WindowId) {
@@ -8110,12 +9653,25 @@ impl App {
         if let Some((path, bytes)) = mac::read_image_or_path_from_pasteboard() {
             if let Some(p) = path {
                 self.load_look_reference_from_file(id, &p);
-            } else if let Some(b) = bytes
-                && let Ok((w, h, rgba)) = decode_image_bytes_srgb(&b, 512)
-            {
-                let digest = rgba.iter().step_by(97).fold(0u64, |acc, v| acc.wrapping_mul(31).wrapping_add(u64::from(*v)));
-                let hash = format!("ref:pasteboard:{w}x{h}:{digest:016x}");
-                self.set_look_reference(id, "Pasted Image".to_owned(), &hash, w, h, &rgba);
+            } else if let Some(b) = bytes {
+                let session = Arc::clone(&self.session);
+                let proxy = self.proxy.clone();
+                let _ = std::thread::Builder::new().name("mirume-look-ref".into()).spawn(move || {
+                    if let Ok((w, h, rgba)) = decode_image_bytes_srgb(&b, 512) {
+                        let digest = rgba.iter().step_by(97).fold(0u64, |acc, v| acc.wrapping_mul(31).wrapping_add(u64::from(*v)));
+                        let hash = format!("ref:pasteboard:{w}x{h}:{digest:016x}");
+                        let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+                        let profile = {
+                            let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                            s.extract_reference_look(&hash, 1, &view)
+                        };
+                        let _ = proxy.send_event(UserEvent::LookReferenceReady {
+                            window: id,
+                            name: "Pasted Image".to_owned(),
+                            profile,
+                        });
+                    }
+                });
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -8126,38 +9682,62 @@ impl App {
         let Some(item) = self.windows.get(&id).and_then(|w| w.selected.and_then(|i| w.items.get(i)).cloned()) else {
             return;
         };
-        if let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let name = item.path.file_stem().map_or_else(|| "Selected".to_owned(), |s| s.to_string_lossy().into_owned());
-            let hash = format!("item:{}:{}", self.snapshot.master_file_key(item.key), item.size);
-            self.set_look_reference(id, name, &hash, w, h, &rgba);
-        }
+        let master_key = self.snapshot.master_file_key(item.key);
+        let fs = Arc::clone(&self.fs);
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-look-ref".into()).spawn(move || {
+            if let Ok((w, h, _, rgba)) = decode_item_pixels(&*fs, &item, 512) {
+                let name = item.path.file_stem().map_or_else(|| "Selected".to_owned(), |s| s.to_string_lossy().into_owned());
+                let hash = format!("item:{master_key}:{}", item.size);
+                let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+                let profile = {
+                    let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                    s.extract_reference_look(&hash, 1, &view)
+                };
+                let _ = proxy.send_event(UserEvent::LookReferenceReady {
+                    window: id,
+                    name,
+                    profile,
+                });
+            }
+        });
     }
 
-    /// Duplicates sheet `Remove from Library`: deletes catalog rows only (files stay on disk).
+    /// Duplicates sheet `Remove from Library`: deletes catalog rows only (files stay on disk),
+    /// chunked off the main thread so removing thousands of duplicate entries stays responsive.
     fn remove_files_from_library(&mut self, id: WindowId, keys: &[i64]) {
         if keys.is_empty() {
             return;
         }
-        let res = self.library.write(|tx| {
-            for k in keys {
-                tx.execute("DELETE FROM file WHERE key = ?1", [k])?;
-            }
-            Ok(())
-        });
-        self.refresh_snapshot(None);
+        let keys_vec = keys.to_vec();
+        let (activity_id, _) = self.begin_activity(
+            "Remove from Library",
+            format!("Removing {} catalog entries…", keys_vec.len()),
+            false,
+        );
         if let Some(win) = self.windows.get_mut(&id) {
-            let removed: HashSet<i64> = keys.iter().copied().collect();
-            for g in &mut win.ui.duplicates_sheet.groups {
-                g.members.retain(|m| !removed.contains(&m.key));
-            }
-            win.ui.duplicates_sheet.groups.retain(|g| g.members.len() > 1);
-            win.ui.duplicates_sheet.selected_trash_keys.retain(|k| !removed.contains(k));
-            win.ui.duplicates_sheet.status = Some(match res {
-                Ok(()) => format!("Removed {} files from the library (files on disk untouched)", keys.len()),
-                Err(e) => format!("Remove error: {e}"),
-            });
+            win.ui.duplicates_sheet.status = Some(format!("Removing {} entries…", keys_vec.len()));
             win.dirty = true;
         }
+        let library = Arc::clone(&self.library);
+        let thumbs = Arc::clone(&self.thumbs);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-remove-files".into()).spawn(move || {
+            let error = match library.delete_files_chunked(&keys_vec, 2_000) {
+                Ok(_) => {
+                    let _ = thumbs.remove_chunked(&keys_vec, 2_000);
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            };
+            let _ = proxy.send_event(UserEvent::CatalogFilesRemoved {
+                window: id,
+                activity_id,
+                keys: keys_vec,
+                error,
+            });
+        });
     }
 
     /// Resolves a sidebar review scope key (`root:<rk>`, `folder:<rk>:<rel>`, `teamroot:<id>[:<rel>]`)
@@ -8185,7 +9765,10 @@ impl App {
         })();
         match resolved {
             Some((root, rel)) => {
-                if let Ok(mut s) = self.session.lock() {
+                let session = Arc::clone(&self.session);
+                let proxy = self.proxy.clone();
+                let _ = std::thread::Builder::new().name("mirume-team-review".into()).spawn(move || {
+                    let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
                     let res = if start {
                         s.team_mut().start_review(&root, &rel, false).map(|_| ())
                     } else {
@@ -8194,7 +9777,8 @@ impl App {
                     if let Err(e) = res {
                         eprintln!("mirume: team review: {e}");
                     }
-                }
+                    let _ = proxy.send_event(UserEvent::TeamActionFinished);
+                });
             }
             None => {
                 if start {
@@ -8202,10 +9786,10 @@ impl App {
                 } else {
                     self.local_scope_claims.remove(key);
                 }
+                self.refresh_session_views();
+                self.mark_all_dirty();
             }
         }
-        self.refresh_session_views();
-        self.mark_all_dirty();
     }
 
     fn copy_text_for_window(&mut self, id: WindowId, text: &str) {
@@ -8274,19 +9858,26 @@ impl App {
         }) else {
             return;
         };
-        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let solved = self
-                .session
-                .lock()
-                .ok()
-                .map(|s| s.solve_auto_light_for_pixels(&linear, w, h, &base));
-            if let Some(next) = solved {
-                let lib = Arc::clone(&self.library);
-                if let Some(win) = self.windows.get_mut(&id) {
-                    win.commit_recipe(&lib, next);
-                }
+        let fs = Arc::clone(&self.fs);
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let item_key = item.key;
+        let _ = std::thread::Builder::new().name("mirume-dev-light".into()).spawn(move || {
+            if let Ok((w, h, linear, _)) = decode_item_pixels(&*fs, &item, 512) {
+                let next = {
+                    let s = session.lock().unwrap_or_else(|e| e.into_inner());
+                    s.solve_auto_light_for_pixels(&linear, w, h, &base)
+                };
+                let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                    window: id,
+                    item_key,
+                    recipe: Some(Box::new(next)),
+                    external_masks: None,
+                    face_count: None,
+                    clear_foreign_xmp: false,
+                });
             }
-        }
+        });
     }
 
     fn run_auto_wb(&mut self, id: WindowId) {
@@ -8298,15 +9889,24 @@ impl App {
         }) else {
             return;
         };
-        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let wb = estimate_auto_wb_relative(&linear, w, h, base.white_balance, as_shot_wb);
-            let mut next = base;
-            next.white_balance = Some(wb);
-            let lib = Arc::clone(&self.library);
-            if let Some(win) = self.windows.get_mut(&id) {
-                win.commit_recipe(&lib, next);
+        let fs = Arc::clone(&self.fs);
+        let proxy = self.proxy.clone();
+        let item_key = item.key;
+        let _ = std::thread::Builder::new().name("mirume-dev-wb".into()).spawn(move || {
+            if let Ok((w, h, linear, _)) = decode_item_pixels(&*fs, &item, 512) {
+                let wb = estimate_auto_wb_relative(&linear, w, h, base.white_balance, as_shot_wb);
+                let mut next = base;
+                next.white_balance = Some(wb);
+                let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                    window: id,
+                    item_key,
+                    recipe: Some(Box::new(next)),
+                    external_masks: None,
+                    face_count: None,
+                    clear_foreign_xmp: false,
+                });
             }
-        }
+        });
     }
 
     fn run_auto_straighten(&mut self, id: WindowId) {
@@ -8317,19 +9917,32 @@ impl App {
         }) else {
             return;
         };
-        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512)
-            && let Ok(s) = self.session.lock()
-            && let Some(angle) = s.estimate_auto_straighten_for_pixels(&linear, w, h)
-        {
-            let mut next = base;
-            let mut geo = next.geometry.unwrap_or_default();
-            geo.angle = angle;
-            next.geometry = Some(geo);
-            let lib = Arc::clone(&self.library);
-            if let Some(win) = self.windows.get_mut(&id) {
-                win.commit_recipe(&lib, next);
+        let fs = Arc::clone(&self.fs);
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let item_key = item.key;
+        let _ = std::thread::Builder::new().name("mirume-dev-straighten".into()).spawn(move || {
+            if let Ok((w, h, linear, _)) = decode_item_pixels(&*fs, &item, 512) {
+                let angle_opt = {
+                    let s = session.lock().unwrap_or_else(|e| e.into_inner());
+                    s.estimate_auto_straighten_for_pixels(&linear, w, h)
+                };
+                if let Some(angle) = angle_opt {
+                    let mut next = base;
+                    let mut geo = next.geometry.unwrap_or_default();
+                    geo.angle = angle;
+                    next.geometry = Some(geo);
+                    let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                        window: id,
+                        item_key,
+                        recipe: Some(Box::new(next)),
+                        external_masks: None,
+                        face_count: None,
+                        clear_foreign_xmp: false,
+                    });
+                }
             }
-        }
+        });
     }
 
     fn run_pick_wb(&mut self, id: WindowId, pt: mirume_develop::NormalizedPoint) {
@@ -8341,15 +9954,24 @@ impl App {
         }) else {
             return;
         };
-        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let wb = pick_white_balance_at_relative(&linear, w, h, pt, base.white_balance, as_shot_wb);
-            let mut next = base;
-            next.white_balance = Some(wb);
-            let lib = Arc::clone(&self.library);
-            if let Some(win) = self.windows.get_mut(&id) {
-                win.commit_recipe(&lib, next);
+        let fs = Arc::clone(&self.fs);
+        let proxy = self.proxy.clone();
+        let item_key = item.key;
+        let _ = std::thread::Builder::new().name("mirume-dev-pick-wb".into()).spawn(move || {
+            if let Ok((w, h, linear, _)) = decode_item_pixels(&*fs, &item, 512) {
+                let wb = pick_white_balance_at_relative(&linear, w, h, pt, base.white_balance, as_shot_wb);
+                let mut next = base;
+                next.white_balance = Some(wb);
+                let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                    window: id,
+                    item_key,
+                    recipe: Some(Box::new(next)),
+                    external_masks: None,
+                    face_count: None,
+                    clear_foreign_xmp: false,
+                });
             }
-        }
+        });
     }
 
     fn run_sample_color_range(
@@ -8366,15 +9988,24 @@ impl App {
         }) else {
             return;
         };
-        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let range = sample_color_range_at(&linear, w, h, pt);
-            let mut next = base;
-            set_color_range_on_recipe(&mut next, layer_idx, component_idx, range);
-            let lib = Arc::clone(&self.library);
-            if let Some(win) = self.windows.get_mut(&id) {
-                win.commit_recipe(&lib, next);
+        let fs = Arc::clone(&self.fs);
+        let proxy = self.proxy.clone();
+        let item_key = item.key;
+        let _ = std::thread::Builder::new().name("mirume-dev-color".into()).spawn(move || {
+            if let Ok((w, h, linear, _)) = decode_item_pixels(&*fs, &item, 512) {
+                let range = sample_color_range_at(&linear, w, h, pt);
+                let mut next = base;
+                set_color_range_on_recipe(&mut next, layer_idx, component_idx, range);
+                let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                    window: id,
+                    item_key,
+                    recipe: Some(Box::new(next)),
+                    external_masks: None,
+                    face_count: None,
+                    clear_foreign_xmp: false,
+                });
             }
-        }
+        });
     }
 
     fn run_sample_luminance_range(
@@ -8391,15 +10022,24 @@ impl App {
         }) else {
             return;
         };
-        if let Ok((w, h, linear, _)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let range = sample_luminance_range_at(&linear, w, h, pt);
-            let mut next = base;
-            set_luminance_range_on_recipe(&mut next, layer_idx, component_idx, range);
-            let lib = Arc::clone(&self.library);
-            if let Some(win) = self.windows.get_mut(&id) {
-                win.commit_recipe(&lib, next);
+        let fs = Arc::clone(&self.fs);
+        let proxy = self.proxy.clone();
+        let item_key = item.key;
+        let _ = std::thread::Builder::new().name("mirume-dev-luma".into()).spawn(move || {
+            if let Ok((w, h, linear, _)) = decode_item_pixels(&*fs, &item, 512) {
+                let range = sample_luminance_range_at(&linear, w, h, pt);
+                let mut next = base;
+                set_luminance_range_on_recipe(&mut next, layer_idx, component_idx, range);
+                let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                    window: id,
+                    item_key,
+                    recipe: Some(Box::new(next)),
+                    external_masks: None,
+                    face_count: None,
+                    clear_foreign_xmp: false,
+                });
             }
-        }
+        });
     }
 
     fn run_request_ai_mask(
@@ -8416,179 +10056,189 @@ impl App {
         }) else {
             return;
         };
-        if let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let view = Rgba8ImageView { width: w, height: h, data: &rgba };
-            let master_key = self.snapshot.master_file_key(item.key);
-            let hash = format!("item:{master_key}:{}", item.size);
-            let orient = item.orientation.unwrap_or(1) as u8;
-            let req = match &kind {
-                AiMaskRequestKind::Subject => SessionAiMaskKind::Subject,
-                AiMaskRequestKind::People => SessionAiMaskKind::People,
-                AiMaskRequestKind::Select { positive, negative } => SessionAiMaskKind::Select {
-                    positive: positive.iter().map(|p| [p.x as f32, p.y as f32]).collect(),
-                    negative: negative.iter().map(|p| [p.x as f32, p.y as f32]).collect(),
-                    bbox: None,
-                },
-                AiMaskRequestKind::Face(part) => SessionAiMaskKind::Face(*part),
-            };
-            let computed = self.session.lock().ok().map(|mut s| {
-                let mask = s.compute_ai_mask(&hash, orient, &view, &req).ok();
-                let faces = s.detect_faces_for_image(&hash, orient, &view).ok().is_some_and(|f| !f.is_empty());
-                (mask, faces)
-            });
-            let mut next = base;
-            set_ai_mask_component_on_recipe(&mut next, layer_idx, component_idx, &kind);
-            let lib = Arc::clone(&self.library);
-            if let Some(win) = self.windows.get_mut(&id) {
-                if let Some((mask_opt, has_faces)) = computed {
-                    win.has_faces = has_faces;
-                    if let Some(mask) = mask_opt {
-                        match &kind {
-                            AiMaskRequestKind::Subject => win.external_masks.subject = Some(mask),
-                            AiMaskRequestKind::People => win.external_masks.people = Some(mask),
-                            AiMaskRequestKind::Select { positive, negative } => {
-                                let sel = AiSelection {
-                                    include: positive.clone(),
-                                    exclude: negative.clone(),
-                                };
-                                if let Some(existing) = win.external_masks.selections.iter_mut().find(|(s, _)| *s == sel) {
-                                    existing.1 = mask;
-                                } else {
-                                    win.external_masks.selections.push((sel, mask));
-                                }
-                            }
-                            AiMaskRequestKind::Face(part) => {
-                                win.external_masks
-                                    .faces
-                                    .insert(FaceRegion { part: *part, face: None }, mask);
-                            }
+        let master_key = self.snapshot.master_file_key(item.key);
+        let item_key = item.key;
+        let fs = Arc::clone(&self.fs);
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-ai-mask".into()).spawn(move || {
+            if let Ok((w, h, _, rgba)) = decode_item_pixels(&*fs, &item, 512) {
+                let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+                let hash = format!("item:{master_key}:{}", item.size);
+                let orient = item.orientation.unwrap_or(1) as u8;
+                let req = match &kind {
+                    AiMaskRequestKind::Subject => SessionAiMaskKind::Subject,
+                    AiMaskRequestKind::People => SessionAiMaskKind::People,
+                    AiMaskRequestKind::Select { positive, negative } => SessionAiMaskKind::Select {
+                        positive: positive.iter().map(|p| [p.x as f32, p.y as f32]).collect(),
+                        negative: negative.iter().map(|p| [p.x as f32, p.y as f32]).collect(),
+                        bbox: None,
+                    },
+                    AiMaskRequestKind::Face(part) => SessionAiMaskKind::Face(*part),
+                };
+                let (mask_opt, face_count) = {
+                    let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                    let mask = s.compute_ai_mask(&hash, orient, &view, &req).ok();
+                    let faces = s.detect_faces_for_image(&hash, orient, &view).ok().map_or(0, |f| f.len());
+                    (mask, faces)
+                };
+                let mut next = base;
+                set_ai_mask_component_on_recipe(&mut next, layer_idx, component_idx, &kind);
+                let mut ext = ExternalMaskProvider::default();
+                if let Some(mask) = mask_opt {
+                    match &kind {
+                        AiMaskRequestKind::Subject => ext.subject = Some(mask),
+                        AiMaskRequestKind::People => ext.people = Some(mask),
+                        AiMaskRequestKind::Select { positive, negative } => {
+                            ext.selections.push((
+                                AiSelection { include: positive.clone(), exclude: negative.clone() },
+                                mask,
+                            ));
                         }
-                        win.viewer.set_external_masks(Some(Arc::new(win.external_masks.clone())));
+                        AiMaskRequestKind::Face(part) => {
+                            ext.faces.insert(FaceRegion { part: *part, face: None }, mask);
+                        }
                     }
                 }
-                win.commit_recipe(&lib, next);
+                let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                    window: id,
+                    item_key,
+                    recipe: Some(Box::new(next)),
+                    external_masks: Some(ext),
+                    face_count: Some(face_count),
+                    clear_foreign_xmp: false,
+                });
             }
-        }
+        });
     }
 
     fn run_request_ai_face_mask(&mut self, id: WindowId, layer_idx: usize, part: FacePart, face_idx: Option<usize>) {
-        let Some((item, base)) = self.windows.get(&id).and_then(|w| {
+        let Some((item, base)) = self.windows.get_mut(&id).and_then(|w| {
+            w.ui.selected_face_idx = face_idx;
             let item = w.selected.and_then(|i| w.items.get(i))?.clone();
             let base = w.active_edit.as_ref()?.recipe.clone();
             Some((item, base))
         }) else {
             return;
         };
-        if let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let view = Rgba8ImageView { width: w, height: h, data: &rgba };
-            let master_key = self.snapshot.master_file_key(item.key);
-            let hash = format!("item:{master_key}:{}", item.size);
-            let orient = item.orientation.unwrap_or(1) as u8;
-            let region = FaceRegion { part, face: face_idx.map(|i| i as i32) };
-            let computed = self.session.lock().ok().map(|mut s| {
-                let detected = s.detect_faces_for_image(&hash, orient, &view).ok().unwrap_or_default();
-                let face_count = detected.len();
-                let mask = if !detected.is_empty() {
-                    let converted = mirume_session::convert_detected_faces(&detected);
-                    Some(mirume_develop::portrait::rasterize_face_external_mask(&converted, region, w, h))
-                } else if face_idx.is_none() {
-                    s.compute_ai_mask(&hash, orient, &view, &SessionAiMaskKind::Face(part)).ok()
-                } else {
-                    None
+        let master_key = self.snapshot.master_file_key(item.key);
+        let item_key = item.key;
+        let fs = Arc::clone(&self.fs);
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-ai-face".into()).spawn(move || {
+            if let Ok((w, h, _, rgba)) = decode_item_pixels(&*fs, &item, 512) {
+                let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+                let hash = format!("item:{master_key}:{}", item.size);
+                let orient = item.orientation.unwrap_or(1) as u8;
+                let region = FaceRegion { part, face: face_idx.map(|i| i as i32) };
+                let (mask_opt, face_count) = {
+                    let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                    let detected = s.detect_faces_for_image(&hash, orient, &view).ok().unwrap_or_default();
+                    let face_count = detected.len();
+                    let mask = if !detected.is_empty() {
+                        let converted = mirume_session::convert_detected_faces(&detected);
+                        Some(mirume_develop::portrait::rasterize_face_external_mask(&converted, region, w, h))
+                    } else if face_idx.is_none() {
+                        s.compute_ai_mask(&hash, orient, &view, &SessionAiMaskKind::Face(part)).ok()
+                    } else {
+                        None
+                    };
+                    (mask, face_count)
                 };
-                (mask, face_count)
-            });
-            let mut next = base;
-            let part_label = match part {
-                FacePart::Skin => "Skin",
-                FacePart::Eyes => "Eyes",
-                FacePart::Irises => "Irises",
-                FacePart::Teeth => "Teeth",
-                FacePart::Lips => "Lips",
-            };
-            let layer_name = match face_idx {
-                Some(fi) => format!("Portrait · Face {} {part_label}", fi + 1),
-                None => format!("Portrait · {part_label}"),
-            };
-            let shape = MaskShape::Face(region);
-            let layers = next.mask_layers.get_or_insert_with(Vec::new);
-            if layer_idx < layers.len() {
-                if let Some(first) = layers[layer_idx].mask.components.first_mut() {
-                    first.shape = shape;
-                } else {
-                    layers[layer_idx].mask.components.push(MaskComponent::new(shape));
-                }
-            } else {
-                layers.push(MaskLayer::new(
-                    layer_name,
-                    SwiftMask { components: vec![MaskComponent::new(shape)], feather: 0.0 },
-                    EditRecipe::default(),
-                ));
-            }
-            let lib = Arc::clone(&self.library);
-            if let Some(win) = self.windows.get_mut(&id) {
-                win.ui.selected_face_idx = face_idx;
-                if let Some((mask_opt, face_count)) = computed {
-                    win.has_faces = face_count > 0;
-                    win.detected_face_count = face_count;
-                    if let Some(mask) = mask_opt {
-                        win.external_masks.faces.insert(region, mask);
-                        win.viewer.set_external_masks(Some(Arc::new(win.external_masks.clone())));
+                let mut next = base;
+                let part_label = match part {
+                    FacePart::Skin => "Skin",
+                    FacePart::Eyes => "Eyes",
+                    FacePart::Irises => "Irises",
+                    FacePart::Teeth => "Teeth",
+                    FacePart::Lips => "Lips",
+                };
+                let layer_name = match face_idx {
+                    Some(fi) => format!("Portrait · Face {} {part_label}", fi + 1),
+                    None => format!("Portrait · {part_label}"),
+                };
+                let shape = MaskShape::Face(region);
+                let layers = next.mask_layers.get_or_insert_with(Vec::new);
+                if layer_idx < layers.len() {
+                    if let Some(first) = layers[layer_idx].mask.components.first_mut() {
+                        first.shape = shape;
+                    } else {
+                        layers[layer_idx].mask.components.push(MaskComponent::new(shape));
                     }
+                } else {
+                    layers.push(MaskLayer::new(
+                        layer_name,
+                        SwiftMask { components: vec![MaskComponent::new(shape)], feather: 0.0 },
+                        EditRecipe::default(),
+                    ));
                 }
-                win.commit_recipe(&lib, next);
+                let mut ext = ExternalMaskProvider::default();
+                if let Some(mask) = mask_opt {
+                    ext.faces.insert(region, mask);
+                }
+                let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                    window: id,
+                    item_key,
+                    recipe: Some(Box::new(next)),
+                    external_masks: Some(ext),
+                    face_count: Some(face_count),
+                    clear_foreign_xmp: false,
+                });
             }
-        }
+        });
     }
 
     fn ensure_portrait_face_masks_for_window(&mut self, id: WindowId) {
-        let Some((already_loaded, item)) = self.windows.get(&id).and_then(|w| {
+        let Some(item) = self.windows.get_mut(&id).and_then(|w| {
             let item = w.selected.and_then(|i| w.items.get(i))?.clone();
-            Some((!w.external_masks.faces.is_empty(), item))
+            if !w.external_masks.faces.is_empty() || w.portrait_probe_key == Some(item.key) {
+                return None;
+            }
+            w.portrait_probe_key = Some(item.key);
+            Some(item)
         }) else {
             return;
         };
-        if already_loaded {
-            return;
-        }
-        if let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let view = Rgba8ImageView { width: w, height: h, data: &rgba };
-            let master_key = self.snapshot.master_file_key(item.key);
-            let hash = format!("item:{master_key}:{}", item.size);
-            let orient = item.orientation.unwrap_or(1) as u8;
-            let parts = [FacePart::Skin, FacePart::Eyes, FacePart::Irises, FacePart::Teeth, FacePart::Lips];
-            let masks = self.session.lock().ok().map(|mut s| {
-                let detected = s.detect_faces_for_image(&hash, orient, &view).ok().unwrap_or_default();
-                let face_count = detected.len();
-                let mut out: Vec<(FaceRegion, _)> = Vec::new();
-                if face_count > 0 {
-                    let converted = mirume_session::convert_detected_faces(&detected);
-                    for part in parts {
-                        if let Ok(m) = s.compute_ai_mask(&hash, orient, &view, &SessionAiMaskKind::Face(part)) {
-                            out.push((FaceRegion { part, face: None }, m));
-                        }
-                        for fi in 0..face_count {
-                            let region = FaceRegion { part, face: Some(fi as i32) };
-                            let m = mirume_develop::portrait::rasterize_face_external_mask(&converted, region, w, h);
-                            out.push((region, m));
+        let master_key = self.snapshot.master_file_key(item.key);
+        let item_key = item.key;
+        let fs = Arc::clone(&self.fs);
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-portrait-faces".into()).spawn(move || {
+            if let Ok((w, h, _, rgba)) = decode_item_pixels(&*fs, &item, 512) {
+                let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+                let hash = format!("item:{master_key}:{}", item.size);
+                let orient = item.orientation.unwrap_or(1) as u8;
+                let parts = [FacePart::Skin, FacePart::Eyes, FacePart::Irises, FacePart::Teeth, FacePart::Lips];
+                let (face_count, out) = {
+                    let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                    let detected = s.detect_faces_for_image(&hash, orient, &view).ok().unwrap_or_default();
+                    let face_count = detected.len();
+                    let mut out = Vec::new();
+                    if face_count > 0 {
+                        let converted = mirume_session::convert_detected_faces(&detected);
+                        for part in parts {
+                            if let Ok(m) = s.compute_ai_mask(&hash, orient, &view, &SessionAiMaskKind::Face(part)) {
+                                out.push((FaceRegion { part, face: None }, m));
+                            }
+                            for fi in 0..face_count {
+                                let region = FaceRegion { part, face: Some(fi as i32) };
+                                let m = mirume_develop::portrait::rasterize_face_external_mask(&converted, region, w, h);
+                                out.push((region, m));
+                            }
                         }
                     }
-                }
-                (face_count, out)
-            });
-            if let Some((face_count, out)) = masks
-                && let Some(win) = self.windows.get_mut(&id)
-            {
-                win.has_faces = face_count > 0;
-                win.detected_face_count = face_count;
-                for (region, m) in out {
-                    win.external_masks.faces.insert(region, m);
-                }
-                if !win.external_masks.faces.is_empty() {
-                    win.viewer.set_external_masks(Some(Arc::new(win.external_masks.clone())));
-                }
+                    (face_count, out)
+                };
+                let _ = proxy.send_event(UserEvent::PortraitFacesReady {
+                    window: id,
+                    item_key,
+                    face_count,
+                    faces: out,
+                });
             }
-        }
+        });
     }
 
     fn find_hovered_other_window(&self, source_id: WindowId) -> Option<(WindowId, egui::Pos2)> {
@@ -8698,9 +10348,9 @@ impl App {
         let master_key = self.snapshot.master_file_key(item_key);
         let is_raw = self
             .snapshot
-            .items
-            .iter()
-            .any(|it| (it.key == item_key || it.key == master_key) && it.kind == MediaKind::Raw);
+            .item_by_key(item_key)
+            .or_else(|| self.snapshot.item_by_key(master_key))
+            .is_some_and(|it| it.kind == MediaKind::Raw);
         self.schedule_edited_thumb_with_context(item_key, master_key, recipe, None, is_raw, None, false);
     }
 
@@ -8735,19 +10385,34 @@ impl App {
                 Win::persist_edit(&self.library, master_key, copy_id_owned.as_deref(), &next);
                 if self.settings.write_xmp_edits
                     && copy_id_owned.is_none()
-                    && let Some(item) = self.snapshot.items.iter().find(|it| it.key == master_key)
-                    && let Ok(s) = self.session.try_lock()
+                    && let Some(item) = self.snapshot.item_by_key(master_key)
                 {
-                    let _ = s.write_develop_xmp_sidecar(&self.gate, &item.path, &next);
+                    let session = Arc::clone(&self.session);
+                    let gate = Arc::clone(&self.gate);
+                    let path = item.path.clone();
+                    let recipe_copy = next.clone();
+                    let _ = std::thread::Builder::new().name("mirume-xmp-edit".into()).spawn(move || {
+                        let s = session.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = s.write_develop_xmp_sidecar(&gate, &path, &recipe_copy);
+                    });
                 }
+                let has_edit = !next.is_identity();
                 self.schedule_edited_thumb_for_item(target_key, next);
+                self.snapshot.patch_has_edit_in_memory(&[(target_key, has_edit)]);
+                self.sync_windows_from_current_snapshot();
                 self.refresh_snapshot(None);
             }
             return;
         }
 
+        const MAX_BULK_EDITED_THUMBS: usize = 256;
+        type OwnedEditPayload = Option<(Vec<u8>, String)>;
         let mut xmp_writes: Vec<(PathBuf, EditRecipe)> = Vec::new();
         let mut active_updated: Option<(i64, EditRecipe)> = None;
+        let mut master_payloads: Vec<(i64, OwnedEditPayload)> = Vec::new();
+        let mut copy_payloads: Vec<(String, OwnedEditPayload)> = Vec::new();
+        let mut edit_patches: Vec<(i64, bool)> = Vec::with_capacity(selected_keys.len());
+        let mut thumb_jobs: Vec<(i64, EditRecipe)> = Vec::new();
 
         for item_key in selected_keys {
             let current = match &active_pair {
@@ -8757,27 +10422,56 @@ impl App {
             let merged = build(item_key, &current).normalized();
             let (master_key, copy_id, _) = self.snapshot.resolve_item_target(item_key);
             let copy_id_owned = copy_id.map(str::to_owned);
-            Win::persist_edit(&self.library, master_key, copy_id_owned.as_deref(), &merged);
+            let payload = if merged.is_identity() {
+                None
+            } else {
+                merged.canonical_json_bytes().ok().map(|b| (b, merged.content_hash()))
+            };
+            if let Some(cid) = &copy_id_owned {
+                copy_payloads.push((cid.clone(), payload));
+            } else {
+                master_payloads.push((master_key, payload));
+            }
+            edit_patches.push((item_key, !merged.is_identity()));
             if self.settings.write_xmp_edits
                 && copy_id_owned.is_none()
-                && let Some(item) = self.snapshot.items.iter().find(|it| it.key == master_key)
+                && let Some(item) = self.snapshot.item_by_key(master_key)
             {
                 xmp_writes.push((item.path.clone(), merged.clone()));
             }
-            self.schedule_edited_thumb_for_item(item_key, merged.clone());
+            if thumb_jobs.len() < MAX_BULK_EDITED_THUMBS {
+                thumb_jobs.push((item_key, merged.clone()));
+            }
             if active_pair.as_ref().is_some_and(|(ak, _)| *ak == item_key) {
                 active_updated = Some((item_key, merged));
             }
         }
 
-        if !xmp_writes.is_empty()
-            && let Ok(s) = self.session.try_lock()
-        {
-            for (path, recipe) in &xmp_writes {
-                if let Err(e) = s.write_develop_xmp_sidecar(&self.gate, path, recipe) {
-                    eprintln!("mirume: develop xmp sidecar: {e}");
+        let master_refs: Vec<mirume_db::MasterEditBatchEntry<'_>> = master_payloads
+            .iter()
+            .map(|(k, p)| (*k, p.as_ref().map(|(b, h)| (b.as_slice(), h.as_str()))))
+            .collect();
+        let copy_refs: Vec<mirume_db::CopyEditBatchEntry<'_>> = copy_payloads
+            .iter()
+            .map(|(c, p)| (c.as_str(), p.as_ref().map(|(b, h)| (b.as_slice(), h.as_str()))))
+            .collect();
+        let _ = self.library.set_file_edits_batch(&master_refs, &copy_refs);
+
+        for (item_key, recipe) in thumb_jobs {
+            self.schedule_edited_thumb_for_item(item_key, recipe);
+        }
+
+        if !xmp_writes.is_empty() {
+            let session = Arc::clone(&self.session);
+            let gate = Arc::clone(&self.gate);
+            let _ = std::thread::Builder::new().name("mirume-xmp-batch".into()).spawn(move || {
+                let s = session.lock().unwrap_or_else(|e| e.into_inner());
+                for (path, recipe) in &xmp_writes {
+                    if let Err(e) = s.write_develop_xmp_sidecar(&gate, path, recipe) {
+                        eprintln!("mirume: develop xmp sidecar: {e}");
+                    }
                 }
-            }
+            });
         }
 
         if let Some((active_key, merged)) = active_updated
@@ -8795,6 +10489,8 @@ impl App {
             win.window.request_redraw();
         }
 
+        self.snapshot.patch_has_edit_in_memory(&edit_patches);
+        self.sync_windows_from_current_snapshot();
         self.refresh_snapshot(None);
     }
 
@@ -8807,6 +10503,8 @@ impl App {
         } else {
             let _ = self.library.set_note(master_key, clean);
         }
+        self.snapshot.patch_has_note_in_memory(item_key, clean.is_some());
+        self.sync_windows_from_current_snapshot();
         self.refresh_snapshot(None);
     }
 
@@ -8821,25 +10519,32 @@ impl App {
         if selected_keys.is_empty() {
             return;
         }
-        let mut seen_masters = HashSet::new();
+        let mut seen_masters = HashSet::with_capacity(selected_keys.len());
+        let mut master_keys: Vec<i64> = Vec::with_capacity(selected_keys.len());
         let mut master_paths: Vec<(i64, PathBuf)> = Vec::new();
         for item_key in selected_keys {
             let master_key = self.snapshot.master_file_key(item_key);
             if seen_masters.insert(master_key) {
-                let _ = self.library.set_user_tag(master_key, tag, add);
-                if let Some(it) = self.snapshot.items.iter().find(|i| i.key == master_key) {
+                master_keys.push(master_key);
+                if self.settings.write_xmp_tags
+                    && let Some(it) = self.snapshot.item_by_key(master_key)
+                {
                     master_paths.push((master_key, it.path.clone()));
                 }
             }
         }
-        if self.settings.write_xmp_tags
-            && !master_paths.is_empty()
-            && let Ok(s) = self.session.try_lock()
-        {
-            for (master_key, path) in &master_paths {
-                let _ = s.sync_item_xmp(*master_key, path, true);
-            }
+        let _ = self.library.set_user_tag_batch(&master_keys, tag, add);
+        if self.settings.write_xmp_tags && !master_paths.is_empty() {
+            let session = Arc::clone(&self.session);
+            let _ = std::thread::Builder::new().name("mirume-xmp-tags".into()).spawn(move || {
+                let s = session.lock().unwrap_or_else(|e| e.into_inner());
+                for (master_key, path) in &master_paths {
+                    let _ = s.sync_item_xmp(*master_key, path, true);
+                }
+            });
         }
+        self.snapshot.patch_tag_in_memory(&master_keys, tag, add);
+        self.sync_windows_from_current_snapshot();
         self.refresh_snapshot(None);
     }
 
@@ -8847,9 +10552,8 @@ impl App {
         let (master_key, copy_id, _) = self.snapshot.resolve_item_target(item_key);
         let item = self
             .snapshot
-            .items
-            .iter()
-            .find(|it| it.key == item_key || it.key == master_key)?;
+            .item_by_key(item_key)
+            .or_else(|| self.snapshot.item_by_key(master_key))?;
         for tr in &self.team_shared_roots {
             if let Some(local_root) = &tr.local_path
                 && let Ok(rel) = item.path.strip_prefix(local_root)
@@ -8867,9 +10571,10 @@ impl App {
         None
     }
 
-    /// Renders one edited grid thumbnail (plus optional CPU histogram) on a
-    /// one-shot background thread with the full develop context, so bulk
-    /// seeding never drops jobs the way the latest-wins live worker does.
+    /// Renders one edited grid thumbnail (plus optional CPU histogram) on the
+    /// bounded `EditedThumbPool`, so bulk operations never spawn unbounded OS
+    /// threads while still keeping per-item renders isolated from the latest-wins
+    /// interactive slider worker.
     #[allow(clippy::too_many_arguments)]
     fn schedule_edited_thumb_with_context(
         &self,
@@ -8891,11 +10596,7 @@ impl App {
             as_shot_wb,
             compute_histogram,
         };
-        let thumbs = Arc::clone(&self.thumbs);
-        let proxy = self.proxy.clone();
-        let _ = std::thread::Builder::new()
-            .name("mirume-edited-thumb".into())
-            .spawn(move || render_and_send_edited_thumb(&thumbs, &proxy, job));
+        self.edited_thumb_pool.submit(job);
     }
 
     fn run_apply_look_match_take(&mut self, id: WindowId, take: mirume_develop::look_match::LookMatchTake) {
@@ -8907,23 +10608,34 @@ impl App {
         }) else {
             return;
         };
-        if let Ok((w, h, _, rgba)) = decode_item_pixels(&*self.fs, &item, 512) {
-            let view = Rgba8ImageView { width: w, height: h, data: &rgba };
-            let master_key = self.snapshot.master_file_key(item.key);
-            let hash = format!("item:{master_key}:{}", item.size);
-            let orient = item.orientation.unwrap_or(1) as u8;
-            let predicted = self.session.lock().ok().and_then(|mut s| {
-                s.predict_look_match_takes(&profile, &ref_name, &hash, orient, &view, &base)
-                    .ok()
-                    .and_then(|mut map| map.remove(&take))
-            });
-            if let Some(recipe) = predicted {
-                let lib = Arc::clone(&self.library);
-                if let Some(win) = self.windows.get_mut(&id) {
-                    win.commit_recipe(&lib, recipe);
+        let master_key = self.snapshot.master_file_key(item.key);
+        let item_key = item.key;
+        let fs = Arc::clone(&self.fs);
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-look-match".into()).spawn(move || {
+            if let Ok((w, h, _, rgba)) = decode_item_pixels(&*fs, &item, 512) {
+                let view = Rgba8ImageView { width: w, height: h, data: &rgba };
+                let hash = format!("item:{master_key}:{}", item.size);
+                let orient = item.orientation.unwrap_or(1) as u8;
+                let predicted = {
+                    let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                    s.predict_look_match_takes(&profile, &ref_name, &hash, orient, &view, &base)
+                        .ok()
+                        .and_then(|mut map| map.remove(&take))
+                };
+                if let Some(recipe) = predicted {
+                    let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
+                        window: id,
+                        item_key,
+                        recipe: Some(Box::new(recipe)),
+                        external_masks: None,
+                        face_count: None,
+                        clear_foreign_xmp: false,
+                    });
                 }
             }
-        }
+        });
     }
 
     fn handle_opened_paths(&mut self, window: Option<WindowId>, paths: Vec<PathBuf>) {
@@ -8932,15 +10644,7 @@ impl App {
         for path in paths {
             match classify_opened_path(&path) {
                 OpenedFileKind::Project => {
-                    if let Ok(mut s) = self.session.lock()
-                        && let Err(e) = s.open_project(&path)
-                    {
-                        eprintln!("mirume: open project {}: {e}", path.display());
-                    }
-                    self.refresh_session_views();
-                    self.refresh_snapshot(None);
-                    self.save_prefs_from_focused(true);
-                    self.mark_all_dirty();
+                    self.open_project_path(path);
                 }
                 OpenedFileKind::Style => {
                     if let Ok(mut s) = self.session.lock()
@@ -8985,9 +10689,6 @@ impl App {
                 .map(|p| (catalog::LIBRARY_ADD_FOLDER, vec![p.to_string_lossy().into_owned()]))
                 .collect();
             jobs.push((catalog::LIBRARY_SCAN, vec![]));
-            if self.args.bench.is_none() {
-                jobs.push((catalog::LIBRARY_THUMBNAILS, vec![]));
-            }
             self.spawn_session_job(jobs);
         }
     }
@@ -9019,20 +10720,36 @@ impl App {
     }
 
     fn open_import_sheet_for(&mut self, id: WindowId, source: Option<PathBuf>) {
-        let discovered = source
-            .as_ref()
-            .and_then(|p| self.session.try_lock().ok().and_then(|s| s.discover_import_groups(p).ok()).map(|g| g.len()));
         if let Some(win) = self.windows.get_mut(&id) {
             win.ui.import_sheet.open = true;
-            if let Some(src) = source {
-                win.ui.import_sheet.source = Some(src);
+            if let Some(src) = &source {
+                win.ui.import_sheet.source = Some(src.clone());
+                win.ui.import_sheet.discovered_count = 0;
+                win.ui.import_sheet.status = Some("Scanning source folder…".to_owned());
+            } else {
+                win.ui.import_sheet.status = None;
             }
-            if let Some(cnt) = discovered {
-                win.ui.import_sheet.discovered_count = cnt;
-            }
-            win.ui.import_sheet.status = None;
             win.dirty = true;
         }
+        if let Some(src) = source {
+            self.spawn_import_discovery(id, src);
+        }
+    }
+
+    fn spawn_import_discovery(&self, id: WindowId, source: PathBuf) {
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-import-discover".into()).spawn(move || {
+            let count = {
+                let s = session.lock().unwrap_or_else(|e| e.into_inner());
+                s.discover_import_groups(&source).map_or(0, |g| g.len())
+            };
+            let _ = proxy.send_event(UserEvent::ImportDiscoveryReady {
+                window: id,
+                source,
+                count,
+            });
+        });
     }
 
     /// Individual media files never add their parent (e.g. `~/Downloads`) as a library root:
@@ -9071,6 +10788,193 @@ impl App {
         }
     }
 
+    /// Returns the primary Immich account ID (preferring the account with the most
+    /// synced assets so an upgraded Swift UUID account is never shadowed by an empty
+    /// `"default"` row), falling back to `"default"` when none exists yet.
+    fn active_immich_account_id(&self) -> String {
+        primary_immich_account(&self.library)
+            .map(|a| a.id)
+            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    /// Runs an Immich mirror sync completely off `self.session`'s mutex using
+    /// `Arc<Library>` + `Arc<dyn SecretStore>`, guarded against overlapping runs
+    /// and panics, with full diagnostic logging at every phase.
+    fn spawn_immich_sync(&mut self, window: Option<WindowId>, trigger: &'static str) {
+        if self.immich_sync_in_flight.swap(true, Ordering::AcqRel) {
+            logging::info("immich", format!("sync skipped ({trigger}): already in flight"));
+            return;
+        }
+        let account_id = self.active_immich_account_id();
+        if let Some(wid) = window
+            && let Some(win) = self.windows.get_mut(&wid)
+        {
+            win.ui.immich_settings.syncing = true;
+            win.ui.immich_settings.status = Some("Syncing Immich mirror…".to_owned());
+            win.dirty = true;
+        }
+        if let Some(sw) = self.settings_window.as_mut() {
+            sw.ui.immich_settings.syncing = true;
+            sw.ui.immich_settings.status = Some("Syncing Immich mirror…".to_owned());
+            sw.dirty = true;
+        }
+        let library = Arc::clone(&self.library);
+        let secrets = Arc::clone(&self.immich_secrets);
+        let proxy = self.proxy.clone();
+        let flag = Arc::clone(&self.immich_sync_in_flight);
+        let spawned = std::thread::Builder::new().name("mirume-immich-sync".into()).spawn(move || {
+            let t0 = Instant::now();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(String, mirume_immich::SyncReport), String> {
+                let account = library
+                    .immich_accounts()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|a| a.id == account_id)
+                    .ok_or_else(|| format!("Immich account '{account_id}' not configured"))?;
+                let mappings_count = library.immich_path_mappings(&account.id).map_or(0, |m| m.len());
+                logging::info(
+                    "immich",
+                    format!(
+                        "sync start trigger={trigger} account={} url={} mappings={} prev_sync={:?} prev_updated={:?}",
+                        account.id, account.server_url, mappings_count, account.last_sync_at, account.last_asset_updated_at
+                    ),
+                );
+                let key = lookup_immich_api_key(&*secrets, &library, &account.id, &account.server_url)
+                    .map_err(|e| format!("read Keychain API key: {e}"))?
+                    .ok_or_else(|| "Immich API key is not saved".to_owned())?;
+                let client = ImmichClient::new(&account.server_url, key).map_err(|e| e.to_string())?;
+                let mirror = ImmichMirror::new(&library, &client, &account.id);
+                let mut last_logged_assets = 0usize;
+                let rep = mirror
+                    .sync_with_progress(|phase| match phase {
+                        SyncPhase::Libraries => logging::info("immich", "sync phase: libraries"),
+                        SyncPhase::Assets { seen } => {
+                            if seen == 0 || seen.saturating_sub(last_logged_assets) >= 1000 {
+                                last_logged_assets = seen;
+                                logging::info("immich", format!("sync phase: assets seen={seen}"));
+                            }
+                        }
+                        SyncPhase::Albums => logging::info("immich", "sync phase: albums"),
+                        SyncPhase::Linking => logging::info("immich", "sync phase: linking local files"),
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok((account.id, rep))
+            }));
+            flag.store(false, Ordering::Release);
+            let (connected, status) = match outcome {
+                Ok(Ok((acc_id, rep))) => {
+                    logging::info(
+                        "immich",
+                        format!(
+                            "sync done trigger={trigger} account={acc_id} in {:.2}s: assets={} deleted={} albums={} albums_refreshed={} linked={} delta={} legacy={} initial={}",
+                            t0.elapsed().as_secs_f64(),
+                            rep.assets_seen,
+                            rep.assets_deleted,
+                            rep.albums,
+                            rep.albums_refreshed,
+                            rep.files_linked,
+                            rep.used_delta_sync,
+                            rep.used_legacy_search,
+                            rep.was_initial_sync
+                        ),
+                    );
+                    (
+                        Some(true),
+                        format!(
+                            "Synced {} assets, {} albums ({} linked)",
+                            rep.assets_seen, rep.albums, rep.files_linked
+                        ),
+                    )
+                }
+                Ok(Err(e)) => {
+                    logging::error(
+                        "immich",
+                        format!("sync failed trigger={trigger} in {:.2}s: {e}", t0.elapsed().as_secs_f64()),
+                    );
+                    (None, format!("Immich sync failed: {e}"))
+                }
+                Err(_) => {
+                    logging::error("immich", format!("sync panicked trigger={trigger} (see PANIC entry above)"));
+                    (None, "Immich sync failed: internal panic (see log)".to_owned())
+                }
+            };
+            let _ = proxy.send_event(UserEvent::ImmichStatus { window, connected, status, refresh: true });
+        });
+        if let Err(e) = spawned {
+            self.immich_sync_in_flight.store(false, Ordering::Release);
+            logging::error("immich", format!("failed to spawn sync thread: {e}"));
+        }
+    }
+
+    /// Opens a `.mirume` or legacy `.imagelancer` project document off the main thread,
+    /// then resets stale sidebar scopes to `AllMedia` and scans mounted project roots.
+    fn open_project_path(&mut self, path: PathBuf) {
+        logging::info("project", format!("opening project: {}", path.display()));
+        let session = Arc::clone(&self.session);
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("mirume-open-project".into()).spawn(move || {
+            let res = {
+                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                s.open_project(&path).map(|_| ()).map_err(|e| e.to_string())
+            };
+            let _ = proxy.send_event(UserEvent::ProjectOpened { path, result: res });
+        });
+    }
+
+    /// Scans a opened project's mounted library roots off the main thread so its
+    /// media populates the grid and thumbnail store without blocking UI frames.
+    fn spawn_project_roots_scan(&mut self, root_keys: Vec<i64>) {
+        if root_keys.is_empty() {
+            return;
+        }
+        if self.busy.swap(true, Ordering::AcqRel) {
+            self.queued.push((catalog::LIBRARY_SCAN, vec![]));
+            return;
+        }
+        let _ = self.session_cancel.reset();
+        let session_cancel = self.session_cancel.clone();
+        for &rk in &root_keys {
+            self.scanning_roots.insert(rk);
+        }
+        let (session, busy, proxy) = (self.session.clone(), self.busy.clone(), self.proxy.clone());
+        let scan_keys = root_keys.clone();
+        logging::info("scan", format!("starting project roots scan root_keys={scan_keys:?}"));
+        let spawned = std::thread::Builder::new().name("mirume-project-scan".into()).spawn(move || {
+            let _ = proxy.send_event(UserEvent::Progress(Some(ProgressState::Scanning)));
+            let stats = if session_cancel.is_cancelled() {
+                None
+            } else {
+                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                match s.scan_roots(&scan_keys) {
+                    Ok(st) => {
+                        logging::info(
+                            "scan",
+                            format!(
+                                "project roots scan finished: items={} unreadable_dirs={} in {:.2}s",
+                                st.items, st.unreadable_dirs, st.seconds
+                            ),
+                        );
+                        Some(st)
+                    }
+                    Err(e) => {
+                        logging::error("scan", format!("project roots scan failed: {e}"));
+                        None
+                    }
+                }
+            };
+            let _ = proxy.send_event(UserEvent::Progress(None));
+            busy.store(false, Ordering::Release);
+            let _ = proxy.send_event(UserEvent::SessionChanged(stats));
+        });
+        if spawned.is_err() {
+            self.busy.store(false, Ordering::Release);
+            for rk in root_keys {
+                self.scanning_roots.remove(&rk);
+            }
+        }
+        self.mark_all_dirty();
+    }
+
     /// Rescans a single library root off the main thread (Swift `ScanCoordinator.rescan(root:)`).
     fn spawn_root_rescan(&mut self, root_key: i64, select_path: Option<PathBuf>) {
         if self.busy.swap(true, Ordering::AcqRel) {
@@ -9087,17 +10991,7 @@ impl App {
                 None
             } else {
                 let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                let stats = s.scan_root(root_key).map_err(|e| eprintln!("mirume: rescan root {root_key}: {e}")).ok();
-                if !session_cancel.is_cancelled() {
-                    let p = proxy.clone();
-                    let _ = s.generate_thumbnails_with_progress(move |done, total| {
-                        if total > 0 {
-                            let _ = p.send_event(UserEvent::Progress(Some(ProgressState::Thumbnails { done, total })));
-                        }
-                        let _ = p.send_event(UserEvent::ThumbnailsUpdated);
-                    });
-                }
-                stats
+                s.scan_root(root_key).map_err(|e| eprintln!("mirume: rescan root {root_key}: {e}")).ok()
             };
             let _ = proxy.send_event(UserEvent::Progress(None));
             busy.store(false, Ordering::Release);
@@ -9111,24 +11005,34 @@ impl App {
     }
 
     /// Writes opt-in develop `.xmp` sidecars (masters only, through `WriteGate`) for edits
-    /// committed since the last loop turn. Never runs unless `write_xmp_edits` is on.
+    /// committed since the last loop turn, off the UI thread so NAS mounts never stall rendering.
+    /// Never runs unless `write_xmp_edits` is on.
     fn flush_pending_xmp_edits(&mut self) {
         let pending: Vec<(i64, Option<String>, EditRecipe)> =
             self.windows.values_mut().filter_map(|w| w.pending_xmp_edit.take()).collect();
         if !self.settings.write_xmp_edits || pending.is_empty() {
             return;
         }
-        let Ok(s) = self.session.try_lock() else { return };
-        for (file_key, copy_id, recipe) in pending {
-            if copy_id.is_some() {
-                continue;
-            }
-            if let Some(item) = self.snapshot.items.iter().find(|it| it.key == file_key)
-                && let Err(e) = s.write_develop_xmp_sidecar(&self.gate, &item.path, &recipe)
-            {
-                eprintln!("mirume: develop xmp sidecar: {e}");
-            }
+        let writes: Vec<(PathBuf, EditRecipe)> = pending
+            .into_iter()
+            .filter(|(_, copy_id, _)| copy_id.is_none())
+            .filter_map(|(file_key, _, recipe)| {
+                self.snapshot.item_by_key(file_key).map(|it| (it.path.clone(), recipe))
+            })
+            .collect();
+        if writes.is_empty() {
+            return;
         }
+        let session = Arc::clone(&self.session);
+        let gate = Arc::clone(&self.gate);
+        let _ = std::thread::Builder::new().name("mirume-xmp-flush".into()).spawn(move || {
+            let s = session.lock().unwrap_or_else(|e| e.into_inner());
+            for (path, recipe) in &writes {
+                if let Err(e) = s.write_develop_xmp_sidecar(&gate, path, recipe) {
+                    eprintln!("mirume: develop xmp sidecar: {e}");
+                }
+            }
+        });
     }
 
     /// Current triage state of every selected item in `id` (virtual copies included).
@@ -9157,51 +11061,103 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Writes triage `states` to SQLite (routing synthetic virtual-copy keys to the
-    /// `virtual_copy` table) and, only when opted in, to `.xmp` sidecars of masters.
+    /// Writes triage `states` to SQLite in a single transaction (routing synthetic virtual-copy
+    /// keys to `virtual_copy`), updates the in-memory snapshot immediately for instant UI response,
+    /// and offloads any opt-in `.xmp` sidecar writes to a background thread.
     fn write_triage_states(&mut self, states: &[TriageItemState]) {
-        let paths: HashMap<i64, PathBuf> =
-            self.snapshot.items.iter().map(|it| (it.key, it.path.clone())).collect();
+        if states.is_empty() {
+            return;
+        }
+        type OwnedTriage<K> = (K, Option<u8>, bool, Option<String>, bool);
+        let mut masters: Vec<OwnedTriage<i64>> = Vec::new();
+        let mut copies: Vec<OwnedTriage<String>> = Vec::new();
+        let mut xmp_targets: Vec<(i64, PathBuf)> = Vec::new();
+        let mut patches: Vec<TriagePatch> = Vec::with_capacity(states.len());
+
         for st in states {
             let (master_key, copy_id, _) = self.snapshot.resolve_item_target(st.item_key);
-            if let Some(cid) = copy_id.map(str::to_owned) {
-                let _ = self.library.set_virtual_copy_rating(&cid, st.rating);
-                let _ = self.library.set_virtual_copy_rejected(&cid, st.is_rejected);
-                let _ = self.library.set_virtual_copy_label(&cid, st.label.as_deref());
-                let _ = self.library.set_virtual_copy_binned(&cid, st.is_binned);
+            patches.push(TriagePatch {
+                item_key: st.item_key,
+                rating: st.rating,
+                is_rejected: st.is_rejected,
+                label: st.label.clone(),
+                is_binned: st.is_binned,
+            });
+            if let Some(cid) = copy_id {
+                copies.push((cid.to_owned(), st.rating, st.is_rejected, st.label.clone(), st.is_binned));
                 continue;
             }
-            let path = paths.get(&master_key).cloned();
-            let rating = st.rating.unwrap_or(0);
-            match &path {
-                Some(p) => {
-                    if let Err(e) = rate_file_with_xmp(
-                        &*self.fs,
-                        &self.gate,
-                        &self.library,
-                        p,
-                        master_key,
-                        rating,
-                        self.settings.write_xmp_ratings,
-                    ) {
-                        eprintln!("mirume: item.rate: {e}");
-                    }
-                }
-                None => {
-                    let _ = self.library.set_rating(master_key, st.rating);
-                }
-            }
-            let _ = self.library.set_rejected(master_key, st.is_rejected);
-            let _ = self.library.set_label(master_key, st.label.as_deref());
-            let _ = self.library.set_binned(master_key, st.is_binned);
+            masters.push((master_key, st.rating, st.is_rejected, st.label.clone(), st.is_binned));
             if self.settings.write_xmp_ratings
-                && let Some(p) = &path
-                && let Ok(s) = self.session.try_lock()
+                && let Some(it) = self.snapshot.item_by_key(master_key)
             {
-                let _ = s.sync_item_xmp(master_key, p, true);
+                xmp_targets.push((master_key, it.path.clone()));
             }
         }
-        self.refresh_snapshot(None);
+
+        // SQLite off the UI thread, in order; `.xmp` sidecars read the committed rating, so they
+        // start only after the write.
+        let session = (self.settings.write_xmp_ratings && !xmp_targets.is_empty()).then(|| Arc::clone(&self.session));
+        mark_own_write();
+        self.db_writer.submit(&self.library, move |library| {
+            let master_refs: Vec<mirume_db::MasterTriageBatchEntry<'_>> =
+                masters.iter().map(|(k, r, rej, lbl, bin)| (*k, *r, *rej, lbl.as_deref(), *bin)).collect();
+            let copy_refs: Vec<mirume_db::CopyTriageBatchEntry<'_>> =
+                copies.iter().map(|(c, r, rej, lbl, bin)| (c.as_str(), *r, *rej, lbl.as_deref(), *bin)).collect();
+            mark_own_write();
+            if let Err(e) = library.set_triage_batch(&master_refs, &copy_refs) {
+                eprintln!("mirume: triage batch: {e}");
+            }
+            mark_own_write();
+            if let Some(session) = session {
+                let _ = std::thread::Builder::new().name("mirume-xmp-triage".into()).spawn(move || {
+                    let s = session.lock().unwrap_or_else(|e| e.into_inner());
+                    for (master_key, path) in &xmp_targets {
+                        let _ = s.sync_item_xmp(*master_key, path, true);
+                    }
+                });
+            }
+        });
+
+        self.snapshot.patch_triage_in_memory(&patches);
+        self.sync_windows_after_triage(&patches);
+        self.own_write_reload_due = Some(Instant::now() + OWN_WRITE_RELOAD_DELAY);
+    }
+
+    /// Culling fast path: patches each window's items in place when the change cannot alter what
+    /// it shows (no 300k-item refilter per keypress); otherwise falls back to a full sync.
+    fn sync_windows_after_triage(&mut self, patches: &[TriagePatch]) {
+        let snapshot = &self.snapshot;
+        let all_in_place = self
+            .windows
+            .values_mut()
+            .all(|win| win.try_patch_triage_in_place(snapshot, patches));
+        if !all_in_place {
+            self.sync_windows_from_current_snapshot();
+        }
+    }
+
+    /// Applies a debounced search to window `id` now, if one is waiting.
+    fn flush_pending_filter_sync(&mut self, id: WindowId) {
+        if let Some(win) = self.windows.get_mut(&id)
+            && win.filter_sync_due.is_some()
+        {
+            win.sync_items(&self.snapshot);
+        }
+    }
+
+    /// Reloads the library once a burst of our own writes has settled, behind every queued write.
+    fn run_due_own_write_reload(&mut self, now: Instant) -> Option<Instant> {
+        let due = self.own_write_reload_due?;
+        if now < due {
+            return Some(due);
+        }
+        self.own_write_reload_due = None;
+        let proxy = self.proxy.clone();
+        self.db_writer.submit(&self.library, move |_| {
+            let _ = proxy.send_event(UserEvent::OwnWritesSettled);
+        });
+        None
     }
 
     /// Applies a triage change and pushes it onto the bounded `⌘Z` triage undo stack.
@@ -9372,6 +11328,10 @@ impl App {
         if s.language != old.language {
             self.tr = Tr::new(self.language());
             self.rebuild_menu();
+            if let Some(sw) = self.settings_window.as_mut() {
+                sw.window.set_title(&self.tr.t("settings-title"));
+                sw.dirty = true;
+            }
         }
         if s.appearance != old.appearance {
             self.apply_appearance_to_all_windows();
@@ -9395,6 +11355,9 @@ impl App {
                 mac::install_window_vibrancy(&win.window, s.liquid_glass_transparency);
             }
             win.dirty = true;
+        }
+        if let Some(sw) = self.settings_window.as_mut() {
+            sw.dirty = true;
         }
     }
 
@@ -9429,10 +11392,14 @@ impl App {
             catalog::APP_QUIT => {
                 self.save_prefs_from_focused(true);
                 self.flush_pending_xmp_edits();
+                self.close_settings_window();
                 for (_, mut win) in self.windows.drain() {
                     win.renderer.stop();
                 }
                 event_loop.exit();
+            }
+            catalog::APP_SETTINGS => {
+                self.open_or_focus_settings_window(event_loop);
             }
             catalog::APP_CHECK_UPDATES => {
                 if self.updater.check_for_updates(true)
@@ -9445,7 +11412,9 @@ impl App {
             }
             catalog::WINDOW_NEW => self.open_window(event_loop),
             catalog::WINDOW_CLOSE => {
-                if let Some(t) = target {
+                if self.settings_window.as_ref().is_some_and(|sw| sw.window.has_focus()) {
+                    self.close_settings_window();
+                } else if let Some(t) = target {
                     self.close_window(event_loop, t);
                 }
             }
@@ -9684,7 +11653,6 @@ impl App {
                 let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
                 match id {
                     catalog::APP_ABOUT => win.ui.about_open = true,
-                    catalog::APP_SETTINGS => win.ui.settings_open = true,
                     catalog::VIEW_SHORTCUTS => win.ui.shortcuts_open = !win.ui.shortcuts_open,
                     catalog::VIEW_ACTIVITY => win.ui.activity_sheet.open = !win.ui.activity_sheet.open,
                     catalog::WINDOW_FULL_SCREEN => {
@@ -9917,14 +11885,13 @@ impl App {
                         .map(|f| (catalog::LIBRARY_ADD_FOLDER, vec![f.to_string_lossy().into_owned()]))
                         .collect();
                     jobs.push((catalog::LIBRARY_SCAN, vec![]));
-                    jobs.push((catalog::LIBRARY_THUMBNAILS, vec![]));
                     self.spawn_session_job(jobs);
                 }
             }
             catalog::LIBRARY_ADD_FOLDER => {
-                self.spawn_session_job(vec![(id, args), (catalog::LIBRARY_SCAN, vec![]), (catalog::LIBRARY_THUMBNAILS, vec![])])
+                self.spawn_session_job(vec![(id, args), (catalog::LIBRARY_SCAN, vec![])])
             }
-            catalog::LIBRARY_SCAN => self.spawn_session_job(vec![(id, args), (catalog::LIBRARY_THUMBNAILS, vec![])]),
+            catalog::LIBRARY_SCAN => self.spawn_session_job(vec![(id, args)]),
             catalog::LIBRARY_REMOVE_FOLDER
             | catalog::LIBRARY_THUMBNAILS
             | catalog::TEAM_STATUS
@@ -10275,10 +12242,6 @@ impl ApplicationHandler<UserEvent> for App {
         let has_initial_scan = !initial_open.is_empty();
         if has_initial_scan {
             self.handle_opened_paths(None, initial_open);
-        } else if !self.snapshot.roots.is_empty() && self.args.bench.is_none() {
-            // Never blind-rescan every root on launch (an unmounted NAS would mass-mark files
-            // missing); just finish any outstanding thumbnails. Rescans are explicit.
-            self.spawn_session_job(vec![(catalog::LIBRARY_THUMBNAILS, vec![])]);
         }
         let mut parsed_exec = Vec::new();
         for line in self.args.exec.clone() {
@@ -10291,8 +12254,8 @@ impl ApplicationHandler<UserEvent> for App {
                 Err(e) => eprintln!("mirume: {line}: {e}"),
             }
         }
-        if has_initial_scan {
-            // Defer `--exec` until the `--open` scan has populated window items.
+        if has_initial_scan || self.loading_initial_snapshot {
+            // Defer `--exec` until the initial snapshot / `--open` scan has populated window items.
             self.after_scan_exec.extend(parsed_exec);
         } else {
             for (id, args) in parsed_exec {
@@ -10317,6 +12280,71 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.settings_window.as_ref().is_some_and(|sw| sw.window.id() == id) {
+            if let Some(sw) = self.settings_window.as_mut()
+                && !matches!(event, WindowEvent::RedrawRequested)
+                && sw.state.on_window_event(&sw.window, &event).repaint
+            {
+                sw.dirty = true;
+            }
+            match event {
+                WindowEvent::CloseRequested => self.close_settings_window(),
+                WindowEvent::Focused(true) => {
+                    self.refresh_look();
+                    if let Some(sw) = self.settings_window.as_mut() {
+                        sw.dirty = true;
+                    }
+                }
+                WindowEvent::ThemeChanged(theme) => {
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        self.system_look.dark = theme == winit::window::Theme::Dark;
+                    }
+                    #[cfg(target_os = "macos")]
+                    let _ = theme;
+                    self.refresh_look();
+                }
+                WindowEvent::Occluded(false) => {
+                    if let Some(sw) = self.settings_window.as_ref() {
+                        sw.renderer.request_frame();
+                    }
+                }
+                WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    if let Some(sw) = self.settings_window.as_mut() {
+                        sw.dirty = true;
+                    }
+                }
+                WindowEvent::Resized(_) => {
+                    if let Some((ticket, actions, wants_close)) = self.render_settings_window() {
+                        if let Some(sw) = self.settings_window.as_ref() {
+                            sw.renderer.wait_presented(ticket, Duration::from_millis(40));
+                        }
+                        if let Some(target_id) = self.focused.or_else(|| self.order.first().copied())
+                            && !actions.is_empty()
+                        {
+                            self.handle_actions(event_loop, target_id, actions, Vec::new());
+                        }
+                        if wants_close {
+                            self.close_settings_window();
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let Some((_, actions, wants_close)) = self.render_settings_window() {
+                        if let Some(target_id) = self.focused.or_else(|| self.order.first().copied())
+                            && !actions.is_empty()
+                        {
+                            self.handle_actions(event_loop, target_id, actions, Vec::new());
+                        }
+                        if wants_close {
+                            self.close_settings_window();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(win) = self.windows.get_mut(&id) else { return };
         if !matches!(event, WindowEvent::RedrawRequested) && win.state.on_window_event(&win.window, &event).repaint {
             if std::env::var_os("MIRUME_DEBUG_REPAINT").is_some() {
@@ -10432,6 +12460,20 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         accesskit_winit::WindowEvent::AccessibilityDeactivated => win.ctx.disable_accesskit(),
                     }
+                } else if let Some(sw) = self.settings_window.as_mut()
+                    && sw.window.id() == e.window_id
+                {
+                    match e.window_event {
+                        accesskit_winit::WindowEvent::InitialTreeRequested => {
+                            sw.ctx.enable_accesskit();
+                            sw.dirty = true;
+                        }
+                        accesskit_winit::WindowEvent::ActionRequested(request) => {
+                            sw.state.on_accesskit_action_request(request);
+                            sw.dirty = true;
+                        }
+                        accesskit_winit::WindowEvent::AccessibilityDeactivated => sw.ctx.disable_accesskit(),
+                    }
                 }
             }
             UserEvent::FirstPresent => {
@@ -10444,12 +12486,20 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Presented => {}
             UserEvent::DbChanged => {
+                self.db_changed_pending.store(false, Ordering::Release);
+                self.refresh_snapshot(None);
+            }
+            UserEvent::OwnWritesCommitted => {
+                self.own_write_reload_due = Some(Instant::now() + OWN_WRITE_RELOAD_DELAY);
+            }
+            UserEvent::OwnWritesSettled => {
                 self.refresh_snapshot(None);
             }
             UserEvent::UpdaterChanged => {
                 self.mark_all_dirty();
             }
             UserEvent::ThumbnailsUpdated => {
+                self.viewport_thumbs.refresh_known();
                 self.snapshot.cache_bytes = self.thumbs.total_bytes().unwrap_or(0);
                 self.snapshot.thumb_sizes = self.thumbs.dimensions().unwrap_or_default();
                 for win in self.windows.values_mut() {
@@ -10460,6 +12510,47 @@ impl ApplicationHandler<UserEvent> for App {
                     win.renderer.request_frame();
                     win.dirty = true;
                 }
+                self.sync_viewport_thumbnails(false);
+            }
+            UserEvent::ViewportThumbnails(upd) => {
+                self.viewport_thumb_progress = upd.progress;
+                if !upd.generated.is_empty() {
+                    let mut inv_ids: Vec<i64> = Vec::with_capacity(upd.generated.len());
+                    let mut ready_masters: HashSet<i64> = HashSet::with_capacity(upd.generated.len());
+                    for g in &upd.generated {
+                        ready_masters.insert(g.file_id);
+                        inv_ids.push(g.file_id);
+                        if g.width > 0 && g.height > 0 {
+                            let newly_inserted =
+                                self.snapshot.thumb_sizes.insert(g.file_id, (g.width, g.height)).is_none();
+                            if newly_inserted {
+                                self.snapshot.cache_bytes =
+                                    self.snapshot.cache_bytes.saturating_add(g.bytes as u64);
+                            }
+                        }
+                    }
+                    if !self.snapshot.virtual_copy_map.is_empty() {
+                        for (&vc_key, &(master_key, _, _)) in &self.snapshot.virtual_copy_map {
+                            if ready_masters.contains(&master_key) {
+                                inv_ids.push(vc_key);
+                                if let Some(&sz) = self.snapshot.thumb_sizes.get(&master_key) {
+                                    self.snapshot.thumb_sizes.insert(vc_key, sz);
+                                }
+                            }
+                        }
+                    }
+                    for win in self.windows.values_mut() {
+                        win.last_thumb_refresh_rev = win.last_thumb_refresh_rev.wrapping_add(1);
+                        win.pending_grid_hist_sig = None;
+                        win.filmstrip_thumbs.clear_missing_for(&inv_ids);
+                        win.layer.invalidate_thumb_ids(&inv_ids);
+                        win.renderer.request_frame();
+                        win.dirty = true;
+                    }
+                    self.sync_viewport_thumbnails(false);
+                } else {
+                    self.mark_all_dirty();
+                }
             }
             UserEvent::Progress(p) => {
                 self.progress = p;
@@ -10467,7 +12558,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::SessionChanged(last_scan) => {
                 self.scanning_roots.clear();
+                self.viewport_thumbs.clear_failed();
                 self.refresh_snapshot(last_scan);
+                self.sync_viewport_thumbnails(true);
                 if !self.after_scan_exec.is_empty() {
                     let cmds = std::mem::take(&mut self.after_scan_exec);
                     for (id, args) in cmds {
@@ -10547,7 +12640,18 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::ImmichStatus { window, connected, status, refresh } => {
                 if refresh {
+                    self.viewport_thumbs.clear_failed();
                     self.refresh_snapshot(None);
+                    self.sync_viewport_thumbnails(true);
+                }
+                if let Some(sw) = self.settings_window.as_mut() {
+                    sw.ui.immich_settings.syncing = false;
+                    if let Some(c) = connected {
+                        sw.ui.immich_settings.connected = c;
+                    }
+                    sw.ui.immich_settings.asset_count = self.snapshot.immich_all_count;
+                    sw.ui.immich_settings.status = Some(status.clone());
+                    sw.dirty = true;
                 }
                 if let Some(wid) = window
                     && let Some(win) = self.windows.get_mut(&wid)
@@ -10559,21 +12663,383 @@ impl ApplicationHandler<UserEvent> for App {
                     win.ui.immich_settings.asset_count = self.snapshot.immich_all_count;
                     win.ui.immich_settings.status = Some(status);
                     win.dirty = true;
+                } else {
+                    for win in self.windows.values_mut() {
+                        win.ui.immich_settings.syncing = false;
+                        if let Some(c) = connected {
+                            win.ui.immich_settings.connected = c;
+                        }
+                        win.ui.immich_settings.asset_count = self.snapshot.immich_all_count;
+                        win.ui.immich_settings.status = Some(status.clone());
+                        win.dirty = true;
+                    }
                 }
             }
-            UserEvent::TeamSyncFinished => {
+            UserEvent::TeamSyncFinished { applied } => {
                 self.team_sync_in_flight.store(false, Ordering::Release);
+                self.refresh_session_views();
+                if applied > 0 {
+                    self.refresh_snapshot(None);
+                } else {
+                    self.mark_all_dirty();
+                }
+            }
+            UserEvent::SnapshotReady { generation, snapshot, load_immich_remote, select_path } => {
+                let was_loading_initial = self.loading_initial_snapshot;
+                self.apply_ready_snapshot(generation, *snapshot, load_immich_remote, select_path);
+                if was_loading_initial && self.args.open.is_empty() && !self.after_scan_exec.is_empty() {
+                    let pending = std::mem::take(&mut self.after_scan_exec);
+                    for (cmd, args) in pending {
+                        self.dispatch(event_loop, None, cmd, args);
+                    }
+                }
+            }
+            UserEvent::RootRemoved { root_key, activity_id, removed_files, error } => {
+                logging::info(
+                    "library",
+                    format!("root removed key={root_key} files={removed_files} error={error:?}"),
+                );
+                let detail = match error {
+                    Some(e) => format!("Remove folder error: {e}"),
+                    None => format!("Removed {removed_files} catalog entries"),
+                };
+                self.update_activity(activity_id, None, detail, Some(1.0), true);
+                self.viewport_thumbs.refresh_known();
+                self.refresh_session_views();
                 self.refresh_snapshot(None);
+                self.mark_all_dirty();
+            }
+            UserEvent::ThumbCacheCleared { ok } => {
+                if ok {
+                    logging::info("thumb", "cleared thumbnail cache");
+                    self.viewport_thumbs.clear_cache();
+                    self.last_viewport_demand_sig.clear();
+                    self.seeded_edited_thumbs.clear();
+                    for win in self.windows.values_mut() {
+                        win.filmstrip_thumbs.clear();
+                        win.layer.refresh_thumbnails();
+                        win.renderer.request_frame();
+                    }
+                    self.refresh_snapshot(None);
+                    self.sync_viewport_thumbnails(true);
+                }
+            }
+            UserEvent::SmartAlbumCountReady { window, predicate_json, db_revision, count } => {
+                if let Some(win) = self.windows.get_mut(&window)
+                    && win.ui.smart_album_sheet.open
+                    && win.smart_album_count_sig.as_ref() == Some(&(predicate_json, db_revision))
+                {
+                    win.ui.smart_album_sheet.live_match_count = count;
+                    win.dirty = true;
+                }
+            }
+            UserEvent::SelectionProbeReady { window, item_key, foreign_xmp, log_profile } => {
+                if let Some(win) = self.windows.get_mut(&window)
+                    && win.selected.and_then(|i| win.items.get(i)).is_some_and(|it| it.key == item_key)
+                {
+                    if win.foreign_xmp != foreign_xmp {
+                        win.foreign_xmp = foreign_xmp;
+                        win.dirty = true;
+                    }
+                    if let Some(lp) = log_profile
+                        && win.log_profile != Some(lp)
+                    {
+                        win.log_profile = Some(lp);
+                        win.dirty = true;
+                    }
+                }
+            }
+            UserEvent::ImportDiscoveryReady { window, source, count } => {
+                if let Some(win) = self.windows.get_mut(&window)
+                    && win.ui.import_sheet.source.as_ref() == Some(&source)
+                {
+                    win.ui.import_sheet.discovered_count = count;
+                    win.ui.import_sheet.status = None;
+                    win.dirty = true;
+                }
+            }
+            UserEvent::RelinkFinished { window, activity_id, folder, relinked, missing_left, error } => {
+                let status = match error {
+                    Some(e) => format!("Relink error: {e}"),
+                    None => format!("Relinked {relinked} files ({missing_left} remaining)"),
+                };
+                self.update_activity(activity_id, None, status.clone(), Some(1.0), true);
+                self.refresh_snapshot(None);
+                if let Some(win) = self.windows.get_mut(&window) {
+                    win.ui.relink_sheet.open = true;
+                    win.ui.relink_sheet.search_folder = Some(folder);
+                    win.ui.relink_sheet.matched_count = relinked;
+                    win.ui.relink_sheet.missing_count = missing_left;
+                    win.ui.relink_sheet.status = Some(status);
+                    win.dirty = true;
+                }
+            }
+            UserEvent::CaptureOneInspected { window, catalog_path, result } => {
+                if let Some(win) = self.windows.get_mut(&window)
+                    && win.ui.capture_one_sheet.catalog_path.as_ref() == Some(&catalog_path)
+                {
+                    match result {
+                        Ok(insp) => {
+                            win.ui.capture_one_sheet.folder_mappings = insp.mappings;
+                            win.ui.capture_one_sheet.status = Some(format!(
+                                "Catalog: {} images, {} collections",
+                                insp.total_images, insp.collection_count
+                            ));
+                        }
+                        Err(e) => {
+                            win.ui.capture_one_sheet.folder_mappings.clear();
+                            win.ui.capture_one_sheet.status = Some(format!("Catalog error: {e}"));
+                        }
+                    }
+                    win.dirty = true;
+                }
+            }
+            UserEvent::CaptureOneImported { window, activity_id, result } => {
+                let status = match &result {
+                    Ok(rep) => format!(
+                        "Matched {} images · {} ratings, {} albums, {} keywords",
+                        rep.matched_images,
+                        rep.ratings_applied,
+                        rep.albums_created + rep.albums_updated,
+                        rep.keyword_links_added
+                    ),
+                    Err(e) => format!("Capture One import error: {e}"),
+                };
+                self.update_activity(activity_id, None, status.clone(), Some(1.0), true);
+                self.refresh_snapshot(None);
+                if let Some(win) = self.windows.get_mut(&window) {
+                    if let Ok(rep) = result {
+                        win.ui.capture_one_sheet.imported_items = rep.matched_images;
+                        win.ui.capture_one_sheet.imported_recipes = rep.ratings_applied;
+                    }
+                    win.ui.capture_one_sheet.status = Some(status);
+                    win.dirty = true;
+                }
+            }
+            UserEvent::TrashFinished { window, activity_id, trashed, duplicates_sheet, error } => {
+                let detail = match error {
+                    Some(e) if trashed == 0 => format!("Trash error: {e}"),
+                    Some(e) => format!("Moved {trashed} item(s) to Trash ({e})"),
+                    None => format!("Moved {trashed} item(s) to Trash"),
+                };
+                self.update_activity(activity_id, None, detail.clone(), Some(1.0), true);
+                self.refresh_session_views();
+                self.refresh_snapshot(None);
+                if duplicates_sheet
+                    && let Some(wid) = window
+                    && let Some(win) = self.windows.get_mut(&wid)
+                {
+                    win.ui.duplicates_sheet.selected_trash_keys.clear();
+                    win.ui.duplicates_sheet.status = Some(detail);
+                    win.dirty = true;
+                }
+            }
+            UserEvent::PutBackFinished { activity_id, restored, error } => {
+                let detail = match error {
+                    Some(e) => format!("Put Back error: {e}"),
+                    None => format!("Restored {restored} file(s) from Trash"),
+                };
+                self.update_activity(activity_id, None, detail, Some(1.0), true);
+                self.refresh_session_views();
+                self.refresh_snapshot(None);
+            }
+            UserEvent::ImmichMappingsDiscovered { window, discovered } => {
+                let found = discovered.len();
+                if let Some(win) = self.windows.get_mut(&window) {
+                    for pair in &discovered {
+                        if !win.ui.immich_settings.path_mappings.contains(pair) {
+                            win.ui.immich_settings.path_mappings.push(pair.clone());
+                        }
+                    }
+                    win.ui.immich_settings.status = Some(format!("Discovered {found} local mount mappings"));
+                    win.dirty = true;
+                }
+                if let Some(sw) = self.settings_window.as_mut() {
+                    for pair in discovered {
+                        if !sw.ui.immich_settings.path_mappings.contains(&pair) {
+                            sw.ui.immich_settings.path_mappings.push(pair);
+                        }
+                    }
+                    sw.ui.immich_settings.status = Some(format!("Discovered {found} local mount mappings"));
+                    sw.dirty = true;
+                }
+            }
+            UserEvent::ImmichPublishFinished { window, activity_id, published, last_err } => {
+                let status = match last_err {
+                    Some(e) if published == 0 => format!("Publish error: {e}"),
+                    _ => format!("Published {published} __edit renders"),
+                };
+                self.update_activity(activity_id, None, status.clone(), Some(1.0), true);
+                if let Some(win) = self.windows.get_mut(&window) {
+                    win.ui.immich_settings.status = Some(status.clone());
+                    win.dirty = true;
+                }
+                if let Some(sw) = self.settings_window.as_mut() {
+                    sw.ui.immich_settings.status = Some(status);
+                    sw.dirty = true;
+                }
+            }
+            UserEvent::LutExportFinished { window, status } => {
+                if let Some(win) = self.windows.get_mut(&window) {
+                    win.ui.export_lut_sheet.status = Some(status);
+                    win.dirty = true;
+                }
+            }
+            UserEvent::DevelopComputeFinished {
+                window,
+                item_key,
+                recipe,
+                external_masks,
+                face_count,
+                clear_foreign_xmp,
+            } => {
+                let lib = Arc::clone(&self.library);
+                let mut should_refresh = false;
+                if let Some(win) = self.windows.get_mut(&window)
+                    && win.selected.and_then(|i| win.items.get(i)).is_some_and(|it| it.key == item_key)
+                {
+                    if clear_foreign_xmp {
+                        win.foreign_xmp = None;
+                        should_refresh = true;
+                    }
+                    if let Some(fc) = face_count {
+                        win.has_faces = fc > 0;
+                        win.detected_face_count = fc;
+                    }
+                    if let Some(ext) = external_masks {
+                        let mut changed = false;
+                        if let Some(m) = ext.subject {
+                            win.external_masks.subject = Some(m);
+                            changed = true;
+                        }
+                        if let Some(m) = ext.people {
+                            win.external_masks.people = Some(m);
+                            changed = true;
+                        }
+                        for (region, m) in ext.faces {
+                            win.external_masks.faces.insert(region, m);
+                            changed = true;
+                        }
+                        for (sel, m) in ext.selections {
+                            if let Some(existing) = win.external_masks.selections.iter_mut().find(|(s, _)| *s == sel) {
+                                existing.1 = m;
+                            } else {
+                                win.external_masks.selections.push((sel, m));
+                            }
+                            changed = true;
+                        }
+                        if changed {
+                            win.viewer.set_external_masks(Some(Arc::new(win.external_masks.clone())));
+                        }
+                    }
+                    if let Some(next) = recipe {
+                        win.commit_recipe(&lib, *next);
+                    }
+                    win.dirty = true;
+                }
+                if should_refresh {
+                    self.refresh_snapshot(None);
+                }
+            }
+            UserEvent::LookReferenceReady { window, name, profile } => {
+                if let Some(win) = self.windows.get_mut(&window) {
+                    win.active_look_profile = Some((name, profile));
+                    win.dirty = true;
+                }
+            }
+            UserEvent::PortraitFacesReady { window, item_key, face_count, faces } => {
+                if let Some(win) = self.windows.get_mut(&window)
+                    && win.selected.and_then(|i| win.items.get(i)).is_some_and(|it| it.key == item_key)
+                {
+                    win.has_faces = face_count > 0;
+                    win.detected_face_count = face_count;
+                    for (region, m) in faces {
+                        win.external_masks.faces.insert(region, m);
+                    }
+                    if !win.external_masks.faces.is_empty() {
+                        win.viewer.set_external_masks(Some(Arc::new(win.external_masks.clone())));
+                    }
+                    win.dirty = true;
+                }
+            }
+            UserEvent::ProjectOpened { path, result } => {
+                if let Err(e) = result {
+                    logging::error("project", format!("open_project {} failed: {e}", path.display()));
+                    let (aid, _) = self.begin_activity("Open Project", format!("{}: {e}", path.display()), false);
+                    self.update_activity(aid, None, format!("{}: {e}", path.display()), Some(1.0), true);
+                } else {
+                    for win in self.windows.values_mut() {
+                        let tab = win.tab_mut();
+                        tab.scope = SidebarScope::AllMedia;
+                        tab.multi_scopes.clear();
+                        tab.viewing = false;
+                        win.last_scope_anchor = SidebarScope::AllMedia;
+                    }
+                    self.refresh_session_views();
+                    self.refresh_snapshot(None);
+                    self.prefs.recent_projects = self.recent_projects.clone();
+                    self.save_prefs_from_focused(true);
+                    let all_roots = self.library.roots().unwrap_or_default();
+                    let mounted_root_keys: Vec<i64> = all_roots
+                        .iter()
+                        .filter(|r| {
+                            let rp = PathBuf::from(&r.path);
+                            let in_proj = self.active_project.as_ref().is_none_or(|p| {
+                                p.roots.iter().any(|pr| pr == &rp)
+                            });
+                            in_proj && rp.is_dir()
+                        })
+                        .map(|r| r.key)
+                        .collect();
+                    if let Some(proj) = self.active_project.as_ref() {
+                        logging::info(
+                            "project",
+                            format!(
+                                "opened project={} roots={} mounted_scan_roots={} member_keys={}",
+                                path.display(),
+                                proj.roots.len(),
+                                mounted_root_keys.len(),
+                                proj.member_file_keys.len(),
+                            ),
+                        );
+                    }
+                    if !mounted_root_keys.is_empty() {
+                        self.spawn_project_roots_scan(mounted_root_keys);
+                    }
+                    self.mark_all_dirty();
+                }
+            }
+            UserEvent::CatalogFilesRemoved { window, activity_id, keys, error } => {
+                let count = keys.len();
+                let status = match &error {
+                    None => format!("Removed {count} files from the library (files on disk untouched)"),
+                    Some(e) => format!("Remove error: {e}"),
+                };
+                self.update_activity(activity_id, None, status.clone(), Some(1.0), true);
+                self.refresh_snapshot(None);
+                if let Some(win) = self.windows.get_mut(&window) {
+                    if error.is_none() {
+                        let removed: HashSet<i64> = keys.into_iter().collect();
+                        for g in &mut win.ui.duplicates_sheet.groups {
+                            g.members.retain(|m| !removed.contains(&m.key));
+                        }
+                        win.ui.duplicates_sheet.groups.retain(|g| g.members.len() > 1);
+                        win.ui.duplicates_sheet.selected_trash_keys.retain(|k| !removed.contains(k));
+                    }
+                    win.ui.duplicates_sheet.status = Some(status);
+                    win.dirty = true;
+                }
+            }
+            UserEvent::TeamActionFinished => {
+                self.refresh_session_views();
+                self.refresh_snapshot(None);
+                self.mark_all_dirty();
             }
             UserEvent::RootScanFinished { root_key, stats, select_path } => {
                 self.scanning_roots.remove(&root_key);
-                self.refresh_snapshot(stats);
-                if let Some(path) = select_path
-                    && let Some(win) = self.focused.and_then(|f| self.windows.get_mut(&f))
-                    && let Some(idx) = win.items.iter().position(|it| it.path == path)
-                {
-                    win.set_selected(&self.snapshot, Some(idx), true);
-                }
+                self.viewport_thumbs.clear_failed();
+                self.refresh_snapshot_selecting(stats, select_path);
+                self.sync_viewport_thumbnails(true);
                 if !self.queued.is_empty() {
                     let jobs = std::mem::take(&mut self.queued);
                     self.spawn_session_job(jobs);
@@ -10653,6 +13119,13 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Queued culling writes must land before the process goes away, whichever path quits.
+        if !self.db_writer.flush(Duration::from_secs(5)) {
+            logging::info("app", "db writer did not drain within 5 s at exit");
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if !self.pending_drops.is_empty() {
             let drops = std::mem::take(&mut self.pending_drops);
@@ -10690,21 +13163,24 @@ impl ApplicationHandler<UserEvent> for App {
             self.refresh_power_state();
         }
 
-        // Live Team editing presence when focused window's active selection changes.
+        // Live Team editing presence when focused window's active selection changes (off main thread).
         if self.snapshot.team_status.connected {
             let active_item_key = self
                 .focused
                 .and_then(|fid| self.windows.get(&fid))
                 .and_then(|w| w.selected.and_then(|i| w.items.get(i)).map(|it| it.key));
             if active_item_key != self.last_team_presence_key {
+                self.last_team_presence_key = active_item_key;
                 let presence_items = active_item_key
                     .and_then(|k| self.build_team_presence_item(k))
                     .into_iter()
                     .collect::<Vec<_>>();
-                if let Ok(mut s) = self.session.try_lock() {
-                    let _ = s.team_mut().set_editing(presence_items);
-                    self.last_team_presence_key = active_item_key;
-                }
+                let session = Arc::clone(&self.session);
+                let _ = std::thread::Builder::new().name("mirume-team-presence".into()).spawn(move || {
+                    if let Ok(mut s) = session.try_lock() {
+                        let _ = s.team_mut().set_editing(presence_items);
+                    }
+                });
             }
         } else if self.last_team_presence_key.is_some() {
             self.last_team_presence_key = None;
@@ -10721,48 +13197,47 @@ impl ApplicationHandler<UserEvent> for App {
             let proxy = self.proxy.clone();
             let flag = Arc::clone(&self.team_sync_in_flight);
             let spawned = std::thread::Builder::new().name("mirume-team-tick".into()).spawn(move || {
-                if let Ok(mut s) = session.try_lock() {
-                    let _ = s.team_mut().sync();
-                }
-                let _ = proxy.send_event(UserEvent::TeamSyncFinished);
+                let applied = if let Ok(mut s) = session.try_lock() {
+                    s.team_mut().sync().last_applied
+                } else {
+                    0
+                };
+                let _ = proxy.send_event(UserEvent::TeamSyncFinished { applied });
             });
             if spawned.is_err() {
                 flag.store(false, Ordering::Release);
             }
         }
 
-        // `.mirume` project lock heartbeat (Swift `ProjectLock` refreshes every 60 s).
-        if now.duration_since(self.last_project_lock_refresh) >= Duration::from_secs(60) {
+        // `.mirume` project lock heartbeat (Swift `ProjectLock` refreshes every 60 s, off main thread).
+        if self.active_project.is_some()
+            && now.duration_since(self.last_project_lock_refresh) >= Duration::from_secs(60)
+        {
             self.last_project_lock_refresh = now;
-            if let Ok(mut s) = self.session.try_lock() {
-                let _ = s.refresh_project_lock();
-            }
+            let session = Arc::clone(&self.session);
+            let _ = std::thread::Builder::new().name("mirume-project-lock".into()).spawn(move || {
+                if let Ok(mut s) = session.try_lock() {
+                    let _ = s.refresh_project_lock();
+                }
+            });
         }
 
-        // Non-blocking 15-minute Immich mirror sync, checked once a minute.
+        // Non-blocking 15-minute Immich mirror sync, checked once a minute without locking
+        // `Session` or touching macOS Keychain on the main thread.
         if now.duration_since(self.last_immich_due_check) >= Duration::from_secs(60)
             && !self.busy.load(Ordering::Acquire)
+            && !self.immich_sync_in_flight.load(Ordering::Acquire)
         {
             self.last_immich_due_check = now;
-            let due = self.session.try_lock().is_ok_and(|s| s.is_immich_sync_due());
-            if due && !self.immich_sync_in_flight.swap(true, Ordering::AcqRel) {
-                let session = Arc::clone(&self.session);
-                let proxy = self.proxy.clone();
-                let flag = Arc::clone(&self.immich_sync_in_flight);
-                let spawned = std::thread::Builder::new().name("mirume-immich-auto-sync".into()).spawn(move || {
-                    let status = match session.lock() {
-                        Ok(mut s) => match s.immich_sync_now("default") {
-                            Ok(rep) => format!("Synced {} assets, {} albums", rep.assets_seen, rep.albums),
-                            Err(e) => format!("Immich sync failed: {e}"),
-                        },
-                        Err(_) => "Immich sync skipped".to_owned(),
-                    };
-                    flag.store(false, Ordering::Release);
-                    let _ = proxy.send_event(UserEvent::ImmichStatus { window: None, connected: None, status, refresh: true });
-                });
-                if spawned.is_err() {
-                    self.immich_sync_in_flight.store(false, Ordering::Release);
-                }
+            let now_secs = mirume_db::now();
+            let due = primary_immich_account(&self.library).is_some_and(|acc| {
+                !acc.server_url.trim().is_empty()
+                    && acc
+                        .last_sync_at
+                        .is_none_or(|last| (now_secs - last) >= mirume_immich::DEFAULT_SYNC_INTERVAL_SECS as f64)
+            });
+            if due {
+                self.spawn_immich_sync(None, "auto");
             }
         }
 
@@ -10772,6 +13247,9 @@ impl ApplicationHandler<UserEvent> for App {
         if self.snapshot.team_status.connected {
             let next_team = self.last_team_sync + Duration::from_secs(10);
             wake = Some(wake.map_or(next_team, |w| w.min(next_team)));
+        }
+        if let Some(due) = self.run_due_own_write_reload(now) {
+            wake = Some(wake.map_or(due, |w| w.min(due)));
         }
         for win in self.windows.values_mut() {
             if win.video_player.is_some() {
@@ -10805,6 +13283,13 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 win.fps_window = (now, presents);
             }
+            if let Some(due) = win.filter_sync_due {
+                if now >= due {
+                    win.sync_items(&self.snapshot);
+                } else {
+                    wake = Some(wake.map_or(due, |w| w.min(due)));
+                }
+            }
             if win.next_repaint.is_some_and(|t| now >= t) {
                 win.dirty = true;
             }
@@ -10826,6 +13311,24 @@ impl ApplicationHandler<UserEvent> for App {
                 wake = Some(wake.map_or(t, |w| w.min(t)));
             }
         }
+        if let Some(sw) = self.settings_window.as_mut() {
+            if sw.next_repaint.is_some_and(|t| now >= t) {
+                sw.dirty = true;
+            }
+            if sw.dirty {
+                if sw.renderer.presented_ticket() >= sw.last_ticket {
+                    sw.window.request_redraw();
+                } else {
+                    sw.want_present.store(true, Ordering::Release);
+                    if sw.renderer.presented_ticket() >= sw.last_ticket {
+                        sw.want_present.store(false, Ordering::Release);
+                        sw.window.request_redraw();
+                    }
+                }
+            } else if let Some(t) = sw.next_repaint {
+                wake = Some(wake.map_or(t, |w| w.min(t)));
+            }
+        }
         self.save_prefs_from_focused(false);
         event_loop.set_control_flow(match wake {
             Some(t) => ControlFlow::WaitUntil(t),
@@ -10834,21 +13337,52 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-/// Forwards post-commit DB batches to the event loop, coalescing bursts so a
-/// 300k-file scan streams items into the grid smoothly without flooding the UI.
-fn spawn_db_watcher(library: &Library, proxy: EventLoopProxy<UserEvent>) {
-    let rx = library.subscribe();
+/// Forwards post-commit DB batches to the event loop, coalescing bursts with
+/// backpressure (`pending`) so slow refreshes never pile up in the main event
+/// queue, and suppressing mid-sync `immich_*` churn while `immich_sync_in_flight`
+/// is active or chunked root deletions are running (`removing_roots_count > 0`).
+fn spawn_db_watcher(
+    library: &Library,
+    proxy: EventLoopProxy<UserEvent>,
+    pending: Arc<AtomicBool>,
+    immich_sync_in_flight: Arc<AtomicBool>,
+    removing_roots_count: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let rx = library.subscribe_tables();
     let _ = std::thread::Builder::new().name("mirume-db-watch".into()).spawn(move || {
-        while rx.recv().is_ok() {
-            let deadline = Instant::now() + Duration::from_millis(120);
+        while let Ok(first) = rx.recv() {
+            let mut non_immich_touched = first.tables.iter().any(|t| !t.starts_with("immich_"));
+            let mut only_own = first.tables.iter().all(|t| OWN_WRITE_TABLES.contains(&t.as_str()));
+            let deadline = Instant::now() + Duration::from_millis(180);
             while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
                 match rx.recv_timeout(rem) {
-                    Ok(_) => continue,
+                    Ok(batch) => {
+                        if !non_immich_touched && batch.tables.iter().any(|t| !t.starts_with("immich_")) {
+                            non_immich_touched = true;
+                        }
+                        only_own &= batch.tables.iter().all(|t| OWN_WRITE_TABLES.contains(&t.as_str()));
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }
-            if proxy.send_event(UserEvent::DbChanged).is_err() {
+            if removing_roots_count.load(Ordering::Acquire) > 0 {
+                continue;
+            }
+            if !non_immich_touched && immich_sync_in_flight.load(Ordering::Acquire) {
+                continue;
+            }
+            // Our own culling and edit writes are patched into memory already; the app reloads
+            // once after the burst (`OWN_WRITE_RELOAD_DELAY`) instead of after every write.
+            let own_recent =
+                unix_millis().saturating_sub(OWN_WRITE_AT.load(Ordering::Acquire)) < OWN_WRITE_WINDOW_MS;
+            if only_own && own_recent {
+                if proxy.send_event(UserEvent::OwnWritesCommitted).is_err() {
+                    return;
+                }
+                continue;
+            }
+            if !pending.swap(true, Ordering::AcqRel) && proxy.send_event(UserEvent::DbChanged).is_err() {
                 return;
             }
         }
@@ -10857,13 +13391,32 @@ fn spawn_db_watcher(library: &Library, proxy: EventLoopProxy<UserEvent>) {
 
 fn main() {
     let started = Instant::now();
+    let log_path = logging::init();
     let args = Args::parse();
+    logging::info(
+        "app",
+        format!(
+            "startup release_bundle={} memory={} open_args={} log={}",
+            storage::is_release_channel_bundle(),
+            args.memory,
+            args.open.len(),
+            log_path.display()
+        ),
+    );
     trace(started, "main");
     let gpu_init = std::thread::Builder::new().name("mirume-gpu-init".into()).spawn(GpuContext::new_headless).ok();
+    #[cfg(target_os = "macos")]
+    let fonts_init = std::thread::Builder::new()
+        .name("mirume-fonts-init".into())
+        .spawn(|| {
+            let f = mac::system_fonts();
+            (f.proportional, f.monospace)
+        })
+        .ok();
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("mirume: {e}");
+            logging::error("app", format!("event loop build failed: {e}"));
             std::process::exit(1);
         }
     };
@@ -10872,7 +13425,25 @@ fn main() {
     let gate = Arc::new(WriteGate::new());
     let fs: Arc<dyn SourceFs> = Arc::new(LocalFs);
     let (library, thumbs, thumbs_path) = storage::open_storage(args.library.as_deref(), args.memory, &gate);
-    spawn_db_watcher(&library, proxy.clone());
+    logging::info(
+        "app",
+        format!(
+            "storage ready library={} thumbs={}",
+            library.path().map_or_else(|| "<in-memory>".to_owned(), |p| p.display().to_string()),
+            thumbs_path.as_ref().map_or_else(|| "<in-memory>".to_owned(), |p| p.display().to_string())
+        ),
+    );
+    let immich_sync_in_flight = Arc::new(AtomicBool::new(false));
+    let db_changed_pending = Arc::new(AtomicBool::new(false));
+    let removing_roots = Arc::new(Mutex::new(HashSet::<i64>::new()));
+    let removing_roots_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    spawn_db_watcher(
+        &library,
+        proxy.clone(),
+        Arc::clone(&db_changed_pending),
+        Arc::clone(&immich_sync_in_flight),
+        Arc::clone(&removing_roots_count),
+    );
     let prefs_path = if args.memory { None } else { UiPrefs::path_for_library(library.path()) };
     let prefs = UiPrefs::load(prefs_path.as_deref());
     let recent_projects = prefs.recent_projects.clone();
@@ -10889,7 +13460,160 @@ fn main() {
     let camera_cards_ui = build_camera_cards_ui(&session_inner);
     let bundled_luts = session_inner.film_lut_registry().cloned();
     let session_cancel = session_inner.cancel_handle();
+    let scheduler = session_inner.scheduler_arc();
+    let immich_secrets = Arc::clone(session_inner.immich_secret_store());
     let session = Arc::new(Mutex::new(session_inner));
+
+    // Fast <1 ms root lookup: protect every known source root via WriteGate
+    // immediately without blocking window creation on a full 100k+ item snapshot.
+    let initial_roots = library.roots().unwrap_or_default();
+    for root in &initial_roots {
+        let _ = gate.protect(Path::new(&root.path));
+    }
+    let has_persisted_data = !initial_roots.is_empty() || primary_immich_account(&library).is_some();
+    let loading_initial_snapshot = has_persisted_data && !args.test_image;
+    let snapshot = LibrarySnapshot::default();
+    let immich_remote_assets: Arc<RwLock<HashMap<i64, String>>> = Arc::new(RwLock::new(HashMap::new()));
+    let immich_client_cache: ImmichClientCache = Arc::new(Mutex::new(None));
+    let preview_discovery_cache = Arc::new(PreviewDiscoveryCache::new());
+
+    let hook_lib = Arc::clone(&library);
+    let hook_fs = Arc::clone(&fs);
+    let hook_secrets = Arc::clone(&immich_secrets);
+    let hook_remote = Arc::clone(&immich_remote_assets);
+    let hook_client_cache = Arc::clone(&immich_client_cache);
+    let hook_preview_cache = Arc::clone(&preview_discovery_cache);
+    let hook_hits = Arc::new(AtomicU64::new(0));
+    let hook_errs = Arc::new(AtomicU64::new(0));
+    let thumb_err_count = Arc::new(AtomicU64::new(0));
+
+    let vp_hooks = ViewportThumbHooks {
+        preview_override: Some(Arc::new(move |job: &ThumbJob| -> Option<Vec<u8>> {
+            let (account_id, asset_id) = if job.key < 0 {
+                let aid = hook_remote.read().unwrap_or_else(|e| e.into_inner()).get(&job.key).cloned()?;
+                let acc = hook_lib.immich_asset(&aid).ok().flatten().map(|a| a.account_id)?;
+                (acc, aid)
+            } else {
+                let rec = hook_lib.immich_asset_for_file_key(job.key).ok().flatten()?;
+                (rec.account_id, rec.asset_id)
+            };
+
+            let client: Option<Arc<ImmichClient>> = {
+                let mut guard = hook_client_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let acc_url = hook_lib
+                    .immich_accounts()
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|a| a.id == account_id))
+                    .map(|a| a.server_url);
+                match (guard.as_ref(), acc_url.as_deref()) {
+                    (Some((cid, curl, c)), Some(url)) if cid == &account_id && curl == url => Some(Arc::clone(c)),
+                    (_, Some(url)) if !url.trim().is_empty() => {
+                        match lookup_immich_api_key(&*hook_secrets, &hook_lib, &account_id, url).ok().flatten() {
+                            Some(key) => {
+                                let thumb_cfg = ImmichClientConfig {
+                                    connect_timeout: Duration::from_secs(5),
+                                    request_timeout: Duration::from_secs(12),
+                                };
+                                match ImmichClient::with_config(url, key, thumb_cfg) {
+                                    Ok(c) => {
+                                        let arc = Arc::new(c);
+                                        *guard = Some((account_id.clone(), url.to_owned(), Arc::clone(&arc)));
+                                        Some(arc)
+                                    }
+                                    Err(e) => {
+                                        let n = hook_errs.fetch_add(1, Ordering::Relaxed) + 1;
+                                        if n <= 10 || n.is_multiple_of(50) {
+                                            logging::warn("immich-thumb", format!("client build failed ({n}): {e}"));
+                                        }
+                                        None
+                                    }
+                                }
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+
+            let resolver = ImmichPreviewResolver::with_shared_cache(
+                &hook_lib,
+                &*hook_fs,
+                Arc::clone(&hook_preview_cache),
+            );
+            match resolver.resolve_preview(&asset_id, client.as_deref(), None, None) {
+                Ok(preview) => {
+                    let n = hook_hits.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 5 || n.is_multiple_of(200) {
+                        let origin = match &preview.origin {
+                            PreviewOrigin::ThumbCache => "cache",
+                            PreviewOrigin::MountedNas(_) => "nas",
+                            PreviewOrigin::ServerHttp => "http",
+                        };
+                        let short_id: String = asset_id.chars().take(8).collect();
+                        logging::info(
+                            "immich-thumb",
+                            format!(
+                                "resolved preview #{n} key={} asset={short_id} origin={origin} mime={} bytes={}",
+                                job.key,
+                                preview.content_type,
+                                preview.bytes.len()
+                            ),
+                        );
+                    }
+                    Some(preview.bytes)
+                }
+                Err(e) => {
+                    let n = hook_errs.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 15 || n.is_multiple_of(50) {
+                        let short_id: String = asset_id.chars().take(8).collect();
+                        logging::warn(
+                            "immich-thumb",
+                            format!(
+                                "preview resolve failed (#{n}) key={} asset={short_id}: {e}",
+                                job.key,
+                            ),
+                        );
+                    }
+                    None
+                }
+            }
+        })),
+        on_error: Some(Arc::new(move |msg: &str| {
+            let n = thumb_err_count.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 20 || n.is_multiple_of(50) {
+                logging::warn("thumb", format!("#{n} {msg}"));
+            }
+        })),
+    };
+
+    let vp_proxy = proxy.clone();
+    let vp_generated_total = Arc::new(AtomicU64::new(0));
+    let viewport_thumbs = ViewportThumbService::spawn_with_hooks(
+        Arc::clone(&fs),
+        scheduler,
+        Arc::clone(&thumbs),
+        ThumbOptions::default(),
+        vp_hooks,
+        move |upd| {
+            let batch = upd.generated.len() as u64;
+            let total = if batch > 0 {
+                vp_generated_total.fetch_add(batch, Ordering::Relaxed) + batch
+            } else {
+                vp_generated_total.load(Ordering::Relaxed)
+            };
+            if (batch > 0 && upd.progress.is_none()) || (batch > 0 && (total / 50) != (total - batch) / 50) {
+                logging::info(
+                    "thumb",
+                    format!(
+                        "viewport batch +{batch} (session_total={total}, progress={:?})",
+                        upd.progress
+                    ),
+                );
+            }
+            let _ = vp_proxy.send_event(UserEvent::ViewportThumbnails(upd));
+        },
+    );
 
     // Persistent user `.cube` LUTs live next to `library.sqlite` (skipped in `--memory` mode).
     let user_luts_base_dir = if args.memory { None } else { library.path().and_then(Path::parent).map(PathBuf::from) };
@@ -10903,10 +13627,24 @@ fn main() {
             .unwrap_or_else(|| AiMaskCache::open_in_memory().expect("in-memory AiMaskCache")),
     );
     let live_thumb_worker = LiveThumbPreviewWorker::spawn(Arc::clone(&thumbs), proxy.clone());
-
-    let snapshot = read_snapshot_with_project(&library, &thumbs, None, None);
-    for root in &snapshot.roots {
-        let _ = gate.protect(root);
+    let edited_thumb_pool = EditedThumbPool::spawn(Arc::clone(&thumbs), proxy.clone());
+    let snapshot_worker = SnapshotWorker::spawn(Arc::clone(&library), Arc::clone(&thumbs), proxy.clone());
+    let db_writer = DbWriter::spawn(Arc::clone(&library));
+    if loading_initial_snapshot {
+        // Start loading the full library snapshot on the background worker
+        // immediately so SQLite queries overlap with window + GPU creation.
+        let want_immich_remote = matches!(
+            prefs.sidebar_scope(),
+            SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) | SidebarScope::ImmichBin
+        );
+        snapshot_worker.submit(SnapshotRequest {
+            generation: 1,
+            last_scan: None,
+            active_project: None,
+            load_immich_remote: want_immich_remote,
+            excluded_roots: HashSet::new(),
+            select_path: None,
+        });
     }
 
     let updater_proxy = proxy.clone();
@@ -10919,10 +13657,12 @@ fn main() {
     let settings = prefs.to_settings(updater.state().auto_checks);
     let language = settings.language.unwrap_or_else(Language::from_system);
     #[cfg(target_os = "macos")]
-    let fonts = {
-        let f = mac::system_fonts();
-        (f.proportional, f.monospace)
-    };
+    let fonts = fonts_init
+        .and_then(|h| h.join().ok())
+        .unwrap_or_else(|| {
+            let f = mac::system_fonts();
+            (f.proportional, f.monospace)
+        });
     #[cfg(not(target_os = "macos"))]
     let fonts = (None, None);
     trace(started, "fonts read");
@@ -10940,6 +13680,7 @@ fn main() {
         proxy,
         gpu: None,
         windows: HashMap::new(),
+        settings_window: None,
         order: Vec::new(),
         focused: None,
         fs,
@@ -10947,10 +13688,21 @@ fn main() {
         library,
         thumbs,
         thumbs_path,
+        viewport_thumbs,
+        last_viewport_demand_sig: Vec::new(),
+        viewport_thumb_progress: None,
         prefs_path,
         prefs,
         prefs_last_saved: now,
         snapshot,
+        snapshot_gen: 1,
+        applied_snapshot_gen: if loading_initial_snapshot { 0 } else { 1 },
+        loading_initial_snapshot,
+        snapshot_worker,
+        db_writer,
+        own_write_reload_due: None,
+        removing_roots,
+        removing_roots_count,
         copied_recipe: None,
         progress: None,
         session,
@@ -10982,7 +13734,7 @@ fn main() {
         recent_projects,
         project_name: None,
         project_path: None,
-        active_project_roots: None,
+        active_project: None,
         team_claim: None,
         team_shared_roots: Vec::new(),
         team_people: Vec::new(),
@@ -10999,19 +13751,57 @@ fn main() {
         last_team_presence_key: None,
         last_project_lock_refresh: now,
         last_immich_due_check: now,
-        immich_sync_in_flight: Arc::new(AtomicBool::new(false)),
+        immich_sync_in_flight,
+        db_changed_pending,
+        immich_secrets,
+        immich_remote_assets,
+        immich_client_cache,
         volume_watcher: VolumeWatcher::start(),
         last_volume_poll: now,
         custom_luts,
         lut_resolver,
         ai_cache,
         live_thumb_worker,
+        edited_thumb_pool,
         seeded_edited_thumbs: HashSet::new(),
         triage_undo: VecDeque::new(),
         triage_redo: VecDeque::new(),
         args,
     };
     if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("mirume: {e}");
+        logging::error("app", format!("event loop exited with error: {e}"));
     }
+    logging::info("app", "shutdown complete");
+}
+
+/// Looks up the Immich API key for `account_id`, falling back to any sibling
+/// configured account targeting the same normalized server URL (for example,
+/// when a user saved a key under `"default"` alongside an upgraded Swift
+/// account whose `id` is the server URL).
+fn lookup_immich_api_key(
+    secrets: &dyn SecretStore,
+    library: &Library,
+    account_id: &str,
+    server_url: &str,
+) -> Result<Option<String>, mirume_immich::ImmichError> {
+    if let Some(key) = secrets.get_api_key(account_id)? {
+        return Ok(Some(key));
+    }
+    let norm = server_url.trim().trim_end_matches('/');
+    if norm.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(accounts) = library.immich_accounts() {
+        for acc in accounts {
+            if acc.id == account_id {
+                continue;
+            }
+            if acc.server_url.trim().trim_end_matches('/').eq_ignore_ascii_case(norm)
+                && let Some(key) = secrets.get_api_key(&acc.id)?
+            {
+                return Ok(Some(key));
+            }
+        }
+    }
+    Ok(None)
 }

@@ -176,9 +176,9 @@ impl Session {
         self.recent_projects.truncate(12);
     }
 
-    /// Opens an **existing** `.mirume` project document via `WriteGate` (always `DELETE` journal mode).
-    /// Fails without creating any file on disk if `path` was moved or deleted, and syncs any
-    /// mounted `project_root`s into the session library.
+    /// Opens an **existing** `.mirume` or legacy `.imagelancer` project document via `WriteGate`
+    /// (always `DELETE` journal mode). Fails without creating any file on disk if `path` was moved
+    /// or deleted, and registers any mounted `project_root`s into the session library.
     pub fn open_project(&mut self, path: &Path) -> Result<ProjectInfo, CommandError> {
         if !path.is_file() {
             return Err(CommandError::Failed(format!(
@@ -196,13 +196,15 @@ impl Session {
         let info = ProjectInfo::from_doc(&doc);
         let proj_roots = doc.roots().unwrap_or_default();
         self.record_recent_project(info.path.clone());
-        self.project = Some(doc);
+        // Register mounted roots in `self.library` before attaching `self.project` so
+        // `add_folder` does not write duplicate normalized rows back into `project_root`.
         for pr in proj_roots {
-            let root_path = PathBuf::from(&pr.path);
+            let root_path = normalize_project_root_path(&pr.path);
             if root_path.is_dir() {
                 let _ = self.add_folder(&root_path);
             }
         }
+        self.project = Some(doc);
         self.reload_items();
         Ok(info)
     }
@@ -245,7 +247,7 @@ impl Session {
         Ok(info)
     }
 
-    /// Returns the active `.mirume` project's root folder paths, or `None` when no project is open.
+    /// Returns the active `.mirume` / `.imagelancer` project's root folder paths, or `None` when no project is open.
     pub fn active_project_roots(&self) -> Option<Vec<PathBuf>> {
         let doc = self.project.as_ref()?;
         let records = doc.roots().unwrap_or_default();
@@ -253,11 +255,26 @@ impl Session {
             records
                 .into_iter()
                 .map(|r| {
-                    let p = PathBuf::from(&r.path);
+                    let p = normalize_project_root_path(&r.path);
                     p.canonicalize().unwrap_or(p)
                 })
                 .collect(),
         )
+    }
+
+    /// Returns the active project's stored `project_root.id` UUIDs, or `None` when no project is open.
+    pub fn active_project_root_ids(&self) -> Option<HashSet<String>> {
+        let doc = self.project.as_ref()?;
+        let records = doc.roots().unwrap_or_default();
+        Some(records.into_iter().map(|r| r.id).collect())
+    }
+
+    /// Resolves the active project's materialized `membership` (`file_id` UUIDs) against the local
+    /// library into `file.key`s, or `None` when no project is open.
+    pub fn active_project_member_file_keys(&self) -> Option<HashSet<i64>> {
+        let doc = self.project.as_ref()?;
+        let ids = doc.membership().unwrap_or_default();
+        Some(self.library.file_keys_for_ids(&ids).unwrap_or_default())
     }
 
     /// Adds `path` to the active `.mirume` project's `project_root` table (and registers it in the
@@ -1017,9 +1034,7 @@ impl Session {
         if !outcome.forgotten.is_empty() {
             // Clear `file_bin` entries before marking missing so trashed files do not
             // remain stuck in both Bin and Missing Files simultaneously.
-            for &fk in &outcome.forgotten {
-                let _ = self.library.set_binned(fk, false);
-            }
+            let _ = self.library.set_binned_batch(&outcome.forgotten, false);
             self.library.mark_missing(&outcome.forgotten).map_err(db_error)?;
         }
         if !outcome.moves.is_empty() {
@@ -1097,35 +1112,7 @@ impl Session {
         file_key: Option<i64>,
         media_path: &Path,
     ) -> Result<Option<ForeignXmpInfo>, CommandError> {
-        let sidecar = sidecar_path_for(media_path);
-        let bytes = match self.fs.open(&sidecar) {
-            Ok(mut f) => {
-                let mut buf = Vec::new();
-                f.read_to_end(&mut buf)
-                    .map_err(|e| CommandError::Failed(format!("read {}: {e}", sidecar.display())))?;
-                buf
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(CommandError::Failed(format!("open {}: {e}", sidecar.display()))),
-        };
-        let Some(hash) = compute_foreign_crs_digest(&bytes) else {
-            return Ok(None);
-        };
-        if let Some(fk) = file_key
-            && let Ok(Some(dismissed)) = self.library.dismissed_foreign_xmp_hash(fk)
-            && dismissed == hash
-        {
-            return Ok(None);
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let source_app = if text.contains("Lightroom") {
-            "Adobe Lightroom".to_owned()
-        } else if text.contains("Camera Raw") || text.contains("crs:") {
-            "Adobe Camera Raw / Lightroom".to_owned()
-        } else {
-            "External Editor".to_owned()
-        };
-        Ok(Some(ForeignXmpInfo { sidecar_path: sidecar, crs_hash: hash, source_app }))
+        detect_foreign_xmp_with(&*self.fs, &self.library, file_key, media_path)
     }
 
     /// Persists `(file_key, crs_hash)` in SQLite (`dismissed_foreign_xmp`) without
@@ -1340,17 +1327,7 @@ impl Session {
         clip_path: &Path,
         poster_flatness: Option<LumaFlatness>,
     ) -> LogDetectionOutcome {
-        let detector = LogDetector;
-        let mut outcome = detector.detect_clip(&*self.fs, clip_path);
-        if outcome == LogDetectionOutcome::Unknown
-            && let Some(sony) = mirume_media::log_detect::SonyClipMetadata::gamma_beside_clip(&*self.fs, clip_path)
-        {
-            outcome = detector.evaluate(&mirume_media::log_detect::ClipColorEvidence::default(), Some(sony));
-        }
-        match poster_flatness {
-            Some(flat) => detector.refine(outcome, flat),
-            None => outcome,
-        }
+        detect_log_profile_with(&*self.fs, clip_path, poster_flatness)
     }
 }
 
@@ -1365,6 +1342,13 @@ fn ensure_mirume_ext(path: &Path) -> PathBuf {
     } else {
         path.with_extension("mirume")
     }
+}
+
+fn normalize_project_root_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let cleaned = if stripped.len() > 1 { stripped.trim_end_matches('/') } else { stripped };
+    PathBuf::from(cleaned)
 }
 
 /// Evaluates a stored smart album predicate directly against `library`.
@@ -1388,6 +1372,63 @@ fn group_stem_key(rel_path: &str, filename: &str) -> String {
 /// Used identically by both `detect_foreign_xmp` and `resolve_foreign_xmp` so
 /// structured Lightroom masks never cause a re-prompt loop, while remaining invariant
 /// to non-`crs:` updates (`xmp:Rating`, `xmp:Label`, `dc:subject`).
+/// Lock-free foreign Lightroom/ACR `.xmp` sidecar detection suitable for background threads.
+pub fn detect_foreign_xmp_with(
+    fs: &dyn mirume_fsio::SourceFs,
+    library: &Library,
+    file_key: Option<i64>,
+    media_path: &Path,
+) -> Result<Option<ForeignXmpInfo>, CommandError> {
+    let sidecar = sidecar_path_for(media_path);
+    let bytes = match fs.open(&sidecar) {
+        Ok(mut f) => {
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)
+                .map_err(|e| CommandError::Failed(format!("read {}: {e}", sidecar.display())))?;
+            buf
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CommandError::Failed(format!("open {}: {e}", sidecar.display()))),
+    };
+    let Some(hash) = compute_foreign_crs_digest(&bytes) else {
+        return Ok(None);
+    };
+    if let Some(fk) = file_key
+        && let Ok(Some(dismissed)) = library.dismissed_foreign_xmp_hash(fk)
+        && dismissed == hash
+    {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let source_app = if text.contains("Lightroom") {
+        "Adobe Lightroom".to_owned()
+    } else if text.contains("Camera Raw") || text.contains("crs:") {
+        "Adobe Camera Raw / Lightroom".to_owned()
+    } else {
+        "External Editor".to_owned()
+    };
+    Ok(Some(ForeignXmpInfo { sidecar_path: sidecar, crs_hash: hash, source_app }))
+}
+
+/// Lock-free 3-tier video LOG profile detection suitable for background threads.
+pub fn detect_log_profile_with(
+    fs: &dyn mirume_fsio::SourceFs,
+    clip_path: &Path,
+    poster_flatness: Option<LumaFlatness>,
+) -> LogDetectionOutcome {
+    let detector = LogDetector;
+    let mut outcome = detector.detect_clip(fs, clip_path);
+    if outcome == LogDetectionOutcome::Unknown
+        && let Some(sony) = mirume_media::log_detect::SonyClipMetadata::gamma_beside_clip(fs, clip_path)
+    {
+        outcome = detector.evaluate(&mirume_media::log_detect::ClipColorEvidence::default(), Some(sony));
+    }
+    match poster_flatness {
+        Some(flat) => detector.refine(outcome, flat),
+        None => outcome,
+    }
+}
+
 fn compute_foreign_crs_digest(xmp_bytes: &[u8]) -> Option<String> {
     if !matches!(develop_state(xmp_bytes), Ok(DevelopState::Foreign)) {
         return None;

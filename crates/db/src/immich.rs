@@ -682,6 +682,94 @@ impl Library {
         .unwrap_or_default()
     }
 
+    /// Stored member count per album for `account_id`, used by `ImmichMirror` to skip unchanged albums.
+    pub fn immich_album_member_counts(&self, account_id: &str) -> Result<std::collections::HashMap<String, i64>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT a.id, COUNT(aa.asset_id)
+                 FROM immich_album a
+                 LEFT JOIN immich_album_asset aa ON aa.album_id = a.id
+                 WHERE a.account_id = ?1
+                 GROUP BY a.id",
+            )?;
+            let mut map = std::collections::HashMap::new();
+            let mut rows = st.query([account_id])?;
+            while let Some(r) = rows.next()? {
+                map.insert(r.get::<_, String>(0)?, r.get::<_, i64>(1)?);
+            }
+            Ok(map)
+        })
+    }
+
+    /// Returns mirrored Immich assets for `account_id` that are not yet linked to a local `file` row
+    /// (`file_key IS NULL`), ordered newest first so Immich scopes can display them with remote previews.
+    pub fn immich_unlinked_assets(&self, account_id: &str) -> Result<Vec<ImmichAssetRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT asset_id, account_id, owner_id, library_id, original_path, local_path, checksum, type,
+                        is_trashed, is_favorite, rating, description, width, height, make, model, lens_model,
+                        date_time_original, time_zone, iso, f_number, exposure_time_s, focal_length_mm, duration_ms,
+                        file_created_at, file_modified_at, updated_at, file_key, visibility
+                 FROM immich_asset
+                 WHERE account_id = ?1 AND file_key IS NULL
+                 ORDER BY COALESCE(date_time_original, file_created_at, file_modified_at, updated_at) DESC, asset_id",
+            )?;
+            let rows = st
+                .query_map([account_id], |r| {
+                    Ok(ImmichAssetRecord {
+                        asset_id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        owner_id: r.get(2)?,
+                        library_id: r.get(3)?,
+                        original_path: r.get(4)?,
+                        local_path: r.get(5)?,
+                        checksum: r.get(6)?,
+                        asset_type: r.get(7)?,
+                        is_trashed: r.get(8)?,
+                        is_favorite: r.get(9)?,
+                        rating: r.get(10)?,
+                        description: r.get(11)?,
+                        width: r.get(12)?,
+                        height: r.get(13)?,
+                        make: r.get(14)?,
+                        model: r.get(15)?,
+                        lens_model: r.get(16)?,
+                        date_time_original: r.get(17)?,
+                        time_zone: r.get(18)?,
+                        iso: r.get(19)?,
+                        f_number: r.get(20)?,
+                        exposure_time_s: r.get(21)?,
+                        focal_length_mm: r.get(22)?,
+                        duration_ms: r.get(23)?,
+                        file_created_at: r.get(24)?,
+                        file_modified_at: r.get(25)?,
+                        updated_at: r.get(26)?,
+                        file_key: r.get(27)?,
+                        visibility: r.get(28)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Returns `asset_id`s of non-trashed unlinked assets in `album_id` (`file_key IS NULL`).
+    pub fn immich_album_unlinked_asset_ids(&self, album_id: &str) -> Vec<String> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT aa.asset_id
+                 FROM immich_album_asset aa
+                 JOIN immich_asset a ON a.asset_id = aa.asset_id
+                 WHERE aa.album_id = ?1 AND a.file_key IS NULL AND a.is_trashed = 0",
+            )?;
+            let rows = st
+                .query_map([album_id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap_or_default()
+    }
+
     // ---- Immich Sources ----
 
     pub fn upsert_immich_source(&self, source: &ImmichSourceRecord) -> Result<()> {

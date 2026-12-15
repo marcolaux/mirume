@@ -26,7 +26,7 @@ pub fn parse_iso8601_unix_secs(text: &str) -> Option<f64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
-    let mut rest = &s[19..];
+    let mut rest = s.get(19..)?;
     let mut frac = 0.0f64;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let digits_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
@@ -45,11 +45,11 @@ pub fn parse_iso8601_unix_secs(text: &str) -> Option<f64> {
             b'-' => -1,
             _ => return None,
         };
-        let tz = &rest[1..];
+        let tz = rest.get(1..)?;
         let (tz_h, tz_m) = if let Some((h, m)) = tz.split_once(':') {
             (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
         } else if tz.len() == 4 {
-            (tz[0..2].parse::<i64>().ok()?, tz[2..4].parse::<i64>().ok()?)
+            (tz.get(0..2)?.parse::<i64>().ok()?, tz.get(2..4)?.parse::<i64>().ok()?)
         } else if tz.len() == 2 {
             (tz.parse::<i64>().ok()?, 0)
         } else {

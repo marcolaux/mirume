@@ -2414,7 +2414,7 @@ fn paint_drag_ghost_badge(ctx: &egui::Context, p: &Palette, ptr: Pos2, label: &s
     let h = 24.0;
     let badge_rect = Rect::from_min_size(Pos2::new(ptr.x + 14.0, ptr.y + 12.0), Vec2::new(w, h));
     let radius = CornerRadius::same(7);
-    painter.rect_filled(badge_rect, radius, p.surface_elevated.gamma_multiply(0.95));
+    painter.rect_filled(badge_rect, radius, p.surface_elevated);
     painter.rect_stroke(
         badge_rect,
         radius,

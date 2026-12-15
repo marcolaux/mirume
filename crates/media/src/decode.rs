@@ -15,6 +15,7 @@ use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use mirume_core::MediaKind;
 use mirume_fsio::{SourceFile, SourceFs};
+use mirume_ingest::CancelToken;
 
 use crate::orient;
 use crate::preview::{self, Container, PreviewPurpose, ReadCost};
@@ -56,6 +57,7 @@ pub enum MediaError {
     DecodeFailed(String),
     EncodeFailed(String),
     Unsupported,
+    Cancelled,
 }
 
 impl std::fmt::Display for MediaError {
@@ -66,6 +68,7 @@ impl std::fmt::Display for MediaError {
             Self::DecodeFailed(m) => write!(f, "decode failed: {m}"),
             Self::EncodeFailed(m) => write!(f, "encode failed: {m}"),
             Self::Unsupported => write!(f, "unsupported media format on this platform"),
+            Self::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -119,6 +122,26 @@ impl DecoderScratch {
         max_edge: u32,
         orientation_hint: Option<u16>,
     ) -> Result<(DecodedImage, ReadCost), MediaError> {
+        self.load_preview_cancellable(fs, path, kind, purpose, max_edge, orientation_hint, None)
+    }
+
+    /// Like [`Self::load_preview`], checking `cancel` before opening the file,
+    /// between chunked file reads, and before CPU decoding/resizing so scrolled-away
+    /// thumbnail jobs stop reading and decoding immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_preview_cancellable(
+        &mut self,
+        fs: &dyn SourceFs,
+        path: &Path,
+        kind: MediaKind,
+        purpose: PreviewPurpose,
+        max_edge: u32,
+        orientation_hint: Option<u16>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(DecodedImage, ReadCost), MediaError> {
+        if is_cancelled(cancel) {
+            return Err(MediaError::Cancelled);
+        }
         if kind == MediaKind::Sidecar {
             return Err(MediaError::Unsupported);
         }
@@ -136,15 +159,24 @@ impl DecoderScratch {
         // Peek header bytes to classify the real container.
         let mut peek = [0u8; 32];
         let peek_n = read_up_to(&mut file, &mut peek)?;
+        if is_cancelled(cancel) {
+            return Err(MediaError::Cancelled);
+        }
         let container = preview::detect_container(&peek[..peek_n], kind);
 
         match container {
             Container::TiffRaw | Container::Raf | Container::Cr3 => {
                 if let Some(embedded) = preview::extract_raw_preview(&mut file, purpose)? {
+                    if is_cancelled(cancel) {
+                        return Err(MediaError::Cancelled);
+                    }
                     let orient = orientation_hint.filter(|&o| (1..=8).contains(&o)).unwrap_or(embedded.orientation);
                     if let Ok(img) = self.decode_jpeg_scaled(&embedded.bytes, max_edge, orient) {
                         return Ok((img, embedded.cost));
                     }
+                }
+                if is_cancelled(cancel) {
+                    return Err(MediaError::Cancelled);
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -156,7 +188,10 @@ impl DecoderScratch {
                 Err(MediaError::NoPreview)
             }
             Container::Jpeg => {
-                let (bytes, cost) = read_whole_bounded(&mut file, file_len)?;
+                let (bytes, cost) = read_whole_bounded(&mut file, file_len, cancel)?;
+                if is_cancelled(cancel) {
+                    return Err(MediaError::Cancelled);
+                }
                 let orient = preview::jpeg_orientation(&bytes)
                     .or(orientation_hint)
                     .filter(|&o| (1..=8).contains(&o))
@@ -165,7 +200,10 @@ impl DecoderScratch {
                 Ok((img, cost))
             }
             Container::Heif => {
-                let (bytes, cost) = read_whole_bounded(&mut file, file_len)?;
+                let (bytes, cost) = read_whole_bounded(&mut file, file_len, cancel)?;
+                if is_cancelled(cancel) {
+                    return Err(MediaError::Cancelled);
+                }
                 #[cfg(target_os = "macos")]
                 {
                     let img = crate::mac::decode_heif_bytes(&bytes, max_edge)
@@ -179,7 +217,10 @@ impl DecoderScratch {
                 }
             }
             Container::Raster => {
-                let (bytes, cost) = read_whole_bounded(&mut file, file_len)?;
+                let (bytes, cost) = read_whole_bounded(&mut file, file_len, cancel)?;
+                if is_cancelled(cancel) {
+                    return Err(MediaError::Cancelled);
+                }
                 let orient = read_container_orientation(&bytes)
                     .or(orientation_hint)
                     .filter(|&o| (1..=8).contains(&o))
@@ -203,7 +244,28 @@ impl DecoderScratch {
         quality: u8,
         orientation_hint: Option<u16>,
     ) -> Result<EncodedThumbnail, MediaError> {
-        let (img, read_cost) = self.load_preview(fs, path, kind, PreviewPurpose::Grid, max_edge, orientation_hint)?;
+        self.make_thumbnail_cancellable(fs, path, kind, max_edge, quality, orientation_hint, None)
+    }
+
+    /// Like [`Self::make_thumbnail`], aborting with [`MediaError::Cancelled`] as
+    /// soon as `cancel` is triggered (before open, between read chunks, before
+    /// decode/resize, or before JPEG encode).
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_thumbnail_cancellable(
+        &mut self,
+        fs: &dyn SourceFs,
+        path: &Path,
+        kind: MediaKind,
+        max_edge: u32,
+        quality: u8,
+        orientation_hint: Option<u16>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<EncodedThumbnail, MediaError> {
+        let (img, read_cost) =
+            self.load_preview_cancellable(fs, path, kind, PreviewPurpose::Grid, max_edge, orientation_hint, cancel)?;
+        if is_cancelled(cancel) {
+            return Err(MediaError::Cancelled);
+        }
         let data = self.encode_jpeg(&img, quality)?;
         Ok(EncodedThumbnail { data, width: img.width, height: img.height, read_cost })
     }
@@ -287,6 +349,33 @@ impl DecoderScratch {
     /// Decodes an already-oriented JPEG thumbnail blob into RGBA8 (capped at `max_edge`).
     pub fn decode_jpeg_bytes(&mut self, bytes: &[u8], max_edge: u32) -> Result<DecodedImage, MediaError> {
         self.decode_jpeg_scaled(bytes, max_edge, 1)
+    }
+
+    /// Decodes pre-rendered preview bytes (JPEG, WebP, PNG, etc., e.g. from Immich
+    /// `thumbs/` or `GET /assets/{id}/thumbnail?size=preview`), scales to `max_edge`,
+    /// and encodes a valid JPEG thumbnail for `thumbs.sqlite`.
+    pub fn thumbnail_from_encoded_bytes(
+        &mut self,
+        bytes: &[u8],
+        max_edge: u32,
+        quality: u8,
+    ) -> Result<EncodedThumbnail, MediaError> {
+        if bytes.is_empty() {
+            return Err(MediaError::NoPreview);
+        }
+        let img = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+            let orient = preview::jpeg_orientation(bytes).filter(|&o| (1..=8).contains(&o)).unwrap_or(1);
+            self.decode_jpeg_scaled(bytes, max_edge, orient)?
+        } else {
+            self.decode_raster_scaled(bytes, max_edge, 1)?
+        };
+        let data = self.encode_jpeg(&img, quality)?;
+        Ok(EncodedThumbnail {
+            data,
+            width: img.width,
+            height: img.height,
+            read_cost: ReadCost { bytes: bytes.len() as u64, reads: 1 },
+        })
     }
 
     /// Downscales `rgba` so `max(w, h) <= max_edge`, preserving aspect ratio.
@@ -455,16 +544,44 @@ fn read_up_to(file: &mut SourceFile, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
-fn read_whole_bounded(file: &mut SourceFile, file_len: u64) -> Result<(Vec<u8>, ReadCost), MediaError> {
+fn is_cancelled(cancel: Option<&CancelToken>) -> bool {
+    cancel.is_some_and(CancelToken::is_cancelled)
+}
+
+const CANCEL_READ_CHUNK: usize = 256 * 1024;
+
+fn read_whole_bounded(
+    file: &mut SourceFile,
+    file_len: u64,
+    cancel: Option<&CancelToken>,
+) -> Result<(Vec<u8>, ReadCost), MediaError> {
     if file_len > MAX_STILL_FILE_BYTES {
         return Err(MediaError::DecodeFailed(format!("still file exceeds {} MB cap", MAX_STILL_FILE_BYTES / (1024 * 1024))));
     }
+    if is_cancelled(cancel) {
+        return Err(MediaError::Cancelled);
+    }
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))?;
-    let mut buf = vec![0u8; file_len as usize];
-    let n = read_up_to(file, &mut buf)?;
-    buf.truncate(n);
-    Ok((buf, ReadCost { bytes: n as u64, reads: 1 }))
+    let total_len = file_len as usize;
+    let mut buf = vec![0u8; total_len];
+    let mut offset = 0usize;
+    let mut reads = 0u32;
+    while offset < total_len {
+        if is_cancelled(cancel) {
+            return Err(MediaError::Cancelled);
+        }
+        let end = (offset + CANCEL_READ_CHUNK).min(total_len);
+        let want = end - offset;
+        let n = read_up_to(file, &mut buf[offset..end])?;
+        reads = reads.saturating_add(1);
+        offset += n;
+        if n < want {
+            break;
+        }
+    }
+    buf.truncate(offset);
+    Ok((buf, ReadCost { bytes: offset as u64, reads: reads.max(1) }))
 }
 
 #[cfg(test)]
@@ -513,5 +630,27 @@ mod tests {
         // Rotate 90 CW via orientation hint 6 -> 400×800 -> scaled to 256×512.
         let thumb = make_thumbnail(&LocalFs, &path, MediaKind::Image, 512, 80, Some(6)).unwrap();
         assert_eq!((thumb.width, thumb.height), (256, 512));
+    }
+
+    #[test]
+    fn thumbnail_from_encoded_bytes_transcodes_png_and_jpeg_to_valid_jpeg() {
+        let mut scratch = DecoderScratch::new();
+        // PNG bytes (non-JPEG path, exercising the same `decode_raster_scaled` path as WebP)
+        let mut png_buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(640, 320, image::Rgba([60, 140, 200, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut io::Cursor::new(&mut png_buf), image::ImageFormat::Png)
+            .unwrap();
+        let t_png = scratch.thumbnail_from_encoded_bytes(&png_buf, 256, 80).unwrap();
+        assert!(t_png.data.starts_with(&[0xFF, 0xD8]));
+        assert_eq!((t_png.width, t_png.height), (256, 128));
+        let dec = scratch.decode_jpeg_bytes(&t_png.data, 0).unwrap();
+        assert_eq!((dec.width, dec.height), (256, 128));
+
+        // JPEG bytes
+        let jpg_buf = solid_jpeg(900, 600, [200, 100, 50]);
+        let t_jpg = scratch.thumbnail_from_encoded_bytes(&jpg_buf, 300, 80).unwrap();
+        assert!(t_jpg.data.starts_with(&[0xFF, 0xD8]));
+        assert_eq!((t_jpg.width, t_jpg.height), (300, 200));
     }
 }

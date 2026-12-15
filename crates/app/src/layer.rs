@@ -697,7 +697,13 @@ impl ContentLayer {
         let decoder = Decoder::Zune;
 
         let colors_gen = self.handle.grid_colors_gen.load(Ordering::Acquire);
-        let options = RenderOptions { decoder, colors: self.handle.grid_colors(), ..RenderOptions::default() };
+        let options = RenderOptions {
+            decoder,
+            colors: self.handle.grid_colors(),
+            ahead: 1.0,
+            behind: 0.25,
+            ..RenderOptions::default()
+        };
         let edited_store = self.handle.edited_thumbs();
         let dual = DualThumbnailSource::new(Arc::clone(base_vc), edited_store);
         let grid_renderer = GridRenderer::new(&frame.gpu.device, &frame.gpu.queue, frame.format, &dual, options).ok();

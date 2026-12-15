@@ -65,11 +65,13 @@ impl SqliteThumbnails {
     fn connect(&self) -> Result<rusqlite::Connection, SourceError> {
         use rusqlite::OpenFlags;
         // Read-only by construction: this connection can never write the cache.
-        rusqlite::Connection::open_with_flags(
+        let conn = rusqlite::Connection::open_with_flags(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
         )
-        .map_err(|e| SourceError(format!("open {}: {e}", self.path.display())))
+        .map_err(|e| SourceError(format!("open {}: {e}", self.path.display())))?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+        Ok(conn)
     }
 }
 

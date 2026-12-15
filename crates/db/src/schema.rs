@@ -28,6 +28,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { id: "rust.v2.compat", run: v2_compat },
     Migration { id: "rust.v3.immich", run: v3_immich },
     Migration { id: "rust.v4.xmp_dismiss", run: v4_xmp_dismiss },
+    Migration { id: "rust.v5.perf_indexes", run: v5_perf_indexes },
 ];
 
 /// Every GRDB migration identifier shipped by the Swift app (`v1` through `v22`).
@@ -551,6 +552,16 @@ pub(crate) fn v4_xmp_dismiss(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             crs_hash   TEXT    NOT NULL,
             updated_at DOUBLE  NOT NULL
         );
+        ",
+    )
+}
+
+/// Performance indexes for foreign-key cascades (`rust.v5.perf_indexes`).
+pub(crate) fn v5_perf_indexes(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS edit_snapshot_on_copy ON edit_snapshot(copy_id)
+            WHERE copy_id IS NOT NULL;
         ",
     )
 }

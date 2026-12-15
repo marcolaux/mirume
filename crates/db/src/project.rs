@@ -729,7 +729,38 @@ fn migrate_project_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             layout_json TEXT    NOT NULL,
             updated_at  DOUBLE  NOT NULL
         );
+        ",
+    )?;
 
+    // Legacy v1/v2 `.mirume` and `.imagelancer` documents predate `v3.collection-versions`
+    // and have `collection_member` without `copy_id`. Rebuild in place matching
+    // `Sources/MirumeDB/Project/ProjectSchema.swift:120-146`.
+    let has_copy_id = {
+        let mut st = tx.prepare("PRAGMA table_info(collection_member)")?;
+        let cols: Vec<String> = st.query_map([], |r| r.get(1))?.collect::<std::result::Result<_, _>>()?;
+        cols.iter().any(|c| c == "copy_id")
+    };
+    if !has_copy_id {
+        tx.execute_batch(
+            "
+            CREATE TABLE collection_member_v3 (
+                collection_id TEXT    NOT NULL REFERENCES collection(id) ON DELETE CASCADE,
+                file_id       TEXT    NOT NULL REFERENCES membership(file_id) ON DELETE CASCADE,
+                copy_id       TEXT    NOT NULL DEFAULT '',
+                position      INTEGER NOT NULL,
+                added_at      DOUBLE  NOT NULL,
+                PRIMARY KEY (collection_id, file_id, copy_id)
+            );
+            INSERT INTO collection_member_v3 (collection_id, file_id, copy_id, position, added_at)
+            SELECT collection_id, file_id, '', position, added_at FROM collection_member;
+            DROP TABLE collection_member;
+            ALTER TABLE collection_member_v3 RENAME TO collection_member;
+            ",
+        )?;
+    }
+
+    tx.execute_batch(
+        "
         INSERT OR IGNORE INTO grdb_migrations (identifier) VALUES ('v1.initial');
         INSERT OR IGNORE INTO grdb_migrations (identifier) VALUES ('v2.workspace');
         INSERT OR IGNORE INTO grdb_migrations (identifier) VALUES ('v3.collection-versions');

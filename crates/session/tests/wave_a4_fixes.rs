@@ -361,7 +361,23 @@ fn project_scoping_immich_helpers_and_team_sync_v014_symlinks_and_luts() {
     assert_eq!(sess_reopened.active_project_roots(), Some(vec![shoot_a.clone()]));
     assert!(sess_reopened.roots().contains(&shoot_a));
     assert_eq!(sess_reopened.load_project_layout().as_deref(), Some(r#"{"split":true}"#));
+    // Scanning the project's mounted roots discovers its files immediately.
+    let root_keys: Vec<i64> = sess_reopened.library().roots().unwrap().into_iter().map(|r| r.key).collect();
+    let scan_stats = sess_reopened.scan_roots(&root_keys).unwrap();
+    assert_eq!(scan_stats.items, 1, "scanning opened project root must populate items");
     sess_reopened.close_project().unwrap();
+
+    // Legacy macOS `.imagelancer` project file opens, registers mounted roots without
+    // duplicating `project_root` rows, and scans its media cleanly.
+    let legacy_path = proj_dir.join("LegacyShoot.imagelancer");
+    std::fs::copy(&proj_path, &legacy_path).unwrap();
+    let mut sess_legacy = Session::new(Arc::new(LocalFs), Arc::clone(&gate));
+    let info = sess_legacy.open_project(&legacy_path).unwrap();
+    assert_eq!(info.name, "LegacyShoot");
+    assert_eq!(sess_legacy.active_project_roots(), Some(vec![shoot_a.clone()]));
+    let legacy_root_keys: Vec<i64> = sess_legacy.library().roots().unwrap().into_iter().map(|r| r.key).collect();
+    assert_eq!(sess_legacy.scan_roots(&legacy_root_keys).unwrap().items, 1);
+    sess_legacy.close_project().unwrap();
 
     // ---- Part 2: Immich Config Mapping Preservation, Connection Watermarks, Previews & Two-Way Albums ----
     let nas_media = base.join("immich_nas");

@@ -120,6 +120,35 @@ impl VolumeQueue {
     pub fn queued(&self) -> usize {
         self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).heap.len()
     }
+
+    /// Immediately removes every queued job whose [`CancelToken`] is cancelled,
+    /// dropping their closures outside the queue lock so any RAII slot guards
+    /// release without deadlocking. Returns the number of dropped jobs.
+    pub fn purge_cancelled(&self) -> usize {
+        let mut dropped = Vec::new();
+        {
+            let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.heap.is_empty() {
+                return 0;
+            }
+            let old = std::mem::take(&mut s.heap);
+            let mut kept = BinaryHeap::with_capacity(old.len());
+            for q in old.into_vec() {
+                if q.token.as_ref().is_some_and(CancelToken::is_cancelled) {
+                    dropped.push(q);
+                } else {
+                    kept.push(q);
+                }
+            }
+            s.heap = kept;
+            if s.heap.is_empty() && s.running == 0 {
+                self.shared.idle.notify_all();
+            }
+        }
+        let n = dropped.len();
+        drop(dropped);
+        n
+    }
 }
 
 impl Drop for VolumeQueue {
@@ -189,10 +218,13 @@ mod tests {
     fn priority_order_and_cancel() {
         // One thread, blocked by a first job until everything is queued.
         let q = VolumeQueue::new(1);
+        let (started_tx, started_rx) = mpsc::channel::<()>();
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
         q.submit(priority::SCAN, None, move || {
+            let _ = started_tx.send(());
             let _ = gate_rx.recv();
         });
+        started_rx.recv().unwrap();
         let order = Arc::new(Mutex::new(Vec::new()));
         let cancelled = CancelToken::new();
         for (p, name, token) in [
@@ -222,5 +254,50 @@ mod tests {
         }
         q.wait_idle();
         assert_eq!(*hits.lock().unwrap(), 10);
+    }
+
+    #[test]
+    fn purge_cancelled_drops_queued_jobs_immediately() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropCount(Arc<AtomicUsize>);
+        impl Drop for DropCount {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+        }
+
+        let q = VolumeQueue::new(1);
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        q.submit(priority::SCAN, None, move || {
+            let _ = started_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        started_rx.recv().unwrap();
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let cancel = CancelToken::new();
+
+        for i in 0..4 {
+            let guard = DropCount(Arc::clone(&dropped));
+            let ran = Arc::clone(&ran);
+            q.submit(priority::VISIBLE, Some(cancel.clone()), move || {
+                let _g = guard;
+                ran.lock().unwrap().push(i);
+            });
+        }
+        let ran_keep = Arc::clone(&ran);
+        q.submit(priority::AHEAD, None, move || ran_keep.lock().unwrap().push(99));
+
+        cancel.cancel();
+        assert_eq!(q.purge_cancelled(), 4);
+        assert_eq!(dropped.load(AtomicOrdering::Acquire), 4, "cancelled closures must drop immediately");
+        assert_eq!(q.queued(), 1);
+
+        gate_tx.send(()).unwrap();
+        q.wait_idle();
+        assert_eq!(*ran.lock().unwrap(), [99]);
     }
 }

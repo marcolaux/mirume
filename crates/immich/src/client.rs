@@ -16,6 +16,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use ureq::Agent;
+use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::dto::{
     DeltaSyncRequest, DeltaSyncResponse, ImmichAbout, ImmichAlbumDto, ImmichAssetDto, ImmichAssetPage,
@@ -35,11 +36,15 @@ pub struct ImmichClientConfig {
     pub request_timeout: Duration,
 }
 
+/// Maximum single HTTP response body accepted from an Immich server (64 MiB).
+/// Large 1,000-asset `/search/metadata` responses with EXIF can exceed `ureq`'s 10 MiB default.
+const MAX_IMMICH_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
 impl Default for ImmichClientConfig {
     fn default() -> Self {
         Self {
-            connect_timeout: Duration::from_secs(10),
-            request_timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(15),
+            request_timeout: Duration::from_secs(90),
         }
     }
 }
@@ -63,7 +68,11 @@ impl ImmichClient {
 
     pub fn with_config(server_url: &str, api_key: impl Into<String>, config: ImmichClientConfig) -> Result<Self> {
         let base_url = normalize_base_url(server_url)?;
+        let tls = TlsConfig::builder()
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
         let agent_cfg = Agent::config_builder()
+            .tls_config(tls)
             .http_status_as_error(false)
             .timeout_connect(Some(config.connect_timeout))
             .timeout_global(Some(config.request_timeout))
@@ -613,6 +622,8 @@ impl ImmichClient {
             .map(str::to_owned);
         let bytes = response
             .into_body()
+            .with_config()
+            .limit(MAX_IMMICH_RESPONSE_BYTES)
             .read_to_vec()
             .map_err(|e| ImmichError::Transport(e.to_string()))?;
 

@@ -1461,7 +1461,7 @@ fn render_album_row(
     }
 
     let scope = SidebarScope::Album(album.key);
-    let row = widgets::sidebar_row(
+    let row = widgets::sidebar_row_with_sense(
         ui,
         f.palette,
         Icon::Album,
@@ -1470,6 +1470,7 @@ fn render_album_row(
         is_scope_selected(f, st, &scope),
         indent,
         None,
+        Sense::click_and_drag(),
     );
     let row_rect = row.response.rect;
     paint_team_claim_pill(ui, f.palette, row_rect, f, st, &scope);
@@ -1515,13 +1516,9 @@ fn render_album_row(
     if row.middle_clicked {
         out.actions.push(Action::OpenInNewTab(scope.clone()));
     }
-    // Enable dragging an album into an AlbumGroup
-    let drag_resp = ui.interact(
-        row_rect,
-        ui.make_persistent_id(("sidebar-album-dnd", album.key)),
-        Sense::drag(),
-    );
-    if drag_resp.dragged() {
+    // Enable dragging an album into an AlbumGroup using the same single widget response
+    // (an overlapping `ui.interact(..., Sense::drag())` would swallow clicks on this row).
+    if row.response.dragged() {
         egui::DragAndDrop::set_payload(ui.ctx(), DraggedAlbumPayload { album_key: album.key });
     }
 
@@ -2361,5 +2358,111 @@ mod tests {
             });
             full2.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn clicking_local_album_row_emits_set_scope_despite_drag_support() {
+        let ctx = egui::Context::default();
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let thumbs = HashMap::new();
+        let album = AlbumEntry { key: 42, name: "Istanbul".into(), parent_key: None, count: 17 };
+        let data = SidebarData { albums: vec![album.clone()], ..Default::default() };
+        let filter = GridFilter::default();
+        let mut st = WindowUi::default();
+        let frame = Frame {
+            tr: &tr,
+            palette: &palette,
+            roots: &[],
+            sidebar_data: &data,
+            scope: &SidebarScope::AllMedia,
+            filter: &filter,
+            tabs: &[],
+            items: &[],
+            total_items: 0,
+            selected_index: None,
+            selected_count: 0,
+            selected_total_bytes: 0,
+            selected_items: &[],
+            selected_item: None,
+            selected_exif: None,
+            selected_note: None,
+            selected_tags: &[],
+            selected_snapshots: &[],
+            selected_copies: &[],
+            active_copy_id: None,
+            styles: &[],
+            has_copied_recipe: false,
+            history_entries: &[],
+            history_cursor: 0,
+            viewing: false,
+            split_active: false,
+            last_scan: None,
+            progress: None,
+            grid_headers: &[],
+            visible_tiles: &[],
+            day_bands: &[],
+            grid_visible_fraction: 0.25,
+            grid_tile: 160.0,
+            grid_scroll_fraction: 0.0,
+            grid_date_range: None,
+            filmstrip_thumbs: &thumbs,
+            filmstrip_thumb_sizes: &std::collections::HashMap::new(),
+            viewer_zoom_pct: None,
+            viewer_visible_rect: [0.0, 0.0, 1.0, 1.0],
+            compare: CompareChoice::Off,
+            surround_bg: SurroundBg::Dark,
+            histogram: None,
+            video_playing: None,
+            video_time: None,
+            video_muted: false,
+            video_volume: 1.0,
+            log_label: None,
+            recipe: None,
+            can_undo_edit: false,
+            can_redo_edit: false,
+            full_screen: false,
+            mac: true,
+            leading_inset: 92.0,
+            surface: "EDR",
+            headroom: Some(2.0),
+            fps: Some(120.0),
+            cache_bytes: 0,
+            team_status: None,
+            updates_available: false,
+            app_version: "0.2.0",
+            settings: Settings::default(),
+        };
+
+        let mut row_center = Pos2::ZERO;
+        let mut out = Output::default();
+        let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let start = ui.cursor().min;
+            render_album_row(ui, &mut st, &frame, &mut out, &album, 0.0);
+            row_center = Pos2::new(start.x + 40.0, start.y + 13.0);
+        });
+        full.textures_delta.clear();
+
+        // Simulate pointer press + release on the album row.
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::PointerMoved(row_center));
+            raw.events.push(egui::Event::PointerButton {
+                pos: row_center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut step = ctx.run_ui(raw, |ui| {
+                render_album_row(ui, &mut st, &frame, &mut out, &album, 0.0);
+            });
+            step.textures_delta.clear();
+        }
+
+        assert!(
+            out.actions.contains(&Action::SetScope(SidebarScope::Album(42))),
+            "clicking a local album row must emit SetScope(Album(42)), got {:?}",
+            out.actions
+        );
     }
 }

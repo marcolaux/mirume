@@ -349,20 +349,20 @@ impl WriteGate {
 
     // ---- Narrow explicit rules: .mirume projects, .mirumestyle, export_folder, Immich edits_root ----
 
-    /// Registers a user-chosen `.mirume` project document path.
+    /// Registers a user-chosen `.mirume` (or legacy `.imagelancer`) project document path.
     ///
-    /// Refuses non-`.mirume` extensions, symlinks, and existing directories.
+    /// Refuses other extensions, symlinks, and existing directories.
     /// A project document may live beside source media (e.g. on a NAS) while
     /// keeping every source media file untouchable.
     pub fn allow_project_document(&self, path: &Path) -> Result<PathBuf, WriteError> {
-        if !has_extension_ignore_ascii(path, "mirume") {
+        if !is_project_document_extension(path) {
             return Err(WriteError::NotAllowed(path.to_path_buf()));
         }
         if is_symlink(path) {
             return Err(WriteError::NotAllowed(path.to_path_buf()));
         }
         let resolved = resolve(path)?;
-        if !has_extension_ignore_ascii(&resolved, "mirume") || resolved.is_dir() {
+        if !is_project_document_extension(&resolved) || resolved.is_dir() {
             return Err(WriteError::NotAllowed(resolved));
         }
         if self.is_forbidden_card_or_immich(&resolved, true) {
@@ -656,6 +656,10 @@ fn is_symlink(path: &Path) -> bool {
 
 fn has_extension_ignore_ascii(path: &Path, ext: &str) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn is_project_document_extension(path: &Path) -> bool {
+    has_extension_ignore_ascii(path, "mirume") || has_extension_ignore_ascii(path, "imagelancer")
 }
 
 fn is_immich_edit_filename(path: &Path) -> bool {

@@ -86,6 +86,10 @@ impl LoaderStats {
 
 struct Want {
     queue: VecDeque<Request>,
+    /// Set of `(id, original)` in the latest `set_wanted` viewport/prefetch list.
+    /// Workers check this after reading/decoding so tiles scrolled off-screen
+    /// abort before JPEG decode, resize, or GPU texture upload.
+    wanted_keys: HashSet<(i64, bool)>,
     /// Active requests keyed by `(id, original)`, storing `(generation, request)`.
     in_flight: HashMap<(i64, bool), (u64, Request)>,
     /// Ids that have no thumbnail or failed to decode: not asked for again
@@ -141,6 +145,7 @@ impl Loader {
         let shared = Arc::new(Shared {
             want: Mutex::new(Want {
                 queue: VecDeque::new(),
+                wanted_keys: HashSet::new(),
                 in_flight: HashMap::new(),
                 failed: HashSet::new(),
                 generation: HashMap::new(),
@@ -170,8 +175,10 @@ impl Loader {
     pub fn set_wanted(&self, wanted: &[Request]) {
         let mut want = lock(&self.shared.want);
         want.queue.clear();
+        want.wanted_keys.clear();
         for r in wanted {
             let key = (r.id, r.original);
+            want.wanted_keys.insert(key);
             let cur_gen = want.generation_of(r.id);
             let current_in_flight = want.in_flight.get(&key).is_some_and(|(g, _)| *g == cur_gen);
             if !current_in_flight && !want.failed.contains(&key) {
@@ -216,7 +223,10 @@ impl Loader {
             }
         }
         for req in requeue {
-            if !want.queue.iter().any(|r| r.id == req.id && r.original == req.original) {
+            let key = (req.id, req.original);
+            if want.wanted_keys.contains(&key)
+                && !want.queue.iter().any(|r| r.id == req.id && r.original == req.original)
+            {
                 want.queue.push_back(req);
             }
         }
@@ -305,6 +315,25 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
         };
         let t1 = Instant::now();
         c.read_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
+        // If the tile was invalidated or scrolled out of the wanted viewport while
+        // reading, skip JPEG decode, SIMD resize, and GPU upload right away.
+        if matches!(found, Ok(true)) {
+            let still_wanted = {
+                let mut want = lock(&shared.want);
+                if want.generation_of(request.id) != req_gen || !want.wanted_keys.contains(&key) {
+                    if want.in_flight.get(&key).is_some_and(|(g, _)| *g == req_gen) {
+                        want.in_flight.remove(&key);
+                    }
+                    false
+                } else {
+                    true
+                }
+            };
+            if !still_wanted {
+                shared.settled.fetch_add(1, Ordering::AcqRel);
+                continue;
+            }
+        }
         let pixels = match found {
             Ok(true) => {
                 c.bytes.fetch_add(jpeg.len() as u64, Ordering::Relaxed);
@@ -318,7 +347,8 @@ fn worker(shared: Arc<Shared>, mut reader: Box<dyn ThumbnailReader>, decoder: De
         };
         let still_current = {
             let mut want = lock(&shared.want);
-            if want.generation_of(request.id) != req_gen {
+            let scrolled_away = pixels.is_some() && !want.wanted_keys.contains(&key);
+            if want.generation_of(request.id) != req_gen || scrolled_away {
                 if want.in_flight.get(&key).is_some_and(|(g, _)| *g == req_gen) {
                     want.in_flight.remove(&key);
                 }

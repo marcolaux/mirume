@@ -318,26 +318,44 @@ pub fn sidebar_row(
     indent: f32,
     disclosure: Option<bool>,
 ) -> SidebarRowOut {
+    sidebar_row_with_sense(ui, p, icon, label, count, selected, indent, disclosure, Sense::click())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sidebar_row_with_sense(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    label: &str,
+    count: Option<usize>,
+    selected: bool,
+    indent: f32,
+    disclosure: Option<bool>,
+    sense: Sense,
+) -> SidebarRowOut {
     let height = 26.0;
     let width = ui.available_width().max(40.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
 
     let chevron_rect = disclosure.map(|_| {
         Rect::from_min_size(Pos2::new(rect.left() + 4.0 + indent, rect.top()), Vec2::new(16.0, height))
     });
 
-    let pointer_in_chevron = chevron_rect.is_some_and(|cr| {
-        resp.interact_pointer_pos().is_some_and(|pos| cr.contains(pos))
-    });
+    // Rows act as the button goes down, like `NSOutlineView`: no wait for the release, and a
+    // little pointer drift during the click can no longer turn it into a drag that selects nothing.
+    let (primary_pressed, press_origin) = ui.ctx().input(|i| (i.pointer.primary_pressed(), i.pointer.press_origin()));
+    let press = (primary_pressed && resp.hovered()).then_some(press_origin).flatten().filter(|pt| rect.contains(*pt));
+    let pointer_in_chevron = chevron_rect.is_some_and(|cr| press.is_some_and(|pos| cr.contains(pos)));
 
-    let toggle_expanded = resp.clicked() && pointer_in_chevron;
-    let clicked = resp.clicked() && !pointer_in_chevron;
+    let toggle_expanded = press.is_some() && pointer_in_chevron;
+    let clicked = press.is_some() && !pointer_in_chevron;
     let middle_clicked = resp.middle_clicked();
 
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let hov_t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), hovered && !selected, 0.10);
-        let sel_t = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.12);
+        // Selection highlights instantly, as in a native sidebar; only hover eases.
+        let sel_t = if selected { 1.0 } else { 0.0 };
         let radius = CornerRadius::same(6);
         let hov_bg = lerp_color(Color32::TRANSPARENT, p.hover, hov_t);
         let bg = lerp_color(hov_bg, p.sidebar_selected, sel_t);

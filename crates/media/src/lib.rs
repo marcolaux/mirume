@@ -16,6 +16,7 @@ pub mod orient;
 pub mod pipeline;
 pub mod preview;
 pub mod store;
+pub mod viewport;
 pub mod xmp;
 
 pub use decode::{
@@ -30,3 +31,7 @@ pub use log_detect::{
 pub use pipeline::{ThumbJob, ThumbOptions, ThumbStats, generate_into_store, generate_into_store_with_progress};
 pub use preview::{Container, EmbeddedJpeg, PreviewPurpose, PreviewSpan, ReadCost, extract_raw_preview};
 pub use store::{KnownThumbnail, StoreError, StoreResult, ThumbnailRecord, ThumbnailStore};
+pub use viewport::{
+    GeneratedThumb, PRIORITY_AHEAD, PRIORITY_VISIBLE, ViewportThumbHooks, ViewportThumbProgress,
+    ViewportThumbRequest, ViewportThumbService, ViewportThumbUpdate,
+};

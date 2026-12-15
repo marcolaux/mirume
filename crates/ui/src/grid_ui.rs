@@ -234,6 +234,11 @@ pub fn show_grid_pane_with_insets(
     if chips_t > 0.01 && top < area.max.y {
         let h = (SCOPE_CHIP_HEIGHT * chips_t).min(area.max.y - top);
         let r = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + h));
+        // Paint opaque bar backing BEFORE multiplying opacity so the transparent
+        // macOS vibrancy window never bleeds through mid-animation.
+        if ui.is_rect_visible(r) {
+            ui.painter().rect_filled(r, CornerRadius::ZERO, p.bar);
+        }
         ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
             ui.set_clip_rect(r.intersect(ui.clip_rect()));
             ui.multiply_opacity(chips_t);
@@ -253,6 +258,9 @@ pub fn show_grid_pane_with_insets(
     if xmp_t > 0.01 && top < area.max.y {
         let h = (NOTICE_BAR_HEIGHT * xmp_t).min(area.max.y - top);
         let r = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + h));
+        if ui.is_rect_visible(r) {
+            ui.painter().rect_filled(r, CornerRadius::ZERO, p.bar);
+        }
         ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
             ui.set_clip_rect(r.intersect(ui.clip_rect()));
             ui.multiply_opacity(xmp_t);
@@ -272,6 +280,9 @@ pub fn show_grid_pane_with_insets(
     if claim_t > 0.01 && top < area.max.y {
         let h = (NOTICE_BAR_HEIGHT * claim_t).min(area.max.y - top);
         let r = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + h));
+        if ui.is_rect_visible(r) {
+            ui.painter().rect_filled(r, CornerRadius::ZERO, p.bar);
+        }
         ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
             ui.set_clip_rect(r.intersect(ui.clip_rect()));
             ui.multiply_opacity(claim_t);
@@ -1019,50 +1030,45 @@ pub fn foreign_settings_notice(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &
         return;
     };
     let p = f.palette;
-    let width = ui.available_width().max(1.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, NOTICE_BAR_HEIGHT), Sense::hover());
-
-    if ui.is_rect_visible(rect) {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, p.warning.gamma_multiply(if p.dark { 0.14 } else { 0.10 }));
-        ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, p.hairline));
-    }
-
-    let inner = rect.shrink2(Vec2::new(10.0, 0.0));
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::left_to_right(Align::Center)),
+    let app = if banner.source_app.trim().is_empty() { "Lightroom" } else { banner.source_app.as_str() };
+    let title = format!("{app} XMP sidecar detected");
+    crate::design::notice_bar(
+        ui,
+        p,
+        NOTICE_BAR_HEIGHT,
+        crate::design::SemanticTone::Warning,
+        Icon::Sparkles,
+        &title,
+        None,
         |ui| {
-            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-            icons::paint(ui.painter(), ic_r, Icon::Sparkles, p.warning);
-            let app = if banner.source_app.trim().is_empty() { "Lightroom" } else { banner.source_app.as_str() };
-            ui.label(
-                RichText::new(format!("{app} XMP sidecar detected"))
-                    .size(11.5)
-                    .color(p.text),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if ui.small_button("Keep Mine").clicked() {
-                    out.actions.push(Action::ResolveForeignXmp {
-                        item_key: banner.item_key,
-                        import_theirs: false,
-                    });
-                }
-                let import_btn = egui::Button::new(
-                    RichText::new("Import Settings")
-                        .size(11.5)
-                        .color(p.on_accent),
-                )
-                .fill(p.accent);
-                if ui.add(import_btn).clicked() {
-                    out.actions.push(Action::ResolveForeignXmp {
-                        item_key: banner.item_key,
-                        import_theirs: true,
-                    });
-                }
-            });
+            if crate::design::button(
+                ui,
+                p,
+                "Keep Mine",
+                crate::design::ButtonVariant::Secondary,
+                crate::design::ButtonSize::Small,
+            )
+            .clicked()
+            {
+                out.actions.push(Action::ResolveForeignXmp {
+                    item_key: banner.item_key,
+                    import_theirs: false,
+                });
+            }
+            if crate::design::button(
+                ui,
+                p,
+                "Import Settings",
+                crate::design::ButtonVariant::Primary,
+                crate::design::ButtonSize::Small,
+            )
+            .clicked()
+            {
+                out.actions.push(Action::ResolveForeignXmp {
+                    item_key: banner.item_key,
+                    import_theirs: true,
+                });
+            }
         },
     );
 }
@@ -1074,53 +1080,39 @@ pub fn team_claim_bar(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &mut Outpu
         return;
     };
     let p = f.palette;
-    let width = ui.available_width().max(1.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, NOTICE_BAR_HEIGHT), Sense::hover());
-
-    if ui.is_rect_visible(rect) {
-        let tint = if claim.claimed_by_self {
-            p.accent.gamma_multiply(if p.dark { 0.16 } else { 0.11 })
-        } else if claim.claimed_by.is_some() {
-            p.warning.gamma_multiply(if p.dark { 0.14 } else { 0.10 })
-        } else {
-            p.surface_elevated
-        };
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, tint);
-        ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, p.hairline));
-    }
-
-    let inner = rect.shrink2(Vec2::new(10.0, 0.0));
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::left_to_right(Align::Center)),
+    let tone = if claim.claimed_by_self {
+        crate::design::SemanticTone::Accent
+    } else if claim.claimed_by.is_some() {
+        crate::design::SemanticTone::Warning
+    } else {
+        crate::design::SemanticTone::Neutral
+    };
+    let status = if claim.claimed_by_self {
+        format!("Claimed by you ({})", claim.scope_label)
+    } else if let Some(ref who) = claim.claimed_by {
+        format!("Claimed by {who} ({})", claim.scope_label)
+    } else {
+        format!("Team scope: {}", claim.scope_label)
+    };
+    let detail = (!claim.active_peers.is_empty()).then(|| format!("· Active: {}", claim.active_peers.join(", ")));
+    crate::design::notice_bar(
+        ui,
+        p,
+        NOTICE_BAR_HEIGHT,
+        tone,
+        Icon::Person,
+        &status,
+        detail.as_deref(),
         |ui| {
-            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-            icons::paint(ui.painter(), ic_r, Icon::Person, p.accent);
-
-            let status = if claim.claimed_by_self {
-                format!("Claimed by you ({})", claim.scope_label)
-            } else if let Some(ref who) = claim.claimed_by {
-                format!("Claimed by {who} ({})", claim.scope_label)
+            let btn_label = if claim.claimed_by_self { "Release Claim" } else { "Claim for Editing" };
+            let variant = if claim.claimed_by_self {
+                crate::design::ButtonVariant::Secondary
             } else {
-                format!("Team scope: {}", claim.scope_label)
+                crate::design::ButtonVariant::Primary
             };
-            ui.label(RichText::new(status).size(11.5).color(p.text));
-
-            if !claim.active_peers.is_empty() {
-                ui.label(
-                    RichText::new(format!("· Active: {}", claim.active_peers.join(", ")))
-                        .size(11.0)
-                        .color(p.secondary),
-                );
+            if crate::design::button(ui, p, btn_label, variant, crate::design::ButtonSize::Small).clicked() {
+                out.actions.push(Action::TeamToggleClaim);
             }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn_label = if claim.claimed_by_self { "Release Claim" } else { "Claim for Editing" };
-                if ui.small_button(btn_label).clicked() {
-                    out.actions.push(Action::TeamToggleClaim);
-                }
-            });
         },
     );
 }
@@ -1132,45 +1124,39 @@ pub fn team_claim_bar(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &mut Outpu
 /// Inline flat `.bar` confirmation banner for `"Empty Bin…"` (`st.confirm_empty_bin`).
 fn empty_bin_confirm_banner(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
-    let width = ui.available_width().max(1.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, NOTICE_BAR_HEIGHT), Sense::hover());
-
-    if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, p.bar);
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, p.danger.gamma_multiply(if p.dark { 0.14 } else { 0.09 }));
-        ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, p.hairline));
-    }
-
-    let inner = rect.shrink2(Vec2::new(10.0, 0.0));
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::left_to_right(Align::Center)),
+    let cancel_label = f.tr.t("export-cancel");
+    crate::design::notice_bar(
+        ui,
+        p,
+        NOTICE_BAR_HEIGHT,
+        crate::design::SemanticTone::Danger,
+        Icon::Trash,
+        "Permanently delete all items in the Bin?",
+        None,
         |ui| {
-            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-            icons::paint(ui.painter(), ic_r, Icon::Trash, p.danger);
-            ui.label(
-                RichText::new("Permanently delete all items in the Bin?")
-                    .size(11.5)
-                    .color(p.text),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let empty_btn = egui::Button::new(
-                    RichText::new("Empty Bin")
-                        .font(FontId::new(11.5, semibold()))
-                        .color(Color32::WHITE),
-                )
-                .fill(p.danger);
-                if ui.add(empty_btn).clicked() {
-                    st.confirm_empty_bin = false;
-                    out.actions.push(Action::EmptyBin);
-                }
-                if ui.small_button(f.tr.t("export-cancel")).clicked() {
-                    st.confirm_empty_bin = false;
-                }
-            });
+            if crate::design::button(
+                ui,
+                p,
+                "Empty Bin",
+                crate::design::ButtonVariant::Destructive,
+                crate::design::ButtonSize::Small,
+            )
+            .clicked()
+            {
+                st.confirm_empty_bin = false;
+                out.actions.push(Action::EmptyBin);
+            }
+            if crate::design::button(
+                ui,
+                p,
+                &cancel_label,
+                crate::design::ButtonVariant::Secondary,
+                crate::design::ButtonSize::Small,
+            )
+            .clicked()
+            {
+                st.confirm_empty_bin = false;
+            }
         },
     );
 }
@@ -1227,8 +1213,10 @@ pub fn paint_date_timeline_with_spans(
     let travel = (track_h - thumb_h).max(0.0);
 
     let mut frac = f.grid_scroll_fraction.clamp(0.0, 1.0);
-    if (resp.dragged() || resp.clicked())
-        && let Some(pos) = resp.interact_pointer_pos()
+    // Scrub from the moment the button goes down (Swift `DragGesture(minimumDistance: 0)`),
+    // not after egui's 6 pt drag threshold or on release.
+    if resp.is_pointer_button_down_on()
+        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().input(|i| i.pointer.latest_pos()))
     {
         let ptr_frac = ((pos.y - scrubber_rect.top()) / track_h).clamp(0.0, 1.0);
         let next = if vis < 0.9999 {
@@ -1521,8 +1509,31 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
     let modifiers = ui.ctx().input(|i| i.modifiers);
     let to_local = |pos: Pos2| [pos.x - rect.min.x, pos.y - rect.min.y];
 
+    // Selection follows AppKit collection views: a press on an unselected tile or on empty space
+    // selects (or clears) at once; a press on an already selected tile waits for the release, so
+    // the whole selection can still be dragged. The release then only acts when the press did not.
+    let press_handled_id = grid_id.with("press_handled");
+    let (primary_pressed, press_origin) = ui.ctx().input(|i| (i.pointer.primary_pressed(), i.pointer.press_origin()));
+    if primary_pressed
+        && resp.hovered()
+        && let Some(pos) = press_origin.filter(|pt| rect.contains(*pt))
+    {
+        let local = to_local(pos);
+        let act_now = !matches!(tile_hit_at(f, local), Some((_, true)));
+        if act_now {
+            out.actions.push(Action::GridClick {
+                pos: local,
+                shift: modifiers.shift,
+                toggle: modifiers.command,
+                double: false,
+            });
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(press_handled_id, act_now));
+    }
+    let press_handled = ui.ctx().data(|d| d.get_temp::<bool>(press_handled_id)).unwrap_or(false);
+
     if resp.double_clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
     {
         out.actions.push(Action::GridClick {
             pos: to_local(pos),
@@ -1531,7 +1542,8 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
             double: true,
         });
     } else if resp.clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
+        && !press_handled
+        && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
     {
         out.actions.push(Action::GridClick {
             pos: to_local(pos),
@@ -1545,8 +1557,10 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
     let mut tile_drag = ui.ctx().data(|d| d.get_temp::<ActiveTileDrag>(tile_drag_id)).unwrap_or_default();
     let this_pane_id = st.rendering_pane_id.unwrap_or(st.extra.workspace_tree.focused_pane_id);
 
+    // Anchor marquees and tile drags where the button went down, not where egui's 6 pt drag
+    // threshold was crossed.
     if resp.drag_started()
-        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
     {
         let local = to_local(pos);
         let hit = tile_hit_at(f, local);
@@ -1683,8 +1697,11 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
 
     // Right-click context menu targeting
     let ctx_pos_id = grid_id.with("ctx_local_pos");
-    if resp.secondary_clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
+    // Target the right-clicked tile as the button goes down, so the menu describes it.
+    let secondary_pressed = ui.ctx().input(|i| i.pointer.secondary_pressed());
+    if secondary_pressed
+        && resp.hovered()
+        && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
     {
         let local = to_local(pos);
         ui.ctx().data_mut(|d| d.insert_temp(ctx_pos_id, local));
@@ -2058,12 +2075,21 @@ fn paint_tile_overlay(
         painter.galley(Pos2::new(r.left() + 13.0, r.center().y - g.size().y * 0.5), g, Color32::WHITE);
     }
 
-    // Top-left `\` original badge on edited tiles when `grid_show_original` is active
+    // Top-left badges: `\` original badge + `Offline` badge for unmounted volumes
+    let mut top_left_x = img.left() + 5.0;
     if st.diagnostics.grid_show_original && item.has_edit {
         let g = painter.layout_no_wrap("ORIG".to_owned(), FontId::new(8.5, semibold()), Color32::WHITE);
         let bw = g.size().x + 8.0;
-        let r = Rect::from_min_size(Pos2::new(img.left() + 5.0, img.top() + 5.0), Vec2::new(bw, badge_h));
+        let r = Rect::from_min_size(Pos2::new(top_left_x, img.top() + 5.0), Vec2::new(bw, badge_h));
         painter.rect_filled(r, CornerRadius::same(3), p.warning.gamma_multiply(0.88));
+        painter.galley(Pos2::new(r.center().x - g.size().x * 0.5, r.center().y - g.size().y * 0.5), g, Color32::WHITE);
+        top_left_x = r.right() + 4.0;
+    }
+    if item.root_key >= 0 && st.extra.offline_roots.contains(&item.root_key) {
+        let g = painter.layout_no_wrap("Offline".to_owned(), FontId::new(8.5, semibold()), Color32::WHITE);
+        let bw = g.size().x + 8.0;
+        let r = Rect::from_min_size(Pos2::new(top_left_x, img.top() + 5.0), Vec2::new(bw, badge_h));
+        painter.rect_filled(r, CornerRadius::same(3), p.warning.gamma_multiply(0.82));
         painter.galley(Pos2::new(r.center().x - g.size().x * 0.5, r.center().y - g.size().y * 0.5), g, Color32::WHITE);
     }
 
@@ -3732,5 +3758,58 @@ mod tests {
         let (st_restore, out_restore) = run_key(true, KeyboardFocusArea::Grid, Key::Backspace, cmd, true);
         assert!(st_restore.confirm_bin_selected.is_none());
         assert!(out_restore.actions.contains(&Action::ToggleBin));
+    }
+
+    /// Grid selection acts on the button going down (AppKit collection-view behaviour): a press on
+    /// an unselected tile selects at once and its release adds nothing; a press on a selected tile
+    /// waits for the release so the selection can still be dragged.
+    #[test]
+    fn grid_selects_on_press_and_defers_presses_on_selected_tiles() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let data = SidebarData::default();
+        let scope = SidebarScope::default();
+        let filter = GridFilter::default();
+        let items = sample_items();
+        assert!(items.len() >= 2);
+        let tiles = [
+            VisibleTile { index: 0, rect: [20.0, 20.0, 100.0, 100.0], selected: false, aspect: None },
+            VisibleTile { index: 1, rect: [140.0, 20.0, 100.0, 100.0], selected: true, aspect: None },
+        ];
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let f = make_test_frame(&tr, &palette, &data, &scope, &filter, &items, &tiles, &thumbs, &thumb_sizes);
+        let ctx = egui::Context::default();
+        let mut st = WindowUi::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+
+        let mut step = |t: f64, events: Vec<egui::Event>| -> Vec<Action> {
+            let mut out = Output::default();
+            let mut full = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() },
+                |ui| grid_overlay_with_state(ui, screen, &mut st, &f, &mut out),
+            );
+            full.textures_delta.clear();
+            out.actions.into_iter().filter(|a| matches!(a, Action::GridClick { .. })).collect()
+        };
+        let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let _ = step(0.0, vec![]);
+        let unselected = Pos2::new(70.0, 70.0);
+        let pressed = step(0.1, vec![egui::Event::PointerMoved(unselected), button(unselected, true)]);
+        assert_eq!(pressed.len(), 1, "press on an unselected tile selects immediately: {pressed:?}");
+        let released = step(0.2, vec![button(unselected, false)]);
+        assert!(released.is_empty(), "its release must not click again: {released:?}");
+
+        let selected = Pos2::new(190.0, 70.0);
+        let pressed = step(1.0, vec![egui::Event::PointerMoved(selected), button(selected, true)]);
+        assert!(pressed.is_empty(), "press on a selected tile waits: {pressed:?}");
+        let released = step(1.1, vec![button(selected, false)]);
+        assert_eq!(released.len(), 1, "release on a selected tile collapses the selection: {released:?}");
     }
 }
