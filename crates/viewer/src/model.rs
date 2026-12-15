@@ -1335,6 +1335,12 @@ impl ViewerModel {
         self.start_zoom_anim(scale, pan, false, viewport_px, img_px, now);
     }
 
+    /// Eased exact 100 %, centred (menu "Actual Size" / ⌘1): unlike the toggle
+    /// it never picks 200 % and always re-centres, matching [`Self::set_actual`].
+    pub fn animate_actual_size(&mut self, viewport_px: [f32; 2], img_px: [f32; 2], now: Instant) {
+        self.start_zoom_anim(1.0f32.clamp(MIN_ZOOM, MAX_ZOOM), [0.0, 0.0], false, viewport_px, img_px, now);
+    }
+
     fn actual_target(&self, fit: f32, anchor_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) -> (f32, [f32; 2]) {
         let target = (if (fit - 1.0).abs() > 0.01 { 1.0f32 } else { 2.0 }).clamp(MIN_ZOOM, MAX_ZOOM);
         let (cur_scale, cur_pan) = self.zoom_destination(fit);

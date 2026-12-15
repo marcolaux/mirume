@@ -126,6 +126,15 @@ impl SheetFx {
             .show(ctx, |ui| {
                 ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(alpha));
             });
+        if first {
+            // A field focused behind the sheet (e.g. the grid search) must not
+            // keep receiving typing while the sheet owns the window.
+            ctx.memory_mut(|m| {
+                if let Some(focused) = m.focused() {
+                    m.surrender_focus(focused);
+                }
+            });
+        }
         Self { key, t, first }
     }
 
@@ -3094,15 +3103,16 @@ pub fn activity_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
         open = false;
     }
 
-    let sheet_title = ("Activity").to_string();
-    let fx = SheetFx::begin(ctx, "mirume-activity-sheet");
-    fx
-        .window(ctx, p, &sheet_title)
+    // Activity is a non-modal progress panel (no scrim, no modal layer): the
+    // user keeps working while watching it, and its title bar has a close box.
+    egui::Window::new("Activity")
+        .id(egui::Id::unique("mirume-activity-sheet"))
         .open(&mut open)
+        .collapsible(false)
         .resizable(true)
+        .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
         .default_size([440.0, 280.0])
         .show(ctx, |ui| {
-            fx.enter(ui, p, Some(&sheet_title));
             if st.activity_sheet.entries.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
@@ -3175,7 +3185,9 @@ pub fn confirm_bin_selected_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &F
     let p = f.palette;
     // HIG: the default (Return) button of a destructive confirmation is Cancel.
     // Confirming takes an explicit click or ⌘⌫; Escape and Return both cancel.
-    let mut close = consume_escape(ctx) || enter_pressed_outside_multiline(ctx);
+    // A Tab-focused button keeps Return for itself (egui activates it).
+    let enter_cancels = ctx.memory(|m| m.focused().is_none()) && enter_pressed_outside_multiline(ctx);
+    let mut close = consume_escape(ctx) || enter_cancels;
     let mut confirm = !close && consume_destructive_confirm(ctx);
 
     let title = if pending.count == 1

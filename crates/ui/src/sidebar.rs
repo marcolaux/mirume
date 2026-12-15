@@ -101,6 +101,7 @@ pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Ou
 
     // Safe confirmation modals (rendered above panels)
     delete_album_confirmation_dialog(ui.ctx(), st, f, out);
+    delete_smart_or_group_confirmation_dialogs(ui.ctx(), st, f, out);
     remove_root_confirmation_dialog(ui.ctx(), st, f, out);
 }
 

@@ -1380,22 +1380,24 @@ struct ChromeTarget {
 }
 
 /// Commands that stay live while a modal sheet / confirmation is open.
-fn command_allowed_under_modal(id: CommandId) -> bool {
-    matches!(
-        id,
+/// Text-editing commands only count while a text field in the sheet has focus:
+/// otherwise ⌘A/⌘Z/⌘C would act on the grid or edit history behind the sheet.
+fn command_allowed_under_modal(id: CommandId, text_focus: bool) -> bool {
+    match id {
         catalog::APP_QUIT
-            | catalog::APP_SETTINGS
-            | catalog::WINDOW_CLOSE
-            | catalog::WINDOW_FULL_SCREEN
-            | catalog::VIEW_SHORTCUTS
-            | catalog::APP_ABOUT
-            | catalog::EDIT_CUT
-            | catalog::EDIT_COPY
-            | catalog::EDIT_PASTE
-            | catalog::EDIT_SELECT_ALL
-            | catalog::EDIT_UNDO
-            | catalog::EDIT_REDO
-    )
+        | catalog::APP_SETTINGS
+        | catalog::WINDOW_CLOSE
+        | catalog::WINDOW_FULL_SCREEN
+        | catalog::VIEW_SHORTCUTS
+        | catalog::APP_ABOUT => true,
+        catalog::EDIT_CUT
+        | catalog::EDIT_COPY
+        | catalog::EDIT_PASTE
+        | catalog::EDIT_SELECT_ALL
+        | catalog::EDIT_UNDO
+        | catalog::EDIT_REDO => text_focus,
+        _ => false,
+    }
 }
 
 /// Dedicated single-instance native macOS Preferences / Settings window.
@@ -2471,7 +2473,7 @@ impl Win {
     /// Two-finger double-tap (macOS smart zoom): toggles fit / 100 % at the
     /// pointer, eased, like Preview.
     fn smart_zoom_at_pointer(&mut self) {
-        if !self.is_viewing() {
+        if !self.is_viewing() || self.ui.has_open_modal() || self.ui.blocks_commands() {
             return;
         }
         let (Some(rect), Some((vp, img, s))) = (self.viewer_rect_pts.or(self.content_rect_pts), self.viewer_zoom_geometry())
@@ -6120,7 +6122,12 @@ impl App {
         // close/cancel, quit, settings and text editing. (Re-run on every
         // frame, so it also re-enables the items once the sheet closes.)
         let modal = win.is_some_and(|w| w.ui.blocks_commands());
-        menu.block_for_modal(modal, command_allowed_under_modal);
+        // Clipboard/select-all items stay enabled (re-enabling them when a sheet's
+        // field gains focus would need extra state); dispatch drops them when no
+        // text field has focus. Undo/Redo are recomputed above every frame.
+        menu.block_for_modal(modal, |cmd| {
+            command_allowed_under_modal(cmd, text_focus || !matches!(cmd, catalog::EDIT_UNDO | catalog::EDIT_REDO))
+        });
     }
 
     fn submit_live_preview_for_window(&mut self, id: WindowId) {
@@ -6187,8 +6194,9 @@ impl App {
             self.flush_pending_filter_sync(id);
         }
         let blocked = self.windows.get(&id).is_some_and(|w| w.ui.blocks_commands());
+        let text_focus = self.windows.get(&id).is_some_and(|w| w.ctx.egui_wants_keyboard_input());
         for key in keys {
-            if blocked && !command_allowed_under_modal(key) {
+            if blocked && !command_allowed_under_modal(key, text_focus) {
                 continue;
             }
             self.dispatch(event_loop, Some(id), key, Vec::new());
@@ -7050,7 +7058,13 @@ impl App {
                     if let Some(win) = self.windows.get_mut(&id) {
                         let animate = !win.ui.extra.reduce_motion;
                         let target = (win.grid.tile_target() * f64::from(factor)).clamp(64.0, 320.0);
-                        let anchor = pos.map(|p| (f64::from(p[0]), f64::from(p[1])));
+                        // `pos` is local to the hovered pane: only anchor on it when that pane is
+                        // the primary grid. Over a secondary split pane the shared tile size still
+                        // changes (secondaries follow it every frame) without a foreign anchor.
+                        let over_secondary = win
+                            .pane_at_pointer(Some(PaneContentKind::Grid))
+                            .is_some_and(|pid| pid != win.workspace.focused_pane_id && win.extra_grids.contains_key(&pid));
+                        let anchor = pos.filter(|_| !over_secondary).map(|p| (f64::from(p[0]), f64::from(p[1])));
                         win.grid.zoom_to(target, anchor, animate, Instant::now());
                         win.dirty = true;
                         win.window.request_redraw();
@@ -7187,7 +7201,7 @@ impl App {
                     if let Some(win) = self.windows.get_mut(&id) {
                         match win.viewer_zoom_geometry() {
                             Some((vp, img, _)) if !win.ui.extra.reduce_motion => {
-                                win.viewer.animate_actual([vp[0] * 0.5, vp[1] * 0.5], vp, img, Instant::now());
+                                win.viewer.animate_actual_size(vp, img, Instant::now());
                             }
                             _ => win.viewer.set_actual(1.0),
                         }
@@ -11532,8 +11546,9 @@ impl App {
         // While a sheet or confirmation is open only close/cancel, quit and
         // text editing make sense; everything else is ignored.
         if window.is_none()
-            && !command_allowed_under_modal(id)
-            && target.and_then(|t| self.windows.get(&t)).is_some_and(|w| w.ui.blocks_commands())
+            && target.and_then(|t| self.windows.get(&t)).is_some_and(|w| {
+                w.ui.blocks_commands() && !command_allowed_under_modal(id, w.ctx.egui_wants_keyboard_input())
+            })
         {
             return;
         }

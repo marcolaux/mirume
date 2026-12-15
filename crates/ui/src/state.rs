@@ -1943,9 +1943,7 @@ impl WindowUi {
             || self.confirm_leave_team
             || self.confirm_remove_root.is_some()
             || self.confirm_clear_cache
-            || self.confirm_empty_bin
             || self.confirm_bin_selected.is_some()
-            || self.new_album_with_selection_open
             || self.update_ui.dialog_open
     }
 }
