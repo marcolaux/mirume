@@ -2088,6 +2088,9 @@ pub enum Action {
     GridScroll { delta_y: f32, zoom: bool },
     GridScrollFraction(f32),
     GridTileSize(f32),
+    /// Multiplies the grid tile size (pinch, ⌘-scroll, ⌘+/⌘−), eased. `pos` is the
+    /// pane-local pointer the zoom keeps still, if any.
+    GridZoom { factor: f32, pos: Option<[f32; 2]> },
     GridNav { key: GridKey, shift: bool, toggle: bool },
     ToggleGridShowOriginal,
     ToggleRawJpegCompanion,
@@ -2108,6 +2111,8 @@ pub enum Action {
     ViewerSetFit,
     ViewerSetActual,
     ViewerZoom { factor: f32, pos: [f32; 2] },
+    /// A discrete zoom step (⌘+/⌘−): eased, unlike pinch and wheel `ViewerZoom`.
+    ViewerZoomStep { factor: f32, pos: [f32; 2] },
     ViewerPan { delta: [f32; 2] },
     ViewerPanToNormalized([f32; 2]),
     SetCompare(CompareChoice),

@@ -37,7 +37,8 @@ fn draws_thumbnails_placeholders_and_rings_then_goes_idle() {
     let source = MemoryThumbnails(Arc::new(thumbs));
 
     let (w, h) = (400u32, 300u32);
-    let params = Params { viewport_w: w as f64, viewport_h: h as f64, tile: 100.0, ..Params::default() };
+    // Rows fill the width, so a 46 pt margin makes three 100 pt cells (3·100 + 2·4 + 2·46 = 400).
+    let params = Params { viewport_w: w as f64, viewport_h: h as f64, tile: 100.0, margin: 46.0, ..Params::default() };
     let mut model = GridModel::new(items, SortOrder::NewestFirst, params, 1.0);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let renderer = GridRenderer::new(&gpu.device, &gpu.queue, format, &source, RenderOptions { threads: 2, ..Default::default() })

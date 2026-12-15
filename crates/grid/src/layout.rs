@@ -101,6 +101,11 @@ pub struct Layout {
     pub params: Params,
     options: LayoutOptions,
     pub cols: u32,
+    /// The laid-out cell edge. In [`Mode::Grid`] this is `params.tile`
+    /// stretched so `cols` cells fill the row exactly (macOS Photos style);
+    /// `params.tile` stays the user's *target* size.
+    pub tile: f64,
+    /// `tile + gap`.
     pub pitch: f64,
     /// Left edge of the first column (grid) or top of the row (strip).
     pub cross_origin: f64,
@@ -110,6 +115,38 @@ pub struct Layout {
     pub count: u32,
 }
 
+/// Column count and stretched cell edge for a grid row.
+///
+/// Columns come from the target `tile` (`floor`, so cells are never smaller
+/// than asked for); the cell edge is then derived so the row fills the usable
+/// width exactly — no ragged margins and no jump when the window resizes.
+pub fn fill_columns(viewport_w: f64, margin: f64, gap: f64, tile: f64) -> (u32, f64) {
+    let usable = viewport_w - 2.0 * margin;
+    let pitch = tile + gap;
+    let cols = (((usable + gap) / pitch).floor().max(1.0)) as u32;
+    let filled = (usable - (cols - 1) as f64 * gap) / cols as f64;
+    // A viewport narrower than one cell keeps the target size (clipped).
+    (cols, if filled.is_finite() && filled >= tile { filled } else { tile })
+}
+
+/// Height of the filename caption strip below a cell of edge `tile`.
+///
+/// Ramps smoothly from nothing (`tile <= CAPTION_FADE_START`) to the full
+/// strip (`tile >= CAPTION_FADE_END`) so zooming never pops it in or out.
+pub fn caption_height(tile: f64) -> f64 {
+    CAPTION_STRIP * caption_fade(tile)
+}
+
+/// `0.0..=1.0` visibility of the caption at cell edge `tile` (smoothstep).
+pub fn caption_fade(tile: f64) -> f64 {
+    let t = ((tile - CAPTION_FADE_START) / (CAPTION_FADE_END - CAPTION_FADE_START)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub const CAPTION_STRIP: f64 = 22.0;
+pub const CAPTION_FADE_START: f64 = 72.0;
+pub const CAPTION_FADE_END: f64 = 100.0;
+
 impl Layout {
     pub fn new(runs: &[Run], count: u32, params: Params) -> Layout {
         Self::new_with_options(runs, count, params, LayoutOptions::default())
@@ -118,13 +155,11 @@ impl Layout {
     pub fn new_with_options(runs: &[Run], count: u32, params: Params, opts: LayoutOptions) -> Layout {
         let top_inset = if opts.top_inset.is_finite() { opts.top_inset.max(0.0) } else { 0.0 };
         let options = LayoutOptions { top_inset, group_by_day: opts.group_by_day };
-        let pitch = params.tile + params.gap;
         match params.mode {
             Mode::Grid => {
-                let usable = (params.viewport_w - 2.0 * params.margin + params.gap).max(pitch);
-                let cols = ((usable / pitch).floor() as u32).max(1);
-                let row_w = cols as f64 * pitch - params.gap;
-                let cross_origin = ((params.viewport_w - row_w) / 2.0).max(0.0);
+                let (cols, tile) = fill_columns(params.viewport_w, params.margin, params.gap, params.tile);
+                let pitch = tile + params.gap;
+                let cross_origin = params.margin.min((params.viewport_w / 2.0).max(0.0));
                 let start_y = params.margin + top_inset;
                 let mut y = start_y;
                 let sections = if options.group_by_day {
@@ -143,16 +178,18 @@ impl Layout {
                     Vec::new()
                 };
                 let extent = if sections.is_empty() { start_y + params.margin } else { y - params.gap + params.margin };
-                Layout { params, options, cols, pitch, cross_origin, sections, extent, count }
+                Layout { params, options, cols, tile, pitch, cross_origin, sections, extent, count }
             }
             Mode::Strip => Layout {
                 params,
                 options,
                 cols: count.max(1),
-                pitch,
+                tile: params.tile,
+                pitch: params.tile + params.gap,
                 cross_origin: ((params.viewport_h - params.tile) / 2.0).max(0.0),
                 sections: vec![Section { first: 0, count, day: 0, top: params.margin }],
-                extent: (2.0 * params.margin + count as f64 * pitch - params.gap).max(2.0 * params.margin),
+                extent: (2.0 * params.margin + count as f64 * (params.tile + params.gap) - params.gap)
+                    .max(2.0 * params.margin),
                 count,
             },
         }
@@ -206,7 +243,7 @@ impl Layout {
     }
 
     pub fn item_rect(&self, index: u32) -> Rect {
-        let tile = self.params.tile;
+        let tile = self.tile;
         match self.params.mode {
             Mode::Strip => Rect { x: self.params.margin + index as f64 * self.pitch, y: self.cross_origin, w: tile, h: tile },
             Mode::Grid => {
@@ -238,7 +275,7 @@ impl Layout {
         if self.count == 0 || to <= from {
             return;
         }
-        let tile = self.params.tile;
+        let tile = self.tile;
         match self.params.mode {
             Mode::Strip => {
                 let first = ((from - self.params.margin) / self.pitch).floor().max(0.0) as u32;
@@ -508,15 +545,57 @@ mod tests {
     fn grid_geometry() {
         let items = items(&[3, 17]);
         let layout = Layout::new(&day_runs(&items), items.len() as u32, params(Mode::Grid));
-        // (1000 - 40 + 10) / 160 = 6 columns, centred.
+        // (1000 - 40 + 10) / 160 = 6 columns; the cell stretches to fill: (960 - 50) / 6.
         assert_eq!(layout.cols, 6);
-        assert_eq!(layout.cross_origin, (1000.0 - (6.0 * 160.0 - 10.0)) / 2.0);
+        let tile = (960.0 - 50.0) / 6.0;
+        assert!((layout.tile - tile).abs() < 1e-9);
+        assert_eq!(layout.cross_origin, 20.0);
+        let pitch = tile + 10.0;
         // Section 0: header at 20, one row. Section 1 starts after it.
-        assert_eq!(layout.sections()[1].top, 20.0 + 30.0 + 160.0);
+        assert!((layout.sections()[1].top - (20.0 + 30.0 + pitch)).abs() < 1e-9);
         // 17 items: 3 rows.
-        assert_eq!(layout.extent, 20.0 + 30.0 + 160.0 + 30.0 + 3.0 * 160.0 - 10.0 + 20.0);
+        assert!((layout.extent - (20.0 + 30.0 + pitch + 30.0 + 3.0 * pitch - 10.0 + 20.0)).abs() < 1e-9);
         let r = layout.item_rect(3 + 7);
-        assert_eq!((r.x, r.y), (layout.cross_origin + 160.0, 210.0 + 30.0 + 160.0));
+        assert!((r.x - (20.0 + pitch)).abs() < 1e-9);
+        assert!((r.y - (20.0 + 30.0 + pitch + 30.0 + pitch)).abs() < 1e-9);
+        assert!((r.w - tile).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rows_fill_the_width_exactly_at_every_window_size() {
+        let items = items(&[40]);
+        let runs = day_runs(&items);
+        let mut last_cols = 0;
+        for w in (300..2400).step_by(7) {
+            let mut p = params(Mode::Grid);
+            p.viewport_w = w as f64;
+            let layout = Layout::new(&runs, items.len() as u32, p);
+            assert!(layout.tile >= p.tile - 1e-9, "never smaller than the target at {w}");
+            let right = layout.item_rect(layout.cols - 1).x + layout.tile;
+            assert!((layout.cross_origin - p.margin).abs() < 1e-9);
+            assert!((right - (w as f64 - p.margin)).abs() < 1e-6, "ragged right margin at {w}");
+            assert!(layout.cols >= last_cols, "columns only grow with width");
+            last_cols = layout.cols;
+        }
+        // Narrower than a single cell keeps the target size.
+        let mut p = params(Mode::Grid);
+        p.viewport_w = 100.0;
+        let l = Layout::new(&runs, items.len() as u32, p);
+        assert_eq!((l.cols, l.tile), (1, 150.0));
+    }
+
+    #[test]
+    fn caption_ramps_without_a_pop() {
+        assert_eq!(caption_height(40.0), 0.0);
+        assert_eq!(caption_height(CAPTION_FADE_START), 0.0);
+        assert_eq!(caption_height(CAPTION_FADE_END), CAPTION_STRIP);
+        assert_eq!(caption_height(400.0), CAPTION_STRIP);
+        let mut prev = 0.0;
+        for t in 60..120 {
+            let h = caption_height(t as f64);
+            assert!(h >= prev && h - prev < 2.5, "monotonic, no step at {t}");
+            prev = h;
+        }
     }
 
     #[test]
@@ -641,7 +720,7 @@ mod tests {
         for i in 0..items.len() as u32 {
             let rb = base.item_rect(i);
             let rs = shifted.item_rect(i);
-            assert_eq!((rs.x, rs.y), (rb.x, rb.y + inset));
+            assert!((rs.x - rb.x).abs() < 1e-9 && (rs.y - (rb.y + inset)).abs() < 1e-9);
             assert_eq!(shifted.hit(rs.x + 2.0, rs.y + 2.0), Some(Hit::Tile(i)));
             assert_eq!(shifted.hit(rs.x + rs.w + 4.0, rs.y + 2.0).filter(|h| *h == Hit::Tile(i)), None);
         }
@@ -685,7 +764,7 @@ mod tests {
         for col in 0..6u32 {
             let r = layout.item_rect(col);
             assert_eq!(r.y, row0_y);
-            assert_eq!(r.x, layout.cross_origin + f64::from(col) * layout.pitch);
+            assert!((r.x - (layout.cross_origin + f64::from(col) * layout.pitch)).abs() < 1e-9);
             assert_eq!(layout.hit(r.x + 4.0, r.y + 4.0), Some(Hit::Tile(col)));
         }
         // Items 6 and 7 sit on row 1 with zero header gap between row 0 and row 1.

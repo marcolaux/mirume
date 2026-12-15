@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use mirume_core::MediaKind;
 use mirume_develop::EditRecipe;
@@ -380,6 +381,47 @@ pub fn image_rect(img_w: f32, img_h: f32, vp_w: f32, vp_h: f32, zoom: ZoomMode) 
     [x, y, w, h]
 }
 
+/// Duration of an animated zoom (fit ↔ 100 %, zoom steps), seconds.
+pub const ZOOM_ANIM_SECS: f32 = 0.2;
+
+/// A running eased zoom between two concrete (scale, pan) states.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZoomAnim {
+    pub from_scale: f32,
+    pub from_pan: [f32; 2],
+    pub to_scale: f32,
+    pub to_pan: [f32; 2],
+    /// The mode to land in: `Fit` re-derives the fit scale exactly at the end.
+    pub to_fit: bool,
+    pub start: Instant,
+    pub secs: f32,
+}
+
+impl ZoomAnim {
+    /// `(scale, pan)` at `now` and whether the animation has finished.
+    ///
+    /// The scale moves geometrically (equal ratios per frame feel even), the
+    /// pan linearly in *scale*: an anchored zoom keeps its image point fixed
+    /// under the anchor exactly when pan is linear in scale, so the anchor
+    /// stays put through the whole ease.
+    pub fn at(&self, now: Instant) -> ([f32; 2], f32, bool) {
+        let t = now.saturating_duration_since(self.start).as_secs_f32() / self.secs.max(1e-3);
+        if t >= 1.0 {
+            return (self.to_pan, self.to_scale, true);
+        }
+        let e = ease_out_cubic(t);
+        let ratio = (self.to_scale / self.from_scale.max(1e-6)).max(1e-6);
+        let scale = self.from_scale * ratio.powf(e);
+        let span = self.to_scale - self.from_scale;
+        let k = if span.abs() > 1e-6 { ((scale - self.from_scale) / span).clamp(0.0, 1.0) } else { e };
+        let pan = [
+            self.from_pan[0] + (self.to_pan[0] - self.from_pan[0]) * k,
+            self.from_pan[1] + (self.to_pan[1] - self.from_pan[1]) * k,
+        ];
+        (pan, scale, false)
+    }
+}
+
 /// Cubic ease-out curve `1.0 - (1.0 - t)^3` for `t` clamped to `0.0..=1.0`.
 #[inline]
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -753,6 +795,7 @@ pub struct ViewerModel {
     multi_gap_px: f32,
     multi_min_cell_px: f32,
     zoom: ZoomMode,
+    zoom_anim: Option<ZoomAnim>,
     direction: i8,
     video_source: Option<VideoFrameSource>,
     log_profile: Option<LogProfile>,
@@ -798,6 +841,7 @@ impl ViewerModel {
             multi_gap_px: 12.0,
             multi_min_cell_px: 200.0,
             zoom: ZoomMode::Fit,
+            zoom_anim: None,
             direction: 1,
             video_source: None,
             log_profile: None,
@@ -1135,6 +1179,7 @@ impl ViewerModel {
             self.direction = if n >= prev { 1 } else { -1 };
         }
         self.current = next;
+        self.zoom_anim = None;
         self.zoom = ZoomMode::Fit;
         self.dirty = true;
         true
@@ -1158,6 +1203,7 @@ impl ViewerModel {
     }
 
     pub fn set_fit(&mut self) {
+        self.zoom_anim = None;
         if self.zoom != ZoomMode::Fit {
             self.zoom = ZoomMode::Fit;
             self.dirty = true;
@@ -1165,6 +1211,7 @@ impl ViewerModel {
     }
 
     pub fn set_actual(&mut self, scale: f32) {
+        self.zoom_anim = None;
         let scale = scale.clamp(MIN_ZOOM, MAX_ZOOM);
         let next = ZoomMode::Custom { scale, pan: [0.0, 0.0] };
         if self.zoom != next {
@@ -1178,11 +1225,24 @@ impl ViewerModel {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
+        // Pinch and wheel zoom track the fingers: they cancel any running ease.
+        self.zoom_anim = None;
+        let (scale, pan) = self.zoom_by_target(factor, anchor_px, viewport_px, img_px);
+        self.zoom = ZoomMode::Custom { scale, pan };
+        self.dirty = true;
+    }
+
+    /// The `(scale, pan)` a zoom by `factor` about `anchor_px` lands on, from
+    /// where the zoom is heading (the end of a running ease, else the current).
+    fn zoom_by_target(
+        &self,
+        factor: f32,
+        anchor_px: [f32; 2],
+        viewport_px: [f32; 2],
+        img_px: [f32; 2],
+    ) -> (f32, [f32; 2]) {
         let fit = fit_scale(img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
-        let (cur_scale, cur_pan) = match self.zoom {
-            ZoomMode::Fit => (fit, [0.0, 0.0]),
-            ZoomMode::Custom { scale, pan } => (scale, pan),
-        };
+        let (cur_scale, cur_pan) = self.zoom_destination(fit);
         let min_scale = (fit * 0.10).clamp(MIN_ZOOM, fit.min(MAX_ZOOM));
         let next_scale = (cur_scale * factor).clamp(min_scale, MAX_ZOOM);
         let ratio = next_scale / cur_scale.max(1e-6);
@@ -1192,13 +1252,136 @@ impl ViewerModel {
             rel_x - (rel_x - cur_pan[0]) * ratio,
             rel_y - (rel_y - cur_pan[1]) * ratio,
         ];
-        let clamped = clamp_pan(pan, next_scale, img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
-        self.zoom = ZoomMode::Custom { scale: next_scale, pan: clamped };
+        (next_scale, clamp_pan(pan, next_scale, img_px[0], img_px[1], viewport_px[0], viewport_px[1]))
+    }
+
+    /// Concrete `(scale, pan)` of the current zoom (a running ease's end).
+    fn zoom_destination(&self, fit: f32) -> (f32, [f32; 2]) {
+        if let Some(a) = self.zoom_anim {
+            return (a.to_scale, a.to_pan);
+        }
+        match self.zoom {
+            ZoomMode::Fit => (fit, [0.0, 0.0]),
+            ZoomMode::Custom { scale, pan } => (scale, pan),
+        }
+    }
+
+    /// Whether the zoom is (or is heading to) Fit.
+    fn heading_to_fit(&self) -> bool {
+        self.zoom_anim.map_or(self.zoom == ZoomMode::Fit, |a| a.to_fit)
+    }
+
+    /// Eases from the displayed zoom to `(to_scale, to_pan)` over [`ZOOM_ANIM_SECS`].
+    fn start_zoom_anim(
+        &mut self,
+        to_scale: f32,
+        to_pan: [f32; 2],
+        to_fit: bool,
+        viewport_px: [f32; 2],
+        img_px: [f32; 2],
+        now: Instant,
+    ) {
+        let fit = fit_scale(img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
+        let (from_scale, from_pan) = match self.zoom {
+            ZoomMode::Fit => (fit, [0.0, 0.0]),
+            ZoomMode::Custom { scale, pan } => (scale, pan),
+        };
+        if (from_scale - to_scale).abs() < 1e-5 && from_pan == to_pan {
+            self.zoom_anim = None;
+            self.zoom = if to_fit { ZoomMode::Fit } else { ZoomMode::Custom { scale: to_scale, pan: to_pan } };
+            self.dirty = true;
+            return;
+        }
+        self.zoom_anim = Some(ZoomAnim {
+            from_scale,
+            from_pan,
+            to_scale,
+            to_pan,
+            to_fit,
+            start: now,
+            secs: ZOOM_ANIM_SECS,
+        });
+        self.zoom = ZoomMode::Custom { scale: from_scale, pan: from_pan };
         self.dirty = true;
+    }
+
+    /// Eased [`Self::zoom_by`] for discrete steps (`⌘+` / `⌘−`): successive
+    /// steps accumulate from where the ease is heading.
+    pub fn animate_zoom_by(
+        &mut self,
+        factor: f32,
+        anchor_px: [f32; 2],
+        viewport_px: [f32; 2],
+        img_px: [f32; 2],
+        now: Instant,
+    ) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let (scale, pan) = self.zoom_by_target(factor, anchor_px, viewport_px, img_px);
+        self.start_zoom_anim(scale, pan, false, viewport_px, img_px, now);
+    }
+
+    /// Eased fit (`⌘0`, inspector, double-click out of a zoom).
+    pub fn animate_fit(&mut self, viewport_px: [f32; 2], img_px: [f32; 2], now: Instant) {
+        let fit = fit_scale(img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
+        self.start_zoom_anim(fit, [0.0, 0.0], true, viewport_px, img_px, now);
+    }
+
+    /// Eased 100 % about `anchor_px`.
+    pub fn animate_actual(&mut self, anchor_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2], now: Instant) {
+        let fit = fit_scale(img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
+        let (scale, pan) = self.actual_target(fit, anchor_px, viewport_px, img_px);
+        self.start_zoom_anim(scale, pan, false, viewport_px, img_px, now);
+    }
+
+    fn actual_target(&self, fit: f32, anchor_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) -> (f32, [f32; 2]) {
+        let target = (if (fit - 1.0).abs() > 0.01 { 1.0f32 } else { 2.0 }).clamp(MIN_ZOOM, MAX_ZOOM);
+        let (cur_scale, cur_pan) = self.zoom_destination(fit);
+        let ratio = target / cur_scale.max(1e-6);
+        let rel_x = anchor_px[0] - viewport_px[0] * 0.5;
+        let rel_y = anchor_px[1] - viewport_px[1] * 0.5;
+        let pan = [rel_x - (rel_x - cur_pan[0]) * ratio, rel_y - (rel_y - cur_pan[1]) * ratio];
+        (target, clamp_pan(pan, target, img_px[0], img_px[1], viewport_px[0], viewport_px[1]))
+    }
+
+    /// Eased fit ↔ 100 % at `anchor_px` (double-click, smart-zoom tap, `Z`).
+    pub fn animate_toggle_fit_or_actual(
+        &mut self,
+        anchor_px: [f32; 2],
+        viewport_px: [f32; 2],
+        img_px: [f32; 2],
+        now: Instant,
+    ) {
+        if self.heading_to_fit() {
+            self.animate_actual(anchor_px, viewport_px, img_px, now);
+        } else {
+            self.animate_fit(viewport_px, img_px, now);
+        }
+    }
+
+    /// Whether a zoom ease is running (the caller keeps repainting).
+    pub fn is_zoom_animating(&self) -> bool {
+        self.zoom_anim.is_some()
+    }
+
+    /// Advances a running zoom ease to `now`; `true` while more frames are needed.
+    pub fn tick_zoom(&mut self, now: Instant) -> bool {
+        let Some(a) = self.zoom_anim else { return false };
+        let (pan, scale, done) = a.at(now);
+        if done {
+            self.zoom_anim = None;
+            self.zoom = if a.to_fit { ZoomMode::Fit } else { ZoomMode::Custom { scale, pan } };
+        } else {
+            self.zoom = ZoomMode::Custom { scale, pan };
+        }
+        self.dirty = true;
+        !done
     }
 
     /// Pans the zoomed image by `delta_px` (in physical pixels).
     pub fn pan_by(&mut self, delta_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
+        self.zoom_anim = None;
         let ZoomMode::Custom { scale, pan } = self.zoom else { return };
         let next_pan = clamp_pan(
             [pan[0] + delta_px[0], pan[1] + delta_px[1]],
@@ -1238,6 +1421,7 @@ impl ViewerModel {
 
     /// Centres the zoomed viewport on normalized image point `center` (`0..=1`).
     pub fn pan_to_normalized(&mut self, center: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
+        self.zoom_anim = None;
         let ZoomMode::Custom { scale, pan } = self.zoom else { return };
         let cx = center[0].clamp(0.0, 1.0);
         let cy = center[1].clamp(0.0, 1.0);
@@ -1331,6 +1515,90 @@ impl ViewerModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    const VP: [f32; 2] = [1000.0, 800.0];
+    const IMG: [f32; 2] = [6000.0, 4000.0];
+
+    fn point_under(m: &ViewerModel, anchor: [f32; 2]) -> [f32; 2] {
+        let [x, y, w, h] = m.canvas_image_rect(VP, IMG);
+        [(anchor[0] - x) / w, (anchor[1] - y) / h]
+    }
+
+    #[test]
+    fn toggle_animates_fit_to_actual_keeping_the_anchor_then_back_to_fit() {
+        let mut m = ViewerModel::new();
+        let t0 = Instant::now();
+        let anchor = [620.0, 330.0];
+        let before = point_under(&m, anchor);
+        m.animate_toggle_fit_or_actual(anchor, VP, IMG, t0);
+        assert!(m.is_zoom_animating());
+        // Nothing has moved at t = 0; the zoom stays in Fit's geometry.
+        assert!((point_under(&m, anchor)[0] - before[0]).abs() < 1e-4);
+        let mut last_scale: f32 = 0.0;
+        for ms in [16u64, 50, 100, 150, 190] {
+            assert!(m.tick_zoom(t0 + Duration::from_millis(ms)));
+            let ZoomMode::Custom { scale, .. } = m.zoom() else { panic!("mid-flight is Custom") };
+            assert!(scale > last_scale.max(fit_scale(IMG[0], IMG[1], VP[0], VP[1]) - 1e-6));
+            last_scale = scale;
+            let now_under = point_under(&m, anchor);
+            assert!(
+                (now_under[0] - before[0]).abs() < 2e-3 && (now_under[1] - before[1]).abs() < 2e-3,
+                "anchor drifted at {ms} ms: {now_under:?} vs {before:?}"
+            );
+        }
+        assert!(!m.tick_zoom(t0 + Duration::from_millis(250)));
+        assert!(!m.is_zoom_animating());
+        let ZoomMode::Custom { scale, .. } = m.zoom() else { panic!("100 %") };
+        assert_eq!(scale, 1.0);
+
+        // Back out: lands on Fit exactly, not an approximation of it.
+        m.animate_toggle_fit_or_actual(anchor, VP, IMG, t0);
+        m.tick_zoom(t0 + Duration::from_millis(100));
+        assert!(m.is_zoom_animating());
+        m.tick_zoom(t0 + Duration::from_millis(400));
+        assert_eq!(m.zoom(), ZoomMode::Fit);
+    }
+
+    #[test]
+    fn repeated_zoom_steps_accumulate_and_pinch_cancels_the_ease() {
+        let mut m = ViewerModel::new();
+        let t0 = Instant::now();
+        let c = [VP[0] * 0.5, VP[1] * 0.5];
+        m.animate_zoom_by(1.25, c, VP, IMG, t0);
+        m.animate_zoom_by(1.25, c, VP, IMG, t0 + Duration::from_millis(30));
+        let fit = fit_scale(IMG[0], IMG[1], VP[0], VP[1]);
+        m.tick_zoom(t0 + Duration::from_secs(2));
+        let ZoomMode::Custom { scale, .. } = m.zoom() else { panic!() };
+        assert!((scale - fit * 1.25 * 1.25).abs() < 1e-4, "{scale} vs {}", fit * 1.5625);
+
+        m.animate_zoom_by(1.25, c, VP, IMG, t0);
+        assert!(m.is_zoom_animating());
+        m.zoom_by(1.01, c, VP, IMG);
+        assert!(!m.is_zoom_animating(), "pinch / wheel zoom is immediate and wins");
+    }
+
+    #[test]
+    fn zoom_anim_endpoints_and_monotonic_scale() {
+        let t0 = Instant::now();
+        let a = ZoomAnim {
+            from_scale: 0.2,
+            from_pan: [0.0, 0.0],
+            to_scale: 1.0,
+            to_pan: [-100.0, 40.0],
+            to_fit: false,
+            start: t0,
+            secs: 0.2,
+        };
+        assert_eq!(a.at(t0), ([0.0, 0.0], 0.2, false));
+        assert_eq!(a.at(t0 + Duration::from_millis(200)), ([-100.0, 40.0], 1.0, true));
+        let mut prev = 0.2;
+        for ms in (10..200).step_by(10) {
+            let (_, s, done) = a.at(t0 + Duration::from_millis(ms));
+            assert!(!done && s > prev && s < 1.0);
+            prev = s;
+        }
+    }
 
     fn items(n: i64) -> Arc<Vec<ViewerItem>> {
         Arc::new(
