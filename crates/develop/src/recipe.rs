@@ -1794,6 +1794,15 @@ pub struct EditHistory {
     states: Vec<EditRecipe>,
     cursor: usize,
     limit: usize,
+    /// Process-unique stamp, renewed whenever `states` change (`new`, `push`),
+    /// so callers can cache derived data such as `step_labels`.
+    revision: u64,
+}
+
+static HISTORY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_history_revision() -> u64 {
+    HISTORY_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Default for EditHistory {
@@ -1806,7 +1815,7 @@ impl EditHistory {
     pub const DEFAULT_LIMIT: usize = 128;
 
     pub fn new(initial: EditRecipe) -> Self {
-        Self { states: vec![initial.normalized()], cursor: 0, limit: Self::DEFAULT_LIMIT }
+        Self { states: vec![initial.normalized()], cursor: 0, limit: Self::DEFAULT_LIMIT, revision: next_history_revision() }
     }
 
     pub fn current(&self) -> &EditRecipe {
@@ -1834,7 +1843,13 @@ impl EditHistory {
             self.states.drain(0..excess);
         }
         self.cursor = self.states.len() - 1;
+        self.revision = next_history_revision();
         true
+    }
+
+    /// Stamp that changes whenever the stored states do (not on undo/redo).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn undo(&mut self) -> Option<&EditRecipe> {

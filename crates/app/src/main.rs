@@ -1493,6 +1493,8 @@ struct Win {
     /// Last committed master/copy recipe awaiting the opt-in develop `.xmp` sidecar write.
     pending_xmp_edit: Option<(i64, Option<String>, EditRecipe)>,
     cached_multi_exif: Option<(Vec<i64>, u64, Option<MultiExifSummaryUi>)>,
+    /// `EditHistory::step_labels()` cached per `EditHistory::revision()` (rebuilt only when a step is pushed).
+    history_labels_cache: Option<(u64, std::rc::Rc<Vec<String>>)>,
     /// Cached metadata/notes/tags/snapshots/copies for the currently selected item.
     selected_meta: Option<SelectedMeta>,
     /// Active virtual copy ID for the selected item (`None` = Master).
@@ -4413,6 +4415,7 @@ impl App {
             pane_rects_pts: Vec::new(),
             pending_xmp_edit: None,
             cached_multi_exif: None,
+            history_labels_cache: None,
             selected_meta: None,
             active_copy_id: None,
             active_edit: None,
@@ -5213,8 +5216,20 @@ impl App {
             (srgb, s.zone)
         });
 
-        let history_entries: Vec<String> =
-            win.active_edit.as_ref().map(|e| e.history.step_labels()).unwrap_or_default();
+        let history_entries: std::rc::Rc<Vec<String>> = match win.active_edit.as_ref() {
+            Some(e) => {
+                let rev = e.history.revision();
+                match &win.history_labels_cache {
+                    Some((r, labels)) if *r == rev => labels.clone(),
+                    _ => {
+                        let labels = std::rc::Rc::new(e.history.step_labels());
+                        win.history_labels_cache = Some((rev, labels.clone()));
+                        labels
+                    }
+                }
+            }
+            None => std::rc::Rc::new(Vec::new()),
+        };
         let history_cursor = win.active_edit.as_ref().map_or(0, |e| e.history.cursor());
 
         let scale_f32 = (win.window.scale_factor() as f32).max(1.0);

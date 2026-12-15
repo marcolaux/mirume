@@ -69,6 +69,30 @@ const OVERVIEW_NAV_CTRL_H: f32 = 22.0;
 const OVERVIEW_GAP: f32 = 8.0;
 const PINNED_HEADER_H: f32 = 26.0;
 const PINNED_LIST_H: f32 = 112.0;
+/// A pinned list is never shorter than one row / the empty hint.
+const PINNED_LIST_MIN_H: f32 = 36.0;
+/// Row pitch inside a pinned list (20 pt row + 2 pt gap).
+const PINNED_ROW_PITCH: f32 = 22.0;
+/// The tool scroll area keeps at least this much height before the pinned
+/// lists start to shrink.
+const MIN_TOOL_SCROLL_H: f32 = 160.0;
+
+/// Height of a pinned snapshots/history list holding `rows` rows: content-sized,
+/// at least one row (or the empty hint), at most `cap` (≤ [`PINNED_LIST_H`]).
+fn pinned_list_height(rows: usize, cap: f32) -> f32 {
+    (rows as f32 * PINNED_ROW_PITCH + 6.0).clamp(PINNED_LIST_MIN_H, cap.clamp(PINNED_LIST_MIN_H, PINNED_LIST_H))
+}
+
+/// Largest per-list cap (112 → 36 pt) for which the footer still leaves the
+/// tool scroll area [`MIN_TOOL_SCROLL_H`] out of `available` height.
+fn pinned_list_cap(st: &WindowUi, snap_creating: bool, n_snap: usize, n_hist: usize, available: f32) -> f32 {
+    let budget = available - MIN_TOOL_SCROLL_H;
+    let mut cap = PINNED_LIST_H;
+    while cap > PINNED_LIST_MIN_H && pinned_footer_height(st, snap_creating, n_snap, n_hist, cap) > budget {
+        cap -= 8.0;
+    }
+    cap.max(PINNED_LIST_MIN_H)
+}
 
 /// Strict color-grading guardrail: the Inspector background is ALWAYS `alpha = 255`
 /// opaque neutral so desktop wallpaper hues never bias color judgement.
@@ -1484,8 +1508,6 @@ fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
 
     let full_rect = ui.max_rect();
     let footer_bottom = (full_rect.max.y - bottom_clearance).max(full_rect.min.y + 80.0);
-    let footer_h = pinned_footer_height(st, snap_creating);
-    let ideal_footer_top = (footer_bottom - footer_h).max(full_rect.min.y + 80.0);
 
     // ── Top 1 (Advanced only): 7-Icon Tab Bar + 1px Hairline ────────────────
     if st.edit_mode == EditMode::Advanced {
@@ -1541,6 +1563,10 @@ fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
 
     // ── Middle (Scrollable Tool Area) — exact height above Pinned Footer ────
     let current_y = ui.cursor().top();
+    let (n_snap, n_hist) = (f.selected_snapshots.len(), f.history_entries.len());
+    let list_cap = pinned_list_cap(st, snap_creating, n_snap, n_hist, footer_bottom - current_y);
+    let footer_h = pinned_footer_height(st, snap_creating, n_snap, n_hist, list_cap);
+    let ideal_footer_top = (footer_bottom - footer_h).max(full_rect.min.y + 80.0);
     let scroll_h = (ideal_footer_top - current_y).max(60.0);
     let actual_footer_top = (current_y + scroll_h).min(footer_bottom);
 
@@ -1581,7 +1607,7 @@ fn show_edit_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Outpu
     if footer_rect.height() > 1.0 {
         ui.scope_builder(UiBuilder::new().max_rect(footer_rect), |ui| {
             ui.set_clip_rect(footer_rect.intersect(ui.clip_rect()));
-            show_pinned_history_footer(ui, p, st, f, out, snap_creating_id, snap_creating);
+            show_pinned_history_footer(ui, p, st, f, out, snap_creating_id, snap_creating, list_cap);
         });
     }
 
@@ -4802,7 +4828,7 @@ fn curve_channel_button(ui: &mut Ui, p: &Palette, label: &str, tint: Color32, ac
 
 // ---- Pinned Snapshots & History Footer (Outside Tool Scroll!) --------------------
 
-fn pinned_footer_height(st: &WindowUi, snap_creating: bool) -> f32 {
+fn pinned_footer_height(st: &WindowUi, snap_creating: bool, n_snap: usize, n_hist: usize, cap: f32) -> f32 {
     let mut h = 0.0;
     // Snapshots header + hairline
     h += 1.0 + PINNED_HEADER_H;
@@ -4810,12 +4836,12 @@ fn pinned_footer_height(st: &WindowUi, snap_creating: bool) -> f32 {
         if snap_creating {
             h += 28.0;
         }
-        h += 4.0 + PINNED_LIST_H + 6.0;
+        h += 4.0 + pinned_list_height(n_snap, cap) + 6.0;
     }
     // History header + hairline
     h += 1.0 + PINNED_HEADER_H;
     if st.history_open {
-        h += 4.0 + PINNED_LIST_H + 6.0;
+        h += 4.0 + pinned_list_height(n_hist, cap) + 6.0;
     }
     h
 }
@@ -4830,6 +4856,7 @@ fn default_snapshot_name(existing_count: usize) -> String {
     format!("Snapshot {}", existing_count + 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_pinned_history_footer(
     ui: &mut Ui,
     p: &Palette,
@@ -4838,6 +4865,7 @@ fn show_pinned_history_footer(
     out: &mut Output,
     snap_creating_id: egui::Id,
     mut snap_creating: bool,
+    list_cap: f32,
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let x_range = ui.max_rect().x_range();
@@ -4950,7 +4978,7 @@ fn show_pinned_history_footer(
                 }
 
                 let avail_w = ui.available_width().max(80.0);
-                let (box_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, PINNED_LIST_H), Sense::hover());
+                let (box_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, pinned_list_height(f.selected_snapshots.len(), list_cap)), Sense::hover());
                 if ui.is_rect_visible(box_rect) {
                     let radius = CornerRadius::same(6);
                     ui.painter().rect_filled(box_rect, radius, well_bg);
@@ -4974,6 +5002,7 @@ fn show_pinned_history_footer(
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("pinned-snapshots-scroll")
+                            .min_scrolled_height(0.0)
                             .max_height(inner.height().max(24.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -5042,7 +5071,7 @@ fn show_pinned_history_footer(
             .inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 6 })
             .show(ui, |ui| {
                 let avail_w = ui.available_width().max(80.0);
-                let (box_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, PINNED_LIST_H), Sense::hover());
+                let (box_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, pinned_list_height(f.history_entries.len(), list_cap)), Sense::hover());
                 if ui.is_rect_visible(box_rect) {
                     let radius = CornerRadius::same(6);
                     ui.painter().rect_filled(box_rect, radius, well_bg);
@@ -5066,6 +5095,7 @@ fn show_pinned_history_footer(
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("pinned-history-scroll")
+                            .min_scrolled_height(0.0)
                             .max_height(inner.height().max(24.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -6447,15 +6477,27 @@ mod tests {
         assert!(r_thumb.height() > r_thumb.width());
 
         let mut st = WindowUi::default();
-        let h_closed = pinned_footer_height(&st, false);
+        let h_closed = pinned_footer_height(&st, false, 0, 0, PINNED_LIST_H);
         st.snapshots_open = true;
-        let h_snap = pinned_footer_height(&st, false);
+        let h_snap = pinned_footer_height(&st, false, 0, 0, PINNED_LIST_H);
         assert!(h_snap > h_closed);
         st.history_open = true;
-        let h_both = pinned_footer_height(&st, false);
+        let h_both = pinned_footer_height(&st, false, 0, 0, PINNED_LIST_H);
         assert!(h_both > h_snap);
-        let h_creating = pinned_footer_height(&st, true);
+        let h_creating = pinned_footer_height(&st, true, 0, 0, PINNED_LIST_H);
         assert!(h_creating > h_both);
+
+        // Lists are content-sized: one row minimum, capped at 112 pt.
+        assert_eq!(pinned_list_height(0, PINNED_LIST_H), PINNED_LIST_MIN_H);
+        assert_eq!(pinned_list_height(1, PINNED_LIST_H), PINNED_LIST_MIN_H);
+        assert!(pinned_list_height(3, PINNED_LIST_H) > PINNED_LIST_MIN_H);
+        assert_eq!(pinned_list_height(500, PINNED_LIST_H), PINNED_LIST_H);
+        assert_eq!(pinned_list_height(500, 60.0), 60.0);
+        // A short panel shrinks the lists so the tool scroll area keeps its height.
+        let tall = pinned_list_cap(&st, false, 50, 50, 2000.0);
+        let short = pinned_list_cap(&st, false, 50, 50, 420.0);
+        assert_eq!(tall, PINNED_LIST_H);
+        assert!(short < tall && short >= PINNED_LIST_MIN_H);
 
         // Verify actual rendered height never exceeds pinned_footer_height (no clipped History row!)
         let tr = Tr::new(Language::English);
@@ -6536,7 +6578,7 @@ mod tests {
         };
         for (snaps, hist_open) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut s = WindowUi { snapshots_open: snaps, history_open: hist_open, ..WindowUi::default() };
-            let budget = pinned_footer_height(&s, false);
+            let budget = pinned_footer_height(&s, false, frame.selected_snapshots.len(), frame.history_entries.len(), PINNED_LIST_H);
             let mut measured = 0.0_f32;
             let mut raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(292.0, 600.0))),
@@ -6553,6 +6595,7 @@ mod tests {
                         &mut out,
                         egui::Id::unique("test-snap-creating"),
                         false,
+                        PINNED_LIST_H,
                     );
                 });
                 measured = resp.response.rect.height();
