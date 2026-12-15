@@ -134,6 +134,53 @@ pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_premultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
 }
 
+// ============================================================================
+// 2b. macOS menu / popup list style
+// ============================================================================
+
+/// Style modifier giving an egui popup (`Popup::menu`, `ComboBox::popup_style`,
+/// `context_menu`) the metrics of a native `NSMenu`: 22 pt rows, a rounded
+/// accent-coloured selection pill (radius 4) with white text, no hover border,
+/// and dimmed disabled items. The panel itself (10 pt radius, hairline,
+/// shadow, 5 pt padding) comes from the global visuals set in
+/// [`crate::theme::apply`].
+///
+/// Opt in per call site: `.popup_style(design::macos_menu_style(p))` /
+/// `.style(design::macos_menu_style(p))`.
+pub fn macos_menu_style(p: &Palette) -> egui::style::StyleModifier {
+    let accent = p.accent;
+    let on_accent = p.on_accent;
+    egui::style::StyleModifier::from(move |style: &mut egui::Style| {
+        style.spacing.button_padding = Vec2::new(8.0, 0.0);
+        style.spacing.interact_size.y = 22.0;
+        style.spacing.item_spacing.y = 0.0;
+        let v = &mut style.visuals;
+        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        v.widgets.inactive.bg_stroke = Stroke::NONE;
+        for w in [&mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.weak_bg_fill = accent;
+            w.bg_fill = accent;
+            w.bg_stroke = Stroke::NONE;
+            w.fg_stroke = Stroke::new(1.0, on_accent);
+            w.corner_radius = CornerRadius::same(Radius::MICRO);
+            w.expansion = 0.0;
+        }
+        v.selection.bg_fill = accent;
+        v.selection.stroke = Stroke::new(1.0, on_accent);
+    })
+}
+
+/// Hairline separator inset 5 pt from either side, as in `NSMenu`.
+pub fn menu_separator(ui: &mut Ui, p: &Palette) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 9.0), Sense::hover());
+    let y = rect.center().y.round() + 0.5;
+    ui.painter().line_segment(
+        [Pos2::new(rect.left() + 5.0, y), Pos2::new(rect.right() - 5.0, y)],
+        Stroke::new(1.0, p.hairline),
+    );
+}
+
 /// Opaque preferences-window background canvas.
 #[inline]
 pub fn preferences_canvas(p: &Palette) -> Color32 {

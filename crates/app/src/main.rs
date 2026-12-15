@@ -1379,6 +1379,23 @@ struct ChromeTarget {
     size: (u32, u32),
 }
 
+/// Commands that stay live while a modal sheet / confirmation is open.
+fn command_allowed_under_modal(id: CommandId) -> bool {
+    matches!(
+        id,
+        catalog::APP_QUIT
+            | catalog::APP_SETTINGS
+            | catalog::WINDOW_CLOSE
+            | catalog::WINDOW_FULL_SCREEN
+            | catalog::EDIT_CUT
+            | catalog::EDIT_COPY
+            | catalog::EDIT_PASTE
+            | catalog::EDIT_SELECT_ALL
+            | catalog::EDIT_UNDO
+            | catalog::EDIT_REDO
+    )
+}
+
 /// Dedicated single-instance native macOS Preferences / Settings window.
 struct SettingsWin {
     window: Arc<Window>,
@@ -1392,6 +1409,9 @@ struct SettingsWin {
     next_repaint: Option<Instant>,
     last_ticket: u64,
     want_present: Arc<AtomicBool>,
+    /// Events queued by menu-driven text-editing commands (⌘C/⌘X/⌘V/⌘A/⌘Z)
+    /// while this window is key; drained into the next egui frame.
+    injected: Vec<egui::Event>,
 }
 
 struct SelectedMeta {
@@ -4576,6 +4596,7 @@ impl App {
             next_repaint: None,
             last_ticket: 0,
             want_present,
+            injected: Vec::new(),
         });
     }
 
@@ -4613,7 +4634,8 @@ impl App {
         sw.ui.immich_settings.asset_count = self.snapshot.immich_all_count;
         sw.ui.update_ui = updater_state.to_ui_state(false);
 
-        let raw = sw.state.take_egui_input(&sw.window);
+        let mut raw = sw.state.take_egui_input(&sw.window);
+        raw.events.append(&mut sw.injected);
         let default_scope = SidebarScope::AllMedia;
         let default_filter = GridFilter::default();
         let empty_roots: &[PathBuf] = &[];
@@ -6000,6 +6022,7 @@ impl App {
         let selected_has_edit =
             win.is_some_and(|w| w.active_edit.as_ref().is_some_and(|e| !e.recipe.is_visually_neutral()));
         let edit_disabled = win.is_some_and(Win::is_edit_mode_disabled);
+        menu.release_modal(win.is_some_and(|w| w.ui.blocks_commands()));
 
         menu.set_command_enabled(catalog::EDIT_UNDO, can_undo_edit);
         menu.set_command_enabled(catalog::EDIT_REDO, can_redo_edit);
@@ -6038,6 +6061,11 @@ impl App {
         menu.set_command_enabled(catalog::APP_CHECK_UPDATES, self.updater.state().can_check);
         menu.set_command_enabled(catalog::DEVELOP_RESET, selected_has_edit && !edit_disabled);
         menu.set_command_enabled(catalog::TAB_REOPEN, can_reopen_tab);
+        // A sheet or confirmation owns the window: grey out everything except
+        // close/cancel, quit, settings and text editing. (Re-run on every
+        // frame, so it also re-enables the items once the sheet closes.)
+        let modal = win.is_some_and(|w| w.ui.blocks_commands());
+        menu.block_for_modal(modal, command_allowed_under_modal);
     }
 
     fn submit_live_preview_for_window(&mut self, id: WindowId) {
@@ -6103,7 +6131,11 @@ impl App {
         if acts_on_items {
             self.flush_pending_filter_sync(id);
         }
+        let blocked = self.windows.get(&id).is_some_and(|w| w.ui.blocks_commands());
         for key in keys {
+            if blocked && !command_allowed_under_modal(key) {
+                continue;
+            }
             self.dispatch(event_loop, Some(id), key, Vec::new());
         }
         let mut hover_preview_requested = false;
@@ -11361,9 +11393,50 @@ impl App {
         }
     }
 
+    /// Routes a menu-driven text-editing command to the Settings window's
+    /// focused egui text field. Non-editing commands are ignored there.
+    fn dispatch_to_settings_window(&mut self, id: CommandId) {
+        let Some(sw) = self.settings_window.as_mut() else { return };
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        match id {
+            catalog::EDIT_COPY => sw.injected.push(egui::Event::Copy),
+            catalog::EDIT_CUT => sw.injected.push(egui::Event::Cut),
+            catalog::EDIT_PASTE => {
+                if let Some(text) = sw.state.clipboard_text() {
+                    sw.injected.push(egui::Event::Paste(text));
+                }
+            }
+            catalog::EDIT_SELECT_ALL => sw.injected.push(key(egui::Key::A, egui::Modifiers::COMMAND)),
+            catalog::EDIT_UNDO => sw.injected.push(key(egui::Key::Z, egui::Modifiers::COMMAND)),
+            catalog::EDIT_REDO => {
+                sw.injected.push(key(egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT));
+            }
+            _ => return,
+        }
+        sw.dirty = true;
+        sw.window.request_redraw();
+    }
+
     fn dispatch(&mut self, event_loop: &ActiveEventLoop, window: Option<WindowId>, id: CommandId, args: Vec<String>) {
         let Some(spec) = self.registry.spec(id.0).copied() else { return };
+        // Menu accelerators arrive without a window. When the Settings window is
+        // key, text-editing commands belong to *its* focused field, and library
+        // commands must not leak through to the window behind it.
+        let settings_key = window.is_none() && self.settings_window.as_ref().is_some_and(|sw| sw.window.has_focus());
+        if settings_key && !matches!(id, catalog::APP_QUIT | catalog::APP_SETTINGS | catalog::WINDOW_CLOSE | catalog::WINDOW_NEW)
+        {
+            self.dispatch_to_settings_window(id);
+            return;
+        }
         let target = window.or(self.focused).filter(|w| self.windows.contains_key(w));
+        // While a sheet or confirmation is open only close/cancel, quit and
+        // text editing make sense; everything else is ignored.
+        if window.is_none()
+            && !command_allowed_under_modal(id)
+            && target.and_then(|t| self.windows.get(&t)).is_some_and(|w| w.ui.blocks_commands())
+        {
+            return;
+        }
         let edit_disabled = target
             .and_then(|t| self.windows.get(&t))
             .is_some_and(Win::is_edit_mode_disabled);

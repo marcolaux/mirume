@@ -38,6 +38,8 @@ static PRESET_UID_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Renders every open modal sheet and floating progress pill for the window.
 pub fn show_all_dialogs(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let ctx = ui.ctx();
+    let reduce_motion = st.extra.reduce_motion;
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mirume-reduce-motion"), reduce_motion));
     smart_album_editor_sheet(ctx, st, f, out);
     multi_recipe_export_sheet(ctx, st, f, out);
     export_progress_pill(ctx, st, f, out);
@@ -64,6 +66,106 @@ fn enter_pressed_outside_multiline(ctx: &egui::Context) -> bool {
         return false;
     }
     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+}
+
+/// Return never confirms a destructive action (macOS HIG: Cancel is the default
+/// button of a destructive confirmation); the explicit shortcut is ⌘⌫.
+fn consume_destructive_confirm(ctx: &egui::Context) -> bool {
+    if egui::Popup::is_any_open(ctx) {
+        return false;
+    }
+    ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Backspace))
+}
+
+// ============================================================================
+// macOS-style sheet presentation: dimming scrim, top-center attachment,
+// ~180 ms ease-out fade + slide, 20 pt padding, shared radius/shadow tokens.
+// ============================================================================
+
+/// Duration of the sheet fade/slide-in, seconds.
+const SHEET_ANIM_SECS: f64 = 0.18;
+/// Distance below the top edge of the window where a sheet attaches.
+const SHEET_TOP_INSET: f32 = 40.0;
+/// Vertical slide distance during the entrance animation.
+const SHEET_SLIDE: f32 = 14.0;
+
+/// Per-frame presentation state of one sheet.
+#[derive(Clone, Copy)]
+struct SheetFx {
+    key: &'static str,
+    /// Eased entrance progress, `0.0..=1.0`.
+    t: f32,
+    /// True on the first frame a sheet is shown (used for initial focus).
+    first: bool,
+}
+
+impl SheetFx {
+    /// Advances the entrance animation, paints the scrim over the owning
+    /// window and returns the state to build the sheet window with.
+    fn begin(ctx: &egui::Context, key: &'static str) -> Self {
+        let id = egui::Id::unique(("mirume-sheet-fx", key));
+        let now = ctx.input(|i| i.time);
+        let pass = ctx.cumulative_pass_nr();
+        let (start, last) = ctx.data(|d| d.get_temp::<(f64, u64)>(id)).unwrap_or((now, 0));
+        let first = last == 0 || last.saturating_add(1) < pass;
+        let start = if first { now } else { start };
+        ctx.data_mut(|d| d.insert_temp(id, (start, pass)));
+        let reduce = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("mirume-reduce-motion"))).unwrap_or(false);
+        let raw = if reduce { 1.0 } else { ((now - start) / SHEET_ANIM_SECS).clamp(0.0, 1.0) as f32 };
+        if raw < 1.0 {
+            ctx.request_repaint();
+        }
+        let t = egui::emath::easing::cubic_out(raw);
+        let dark = ctx.global_style().visuals.dark_mode;
+        let alpha = (if dark { 120.0 } else { 70.0 } * t) as u8;
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique((key, "scrim")))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(alpha));
+            });
+        Self { key, t, first }
+    }
+
+    /// Builds the sheet window: attached top-centre, no title bar, opaque
+    /// elevated surface with hairline border and soft shadow.
+    fn window<'a>(self, ctx: &egui::Context, p: &Palette, title: &str) -> egui::Window<'a> {
+        let id = egui::Id::unique(("mirume-sheet", self.key));
+        // Block interaction (mouse + Tab focus) with everything underneath.
+        ctx.memory_mut(|m| m.set_modal_layer(egui::LayerId::new(Order::Foreground, id)));
+        let style = ctx.global_style();
+        let frame = egui::Frame::window(&style)
+            .fill(p.surface_elevated)
+            .stroke(Stroke::new(1.0, p.pill_stroke))
+            .corner_radius(CornerRadius::same(design::Radius::SHEET + 2))
+            .inner_margin(Margin::same(20))
+            .multiply_with_opacity(self.t);
+        egui::Window::new(title.to_owned())
+            .id(id)
+            .order(Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .anchor(Align2::CENTER_TOP, [0.0, SHEET_TOP_INSET - (1.0 - self.t) * SHEET_SLIDE])
+            .frame(frame)
+    }
+
+    /// First thing inside the sheet body: applies the fade and draws the heading.
+    fn enter(self, ui: &mut Ui, p: &Palette, title: Option<&str>) {
+        ui.set_opacity(self.t);
+        if let Some(title) = title {
+            ui.label(RichText::new(title).font(FontId::new(15.0, semibold())).color(p.text));
+            ui.add_space(12.0);
+        }
+    }
+
+    /// Requests keyboard focus for `id` on the first frame of the sheet.
+    fn focus_first(self, ui: &Ui, id: egui::Id) {
+        if self.first {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -116,19 +218,23 @@ pub fn smart_album_editor_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
         "New Smart Album"
     };
 
-    egui::Window::new(title)
-        .id(egui::Id::unique("mirume-smart-album-editor"))
+    let sheet_title = (title).to_string();
+    let fx = SheetFx::begin(ctx, "mirume-smart-album-editor");
+    fx
+        .window(ctx, p, &sheet_title)
         .open(&mut open)
-        .collapsible(false)
         .resizable(true)
-        .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
         .default_size([560.0, 360.0])
         .show(ctx, |ui| {
+            fx.enter(ui, p, Some(&sheet_title));
             // Album name + All/Any match selector
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Name").color(p.secondary));
+                let name_id = egui::Id::unique("smart-album-name");
+                fx.focus_first(ui, name_id);
                 ui.add(
                     egui::TextEdit::singleline(&mut st.smart_album_sheet.name)
+                        .id(name_id)
                         .hint_text("e.g. 5-Star RAW Selects")
                         .desired_width(240.0),
                 );
@@ -136,6 +242,7 @@ pub fn smart_album_editor_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
                 if let SmartAlbumPredicate::Group { match_kind, .. } = &mut st.smart_album_sheet.predicate {
                     ui.label(RichText::new("Match").color(p.secondary));
                     egui::ComboBox::from_id_salt("smart-album-match-kind")
+                        .popup_style(design::macos_menu_style(p))
                         .selected_text(match *match_kind {
                             MatchKind::All => "All of the following",
                             MatchKind::Any => "Any of the following",
@@ -175,6 +282,7 @@ pub fn smart_album_editor_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
                                         // Field combo (all 14 SmartAlbumFields)
                                         let prev_field = rule.field;
                                         egui::ComboBox::from_id_salt(("sa-field", idx))
+                                            .popup_style(design::macos_menu_style(p))
                                             .width(122.0)
                                             .selected_text(smart_field_label(rule.field))
                                             .show_ui(ui, |ui| {
@@ -199,6 +307,7 @@ pub fn smart_album_editor_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
                                         }
                                         let prev_op = rule.op;
                                         egui::ComboBox::from_id_salt(("sa-op", idx))
+                                            .popup_style(design::macos_menu_style(p))
                                             .width(116.0)
                                             .selected_text(smart_op_label(rule.op))
                                             .show_ui(ui, |ui| {
@@ -447,6 +556,7 @@ fn render_smart_value_editor(ui: &mut Ui, p: &Palette, f: &Frame<'_>, idx: usize
                 }
                 ui.add_space(4.0);
                 egui::ComboBox::from_id_salt(("sa-color-label", idx))
+                    .popup_style(design::macos_menu_style(p))
                     .width(86.0)
                     .selected_text(&cur)
                     .show_ui(ui, |ui| {
@@ -464,6 +574,7 @@ fn render_smart_value_editor(ui: &mut Ui, p: &Palette, f: &Frame<'_>, idx: usize
                 _ => "raw".to_owned(),
             };
             egui::ComboBox::from_id_salt(("sa-media-kind", idx))
+                .popup_style(design::macos_menu_style(p))
                 .width(104.0)
                 .selected_text(&cur)
                 .show_ui(ui, |ui| {
@@ -580,14 +691,15 @@ pub fn multi_recipe_export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fra
     let checked_count = sheet.library.checked_presets().len();
     let total_outputs = checked_count * sheet.batch_count.max(1);
 
-    egui::Window::new("Export Recipes")
-        .id(egui::Id::unique("mirume-multi-recipe-export-sheet"))
+    let sheet_title = ("Export Recipes").to_string();
+    let fx = SheetFx::begin(ctx, "mirume-multi-recipe-export-sheet");
+    fx
+        .window(ctx, p, &sheet_title)
         .open(&mut open)
-        .collapsible(false)
         .resizable(true)
-        .anchor(Align2::CENTER_CENTER, [0.0, -16.0])
         .default_size([720.0, 500.0])
         .show(ctx, |ui| {
+            fx.enter(ui, p, Some(&sheet_title));
             ui.columns(2, |cols| {
                 // ── Left column: Preset Groups (tri-state) & Presets checklist ──
                 let left = &mut cols[0];
@@ -800,6 +912,7 @@ fn render_export_preset_inspector(ui: &mut Ui, p: &Palette, preset: &mut ExportP
             let fmt_idx = format_variant_idx(preset.format);
             let mut next_idx = fmt_idx;
             egui::ComboBox::from_id_salt("exp-fmt")
+                .popup_style(design::macos_menu_style(p))
                 .width(190.0)
                 .selected_text(format_label(preset.format))
                 .show_ui(ui, |ui| {
@@ -848,6 +961,7 @@ fn render_export_preset_inspector(ui: &mut Ui, p: &Palette, preset: &mut ExportP
             // Color Space
             ui.label(RichText::new("Color Space").color(p.secondary));
             egui::ComboBox::from_id_salt("exp-cs")
+                .popup_style(design::macos_menu_style(p))
                 .width(190.0)
                 .selected_text(color_space_label(preset.color_space))
                 .show_ui(ui, |ui| {
@@ -868,6 +982,7 @@ fn render_export_preset_inspector(ui: &mut Ui, p: &Palette, preset: &mut ExportP
                 let scale_idx = scale_variant_idx(preset.scale);
                 let mut next_scale = scale_idx;
                 egui::ComboBox::from_id_salt("exp-scale")
+                    .popup_style(design::macos_menu_style(p))
                     .width(190.0)
                     .selected_text(scale_label(preset.scale))
                     .show_ui(ui, |ui| {
@@ -924,6 +1039,7 @@ fn render_export_preset_inspector(ui: &mut Ui, p: &Palette, preset: &mut ExportP
             // Output Sharpening
             ui.label(RichText::new("Sharpening").color(p.secondary));
             egui::ComboBox::from_id_salt("exp-sharp")
+                .popup_style(design::macos_menu_style(p))
                 .width(190.0)
                 .selected_text(sharpening_label(preset.sharpening))
                 .show_ui(ui, |ui| {
@@ -965,6 +1081,7 @@ fn render_export_preset_inspector(ui: &mut Ui, p: &Palette, preset: &mut ExportP
             // Metadata Policy
             ui.label(RichText::new("Metadata").color(p.secondary));
             egui::ComboBox::from_id_salt("exp-meta")
+                .popup_style(design::macos_menu_style(p))
                 .width(190.0)
                 .selected_text(metadata_label(preset.metadata))
                 .show_ui(ui, |ui| {
@@ -1020,6 +1137,7 @@ fn render_export_preset_inspector(ui: &mut Ui, p: &Palette, preset: &mut ExportP
                 };
                 let mut next_loc = loc_idx;
                 egui::ComboBox::from_id_salt("exp-loc")
+                    .popup_style(design::macos_menu_style(p))
                     .width(190.0)
                     .selected_text(match loc_idx {
                         0 => "Choose When Exporting",
@@ -1206,14 +1324,15 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
     }
 
     let s = &mut st.import_sheet;
-    egui::Window::new("Import Media")
-        .id(egui::Id::unique("mirume-import-sheet"))
+    let sheet_title = ("Import Media").to_string();
+    let fx = SheetFx::begin(ctx, "mirume-import-sheet");
+    fx
+        .window(ctx, p, &sheet_title)
         .open(&mut open)
-        .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
         .fixed_size([480.0, 0.0])
         .show(ctx, |ui| {
+            fx.enter(ui, p, Some(&sheet_title));
             egui::Grid::new("import-sheet-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
                 ui.label(RichText::new("Source").color(p.secondary));
                 ui.horizontal(|ui| {
@@ -1342,14 +1461,15 @@ pub fn relink_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
     }
 
     let s = &mut st.relink_sheet;
-    egui::Window::new("Locate Missing Files")
-        .id(egui::Id::unique("mirume-relink-sheet"))
+    let sheet_title = ("Locate Missing Files").to_string();
+    let fx = SheetFx::begin(ctx, "mirume-relink-sheet");
+    fx
+        .window(ctx, p, &sheet_title)
         .open(&mut open)
-        .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
         .fixed_size([440.0, 0.0])
         .show(ctx, |ui| {
+            fx.enter(ui, p, Some(&sheet_title));
             ui.horizontal(|ui| {
                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 icons::paint(ui.painter(), ic_r, Icon::Warning, p.warning);
@@ -1443,14 +1563,15 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
     }
 
     let s = &mut st.duplicates_sheet;
-    egui::Window::new("Duplicate Files")
-        .id(egui::Id::unique("mirume-duplicates-sheet"))
+    let sheet_title = ("Duplicate Files").to_string();
+    let fx = SheetFx::begin(ctx, "mirume-duplicates-sheet");
+    fx
+        .window(ctx, p, &sheet_title)
         .open(&mut open)
-        .collapsible(false)
         .resizable(true)
-        .anchor(Align2::CENTER_CENTER, [0.0, -20.0])
         .default_size([540.0, 380.0])
         .show(ctx, |ui| {
+            fx.enter(ui, p, Some(&sheet_title));
             ui.horizontal(|ui| {
                 if s.scanning {
                     ui.add(egui::Spinner::new().size(13.0).color(p.accent));
@@ -1603,14 +1724,15 @@ pub fn capture_one_import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
     }
 
     let s = &mut st.capture_one_sheet;
-    egui::Window::new(f.tr.t("capture-one-title"))
-        .id(egui::Id::unique("mirume-capture-one-sheet"))
+    let sheet_title = (f.tr.t("capture-one-title")).to_string();
+    let fx = SheetFx::begin(ctx, "mirume-capture-one-sheet");
+    fx
+        .window(ctx, p, &sheet_title)
         .open(&mut open)
-        .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
         .fixed_size([496.0, 0.0])
         .show(ctx, |ui| {
+            fx.enter(ui, p, Some(&sheet_title));
             ui.label(
                 RichText::new(f.tr.t("capture-one-desc"))
                     .size(12.0)
@@ -1809,21 +1931,25 @@ pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
     }
 
     let s = &mut st.export_lut_sheet;
-    egui::Window::new(f.tr.t("export-lut-title"))
-        .id(egui::Id::unique("mirume-export-lut-sheet"))
+    let sheet_title = (f.tr.t("export-lut-title")).to_string();
+    let fx = SheetFx::begin(ctx, "mirume-export-lut-sheet");
+    fx
+        .window(ctx, p, &sheet_title)
         .open(&mut open)
-        .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
         .fixed_size([464.0, 0.0])
         .show(ctx, |ui| {
+            fx.enter(ui, p, Some(&sheet_title));
             egui::Grid::new("export-lut-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
                 ui.label(RichText::new("Title").color(p.secondary));
-                ui.add(egui::TextEdit::singleline(&mut s.title).desired_width(250.0));
+                let title_id = egui::Id::unique("export-lut-title");
+                fx.focus_first(ui, title_id);
+                ui.add(egui::TextEdit::singleline(&mut s.title).id(title_id).desired_width(250.0));
                 ui.end_row();
 
                 ui.label(RichText::new(f.tr.t("export-lut-domain")).color(p.secondary));
                 egui::ComboBox::from_id_salt("export-lut-log-domain")
+                    .popup_style(design::macos_menu_style(p))
                     .width(250.0)
                     .selected_text(lut_domain_label(s.log_domain))
                     .show_ui(ui, |ui| {
@@ -1992,19 +2118,22 @@ pub fn settings_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
     }
     let mut s = f.settings;
 
-    egui::Window::new(f.tr.t("settings-title"))
-        .id(egui::Id::unique("mirume-settings-sheet"))
+    let sheet_title = f.tr.t("settings-title");
+    let fx = SheetFx::begin(ctx, "mirume-settings-sheet");
+    fx
+        .window(ctx, p, &sheet_title)
         .open(&mut open)
-        .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
         .fixed_size([560.0, 520.0])
         .frame(
             egui::Frame::window(&ctx.style_of(ctx.theme()))
                 .fill(design::preferences_canvas(p))
-                .inner_margin(Margin::ZERO),
+                .corner_radius(CornerRadius::same(design::Radius::SHEET + 2))
+                .inner_margin(Margin::ZERO)
+                .multiply_with_opacity(fx.t),
         )
         .show(ctx, |ui| {
+            fx.enter(ui, p, None);
             let general_lbl = f.tr.t("settings-tab-general");
             let team_lbl = f.tr.t("settings-tab-team");
             design::preferences_tab_bar(
@@ -2071,6 +2200,7 @@ fn render_settings_general_tab(
         };
         design::settings_row(ui, p, &lang_title, None, |ui| {
             egui::ComboBox::from_id_salt("settings-sheet-lang")
+                .popup_style(design::macos_menu_style(p))
                 .width(150.0)
                 .selected_text(lang_label(s.language))
                 .show_ui(ui, |ui| {
@@ -2409,14 +2539,15 @@ pub fn update_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
     let p = f.palette;
     let mut open = st.update_ui.dialog_open;
     let mut close = consume_escape(ctx);
-    egui::Window::new(f.tr.t("settings-updates"))
-        .id(egui::Id::unique("mirume-update-sheet"))
+    let sheet_title = (f.tr.t("settings-updates")).to_string();
+    let fx = SheetFx::begin(ctx, "mirume-update-sheet");
+    fx
+        .window(ctx, p, &sheet_title)
         .open(&mut open)
-        .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -32.0])
         .fixed_size([380.0, 0.0])
         .show(ctx, |ui| {
+            fx.enter(ui, p, Some(&sheet_title));
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     if let Some(icon_tex) = st.app_icon {
@@ -2963,14 +3094,15 @@ pub fn activity_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
         open = false;
     }
 
-    egui::Window::new("Activity")
-        .id(egui::Id::unique("mirume-activity-sheet"))
+    let sheet_title = ("Activity").to_string();
+    let fx = SheetFx::begin(ctx, "mirume-activity-sheet");
+    fx
+        .window(ctx, p, &sheet_title)
         .open(&mut open)
-        .collapsible(false)
         .resizable(true)
-        .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
         .default_size([440.0, 280.0])
         .show(ctx, |ui| {
+            fx.enter(ui, p, Some(&sheet_title));
             if st.activity_sheet.entries.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
@@ -3041,8 +3173,10 @@ pub fn confirm_bin_selected_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &F
         return;
     };
     let p = f.palette;
-    let mut close = consume_escape(ctx);
-    let mut confirm = !close && enter_pressed_outside_multiline(ctx);
+    // HIG: the default (Return) button of a destructive confirmation is Cancel.
+    // Confirming takes an explicit click or ⌘⌫; Escape and Return both cancel.
+    let mut close = consume_escape(ctx) || enter_pressed_outside_multiline(ctx);
+    let mut confirm = !close && consume_destructive_confirm(ctx);
 
     let title = if pending.count == 1
         && let Some(name) = pending.single_name.as_deref()
@@ -3052,35 +3186,33 @@ pub fn confirm_bin_selected_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &F
         f.tr.count("confirm-bin-title-count", pending.count.max(1))
     };
 
-    egui::Window::new(&title)
-        .id(egui::Id::unique("confirm-bin-selected-dialog"))
-        .collapsible(false)
+    let fx = SheetFx::begin(ctx, "confirm-bin-selected-dialog");
+    fx.window(ctx, p, &title)
         .resizable(false)
-        .title_bar(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
         .fixed_size([344.0, 0.0])
         .show(ctx, |ui| {
-            ui.add_space(6.0);
+            fx.enter(ui, p, None);
             ui.label(RichText::new(&title).font(FontId::new(14.0, semibold())).color(p.text));
             ui.add_space(6.0);
             ui.label(RichText::new(f.tr.t("confirm-bin-body")).size(12.5).color(p.secondary));
-            ui.add_space(14.0);
+            ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let bin_btn = egui::Button::new(
-                    RichText::new(f.tr.t("ctx-move-to-bin"))
-                        .font(FontId::new(12.5, semibold()))
-                        .color(Color32::WHITE),
+                // Cancel is the default button (rightmost, accent-filled).
+                let cancel_btn = egui::Button::new(
+                    RichText::new(f.tr.t("export-cancel")).font(FontId::new(12.5, semibold())).color(p.on_accent),
                 )
-                .fill(p.danger);
+                .fill(p.accent);
+                if ui.add(cancel_btn).clicked() {
+                    close = true;
+                }
+                let bin_btn = egui::Button::new(
+                    RichText::new(f.tr.t("ctx-move-to-bin")).font(FontId::new(12.5, semibold())).color(p.danger),
+                );
                 if ui.add(bin_btn).clicked() {
                     confirm = true;
                 }
-                if ui.button(f.tr.t("export-cancel")).clicked() {
-                    close = true;
-                }
             });
-            ui.add_space(2.0);
         });
 
     if confirm {
@@ -3407,7 +3539,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_bin_selected_dialog_confirms_on_enter_and_cancels_on_escape() {
+    fn confirm_bin_selected_dialog_return_cancels_and_cmd_backspace_confirms() {
         let tr = Tr::new(Language::English);
         let palette = Palette::new(SystemLook { dark: true, accent: None });
         let data = SidebarData::default();
@@ -3444,27 +3576,29 @@ mod tests {
         assert!(st_esc.confirm_bin_selected.is_none());
         assert!(!out_esc.actions.contains(&Action::ToggleBin));
 
-        // 2. Enter confirms and emits Action::ToggleBin.
-        let ctx_ok = egui::Context::default();
-        let mut st_ok = WindowUi {
-            confirm_bin_selected: Some(crate::state::ConfirmBinState { count: 3, single_name: None }),
-            ..WindowUi::default()
+        // 2. Return is the *default* button = Cancel: it must never confirm a destructive action.
+        let run = |key: Key, modifiers: Modifiers| {
+            let ctx = egui::Context::default();
+            let mut st = WindowUi {
+                confirm_bin_selected: Some(crate::state::ConfirmBinState { count: 3, single_name: None }),
+                ..WindowUi::default()
+            };
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            let mut out = Output::default();
+            let mut full = ctx.run_ui(raw, |ui| {
+                show_all_dialogs(ui, &mut st, &f, &mut out);
+            });
+            full.textures_delta.clear();
+            (st.confirm_bin_selected.is_none(), out.actions.contains(&Action::ToggleBin))
         };
-        let mut raw_ok = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-        raw_ok.events.push(egui::Event::Key {
-            key: Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        });
-        let mut out_ok = Output::default();
-        let mut full_ok = ctx_ok.run_ui(raw_ok, |ui| {
-            show_all_dialogs(ui, &mut st_ok, &f, &mut out_ok);
-        });
-        full_ok.textures_delta.clear();
-        assert!(st_ok.confirm_bin_selected.is_none());
-        assert!(out_ok.actions.contains(&Action::ToggleBin));
+        assert_eq!(run(Key::Enter, Modifiers::NONE), (true, false), "Return cancels, never bins");
+
+        // 3. ⌘⌫ is the explicit keyboard confirmation.
+        assert_eq!(run(Key::Backspace, Modifiers::COMMAND), (true, true));
+
+        // 4. Plain Backspace/Delete does nothing.
+        assert_eq!(run(Key::Backspace, Modifiers::NONE), (false, false));
     }
 
     #[test]
@@ -3509,5 +3643,83 @@ mod tests {
             full.textures_delta.clear();
             assert!(!st.settings_open, "Escape should close standalone Settings window");
         }
+    }
+
+    /// Drives `header_search_field` through focus + one key press; returns
+    /// `(text, still_focused, focus_area)`.
+    fn search_field_after_key(initial: &str, key: Key) -> (String, bool, crate::state::KeyboardFocusArea) {
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0));
+        let mut text = initial.to_owned();
+        let mut area = crate::state::KeyboardFocusArea::Sidebar;
+        let mut frame = |events: Vec<egui::Event>, request: bool| {
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut focused = false;
+            let mut full = ctx.run_ui(raw, |ui| {
+                crate::grid_ui::header_search_field(ui, &palette, &mut text, "Search", 160.0, request, &mut area);
+                focused = ui.ctx().text_edit_focused();
+            });
+            full.textures_delta.clear();
+            focused
+        };
+        frame(vec![], true);
+        assert!(frame(vec![], false), "search field takes focus when requested");
+        let press = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        frame(vec![press], false);
+        let focused = frame(vec![], false);
+        (text, focused, area)
+    }
+
+    #[test]
+    fn search_field_blurs_on_return_down_and_second_escape() {
+        use crate::state::KeyboardFocusArea::Grid;
+        let (_, focused, area) = search_field_after_key("sunset", Key::Enter);
+        assert!(!focused && area == Grid, "Return blurs and hands focus to the grid");
+        let (_, focused, area) = search_field_after_key("sunset", Key::ArrowDown);
+        assert!(!focused && area == Grid, "Down moves focus to the grid");
+        let (text, focused, _) = search_field_after_key("sunset", Key::Escape);
+        assert!(text.is_empty() && focused, "first Escape clears but keeps focus");
+        let (_, focused, area) = search_field_after_key("", Key::Escape);
+        assert!(!focused && area == Grid, "Escape on an empty field blurs");
+    }
+
+    #[test]
+    fn open_sheets_block_menu_commands_but_popovers_and_activity_do_not() {
+        let mut st = WindowUi::default();
+        assert!(!st.blocks_commands());
+        st.activity_sheet.open = true;
+        st.note_popover_open = true;
+        assert!(!st.blocks_commands(), "activity panel and popovers are non-modal");
+        st.import_sheet.open = true;
+        assert!(st.blocks_commands());
+        st.import_sheet.open = false;
+        st.confirm_bin_selected = Some(crate::state::ConfirmBinState { count: 1, single_name: None });
+        assert!(st.blocks_commands());
+    }
+
+    #[test]
+    fn sheet_dims_scrim_and_takes_initial_focus_in_first_text_field() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: false, accent: None });
+        let data = SidebarData::default();
+        let scope = SidebarScope::AllMedia;
+        let filter = GridFilter::default();
+        let thumbs = HashMap::new();
+        let sizes = HashMap::new();
+        let f = make_test_frame(&tr, &palette, &data, &scope, &filter, &thumbs, &sizes, None);
+        let ctx = egui::Context::default();
+        let mut st = WindowUi::default();
+        st.smart_album_sheet.open = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        let mut run = || {
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut out = Output::default();
+            let mut full = ctx.run_ui(raw, |ui| show_all_dialogs(ui, &mut st, &f, &mut out));
+            full.textures_delta.clear();
+        };
+        run();
+        run();
+        assert!(ctx.text_edit_focused(), "name field of the new sheet is focused initially");
     }
 }

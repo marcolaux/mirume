@@ -1915,6 +1915,41 @@ impl WindowUi {
     }
 }
 
+impl WindowUi {
+    /// True while a modal sheet or confirmation owns the window: menu commands
+    /// and shortcuts other than close/cancel, quit and text editing must be
+    /// ignored (and their menu items disabled). Popovers and the non-modal
+    /// Activity panel do not block.
+    pub fn blocks_commands(&self) -> bool {
+        self.has_open_sheet_other_than_activity()
+    }
+
+    fn has_open_sheet_other_than_activity(&self) -> bool {
+        self.settings_open
+            || self.shortcuts_open
+            || self.about_open
+            || self.export_sheet.open
+            || self.multi_export_sheet.open
+            || self.smart_album_sheet.open
+            || self.import_sheet.open
+            || self.duplicates_sheet.open
+            || self.capture_one_sheet.open
+            || self.relink_sheet.open
+            || self.export_lut_sheet.open
+            || self.paste_sheet.open
+            || self.confirm_delete_album.is_some()
+            || self.confirm_delete_smart_album.is_some()
+            || self.confirm_delete_album_group.is_some()
+            || self.confirm_leave_team
+            || self.confirm_remove_root.is_some()
+            || self.confirm_clear_cache
+            || self.confirm_empty_bin
+            || self.confirm_bin_selected.is_some()
+            || self.new_album_with_selection_open
+            || self.update_ui.dialog_open
+    }
+}
+
 /// Non-blocking snapshot passed into `chrome::show` every chrome frame.
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {
