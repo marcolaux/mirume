@@ -11,14 +11,22 @@ license.workspace = true
 name = "mirume-cli"
 path = "src/main.rs"
 
+# The Rust half of the develop-quality review (tools/quality). A binary of its
+# own: it writes pictures, which `mirume-cli` promises never to do.
+[[bin]]
+name = "mirume-quality"
+path = "src/bin/mirume-quality.rs"
+
 [dependencies]
 mirume-core.workspace = true
 mirume-develop.workspace = true
 mirume-fsio.workspace = true
 mirume-gpu.workspace = true
 mirume-media.workspace = true
+mirume-raw.workspace = true
 mirume-session.workspace = true
 mirume-db.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -2876,6 +2876,100 @@ impl ExportPlan {
     }
 }
 
+/// A decoded still or RAW held ready to be developed any number of times:
+/// the decode (RAW unpack to sensor-space linear tiles) happens once, every
+/// [`PreparedSource::develop`] runs the same stages an export does.
+///
+/// What the export path uses for a RAW, and what the develop-quality review
+/// (`mirume-quality`, `tools/quality`) renders its scenarios from, so both look
+/// at the very same pixels.
+#[derive(Clone, Debug)]
+pub struct PreparedSource {
+    tiles: TileImage,
+    orientation: u16,
+    context: ExportDevelopContext,
+    decoded_on_gpu: bool,
+}
+
+impl PreparedSource {
+    /// Decodes `unpacked` once. The sensor buffer stays un-oriented so DNG lens
+    /// opcodes run in raw sensor space; `develop` orients upright right before
+    /// `LayerCompositor` / output.
+    pub fn from_raw_frame(
+        unpacked: &RawFrame,
+        params: Option<RawRenderParams>,
+        gpu: Option<&GpuContext>,
+        base_ctx: &ExportDevelopContext,
+    ) -> Result<Self, ExportError> {
+        let render_params = params.unwrap_or_else(|| RawRenderParams::from_meta(&unpacked.meta));
+        let mut raw_ctx = base_ctx.clone();
+        raw_ctx.is_raw = true;
+        if raw_ctx.dng_warp.is_none() {
+            raw_ctx.dng_warp = unpacked.meta.dng_warp.clone();
+        }
+        if raw_ctx.dng_vignette.is_none() {
+            raw_ctx.dng_vignette = unpacked.meta.dng_vignette.clone();
+        }
+        if raw_ctx.as_shot_wb.is_none()
+            && let Some(k) = unpacked.meta.as_shot_kelvin
+        {
+            raw_ctx.as_shot_wb = Some((f64::from(k), f64::from(unpacked.meta.as_shot_tint.unwrap_or(0.0))));
+        }
+        let (tiles, decoded_on_gpu) = decode_raw_frame_unoriented(unpacked, &render_params, gpu)?;
+        Ok(Self { tiles, orientation: unpacked.meta.orientation, context: raw_ctx, decoded_on_gpu })
+    }
+
+    /// A non-RAW still already decoded to linear tiles (`orientation` not yet applied).
+    pub fn from_linear_tiles(tiles: TileImage, orientation: u16, base_ctx: &ExportDevelopContext) -> Self {
+        Self { tiles, orientation, context: base_ctx.clone(), decoded_on_gpu: false }
+    }
+
+    /// Size of the decoded source before orientation, crop and geometry.
+    pub fn decoded_size(&self) -> (u32, u32) {
+        (self.tiles.width(), self.tiles.height())
+    }
+
+    /// Develops the held source with `recipe`: upright, full resolution, linear.
+    /// The flag says whether any stage ran on the GPU.
+    pub fn develop(&self, recipe: &EditRecipe, gpu: Option<&GpuContext>) -> (TileImage, bool) {
+        let (developed, dev_gpu) =
+            develop_upright_tiles_with_context(&self.tiles, self.orientation, recipe, gpu, &self.context);
+        (developed, self.decoded_on_gpu || dev_gpu)
+    }
+}
+
+/// Loads a finished still (TIFF, PNG, JPEG, HEIF …) as a develop source:
+/// scene-linear tiles and the orientation still to apply to them.
+///
+/// At full precision and from its embedded colour profile wherever our own
+/// decoder reads the format, so a 16-bit ProPhoto TIFF is developed from 16
+/// bits and keeps its wide-gamut colours. HEIF goes through the 8-bit preview
+/// decoder, which returns it upright.
+pub fn load_still_source(
+    fs: &dyn mirume_fsio::SourceFs,
+    path: &Path,
+    orientation_hint: Option<u16>,
+) -> Result<(TileImage, u16), String> {
+    use mirume_media::decode::MediaError;
+    match mirume_media::load_linear_still(fs, path, orientation_hint, None) {
+        Ok((still, _)) => Ok((TileImage::from_rgba_f32(still.width, still.height, &still.rgba), still.orientation)),
+        Err(MediaError::Unsupported) => {
+            let (decoded, _) = mirume_media::DecoderScratch::new()
+                .load_preview(
+                    fs,
+                    path,
+                    mirume_core::MediaKind::Image,
+                    mirume_media::PreviewPurpose::Viewer,
+                    u32::MAX,
+                    orientation_hint,
+                )
+                .map_err(|e| format!("decode {}: {e}", path.display()))?;
+            Ok((TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba), 1))
+        }
+        Err(e) => Err(format!("decode {}: {e}", path.display())),
+    }
+}
+
 fn develop_raw_frame_once(
     unpacked: &RawFrame,
     params: Option<RawRenderParams>,
@@ -2883,26 +2977,7 @@ fn develop_raw_frame_once(
     gpu: Option<&GpuContext>,
     base_ctx: &ExportDevelopContext,
 ) -> Result<(TileImage, bool), ExportError> {
-    let render_params = params.unwrap_or_else(|| RawRenderParams::from_meta(&unpacked.meta));
-    let mut raw_ctx = base_ctx.clone();
-    raw_ctx.is_raw = true;
-    if raw_ctx.dng_warp.is_none() {
-        raw_ctx.dng_warp = unpacked.meta.dng_warp.clone();
-    }
-    if raw_ctx.dng_vignette.is_none() {
-        raw_ctx.dng_vignette = unpacked.meta.dng_vignette.clone();
-    }
-    if raw_ctx.as_shot_wb.is_none()
-        && let Some(k) = unpacked.meta.as_shot_kelvin
-    {
-        raw_ctx.as_shot_wb = Some((f64::from(k), f64::from(unpacked.meta.as_shot_tint.unwrap_or(0.0))));
-    }
-    // Keep sensor buffer un-oriented so DNG lens opcodes run in raw sensor space and
-    // `develop_upright_tiles_with_context` orients upright right before LayerCompositor / output!
-    let (sensor_tiles, raw_gpu) = decode_raw_frame_unoriented(unpacked, &render_params, gpu)?;
-    let (developed, dev_gpu) =
-        develop_upright_tiles_with_context(&sensor_tiles, unpacked.meta.orientation, recipe, gpu, &raw_ctx);
-    Ok((developed, raw_gpu || dev_gpu))
+    Ok(PreparedSource::from_raw_frame(unpacked, params, gpu, base_ctx)?.develop(recipe, gpu))
 }
 
 fn develop_source_once(

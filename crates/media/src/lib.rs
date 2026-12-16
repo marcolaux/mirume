@@ -15,6 +15,7 @@ mod mac;
 pub mod orient;
 pub mod pipeline;
 pub mod preview;
+pub mod still;
 pub mod store;
 pub mod viewport;
 pub mod xmp;
@@ -30,6 +31,7 @@ pub use log_detect::{
 };
 pub use pipeline::{ThumbJob, ThumbOptions, ThumbStats, generate_into_store, generate_into_store_with_progress};
 pub use preview::{Container, EmbeddedJpeg, PreviewPurpose, PreviewSpan, ReadCost, extract_raw_preview};
+pub use still::{LinearStill, StillColour, load_linear_still};
 pub use store::{KnownThumbnail, StoreError, StoreResult, ThumbnailRecord, ThumbnailStore};
 pub use viewport::{
     GeneratedThumb, PRIORITY_AHEAD, PRIORITY_VISIBLE, ViewportThumbHooks, ViewportThumbProgress,

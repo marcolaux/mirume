@@ -671,7 +671,7 @@ fn sharpen_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     let h = u32(su.dims.y + 0.5);
     if (id.x >= w || id.y >= h) { return; }
     // tex0 = src linear RGB, tex1 = blurred linear RGB
-    // p0 = [gain, threshold_disp, soft_limit (0=none), 0]
+    // p0 = [gain, threshold_disp, soft_limit (0=none), detail band (0/1)]
     let p = vec2<i32>(id.xy);
     let px = textureLoad(tex0, p, 0);
     let l = dot(px.rgb, SP_LUMA);
@@ -680,6 +680,24 @@ fn sharpen_apply(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let blur = textureLoad(tex1, p, 0).rgb;
+    // Either may raise an edge's bright side up to white and no further (see
+    // `apply_sharpening_cpu`).
+    let peak = max(px.r, max(px.g, px.b));
+    let ceiling = clamp(1.0 / max(peak, 1e-5), 1.0, 8.0);
+    if (su.p0.w > 0.5) {
+        // Detail band (Structure, Clarity's fine part): detail in stops
+        // against the blur, range-limited by p0.y = 1 / (2 sigma^2) (0 = no
+        // limit) and midtone-weighted (`apply_detail_band_cpu`).
+        // -2.4739313 is log2(0.18).
+        let ll = log2(l);
+        let lb = log2(max(dot(blur, SP_LUMA), 1e-5));
+        let mid = ll + 2.4739313;
+        let weight = exp(-(mid * mid) / 12.5);
+        let d = ll - lb;
+        let stops = clamp(su.p0.x * d * exp(-d * d * su.p0.y) * weight, -2.0, 2.0);
+        textureStore(dst_tex, p, vec4<f32>(px.rgb * min(exp2(stops), ceiling), px.a));
+        return;
+    }
     let y = sp_encode_disp(l);
     let yb = sp_encode_disp(max(dot(blur, SP_LUMA), 0.0));
     let d = y - yb;
@@ -689,7 +707,7 @@ fn sharpen_apply(@builtin(global_invocation_id) id: vec3<u32>) {
         delta = su.p0.z * tanh(delta / su.p0.z);
     }
     let nl = sp_decode_disp(y + delta);
-    let out_rgb = px.rgb * clamp(nl / l, 0.0, 8.0);
+    let out_rgb = px.rgb * clamp(nl / l, 0.0, ceiling);
     textureStore(dst_tex, p, vec4<f32>(out_rgb, px.a));
 }
 

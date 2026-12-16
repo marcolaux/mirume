@@ -324,6 +324,44 @@ fn neutral_highlights_have_zero_magenta_cast() {
     }
 }
 
+/// The default mode: clipped channels are rebuilt from the colour around
+/// them, identically on both paths, and nothing unclipped is touched.
+#[test]
+fn reconstructed_highlights_match_on_gpu_and_cpu_and_leave_unclipped_colour_alone() {
+    let wb = [2.2, 1.0, 1.8];
+    let frame = synth_mosaic(64, 64, CfaPattern::RGGB, wb, Mat3::IDENTITY.to_f32(), true);
+    let params = RawRenderParams { wb, exposure_ev: 0.0, highlights: HighlightMode::Reconstruct };
+    assert_eq!(RawRenderParams::from_meta(&frame.meta).highlights, HighlightMode::Reconstruct);
+    assert_gpu_cpu_parity(&frame, &params, "Highlights Reconstruct");
+
+    let cpu = render_cpu(&frame, &params).expect("cpu reconstruct");
+    let at = |img: &mirume_raw::LinearImage, x: u32, y: u32| {
+        let i = ((y * img.width + x) * 4) as usize;
+        [img.rgba_f32[i], img.rgba_f32[i + 1], img.rgba_f32[i + 2]]
+    };
+    // The white sun core: every channel clipped. The raw ceilings alone
+    // (2.2, 1.0, 1.8) would be magenta; rebuilt, green is no longer the
+    // lowest channel and the three are within a fifth of each other (what
+    // is left is the tint of this small frame's coloured surroundings, which
+    // a guide cell half its width averages).
+    let core = at(&cpu, cpu.width / 2, cpu.height / 2);
+    let (lo, hi) = (core[0].min(core[1]).min(core[2]), core[0].max(core[1]).max(core[2]));
+    assert!(core[1] > lo && hi - lo < 0.2 * hi, "core {core:?}");
+    assert!(core[1] >= 2.0, "core should be rebuilt above the green ceiling: {core:?}");
+    // The halo, where only green clipped: rebuilt above its ceiling, brighter towards the core.
+    let (inner, outer) = (at(&cpu, cpu.width / 2 + 11, cpu.height / 2), at(&cpu, cpu.width / 2 + 15, cpu.height / 2));
+    assert!(inner[1] > 1.2 && inner[1] > outer[1], "halo green {} then {}", inner[1], outer[1]);
+
+    // Away from the sun nothing is near a ceiling: the same pixels as plain clipping gives.
+    let clip = render_cpu(&frame, &RawRenderParams { highlights: HighlightMode::Clip, ..params }).expect("cpu clip");
+    for (x, y) in [(4u32, 4u32), (60, 8), (8, 58), (40, 52)] {
+        let (a, b) = (at(&cpu, x, y), at(&clip, x, y));
+        for c in 0..3 {
+            assert!((a[c] - b[c]).abs() < 1e-5, "({x},{y}) changed: {a:?} vs {b:?}");
+        }
+    }
+}
+
 #[test]
 fn gpu_24mp_demosaic_within_m2_budget() {
     let gpu = gpu_context();

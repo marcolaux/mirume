@@ -23,6 +23,7 @@ zune-core = "0.5"
 fast_image_resize = "6"
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "webp", "gif", "bmp", "jpeg"] }
 kamadak-exif = "0.6"
+moxcms.workspace = true
 quick-xml.workspace = true
 sha2.workspace = true
 turbojpeg = { version = "1.5", default-features = false, features = ["pkg-config"], optional = true }

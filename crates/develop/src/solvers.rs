@@ -137,10 +137,14 @@ fn evaluate_tone_oklab_l(proxy: &[[f32; 3]], p: AutoLightResult) -> Vec<f32> {
         let y = (rgb[0] * LUMA[0] + rgb[1] * LUMA[1] + rgb[2] * LUMA[2]).max(1e-6);
         let i = y.log2();
         let rel = i - PIVOT;
-        let w_sh = sstep(0.5, -2.5, rel);
-        let w_hl = sstep(-0.5, 2.5, rel);
-        let tone_delta = sh * 2.0 * w_sh - hl * 2.0 * w_hl;
-        let o = PIVOT + (i + tone_delta - PIVOT) * con + ev;
+        // The engine's zones (`develop_pixel`), on the picture as exposed.
+        let lb = rel + ev;
+        let w_sh = 1.0 - sstep(-4.25, -0.25, lb);
+        let w_hl = sstep(0.25, 3.75, lb);
+        let tone_delta = sh * 2.5 * w_sh - hl * 2.0 * w_hl;
+        // Exposure, then contrast with its ends held, as the engine applies them.
+        let exposed = i + tone_delta + ev;
+        let o = exposed + crate::cpu::contrast_delta(exposed - PIVOT, con - 1.0);
         let g = (o - i).exp2();
         let c = [rgb[0] * g, rgb[1] * g, rgb[2] * g];
         out.push(ok_lightness_clamped(c));

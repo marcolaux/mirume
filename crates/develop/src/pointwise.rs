@@ -1237,7 +1237,9 @@ pub fn eval_recipe_pointwise_rgb(
 
     if ev.abs() > 1e-6 || (con - 1.0).abs() > 1e-6 || bri.abs() > 1e-6 {
         let i = dot3(c, LUMA).max(1e-6).log2();
-        let o = crate::params::PIVOT + (i - crate::params::PIVOT) * con + ev + bri * 0.5;
+        let exposed = i + ev;
+        let contrasted = exposed + crate::cpu::contrast_delta(exposed - crate::params::PIVOT, con - 1.0);
+        let o = contrasted + crate::cpu::brightness_delta(contrasted, bri);
         let g = (o - i).exp2();
         c = [c[0] * g, c[1] * g, c[2] * g];
     }

@@ -417,7 +417,11 @@ fn gpu_two_stage_moments_and_wb_drag_refinement_cache_behave_correctly() {
 
     let mut recipe = EditRecipe {
         white_balance: Some(WhiteBalance { temperature: Some(7200.0), tint: Some(10.0) }),
-        clarity: Some(Clarity { amount: 50.0, mode: ClarityMode::LocalLaplacian, ..Default::default() }),
+        // Guided clarity: the one clarity mode that stays on the single-pass
+        // path this test is about. Local Laplacian clarity has a fine band in
+        // the detail stage since 2026-12-16 and so runs the extended pipeline,
+        // which keeps its own per-stage caches.
+        clarity: Some(Clarity { amount: 50.0, mode: ClarityMode::Guided, ..Default::default() }),
         ..Default::default()
     };
 
@@ -425,16 +429,16 @@ fn gpu_two_stage_moments_and_wb_drag_refinement_cache_behave_correctly() {
     let s1 = engine.prepare_view(format, (1280, 720), DevelopView::Fit, &recipe, MomentsQuality::Drag);
     assert!(s1.rebuilt_moments);
     assert!(s1.rebuilt_guided);
-    assert!(s1.rebuilt_llap);
+    assert!(!s1.rebuilt_llap, "guided clarity builds no pyramid");
     assert_eq!(s1.moments_quality, MomentsQuality::Drag);
 
-    // 2. Dragging pointwise exposure + Local Laplacian clarity amount rebuilds NOTHING!
+    // 2. Dragging pointwise exposure + clarity amount rebuilds NOTHING!
     recipe.exposure = Some(Exposure { exposure: 0.8, contrast: 30.0, brightness: 0.0, saturation: 20.0 });
     recipe.clarity.as_mut().unwrap().amount = 95.0;
     let s2 = engine.prepare_view(format, (1280, 720), DevelopView::Fit, &recipe, MomentsQuality::Drag);
     assert!(!s2.rebuilt_moments, "pointwise/clarity drag must not recompute moments");
     assert!(!s2.rebuilt_guided, "pointwise/clarity drag must not recompute guided base");
-    assert!(!s2.rebuilt_llap, "Local Laplacian clarity amount drag must not recompute pyramid");
+    assert!(!s2.rebuilt_llap);
 
     // 3. Releasing WB triggers one-shot Full moments refinement.
     let s3 = engine.prepare_view(format, (1280, 720), DevelopView::Fit, &recipe, MomentsQuality::Full);
@@ -446,7 +450,7 @@ fn gpu_two_stage_moments_and_wb_drag_refinement_cache_behave_correctly() {
     assert!(!s4.rebuilt_moments);
     assert_eq!(s4.moments_quality, MomentsQuality::Full);
 
-    // 5. Radius change rebuilds guided ONLY (reuses cached moments and Local Laplacian).
+    // 5. Radius change rebuilds guided ONLY (reuses cached moments).
     recipe.clarity.as_mut().unwrap().radius = 128.0;
     let s5 = engine.prepare_view(format, (1280, 720), DevelopView::Fit, &recipe, MomentsQuality::Full);
     assert!(!s5.rebuilt_moments);

@@ -375,6 +375,17 @@ fn stage2_spatial_tools_gpu_cpu_parity() {
     };
     assert_gpu_cpu_parity("sharpening_usm_tanh", &gpu, &src, w, h, 1, &r_sharp, None, None, 1.0);
 
+    // Structure (fine detail against a 3 px blur, midtone-weighted), both ways and with sharpening after it.
+    for (name, structure, sharpening) in [
+        ("structure_plus", 100.0, None),
+        ("structure_minus", -60.0, None),
+        ("structure_then_sharpening", 70.0, r_sharp.sharpening),
+    ] {
+        let r_structure =
+            EditRecipe { clarity: Some(Clarity { structure, ..Default::default() }), sharpening, ..Default::default() };
+        assert_gpu_cpu_parity(name, &gpu, &src, w, h, 1, &r_structure, None, None, 1.0);
+    }
+
     // NoiseReduction (Anscombe 3-level wavelet Luma + OKLab Chroma + detail)
     let mut noisy = src.clone();
     for (i, p) in noisy.iter_mut().enumerate() {

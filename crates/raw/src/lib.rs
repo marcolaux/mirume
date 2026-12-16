@@ -5,12 +5,14 @@
 pub mod color;
 pub mod cpu;
 pub mod gpu_pipe;
+pub mod highlights;
 pub mod meta;
 pub mod worker;
 
 pub use color::estimate_auto_wb;
 pub use cpu::{render_cpu, LinearImage};
 pub use gpu_pipe::RawGpuPipeline;
+pub use highlights::HighlightGuide;
 pub use meta::{
     CfaPattern, DngFixVignetteRadial, DngWarpPlane, DngWarpRectilinear, HighlightMode, RawFrame,
     RawMeta, RawRenderParams, CH_B, CH_G, CH_R,

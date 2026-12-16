@@ -1,0 +1,69 @@
+{
+  "comment": "The develop-quality scenario suite. Each recipe is a partial EditRecipe in the wire format both engines read; `mirume-quality suite` completes and validates it. `module` picks the checks tools/quality/quality.py applies (see README.md).",
+  "scenarios": [
+    { "id": "neutral", "module": "base", "label": "No edit", "recipe": {} },
+    { "id": "base_linear", "module": "base", "label": "Base curve: Linear", "recipe": { "base": { "toneCurve": "linear" } } },
+    { "id": "base_no_recovery", "module": "base", "label": "Highlight recovery off", "recipe": { "base": { "highlightRecovery": false } } },
+
+    { "id": "exposure_plus_1_5", "module": "exposure", "label": "Exposure +1.5 EV", "recipe": { "exposure": { "exposure": 1.5 } } },
+    { "id": "exposure_minus_1_5", "module": "exposure", "label": "Exposure −1.5 EV", "recipe": { "exposure": { "exposure": -1.5 } } },
+    { "id": "exposure_minus_3", "module": "exposure", "label": "Exposure −3 EV", "recipe": { "exposure": { "exposure": -3 } } },
+    { "id": "contrast_plus_50", "module": "contrast", "label": "Contrast +50", "recipe": { "exposure": { "contrast": 50 } } },
+    { "id": "contrast_minus_50", "module": "contrast", "label": "Contrast −50", "recipe": { "exposure": { "contrast": -50 } } },
+    { "id": "brightness_plus_50", "module": "exposure", "label": "Brightness +50", "recipe": { "exposure": { "brightness": 50 } } },
+    { "id": "saturation_plus_50", "module": "saturation", "label": "Saturation +50", "recipe": { "exposure": { "saturation": 50 } } },
+    { "id": "saturation_minus_50", "module": "saturation", "label": "Saturation −50", "recipe": { "exposure": { "saturation": -50 } } },
+
+    { "id": "highlights_50", "module": "highlights", "label": "Highlights 50 (recover)", "recipe": { "highDynamicRange": { "highlights": 50 } } },
+    { "id": "highlights_100", "module": "highlights", "label": "Highlights 100 (recover)", "recipe": { "highDynamicRange": { "highlights": 100 } } },
+    { "id": "highlights_100_exposure_minus_1", "module": "highlights", "label": "Highlights 100, Exposure −1 EV", "recipe": { "exposure": { "exposure": -1 }, "highDynamicRange": { "highlights": 100 } } },
+    { "id": "highlights_100_exposure_plus_1", "module": "highlights", "label": "Highlights 100, Exposure +1 EV", "recipe": { "exposure": { "exposure": 1 }, "highDynamicRange": { "highlights": 100 } } },
+    { "id": "highlights_minus_50", "module": "highlights_up", "label": "Highlights −50 (brighten)", "recipe": { "highDynamicRange": { "highlights": -50 } } },
+    { "id": "whites_minus_50", "module": "highlights", "label": "Whites −50", "recipe": { "highDynamicRange": { "whites": -50 } } },
+    { "id": "whites_plus_50", "module": "highlights_up", "label": "Whites +50", "recipe": { "highDynamicRange": { "whites": 50 } } },
+    { "id": "protect_highlights_100", "module": "highlights", "label": "Tonality protection: highlights 100", "recipe": { "protection": { "highlights": 100 } } },
+
+    { "id": "shadows_50", "module": "shadows", "label": "Shadows 50 (lift)", "recipe": { "highDynamicRange": { "shadows": 50 } } },
+    { "id": "shadows_100", "module": "shadows", "label": "Shadows 100 (lift)", "recipe": { "highDynamicRange": { "shadows": 100 } } },
+    { "id": "shadows_minus_50", "module": "shadows_down", "label": "Shadows −50 (deepen)", "recipe": { "highDynamicRange": { "shadows": -50 } } },
+    { "id": "blacks_plus_50", "module": "shadows", "label": "Blacks +50", "recipe": { "highDynamicRange": { "blacks": 50 } } },
+    { "id": "blacks_minus_50", "module": "shadows_down", "label": "Blacks −50", "recipe": { "highDynamicRange": { "blacks": -50 } } },
+    { "id": "protect_shadows_100", "module": "shadows", "label": "Tonality protection: shadows 100", "recipe": { "protection": { "shadows": 100 } } },
+    { "id": "highlights_100_shadows_100", "module": "hdr", "label": "Highlights 100 + Shadows 100", "recipe": { "highDynamicRange": { "highlights": 100, "shadows": 100 } } },
+
+    { "id": "wb_3800", "module": "white_balance", "label": "White balance 3800 K", "recipe": { "whiteBalance": { "temperature": 3800 } } },
+    { "id": "wb_8500", "module": "white_balance", "label": "White balance 8500 K", "recipe": { "whiteBalance": { "temperature": 8500 } } },
+    { "id": "wb_tint_plus_40", "module": "white_balance", "label": "Tint +40", "recipe": { "whiteBalance": { "tint": 40 } } },
+
+    { "id": "clarity_50", "module": "clarity", "label": "Clarity 50", "recipe": { "clarity": { "clarity": 50 } } },
+    { "id": "clarity_100", "module": "clarity", "label": "Clarity 100", "recipe": { "clarity": { "clarity": 100 } } },
+    { "id": "clarity_minus_50", "module": "clarity_soft", "label": "Clarity −50", "recipe": { "clarity": { "clarity": -50 } } },
+    { "id": "structure_50", "module": "structure", "label": "Structure 50", "recipe": { "clarity": { "structure": 50 } } },
+    { "id": "structure_100", "module": "structure", "label": "Structure 100", "recipe": { "clarity": { "structure": 100 } } },
+    { "id": "dehaze_50", "module": "dehaze", "label": "Dehaze 50", "recipe": { "dehaze": { "amount": 50 } } },
+    { "id": "dehaze_100", "module": "dehaze", "label": "Dehaze 100", "recipe": { "dehaze": { "amount": 100 } } },
+    { "id": "adaptive_dynamic_60", "module": "adaptive_tone", "label": "Adaptive tone: dynamic brightness 60", "recipe": { "adaptiveTone": { "dynamicBrightness": 60 } } },
+    { "id": "adaptive_soft_contrast_60", "module": "adaptive_tone", "label": "Adaptive tone: soft contrast 60", "recipe": { "adaptiveTone": { "softContrast": 60 } } },
+
+    { "id": "sharpen_150", "module": "sharpening", "label": "Sharpening 150, radius 1", "recipe": { "sharpening": { "amount": 150, "radius": 1.0 } } },
+    { "id": "sharpen_400", "module": "sharpening", "label": "Sharpening 400, radius 1", "recipe": { "sharpening": { "amount": 400, "radius": 1.0 } } },
+    { "id": "sharpen_400_halo_100", "module": "sharpening", "label": "Sharpening 400, halo suppression 100", "recipe": { "sharpening": { "amount": 400, "radius": 1.0, "haloSuppression": 100 } } },
+    { "id": "nr_off", "module": "noise", "label": "Noise reduction off (0 / 0)", "recipe": { "noiseReduction": { "luminance": 0, "color": 0, "detail": 50 } } },
+    { "id": "nr_luma_50", "module": "noise", "label": "Noise reduction: luminance 50", "recipe": { "noiseReduction": { "luminance": 50, "color": 50, "detail": 50 } } },
+    { "id": "nr_luma_100", "module": "noise", "label": "Noise reduction: luminance 100", "recipe": { "noiseReduction": { "luminance": 100, "color": 100, "detail": 50 } } },
+    { "id": "shadows_100_nr_50", "module": "noise", "label": "Shadows 100 + noise reduction 50", "recipe": { "highDynamicRange": { "shadows": 100 }, "noiseReduction": { "luminance": 50, "color": 50, "detail": 50 } } },
+
+    { "id": "curve_s", "module": "curves", "label": "Tone curve: S", "recipe": { "curves": { "rgb": [ { "x": 0, "y": 0 }, { "x": 0.25, "y": 0.18 }, { "x": 0.75, "y": 0.84 }, { "x": 1, "y": 1 } ] } } },
+    { "id": "curve_highlight_pull", "module": "curves", "label": "Tone curve: highlights pulled", "recipe": { "curves": { "rgb": [ { "x": 0, "y": 0 }, { "x": 0.5, "y": 0.5 }, { "x": 1, "y": 0.82 } ] } } },
+    { "id": "color_balance_teal_orange", "module": "color", "label": "Colour balance: teal shadows, orange highlights", "recipe": { "colorBalance": { "shadows": { "hue": 200, "amount": 40 }, "highlights": { "hue": 60, "amount": 40 } } } },
+    { "id": "color_editor_blue", "module": "color", "label": "Colour editor: blue −30 lightness, +40 saturation", "recipe": { "colorEditor": { "bands": { "blue": { "saturation": 40, "lightness": -30 } } } } },
+    { "id": "color_editor_green_hue", "module": "color", "label": "Colour editor: green hue +30", "recipe": { "colorEditor": { "bands": { "green": { "hue": 30 } } } } },
+
+    { "id": "bw", "module": "monochrome", "label": "Black & white", "recipe": { "blackAndWhite": { "enabled": true } } },
+    { "id": "bw_red_filter", "module": "monochrome", "label": "Black & white, red filter", "recipe": { "blackAndWhite": { "enabled": true, "red": 60, "yellow": 30, "blue": -60, "cyan": -40 } } },
+
+    { "id": "vignette_minus_60", "module": "finish", "label": "Vignette −60", "recipe": { "vignette": { "amount": -60 } } },
+    { "id": "grain_50", "module": "finish", "label": "Grain 50", "recipe": { "grain": { "amount": 50 } } },
+    { "id": "purple_fringe_100", "module": "finish", "label": "Purple fringe 100", "recipe": { "purpleFringe": { "amount": 100 } } }
+  ]
+}

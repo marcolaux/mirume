@@ -10,6 +10,7 @@
 use bytemuck::{Pod, Zeroable};
 use mirume_gpu::{wgpu, GpuContext};
 
+use crate::highlights::{HEADROOM, HighlightGuide};
 use crate::meta::{CfaPattern, HighlightMode, RawFrame, RawMeta, RawRenderParams};
 
 pub(crate) const WGSL: &str = include_str!("demosaic.wgsl");
@@ -35,11 +36,14 @@ struct GpuParams {
     mat_g: [f32; 4],
     mat_b: [f32; 4],
     xtrans: [[u32; 4]; 9],
+    clip: [f32; 4],
+    guide: [u32; 4],
 }
 
 fn build_uniforms(
     meta: &RawMeta,
     params: &RawRenderParams,
+    guide: &HighlightGuide,
     dims: [u32; 4],
     local_active: [u32; 2],
     tile_origin: [u32; 4],
@@ -63,6 +67,7 @@ fn build_uniforms(
     let hi_mode = match params.highlights {
         HighlightMode::Clip => 0u32,
         HighlightMode::NeutralReconstruct => 1u32,
+        HighlightMode::Reconstruct => 2u32,
     };
     let base_ev = if meta.baseline_exposure_ev.is_finite()
         && (-20.0..=20.0).contains(&meta.baseline_exposure_ev)
@@ -85,6 +90,8 @@ fn build_uniforms(
         mat_g: [m[1][0], m[1][1], m[1][2], 0.0],
         mat_b: [m[2][0], m[2][1], m[2][2], 0.0],
         xtrans,
+        clip: [guide.clip[0], guide.clip[1], guide.clip[2], HEADROOM],
+        guide: [guide.width, guide.height, guide.cell, u32::from(guide.any_clipped)],
     }
 }
 
@@ -160,6 +167,16 @@ impl RawGpuPipeline {
                         access: wgpu::StorageTextureAccess::WriteOnly,
                         format: wgpu::TextureFormat::Rgba16Float,
                         view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -263,11 +280,47 @@ impl RawGpuPipeline {
             mapped_at_creation: false,
         });
 
+        // Highlight reconstruction: one whole-frame measurement on the CPU
+        // (per-channel ceilings + a coarse chromaticity map), shared by every tile.
+        let guide = if params.highlights == HighlightMode::Reconstruct {
+            HighlightGuide::analyse(frame, params.wb)
+        } else {
+            HighlightGuide::neutral(params.wb)
+        };
+        let guide_extent = wgpu::Extent3d { width: guide.width, height: guide.height, depth_or_array_layers: 1 };
+        let guide_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("raw highlight guide"),
+            size: guide_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &guide_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&guide.chroma),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(guide.width * 16),
+                rows_per_image: Some(guide.height),
+            },
+            guide_extent,
+        );
+        let guide_view = guide_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         if !needs_tiling {
             // Fast untiled path: single upload, zero CPU staging copy.
             let uniforms = build_uniforms(
                 meta,
                 params,
+                &guide,
                 [full_tex_w, meta.height, out_w, out_h],
                 [ax, ay],
                 [0, 0, 0, 0],
@@ -342,6 +395,10 @@ impl RawGpuPipeline {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: wgpu::BindingResource::TextureView(&out_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&guide_view),
                     },
                 ],
             });
@@ -441,6 +498,10 @@ impl RawGpuPipeline {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&out_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&guide_view),
+                },
             ],
         });
 
@@ -477,6 +538,7 @@ impl RawGpuPipeline {
                 let uniforms = build_uniforms(
                     meta,
                     params,
+                    &guide,
                     [tile_tex_w, tile_raw_h, tile_out_w, tile_out_h],
                     [local_ax, local_ay],
                     [src_x0, src_y0, out_x0, out_y0],

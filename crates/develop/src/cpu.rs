@@ -23,7 +23,8 @@ use crate::recipe::EditRecipe;
 use crate::retouch::apply_smoothing_cpu;
 use crate::spatial::{
     apply_adaptive_tone_with_origin_cpu, apply_dehaze_cpu, apply_moire_cpu, apply_monochrome_structure_with_origin_cpu,
-    apply_noise_reduction_cpu, apply_purple_fringe_cpu, apply_sharpening_cpu, downsample_rgba_cpu, proxy_dims,
+    apply_detail_band_cpu, apply_noise_reduction_cpu, apply_purple_fringe_cpu, apply_sharpening_cpu,
+    apply_structure_cpu, downsample_rgba_cpu, proxy_dims,
 };
 use crate::tiles::{TILE_SIZE, TileImage};
 
@@ -157,7 +158,13 @@ fn srgb_to_linear_scalar(v: f32) -> f32 {
 }
 
 /// Bilinear lookup of a 2D field at source pixel position `src_px` (matches `coefficients` in WGSL).
-pub fn sample_field_2d(field: &[[f32; 2]], fw: u32, fh: u32, src_px: [f32; 2], src_size: [f32; 2]) -> [f32; 2] {
+pub fn sample_field_2d<const N: usize>(
+    field: &[[f32; N]],
+    fw: u32,
+    fh: u32,
+    src_px: [f32; 2],
+    src_size: [f32; 2],
+) -> [f32; N] {
     let fx = src_px[0] * fw as f32 / src_size[0] - 0.5;
     let fy = src_px[1] * fh as f32 / src_size[1] - 0.5;
     let ix = fx.floor() as i32;
@@ -166,7 +173,7 @@ pub fn sample_field_2d(field: &[[f32; 2]], fw: u32, fh: u32, src_px: [f32; 2], s
     let ty = fy - fy.floor();
     let max_x = fw as i32 - 1;
     let max_y = fh as i32 - 1;
-    let at = |x: i32, y: i32| -> [f32; 2] {
+    let at = |x: i32, y: i32| -> [f32; N] {
         let cx = x.clamp(0, max_x) as usize;
         let cy = y.clamp(0, max_y) as usize;
         field[cy * fw as usize + cx]
@@ -175,9 +182,7 @@ pub fn sample_field_2d(field: &[[f32; 2]], fw: u32, fh: u32, src_px: [f32; 2], s
     let c10 = at(ix + 1, iy);
     let c01 = at(ix, iy + 1);
     let c11 = at(ix + 1, iy + 1);
-    let top = [mix(c00[0], c10[0], tx), mix(c00[1], c10[1], tx)];
-    let bot = [mix(c01[0], c11[0], tx), mix(c01[1], c11[1], tx)];
-    [mix(top[0], bot[0], ty), mix(top[1], bot[1], ty)]
+    std::array::from_fn(|k| mix(mix(c00[k], c10[k], tx), mix(c01[k], c11[k], tx), ty))
 }
 
 /// Bilinear lookup of a scalar 2D field (used for `llap_delta` and pyramid upsample).
@@ -267,11 +272,39 @@ fn grain_hash(ix: u32, iy: u32, seed: u32) -> f32 {
     (h & 0x00ff_ffff) as f32 / 16_777_215.0
 }
 
+/// Where contrast stops acting, in stops from mid-grey: display white above
+/// (1.0 is 2.47 stops over 0.18) and near-black below.
+pub const CONTRAST_WHITE_STOPS: f32 = 2.474;
+pub const CONTRAST_BLACK_STOPS: f32 = -7.0;
+
+/// Contrast as a change in stops for a tone `x` stops from mid-grey: slope
+/// `1 + k` at mid-grey, fading to no change at white and at black, and none
+/// beyond them. A plain slope around the pivot pushes the ends out of range
+/// (Contrast +50 put a sixth of a finished picture at pure white); this is an
+/// S that pins them. Monotonic for every `k` the slider reaches (−0.75…1):
+/// its slope never falls below `1 − 0.8·k`.
+#[inline]
+pub fn contrast_delta(x: f32, k: f32) -> f32 {
+    let edge = if x >= 0.0 { CONTRAST_WHITE_STOPS } else { CONTRAST_BLACK_STOPS };
+    let u = (x / edge).min(1.0);
+    let window = (1.0 - u * u) * (1.0 - u * u);
+    k * x * window
+}
+
+/// Brightness as a change in stops for a tone at `log2_y` (0 = white): a
+/// midtone gamma, `2^-b` on the tone's distance below white. Nothing moves at
+/// white or above it, mid-grey moves about 0.6 stops at ±50, and black stays
+/// black. `b` is −1…1; the 0.8 is the v0.1.4 engine's strength for the slider.
+#[inline]
+pub fn brightness_delta(log2_y: f32, b: f32) -> f32 {
+    ((-0.8 * b).exp2() - 1.0) * log2_y.min(0.0)
+}
+
 /// Shared pointwise `develop()` operator. Matches `develop()` in `shaders/common.wgsl`
 /// instruction-for-instruction. Scene-linear in, scene-linear out.
 pub fn develop_pixel(
     rgb_in: [f32; 3],
-    ab: [f32; 2],
+    ab: [f32; 4],
     llap_delta: f32,
     src_px: [f32; 2],
     u: &DevelopUniforms,
@@ -282,12 +315,22 @@ pub fn develop_pixel(
     let detail = i - base;
     let rel = base - PIVOT;
 
-    // Base-relative HDR tone recovery (halo-free).
-    let w_sh = smoothstep(0.5, -2.5, rel);
-    let w_hl = smoothstep(-0.5, 2.5, rel);
-    let w_bl = smoothstep(-1.5, -4.5, rel);
-    let w_wh = smoothstep(1.0, 3.5, rel);
-    let tone_delta = u.hdr[1] * 2.0 * w_sh - u.hdr[0] * 2.0 * w_hl + u.hdr[3] * 1.5 * w_bl + u.hdr[2] * 1.5 * w_wh;
+    // Highlights and shadows pick their zone from the tone base (`ab[2..]`,
+    // smooth across texture, following only strong edges), so a pull or a
+    // lift keeps the local contrast inside it; whites and blacks are global
+    // and read the pixel itself. Both zones are placed on
+    // the picture as exposed, stop short of mid-grey, and are gentle enough
+    // that a brighter base never ends up darker (2 stops over 3.5, 2.5 over
+    // 4; a smoothstep's steepest slope is 1.5 / span). The shape the v0.1.4
+    // engine's `hdrTone` settled on; `compositor.rs` has it for layers.
+    let ev = u.tone0[0] + u.vignette[3];
+    let lb = ab[2] * i + ab[3] - PIVOT + ev;
+    let ll = i - PIVOT + ev;
+    let w_sh = 1.0 - smoothstep(-4.25, -0.25, lb);
+    let w_hl = smoothstep(0.25, 3.75, lb);
+    let w_wh = smoothstep(-0.5, 2.5, ll);
+    let w_bl = 1.0 - smoothstep(-6.0, -2.0, ll);
+    let tone_delta = u.hdr[1] * 2.5 * w_sh - u.hdr[0] * 2.0 * w_hl + u.hdr[2] * w_wh + u.hdr[3] * 1.5 * w_bl;
 
     // Base-relative dehaze (zeroed when Stage 2 spatial dehaze already ran).
     let dehaze = u.tone1[3];
@@ -307,9 +350,13 @@ pub fn develop_pixel(
     let neutral_mode = clarity_method > 1.5 && clarity_delta.abs() > 1e-6;
     let mut o = compressed + detail + if neutral_mode { 0.0 } else { clarity_delta };
 
-    // Contrast around log2(0.18) pivot + exposure + brightness.
-    o = PIVOT + (o - PIVOT) * u.tone1[0];
-    o += u.tone0[0] + u.tone1[1] * 0.5;
+    // Exposure, then contrast, then brightness, each on the result of the one
+    // before (added together their slopes could cancel and fold the tones).
+    // Contrast and brightness hold the ends in place (`contrast_delta`,
+    // `brightness_delta`), so neither blows out white nor crushes black.
+    o += u.tone0[0];
+    o += contrast_delta(o - PIVOT, u.tone1[0] - 1.0);
+    o += brightness_delta(o, u.tone1[1]);
 
     let gain = (o - i).exp2();
     let mut c = [rgb[0] * gain, rgb[1] * gain, rgb[2] * gain];
@@ -352,7 +399,8 @@ pub fn develop_pixel(
         if m > 1e-5 {
             let lrgb = [c[0] * layer.adj1[0], c[1] * layer.adj1[1], c[2] * layer.adj1[2]];
             let li = dot3(lrgb, LUMA).max(1e-6).log2();
-            let lo = PIVOT + (li + layer.adj0[3] * detail - PIVOT) * layer.adj0[1] + layer.adj0[0];
+            let lt = li + layer.adj0[3] * detail;
+            let lo = lt + contrast_delta(lt - PIVOT, layer.adj0[1] - 1.0) + layer.adj0[0];
             let lg = (lo - li).exp2();
             let mut lc = [lrgb[0] * lg, lrgb[1] * lg, lrgb[2] * lg];
             let ly = dot3(lc, LUMA);
@@ -543,48 +591,69 @@ pub fn reduce_moments(src: &[[f32; 2]], sw: u32, sh: u32, dw: u32, dh: u32) -> V
     out
 }
 
-fn box_filter_2d(src: &[[f32; 2]], w: u32, h: u32, radius: i32) -> Vec<[f32; 2]> {
+fn box_filter_2d<const N: usize>(src: &[[f32; N]], w: u32, h: u32, radius: i32) -> Vec<[f32; N]> {
     let r = radius.clamp(1, 128);
     let wi = w as i32;
     let hi = h as i32;
-    let mut tmp = vec![[0.0f32; 2]; w as usize * h as usize];
+    let mut tmp = vec![[0.0f32; N]; w as usize * h as usize];
     for y in 0..hi {
         let row = y as usize * w as usize;
         for x in 0..wi {
             let lo = (x - r).max(0);
             let hi_x = (x + r).min(wi - 1);
-            let mut s0 = 0.0f32;
-            let mut s1 = 0.0f32;
+            let mut sum = [0.0f32; N];
             for q in lo..=hi_x {
                 let v = src[row + q as usize];
-                s0 += v[0];
-                s1 += v[1];
+                for k in 0..N {
+                    sum[k] += v[k];
+                }
             }
             let n = (hi_x - lo + 1) as f32;
-            tmp[row + x as usize] = [s0 / n, s1 / n];
+            tmp[row + x as usize] = sum.map(|s| s / n);
         }
     }
-    let mut out = vec![[0.0f32; 2]; w as usize * h as usize];
+    let mut out = vec![[0.0f32; N]; w as usize * h as usize];
     for x in 0..wi {
         for y in 0..hi {
             let lo = (y - r).max(0);
             let hi_y = (y + r).min(hi - 1);
-            let mut s0 = 0.0f32;
-            let mut s1 = 0.0f32;
+            let mut sum = [0.0f32; N];
             for q in lo..=hi_y {
                 let v = tmp[q as usize * w as usize + x as usize];
-                s0 += v[0];
-                s1 += v[1];
+                for k in 0..N {
+                    sum[k] += v[k];
+                }
             }
             let n = (hi_y - lo + 1) as f32;
-            out[y as usize * w as usize + x as usize] = [s0 / n, s1 / n];
+            out[y as usize * w as usize + x as usize] = sum.map(|s| s / n);
         }
     }
     out
 }
 
-/// Computes self-guided `(mean_a, mean_b)` coefficient field from proxy moments
-/// (matches `box_h -> box_v -> coef -> box_h -> box_v` in `shaders/guided.wgsl`).
+/// Regularisation of the tone base, in stops². Highlights and Shadows pick
+/// their zone from a base that must stay smooth across texture (grass, hair,
+/// cloud structure are within a stop of their surroundings) and follow only
+/// the picture's large steps (a skyline is several stops), so a lift or a pull
+/// keeps the local contrast inside the zone. The clarity base uses the
+/// recipe's much smaller `eps` and follows fine edges; zoning from it flattens
+/// what it lifts. Mirrors `TONE_BASE_EPS` in `shaders/guided.wgsl`.
+pub const TONE_BASE_EPS: f32 = 2.0;
+
+/// How much of the picture's own value the tone base keeps where the local
+/// variance is `variance` stops²: `v² / (v² + eps²)`. Steeper than the guided
+/// filter's `v / (v + eps)`, so texture (a standard deviation up to about a
+/// stop) is smoothed almost completely while a step of three stops and more
+/// is still followed, which a single ratio cannot do at any `eps`.
+#[inline]
+pub fn tone_base_weight(variance: f32) -> f32 {
+    let v2 = variance * variance;
+    v2 / (v2 + TONE_BASE_EPS * TONE_BASE_EPS)
+}
+
+/// Computes the self-guided `(mean_a, mean_b)` coefficient fields from proxy moments
+/// (matches `box_h -> box_v -> coef -> box_h -> box_v` in `shaders/guided.wgsl`):
+/// `[a, b]` of the clarity base, then `[a, b]` of the tone base ([`TONE_BASE_EPS`]).
 pub fn compute_guided_ab(
     moments: &[[f32; 2]],
     pw: u32,
@@ -592,19 +661,18 @@ pub fn compute_guided_ab(
     radius_proxy_px: f32,
     eps: f32,
     plain_blur: bool,
-) -> Vec<[f32; 2]> {
+) -> Vec<[f32; 4]> {
     let r = radius_proxy_px.round().max(1.0) as i32;
     let m = box_filter_2d(moments, pw, ph, r);
-    let mut ab = vec![[0.0f32; 2]; m.len()];
+    let mut ab = vec![[0.0f32; 4]; m.len()];
     for (dst, v) in ab.iter_mut().zip(&m) {
-        let a = if plain_blur {
-            0.0
+        let (a, ta) = if plain_blur {
+            (0.0, 0.0)
         } else {
             let variance = (v[1] - v[0] * v[0]).max(0.0);
-            variance / (variance + eps)
+            (variance / (variance + eps), tone_base_weight(variance))
         };
-        let b = v[0] - a * v[0];
-        *dst = [a, b];
+        *dst = [a, v[0] - a * v[0], ta, v[0] - ta * v[0]];
     }
     box_filter_2d(&ab, pw, ph, r)
 }
@@ -792,7 +860,7 @@ pub fn render_cpu_with_context(
     quality: MomentsQuality,
     ctx: DevelopContext<'_>,
 ) -> (Vec<[f32; 4]>, u32, u32) {
-    let norm = recipe.normalized();
+    let norm = crate::params::normalized_for_source(recipe, ctx.is_raw);
     let plan = DevelopPlan::from_recipe_with_source(recipe, ctx.is_raw, ctx.as_shot_wb);
     let has_dng = ctx.dng.is_some_and(|d| !d.is_empty());
     let flags = StageFlags::from_recipe_with_source(recipe, has_dng, ctx.is_raw);
@@ -936,10 +1004,17 @@ pub fn render_cpu_with_context(
     }
 
     // 5. Post-pointwise Detail Passes (Sharpening, PurpleFringe).
-    if flags.has_sharpening
-        && let Some(sh) = norm.sharpening.as_ref()
-    {
-        cur = apply_sharpening_cpu(&cur, cur_w, cur_h, sh);
+    if flags.has_sharpening {
+        if let Some((amount, range_sigma)) = crate::params::clarity_fine_band(&norm) {
+            let (sigma, fade) = crate::params::clarity_fine_sigma(cur_w, cur_h);
+            cur = apply_detail_band_cpu(&cur, cur_w, cur_h, amount * fade, sigma, range_sigma);
+        }
+        if let Some(amount) = crate::params::structure_amount(&norm) {
+            cur = apply_structure_cpu(&cur, cur_w, cur_h, amount, crate::params::STRUCTURE_SIGMA_PX);
+        }
+        if let Some(sh) = norm.sharpening.as_ref() {
+            cur = apply_sharpening_cpu(&cur, cur_w, cur_h, sh);
+        }
     }
     if flags.has_purple_fringe
         && let Some(pf) = norm.purple_fringe.as_ref()
@@ -1168,4 +1243,133 @@ pub fn compute_histogram_cpu(pixels: &[[f32; 4]]) -> Histogram {
         h.luma[bin(y)] += 1;
     }
     h
+}
+
+#[cfg(test)]
+mod tone_zone_tests {
+    use super::*;
+
+    /// A flat grey of `stops` above mid-grey, through the tone stage with `hdr` set.
+    fn toned(stops: f32, hdr: [f32; 4]) -> f32 {
+        let v = 0.18 * stops.exp2();
+        let u = DevelopUniforms { hdr, ..DevelopUniforms::default() };
+        // A flat area: both bases equal the pixel (a = 0, b = its log luminance).
+        let log = v.log2();
+        let out = develop_pixel([v, v, v], [0.0, log, 0.0, log], 0.0, [0.0, 0.0], &u);
+        (out[1] / v).log2()
+    }
+
+    /// A flat grey of linear value `v` through the tone stage with contrast
+    /// scale `con` and brightness `bri`; the linear value that comes out.
+    fn graded(v: f32, con: f32, bri: f32) -> f32 {
+        let u = DevelopUniforms { tone1: [con, bri, 0.0, 0.0], ..DevelopUniforms::default() };
+        let log = v.log2();
+        develop_pixel([v, v, v], [0.0, log, 0.0, log], 0.0, [0.0, 0.0], &u)[1]
+    }
+
+    #[test]
+    fn contrast_and_brightness_hold_white_and_black_in_place() {
+        // Every strength the sliders reach: contrast ±100 is a scale of 0.25…1.75.
+        for (con, bri) in [(1.75, 0.0), (0.25, 0.0), (1.0, 1.0), (1.0, -1.0), (1.75, 1.0), (0.25, -1.0)] {
+            // White stays white, headroom above it is untouched.
+            for v in [1.0f32, 2.0, 6.0] {
+                assert!((graded(v, con, bri) - v).abs() < 1e-4 * v, "con {con} bri {bri} at {v}");
+            }
+            // Black stays black: nothing near it is lifted into view.
+            assert!(graded(1e-6, con, bri) < 1e-3, "con {con} bri {bri} lifts black");
+            // A brighter tone never ends up darker.
+            let mut last = 0.0f32;
+            for step in 0..=400 {
+                let v = 0.18 * (-12.0 + step as f32 * 0.04).exp2();
+                let out = graded(v, con, bri);
+                assert!(out >= last, "con {con} bri {bri} folds at {v}");
+                last = out;
+            }
+        }
+    }
+
+    #[test]
+    fn contrast_steepens_the_midtones_and_brightness_lifts_them() {
+        // Mid-grey is the pivot; a stop either side moves apart by the scale.
+        assert!((graded(0.18, 1.5, 0.0) - 0.18).abs() < 1e-5);
+        let spread = (graded(0.18 * 1.07, 1.5, 0.0) / graded(0.18 / 1.07, 1.5, 0.0)).log2() / (1.07f32 * 1.07).log2();
+        assert!((spread - 1.5).abs() < 0.02, "midtone slope {spread}");
+        // The old straight slope put a tone 2 stops over mid-grey above white
+        // at this strength; the S keeps it below.
+        let bright = graded(0.72, 1.5, 0.0);
+        assert!(bright > 0.72 && bright < 1.0, "{bright}");
+        // Brightness +50 lifts mid-grey by about 0.6 stops, −50 lowers it.
+        let up = (graded(0.18, 1.0, 0.5) / 0.18).log2();
+        let down = (graded(0.18, 1.0, -0.5) / 0.18).log2();
+        assert!((up - 0.6).abs() < 0.05 && down < -0.6, "up {up} down {down}");
+    }
+
+    #[test]
+    fn highlights_and_shadows_leave_the_midtones_alone() {
+        // Mid-grey and a stop around it do not move by more than a twentieth of a stop.
+        for stops in [-0.25, 0.0, 0.25] {
+            assert!(toned(stops, [1.0, 0.0, 0.0, 0.0]).abs() < 0.05, "highlights at {stops}");
+            assert!(toned(stops, [0.0, 1.0, 0.0, 0.0]).abs() < 0.05, "shadows at {stops}");
+        }
+        // The far ends get the full amount: 2 stops down, 2.5 up.
+        assert!((toned(4.0, [1.0, 0.0, 0.0, 0.0]) + 2.0).abs() < 1e-3);
+        assert!((toned(-4.5, [0.0, 1.0, 0.0, 0.0]) - 2.5).abs() < 1e-3);
+        // Negative amounts do the opposite.
+        assert!(toned(4.0, [-1.0, 0.0, 0.0, 0.0]) > 1.9);
+        assert!(toned(-4.5, [0.0, -1.0, 0.0, 0.0]) < -2.4);
+    }
+
+    #[test]
+    fn a_brighter_area_never_ends_up_darker() {
+        for hdr in [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 1.0]] {
+            let mut previous = f32::NEG_INFINITY;
+            for step in 0..=200 {
+                let stops = -7.0 + step as f32 * 0.06;
+                let out = stops + toned(stops, hdr);
+                assert!(out > previous, "{hdr:?}: {stops} stops came out at {out}, below {previous}");
+                previous = out;
+            }
+        }
+    }
+
+    #[test]
+    fn a_raw_has_its_zones_a_little_higher() {
+        let raw = DevelopPlan::from_recipe_with_source(&EditRecipe::default(), true, None).uniforms;
+        let still = DevelopPlan::from_recipe_with_source(&EditRecipe::default(), false, None).uniforms;
+        assert_eq!(raw.vignette[3], crate::params::RAW_ZONE_OFFSET_STOPS);
+        assert_eq!(still.vignette[3], 0.0);
+    }
+
+    #[test]
+    fn the_tone_base_smooths_texture_and_follows_large_steps() {
+        // Texture: a standard deviation of half a stop. A skyline: a five-stop step.
+        assert!(tone_base_weight(0.25) < 0.02);
+        assert!(tone_base_weight(1.0) < 0.25);
+        assert!(tone_base_weight(6.25) > 0.9);
+
+        // On a half-and-half picture with fine texture on both sides, the tone
+        // base ignores the texture and keeps the step.
+        let (w, h) = (96u32, 48u32);
+        let mut moments = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let side = if x < w / 2 { -3.0f32 } else { 2.0 };
+                let texture = if (x + y) % 2 == 0 { 0.4 } else { -0.4 };
+                let i = side + texture;
+                moments.push([i, i * i]);
+            }
+        }
+        let ab = compute_guided_ab(&moments, w, h, 6.0, 0.05, false);
+        let base = |x: u32, y: u32, i: f32| {
+            let c = ab[(y * w + x) as usize];
+            c[2] * i + c[3]
+        };
+        // Deep inside the dark side, a light and a dark texel share one base value.
+        let (light, dark) = (base(12, 24, -2.6), base(13, 24, -3.4));
+        assert!((light - dark).abs() < 0.05, "{light} vs {dark}");
+        assert!((light + 3.0).abs() < 0.1, "{light}");
+        // Across the step the base still differs by most of the five stops.
+        let (left, right) = (base(46, 24, -3.0), base(49, 24, 2.0));
+        assert!(right - left > 3.5, "{left} -> {right}");
+    }
 }

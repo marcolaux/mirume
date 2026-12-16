@@ -154,11 +154,15 @@ pub struct RawFrame {
 pub enum HighlightMode {
     /// Hard clip at the minimum WB-scaled ceiling (always neutral, loses highlight detail).
     Clip,
-    /// Neutral highlight reconstruction: uses unclipped channels to preserve
-    /// luminance rolloff while keeping saturated highlights strictly neutral
-    /// (zero magenta cast).
-    #[default]
+    /// The first reconstruction, kept for comparison: keeps a luminance
+    /// rolloff from the unclipped channels but turns everything near the
+    /// smallest ceiling neutral, including bright colours that never clipped.
     NeutralReconstruct,
+    /// Colour-preserving reconstruction (`highlights.rs`): clipped channels are
+    /// rebuilt from the unclipped ones and the colour around the clipped
+    /// area; unclipped pixels are untouched.
+    #[default]
+    Reconstruct,
 }
 
 /// One parameter struct shared by GPU and CPU RAW paths (plan, design rule 5).
@@ -173,6 +177,6 @@ pub struct RawRenderParams {
 
 impl RawRenderParams {
     pub fn from_meta(meta: &RawMeta) -> Self {
-        Self { wb: meta.as_shot_wb, exposure_ev: 0.0, highlights: HighlightMode::NeutralReconstruct }
+        Self { wb: meta.as_shot_wb, exposure_ev: 0.0, highlights: HighlightMode::default() }
     }
 }

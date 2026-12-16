@@ -28,7 +28,7 @@ use mirume_develop::tiles::srgb_to_linear;
 use mirume_develop::{
     AiSelection, BrushStroke, BrushStrokes, ColorRange, EditRecipe, ExportDevelopContext, FacePart, FaceRegion,
     LogInterpretation, LutDomain, LutEntry, MaskComponent, MaskLayer, MaskShape, NormalizedPoint, Retouch,
-    RetouchMode, SwiftMask, TileImage,
+    RetouchMode, SwiftMask,
 };
 use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
@@ -1210,18 +1210,7 @@ pub fn run_multi_recipe_export_job(
                     let path_cl = item.path.clone();
                     let orient = item.orientation;
                     ExportSource::LazyImage(Arc::new(move || {
-                        let mut scratch = DecoderScratch::new();
-                        let (decoded, _) = scratch
-                            .load_preview(
-                                fs_cl.as_ref(),
-                                &path_cl,
-                                MediaKind::Image,
-                                PreviewPurpose::Viewer,
-                                u32::MAX,
-                                orient,
-                            )
-                            .map_err(|e| format!("decode {}: {e}", path_cl.display()))?;
-                        Ok((TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba), 1))
+                        mirume_develop::export_plan::load_still_source(fs_cl.as_ref(), &path_cl, orient)
                     }))
                 } else {
                     let fs_cl = Arc::clone(&fs);
@@ -1248,18 +1237,7 @@ pub fn run_multi_recipe_export_job(
                 let path_cl = item.path.clone();
                 let orient = item.orientation;
                 ExportSource::LazyImage(Arc::new(move || {
-                    let mut scratch = DecoderScratch::new();
-                    let (decoded, _) = scratch
-                        .load_preview(
-                            fs_cl.as_ref(),
-                            &path_cl,
-                            MediaKind::Image,
-                            PreviewPurpose::Viewer,
-                            u32::MAX,
-                            orient,
-                        )
-                        .map_err(|e| format!("decode {}: {e}", path_cl.display()))?;
-                    Ok((TileImage::from_rgba8_srgb(decoded.width, decoded.height, &decoded.rgba), 1))
+                    mirume_develop::export_plan::load_still_source(fs_cl.as_ref(), &path_cl, orient)
                 }))
             }
         };

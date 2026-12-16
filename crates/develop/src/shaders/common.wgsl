@@ -58,16 +58,17 @@ fn srgb_to_linear_scalar(v: f32) -> f32 {
     return pow((x + 0.055) / 1.055, 2.4);
 }
 
-// Bilinear (a, b) lookup via textureLoad (needs no FLOAT32_FILTERABLE, exact CPU parity).
-fn coefficients(ab: texture_2d<f32>, src_px: vec2<f32>) -> vec2<f32> {
+// Bilinear lookup of both bases' (a, b) via textureLoad (needs no
+// FLOAT32_FILTERABLE, exact CPU parity). xy: clarity base, zw: tone base.
+fn coefficients(ab: texture_2d<f32>, src_px: vec2<f32>) -> vec4<f32> {
     let f = src_px * u.sizes.zw / u.sizes.xy - vec2<f32>(0.5);
     let i = vec2<i32>(floor(f));
     let t = f - floor(f);
     let hi = vec2<i32>(u.sizes.zw) - vec2<i32>(1);
-    let c00 = textureLoad(ab, clamp(i, vec2<i32>(0), hi), 0).xy;
-    let c10 = textureLoad(ab, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), hi), 0).xy;
-    let c01 = textureLoad(ab, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), hi), 0).xy;
-    let c11 = textureLoad(ab, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), hi), 0).xy;
+    let c00 = textureLoad(ab, clamp(i, vec2<i32>(0), hi), 0);
+    let c10 = textureLoad(ab, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), hi), 0);
+    let c01 = textureLoad(ab, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), hi), 0);
+    let c11 = textureLoad(ab, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), hi), 0);
     return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
 }
 
@@ -165,20 +166,35 @@ fn c_from_oklab(lab: vec3<f32>) -> vec3<f32> {
     );
 }
 
+// Contrast in stops for a tone x stops from mid-grey: slope 1 + k at mid-grey,
+// no change at white (2.474 stops up), at black (7 down) or beyond either.
+fn contrast_delta(x: f32, k: f32) -> f32 {
+    let edge = select(-7.0, 2.474, x >= 0.0);
+    let t = min(x / edge, 1.0);
+    let window = (1.0 - t * t) * (1.0 - t * t);
+    return k * x * window;
+}
+
 // Scene-linear RGB in, scene-linear RGB out.
-fn develop(rgb_in: vec3<f32>, ab: vec2<f32>, llap_delta: f32, src_px: vec2<f32>) -> vec3<f32> {
+fn develop(rgb_in: vec3<f32>, ab: vec4<f32>, llap_delta: f32, src_px: vec2<f32>) -> vec3<f32> {
     let rgb = rgb_in * u.wb.rgb;
     let i = log2(max(dot(rgb, LUMA3), 1e-6));
     let base = ab.x * i + ab.y;
     let detail = i - base;
     let rel = base - PIVOT;
 
-    // Base-relative HDR tone recovery (halo-free).
-    let w_sh = sstep(0.5, -2.5, rel);
-    let w_hl = sstep(-0.5, 2.5, rel);
-    let w_bl = sstep(-1.5, -4.5, rel);
-    let w_wh = sstep(1.0, 3.5, rel);
-    let tone_delta = u.hdr.y * 2.0 * w_sh - u.hdr.x * 2.0 * w_hl + u.hdr.w * 1.5 * w_bl + u.hdr.z * 1.5 * w_wh;
+    // Highlights and shadows pick their zone from the tone base (ab.zw), which
+    // is smooth across texture and follows only strong edges; whites and
+    // blacks are global and read the pixel itself. Zones sit on the picture as
+    // exposed and stop short of mid-grey. Mirrors `develop_pixel`.
+    let ev = u.tone0.x + u.vignette.w;
+    let lb = ab.z * i + ab.w - PIVOT + ev;
+    let ll = i - PIVOT + ev;
+    let w_sh = 1.0 - sstep(-4.25, -0.25, lb);
+    let w_hl = sstep(0.25, 3.75, lb);
+    let w_wh = sstep(-0.5, 2.5, ll);
+    let w_bl = 1.0 - sstep(-6.0, -2.0, ll);
+    let tone_delta = u.hdr.y * 2.5 * w_sh - u.hdr.x * 2.0 * w_hl + u.hdr.z * w_wh + u.hdr.w * 1.5 * w_bl;
 
     // Base-relative dehaze (zeroed when Stage 2 spatial dehaze already ran).
     let dehaze = u.tone1.w;
@@ -200,9 +216,12 @@ fn develop(rgb_in: vec3<f32>, ab: vec2<f32>, llap_delta: f32, src_px: vec2<f32>)
     let neutral_mode = clarity_method > 1.5 && abs(clarity_delta) > 1e-6;
     var o = compressed + detail + select(clarity_delta, 0.0, neutral_mode);
 
-    // Contrast around mid-grey pivot + exposure + brightness.
-    o = PIVOT + (o - PIVOT) * u.tone1.x;
-    o = o + u.tone0.x + u.tone1.y * 0.5;
+    // Exposure, then contrast, then brightness, each on the result of the one
+    // before; the last two hold white and black in place. Mirrors
+    // `contrast_delta` and `brightness_delta` in `cpu.rs`.
+    o = o + u.tone0.x;
+    o = o + contrast_delta(o - PIVOT, u.tone1.x - 1.0);
+    o = o + (exp2(-0.8 * u.tone1.y) - 1.0) * min(o, 0.0);
 
     var c = rgb * exp2(o - i);
 
@@ -239,7 +258,8 @@ fn develop(rgb_in: vec3<f32>, ab: vec2<f32>, llap_delta: f32, src_px: vec2<f32>)
         if (m > 1e-5) {
             let lrgb = c * layer.adj1.rgb;
             let li = log2(max(dot(lrgb, LUMA3), 1e-6));
-            let lo = PIVOT + (li + layer.adj0.w * detail - PIVOT) * layer.adj0.y + layer.adj0.x;
+            let lt = li + layer.adj0.w * detail;
+            let lo = lt + contrast_delta(lt - PIVOT, layer.adj0.y - 1.0) + layer.adj0.x;
             var lc = lrgb * exp2(lo - li);
             let ly = dot(lc, LUMA3);
             lc = max(mix(vec3<f32>(ly), lc, layer.adj0.z), vec3<f32>(0.0));

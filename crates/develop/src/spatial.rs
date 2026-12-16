@@ -973,7 +973,65 @@ pub fn apply_sharpening_cpu(src: &[[f32; 4]], width: u32, height: u32, sharp: &S
             delta = soft_limit * (delta / soft_limit).tanh();
         }
         let nl = decode_display_scalar(y + delta);
-        let s = (nl / l).clamp(0.0, 8.0);
+        // An edge's bright side may be raised up to white and no further: a
+        // halo past it only clips, and in a saturated colour it clips one
+        // channel first and shifts the hue.
+        let peak = px[0].max(px[1]).max(px[2]);
+        let ceiling = (1.0 / peak.max(1e-5)).clamp(1.0, 8.0);
+        let s = (nl / l).clamp(0.0, ceiling);
+        out.push([px[0] * s, px[1] * s, px[2] * s, px[3]]);
+    }
+    out
+}
+
+/// Structure: raises (or, negative, lowers) fine detail, taken as the
+/// luminance in stops against a `sigma`-pixel blur of itself. A plain blur on
+/// purpose: an edge-preserving one keeps texture, which is exactly what this
+/// is for. Strongest in the midtones (the weight halves 3 stops from
+/// mid-grey), so shadow noise and highlights are left alone. `amount` is
+/// −1…1; 0.9 stops of gain per stop of detail at the ends, as the v0.1.4
+/// engine had it. Mirrors `sharpen_apply`'s structure branch in `spatial.wgsl`.
+pub fn apply_structure_cpu(src: &[[f32; 4]], width: u32, height: u32, amount: f32, sigma: f32) -> Vec<[f32; 4]> {
+    apply_detail_band_cpu(src, width, height, amount, sigma, 0.0)
+}
+
+/// The band both Structure and Clarity's fine part are made of: luminance
+/// detail against a `sigma`-pixel blur, scaled by `0.9 · amount`, weighted
+/// to the midtones and stopped at white. `range_sigma` (stops, 0 = off)
+/// limits how much of a large difference counts as detail,
+/// `d·exp(−d²/2σ²)`: a step far larger than it is an edge and is left as it
+/// is, which is what keeps a wide band from drawing halos.
+pub fn apply_detail_band_cpu(
+    src: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    amount: f32,
+    sigma: f32,
+    range_sigma: f32,
+) -> Vec<[f32; 4]> {
+    if amount.abs() <= 1e-5 {
+        return src.to_vec();
+    }
+    let gain = amount * 0.9;
+    let inv_2r2 = if range_sigma > 0.0 { 0.5 / (range_sigma * range_sigma) } else { 0.0 };
+    let blur = gaussian_blur_cpu(src, width, height, sigma, false);
+    let mut out = Vec::with_capacity(src.len());
+    for (px, b) in src.iter().zip(&blur) {
+        let l = dot3([px[0], px[1], px[2]], LUMA);
+        if l < 1e-5 {
+            out.push(*px);
+            continue;
+        }
+        let ll = l.log2();
+        let lb = dot3([b[0], b[1], b[2]], LUMA).max(1e-5).log2();
+        let mid = ll - crate::params::PIVOT;
+        let weight = (-(mid * mid) / 12.5).exp();
+        let d = ll - lb;
+        let stops = (gain * d * (-d * d * inv_2r2).exp() * weight).clamp(-2.0, 2.0);
+        // Up to white and no further, as sharpening.
+        let peak = px[0].max(px[1]).max(px[2]);
+        let ceiling = (1.0 / peak.max(1e-5)).clamp(1.0, 8.0);
+        let s = stops.exp2().min(ceiling);
         out.push([px[0] * s, px[1] * s, px[2] * s, px[3]]);
     }
     out
@@ -1907,6 +1965,36 @@ impl SpatialGpuPass {
         out
     }
 
+    /// GPU detail band (see [`apply_detail_band_cpu`]), for Structure and
+    /// Clarity's fine part: the sharpening kernel's structure branch over a
+    /// `sigma`-pixel blur.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_structure(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        amount: f32,
+        sigma: f32,
+        range_sigma: f32,
+    ) -> wgpu::Texture {
+        let inv_2r2 = if range_sigma > 0.0 { 0.5 / (range_sigma * range_sigma) } else { 0.0 };
+        let blur = self.run_gauss(device, queue, enc, src_view, w, h, sigma, false);
+        let blur_v = view(&blur);
+        let out = make_storage_tex(device, "structure out", w, h, wgpu::TextureUsages::COPY_SRC);
+        let out_v = view(&out);
+        let u = SpatialUniforms {
+            dims: [w as f32, h as f32, w as f32, h as f32],
+            p0: [amount * 0.9, inv_2r2, 0.0, 1.0],
+            ..Default::default()
+        };
+        Self::dispatch(device, queue, enc, &self.sharpen_apply, &u, &[(1, src_view), (2, &blur_v)], &out_v, w, h);
+        out
+    }
+
     /// GPU OKLab PurpleFringe removal.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_purple_fringe(
@@ -1969,5 +2057,86 @@ impl SpatialGpuPass {
         };
         Self::dispatch(device, queue, enc, &self.clarity_apply, &u, &[(1, src_view), (2, &lv), (3, &sv)], &out_v, w, h);
         out
+    }
+}
+
+#[cfg(test)]
+mod structure_tests {
+    use super::*;
+
+    /// A mid-grey field with a fine checker of `swing` stops either way, and a flat half beside it.
+    fn checker(level: f32, swing: f32) -> (Vec<[f32; 4]>, u32, u32) {
+        let (w, h) = (64u32, 32u32);
+        let px = (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    let sign = if (x / 2 + y / 2) % 2 == 0 { 1.0 } else { -1.0 };
+                    let v = if x < 32 { level * (sign * swing).exp2() } else { level };
+                    [v, v, v, 1.0]
+                })
+            })
+            .collect();
+        (px, w, h)
+    }
+
+    /// Spread of the textured half's luminance in stops, away from the borders.
+    fn texture_stops(px: &[[f32; 4]], w: u32) -> f32 {
+        let vals: Vec<f32> =
+            (8..24u32).flat_map(|y| (8..24u32).map(move |x| (y, x))).map(|(y, x)| px[(y * w + x) as usize][1].log2()).collect();
+        let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+        (vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / vals.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn structure_raises_and_lowers_fine_texture_and_leaves_flat_areas_alone() {
+        let (src, w, h) = checker(0.18, 0.1);
+        let before = texture_stops(&src, w);
+        let up = apply_structure_cpu(&src, w, h, 1.0, 3.0);
+        let down = apply_structure_cpu(&src, w, h, -1.0, 3.0);
+        // Texture is what it is for: close to 1.9 times the swing at +100, a tenth of it at −100.
+        let (gain_up, gain_down) = (texture_stops(&up, w) / before, texture_stops(&down, w) / before);
+        assert!(gain_up > 1.7 && gain_up < 1.95, "gain at +100: {gain_up}");
+        assert!(gain_down > 0.05 && gain_down < 0.3, "gain at -100: {gain_down}");
+        // A flat area has no detail to raise.
+        let flat = (16 * w + 56) as usize;
+        assert!((up[flat][1] - src[flat][1]).abs() < 1e-5);
+        // At rest it changes nothing at all.
+        assert_eq!(apply_structure_cpu(&src, w, h, 0.0, 3.0), src);
+    }
+
+    #[test]
+    fn a_range_limited_band_raises_texture_and_leaves_a_large_step_alone() {
+        // Texture well inside the range sigma gets nearly the full gain.
+        let (src, w, h) = checker(0.18, 0.1);
+        let gain = texture_stops(&apply_detail_band_cpu(&src, w, h, 1.0, 6.0, 1.2), w) / texture_stops(&src, w);
+        assert!(gain > 1.7, "texture gain {gain}");
+
+        // A 3-stop step is an edge, not detail: without the limit a 6 px band
+        // overshoots by more than a stop beside it. With it the most any
+        // difference can add is 0.9 · sigma · e^-½ (0.27 stops at 0.5), and
+        // that only where the blur is half a stop off, a few pixels out.
+        let (w, h) = (96u32, 8u32);
+        let step: Vec<[f32; 4]> = (0..h)
+            .flat_map(|_| (0..w).map(|x| if x < 48 { [0.06f32, 0.06, 0.06, 1.0] } else { [0.48, 0.48, 0.48, 1.0] }))
+            .collect();
+        let overshoot = |out: &[[f32; 4]]| {
+            (0..w as usize).map(|x| (out[4 * w as usize + x][1] / step[4 * w as usize + x][1]).log2().abs()).fold(0.0f32, f32::max)
+        };
+        let plain = overshoot(&apply_detail_band_cpu(&step, w, h, 1.0, 6.0, 0.0));
+        let limited = overshoot(&apply_detail_band_cpu(&step, w, h, 1.0, 6.0, 0.5));
+        assert!(plain > 0.5, "an unlimited band halos: {plain}");
+        assert!(limited < 0.28 && limited < plain * 0.25, "limited {limited} against {plain}");
+    }
+
+    #[test]
+    fn structure_is_weakest_in_deep_shadows_and_never_passes_white() {
+        // Six stops under mid-grey the weight is exp(-36 / 12.5): almost nothing, so noise stays down.
+        let (dark, w, h) = checker(0.18 / 64.0, 0.1);
+        let gain = texture_stops(&apply_structure_cpu(&dark, w, h, 1.0, 3.0), w) / texture_stops(&dark, w);
+        assert!(gain < 1.08, "shadow gain {gain}");
+        // Texture just under white is raised up to white and no further.
+        let (bright, w, h) = checker(0.93, 0.1);
+        let peak = apply_structure_cpu(&bright, w, h, 1.0, 3.0).iter().map(|p| p[1]).fold(0.0f32, f32::max);
+        assert!(peak <= 1.0 + 1e-5, "peak {peak}");
     }
 }

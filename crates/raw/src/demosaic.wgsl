@@ -4,7 +4,7 @@
 //   Pass 2 (`cs_demosaic_color`): Monochrome (exact 1:1, zero smoothing),
 //     LinearRgb (exact 1:1 3-channel passthrough), Bayer (clean-room edge-directed
 //     RCD/colour-difference), or X-Trans (4-direction edge-directed green +
-//     directional colour-difference) -> neutral highlight reconstruction ->
+//     directional colour-difference) -> highlight reconstruction (`highlights.rs`) ->
 //     camera-to-linear-sRGB 3×3 matrix -> exposure gain -> unclipped scene-linear
 //     Rgba16Float output at `(tile_origin.z + gid.x, tile_origin.w + gid.y)`.
 
@@ -12,7 +12,8 @@ struct Params {
     // [tile_tex_w, tile_raw_h, tile_out_w, tile_out_h]
     // For LinearRgb, tile_tex_w == tile_raw_w * 3.
     dims: vec4<u32>,
-    // [local_active_x, local_active_y, cfa_mode (0=Bayer,1=XTrans,2=Mono,3=LinearRgb), highlight_mode (0=Clip,1=NeutralReconstruct)]
+    // [local_active_x, local_active_y, cfa_mode (0=Bayer,1=XTrans,2=Mono,3=LinearRgb),
+    //  highlight_mode (0=Clip,1=NeutralReconstruct,2=Reconstruct)]
     mode: vec4<u32>,
     // [src_x0, src_y0, out_x0, out_y0] (global sensor tile origin + output texture offset)
     tile_origin: vec4<u32>,
@@ -30,6 +31,11 @@ struct Params {
     mat_b: vec4<f32>,
     // 6×6 X-Trans pattern packed as 9 vec4<u32> (36 entries)
     xtrans: array<vec4<u32>, 9>,
+    // Highlight reconstruction: each channel's ceiling in white-balanced units
+    // [clip_r, clip_g, clip_b, headroom]
+    clip: vec4<f32>,
+    // Highlight guide grid: [width, height, sensor pixels per cell, any_clipped]
+    guide: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -41,6 +47,8 @@ struct Params {
 @group(0) @binding(3) var norm_in: texture_2d<f32>;
 // Pass 2 output: unclipped scene-linear sRGB texture (Rgba16Float).
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
+// Pass 2 input: chromaticity of bright unclipped pixels, one texel per guide cell.
+@group(0) @binding(5) var guide_tex: texture_2d<f32>;
 
 fn cfa_channel(gx: u32, gy: u32) -> u32 {
     if p.mode.z == 2u {
@@ -372,13 +380,64 @@ fn any_clipped_3x3(sx: i32, sy: i32) -> bool {
     return false;
 }
 
-// Neutral highlight handling: ensures saturated highlights never take on a
-// magenta/pink tint from asymmetric WB multipliers.
-fn handle_highlights(rgb: vec3<f32>, clipped: bool) -> vec3<f32> {
+// Chromaticity at a sensor pixel, bilinear between guide cell centres.
+// Mirrors `HighlightGuide::sample` in `highlights.rs` operation for operation.
+fn guide_chroma(sx: u32, sy: u32) -> vec3<f32> {
+    let cell = f32(p.guide.z);
+    let gw = i32(p.guide.x);
+    let gh = i32(p.guide.y);
+    let fx = clamp((f32(sx) + 0.5) / cell - 0.5, 0.0, f32(gw - 1));
+    let fy = clamp((f32(sy) + 0.5) / cell - 0.5, 0.0, f32(gh - 1));
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let x1 = min(x0 + 1, gw - 1);
+    let y1 = min(y0 + 1, gh - 1);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let a = textureLoad(guide_tex, vec2<i32>(x0, y0), 0).rgb;
+    let b = textureLoad(guide_tex, vec2<i32>(x1, y0), 0).rgb;
+    let c = textureLoad(guide_tex, vec2<i32>(x0, y1), 0).rgb;
+    let d = textureLoad(guide_tex, vec2<i32>(x1, y1), 0).rgb;
+    let top = a + (b - a) * tx;
+    let bottom = c + (d - c) * tx;
+    return top + (bottom - top) * ty;
+}
+
+// Rebuilds clipped channels of one white-balanced camera RGB pixel: trusted
+// channels fix the brightness, clipped ones are raised to the surrounding
+// chromaticity at that brightness; never lowered. Mirrors `reconstruct` in
+// `highlights.rs` operation for operation (TRUST_END 0.90, CLIP_START 0.985,
+// CHROMA_FLOOR 0.02).
+fn reconstruct(cam: vec3<f32>, chroma: vec3<f32>) -> vec3<f32> {
+    let clip = p.clip.xyz;
+    let w = smoothstep(vec3<f32>(0.90), vec3<f32>(0.985), cam / clip);
+    if max(w.x, max(w.y, w.z)) <= 0.0 {
+        return cam;
+    }
+    let q = max(chroma, vec3<f32>(0.02));
+    let trust = vec3<f32>(1.0) - w;
+    let known = dot(trust, cam) / max(dot(trust, q), 1e-4);
+    let r = cam / q;
+    let floor_s = max(r.x, max(r.y, r.z));
+    let trusted = max(trust.x, max(trust.y, trust.z));
+    let s = floor_s + (known - floor_s) * trusted;
+    let rebuilt = max(min(q * s, clip * p.clip.w), cam);
+    return cam + (rebuilt - cam) * w;
+}
+
+// Highlight handling for one demosaiced pixel at sensor position (sx, sy).
+fn handle_highlights(rgb: vec3<f32>, clipped: bool, sx: u32, sy: u32) -> vec3<f32> {
     let ceil = min(p.wb_gain.x, min(p.wb_gain.y, p.wb_gain.z));
     if p.mode.w == 0u {
         return min(rgb, vec3<f32>(ceil));
     }
+    if p.mode.w == 2u {
+        if p.guide.w == 0u {
+            return rgb;
+        }
+        return reconstruct(rgb, guide_chroma(sx, sy));
+    }
+    // Legacy neutral mode: converges to grey near the smallest ceiling.
     let hi = max(rgb.x, max(rgb.y, rgb.z));
     if !clipped && hi <= ceil {
         return rgb;
@@ -417,7 +476,7 @@ fn cs_demosaic_color(@builtin(global_invocation_id) gid: vec3<u32>) {
         let b_s = sample_cfa(sx * 3 + 2, sy);
         var cam = vec3<f32>(r_s.x, g_s.x, b_s.x);
         let clipped = (r_s.y > 0.5) || (g_s.y > 0.5) || (b_s.y > 0.5);
-        cam = handle_highlights(cam, clipped);
+        cam = handle_highlights(cam, clipped, p.tile_origin.x + u32(sx), p.tile_origin.y + u32(sy));
         let r = dot(p.mat_r.xyz, cam);
         let g = dot(p.mat_g.xyz, cam);
         let b = dot(p.mat_b.xyz, cam);
@@ -430,7 +489,7 @@ fn cs_demosaic_color(@builtin(global_invocation_id) gid: vec3<u32>) {
             cam = demosaic_xtrans(sx, sy);
         }
         let clipped = any_clipped_3x3(sx, sy);
-        cam = handle_highlights(cam, clipped);
+        cam = handle_highlights(cam, clipped, p.tile_origin.x + u32(sx), p.tile_origin.y + u32(sy));
         let r = dot(p.mat_r.xyz, cam);
         let g = dot(p.mat_g.xyz, cam);
         let b = dot(p.mat_b.xyz, cam);

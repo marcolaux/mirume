@@ -13,6 +13,8 @@ struct GuidedUniforms {
 @group(0) @binding(2) var dst: texture_storage_2d<rgba32float, write>;
 
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+// Mirrors `TONE_BASE_EPS` and `tone_base_weight` in `cpu.rs`.
+const TONE_BASE_EPS: f32 = 2.0;
 
 @compute @workgroup_size(16, 16)
 fn prep(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -133,10 +135,13 @@ fn coef(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let m = textureLoad(src, vec2<i32>(id.xy), 0);
     var a = 0.0;
+    var ta = 0.0;
     if (g.cfg.z < 0.5) {
         let variance = max(m.y - m.x * m.x, 0.0);
         a = variance / (variance + g.cfg.y);
+        ta = variance * variance / (variance * variance + TONE_BASE_EPS * TONE_BASE_EPS);
     }
-    let b = m.x - a * m.x;
-    textureStore(dst, vec2<i32>(id.xy), vec4<f32>(a, b, 0.0, 0.0));
+    // xy: the clarity base. zw: the tone base Highlights and Shadows pick
+    // their zone from, smooth across texture so a lift keeps it.
+    textureStore(dst, vec2<i32>(id.xy), vec4<f32>(a, m.x - a * m.x, ta, m.x - ta * m.x));
 }

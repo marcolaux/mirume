@@ -3,8 +3,9 @@
 //! - Uses `zune-jpeg` by default (pure Rust, zero C dependencies) and
 //!   `turbojpeg` (DCT-scaled decode + fast encode) when the `turbojpeg`
 //!   feature is enabled.
-//! - Uses the `image` crate (with memory & dimension caps) for PNG, TIFF,
-//!   WebP, GIF and BMP.
+//! - Uses the `image` crate for PNG, TIFF, WebP, GIF and BMP, decoded from the
+//!   open file as a stream and converted from their embedded colour profile
+//!   (`still.rs`); the decoded picture is capped, the file size is not.
 //! - Uses `fast_image_resize` for SIMD downscaling.
 //! - Applies EXIF orientation (`orient::apply_rgba`) before resizing.
 
@@ -26,11 +27,11 @@ pub const GRID_MAX_EDGE: u32 = 512;
 pub const GRID_JPEG_QUALITY: u8 = 80;
 /// Default long edge for fast embedded previews in the viewer.
 pub const VIEWER_MAX_EDGE: u32 = 3200;
-/// Safety cap when reading a standalone still image (JPEG/PNG/HEIC/TIFF) into memory.
+/// Safety cap when reading a standalone JPEG or HEIC into memory. TIFF, PNG and
+/// the other rasters are decoded from the file as a stream and have no such cap.
 const MAX_STILL_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// Safety cap on decoded image dimensions (prevents decompression bombs).
 const MAX_DECODED_DIM: u32 = 20_000;
-const MAX_DECODED_ALLOC: u64 = 512 * 1024 * 1024;
 
 /// A decoded, EXIF-oriented sRGB RGBA8 image ready for resizing, encoding, or
 /// GPU texture upload.
@@ -217,15 +218,17 @@ impl DecoderScratch {
                 }
             }
             Container::Raster => {
-                let (bytes, cost) = read_whole_bounded(&mut file, file_len, cancel)?;
-                if is_cancelled(cancel) {
-                    return Err(MediaError::Cancelled);
-                }
-                let orient = read_container_orientation(&bytes)
-                    .or(orientation_hint)
-                    .filter(|&o| (1..=8).contains(&o))
-                    .unwrap_or(1);
-                let img = self.decode_raster_scaled(&bytes, max_edge, orient)?;
+                // Straight from the file: a layered TIFF can be a gigabyte of
+                // which the picture is a fraction, so there is no size cap here
+                // and nothing but the directory and the pixel strips is read.
+                let raster = crate::still::decode_raster_stream(&mut file, cancel)?;
+                let cost = raster.cost;
+                let orient = if raster.orientation != 1 {
+                    raster.orientation
+                } else {
+                    orientation_hint.filter(|&o| (1..=8).contains(&o)).unwrap_or(1)
+                };
+                let img = self.finish_raster(raster, max_edge, orient)?;
                 Ok((img, cost))
             }
             Container::Video => self.load_video_poster(fs, path, max_edge),
@@ -330,20 +333,40 @@ impl DecoderScratch {
         max_edge: u32,
         orientation: u16,
     ) -> Result<DecodedImage, MediaError> {
-        let mut reader = image::ImageReader::new(io::Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_DECODED_DIM);
-        limits.max_image_height = Some(MAX_DECODED_DIM);
-        limits.max_alloc = Some(MAX_DECODED_ALLOC);
-        reader.limits(limits);
+        let raster = crate::still::decode_raster_stream(io::Cursor::new(bytes), None)?;
+        self.finish_raster(raster, max_edge, orientation)
+    }
 
-        let dyn_img = reader.decode().map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
-        let rgba = dyn_img.to_rgba8();
+    /// A decoded still to oriented sRGB RGBA8 no larger than `max_edge`,
+    /// converted from its embedded colour profile.
+    fn finish_raster(
+        &mut self,
+        raster: crate::still::DecodedRaster,
+        max_edge: u32,
+        orientation: u16,
+    ) -> Result<DecodedImage, MediaError> {
+        use image::DynamicImage as D;
+        let icc = raster.icc.as_deref();
+        // 16-bit colour is converted before it is cut to 8 bits: a wide-gamut
+        // space quantised to 256 steps first bands in smooth areas.
+        let (rgba, converted) = match raster.image {
+            D::ImageRgb16(mut img) if icc.is_some() => {
+                let done = crate::still::convert_rgb16_to_srgb(&mut img, 3, icc);
+                (D::ImageRgb16(img).to_rgba8(), done)
+            }
+            D::ImageRgba16(mut img) if icc.is_some() => {
+                let done = crate::still::convert_rgb16_to_srgb(&mut img, 4, icc);
+                (D::ImageRgba16(img).to_rgba8(), done)
+            }
+            other => (other.to_rgba8(), false),
+        };
         let (w, h) = rgba.dimensions();
         let (w, h, pixels) = orient::apply_rgba(w, h, rgba.into_raw(), orientation);
-        self.resize_fit(w, h, pixels, max_edge)
+        let mut img = self.resize_fit(w, h, pixels, max_edge)?;
+        if !converted {
+            crate::still::convert_rgba8_to_srgb(&mut img.rgba, icc);
+        }
+        Ok(img)
     }
 
     /// Decodes an already-oriented JPEG thumbnail blob into RGBA8 (capped at `max_edge`).
@@ -524,13 +547,6 @@ fn decode_jpeg_turbo(t: &mut turbojpeg::Decompressor, jpeg: &[u8], max_edge: u32
     Some((w as u32, h as u32, pixels))
 }
 
-fn read_container_orientation(bytes: &[u8]) -> Option<u16> {
-    let mut cursor = io::Cursor::new(bytes);
-    let exif = exif::Reader::new().read_from_container(&mut cursor).ok()?;
-    let f = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
-    f.value.get_uint(0).and_then(|v| u16::try_from(v).ok()).filter(|v| (1..=8).contains(v))
-}
-
 fn read_up_to(file: &mut SourceFile, buf: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
@@ -596,6 +612,30 @@ mod tests {
         }
         let img = DecodedImage { width: w, height: h, rgba };
         DecoderScratch::new().encode_jpeg(&img, 90).unwrap()
+    }
+
+    /// A layered TIFF out of Photoshop is mostly layer data the picture does
+    /// not need: a gigabyte file around a 150 MB picture. It must open, and
+    /// without reading the rest.
+    #[test]
+    fn a_tiff_far_larger_than_its_picture_opens_and_reads_only_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layered.tif");
+        let pixels: Vec<u16> = (0..64u32 * 48).flat_map(|i| [(i * 21) as u16, 40_000, 12_000]).collect();
+        let img = image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(64, 48, pixels).unwrap();
+        image::DynamicImage::ImageRgb16(img).save_with_format(&path, image::ImageFormat::Tiff).unwrap();
+        // Everything after the picture stands in for the layers (sparse: no disk is used).
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(MAX_STILL_FILE_BYTES + 64 * 1024).unwrap();
+        drop(file);
+
+        let (decoded, cost) = DecoderScratch::new()
+            .load_preview(&LocalFs, &path, MediaKind::Image, PreviewPurpose::Viewer, VIEWER_MAX_EDGE, None)
+            .unwrap();
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        let px = &decoded.rgba[..4];
+        assert!(px[1] > 150 && px[2] < 60 && px[3] == 255, "{px:?}");
+        assert!(cost.bytes < 4 * 1024 * 1024, "read {} bytes of a {} byte file", cost.bytes, MAX_STILL_FILE_BYTES);
     }
 
     #[test]

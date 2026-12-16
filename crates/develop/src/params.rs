@@ -5,7 +5,8 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::recipe::{
     BaseToneCurve, ClarityMethod, ClarityMode, CurvePoint, Curves, EditRecipe, Layer, Levels, LevelsChannel,
-    LogInterpretation, Mask, MaskLayer, MaskShape, ProcessVersion, WhiteBalance, curve_points_are_identity,
+    LogInterpretation, Mask, MaskLayer, MaskShape, NoiseReduction, ProcessVersion, Sharpening, WhiteBalance,
+    curve_points_are_identity,
 };
 
 /// Maximum local adjustment layers evaluated in one fused pass.
@@ -36,6 +37,17 @@ pub struct GpuLayer {
     pub adj1: [f32; 4],
 }
 
+/// How far the tonal zones of Highlights, Shadows, Whites and Blacks move up
+/// on a RAW, in stops. A RAW arrives with sensor white at 1.0, which puts a
+/// metered mid-grey below the 0.18 the zones are written around (near 0.12;
+/// the base curve lifts it for display), so unshifted zones sit too high in
+/// the picture: Shadows reaches into the midtones and Highlights misses the
+/// lower highlights. Calibrated with `tools/quality` on the example RAWs so
+/// both sliders move the midtones as little, and reach as far, as the v0.1.4
+/// engine's did (0 gave 0.34 midtone movement per unit of shadow lift against
+/// its 0.24, and 0.7× its highlight pull; the full 0.58 halved the lift).
+pub const RAW_ZONE_OFFSET_STOPS: f32 = 0.3;
+
 /// Complete pointwise uniform block shared identically by GPU (`common.wgsl`)
 /// and CPU (`cpu::develop_pixel`).
 #[repr(C)]
@@ -59,7 +71,7 @@ pub struct DevelopUniforms {
     pub bw1: [f32; 4],
     /// `[tone_r, tone_g, tone_b, 0.0]`
     pub bw_tint: [f32; 4],
-    /// `[vignette_amount (-1..1), midpoint (0..1), feather (0..1), 0.0]`
+    /// `[vignette_amount (-1..1), midpoint (0..1), feather (0..1), tone_zone_offset_stops]`
     pub vignette: [f32; 4],
     /// `[grain_amount (0..1), grain_scale_px, grain_seed, layer_count]`
     pub grain_layers: [f32; 4],
@@ -143,6 +155,105 @@ pub struct StageFlags {
     pub has_extended_finish: bool,
 }
 
+/// Colour noise reduction a RAW gets when its recipe does not say (`0..=100`).
+/// A sensor's colour noise is there at every ISO once shadows are lifted, and
+/// every RAW converter removes some by default; the v0.1.4 engine had the
+/// system decoder's default for this. An explicit `0` turns it off. 50 is
+/// where the shadows of the example RAWs carry about as much colour noise as
+/// that engine left (`tools/quality`, 2026-12-16).
+pub const RAW_DEFAULT_COLOR_NR: f64 = 50.0;
+
+/// Capture sharpening every RAW gets: it makes up for the softness of the
+/// sensor's filter stack and of demosaicing, which the v0.1.4 engine had from
+/// the system decoder. The Sharpening tool adds to it, as it did there. 150
+/// brings edge sharpness at 100 % to 65–105 % of that engine's on the example
+/// RAWs without its halos (`tools/quality`, 2026-12-16).
+pub const RAW_CAPTURE_SHARPENING: Sharpening =
+    Sharpening { amount: 150.0, radius: 0.8, threshold: 0.5, halo_suppression: 50.0 };
+
+/// Structure's blur, in pixels: fine detail is what a blur this small removes.
+/// The v0.1.4 engine's value.
+pub const STRUCTURE_SIGMA_PX: f32 = 3.0;
+
+/// The Structure slider as the engine applies it, −1…1, or `None` at rest.
+pub fn structure_amount(norm: &EditRecipe) -> Option<f32> {
+    let amount = (norm.clarity?.structure / 100.0).clamp(-1.0, 1.0) as f32;
+    (amount.abs() > 1e-5).then_some(amount)
+}
+
+/// Clarity's fine band: `(amount, range sigma in stops)`, or `None` when
+/// Clarity is at rest or not in its Local Laplacian mode. The Local Laplacian
+/// runs on a proxy of at most 1024 pixels, so on its own it cannot raise
+/// anything finer than a couple of proxy pixels (16 source pixels and up on a
+/// 24 MP picture), and Clarity 100 gained a fifth of what the v0.1.4 engine
+/// did. This band covers what lies below, at full resolution, with the same
+/// range limiter (`d·exp(−d²/2σ²)`) that keeps the pyramid from haloing.
+///
+/// Its range is [`CLARITY_FINE_RANGE`] of the pyramid's: a single band has no
+/// coarser levels to carry an edge, so what it takes for detail has to be
+/// smaller. Measured on the example pictures (`tools/quality`, 2026-12-16):
+/// at 0.4 Clarity 100 gained too little (1.15–1.4 times the midtone local
+/// contrast, the v0.1.4 engine 1.6–1.8), at 1.0 it drew more halo than that
+/// engine; at 0.7 it gains 1.3–1.6 times with the same halo measure. At the
+/// default (0.84 stops) texture of ±0.3 stops gets 94 % of the gain.
+pub const CLARITY_FINE_RANGE: f32 = 0.7;
+
+pub fn clarity_fine_band(norm: &EditRecipe) -> Option<(f32, f32)> {
+    let clarity = norm.clarity?;
+    if clarity.mode != ClarityMode::LocalLaplacian {
+        return None;
+    }
+    let mut amount = (clarity.amount / 100.0).clamp(-1.0, 1.0) as f32;
+    if clarity.method == ClarityMethod::Punch {
+        amount *= 1.3;
+    }
+    (amount.abs() > 1e-5).then_some((amount, clarity.sigma_r.clamp(0.2, 4.0) as f32 * CLARITY_FINE_RANGE))
+}
+
+/// The fine band's blur for a picture of this size, in pixels: about one
+/// pixel of the Local Laplacian's proxy, so the two meet. Under 0.7 px there
+/// is nothing left for it to work on and it fades out (second value, 0…1).
+pub fn clarity_fine_sigma(width: u32, height: u32) -> (f32, f32) {
+    let sigma = width.max(height) as f32 / 750.0;
+    (sigma.max(0.35), (sigma / 0.7).min(1.0))
+}
+
+/// The noise reduction the engine runs for `norm` (a normalised recipe): on a
+/// RAW an unset colour amount is [`RAW_DEFAULT_COLOR_NR`]; everything the
+/// recipe sets, including an explicit `0`, is taken as it is.
+pub fn effective_noise_reduction(norm: &EditRecipe, is_raw: bool) -> Option<NoiseReduction> {
+    if !is_raw {
+        return norm.noise_reduction;
+    }
+    let mut nr = norm.noise_reduction.unwrap_or_default();
+    nr.color.get_or_insert(RAW_DEFAULT_COLOR_NR);
+    Some(nr)
+}
+
+/// The sharpening the engine runs for `norm` (a normalised recipe): on a RAW
+/// [`RAW_CAPTURE_SHARPENING`], with the tool's amount on top and the tool's
+/// radius, threshold and halo suppression when it is in use.
+pub fn effective_sharpening(norm: &EditRecipe, is_raw: bool) -> Option<Sharpening> {
+    if !is_raw {
+        return norm.sharpening;
+    }
+    Some(match norm.sharpening {
+        Some(tool) if tool.amount > 0.0 => Sharpening { amount: tool.amount + RAW_CAPTURE_SHARPENING.amount, ..tool },
+        _ => RAW_CAPTURE_SHARPENING,
+    })
+}
+
+/// `recipe` normalised, with noise reduction and sharpening replaced by what
+/// the engine runs for this kind of source ([`effective_noise_reduction`],
+/// [`effective_sharpening`]). Every stage reads the recipe through this, so
+/// flags, cache keys and passes agree.
+pub fn normalized_for_source(recipe: &EditRecipe, is_raw: bool) -> EditRecipe {
+    let mut norm = recipe.normalized();
+    norm.noise_reduction = effective_noise_reduction(&norm, is_raw);
+    norm.sharpening = effective_sharpening(&norm, is_raw);
+    norm
+}
+
 /// Resolves the effective `(tone_curve, highlight_recovery, high_dynamic_range, vendor_lens_correction)`
 /// for `recipe` given whether the source asset is a scene-referred RAW (`is_raw = true`) or a
 /// display-referred raster (`is_raw = false`).
@@ -184,7 +295,7 @@ impl StageFlags {
     pub fn from_recipe_with_source(recipe: &EditRecipe, has_dng_optics: bool, is_raw: bool) -> Self {
         let (tone_curve, _hl_recovery, _hdr_headroom, vendor_lens) =
             effective_base_characteristics(recipe, is_raw);
-        let norm = recipe.normalized();
+        let norm = normalized_for_source(recipe, is_raw);
         let has_pre_lens = norm.lens.is_some_and(|l| !l.is_identity()) || (has_dng_optics && vendor_lens);
         let has_noise_reduction = norm.noise_reduction.is_some_and(|nr| {
             nr.luminance.unwrap_or(0.0) > 0.0 || nr.color.unwrap_or(0.0) > 0.0
@@ -220,7 +331,11 @@ impl StageFlags {
             .as_ref()
             .is_some_and(|ls| ls.iter().any(|l| l.is_effective()));
 
-        let has_sharpening = norm.sharpening.is_some_and(|s| !s.is_identity());
+        // The detail stage after the pointwise one: Clarity's fine band,
+        // Structure, then Sharpening.
+        let has_sharpening = norm.sharpening.is_some_and(|s| !s.is_identity())
+            || structure_amount(&norm).is_some()
+            || clarity_fine_band(&norm).is_some();
         let has_purple_fringe = norm.purple_fringe.is_some_and(|p| !p.is_identity());
         let has_geometry = norm.geometry.is_some_and(|g| !g.is_default())
             || norm.keystone.is_some_and(|k| !k.is_identity());
@@ -324,15 +439,17 @@ impl DevelopPlan {
         let vignette = norm.vignette.unwrap_or_default();
         let grain = norm.grain.unwrap_or_default();
 
-        // Map clarity sliders:
-        // - `LocalLaplacian`: clarity.amount drives multi-scale Local Laplacian,
-        //   while `clarity.structure` drives fine guided high-frequency detail.
-        // - `Guided` / `Blur`: clarity.amount + structure drive guided detail.
+        // Map the clarity slider:
+        // - `LocalLaplacian`: clarity.amount drives the multi-scale Local Laplacian.
+        // - `Guided` / `Blur`: clarity.amount drives the guided detail.
+        // Structure is not here: the guided base keeps texture as if it were
+        // an edge, so there was no fine detail left for it to raise. It is a
+        // pass of its own in the detail stage (`structure_amount`,
+        // `spatial::apply_structure_cpu`).
         let clarity_amt = (clarity.amount / 100.0).clamp(-1.0, 1.0) as f32;
-        let structure_amt = (clarity.structure / 100.0).clamp(-1.0, 1.0) as f32;
         let (clarity_guided, clarity_llap, llap_active) = match clarity.mode {
-            ClarityMode::LocalLaplacian => (structure_amt, clarity_amt, clarity_amt.abs() > 1e-5),
-            ClarityMode::Guided | ClarityMode::Blur => ((clarity_amt + structure_amt).clamp(-1.0, 2.0), 0.0, false),
+            ClarityMode::LocalLaplacian => (0.0, clarity_amt, clarity_amt.abs() > 1e-5),
+            ClarityMode::Guided | ClarityMode::Blur => (clarity_amt, 0.0, false),
         };
 
         let mut u = DevelopUniforms {
@@ -427,6 +544,9 @@ impl DevelopPlan {
             (vignette.feather / 100.0).clamp(0.02, 1.0) as f32,
             0.0,
         ];
+        // On a RAW the tonal zones of Highlights, Shadows, Whites and Blacks sit
+        // a little higher (see `RAW_ZONE_OFFSET_STOPS`).
+        u.vignette[3] = if is_raw { RAW_ZONE_OFFSET_STOPS } else { 0.0 };
 
         let mut layer_count = 0usize;
         if let Some(layers) = &norm.layers {
@@ -837,6 +957,69 @@ pub fn bake_curve_lut(raw_points: &[CurvePoint]) -> [f32; CURVE_LUT_LEN] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_raw_gets_colour_noise_reduction_and_capture_sharpening_unless_told_otherwise() {
+        let plain = EditRecipe::default();
+        // A finished picture gets neither.
+        let still = normalized_for_source(&plain, false);
+        assert!(still.noise_reduction.is_none() && still.sharpening.is_none());
+        assert!(!StageFlags::from_recipe_with_source(&plain, false, false).has_noise_reduction);
+
+        // A RAW gets both, and the stages are switched on for them.
+        let raw = normalized_for_source(&plain, true);
+        assert_eq!(raw.noise_reduction.and_then(|n| n.color), Some(RAW_DEFAULT_COLOR_NR));
+        assert_eq!(raw.noise_reduction.and_then(|n| n.luminance), None);
+        assert_eq!(raw.sharpening, Some(RAW_CAPTURE_SHARPENING));
+        let flags = StageFlags::from_recipe_with_source(&plain, false, true);
+        assert!(flags.has_noise_reduction && flags.has_sharpening);
+
+        // An explicit zero switches colour noise reduction off; other fields keep their values.
+        let off = EditRecipe {
+            noise_reduction: Some(NoiseReduction { luminance: Some(30.0), color: Some(0.0), detail: None }),
+            ..Default::default()
+        };
+        let nr = normalized_for_source(&off, true).noise_reduction.expect("kept");
+        assert_eq!((nr.luminance, nr.color), (Some(30.0), Some(0.0)));
+        // Setting only luminance leaves colour at the default.
+        let luma = EditRecipe {
+            noise_reduction: Some(NoiseReduction { luminance: Some(30.0), color: None, detail: None }),
+            ..Default::default()
+        };
+        assert_eq!(normalized_for_source(&luma, true).noise_reduction.and_then(|n| n.color), Some(RAW_DEFAULT_COLOR_NR));
+
+        // The Sharpening tool adds to capture sharpening and brings its own radius.
+        let tool = EditRecipe {
+            sharpening: Some(Sharpening { amount: 200.0, radius: 1.4, threshold: 2.0, halo_suppression: 0.0 }),
+            ..Default::default()
+        };
+        let sh = normalized_for_source(&tool, true).sharpening.expect("sharpening");
+        assert_eq!(sh.amount, 200.0 + RAW_CAPTURE_SHARPENING.amount);
+        assert_eq!((sh.radius, sh.threshold), (1.4, 2.0));
+    }
+
+    #[test]
+    fn clarity_has_a_fine_band_only_in_its_local_laplacian_mode() {
+        use crate::recipe::Clarity;
+        let with = |clarity: Clarity| EditRecipe { clarity: Some(clarity), ..Default::default() };
+        assert_eq!(clarity_fine_band(&EditRecipe::default()), None);
+        assert_eq!(clarity_fine_band(&with(Clarity { structure: 80.0, ..Default::default() })), None);
+        let (amount, range) = clarity_fine_band(&with(Clarity { amount: 50.0, ..Default::default() })).expect("band");
+        assert_eq!((amount, range), (0.5, 1.2 * CLARITY_FINE_RANGE));
+        let punch = with(Clarity { amount: 50.0, method: ClarityMethod::Punch, ..Default::default() });
+        assert_eq!(clarity_fine_band(&punch).map(|b| b.0), Some(0.65));
+        let guided = with(Clarity { amount: 50.0, mode: ClarityMode::Guided, ..Default::default() });
+        assert_eq!(clarity_fine_band(&guided), None);
+        // The detail stage is switched on for it, and for Structure.
+        assert!(StageFlags::from_recipe(&with(Clarity { amount: 50.0, ..Default::default() }), false).has_sharpening);
+        assert!(StageFlags::from_recipe(&with(Clarity { structure: 50.0, ..Default::default() }), false).has_sharpening);
+        assert!(!StageFlags::from_recipe(&EditRecipe::default(), false).has_sharpening);
+
+        // The band's blur follows the picture's size and fades out on a small render.
+        assert_eq!(clarity_fine_sigma(6000, 4000), (8.0, 1.0));
+        let (sigma, fade) = clarity_fine_sigma(300, 200);
+        assert!(sigma == 0.4 && (fade - 0.4 / 0.7).abs() < 1e-6);
+    }
 
     #[test]
     fn wb_is_exact_identity_at_d65() {

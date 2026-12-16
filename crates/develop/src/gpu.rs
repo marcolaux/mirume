@@ -2599,11 +2599,16 @@ impl DevelopEngine {
                 hsh.update([0u8]);
             }
         }
-        if flags.has_sharpening
-            && let Some(sh) = norm.sharpening
-        {
-            for v in [sh.amount, sh.radius, sh.threshold, sh.halo_suppression] {
-                hsh.update(v.to_bits().to_le_bytes());
+        if flags.has_sharpening {
+            let structure = crate::params::structure_amount(norm).unwrap_or(0.0);
+            hsh.update(structure.to_bits().to_le_bytes());
+            let (fine, range_sigma) = crate::params::clarity_fine_band(norm).unwrap_or((0.0, 0.0));
+            hsh.update(fine.to_bits().to_le_bytes());
+            hsh.update(range_sigma.to_bits().to_le_bytes());
+            if let Some(sh) = norm.sharpening {
+                for v in [sh.amount, sh.radius, sh.threshold, sh.halo_suppression] {
+                    hsh.update(v.to_bits().to_le_bytes());
+                }
             }
         }
         if flags.has_purple_fringe
@@ -2700,7 +2705,7 @@ impl DevelopEngine {
     /// pipeline matching `cpu::render_cpu_with_context` instruction-for-instruction, using pooled
     /// `Rgba16Float` intermediates, stage-specific sub-hash caching, and pure-GPU TonalityProtection.
     fn run_extended_gpu(&mut self, recipe: &EditRecipe) -> Option<(wgpu::Texture, u32, u32)> {
-        let norm = recipe.normalized();
+        let norm = crate::params::normalized_for_source(recipe, self.is_raw);
         let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
         let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw);
         let plan = DevelopPlan::from_recipe_with_source(recipe, self.is_raw, self.as_shot_wb);
@@ -3278,6 +3283,47 @@ impl DevelopEngine {
         }
 
         // 5. Post-pointwise Detail Passes (Sharpening, PurpleFringe).
+        if flags.has_sharpening
+            && let Some((amount, range_sigma)) = crate::params::clarity_fine_band(&norm)
+        {
+            let (sigma, fade) = crate::params::clarity_fine_sigma(cur_w, cur_h);
+            let sv = self.working_view(&cur)?;
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            let next = self.pipes.spatial.encode_structure(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &sv,
+                cur_w,
+                cur_h,
+                amount * fade,
+                sigma,
+                range_sigma,
+            );
+            self.queue.submit([enc.finish()]);
+            self.release_working(cur);
+            cur = WorkingTex::Owned(next);
+        }
+        if flags.has_sharpening
+            && let Some(amount) = crate::params::structure_amount(&norm)
+        {
+            let sv = self.working_view(&cur)?;
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            let next = self.pipes.spatial.encode_structure(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &sv,
+                cur_w,
+                cur_h,
+                amount,
+                crate::params::STRUCTURE_SIGMA_PX,
+                0.0,
+            );
+            self.queue.submit([enc.finish()]);
+            self.release_working(cur);
+            cur = WorkingTex::Owned(next);
+        }
         if flags.has_sharpening
             && let Some(sh) = norm.sharpening.as_ref()
         {

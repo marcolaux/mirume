@@ -2,6 +2,7 @@
 //! `demosaic.wgsl` (plan, design rule 5: shared parameter struct and GPU/CPU
 //! parity within 1/255).
 
+use crate::highlights::{self, HighlightGuide};
 use crate::meta::{CfaPattern, HighlightMode, RawFrame, RawRenderParams};
 
 /// Unclipped scene-linear sRGB RGBA32F output image from [`render_cpu`].
@@ -38,6 +39,7 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
     let gain = (base_ev + params.exposure_ev).exp2();
     let m = meta.cam_to_srgb;
     let ceil = params.wb[0].min(params.wb[1]).min(params.wb[2]);
+    let guide = (params.highlights == HighlightMode::Reconstruct).then(|| HighlightGuide::analyse(frame, params.wb));
 
     // 3-channel LinearRgb: exact 1:1 passthrough with per-channel black/white/WB.
     if matches!(meta.cfa, CfaPattern::LinearRgb) {
@@ -60,7 +62,7 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
                     }
                     cam[c] = v * params.wb[c];
                 }
-                cam = handle_highlights_cpu(cam, clipped, ceil, params.highlights);
+                cam = handle_highlights_cpu(cam, clipped, ceil, params.highlights, guide.as_ref(), sx as u32, sy as u32);
                 let dst = (oy as usize * out_w as usize + ox as usize) * 4;
                 out[dst] = (m[0][0] * cam[0] + m[0][1] * cam[1] + m[0][2] * cam[2]).max(0.0) * gain;
                 out[dst + 1] =
@@ -328,7 +330,7 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
                         }
                     }
                 }
-                cam = handle_highlights_cpu(cam, clipped, ceil, params.highlights);
+                cam = handle_highlights_cpu(cam, clipped, ceil, params.highlights, guide.as_ref(), sx as u32, sy as u32);
                 [
                     (m[0][0] * cam[0] + m[0][1] * cam[1] + m[0][2] * cam[2]).max(0.0) * gain,
                     (m[1][0] * cam[0] + m[1][1] * cam[1] + m[1][2] * cam[2]).max(0.0) * gain,
@@ -346,9 +348,23 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
     Ok(LinearImage { width: out_w, height: out_h, rgba_f32: out })
 }
 
-fn handle_highlights_cpu(rgb: [f32; 3], clipped: bool, ceil: f32, mode: HighlightMode) -> [f32; 3] {
+fn handle_highlights_cpu(
+    rgb: [f32; 3],
+    clipped: bool,
+    ceil: f32,
+    mode: HighlightMode,
+    guide: Option<&HighlightGuide>,
+    sx: u32,
+    sy: u32,
+) -> [f32; 3] {
     if mode == HighlightMode::Clip {
         return [rgb[0].min(ceil), rgb[1].min(ceil), rgb[2].min(ceil)];
+    }
+    if let Some(guide) = guide {
+        if !guide.any_clipped {
+            return rgb;
+        }
+        return highlights::reconstruct(rgb, guide.sample(sx, sy), guide.clip);
     }
     let hi = rgb[0].max(rgb[1]).max(rgb[2]);
     if !clipped && hi <= ceil {
