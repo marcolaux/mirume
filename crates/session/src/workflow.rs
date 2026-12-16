@@ -544,7 +544,7 @@ impl Session {
         let mut raw_observed: Vec<ObservedFile> = Vec::new();
         let mut dirs_seen: HashSet<String> = HashSet::new();
         let mut rels_seen: HashSet<String> = HashSet::new();
-        let options = ListOptions { threads: 4, excluded: Vec::new(), batch: 512 };
+        let options = ListOptions { threads: 4, excluded: Vec::new(), batch: 512, selection: None };
         mirume_ingest::list_root(Arc::clone(&self.fs), source, &options, |batch| {
             for f in batch {
                 let dir_rel = f.rel.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_owned());
@@ -886,7 +886,7 @@ impl Session {
         let canon = search_folder.canonicalize().unwrap_or_else(|_| search_folder.to_path_buf());
         let volume = mirume_fsio::probe(&canon).map_err(|e| CommandError::Failed(e.to_string()))?;
         let mut candidates: Vec<ObservedFile> = Vec::new();
-        let options = ListOptions { threads: 4, excluded: Vec::new(), batch: 512 };
+        let options = ListOptions { threads: 4, excluded: Vec::new(), batch: 512, selection: None };
         mirume_ingest::list_root(Arc::clone(&self.fs), &canon, &options, |batch| {
             candidates.extend(batch);
         })

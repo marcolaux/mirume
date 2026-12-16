@@ -13,11 +13,12 @@
 //!   and Bare-Photo Judge Rule dims other rows to `0.12`, card chrome to `0.25`, and hides handles & mask.
 
 use egui::{
-    Align2, Area, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Order, Pos2, Rect, RichText, Sense,
+    Align2, Area, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Order, Pos2, Rect, Sense,
     Stroke, StrokeKind, Ui, Vec2,
 };
 use mirume_develop::{EditRecipe, MaskComponent, MaskLayer, MaskShape, NormalizedPoint};
 
+use crate::ctx_menu;
 use crate::overlays::{frame_size_for, radial_local_to_screen, source_to_screen};
 use crate::state::{CompareChoice, EditMode, Frame, InspectorFace, Output, OverlayTool, WindowUi};
 use crate::widgets;
@@ -659,9 +660,9 @@ pub fn show_layer_slider_stack(
             if bg_resp.hovered() || ui.rect_contains_pointer(card_rect) {
                 ui.ctx().set_cursor_icon(CursorIcon::Default);
             }
-            bg_resp.context_menu(|ui| {
-                ui.label(RichText::new("Keep on the Picture").strong().size(11.0));
-                ui.separator();
+            ctx_menu::context_menu(&bg_resp, f.palette, |ui| {
+                ctx_menu::heading(ui, &f.tr.t("ctx-keep-on-picture"));
+                ctx_menu::separator(ui);
                 let defaults = LayerSlider::defaults(monochrome);
                 for s in LayerSlider::ALL {
                     if monochrome && s.needs_color() {
@@ -669,12 +670,13 @@ pub fn show_layer_slider_stack(
                     }
                     let key = s.key();
                     let is_default = defaults.contains(&s);
-                    let mut pinned = if is_default {
+                    let pinned = if is_default {
                         !st.layer_slider_pins_removed.iter().any(|k| k == key)
                     } else {
                         st.layer_slider_pins_added.iter().any(|k| k == key)
                     };
-                    if ui.checkbox(&mut pinned, s.title()).changed() {
+                    if ctx_menu::check(ui, s.title(), pinned).clicked() {
+                        let pinned = !pinned;
                         if is_default {
                             if pinned {
                                 st.layer_slider_pins_removed.retain(|k| k != key);

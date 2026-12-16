@@ -1159,6 +1159,9 @@ pub struct RootEntry {
     pub path: PathBuf,
     pub count: usize,
     pub folders: Vec<FolderNode>,
+    /// A partial root: it reads only the files added from its folder, not the
+    /// whole folder (PLAN.md, "Adding single files in place").
+    pub partial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2245,6 +2248,8 @@ pub enum Action {
     AddFolderToImport(Option<PathBuf>),
     AddSingleFilesInPlace(Vec<PathBuf>),
     RescanRoot(i64),
+    /// Makes a partial root read its whole folder, then rescans it.
+    IncludeWholeFolder(i64),
     RelinkRoot(i64),
     RemoveRoot(i64),
     CancelScan,

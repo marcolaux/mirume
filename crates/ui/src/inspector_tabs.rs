@@ -1915,7 +1915,8 @@ pub(crate) fn show_5ch_curve_editor(
     });
     ui.add_space(4.0);
 
-    let side = ui.available_width().clamp(140.0, 224.0);
+    // Full panel width, like the histogram above it; square, so the identity line stays at 45°.
+    let side = ui.available_width().max(140.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(side, side), Sense::click_and_drag());
     let plot = rect.shrink(8.0);
     let curve_id = ui.make_persistent_id(("inspector-5ch-curve-canvas", st.curve_channel as u8));

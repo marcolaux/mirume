@@ -5,6 +5,7 @@
 //! layer goes ([`chrome::Output::content`]).
 
 pub mod chrome;
+pub mod ctx_menu;
 pub mod design;
 pub mod dialogs;
 pub mod grid_scrollbar;
@@ -14,6 +15,7 @@ pub mod icons;
 pub mod inspector;
 pub mod inspector_tabs;
 pub mod layer_sliders;
+pub mod lucide;
 #[cfg(target_os = "macos")]
 pub mod menu;
 pub mod overlays;

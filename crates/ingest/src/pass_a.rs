@@ -11,7 +11,7 @@
 //! names are always Unicode; only Linux can produce them (decision for M1,
 //! revisit with the Linux beta).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -32,11 +32,16 @@ pub struct ListOptions {
     pub excluded: Vec<PathBuf>,
     /// Files per batch handed to the sink.
     pub batch: usize,
+    /// For a partial root: the only paths, relative to the root, to list. A
+    /// named folder is walked whole. Only the folders holding these names are
+    /// read, so three files dropped from a 4,000-file card list one folder and
+    /// never walk the card. `None` lists the whole tree.
+    pub selection: Option<Vec<String>>,
 }
 
 impl Default for ListOptions {
     fn default() -> Self {
-        Self { threads: 8, excluded: Vec::new(), batch: 2048 }
+        Self { threads: 8, excluded: Vec::new(), batch: 2048, selection: None }
     }
 }
 
@@ -68,8 +73,12 @@ fn is_package(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, e)| PACKAGES.iter().any(|p| p.eq_ignore_ascii_case(e)))
 }
 
+/// A folder to list, its path relative to the root, and, for a partial root,
+/// the only entry names in it to keep.
+type DirJob = (PathBuf, String, Option<Arc<HashSet<String>>>);
+
 struct Queue {
-    dirs: VecDeque<(PathBuf, String)>,
+    dirs: VecDeque<DirJob>,
     /// Folders taken but not finished; the walk ends when this and the queue are empty.
     busy: usize,
     root_error: Option<std::io::Error>,
@@ -101,7 +110,7 @@ pub fn list_root_cancellable(
         return Ok((ListStats::default(), true));
     }
     let shared = Arc::new((
-        Mutex::new(Queue { dirs: VecDeque::from([(root.to_path_buf(), String::new())]), busy: 0, root_error: None }),
+        Mutex::new(Queue { dirs: initial_dirs(root, options.selection.as_deref()), busy: 0, root_error: None }),
         Condvar::new(),
     ));
     let (tx, rx) = mpsc::sync_channel::<(Vec<ObservedFile>, ListStats)>(64);
@@ -147,6 +156,37 @@ pub fn list_root_cancellable(
     Ok((stats, cancelled))
 }
 
+/// The folders a listing starts from: the root itself, or for a partial root
+/// each folder that holds a selected name, keeping only those names.
+fn initial_dirs(root: &Path, selection: Option<&[String]>) -> VecDeque<DirJob> {
+    let Some(selection) = selection else {
+        return VecDeque::from([(root.to_path_buf(), String::new(), None)]);
+    };
+    let clean: HashSet<String> = selection
+        .iter()
+        .map(|rel| rel.replace('\\', "/").trim_matches('/').nfc().collect::<String>())
+        .filter(|rel| !rel.is_empty() && !rel.split('/').any(|c| c.is_empty() || c == "." || c == ".."))
+        .collect();
+    let mut by_parent: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    for rel in &clean {
+        // A path inside a selected folder is already read by that folder's
+        // walk; listing it again would report it twice.
+        let inside_selected = rel.match_indices('/').any(|(i, _)| clean.contains(&rel[..i]));
+        if inside_selected {
+            continue;
+        }
+        let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
+        by_parent.entry(parent.to_owned()).or_default().insert(name.to_owned());
+    }
+    by_parent
+        .into_iter()
+        .map(|(parent, names)| {
+            let dir = if parent.is_empty() { root.to_path_buf() } else { root.join(&parent) };
+            (dir, parent, Some(Arc::new(names)))
+        })
+        .collect()
+}
+
 fn add(a: &mut ListStats, b: ListStats) {
     a.dirs += b.dirs;
     a.files_seen += b.files_seen;
@@ -177,7 +217,7 @@ fn worker(
     let mut out = Vec::with_capacity(batch);
     let mut stats = ListStats::default();
     loop {
-        let (dir, rel) = {
+        let (dir, rel, only) = {
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if is_cancelled() {
@@ -224,6 +264,18 @@ fn worker(
                     };
                     let name: String = name.nfc().collect();
                     let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+                    if let Some(only) = &only
+                        && !only.contains(&name)
+                    {
+                        // A partial root keeps the sidecars beside its names: the
+                        // `.xmp` reader only opens one that matches a kept file.
+                        if e.kind == EntryKind::File
+                            && name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xmp"))
+                        {
+                            stats.xmp_rel_paths.push(child_rel);
+                        }
+                        continue;
+                    }
                     match e.kind {
                         EntryKind::Dir => {
                             let path = dir.join(&e.name);
@@ -236,7 +288,7 @@ fn worker(
                                         excluded_nfc.contains(&nfc_path)
                                     });
                                 if !is_excl {
-                                    subdirs.push((path, child_rel));
+                                    subdirs.push((path, child_rel, None));
                                 }
                             }
                         }
@@ -342,7 +394,7 @@ mod tests {
         std::fs::write(root.join(".hidden.jpg"), b"x").unwrap();
         // NFD on disk, NFC in the listing.
         std::fs::write(root.join("A\u{0308}.mov"), b"x").unwrap();
-        let opts = ListOptions { threads: 4, excluded: vec![root.join("export")], batch: 7 };
+        let opts = ListOptions { threads: 4, excluded: vec![root.join("export")], batch: 7, selection: None };
         let (all, stats, _) = list_all(Arc::new(LocalFs), root, &opts).unwrap();
         assert_eq!(stats.items, 601);
         assert_eq!(all.len(), 601);
@@ -373,7 +425,7 @@ mod tests {
                 std::fs::write(sub.join(format!("img_{f:03}.JPG")), b"x").unwrap();
             }
         }
-        let opts = ListOptions { threads: 8, excluded: Vec::new(), batch: 1 };
+        let opts = ListOptions { threads: 8, excluded: Vec::new(), batch: 1, selection: None };
 
         // 1. Pre-cancelled token exits immediately without calling sink.
         let pre_cancelled = CancelToken::new();
@@ -403,5 +455,49 @@ mod tests {
         assert!(mid_was_cancelled);
         assert_eq!(mid_batches, 1, "sink must not be invoked again once cancelled");
         assert!(mid_seen < 24 * 120, "walk must abort early instead of listing all files");
+    }
+
+    #[test]
+    fn a_selection_lists_only_its_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for f in 0..50 {
+            std::fs::write(root.join(format!("IMG_{f:04}.JPG")), b"x").unwrap();
+        }
+        std::fs::write(root.join("IMG_0003.JPG.xmp"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::write(root.join("sub/a.ARW"), b"x").unwrap();
+        std::fs::write(root.join("sub/b.ARW"), b"x").unwrap();
+        std::fs::write(root.join("sub/deep/c.mov"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("whole/inner")).unwrap();
+        std::fs::write(root.join("whole/d.jpg"), b"x").unwrap();
+        std::fs::write(root.join("whole/inner/e.jpg"), b"x").unwrap();
+        // NFD on disk; the selection names it in NFC.
+        std::fs::write(root.join("A\u{0308}.mov"), b"x").unwrap();
+
+        let selection = ["IMG_0003.JPG", "sub/b.ARW", "whole", "whole/d.jpg", "\u{00C4}.mov", "gone.jpg", "../x.jpg"];
+        let opts = ListOptions {
+            threads: 4,
+            excluded: Vec::new(),
+            batch: 3,
+            selection: Some(selection.iter().map(|s| (*s).to_owned()).collect()),
+        };
+        let (all, stats, _) = list_all(Arc::new(LocalFs), root, &opts).unwrap();
+        let mut rels: Vec<_> = all.iter().map(|f| f.rel.as_str()).collect();
+        rels.sort_unstable();
+        // `whole/d.jpg` comes once, from the walk of `whole`, not again from its own entry.
+        assert_eq!(rels, ["IMG_0003.JPG", "sub/b.ARW", "whole/d.jpg", "whole/inner/e.jpg", "\u{00C4}.mov"]);
+        assert_eq!(stats.xmp_rel_paths, ["IMG_0003.JPG.xmp"]);
+        assert_eq!(stats.unreadable_dirs, 0);
+    }
+
+    #[test]
+    fn a_selection_in_a_missing_subfolder_is_unreadable_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.jpg"), b"x").unwrap();
+        let opts = ListOptions { selection: Some(vec!["a.jpg".into(), "gone/b.jpg".into()]), ..ListOptions::default() };
+        let (all, stats, _) = list_all(Arc::new(LocalFs), dir.path(), &opts).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(stats.unreadable_dirs, 1, "an unreadable folder keeps the scan from marking anything missing");
     }
 }

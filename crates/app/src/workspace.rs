@@ -818,8 +818,12 @@ pub fn read_snapshot_with_exclusions(
         .map(|s| StyleEntry { id: s.id.clone(), name: s.name.clone(), kind: s.kind.clone() })
         .collect();
 
-    let sidebar_data =
+    let mut sidebar_data =
         build_sidebar_data(&db_roots, &items, &album_groups, &albums, &smart_albums, &user_tags, missing_count);
+    let partial_roots = library.partial_roots().unwrap_or_default();
+    for root in &mut sidebar_data.roots {
+        root.partial = partial_roots.contains_key(&root.key);
+    }
 
     let mut thumb_sizes = thumb_sizes_raw;
     for (&vc_key, &(master_key, _, _)) in &virtual_copy_map {
@@ -1216,7 +1220,14 @@ pub fn build_sidebar_data(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| r.path.clone());
             let folders = root_trees.remove(&r.key).map(|b| b.finish(r.key, "")).unwrap_or_default();
-            RootEntry { key: r.key, name, path, count: root_counts.get(&r.key).copied().unwrap_or(0), folders }
+            RootEntry {
+                key: r.key,
+                name,
+                path,
+                count: root_counts.get(&r.key).copied().unwrap_or(0),
+                folders,
+                partial: false,
+            }
         })
         .collect();
 

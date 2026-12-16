@@ -29,6 +29,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { id: "rust.v3.immich", run: v3_immich },
     Migration { id: "rust.v4.xmp_dismiss", run: v4_xmp_dismiss },
     Migration { id: "rust.v5.perf_indexes", run: v5_perf_indexes },
+    Migration { id: "rust.v6.root_selection", run: v6_root_selection },
 ];
 
 /// Every GRDB migration identifier shipped by the Swift app (`v1` through `v22`).
@@ -562,6 +563,22 @@ pub(crate) fn v5_perf_indexes(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         "
         CREATE INDEX IF NOT EXISTS edit_snapshot_on_copy ON edit_snapshot(copy_id)
             WHERE copy_id IS NOT NULL;
+        ",
+    )
+}
+
+/// Partial roots (`rust.v6.root_selection`): a root added from dropped files
+/// reads only the paths listed here, relative to it. No rows means the whole
+/// folder, which is every root that existed before (PLAN.md, "Adding single
+/// files in place").
+pub(crate) fn v6_root_selection(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS root_selection (
+            root_key      INTEGER NOT NULL REFERENCES root(key) ON DELETE CASCADE,
+            relative_path TEXT    NOT NULL,
+            PRIMARY KEY (root_key, relative_path)
+        ) WITHOUT ROWID;
         ",
     )
 }

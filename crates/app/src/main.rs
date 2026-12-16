@@ -394,9 +394,9 @@ enum UserEvent {
     TeamActionFinished,
     /// Cross-platform updater state changed (check result, download progress, ready to install).
     UpdaterChanged,
-    /// Background single-root rescan finished.
+    /// Background rescan of one or more roots finished.
     RootScanFinished {
-        root_key: i64,
+        root_keys: Vec<i64>,
         stats: Option<ScanStats>,
         select_path: Option<PathBuf>,
     },
@@ -8754,6 +8754,16 @@ impl App {
                 Action::AddFolderToImport(src) => self.open_import_sheet_for(id, src),
                 Action::AddSingleFilesInPlace(paths) => self.route_single_media_files(Some(id), paths),
                 Action::RescanRoot(root_key) => self.spawn_root_rescan(root_key, None),
+                Action::IncludeWholeFolder(root_key) => {
+                    let widened = self
+                        .session
+                        .lock()
+                        .map_err(|_| ())
+                        .and_then(|mut s| s.include_whole_folder(root_key).map_err(|e| eprintln!("mirume: include whole folder: {e}")));
+                    if widened == Ok(true) {
+                        self.spawn_root_rescan(root_key, None);
+                    }
+                }
                 Action::RelinkRoot(root_key) => self.relink_root_from_picker(id, root_key),
                 Action::RemoveRoot(root_key) => self.remove_root(root_key),
                 Action::CancelScan => {
@@ -10906,37 +10916,48 @@ impl App {
     /// Individual media files never add their parent (e.g. `~/Downloads`) as a library root:
     /// files inside an existing root rescan only that root; files outside every root open
     /// the import sheet with the parent folder prefilled.
-    fn route_single_media_files(&mut self, window: Option<WindowId>, files: Vec<PathBuf>) {
-        let roots: Vec<(i64, PathBuf)> = self
-            .snapshot
-            .sidebar_data
-            .roots
-            .iter()
-            .map(|r| (r.key, r.path.clone()))
-            .collect();
-        let mut rescan: HashSet<i64> = HashSet::new();
-        let mut outside_parent: Option<PathBuf> = None;
-        for f in &files {
-            match roots.iter().find(|(_, rp)| f.starts_with(rp)) {
-                Some((rk, _)) => {
-                    rescan.insert(*rk);
-                }
-                None => {
-                    if outside_parent.is_none() {
-                        outside_parent = f.parent().map(PathBuf::from);
+    /// Adds dropped files in place (PLAN.md, "Adding single files in place"):
+    /// nothing is copied. A file already under a root rescans that root; any
+    /// other makes its own folder a partial root reading only the files
+    /// dropped from it. The first file is selected once the scan is done.
+    fn route_single_media_files(&mut self, _window: Option<WindowId>, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        let args: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        if self.busy.swap(true, Ordering::AcqRel) {
+            self.queued.push((catalog::LIBRARY_ADD_FILES, args));
+            self.queued.push((catalog::LIBRARY_SCAN, vec![]));
+            return;
+        }
+        let _ = self.session_cancel.reset();
+        let session_cancel = self.session_cancel.clone();
+        let select_path = files.first().cloned();
+        let (session, busy, proxy) = (self.session.clone(), self.busy.clone(), self.proxy.clone());
+        let spawned = std::thread::Builder::new().name("mirume-add-files".into()).spawn(move || {
+            let _ = proxy.send_event(UserEvent::Progress(Some(ProgressState::Scanning)));
+            let (root_keys, stats) = {
+                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                match s.add_files(&files) {
+                    Ok(keys) if !session_cancel.is_cancelled() => {
+                        let stats = s.scan_roots(&keys).map_err(|e| eprintln!("mirume: add files: {e}")).ok();
+                        (keys, stats)
+                    }
+                    Ok(keys) => (keys, None),
+                    Err(e) => {
+                        eprintln!("mirume: add files: {e}");
+                        (Vec::new(), None)
                     }
                 }
-            }
+            };
+            let _ = proxy.send_event(UserEvent::Progress(None));
+            busy.store(false, Ordering::Release);
+            let _ = proxy.send_event(UserEvent::RootScanFinished { root_keys, stats, select_path });
+        });
+        if spawned.is_err() {
+            self.busy.store(false, Ordering::Release);
         }
-        for rk in rescan {
-            let select = files.iter().find(|f| roots.iter().any(|(k, rp)| *k == rk && f.starts_with(rp))).cloned();
-            self.spawn_root_rescan(rk, select);
-        }
-        if let Some(parent) = outside_parent
-            && let Some(t) = window.or(self.focused).or_else(|| self.order.first().copied())
-        {
-            self.open_import_sheet_for(t, Some(parent));
-        }
+        self.mark_all_dirty();
     }
 
     /// Returns the primary Immich account ID (preferring the account with the most
@@ -11146,7 +11167,7 @@ impl App {
             };
             let _ = proxy.send_event(UserEvent::Progress(None));
             busy.store(false, Ordering::Release);
-            let _ = proxy.send_event(UserEvent::RootScanFinished { root_key, stats, select_path });
+            let _ = proxy.send_event(UserEvent::RootScanFinished { root_keys: vec![root_key], stats, select_path });
         });
         if spawned.is_err() {
             self.busy.store(false, Ordering::Release);
@@ -13234,8 +13255,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh_snapshot(None);
                 self.mark_all_dirty();
             }
-            UserEvent::RootScanFinished { root_key, stats, select_path } => {
-                self.scanning_roots.remove(&root_key);
+            UserEvent::RootScanFinished { root_keys, stats, select_path } => {
+                for root_key in &root_keys {
+                    self.scanning_roots.remove(root_key);
+                }
                 self.viewport_thumbs.clear_failed();
                 self.refresh_snapshot_selecting(stats, select_path);
                 self.sync_viewport_thumbnails(true);

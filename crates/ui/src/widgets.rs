@@ -445,13 +445,52 @@ pub const SLIDER_ROW_H: f32 = 22.0;
 /// Gap between the label, track and readout columns of a slider row.
 const SLIDER_GAP: f32 = 6.0;
 
-/// `(label column width, readout column width)` for a slider row of `width`.
-/// The label column scales with the panel (76..=104 pt, Swift: 88 pt) so the
-/// track keeps at least ~60 pt even in a narrow inspector.
-pub fn slider_columns(width: f32) -> (f32, f32) {
+/// Narrowest the label column of a slider row gets.
+const SLIDER_LABEL_MIN: f32 = 48.0;
+
+/// `(label column width, readout column width)` for a slider row of `width`
+/// whose labels need `label_need` points.
+///
+/// The label column is as wide as the longest label shown beside it and no
+/// wider, so the track gets every point the labels do not use: fine
+/// adjustments need track length. It is capped at 30 % of the row (64..=96 pt);
+/// a longer label is truncated with "…" and shown whole on hover. The track
+/// keeps at least 40 pt even in the narrowest inspector.
+pub fn slider_columns(width: f32, label_need: f32) -> (f32, f32) {
     let readout = SLIDER_READOUT_WIDTH;
-    let label = (width * 0.34).clamp(76.0, 104.0).min((width - readout - 2.0 * SLIDER_GAP - 40.0).max(40.0));
+    let cap = (width * 0.30).clamp(64.0, 96.0);
+    let label = label_need
+        .clamp(SLIDER_LABEL_MIN, cap)
+        .min((width - readout - 2.0 * SLIDER_GAP - 40.0).max(40.0));
     (label, readout)
+}
+
+/// `UiStack` tag on a collapsible section's body (`animated_body`): the slider
+/// rows inside it form one group with one label column.
+const SLIDER_GROUP_TAG: &str = "mirume-slider-group";
+
+/// The widest slider label drawn in one group so far. A group is a collapsible
+/// section, or failing that the whole layer: its rows share one label column,
+/// so their tracks line up, and a section of short labels ("Exposure") keeps a
+/// short column even when another section holds "Dynamic Brightness". It only
+/// grows, so a row that appears later never makes the tracks jump back.
+#[derive(Clone, Copy, Debug, Default)]
+struct SliderLabelColumn {
+    widest: f32,
+}
+
+/// Records this row's label width and returns the width its group's label column needs.
+fn slider_label_need(ui: &Ui, label_width: f32) -> f32 {
+    let group = ui
+        .stack()
+        .iter()
+        .find_map(|frame| frame.info.tags.get_downcast::<egui::Id>(SLIDER_GROUP_TAG).copied());
+    let key = egui::Id::unique("mirume-slider-label-column").with(group.unwrap_or_else(|| ui.layer_id().id));
+    ui.ctx().data_mut(|d| {
+        let col = d.get_temp_mut_or_default::<SliderLabelColumn>(key);
+        col.widest = col.widest.max(label_width);
+        col.widest
+    })
 }
 
 /// Coalescing idle window for `⌥`-scroll wheel nudging so a wheel burst commits
@@ -732,7 +771,11 @@ pub fn edit_slider_v2(
 
     // Single compact row (Swift `EditSlider`): label | thin track | fixed readout.
     // Readout box is strictly fixed width so label & track rects NEVER shift during drag.
-    let (label_w_cols, readout_w) = slider_columns(width);
+    let label_font = FontId::new(12.0, FontFamily::Proportional);
+    let label_natural_w = ui.painter().layout_no_wrap(label.to_owned(), label_font.clone(), p.text).size().x;
+    // A little air between the label and the track's knob travel.
+    let (label_w_cols, readout_w) = slider_columns(width, slider_label_need(ui, label_natural_w) + 4.0);
+    let label_truncated = label_natural_w + 4.0 > label_w_cols;
     let readout_rect = Rect::from_min_max(Pos2::new(full_rect.right() - readout_w, full_rect.top()), full_rect.max);
     let label_rect = Rect::from_min_size(full_rect.min, Vec2::new(label_w_cols, total_h));
     let track_rect = Rect::from_min_max(
@@ -741,7 +784,11 @@ pub fn edit_slider_v2(
     );
 
     let enabled = ui.is_enabled();
-    let label_resp = ui.interact(label_rect, base_id.with("label"), if enabled { Sense::click() } else { Sense::hover() });
+    let mut label_resp =
+        ui.interact(label_rect, base_id.with("label"), if enabled { Sense::click() } else { Sense::hover() });
+    if label_truncated {
+        label_resp = label_resp.on_hover_text(label);
+    }
     let track_resp = ui.interact(
         track_rect,
         base_id.with("track"),
@@ -1003,7 +1050,7 @@ pub fn edit_slider_v2(
             let mut job = LayoutJob::single_section(
                 label.to_owned(),
                 TextFormat {
-                    font_id: FontId::new(12.0, FontFamily::Proportional),
+                    font_id: label_font,
                     color: label_color,
                     ..Default::default()
                 },
@@ -1321,9 +1368,11 @@ pub fn animated_body<R>(ui: &mut Ui, id: egui::Id, open_t: f32, add_body: impl F
     if open_t <= 0.0 {
         return None;
     }
+    // Tag the body as one group of slider rows: they share a label column (see `slider_label_need`).
+    let group = egui::UiStackInfo::default().with_tag_value(SLIDER_GROUP_TAG, id);
     if open_t >= 1.0 {
         let top = ui.cursor().min.y;
-        let res = ui.scope(add_body).inner;
+        let res = ui.scope_builder(UiBuilder::new().ui_stack_info(group), add_body).inner;
         let h = ui.cursor().min.y - top;
         ui.ctx().data_mut(|d| d.insert_temp(h_id, h));
         return Some(res);
@@ -1335,7 +1384,8 @@ pub fn animated_body<R>(ui: &mut Ui, id: egui::Id, open_t: f32, add_body: impl F
     let mut child = ui.new_child(
         UiBuilder::new()
             .max_rect(Rect::from_min_size(top, Vec2::new(width, 10_000.0)))
-            .layout(Layout::top_down(Align::Min)),
+            .layout(Layout::top_down(Align::Min))
+            .ui_stack_info(group),
     );
     child.shrink_clip_rect(clip);
     let res = add_body(&mut child);
@@ -2048,15 +2098,21 @@ mod slider_layout_tests {
     fn slider_row_is_compact_and_columns_leave_a_usable_track() {
         const { assert!(SLIDER_ROW_H <= 24.0) }; // single-row slider must be ~22 pt
         for width in [180.0_f32, 240.0, 292.0, 340.0, 480.0] {
-            let (label, readout) = slider_columns(width);
-            let track = width - label - readout - 2.0 * SLIDER_GAP;
-            assert!(track >= 40.0, "track {track} too short at width {width}");
-            assert!(readout >= 56.0);
-            assert!((40.0..=104.0).contains(&label));
+            for need in [0.0_f32, 60.0, 200.0] {
+                let (label, readout) = slider_columns(width, need);
+                let track = width - label - readout - 2.0 * SLIDER_GAP;
+                assert!(track >= 40.0, "track {track} too short at width {width}");
+                assert!(readout >= 56.0);
+                assert!((40.0..=96.0).contains(&label));
+            }
         }
-        // Normal inspector width (292 pt): ≥ 100 pt of track.
-        let (label, readout) = slider_columns(292.0);
-        assert!(292.0 - label - readout - 2.0 * SLIDER_GAP >= 100.0);
+        // Normal inspector width (292 pt) with short labels ("Saturation" ≈ 60 pt):
+        // the column follows the labels, leaving the track ≥ 140 pt.
+        let (label, readout) = slider_columns(292.0, 62.0);
+        assert!((label - 62.0).abs() < 0.01);
+        assert!(292.0 - label - readout - 2.0 * SLIDER_GAP >= 140.0);
+        // A long label never takes more than 30 % of the row; it is truncated instead.
+        assert!(slider_columns(292.0, 200.0).0 <= 292.0 * 0.30 + 0.01);
     }
 
     #[test]

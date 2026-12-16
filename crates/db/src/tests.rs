@@ -1674,3 +1674,37 @@ fn table_change_subscription_and_batch_mutations_and_smart_album_count() {
     assert_eq!(deleted, 4);
     assert_eq!(lib.grid_rows().unwrap().len(), 2);
 }
+
+#[test]
+fn root_selection_narrows_a_root_until_cleared() {
+    let (_dir, lib) = on_disk();
+    let root = lib.add_root("/bla/blu", &volume()).unwrap();
+    assert_eq!(lib.root_selection(root.key).unwrap(), None, "a new root reads its whole folder");
+
+    assert_eq!(lib.add_root_selection(root.key, &["image1.jpg".into()]).unwrap(), 1);
+    assert_eq!(lib.add_root_selection(root.key, &["image1.jpg".into(), "sub/x.jpg".into()]).unwrap(), 1);
+    assert_eq!(lib.root_selection(root.key).unwrap(), Some(vec!["image1.jpg".to_owned(), "sub/x.jpg".to_owned()]));
+    assert_eq!(lib.partial_roots().unwrap(), HashMap::from([(root.key, 2)]));
+
+    assert!(lib.clear_root_selection(root.key).unwrap());
+    assert_eq!(lib.root_selection(root.key).unwrap(), None);
+    assert!(!lib.clear_root_selection(root.key).unwrap());
+
+    lib.add_root_selection(root.key, &["image1.jpg".into()]).unwrap();
+    assert!(lib.remove_root(root.key).unwrap());
+    assert!(lib.partial_roots().unwrap().is_empty(), "removing a root removes its selection");
+}
+
+#[test]
+fn a_partial_root_is_created_with_its_list_and_never_narrows_a_whole_one() {
+    let (_dir, lib) = on_disk();
+    let partial = lib.add_partial_root("/bla/blu", &volume(), &["image1.jpg".into()]).unwrap();
+    assert_eq!(lib.root_selection(partial.key).unwrap(), Some(vec!["image1.jpg".to_owned()]));
+    let again = lib.add_partial_root("/bla/blu", &volume(), &["image3.jpg".into()]).unwrap();
+    assert_eq!(again.key, partial.key, "same folder, same root");
+    assert_eq!(lib.root_selection(partial.key).unwrap().map(|v| v.len()), Some(2));
+
+    let whole = lib.add_root("/photos", &volume()).unwrap();
+    lib.add_partial_root("/photos", &volume(), &["x.jpg".into()]).unwrap();
+    assert_eq!(lib.root_selection(whole.key).unwrap(), None, "a whole-folder root stays whole");
+}

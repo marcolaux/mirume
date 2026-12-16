@@ -10,7 +10,8 @@
 //! shared albums with `viewer` badge, Bin), **Cameras**, and **Bin** (with
 //! Put Back).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Popup, PopupCloseBehavior, Pos2,
@@ -18,10 +19,12 @@ use egui::{
 };
 use mirume_core::catalog;
 
+use crate::ctx_menu;
 use crate::icons::{self, Icon};
+use crate::lucide::Lucide;
 use crate::state::{
     Action, AlbumEntry, AlbumGroupEntry, CameraCardUi, FolderNode, Frame, ImmichAlbumUi, KeyboardFocusArea, Output,
-    SidebarScope, SmartAlbumEntry, WindowUi,
+    RootEntry, SidebarScope, SmartAlbumEntry, WindowUi,
 };
 use crate::theme::{self, Palette, semibold};
 use crate::widgets;
@@ -167,25 +170,29 @@ fn team_review_menu_items(ui: &mut Ui, f: &Frame<'_>, st: &WindowUi, scope: &Sid
     let Some(key) = team_scope_key(scope) else {
         return;
     };
-    ui.separator();
+    ctx_menu::separator(ui);
     if let Some(claimed_by) = st.extra.team_scope_claims.get(&key) {
         let mine = !team.author.is_empty() && claimed_by == &team.author;
         if mine {
-            if ui.button("End Review").clicked() {
+            if ctx_menu::item(ui, Lucide::Square, f.tr.t("ctx-end-review")).clicked() {
                 out.actions.push(Action::TeamEndReview(key));
                 ui.close();
             }
         } else {
-            if ui.button(format!("Take Over Review from {claimed_by}")).clicked() {
+            if ctx_menu::item(
+                ui,
+                Lucide::ArrowLeftRight,
+                f.tr.t_args("ctx-take-over-review", &[("name", claimed_by.as_str().into())]),
+            ).clicked() {
                 out.actions.push(Action::TeamStartReview(key.clone()));
                 ui.close();
             }
-            if ui.button("End Review").clicked() {
+            if ctx_menu::item(ui, Lucide::Square, f.tr.t("ctx-end-review")).clicked() {
                 out.actions.push(Action::TeamEndReview(key));
                 ui.close();
             }
         }
-    } else if ui.button("Start Review").clicked() {
+    } else if ctx_menu::item(ui, Lucide::Play, f.tr.t("ctx-start-review")).clicked() {
         out.actions.push(Action::TeamStartReview(key));
         ui.close();
     }
@@ -242,6 +249,71 @@ enum NavMove {
 
 thread_local! {
     static NAV_ROWS: std::cell::RefCell<Vec<NavEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Indent of a root shown under a shared-folder heading.
+const ROOT_GROUP_INDENT: f32 = 12.0;
+
+/// The roots in sidebar order, each with the heading to draw above it (the
+/// first visible root of a group) and its indent. Two or more roots in the same
+/// parent folder are shown together under that folder's name, at the place of
+/// the first of them; the heading is a label only, never a root (PLAN.md,
+/// "Adding single files in place"). A root hidden by `query` is left out, and
+/// a heading whose roots are all hidden is not drawn.
+fn grouped_roots<'a>(roots: &'a [RootEntry], query: &str) -> Vec<(&'a RootEntry, Option<&'a Path>, f32)> {
+    let visible = |r: &RootEntry| {
+        query.is_empty() || matches_query(&r.name, query) || r.folders.iter().any(|n| folder_matches(n, query))
+    };
+    let mut by_parent: HashMap<&Path, Vec<usize>> = HashMap::new();
+    for (i, r) in roots.iter().enumerate() {
+        if let Some(parent) = r.path.parent().filter(|p| p.file_name().is_some()) {
+            by_parent.entry(parent).or_default().push(i);
+        }
+    }
+    let mut out = Vec::with_capacity(roots.len());
+    let mut placed = vec![false; roots.len()];
+    for (i, r) in roots.iter().enumerate() {
+        if placed[i] {
+            continue;
+        }
+        let group = r.path.parent().and_then(|p| by_parent.get(p).map(|g| (p, g))).filter(|(_, g)| g.len() >= 2);
+        match group {
+            Some((parent, members)) => {
+                let mut heading = Some(parent);
+                for &m in members {
+                    placed[m] = true;
+                    if visible(&roots[m]) {
+                        out.push((&roots[m], heading.take(), ROOT_GROUP_INDENT));
+                    }
+                }
+            }
+            None => {
+                placed[i] = true;
+                if visible(r) {
+                    out.push((r, None, 0.0));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The label above roots that share a parent folder: dimmed, not clickable.
+fn root_group_heading(ui: &mut Ui, p: &Palette, parent: &Path) {
+    let name = parent.file_name().map_or_else(|| parent.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(40.0), 22.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(13.0));
+        icons::paint(ui.painter(), icon_rect, Icon::Folder, p.tertiary);
+        ui.painter().text(
+            Pos2::new(icon_rect.right() + 7.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::new(12.0, FontFamily::Proportional),
+            p.secondary,
+        );
+    }
+    resp.on_hover_text(parent.display().to_string());
 }
 
 fn nav_push(scope: Option<SidebarScope>, indent: f32, expand: Option<NavExpand>, expanded: bool, rect: Rect) {
@@ -405,7 +477,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                     if all_row.middle_clicked {
                         out.actions.push(Action::OpenInNewTab(SidebarScope::AllMedia));
                     }
-                    all_row.response.context_menu(|ui| {
+                    ctx_menu::context_menu(&all_row.response, f.palette, |ui| {
                         open_elsewhere_menu(ui, f, SidebarScope::AllMedia, out);
                     });
 
@@ -443,12 +515,12 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                             );
                         });
                     } else {
-                        for root in &f.sidebar_data.roots {
+                        for (root, heading, group_indent) in grouped_roots(&f.sidebar_data.roots, &query) {
                             let root_matches = query.is_empty() || matches_query(&root.name, &query);
                             let any_child_matches =
                                 !query.is_empty() && root.folders.iter().any(|n| folder_matches(n, &query));
-                            if !root_matches && !any_child_matches {
-                                continue;
+                            if let Some(parent) = heading {
+                                root_group_heading(ui, p, parent);
                             }
 
                             let key = (root.key, String::new());
@@ -475,7 +547,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                                         &root.name,
                                         Some(root.count),
                                         selected,
-                                        0.0,
+                                        group_indent,
                                         has_children.then_some(is_expanded),
                                     )
                                 })
@@ -483,7 +555,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                             let row_rect = row.response.rect;
                             nav_push(
                                 Some(scope.clone()),
-                                0.0,
+                                group_indent,
                                 has_children.then(|| NavExpand::Folder(key.clone())),
                                 is_expanded,
                                 row_rect,
@@ -546,30 +618,40 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                             if row.middle_clicked {
                                 out.actions.push(Action::OpenInNewTab(scope.clone()));
                             }
-                            let hover_tip = if is_offline {
+                            let mut hover_tip = if is_offline {
                                 format!("{} (Offline)", root.path.display())
                             } else {
                                 root.path.display().to_string()
                             };
+                            if root.partial {
+                                hover_tip.push('\n');
+                                hover_tip.push_str(&f.tr.t("sidebar-partial-root-tip"));
+                            }
                             let resp = row.response.on_hover_text(hover_tip);
-                            resp.context_menu(|ui| {
+                            ctx_menu::context_menu(&resp, f.palette, |ui| {
                                 open_elsewhere_menu(ui, f, scope.clone(), out);
-                                ui.separator();
-                                if ui.button("Rescan Folder").clicked() {
+                                ctx_menu::separator(ui);
+                                if ctx_menu::item(ui, Lucide::RefreshCw, f.tr.t("ctx-rescan-folder")).clicked() {
                                     out.actions.push(Action::RescanRoot(root.key));
                                     ui.close();
                                 }
-                                if ui.button("Relink Folder…").clicked() {
+                                if root.partial
+                                    && ctx_menu::item(ui, Lucide::FolderPlus, f.tr.t("ctx-include-whole-folder")).clicked()
+                                {
+                                    out.actions.push(Action::IncludeWholeFolder(root.key));
+                                    ui.close();
+                                }
+                                if ctx_menu::item(ui, Lucide::FolderSymlink, f.tr.t("ctx-relink-folder")).clicked() {
                                     out.actions.push(Action::RelinkRoot(root.key));
                                     ui.close();
                                 }
-                                if ui.button(f.tr.t("sidebar-reveal")).clicked() {
+                                if ctx_menu::item(ui, Lucide::FolderSearch, f.tr.t("sidebar-reveal")).clicked() {
                                     out.actions.push(Action::Reveal(root.path.clone()));
                                     ui.close();
                                 }
                                 team_review_menu_items(ui, f, st, &scope, out);
-                                ui.separator();
-                                if ui.button("Remove Folder from Library…").clicked() {
+                                ctx_menu::separator(ui);
+                                if ctx_menu::item(ui, Lucide::FolderMinus, f.tr.t("ctx-remove-folder")).clicked() {
                                     st.confirm_remove_root = Some((root.key, root.name.clone()));
                                     ui.close();
                                 }
@@ -588,7 +670,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                                         f,
                                         out,
                                         child,
-                                        FOLDER_INDENT_STEP,
+                                        FOLDER_INDENT_STEP + group_indent,
                                         &query,
                                         root_matches,
                                     );
@@ -703,7 +785,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                                 if row.middle_clicked {
                                     out.actions.push(Action::OpenInNewTab(scope.clone()));
                                 }
-                                row.response.context_menu(|ui| {
+                                ctx_menu::context_menu(&row.response, f.palette, |ui| {
                                     open_elsewhere_menu(ui, f, scope.clone(), out);
                                 });
                             }
@@ -726,7 +808,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                                 if row.middle_clicked {
                                     out.actions.push(Action::OpenInNewTab(SidebarScope::UnknownCamera));
                                 }
-                                row.response.context_menu(|ui| {
+                                ctx_menu::context_menu(&row.response, f.palette, |ui| {
                                     open_elsewhere_menu(ui, f, SidebarScope::UnknownCamera, out);
                                 });
                             }
@@ -915,15 +997,16 @@ fn render_camera_card_row(
         );
     }
 
-    resp.on_hover_text(card.mount_path.display().to_string()).context_menu(|ui| {
-        if ui.button("Import from Card…").clicked() {
+    let resp = resp.on_hover_text(card.mount_path.display().to_string());
+    ctx_menu::context_menu(&resp, f.palette, |ui| {
+        if ctx_menu::item(ui, Lucide::Download, f.tr.t("ctx-import-from-card")).clicked() {
             out.actions.push(Action::OpenImportSheet(Some(card.mount_path.clone())));
             ui.close();
         }
         open_elsewhere_menu(ui, f, scope, out);
         if card.removable {
-            ui.separator();
-            if ui.button("Eject").clicked() {
+            ctx_menu::separator(ui);
+            if ctx_menu::item(ui, Lucide::Eject, f.tr.t("ctx-eject")).clicked() {
                 out.actions.push(Action::EjectVolume(card.mount_path.clone()));
                 ui.close();
             }
@@ -1000,12 +1083,13 @@ fn render_missing_files_row(
         );
     }
 
-    resp.on_hover_text("Click to locate missing files").context_menu(|ui| {
-        if ui.button("Locate Missing Files…").clicked() {
+    let resp = resp.on_hover_text("Click to locate missing files");
+    ctx_menu::context_menu(&resp, f.palette, |ui| {
+        if ctx_menu::item(ui, Lucide::Search, f.tr.t("ctx-locate-missing")).clicked() {
             out.actions.push(Action::OpenRelinkSheet);
             ui.close();
         }
-        ui.separator();
+        ctx_menu::separator(ui);
         open_elsewhere_menu(ui, f, scope, out);
     });
 }
@@ -1114,10 +1198,10 @@ fn render_immich_section(
         if row.middle_clicked {
             out.actions.push(Action::OpenInNewTab(scope.clone()));
         }
-        row.response.context_menu(|ui| {
+        ctx_menu::context_menu(&row.response, f.palette, |ui| {
             open_elsewhere_menu(ui, f, scope, out);
-            ui.separator();
-            if ui.button("Sync Immich Now").clicked() {
+            ctx_menu::separator(ui);
+            if ctx_menu::item(ui, Lucide::RefreshCw, f.tr.t("ctx-sync-immich")).clicked() {
                 out.actions.push(Action::ImmichSyncNow);
                 ui.close();
             }
@@ -1146,7 +1230,7 @@ fn render_immich_section(
         if row.middle_clicked {
             out.actions.push(Action::OpenInNewTab(scope.clone()));
         }
-        row.response.context_menu(|ui| {
+        ctx_menu::context_menu(&row.response, f.palette, |ui| {
             open_elsewhere_menu(ui, f, scope, out);
         });
     }
@@ -1230,7 +1314,8 @@ fn render_immich_album_row(
         );
     }
 
-    resp.on_hover_text(&album.name).context_menu(|ui| {
+    let resp = resp.on_hover_text(&album.name);
+    ctx_menu::context_menu(&resp, f.palette, |ui| {
         open_elsewhere_menu(ui, f, scope, out);
     });
 }
@@ -1252,18 +1337,18 @@ fn render_bin_row(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, ou
     if bin_row.middle_clicked {
         out.actions.push(Action::OpenInNewTab(SidebarScope::Bin));
     }
-    bin_row.response.context_menu(|ui| {
+    ctx_menu::context_menu(&bin_row.response, f.palette, |ui| {
         open_elsewhere_menu(ui, f, SidebarScope::Bin, out);
         if st.extra.can_put_back_trash {
-            ui.separator();
-            if ui.button(f.tr.t("ctx-put-back")).clicked() {
+            ctx_menu::separator(ui);
+            if ctx_menu::item(ui, Lucide::Undo2, f.tr.t("ctx-put-back")).clicked() {
                 out.actions.push(Action::PutBackFromTrash);
                 ui.close();
             }
         }
         if f.sidebar_data.binned_count > 0 {
-            ui.separator();
-            if ui.button("Empty Bin…").clicked() {
+            ctx_menu::separator(ui);
+            if ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-empty-bin")).clicked() {
                 st.confirm_empty_bin = true;
                 ui.close();
             }
@@ -1355,11 +1440,11 @@ fn sidebar_top_header_band(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Ou
 }
 
 fn open_elsewhere_menu(ui: &mut Ui, f: &Frame<'_>, scope: SidebarScope, out: &mut Output) {
-    if ui.button(f.tr.t("sidebar-open-new-tab")).clicked() {
+    if ctx_menu::item(ui, Lucide::AppWindowPlus, f.tr.t("sidebar-open-new-tab")).clicked() {
         out.actions.push(Action::OpenInNewTab(scope.clone()));
         ui.close();
     }
-    if ui.button(f.tr.t("sidebar-open-split")).clicked() {
+    if ctx_menu::item(ui, Lucide::Columns2, f.tr.t("sidebar-open-split")).clicked() {
         out.actions.push(Action::OpenInSplit(scope));
         ui.close();
     }
@@ -1422,7 +1507,7 @@ fn render_folder_node(
         out.actions.push(Action::OpenInNewTab(scope.clone()));
     }
     let resp = row.response.on_hover_text(&node.rel_prefix);
-    resp.context_menu(|ui| {
+    ctx_menu::context_menu(&resp, f.palette, |ui| {
         open_elsewhere_menu(ui, f, scope.clone(), out);
         team_review_menu_items(ui, f, st, &scope, out);
     });
@@ -1480,15 +1565,15 @@ fn render_smart_album_row(
         out.actions.push(Action::OpenInNewTab(scope.clone()));
     }
     let resp = row.response.on_hover_text(&smart.name);
-    resp.context_menu(|ui| {
-        if ui.button("Edit Smart Album…").clicked() {
+    ctx_menu::context_menu(&resp, f.palette, |ui| {
+        if ctx_menu::item(ui, Lucide::Pencil, f.tr.t("ctx-edit-smart-album")).clicked() {
             out.actions.push(Action::OpenSmartAlbumEditor(Some(smart.key)));
             ui.close();
         }
-        ui.separator();
+        ctx_menu::separator(ui);
         open_elsewhere_menu(ui, f, scope.clone(), out);
-        ui.separator();
-        if ui.button("Delete Smart Album…").clicked() {
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-delete-smart-album")).clicked() {
             st.confirm_delete_smart_album = Some((smart.key, smart.name.clone()));
             ui.close();
         }
@@ -1584,14 +1669,14 @@ fn render_album_group(
             );
         }
 
-        row.response.context_menu(|ui| {
-            if ui.button("Rename Group…").clicked() {
+        ctx_menu::context_menu(&row.response, f.palette, |ui| {
+            if ctx_menu::item(ui, Lucide::Pencil, f.tr.t("ctx-rename-group")).clicked() {
                 st.renaming_album_group = Some((group.key, group.name.clone()));
                 let focus_id = ui.make_persistent_id(("sidebar-rename-group-focus", group.key));
                 ui.ctx().data_mut(|d| d.insert_temp(focus_id, true));
                 ui.close();
             }
-            if ui.button("Delete Group…").clicked() {
+            if ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-delete-group")).clicked() {
                 st.confirm_delete_album_group = Some((group.key, group.name.clone()));
                 ui.close();
             }
@@ -1715,16 +1800,16 @@ fn render_album_row(
     }
 
     let resp = row.response.on_hover_text(&album.name);
-    resp.context_menu(|ui| {
+    ctx_menu::context_menu(&resp, f.palette, |ui| {
         open_elsewhere_menu(ui, f, scope.clone(), out);
         if !f.sidebar_data.album_groups.is_empty() || album.parent_key.is_some() {
-            ui.menu_button("Move to Group", |ui| {
-                if album.parent_key.is_some() && ui.button("Top Level").clicked() {
+            ctx_menu::submenu(ui, Lucide::FolderInput, f.tr.t("ctx-move-to-group"), |ui| {
+                if album.parent_key.is_some() && ctx_menu::plain(ui, f.tr.t("ctx-top-level")).clicked() {
                     out.actions.push(Action::MoveAlbumToGroup { album_key: album.key, group_key: None });
                     ui.close();
                 }
                 for grp in &f.sidebar_data.album_groups {
-                    if ui.button(&grp.name).clicked() {
+                    if ctx_menu::plain(ui, &grp.name).clicked() {
                         out.actions.push(Action::MoveAlbumToGroup {
                             album_key: album.key,
                             group_key: Some(grp.key),
@@ -1735,14 +1820,14 @@ fn render_album_row(
             });
         }
         team_review_menu_items(ui, f, st, &scope, out);
-        ui.separator();
-        if ui.button(f.tr.t("sidebar-rename-album")).clicked() {
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Lucide::Pencil, f.tr.t("sidebar-rename-album")).clicked() {
             st.renaming_album = Some((album.key, album.name.clone()));
             let focus_id = ui.make_persistent_id(("sidebar-rename-focus", album.key));
             ui.ctx().data_mut(|d| d.insert_temp(focus_id, true));
             ui.close();
         }
-        if ui.button(f.tr.t("sidebar-delete-album")).clicked() {
+        if ctx_menu::item(ui, Lucide::Trash, f.tr.t("sidebar-delete-album")).clicked() {
             st.confirm_delete_album = Some((album.key, album.name.clone()));
             ui.close();
         }
@@ -2439,6 +2524,7 @@ mod tests {
                         children: Vec::new(),
                     }],
                 }],
+                partial: false,
             }],
             album_groups: vec![AlbumGroupEntry { key: 100, name: "Trips".into(), parent_key: None }],
             albums: vec![

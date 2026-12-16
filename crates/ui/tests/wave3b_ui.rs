@@ -113,6 +113,7 @@ fn sample_sidebar_data() -> SidebarData {
                 path: PathBuf::from("/Photos/2025"),
                 count: 200,
                 folders: Vec::new(),
+                partial: false,
             },
             RootEntry {
                 key: 2,
@@ -120,6 +121,7 @@ fn sample_sidebar_data() -> SidebarData {
                 path: PathBuf::from("/Photos/2026"),
                 count: 220,
                 folders: Vec::new(),
+                partial: false,
             },
         ],
         album_groups: vec![AlbumGroupEntry { key: 100, name: "Trips".into(), parent_key: None }],

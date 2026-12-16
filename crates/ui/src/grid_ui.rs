@@ -12,7 +12,9 @@ use egui::{
 use mirume_core::{MediaKind, catalog};
 use mirume_session::Item as SessionItem;
 
+use crate::ctx_menu;
 use crate::i18n::Language;
+use crate::lucide::Lucide;
 use crate::icons::{self, Icon};
 use crate::state::{
     Action, ConfirmBinState, CopyRailRole, Frame, GridFilter, GridKey, KeyboardFocusArea, KindFilter, Output,
@@ -1754,7 +1756,7 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
     let stored_ctx_pos: Option<[f32; 2]> = ui.ctx().data(|d| d.get_temp(ctx_pos_id));
     let new_album_modal_id = egui::Id::unique("grid-new-album-selection-modal");
 
-    resp.context_menu(|ui| {
+    ctx_menu::context_menu(&resp, f.palette, |ui| {
         let target_item = stored_ctx_pos
             .and_then(|local| tile_hit_at(f, local).and_then(|(idx, _)| f.items.get(idx)))
             .or(f.selected_item);
@@ -2333,91 +2335,86 @@ fn grid_context_menu(
     new_album_modal_id: egui::Id,
     out: &mut Output,
 ) {
-    let p = f.palette;
     let lang = f.tr.language();
     let cur_rating = target.and_then(|i| i.rating).unwrap_or(0);
     let cur_label = target.and_then(|i| i.label.as_deref());
     let in_bin_scope = *f.scope == SidebarScope::Bin;
     let is_binned = target.is_some_and(|i| i.is_binned) || in_bin_scope;
 
-    ui.set_min_width(204.0);
-
     if let Some(item) = target {
-        if ui.button(f.tr.t("grid-open-full-view")).clicked() {
+        if ctx_menu::item(ui, Lucide::Maximize2, f.tr.t("grid-open-full-view")).clicked() {
             out.actions.push(Action::Command(catalog::VIEW_OPEN_SELECTED, Vec::new()));
             ui.close();
         }
-        if ui.button(f.tr.t("sidebar-open-new-tab")).clicked() {
+        if ctx_menu::item(ui, Lucide::AppWindowPlus, f.tr.t("sidebar-open-new-tab")).clicked() {
             out.actions.push(Action::OpenItemInNewTab(item.key));
             ui.close();
         }
-        if ui.button(f.tr.t("sidebar-open-split")).clicked() {
+        if ctx_menu::item(ui, Lucide::Columns2, f.tr.t("sidebar-open-split")).clicked() {
             out.actions.push(Action::OpenItemInSplit(item.key));
             ui.close();
         }
-        if ui.button("Open in New Window").clicked() {
+        if ctx_menu::item(ui, Lucide::AppWindowMac, f.tr.t("ctx-open-new-window")).clicked() {
             out.actions.push(Action::OpenItemInNewWindow(item.key));
             ui.close();
         }
-        ui.separator();
+        ctx_menu::separator(ui);
     }
 
-    ui.menu_button("Rate", |ui| {
-        ui.set_min_width(136.0);
-        if menu_check_row(ui, p, &f.tr.t("filter-none"), cur_rating == 0) {
+    ctx_menu::submenu(ui, Lucide::Star, f.tr.t("ctx-rate"), |ui| {
+        if ctx_menu::check(ui, f.tr.t("filter-none"), cur_rating == 0).clicked() {
             out.actions.push(Action::SetRating(0));
             ui.close();
         }
         for r in 1u8..=5 {
             let stars = "★".repeat(usize::from(r));
-            if menu_check_row(ui, p, &stars, cur_rating == r) {
+            if ctx_menu::check(ui, stars, cur_rating == r).clicked() {
                 out.actions.push(Action::SetRating(r));
                 ui.close();
             }
         }
     });
 
-    ui.menu_button("Label", |ui| {
-        ui.set_min_width(152.0);
-        if menu_check_row(ui, p, &f.tr.t("filter-none"), cur_label.is_none()) {
+    ctx_menu::submenu(ui, Lucide::Palette, f.tr.t("ctx-label"), |ui| {
+        if ctx_menu::check(ui, f.tr.t("filter-none"), cur_label.is_none()).clicked() {
             out.actions.push(Action::SetColorLabel(None));
             ui.close();
         }
         for key in COLOR_LABEL_KEYS {
             let selected = cur_label.is_some_and(|l| l.eq_ignore_ascii_case(key));
-            if menu_color_label_row(ui, p, key, display_color_label(key, lang), selected) {
+            let rgb = color_label_rgb(key).unwrap_or(f.palette.accent);
+            if ctx_menu::swatch(ui, rgb, display_color_label(key, lang), selected).clicked() {
                 out.actions.push(Action::SetColorLabel(Some(key.to_owned())));
                 ui.close();
             }
         }
     });
 
-    if ui.button(f.tr.t("ctx-reject")).clicked() {
+    if ctx_menu::item(ui, Lucide::Ban, f.tr.t("ctx-reject")).clicked() {
         out.actions.push(Action::ToggleReject);
         ui.close();
     }
 
-    if ui.button(f.tr.t("ctx-write-note")).clicked() {
+    if ctx_menu::item(ui, Lucide::StickyNote, f.tr.t("ctx-write-note")).clicked() {
         out.actions.push(Action::Command(catalog::ITEM_NOTE_POPOVER, Vec::new()));
         ui.close();
     }
 
-    ui.separator();
+    ctx_menu::separator(ui);
 
-    ui.menu_button(f.tr.t("ctx-add-to-album"), |ui| {
-        ui.set_min_width(172.0);
+    ctx_menu::submenu(ui, Lucide::Images, f.tr.t("ctx-add-to-album"), |ui| {
         if f.sidebar_data.albums.is_empty() {
-            ui.add_enabled(false, egui::Button::new(f.tr.t("filter-no-albums")));
+            ctx_menu::plain_enabled(ui, false, f.tr.t("filter-no-albums"));
         } else {
             for album in &f.sidebar_data.albums {
-                if ui.button(&album.name).clicked() {
+                if ctx_menu::plain(ui, &album.name).clicked() {
                     out.actions.push(Action::AddSelectedToAlbum(album.key));
                     ui.close();
                 }
             }
         }
-        ui.separator();
-        if ui.button(f.tr.t("ctx-new-album-selection")).clicked() {
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Lucide::Plus, f.tr.t("ctx-new-album-selection")).clicked() {
             st.new_album_with_selection_open = true;
             ui.ctx().data_mut(|d| {
                 d.insert_temp(
@@ -2430,49 +2427,46 @@ fn grid_context_menu(
     });
 
     if let SidebarScope::Album(album_key) = f.scope
-        && ui.button(f.tr.t("ctx-remove-from-album")).clicked()
+        && ctx_menu::item(ui, Lucide::ImageMinus, f.tr.t("ctx-remove-from-album")).clicked()
     {
         out.actions.push(Action::RemoveSelectedFromAlbum(*album_key));
         ui.close();
     }
 
-    ui.separator();
+    ctx_menu::separator(ui);
 
-    if ui.button(f.tr.t("ctx-create-copy")).clicked() {
+    if ctx_menu::item(ui, Lucide::CopyPlus, f.tr.t("ctx-create-copy")).clicked() {
         out.actions.push(Action::CreateVirtualCopy);
         ui.close();
     }
-    if ui.button(f.tr.t("inspector-copy-edits")).clicked() {
+    if ctx_menu::item(ui, Lucide::ClipboardCopy, f.tr.t("inspector-copy-edits")).clicked() {
         out.actions.push(Action::CopyEdits);
         ui.close();
     }
-    if ui
-        .add_enabled(f.has_copied_recipe, egui::Button::new(f.tr.t("ctx-paste-edits")))
-        .clicked()
-    {
+    if ctx_menu::item_enabled(ui, f.has_copied_recipe, Lucide::ClipboardPaste, f.tr.t("ctx-paste-edits")).clicked() {
         out.actions.push(Action::Command(catalog::DEVELOP_PASTE_SELECTIVE, Vec::new()));
         ui.close();
     }
-    if ui.button(f.tr.t("ctx-export")).clicked() {
+    if ctx_menu::item(ui, Lucide::Share, f.tr.t("ctx-export")).clicked() {
         out.actions.push(Action::OpenExportSheet);
         ui.close();
     }
 
-    ui.separator();
+    ctx_menu::separator(ui);
 
-    if ui.button("Copy Media").clicked() {
+    if ctx_menu::item(ui, Lucide::Copy, f.tr.t("ctx-copy-media")).clicked() {
         out.actions.push(Action::CopyMediaToClipboard);
         ui.close();
     }
-    if ui.button(f.tr.t("cmd-edit-copy-filename")).clicked() {
+    if ctx_menu::item(ui, Lucide::Type, f.tr.t("cmd-edit-copy-filename")).clicked() {
         out.actions.push(Action::CopyFilenameToClipboard);
         ui.close();
     }
-    if ui.button(f.tr.t("cmd-edit-copy-path")).clicked() {
+    if ctx_menu::item(ui, Lucide::Link, f.tr.t("cmd-edit-copy-path")).clicked() {
         out.actions.push(Action::CopyPathToClipboard);
         ui.close();
     }
-    if ui.button(f.tr.t("sidebar-reveal")).clicked() {
+    if ctx_menu::item(ui, Lucide::FolderSearch, f.tr.t("sidebar-reveal")).clicked() {
         if let Some(item) = target {
             out.actions.push(Action::Reveal(item.path.clone()));
         } else if let Some(pos) = local_pos {
@@ -2481,22 +2475,22 @@ fn grid_context_menu(
         ui.close();
     }
 
-    ui.separator();
+    ctx_menu::separator(ui);
 
     if is_binned {
-        if ui.button(f.tr.t("ctx-put-back")).clicked() {
+        if ctx_menu::item(ui, Lucide::Undo2, f.tr.t("ctx-put-back")).clicked() {
             out.actions.push(Action::ToggleBin);
             ui.close();
         }
-        if ui.button("Move Selected to Trash…").clicked() {
+        if ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-move-to-trash")).clicked() {
             out.actions.push(Action::MoveSelectedToOsTrash);
             ui.close();
         }
-        if in_bin_scope && ui.button("Empty Bin…").clicked() {
+        if in_bin_scope && ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-empty-bin")).clicked() {
             st.confirm_empty_bin = true;
             ui.close();
         }
-    } else if ui.button(f.tr.t("ctx-move-to-bin")).clicked() {
+    } else if ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-move-to-bin")).clicked() {
         out.actions.push(Action::ToggleBin);
         ui.close();
     }
@@ -2700,30 +2694,6 @@ fn menu_check_row(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> bool
         let fg = if selected { p.text } else { p.text.gamma_multiply(0.92) };
         ui.painter()
             .text(Pos2::new(rect.left() + 22.0, rect.center().y), Align2::LEFT_CENTER, label, font, fg);
-    }
-    resp.clicked()
-}
-
-fn menu_color_label_row(ui: &mut Ui, p: &Palette, color_key: &str, display: &str, selected: bool) -> bool {
-    let w = ui.available_width().max(120.0);
-    let h = 22.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    if ui.is_rect_visible(rect) {
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
-        }
-        if selected {
-            let ck = Rect::from_center_size(Pos2::new(rect.left() + 10.0, rect.center().y), Vec2::splat(10.0));
-            icons::paint(ui.painter(), ck, Icon::Check, p.accent);
-        }
-        let dot_center = Pos2::new(rect.left() + 26.0, rect.center().y);
-        let rgb = color_label_rgb(color_key).unwrap_or(p.accent);
-        ui.painter().circle_filled(dot_center, 4.5, rgb);
-        ui.painter()
-            .circle_stroke(dot_center, 4.5, Stroke::new(0.75, Color32::from_black_alpha(70)));
-        let font = if selected { FontId::new(12.0, semibold()) } else { FontId::new(12.0, FontFamily::Proportional) };
-        ui.painter()
-            .text(Pos2::new(rect.left() + 38.0, rect.center().y), Align2::LEFT_CENTER, display, font, p.text);
     }
     resp.clicked()
 }
@@ -3217,6 +3187,7 @@ mod tests {
                 path: PathBuf::from("/Photos"),
                 count: 120,
                 folders: Vec::new(),
+                partial: false,
             }],
             album_groups: Vec::new(),
             albums: vec![AlbumEntry { key: 5, name: "Selects".into(), parent_key: None, count: 14 }],

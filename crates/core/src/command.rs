@@ -283,6 +283,7 @@ pub mod catalog {
         LIBRARY_CLEAR_CACHE = "library.clear-cache", "cmd-library-clear-cache", Window, "", None;
         LIBRARY_ADD_FOLDER = "library.add-folder", "cmd-library-add-folder", Session, "<folder>",
             Some(Shortcut::primary(Key::Char('o')));
+        LIBRARY_ADD_FILES = "library.add-files", "cmd-library-add-files", Session, "<file>…", None;
         LIBRARY_REMOVE_FOLDER = "library.remove-folder", "cmd-library-remove-folder", Session, "<folder>", None;
         LIBRARY_SCAN = "library.scan", "cmd-library-scan", Session, "", Some(Shortcut::primary(Key::Char('r')));
         LIBRARY_THUMBNAILS = "library.thumbnails", "cmd-library-thumbnails", Session, "", None;

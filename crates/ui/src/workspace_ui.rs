@@ -15,6 +15,8 @@ use crate::state::{
     Action, ExternalWorkspaceDragKind, FocusDirection, Frame, Output, PaneContentKind, PaneGpuViewport, RatingFilter,
     SidebarData, SidebarScope, WindowUi, WorkspaceLeafTab, WorkspaceNodeUi, WorkspaceSplitAxis, WorkspaceTreeUi,
 };
+use crate::ctx_menu;
+use crate::lucide::Lucide;
 use crate::theme::{self, Palette, SurroundScheme, semibold};
 
 /// Minimum allowed split ratio for any split node (`WorkspaceTree.minRatio`).
@@ -2104,43 +2106,43 @@ fn render_tab_pill(
     if resp.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     }
-    resp.context_menu(|ui| {
-        if ui.button("New Tab").clicked() {
+    ctx_menu::context_menu(&resp, p, |ui| {
+        if ctx_menu::item(ui, Lucide::Plus, ctx.f.tr.t("tab-new")).clicked() {
             ctx.out.actions.push(Action::NewTabInPane(pane_id));
             ui.close();
         }
-        if ui.button("Duplicate Tab").clicked() {
+        if ctx_menu::item(ui, Lucide::Copy, ctx.f.tr.t("ctx-duplicate-tab")).clicked() {
             ctx.out.actions.push(Action::DuplicateTabInPane {
                 pane_id,
                 tab_id: tab.id,
             });
             ui.close();
         }
-        ui.separator();
-        if ui.button("Split Right").clicked() {
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Lucide::Columns2, ctx.f.tr.t("cmd-pane-split-right")).clicked() {
             ctx.out.actions.push(Action::SplitPane {
                 pane_id,
                 axis: WorkspaceSplitAxis::Horizontal,
             });
             ui.close();
         }
-        if ui.button("Split Down").clicked() {
+        if ctx_menu::item(ui, Lucide::Rows2, ctx.f.tr.t("cmd-pane-split-down")).clicked() {
             ctx.out.actions.push(Action::SplitPane {
                 pane_id,
                 axis: WorkspaceSplitAxis::Vertical,
             });
             ui.close();
         }
-        if ui.button("Move Tab to New Window").clicked() {
+        if ctx_menu::item(ui, Lucide::AppWindowMac, ctx.f.tr.t("ctx-move-tab-new-window")).clicked() {
             ctx.out.actions.push(Action::TearOffTabToNewWindow(tab.id));
             ui.close();
         }
-        ui.separator();
-        if ui.button("Close Tab").clicked() {
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Lucide::X, ctx.f.tr.t("cmd-tab-close")).clicked() {
             ctx.out.actions.push(Action::CloseTab(tab.id));
             ui.close();
         }
-        if ui.add_enabled(pane_tab_count > 1, egui::Button::new("Close Other Tabs")).clicked() {
+        if ctx_menu::item_enabled(ui, pane_tab_count > 1, Lucide::X, ctx.f.tr.t("ctx-close-other-tabs")).clicked() {
             ctx.out.actions.push(Action::CloseOtherTabsInPane {
                 pane_id,
                 keep_tab_id: tab.id,

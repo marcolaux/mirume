@@ -410,23 +410,35 @@ impl Library {
 
     /// Adds a root (or returns the existing one with the same path).
     pub fn add_root(&self, path: &str, volume: &mirume_fsio::Volume) -> Result<Root> {
+        self.write(|tx| insert_root(tx, path, volume).map(|(root, _)| root))
+    }
+
+    /// Adds a partial root that reads only `relative_paths` (PLAN.md, "Adding
+    /// single files in place"), in one transaction, so no scan can ever see
+    /// the root without its list and walk the whole folder.
+    ///
+    /// When a root with this path already exists, the names are added only if
+    /// it is itself partial: a whole-folder root already reads them.
+    pub fn add_partial_root(
+        &self,
+        path: &str,
+        volume: &mirume_fsio::Volume,
+        relative_paths: &[String],
+    ) -> Result<Root> {
         self.write(|tx| {
-            if let Some(r) = root_by_path(tx, path)? {
-                return Ok(r);
+            let (root, created) = insert_root(tx, path, volume)?;
+            let partial: bool = tx
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM root_selection WHERE root_key = ?1)")?
+                .query_row([root.key], |r| r.get(0))?;
+            if created || partial {
+                let mut st = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO root_selection (root_key, relative_path) VALUES (?1, ?2)",
+                )?;
+                for rel in relative_paths {
+                    st.execute(params![root.key, rel])?;
+                }
             }
-            let t = now();
-            tx.execute(
-                "INSERT INTO volume (id, mount_point, name, is_local, supports_persistent_ids, first_seen_at, last_seen_at)
-                 VALUES (?1, ?2, NULL, ?3, 0, ?4, ?4)
-                 ON CONFLICT(id) DO UPDATE SET mount_point = excluded.mount_point, is_local = excluded.is_local,
-                   last_seen_at = excluded.last_seen_at",
-                params![volume.id, volume.mount_point.to_string_lossy(), volume.is_local, t],
-            )?;
-            tx.execute(
-                "INSERT INTO root (id, volume_id, path, added_at) VALUES (?1, ?2, ?3, ?4)",
-                params![new_id(), volume.id, path, t],
-            )?;
-            root_by_path(tx, path)?.ok_or(DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+            Ok(root)
         })
     }
 
@@ -487,6 +499,7 @@ impl Library {
                     tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
                 }
                 if keys.len() < batch_size {
+                    tx.execute("DELETE FROM root_selection WHERE root_key = ?1", [key])?;
                     let root_deleted = tx.execute("DELETE FROM root WHERE key = ?1", [key])? > 0;
                     Ok((keys, Some(root_deleted)))
                 } else {
@@ -533,6 +546,54 @@ impl Library {
             }
         }
         Ok(deleted)
+    }
+
+    /// The paths, relative to the root, that a partial root reads; `None` for a
+    /// whole-folder root (PLAN.md, "Adding single files in place").
+    pub fn root_selection(&self, root_key: i64) -> Result<Option<Vec<String>>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT relative_path FROM root_selection WHERE root_key = ?1 ORDER BY relative_path",
+            )?;
+            let rows: Vec<String> = st.query_map([root_key], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+            Ok((!rows.is_empty()).then_some(rows))
+        })
+    }
+
+    /// Every partial root's key and the number of paths it names.
+    pub fn partial_roots(&self) -> Result<HashMap<i64, usize>> {
+        self.read(|c| {
+            let mut st =
+                c.prepare_cached("SELECT root_key, COUNT(*) FROM root_selection GROUP BY root_key")?;
+            let rows = st
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize)))?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Adds `relative_paths` to a root's selection. Only meaningful for a root
+    /// that is already partial or was created for this drop: adding a name to
+    /// a whole-folder root would narrow it, so callers check first.
+    pub fn add_root_selection(&self, root_key: i64, relative_paths: &[String]) -> Result<usize> {
+        if relative_paths.is_empty() {
+            return Ok(0);
+        }
+        self.write(|tx| {
+            let mut st = tx.prepare_cached(
+                "INSERT OR IGNORE INTO root_selection (root_key, relative_path) VALUES (?1, ?2)",
+            )?;
+            let mut n = 0usize;
+            for rel in relative_paths {
+                n += st.execute(params![root_key, rel])?;
+            }
+            Ok(n)
+        })
+    }
+
+    /// Makes a partial root whole: its next scan reads the entire folder.
+    pub fn clear_root_selection(&self, root_key: i64) -> Result<bool> {
+        self.write(|tx| Ok(tx.execute("DELETE FROM root_selection WHERE root_key = ?1", [root_key])? > 0))
     }
 
     pub fn mark_scanned(&self, root_key: i64, at: f64) -> Result<()> {
@@ -2199,6 +2260,28 @@ pub struct Root {
 
 fn root_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Root> {
     Ok(Root { key: r.get(0)?, id: r.get(1)?, volume_id: r.get(2)?, path: r.get(3)?, last_scanned_at: r.get(4)? })
+}
+
+/// Inserts a root (and its volume) unless one with `path` exists; returns it
+/// and whether it was created.
+fn insert_root(tx: &Connection, path: &str, volume: &mirume_fsio::Volume) -> Result<(Root, bool)> {
+    if let Some(r) = root_by_path(tx, path)? {
+        return Ok((r, false));
+    }
+    let t = now();
+    tx.execute(
+        "INSERT INTO volume (id, mount_point, name, is_local, supports_persistent_ids, first_seen_at, last_seen_at)
+         VALUES (?1, ?2, NULL, ?3, 0, ?4, ?4)
+         ON CONFLICT(id) DO UPDATE SET mount_point = excluded.mount_point, is_local = excluded.is_local,
+           last_seen_at = excluded.last_seen_at",
+        params![volume.id, volume.mount_point.to_string_lossy(), volume.is_local, t],
+    )?;
+    tx.execute(
+        "INSERT INTO root (id, volume_id, path, added_at) VALUES (?1, ?2, ?3, ?4)",
+        params![new_id(), volume.id, path, t],
+    )?;
+    let root = root_by_path(tx, path)?.ok_or(DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+    Ok((root, true))
 }
 
 fn root_by_path(c: &Connection, path: &str) -> rusqlite::Result<Option<Root>> {

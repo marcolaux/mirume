@@ -310,43 +310,155 @@ impl Session {
         // compatibility) by keeping the user's absolute lexical path rather than collapsing
         // symlinks, while comparing canonical paths for duplicate/library safety guards.
         let preserved = normalize_lexical_absolute(folder).unwrap_or_else(|_| canon.clone());
-        if self.roots.iter().any(|r| {
-            let r_canon = r.canonicalize().unwrap_or_else(|_| r.clone());
-            canon.starts_with(&r_canon) || preserved.starts_with(r)
-        }) {
-            return Ok(false);
+        let partial = self.library.partial_roots().map_err(db_error)?;
+        if let Some((root, rel)) = self.containing_root(&preserved, &canon)? {
+            if !partial.contains_key(&root.key) {
+                return Ok(false);
+            }
+            // A partial root: the folder itself makes it whole; a folder inside
+            // it joins its list and is walked whole (PLAN.md, "Adding single
+            // files in place").
+            if rel.is_empty() {
+                self.library.clear_root_selection(root.key).map_err(db_error)?;
+            } else {
+                self.library.add_root_selection(root.key, &[rel]).map_err(db_error)?;
+            }
+            self.revision += 1;
+            return Ok(true);
         }
+        let path_text = self.checked_root_path(&preserved, &canon)?;
+        // Protect before anything else touches it: nothing below may be written.
+        self.gate.protect(&preserved).map_err(|e| CommandError::Failed(e.to_string()))?;
+        let volume = mirume_fsio::probe(&preserved).map_err(|e| CommandError::Failed(e.to_string()))?;
+        self.library.add_root(&path_text, &volume).map_err(db_error)?;
+        self.record_root_in_project(&path_text, &preserved);
+        // Roots inside the new one stay roots of their own (their files keep
+        // their rows); the new root's listing skips them. A partial one among
+        // them is made whole: its siblings are now meant to be in the library.
+        for r in self.library.roots().map_err(db_error)? {
+            let rp = PathBuf::from(&r.path);
+            if partial.contains_key(&r.key) && rp != preserved && rp.starts_with(&preserved) {
+                self.library.clear_root_selection(r.key).map_err(db_error)?;
+            }
+        }
+        self.roots.push(preserved);
+        self.revision += 1;
+        Ok(true)
+    }
+
+    /// Adds single files in place (PLAN.md, "Adding single files in place"):
+    /// nothing is copied. A file inside a whole-folder root is already in the
+    /// library; one inside a partial root joins its list; any other makes its
+    /// own folder a partial root that reads only the files dropped from it.
+    ///
+    /// Returns the keys of the roots to scan, in the order of the files.
+    pub fn add_files(&mut self, files: &[PathBuf]) -> Result<Vec<i64>, CommandError> {
+        self.sync_roots_from_library();
+        let partial = self.library.partial_roots().map_err(db_error)?;
+        let mut touched: Vec<i64> = Vec::new();
+        // New partial roots: folder (as the user spelled it) -> names dropped from it.
+        let mut new_roots: Vec<(PathBuf, PathBuf, Vec<String>)> = Vec::new();
+        for file in files {
+            let canon = file.canonicalize().map_err(|e| CommandError::Failed(format!("{}: {e}", file.display())))?;
+            if !canon.is_file() {
+                return Err(CommandError::BadArguments(format!("{} is not a file", file.display())));
+            }
+            let preserved = normalize_lexical_absolute(file).unwrap_or_else(|_| canon.clone());
+            if let Some((root, rel)) = self.containing_root(&preserved, &canon)? {
+                if partial.contains_key(&root.key) {
+                    self.library.add_root_selection(root.key, &[rel]).map_err(db_error)?;
+                }
+                touched.push(root.key);
+                continue;
+            }
+            let (Some(parent), Some(name)) = (preserved.parent(), preserved.file_name().and_then(|n| n.to_str())) else {
+                return Err(CommandError::BadArguments(format!("{} has no folder", file.display())));
+            };
+            let parent_canon = canon.parent().map_or_else(|| parent.to_path_buf(), Path::to_path_buf);
+            match new_roots.iter_mut().find(|(p, _, _)| p == parent) {
+                Some((_, _, names)) => names.push(name.to_owned()),
+                None => new_roots.push((parent.to_path_buf(), parent_canon, vec![name.to_owned()])),
+            }
+        }
+        for (folder, folder_canon, names) in new_roots {
+            let path_text = self.checked_root_path(&folder, &folder_canon)?;
+            self.gate.protect(&folder).map_err(|e| CommandError::Failed(e.to_string()))?;
+            let volume = mirume_fsio::probe(&folder).map_err(|e| CommandError::Failed(e.to_string()))?;
+            let root = self.library.add_partial_root(&path_text, &volume, &names).map_err(db_error)?;
+            self.record_root_in_project(&path_text, &folder);
+            self.roots.push(folder);
+            touched.push(root.key);
+        }
+        let mut seen = HashSet::new();
+        touched.retain(|k| seen.insert(*k));
+        self.revision += 1;
+        Ok(touched)
+    }
+
+    /// Makes a partial root whole ("Include Whole Folder"); its next scan reads
+    /// the entire folder. False when it already was.
+    pub fn include_whole_folder(&mut self, root_key: i64) -> Result<bool, CommandError> {
+        let cleared = self.library.clear_root_selection(root_key).map_err(db_error)?;
+        if cleared {
+            self.revision += 1;
+        }
+        Ok(cleared)
+    }
+
+    /// The root that holds `path` (spelled as the user gave it, or canonical),
+    /// and `path` relative to it with `/` separators (empty for the root itself).
+    ///
+    /// Roots can nest (a folder added inside another stays a root of its own,
+    /// and its parent's listing skips it), so the deepest one wins: that is the
+    /// root whose listing actually holds the file.
+    fn containing_root(&self, preserved: &Path, canon: &Path) -> Result<Option<(mirume_db::Root, String)>, CommandError> {
+        let mut roots = self.library.roots().map_err(db_error)?;
+        roots.sort_by_key(|r| std::cmp::Reverse(Path::new(&r.path).components().count()));
+        for root in roots {
+            let rp = PathBuf::from(&root.path);
+            let rel = preserved.strip_prefix(&rp).ok().map(Path::to_path_buf).or_else(|| {
+                let r_canon = rp.canonicalize().ok()?;
+                canon.strip_prefix(&r_canon).ok().map(Path::to_path_buf)
+            });
+            if let Some(rel) = rel {
+                let rel = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                return Ok(Some((root, rel)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Refuses a folder that holds the library or lies inside its folder, or
+    /// whose path is not Unicode; returns the path as the library stores it.
+    fn checked_root_path(&self, preserved: &Path, canon: &Path) -> Result<String, CommandError> {
         if let Some(lib) = self.library.path() {
             let lib_dir = lib.parent().unwrap_or(lib);
             let lib_canon = lib.canonicalize().unwrap_or_else(|_| lib.to_path_buf());
             let lib_dir_canon = lib_dir.canonicalize().unwrap_or_else(|_| lib_dir.to_path_buf());
-            if lib_canon.starts_with(&canon) || canon.starts_with(&lib_dir_canon) {
+            if lib_canon.starts_with(canon) || canon.starts_with(&lib_dir_canon) {
                 return Err(CommandError::BadArguments(format!(
                     "{} holds the library, or lies inside its folder; pick another folder",
                     preserved.display()
                 )));
             }
         }
-        let path_text = preserved
+        Ok(preserved
             .to_str()
             .ok_or_else(|| CommandError::BadArguments(format!("{} is not a Unicode path", preserved.display())))?
-            .to_owned();
-        // Protect before anything else touches it: nothing below may be written.
-        self.gate.protect(&preserved).map_err(|e| CommandError::Failed(e.to_string()))?;
-        let volume = mirume_fsio::probe(&preserved).map_err(|e| CommandError::Failed(e.to_string()))?;
-        self.library.add_root(&path_text, &volume).map_err(db_error)?;
+            .to_owned())
+    }
+
+    fn record_root_in_project(&self, path_text: &str, folder: &Path) {
         if let Some(doc) = self.project.as_ref()
             && !doc.is_read_only()
         {
-            let dn = preserved.file_name().and_then(|n| n.to_str());
-            let _ = doc.upsert_root_by_path(&path_text, dn);
+            let dn = folder.file_name().and_then(|n| n.to_str());
+            let _ = doc.upsert_root_by_path(path_text, dn);
         }
-        let folder = preserved;
-        // Roots inside the new one stay roots of their own (their files keep
-        // their rows); the new root's listing skips them.
-        self.roots.push(folder);
-        self.revision += 1;
-        Ok(true)
     }
 
     fn remove_folder(&mut self, folder: &Path) -> Result<bool, CommandError> {
@@ -559,6 +671,8 @@ impl Session {
                 threads: if volume.is_local { 8 } else { 16 },
                 excluded,
                 batch: BATCH,
+                // A partial root lists only its names (PLAN.md, "Adding single files in place").
+                selection: self.library.root_selection(root.key).unwrap_or_default(),
             };
             let mut seen: HashSet<String> = HashSet::with_capacity(known.len());
             let mut jobs: Vec<Job> = Vec::new();
@@ -1250,6 +1364,14 @@ pub fn registry() -> Registry<Session> {
     r.on(catalog::LIBRARY_ADD_FOLDER, |s, a| {
         let added = s.add_folder(&one_path(a)?)?;
         Ok(Outcome::data(json!({ "added": added, "roots": s.roots.len() })))
+    });
+    r.on(catalog::LIBRARY_ADD_FILES, |s, a| {
+        if a.is_empty() {
+            return Err(CommandError::BadArguments("expected one or more files".into()));
+        }
+        let files: Vec<PathBuf> = a.iter().map(PathBuf::from).collect();
+        let roots = s.add_files(&files)?;
+        Ok(Outcome::data(json!({ "roots": roots })))
     });
     r.on(catalog::LIBRARY_REMOVE_FOLDER, |s, a| {
         let removed = s.remove_folder(&one_path(a)?)?;

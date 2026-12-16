@@ -18,7 +18,9 @@ use egui::{
 use mirume_core::{CommandId, MediaKind, catalog};
 use mirume_session::Item as SessionItem;
 
+use crate::ctx_menu;
 use crate::icons::{self, Icon};
+use crate::lucide::Lucide;
 use crate::state::{
     Action, CompareChoice, EditMode, ExportFormatChoice, ExportResizeChoice, FilmstripEdge, Frame, InspectorFace,
     KeyboardFocusArea, Output, OverlayTool, PaneContentKind, PasteToolGroup, SurroundBg, TabHeader, TabKind, WindowUi,
@@ -444,21 +446,21 @@ fn paint_tab_pill(
     }
 
     // Tab right-click context menu.
-    resp.context_menu(|ui| {
-        if ui.button(f.tr.t("ctx-duplicate-tab")).clicked() {
+    ctx_menu::context_menu(&resp, p, |ui| {
+        if ctx_menu::item(ui, Lucide::Copy, f.tr.t("ctx-duplicate-tab")).clicked() {
             out.actions.push(Action::DuplicateTab(tab.id));
             ui.close();
         }
-        if can_close && ui.button(f.tr.t("ctx-close-other-tabs")).clicked() {
+        if can_close && ctx_menu::item(ui, Lucide::X, f.tr.t("ctx-close-other-tabs")).clicked() {
             out.actions.push(Action::CloseOtherTabs(tab.id));
             ui.close();
         }
-        ui.separator();
-        if ui.button(f.tr.t("cmd-tab-split")).clicked() {
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Lucide::Columns2, f.tr.t("cmd-tab-split")).clicked() {
             out.actions.push(Action::ToggleSplit);
             ui.close();
         }
-        if ui.button(f.tr.t("ctx-reopen-tab")).clicked() {
+        if ctx_menu::item(ui, Lucide::Undo2, f.tr.t("ctx-reopen-tab")).clicked() {
             out.actions.push(Action::ReopenClosedTab);
             ui.close();
         }
@@ -1413,27 +1415,28 @@ fn paint_filmstrip_card(
     }
 
     // Full filmstrip card context menu.
-    resp.context_menu(|ui| {
-        if ui.button(f.tr.t("sidebar-open-new-tab")).clicked() {
+    ctx_menu::context_menu(&resp, p, |ui| {
+        if ctx_menu::item(ui, Lucide::AppWindowPlus, f.tr.t("sidebar-open-new-tab")).clicked() {
             out.actions.push(Action::OpenItemInNewTab(item.key));
             ui.close();
         }
-        if ui.button(f.tr.t("sidebar-open-split")).clicked() {
+        if ctx_menu::item(ui, Lucide::Columns2, f.tr.t("sidebar-open-split")).clicked() {
             out.actions.push(Action::OpenItemInSplit(item.key));
             ui.close();
         }
-        if ui.button("Open in New Window").clicked() {
+        if ctx_menu::item(ui, Lucide::AppWindowMac, f.tr.t("ctx-open-new-window")).clicked() {
             out.actions.push(Action::OpenItemInNewWindow(item.key));
             ui.close();
         }
-        ui.separator();
-        if ui.button(f.tr.t("sidebar-reveal")).clicked() {
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Lucide::FolderSearch, f.tr.t("sidebar-reveal")).clicked() {
             out.actions.push(Action::Reveal(item.path.clone()));
             ui.close();
         }
-        ui.separator();
-        ui.menu_button(f.tr.t("cmd-item-rate"), |ui| {
-            if ui.button(f.tr.t("filter-rating-unrated")).clicked() {
+        ctx_menu::separator(ui);
+        ctx_menu::submenu(ui, Lucide::Star, f.tr.t("cmd-item-rate"), |ui| {
+            let cur_rating = item.rating.unwrap_or(0);
+            if ctx_menu::check(ui, f.tr.t("filter-rating-unrated"), cur_rating == 0).clicked() {
                 if !active {
                     out.actions.push(Action::SelectFilmstripIndex(idx));
                 }
@@ -1442,7 +1445,7 @@ fn paint_filmstrip_card(
             }
             for stars in 1u8..=5 {
                 let label = "★".repeat(usize::from(stars));
-                if ui.button(label).clicked() {
+                if ctx_menu::check(ui, label, cur_rating == stars).clicked() {
                     if !active {
                         out.actions.push(Action::SelectFilmstripIndex(idx));
                     }
@@ -1451,7 +1454,7 @@ fn paint_filmstrip_card(
                 }
             }
         });
-        if ui.button(f.tr.t("ctx-reject")).clicked() {
+        if ctx_menu::item(ui, Lucide::Ban, f.tr.t("ctx-reject")).clicked() {
             if !active {
                 out.actions.push(Action::SelectFilmstripIndex(idx));
             }
@@ -1463,15 +1466,15 @@ fn paint_filmstrip_card(
         } else {
             f.tr.t("ctx-move-to-bin")
         };
-        if ui.button(bin_label).clicked() {
+        if ctx_menu::item(ui, if item.is_binned { Lucide::Undo2 } else { Lucide::Trash }, bin_label).clicked() {
             if !active {
                 out.actions.push(Action::SelectFilmstripIndex(idx));
             }
             out.actions.push(Action::ToggleBin);
             ui.close();
         }
-        ui.separator();
-        if ui.button(f.tr.t("ctx-create-copy")).clicked() {
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Lucide::CopyPlus, f.tr.t("ctx-create-copy")).clicked() {
             if !active {
                 out.actions.push(Action::SelectFilmstripIndex(idx));
             }
@@ -2173,10 +2176,10 @@ fn paint_floating_bottom_pill(
             if bg_btn.clicked() {
                 out.actions.push(Action::SetSurroundBg(next_bg));
             }
-            bg_btn.context_menu(|ui| {
+            ctx_menu::context_menu(&bg_btn, &glass_p, |ui| {
                 for choice in SurroundBg::ALL {
                     let lbl = surround_bg_label(f, choice);
-                    if ui.selectable_label(f.surround_bg == choice, lbl).clicked() {
+                    if ctx_menu::check(ui, lbl, f.surround_bg == choice).clicked() {
                         out.actions.push(Action::SetSurroundBg(choice));
                         ui.close();
                     }

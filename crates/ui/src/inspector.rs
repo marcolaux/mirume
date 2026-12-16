@@ -42,7 +42,9 @@ use mirume_develop::{
 };
 use mirume_session::Item as SessionItem;
 
+use crate::ctx_menu;
 use crate::icons::{self, Icon};
+use crate::lucide::Lucide;
 use crate::inspector_tabs::{self, EditDelta};
 #[cfg(test)]
 use crate::state::CurveChannel;
@@ -815,17 +817,17 @@ fn show_single_item_info(
         .wrap()
         .sense(Sense::click()),
     );
-    name_resp.context_menu(|ui| {
+    ctx_menu::context_menu(&name_resp, p, |ui| {
         let copy_name_lbl = format!("{} ({})", f.tr.t("cmd-edit-copy"), f.tr.t("column-name"));
-        if ui.button(copy_name_lbl).clicked() {
+        if ctx_menu::item(ui, Lucide::Type, copy_name_lbl).clicked() {
             out.actions.push(Action::CopyText(filename.clone()));
             ui.close();
         }
-        if ui.button(f.tr.t("inspector-copy-path")).clicked() {
+        if ctx_menu::item(ui, Lucide::Link, f.tr.t("inspector-copy-path")).clicked() {
             out.actions.push(Action::CopyText(full_path.clone()));
             ui.close();
         }
-        if ui.button(f.tr.t("inspector-show-in-finder")).clicked() {
+        if ctx_menu::item(ui, Lucide::FolderSearch, f.tr.t("inspector-show-in-finder")).clicked() {
             out.actions.push(Action::Reveal(item.path.clone()));
             ui.close();
         }
@@ -3642,34 +3644,34 @@ fn show_layers_outline_box(
                         }
 
                         let layer_len = snapshot_layers.len();
-                        let mut ctx_menu = |ui: &mut Ui| {
-                            if ui.button("Rename").clicked() {
+                        let mut layer_menu = |ui: &mut Ui| {
+                            if ctx_menu::item(ui, Lucide::Pencil, f.tr.t("ctx-rename")).clicked() {
                                 st.active_layer_idx = Some(idx);
                                 st.renaming_layer_idx = Some(idx);
                                 st.layer_rename_draft = layer.name.clone();
                                 ui.ctx().data_mut(|d| d.insert_temp(rename_focus_id, idx));
                                 ui.close();
                             }
-                            if ui.button("Duplicate").clicked() {
+                            if ctx_menu::item(ui, Lucide::Copy, f.tr.t("ctx-duplicate")).clicked() {
                                 duplicate_idx = Some(idx);
                                 ui.close();
                             }
-                            if idx + 1 < layer_len && ui.button("Move Up ↑").clicked() {
+                            if idx + 1 < layer_len && ctx_menu::item(ui, Lucide::ArrowUp, f.tr.t("ctx-move-up")).clicked() {
                                 reorder_op = Some((idx, idx + 1));
                                 ui.close();
                             }
-                            if idx > 0 && ui.button("Move Down ↓").clicked() {
+                            if idx > 0 && ctx_menu::item(ui, Lucide::ArrowDown, f.tr.t("ctx-move-down")).clicked() {
                                 reorder_op = Some((idx, idx - 1));
                                 ui.close();
                             }
-                            ui.separator();
-                            if ui.button(tr_or(f.tr, "edit-delete-layer", "Delete Layer")).clicked() {
+                            ctx_menu::separator(ui);
+                            if ctx_menu::item(ui, Lucide::Trash, tr_or(f.tr, "edit-delete-layer", "Delete Layer")).clicked() {
                                 delete_idx = Some(idx);
                                 ui.close();
                             }
                         };
-                        name_resp.context_menu(&mut ctx_menu);
-                        row_resp.context_menu(&mut ctx_menu);
+                        ctx_menu::context_menu(&name_resp, p, &mut layer_menu);
+                        ctx_menu::context_menu(&row_resp, p, &mut layer_menu);
 
                         if ui.is_rect_visible(row_rect) {
                             let fg = if !layer.is_enabled {
@@ -5009,7 +5011,7 @@ fn show_pinned_history_footer(
                                 ui.set_min_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 for snap in f.selected_snapshots.iter().rev() {
-                                    show_pinned_snapshot_row(ui, p, st, snap, out);
+                                    show_pinned_snapshot_row(ui, p, f.tr, st, snap, out);
                                 }
                             });
                     }
@@ -5104,7 +5106,7 @@ fn show_pinned_history_footer(
                                 for (idx, entry) in f.history_entries.iter().enumerate().rev() {
                                     let is_current = idx == f.history_cursor;
                                     let is_future = idx > f.history_cursor;
-                                    show_pinned_history_row(ui, p, st, idx, entry, is_current, is_future, out);
+                                    show_pinned_history_row(ui, p, f.tr, st, idx, entry, is_current, is_future, out);
                                 }
                             });
                     }
@@ -5212,6 +5214,7 @@ fn show_pinned_empty_hint(ui: &mut Ui, p: &Palette, text: &str) {
 fn show_pinned_snapshot_row(
     ui: &mut Ui,
     p: &Palette,
+    tr: &crate::i18n::Tr,
     st: &mut WindowUi,
     snap: &SnapshotEntry,
     out: &mut Output,
@@ -5318,22 +5321,22 @@ fn show_pinned_snapshot_row(
         out.actions.push(Action::ApplySnapshot(snap.id.clone()));
     }
 
-    resp.context_menu(|ui| {
-        if ui.button("Apply").clicked() {
+    ctx_menu::context_menu(&resp, p, |ui| {
+        if ctx_menu::item(ui, Lucide::Check, tr.t("ctx-apply")).clicked() {
             out.actions.push(Action::ApplySnapshot(snap.id.clone()));
             ui.close();
         }
-        if ui.button("Update with Current Edits").clicked() {
+        if ctx_menu::item(ui, Lucide::RefreshCw, tr.t("ctx-update-snapshot")).clicked() {
             out.actions.push(Action::UpdateSnapshot(snap.id.clone()));
             ui.close();
         }
-        if ui.button("Rename").clicked() {
+        if ctx_menu::item(ui, Lucide::Pencil, tr.t("ctx-rename")).clicked() {
             st.renaming_snapshot = Some((snap.id.clone(), snap.name.clone()));
             ui.ctx().data_mut(|d| d.insert_temp(rename_focus_id, snap.id.clone()));
             ui.close();
         }
-        ui.separator();
-        if ui.button("Delete").clicked() {
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Lucide::Trash, tr.t("ctx-delete")).clicked() {
             out.actions.push(Action::DeleteSnapshot(snap.id.clone()));
             ui.close();
         }
@@ -5387,6 +5390,7 @@ fn show_pinned_snapshot_row(
 fn show_pinned_history_row(
     ui: &mut Ui,
     p: &Palette,
+    tr: &crate::i18n::Tr,
     st: &mut WindowUi,
     idx: usize,
     entry: &str,
@@ -5424,12 +5428,12 @@ fn show_pinned_history_row(
         out.actions.push(Action::DevelopJumpHistory(idx));
     }
 
-    resp.context_menu(|ui| {
-        if !is_current && ui.button("Jump to Step").clicked() {
+    ctx_menu::context_menu(&resp, p, |ui| {
+        if !is_current && ctx_menu::item(ui, Lucide::RotateCcw, tr.t("ctx-jump-to-step")).clicked() {
             out.actions.push(Action::DevelopJumpHistory(idx));
             ui.close();
         }
-        if ui.button("Snapshot from Step").clicked() {
+        if ctx_menu::item(ui, Lucide::Pin, tr.t("ctx-snapshot-from-step")).clicked() {
             st.snapshots_open = true;
             out.actions.push(Action::CreateSnapshotFromHistory {
                 index: idx,
