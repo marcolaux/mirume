@@ -13,6 +13,7 @@ use mirume_fsio::write::{WriteError, WriteGate};
 use mirume_gpu::GpuContext;
 use mirume_raw::{DngFixVignetteRadial, DngWarpRectilinear};
 
+use crate::base_curve::BaseLut;
 use crate::cpu::{DevelopContext, MomentsQuality, render_cpu_tiled_with_context};
 use crate::gpu::DevelopEngine;
 use crate::lut::{FilmLutRegistry, LutResolver, bundled_film_luts};
@@ -91,6 +92,8 @@ pub struct ExportDevelopContext {
     pub dng_vignette: Option<DngFixVignetteRadial>,
     pub is_raw: bool,
     pub as_shot_wb: Option<(f64, f64)>,
+    /// The source's own base curve (a DNG profile's `ProfileToneCurve`); `None` for the default one.
+    pub base_curve: Option<BaseLut>,
 }
 
 impl std::fmt::Debug for ExportDevelopContext {
@@ -102,6 +105,7 @@ impl std::fmt::Debug for ExportDevelopContext {
             .field("has_dng_vignette", &self.dng_vignette.is_some())
             .field("is_raw", &self.is_raw)
             .field("as_shot_wb", &self.as_shot_wb)
+            .field("has_base_curve", &self.base_curve.is_some())
             .finish()
     }
 }
@@ -134,6 +138,11 @@ impl ExportDevelopContext {
 
     pub fn with_as_shot_wb(mut self, wb: Option<(f64, f64)>) -> Self {
         self.as_shot_wb = wb;
+        self
+    }
+
+    pub fn with_base_curve(mut self, curve: Option<BaseLut>) -> Self {
+        self.base_curve = curve;
         self
     }
 }
@@ -245,6 +254,7 @@ pub fn develop_upright_tiles_with_context(
             mask_overlay: Default::default(),
             is_raw: dev_ctx.is_raw,
             as_shot_wb: dev_ctx.as_shot_wb,
+            base_curve: dev_ctx.base_curve.as_ref(),
             render_scale: 1.0,
         };
         render_cpu_tiled_with_context(&work_tiles, recipe, MomentsQuality::Full, cpu_ctx)
@@ -260,6 +270,7 @@ pub fn develop_upright_tiles_with_context(
             let mut engine = DevelopEngine::new(ctx.device.clone(), ctx.queue.clone());
             engine.set_is_raw(dev_ctx.is_raw);
             engine.set_as_shot_wb(dev_ctx.as_shot_wb);
+            engine.set_base_curve(dev_ctx.base_curve.clone());
             engine.set_dng_opcodes(dev_ctx.dng_warp.clone(), dev_ctx.dng_vignette.clone());
             engine.set_lut_resolver(effective_lut_resolver.clone());
             engine.set_external_masks(dev_ctx.external_masks.clone());

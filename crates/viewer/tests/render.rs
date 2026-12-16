@@ -320,6 +320,7 @@ fn progressive_raw_upgrade_renders_full_res_rgba16float() {
                     as_shot_tint: None,
                     dng_warp: None,
                     dng_vignette: None,
+                    profile_tone_curve: None,
                 },
                 pixels,
             })
@@ -1461,6 +1462,7 @@ fn as_shot_wb_slot_and_gpu_100pct_loupe_and_video_log_interpretation() {
                     as_shot_tint: Some(-9.5),
                     dng_warp: None,
                     dng_vignette: None,
+                    profile_tone_curve: None,
                 },
                 pixels: vec![8192u16; 32 * 32],
             })

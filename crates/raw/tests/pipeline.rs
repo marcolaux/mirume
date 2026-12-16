@@ -199,6 +199,7 @@ fn synth_mosaic(
         as_shot_tint: None,
         dng_warp: None,
         dng_vignette: None,
+        profile_tone_curve: None,
     };
     RawFrame { meta, pixels }
 }
@@ -278,6 +279,7 @@ fn monochrome_exact_passthrough_zero_smoothing() {
         as_shot_tint: None,
         dng_warp: None,
         dng_vignette: None,
+        profile_tone_curve: None,
     };
     let frame = RawFrame { meta, pixels };
     let params = RawRenderParams::from_meta(&frame.meta);
@@ -386,6 +388,7 @@ fn gpu_24mp_demosaic_within_m2_budget() {
         as_shot_tint: None,
         dng_warp: None,
         dng_vignette: None,
+        profile_tone_curve: None,
     };
     let frame = RawFrame { meta, pixels };
     let params = RawRenderParams::from_meta(&frame.meta);
@@ -507,6 +510,7 @@ fn linear_rgb_dng_roundtrip_and_gpu_cpu_parity() {
             as_shot_tint: None,
             dng_warp: Some(warp.clone()),
             dng_vignette: Some(vignette.clone()),
+            profile_tone_curve: None,
         },
         pixels,
     };
@@ -583,6 +587,7 @@ fn xtrans_edge_directed_beats_isotropic_5x5_psnr() {
             as_shot_tint: None,
             dng_warp: None,
             dng_vignette: None,
+            profile_tone_curve: None,
         },
         pixels: pixels.clone(),
     };
@@ -699,6 +704,7 @@ fn tiled_gpu_demosaic_exceeding_2048_matches_untiled_cpu_seam_free() {
             as_shot_tint: None,
             dng_warp: None,
             dng_vignette: None,
+            profile_tone_curve: None,
         },
         pixels: lpx,
     };

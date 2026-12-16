@@ -19,6 +19,7 @@ use mirume_gpu::wgpu;
 use mirume_raw::{DngFixVignetteRadial, DngWarpRectilinear};
 use sha2::{Digest, Sha256};
 
+use crate::base_curve::BaseLut;
 use crate::compositor::{CompositorStats, LayerCompositor, MaskOverlayConfig};
 use crate::cpu::{
     Histogram, MomentsQuality, choose_proxy_level, llap_levels, mip_level_count, mip_size,
@@ -715,6 +716,7 @@ pub struct DevelopEngine {
     lut_resolver: Option<Arc<dyn LutResolver>>,
     is_raw: bool,
     as_shot_wb: Option<(f64, f64)>,
+    base_curve: Option<BaseLut>,
     compositor: LayerCompositor,
     retouch_gpu: RetouchGpuProcessor,
     external_masks: Option<Arc<ExternalMaskProvider>>,
@@ -851,6 +853,7 @@ impl DevelopEngine {
             lut_resolver: None,
             is_raw: false,
             as_shot_wb: None,
+            base_curve: None,
             compositor,
             retouch_gpu,
             external_masks: None,
@@ -932,6 +935,26 @@ impl DevelopEngine {
 
     pub fn is_raw(&self) -> bool {
         self.is_raw
+    }
+
+    /// Sets the source's own base curve (a DNG profile's `ProfileToneCurve`,
+    /// [`crate::base_curve::from_profile_points`]), used in place of the
+    /// default one wherever the base curve is on. `None` for the default.
+    pub fn set_base_curve(&mut self, curve: Option<BaseLut>) {
+        let same = match (&self.base_curve, &curve) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a[..] == b[..],
+            _ => false,
+        };
+        if !same {
+            self.base_curve = curve;
+            if let Some(a) = self.active.as_mut() {
+                if let Some(prev) = a.extended_cache.take() {
+                    self.tex_pool.release(prev.texture);
+                }
+                a.stage_caches.clear_into_pool(&mut self.tex_pool);
+            }
+        }
     }
 
     /// Sets the source asset's as-shot white balance `(kelvin, tint)` baseline so
@@ -2755,6 +2778,9 @@ impl DevelopEngine {
             flags.has_extended_finish,
             self.is_raw,
         );
+        if let Some(curve) = &self.base_curve {
+            stage3.base_lut = Arc::clone(curve);
+        }
 
         let has_layers = flags.has_compositor_layers || self.mask_overlay.active_layer_index.is_some();
         let s1_key = self.hash_stage1_lens(src_w, src_h, has_pre_lens_active, lens_uniforms.as_ref());
@@ -3058,7 +3084,8 @@ impl DevelopEngine {
         let mut pre_mono_origin: Option<WorkingTex> = None;
         if flags.has_adaptive_tone || flags.has_monochrome_structure {
             if stage3.uniforms.dims[2] > 0.5 {
-                let base_plan = Stage3Plan::base_curve_only(stage3.uniforms.dims[2]);
+                let mut base_plan = Stage3Plan::base_curve_only(stage3.uniforms.dims[2]);
+                base_plan.base_lut = Arc::clone(&stage3.base_lut);
                 let next = self.tex_pool.acquire(
                     &self.device,
                     "ext base curve",

@@ -15,6 +15,7 @@ use crate::params::{
     CURVE_LUT_LEN, DevelopPlan, DevelopUniforms, GpuLayer, LLAP_MAX_LOG, LLAP_MIN_LOG, LLAP_SAMPLES, LUMA, MAX_LAYERS,
     PIVOT, StageFlags, effective_base_characteristics,
 };
+use crate::base_curve::BaseLut;
 use crate::pointwise::{
     Stage3Plan, apply_base_curve, apply_finish_cpu, apply_stage3_cpu, compute_tonality_extremes_cpu, from_oklab,
     to_oklab,
@@ -39,6 +40,9 @@ pub struct DevelopContext<'a> {
     pub mask_overlay: MaskOverlayConfig,
     pub is_raw: bool,
     pub as_shot_wb: Option<(f64, f64)>,
+    /// The source's own base curve (a DNG profile's `ProfileToneCurve`), used
+    /// in place of the default one wherever the base curve is on.
+    pub base_curve: Option<&'a BaseLut>,
     /// Output pixels per source pixel (`1.0` for full-res export; `< 1.0` for Fit/thumbnail
     /// previews so film grain octave damping matches Swift's `DevelopEngine.finish`).
     pub render_scale: f32,
@@ -54,6 +58,7 @@ impl Default for DevelopContext<'_> {
             mask_overlay: MaskOverlayConfig::default(),
             is_raw: false,
             as_shot_wb: None,
+            base_curve: None,
             render_scale: 1.0,
         }
     }
@@ -67,6 +72,11 @@ impl<'a> DevelopContext<'a> {
 
     pub fn with_as_shot_wb(mut self, wb: Option<(f64, f64)>) -> Self {
         self.as_shot_wb = wb;
+        self
+    }
+
+    pub fn with_base_curve(mut self, curve: Option<&'a BaseLut>) -> Self {
+        self.base_curve = curve;
         self
     }
 }
@@ -916,6 +926,9 @@ pub fn render_cpu_with_context(
         flags.has_extended_finish,
         ctx.is_raw,
     );
+    if let Some(curve) = ctx.base_curve {
+        stage3.base_lut = std::sync::Arc::clone(curve);
+    }
 
     // 3b. Monochrome AdaptiveTone + Structure (display-referred local stages):
     // On RAW sources with `BaseToneCurve::Auto`, apply the filmic curve first so AdaptiveTone

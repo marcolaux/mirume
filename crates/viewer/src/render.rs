@@ -283,6 +283,8 @@ struct GpuEntry {
     as_shot_wb: Option<(f64, f64)>,
     dng_warp: Option<mirume_raw::DngWarpRectilinear>,
     dng_vignette: Option<mirume_raw::DngFixVignetteRadial>,
+    /// The file's own base curve (DNG `ProfileToneCurve`), for the develop engine.
+    base_curve: Option<mirume_develop::base_curve::BaseLut>,
     texture: wgpu::Texture,
     touch: u64,
 }
@@ -1018,6 +1020,11 @@ impl ViewerRenderer {
                         as_shot_wb,
                         dng_warp: raw_frame.meta.dng_warp.clone(),
                         dng_vignette: raw_frame.meta.dng_vignette.clone(),
+                        base_curve: raw_frame
+                            .meta
+                            .profile_tone_curve
+                            .as_deref()
+                            .and_then(mirume_develop::base_curve::from_profile_points),
                         texture: tex,
                         touch: self.clock,
                     },
@@ -1670,6 +1677,7 @@ impl ViewerRenderer {
         sync_engine_view_context(eng, view, &mut self.last_lut_serial, &mut self.last_masks_serial);
         eng.set_is_raw(false);
         eng.set_as_shot_wb(None);
+        eng.set_base_curve(None);
         if self.develop_loaded != Some(source_key) {
             eng.load_from_rgba16f_texture(&vcache.texture, tw, th, 1);
             eng.set_dng_opcodes(None, None);
@@ -1728,13 +1736,14 @@ impl ViewerRenderer {
         let eng = self
             .develop
             .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
-        let (dng_warp, dng_vig, as_shot_wb) = self
+        let (dng_warp, dng_vig, as_shot_wb, base_curve) = self
             .gpu_cache
             .get(&rkey)
-            .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone(), e.as_shot_wb))
-            .unwrap_or((None, None, None));
+            .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone(), e.as_shot_wb, e.base_curve.clone()))
+            .unwrap_or((None, None, None, None));
         eng.set_is_raw(source_key.full_raw);
         eng.set_as_shot_wb(if source_key.full_raw { as_shot_wb } else { None });
+        eng.set_base_curve(if source_key.full_raw { base_curve } else { None });
         if self.develop_loaded != Some(source_key) {
             if source_key.full_raw {
                 if let Some(entry) = self.gpu_cache.get(&rkey) {
@@ -1841,13 +1850,14 @@ impl ViewerRenderer {
         let eng = self
             .develop
             .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
-        let (dng_warp, dng_vig, as_shot_wb) = self
+        let (dng_warp, dng_vig, as_shot_wb, base_curve) = self
             .gpu_cache
             .get(&rkey)
-            .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone(), e.as_shot_wb))
-            .unwrap_or((None, None, None));
+            .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone(), e.as_shot_wb, e.base_curve.clone()))
+            .unwrap_or((None, None, None, None));
         eng.set_is_raw(true);
         eng.set_as_shot_wb(as_shot_wb);
+        eng.set_base_curve(base_curve);
         if self.develop_loaded != Some(source_key)
             && let Some(entry) = self.gpu_cache.get(&rkey)
         {
@@ -2672,6 +2682,7 @@ impl ViewerRenderer {
                 as_shot_wb: None,
                 dng_warp: None,
                 dng_vignette: None,
+                base_curve: None,
                 texture: tex,
                 touch: self.clock,
             },
@@ -3365,6 +3376,7 @@ mod tests {
                         as_shot_tint: Some(2.0),
                         dng_warp: None,
                         dng_vignette: None,
+                        profile_tone_curve: None,
                     },
                     pixels,
                 })

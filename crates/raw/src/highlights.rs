@@ -467,6 +467,7 @@ mod tests {
             as_shot_tint: None,
             dng_warp: None,
             dng_vignette: None,
+            profile_tone_curve: None,
         }
     }
 

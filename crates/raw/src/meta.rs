@@ -121,6 +121,15 @@ pub struct RawMeta {
     /// Embedded DNG `FixVignetteRadial` (opcode ID 3) radial vignetting model.
     #[serde(default)]
     pub dng_vignette: Option<DngFixVignetteRadial>,
+    /// DNG `ProfileToneCurve` of the embedded camera profile: `[input, output]`
+    /// points from `[0, 0]` to `[1, 1]`, to be joined by a spline. The curve
+    /// the camera's maker means the picture to be shown with, in place of the
+    /// default one. `None` when the file has none, when it is not valid, or
+    /// when the profile also carries a `ProfileGainTableMap`: such a curve is
+    /// made for a picture the gain map has already brightened area by area,
+    /// and on its own renders far too dark.
+    #[serde(default)]
+    pub profile_tone_curve: Option<Vec<[f32; 2]>>,
 }
 
 impl RawMeta {

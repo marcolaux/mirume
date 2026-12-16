@@ -5,7 +5,7 @@
 //! `ProfileToneCurve` where a file carries one, and otherwise the default
 //! curve of the DNG SDK (`dng_tone_curve_acr3_default`), the look a RAW has
 //! in Adobe's converters and the one photographers have calibrated their
-//! eyes on. It is applied the way the SDK applies it (`RefBaselineRGBTone`):
+//! eyes on ([`adobe_default`], [`from_profile_points`]). It is applied the way the SDK applies it (`RefBaselineRGBTone`):
 //! to the largest and the smallest channel, with the middle one placed
 //! between them as it was before, so the curve changes tone and saturation
 //! and leaves hue alone. A curve per channel turns a bright orange yellow.
@@ -44,6 +44,83 @@ const HDR_SHOULDER_Q: f32 = 1.8;
 pub fn adobe_default() -> BaseLut {
     static LUT: OnceLock<BaseLut> = OnceLock::new();
     Arc::clone(LUT.get_or_init(|| Arc::new(ACR3_DEFAULT)))
+}
+
+/// A file's own curve: the DNG `ProfileToneCurve` of its embedded camera
+/// profile, `[input, output]` points joined the way the DNG SDK joins them
+/// (`dng_spline_solver`: a cubic through every point, smooth to the second
+/// derivative, straight at both ends). `None` unless the points are a valid
+/// curve as the specification has it: two or more, all within `0..=1`, inputs
+/// rising, from black to white.
+pub fn from_profile_points(points: &[[f32; 2]]) -> Option<BaseLut> {
+    let n = points.len();
+    let valid = n >= 2
+        && points.iter().all(|p| (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1]))
+        && points.windows(2).all(|w| w[1][0] > w[0][0])
+        && points[0] == [0.0, 0.0]
+        && points[n - 1] == [1.0, 1.0];
+    if !valid {
+        return None;
+    }
+    let x: Vec<f64> = points.iter().map(|p| f64::from(p[0])).collect();
+    let y: Vec<f64> = points.iter().map(|p| f64::from(p[1])).collect();
+
+    // The slope at every point. After `dng_spline_solver::Solve` of the Adobe
+    // DNG SDK 1.4 (`dng_spline.cpp`, same notice and licence as the table below).
+    let mut s = vec![0.0f64; n];
+    let mut a = x[1] - x[0];
+    let mut b = (y[1] - y[0]) / a;
+    s[0] = b;
+    for j in 2..n {
+        let c = x[j] - x[j - 1];
+        let d = (y[j] - y[j - 1]) / c;
+        s[j - 1] = (b * c + d * a) / (a + c);
+        a = c;
+        b = d;
+    }
+    s[n - 1] = 2.0 * b - s[n - 2];
+    s[0] = 2.0 * s[0] - s[1];
+    if n > 2 {
+        let (mut e, mut f, mut g) = (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]);
+        f[0] = 0.5;
+        e[n - 1] = 0.5;
+        g[0] = 0.75 * (s[0] + s[1]);
+        g[n - 1] = 0.75 * (s[n - 2] + s[n - 1]);
+        for j in 1..n - 1 {
+            let a = (x[j + 1] - x[j - 1]) * 2.0;
+            e[j] = (x[j + 1] - x[j]) / a;
+            f[j] = (x[j] - x[j - 1]) / a;
+            g[j] = 1.5 * s[j];
+        }
+        for j in 1..n {
+            let a = 1.0 - f[j - 1] * e[j];
+            if j != n - 1 {
+                f[j] /= a;
+            }
+            g[j] = (g[j] - g[j - 1] * e[j]) / a;
+        }
+        for j in (0..n - 1).rev() {
+            g[j] -= f[j] * g[j + 1];
+        }
+        s = g;
+    }
+
+    let mut lut = [0.0f32; BASE_LUT_LEN];
+    let mut j = 1;
+    for (i, out) in lut.iter_mut().enumerate() {
+        let xi = i as f64 / (BASE_LUT_LEN - 1) as f64;
+        while j < n - 1 && xi > x[j] {
+            j += 1;
+        }
+        // The segment between points j - 1 and j, as a cubic with the slopes above.
+        let w = x[j] - x[j - 1];
+        let (t, u) = ((xi - x[j - 1]) / w, (x[j] - xi) / w);
+        let v = (y[j - 1] * (2.0 - u + t) + s[j - 1] * w * t) * (u * u) + (y[j] * (2.0 - t + u) - s[j] * w * u) * (t * t);
+        *out = v.clamp(0.0, 1.0) as f32;
+    }
+    lut[0] = 0.0;
+    lut[BASE_LUT_LEN - 1] = 1.0;
+    Some(Arc::new(lut))
 }
 
 /// The table at `x` in `0..=1`, linearly interpolated.
@@ -342,5 +419,48 @@ mod tests {
         // would send red and green both to white.
         let sun = apply_base_curve([2.0, 1.0, 0.2], 1.0, &lut);
         assert!(sun[0] > 0.98 && sun[1] < 0.85 && sun[2] < sun[1], "{sun:?}");
+    }
+
+    #[test]
+    fn a_profile_curve_goes_through_its_points_and_smoothly_between_them() {
+        // Thirty-two points of a smooth S, as a camera writes them.
+        let shape = |x: f64| 0.5 - 0.5 * (std::f64::consts::PI * x).cos();
+        let mut pts: Vec<[f32; 2]> = (0..=32).map(|k| [k as f32 / 32.0, shape(f64::from(k) / 32.0) as f32]).collect();
+        pts[0] = [0.0, 0.0];
+        pts[32] = [1.0, 1.0];
+        let lut = from_profile_points(&pts).expect("a valid curve");
+        for (k, p) in pts.iter().enumerate() {
+            assert!((lut[k * 32] - p[1]).abs() < 1e-6, "point {k}");
+        }
+        for (i, v) in lut.iter().enumerate() {
+            let want = shape(i as f64 / 1024.0) as f32;
+            // The spline runs straight into its two ends, the S does not: a little more room there.
+            let room = if (64..=960).contains(&i) { 5e-5 } else { 5e-4 };
+            assert!((v - want).abs() < room, "sample {i}: {v} for {want}");
+        }
+        // Two points are a straight line.
+        let line = from_profile_points(&[[0.0, 0.0], [1.0, 1.0]]).expect("identity");
+        for (i, v) in line.iter().enumerate() {
+            assert!((v - i as f32 / 1024.0).abs() < 1e-6);
+        }
+        // Unevenly spaced points, as most files have them, still rise.
+        let uneven = from_profile_points(&[[0.0, 0.0], [0.01, 0.004], [0.03, 0.02], [0.2, 0.33], [0.6, 0.85], [1.0, 1.0]]).expect("valid");
+        assert!(uneven.windows(2).all(|w| w[1] >= w[0]));
+        // And it is a base curve like the default one, in SDR and HDR.
+        assert!((base_curve(0.2, 1.0, &uneven) - 0.33).abs() < 1e-3);
+        assert!(base_curve(4.0, 2.0, &uneven) > 1.0);
+    }
+
+    #[test]
+    fn a_profile_curve_that_is_not_one_is_refused() {
+        assert!(from_profile_points(&[]).is_none());
+        assert!(from_profile_points(&[[0.0, 0.0]]).is_none());
+        // Inputs must rise.
+        assert!(from_profile_points(&[[0.0, 0.0], [0.5, 0.4], [0.5, 0.6], [1.0, 1.0]]).is_none());
+        // Within 0..=1, from black to white.
+        assert!(from_profile_points(&[[0.0, 0.0], [0.5, 1.2], [1.0, 1.0]]).is_none());
+        assert!(from_profile_points(&[[0.0, 0.1], [1.0, 1.0]]).is_none());
+        assert!(from_profile_points(&[[0.0, 0.0], [0.9, 1.0]]).is_none());
+        assert!(from_profile_points(&[[0.0, 0.0], [f32::NAN, 0.5], [1.0, 1.0]]).is_none());
     }
 }

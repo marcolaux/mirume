@@ -258,6 +258,8 @@ fn probe(source: &Path, rest: &[String]) -> Result<(), String> {
         "sensor": [meta.width, meta.height],
         "blackLevel": meta.black_level, "whiteLevel": meta.white_level, "wb": wb,
         "ceiling": guide.clip, "anyClipped": guide.any_clipped,
+        "baselineExposureEv": meta.baseline_exposure_ev,
+        "profileToneCurvePoints": meta.profile_tone_curve.as_ref().map_or(0, Vec::len),
         "guide": {"cell": guide.cell, "size": [guide.width, guide.height]},
         "window": {"x": x0, "y": y0, "size": size, "mean": stats.mean, "clippedShare": stats.clipped},
         "surroundingColour": chroma, "reconstructed": rebuilt,

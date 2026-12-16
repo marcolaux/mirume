@@ -4,7 +4,7 @@
 // - Dark-channel Dehaze + top-0.1% airlight bins + self-guided transmission
 // - AdaptiveTone (4-blur Silver-Efex 9-knot dynamic tone curves)
 // - Monochrome spatial engine (7-step à-trous + smoothedBase + FineStructure)
-// - Wavelet Luma (measured noise model) + OKLab Chroma NoiseReduction
+// - Wavelet Luma + opponent-colour NoiseReduction, both against the measured noise
 // - Multi-scale OKLab Moire suppression
 // - USM Sharpening (tanh halo suppression) + OKLab PurpleFringe
 // - ClarityMethod::{Natural, Punch, Neutral} local contrast
@@ -317,6 +317,7 @@ fn edge_aware_v(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst_tex, vec2<i32>(x, y), vec4<f32>(v, v, v, 1.0));
 }
 
+// Plain B3 spline à-trous, on the first three channels alike.
 @compute @workgroup_size(16, 16)
 fn atrous_plain_h(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = i32(su.dims.x + 0.5);
@@ -325,13 +326,13 @@ fn atrous_plain_h(@builtin(global_invocation_id) id: vec3<u32>) {
     let y = i32(id.y);
     if (x >= w || y >= h) { return; }
     let step = i32(su.p0.x + 0.5);
-    let a = textureLoad(tex0, vec2<i32>(clamp(x - 2 * step, 0, w - 1), y), 0).x;
-    let b = textureLoad(tex0, vec2<i32>(clamp(x - step, 0, w - 1), y), 0).x;
-    let c = textureLoad(tex0, vec2<i32>(x, y), 0).x;
-    let d = textureLoad(tex0, vec2<i32>(clamp(x + step, 0, w - 1), y), 0).x;
-    let e = textureLoad(tex0, vec2<i32>(clamp(x + 2 * step, 0, w - 1), y), 0).x;
+    let a = textureLoad(tex0, vec2<i32>(clamp(x - 2 * step, 0, w - 1), y), 0).xyz;
+    let b = textureLoad(tex0, vec2<i32>(clamp(x - step, 0, w - 1), y), 0).xyz;
+    let c = textureLoad(tex0, vec2<i32>(x, y), 0).xyz;
+    let d = textureLoad(tex0, vec2<i32>(clamp(x + step, 0, w - 1), y), 0).xyz;
+    let e = textureLoad(tex0, vec2<i32>(clamp(x + 2 * step, 0, w - 1), y), 0).xyz;
     let v = (a + 4.0 * b + 6.0 * c + 4.0 * d + e) * 0.0625;
-    textureStore(dst_tex, vec2<i32>(x, y), vec4<f32>(v, 0.0, 0.0, 1.0));
+    textureStore(dst_tex, vec2<i32>(x, y), vec4<f32>(v, 1.0));
 }
 
 @compute @workgroup_size(16, 16)
@@ -342,13 +343,13 @@ fn atrous_plain_v(@builtin(global_invocation_id) id: vec3<u32>) {
     let y = i32(id.y);
     if (x >= w || y >= h) { return; }
     let step = i32(su.p0.x + 0.5);
-    let a = textureLoad(tex0, vec2<i32>(x, clamp(y - 2 * step, 0, h - 1)), 0).x;
-    let b = textureLoad(tex0, vec2<i32>(x, clamp(y - step, 0, h - 1)), 0).x;
-    let c = textureLoad(tex0, vec2<i32>(x, y), 0).x;
-    let d = textureLoad(tex0, vec2<i32>(x, clamp(y + step, 0, h - 1)), 0).x;
-    let e = textureLoad(tex0, vec2<i32>(x, clamp(y + 2 * step, 0, h - 1)), 0).x;
+    let a = textureLoad(tex0, vec2<i32>(x, clamp(y - 2 * step, 0, h - 1)), 0).xyz;
+    let b = textureLoad(tex0, vec2<i32>(x, clamp(y - step, 0, h - 1)), 0).xyz;
+    let c = textureLoad(tex0, vec2<i32>(x, y), 0).xyz;
+    let d = textureLoad(tex0, vec2<i32>(x, clamp(y + step, 0, h - 1)), 0).xyz;
+    let e = textureLoad(tex0, vec2<i32>(x, clamp(y + 2 * step, 0, h - 1)), 0).xyz;
     let v = (a + 4.0 * b + 6.0 * c + 4.0 * d + e) * 0.0625;
-    textureStore(dst_tex, vec2<i32>(x, y), vec4<f32>(v, 0.0, 0.0, 1.0));
+    textureStore(dst_tex, vec2<i32>(x, y), vec4<f32>(v, 1.0));
 }
 
 // ---- Dehaze (Dark Channel + Top-0.1% Airlight + Self-Guided Transmission) --------
@@ -577,7 +578,7 @@ fn monochrome_structure_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(px.rgb * (nl / l), px.a));
 }
 
-// ---- Wavelet Luma + OKLab Chroma Noise Reduction ---------------------------------
+// ---- Wavelet Luma Noise Reduction ------------------------------------------------
 // The luminance half works in `s = sqrt(y + NR_FLOOR)` and thresholds each band
 // against the noise measured in it (`spatial.rs`, `NoiseModel`).
 
@@ -662,20 +663,89 @@ fn nr_luma_reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst_tex, p, vec4<f32>(px.rgb * scale, px.a));
 }
 
+// ---- Colour noise reduction ------------------------------------------------------
+// `spatial.rs`, `apply_chroma_noise_reduction_cpu`, operation for operation.
+// The pyramid's texels are `[R − G, B − G, luminance]`, scene-linear.
+
+const CNR_VAR_FLOOR: f32 = 1e-12;
+
 @compute @workgroup_size(16, 16)
-fn nr_chroma_apply(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cnr_opponent(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = u32(su.dims.x + 0.5);
     let h = u32(su.dims.y + 0.5);
     if (id.x >= w || id.y >= h) { return; }
-    // tex0 = original OKLab, tex1 = blurred OKLab, p0.x = strength (0..1)
+    let rgb = textureLoad(tex0, vec2<i32>(id.xy), 0).rgb;
+    textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(rgb.r - rgb.g, rgb.b - rgb.g, dot(rgb, SP_LUMA), 1.0));
+}
+
+// One texel per NOISE_CELL cell of one band: the mean luminance of the coarser
+// level and the mean square of each opponent channel's band.
+// tex0 = the finer level, tex1 = the coarser; dims.zw = cells across, down.
+@compute @workgroup_size(16, 16)
+fn cnr_stats(@builtin(global_invocation_id) id: vec3<u32>) {
+    let cw = u32(su.dims.z + 0.5);
+    let ch = u32(su.dims.w + 0.5);
+    if (id.x >= cw || id.y >= ch) { return; }
+    var acc = vec3<f32>(0.0);
+    for (var y = 0u; y < NOISE_CELL; y = y + 1u) {
+        for (var x = 0u; x < NOISE_CELL; x = x + 1u) {
+            let p = vec2<i32>(i32(id.x * NOISE_CELL + x), i32(id.y * NOISE_CELL + y));
+            let f = textureLoad(tex0, p, 0).xyz;
+            let c = textureLoad(tex1, p, 0).xyz;
+            acc = acc + vec3<f32>(c.z, (f.x - c.x) * (f.x - c.x), (f.y - c.y) * (f.y - c.y));
+        }
+    }
+    textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(acc / f32(NOISE_CELL * NOISE_CELL), 0.0));
+}
+
+// One band: how much of it survives at each pixel, added to the bands so far.
+// tex0 = the finer level, tex1 = the coarser, tex2 = the sum so far.
+// p0 = [step, 1 when tex2 counts, sigmas, 0]; p1 = [a, b] of R − G, [a, b] of B − G.
+@compute @workgroup_size(16, 16)
+fn cnr_shrink(@builtin(global_invocation_id) id: vec3<u32>) {
+    let w = i32(su.dims.x + 0.5);
+    let h = i32(su.dims.y + 0.5);
+    let x = i32(id.x);
+    let y = i32(id.y);
+    if (x >= w || y >= h) { return; }
+    let step = i32(su.p0.x + 0.5);
+    let sig = su.p0.z;
+    var e = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let q = vec2<i32>(clamp(x + dx * step, 0, w - 1), clamp(y + dy * step, 0, h - 1));
+            let f = textureLoad(tex0, q, 0).xyz;
+            let c = textureLoad(tex1, q, 0).xyz;
+            let d = f.xy - c.xy;
+            let yl = max(c.z, 0.0);
+            e = e + d.x * d.x / max(su.p1.x * yl + su.p1.y, CNR_VAR_FLOOR)
+                  + d.y * d.y / max(su.p1.z * yl + su.p1.w, CNR_VAR_FLOOR);
+        }
+    }
+    let g = max(1.0 - sig * sig / max(e / 18.0, 1e-12), 0.0);
+    let p = vec2<i32>(x, y);
+    let band = textureLoad(tex0, p, 0).xyz - textureLoad(tex1, p, 0).xyz;
+    var sum = vec3<f32>(0.0);
+    if (su.p0.y > 0.5) { sum = textureLoad(tex2, p, 0).xyz; }
+    textureStore(dst_tex, p, vec4<f32>(sum + band * g, 1.0));
+}
+
+// tex0 = linear RGB, tex1 = the kept bands' sum, tex2 = the coarsest level.
+@compute @workgroup_size(16, 16)
+fn cnr_reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
+    let w = u32(su.dims.x + 0.5);
+    let h = u32(su.dims.y + 0.5);
+    if (id.x >= w || id.y >= h) { return; }
     let p = vec2<i32>(id.xy);
-    let orig = textureLoad(tex0, p, 0);
-    let blur = textureLoad(tex1, p, 0);
-    let edge = abs(orig.x - blur.x) / max(blur.x, 0.02);
-    let weight = su.p0.x * (1.0 - sp_sstep(0.08, 0.4, edge));
-    let ab = mix(orig.yz, blur.yz, weight);
-    let rgb = sp_from_oklab(vec3<f32>(orig.x, ab));
-    textureStore(dst_tex, p, vec4<f32>(rgb, orig.a));
+    let px = textureLoad(tex0, p, 0);
+    let sm = textureLoad(tex2, p, 0).xyz + textureLoad(tex1, p, 0).xyz;
+    let yd = sm.z;
+    let g = yd - SP_LUMA.x * sm.x - SP_LUMA.z * sm.y;
+    let y0 = dot(px.rgb, SP_LUMA);
+    var sc = 1.0;
+    if (yd > 1e-5) { sc = clamp(y0 / yd, 0.0, 2.0); }
+    let rest = y0 - yd * sc;
+    textureStore(dst_tex, p, vec4<f32>(vec3<f32>(g + sm.x, g, g + sm.y) * sc + vec3<f32>(rest), px.a));
 }
 
 // ---- Multi-Scale OKLab Moire Suppression -----------------------------------------

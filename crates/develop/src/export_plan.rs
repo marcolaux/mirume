@@ -2915,6 +2915,9 @@ impl PreparedSource {
         {
             raw_ctx.as_shot_wb = Some((f64::from(k), f64::from(unpacked.meta.as_shot_tint.unwrap_or(0.0))));
         }
+        if raw_ctx.base_curve.is_none() {
+            raw_ctx.base_curve = unpacked.meta.profile_tone_curve.as_deref().and_then(crate::base_curve::from_profile_points);
+        }
         let (tiles, decoded_on_gpu) = decode_raw_frame_unoriented(unpacked, &render_params, gpu)?;
         Ok(Self { tiles, orientation: unpacked.meta.orientation, context: raw_ctx, decoded_on_gpu })
     }

@@ -141,6 +141,7 @@ fn synthetic_oriented_raw_frame() -> RawFrame {
             as_shot_tint: Some(0.0),
             dng_warp: None,
             dng_vignette: None,
+            profile_tone_curve: None,
         },
         pixels,
     }

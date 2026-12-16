@@ -425,7 +425,7 @@ mod libraw_ffi {
     };
     use crate::meta::{CfaPattern, RawFrame, RawMeta};
 
-    use super::{extract_dng_opcodes_from_tiff, RawError, MAX_PIXELS};
+    use super::{scan_dng_tags, RawError, MAX_PIXELS};
 
     #[repr(C)]
     struct LrUnpackResult {
@@ -700,7 +700,7 @@ mod libraw_ffi {
             dng_matrix_and_cct(&r, as_shot_wb)
         };
 
-        let (dng_warp, dng_vignette) = extract_dng_opcodes_from_tiff(bytes);
+        let dng = scan_dng_tags(bytes);
 
         let meta = RawMeta {
             width: r.raw_width,
@@ -716,20 +716,21 @@ mod libraw_ffi {
             white_level,
             as_shot_wb,
             cam_to_srgb,
-            baseline_exposure_ev: if r.baseline_exposure.is_finite()
-                && (-20.0..=20.0).contains(&r.baseline_exposure)
-            {
-                r.baseline_exposure
-            } else {
-                0.0
-            },
+            baseline_exposure_ev: dng.baseline_exposure(
+                if r.baseline_exposure.is_finite() && (-20.0..=20.0).contains(&r.baseline_exposure) {
+                    r.baseline_exposure
+                } else {
+                    0.0
+                },
+            ),
             orientation: r.orientation.clamp(1, 8),
             make: c_str_buf(&r.make),
             model: c_str_buf(&r.model),
             as_shot_kelvin,
             as_shot_tint,
-            dng_warp,
-            dng_vignette,
+            profile_tone_curve: dng.usable_tone_curve(),
+            dng_warp: dng.warp,
+            dng_vignette: dng.vignette,
         };
         Ok(RawFrame { meta, pixels })
     }
@@ -949,33 +950,82 @@ pub fn encode_dng_opcode_list(
     out
 }
 
+/// What a DNG says about itself beyond what the unpacker reports: the lens
+/// opcodes and the embedded camera profile's rendering tags.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DngTags {
+    pub warp: Option<DngWarpRectilinear>,
+    pub vignette: Option<DngFixVignetteRadial>,
+    /// `ProfileToneCurve` (`50940`) as it stands in the file, checked for
+    /// nothing but its length.
+    pub profile_tone_curve: Option<Vec<[f32; 2]>>,
+    /// `BaselineExposureOffset` (`51109`): what the profile adds to `BaselineExposure`, in EV.
+    pub baseline_exposure_offset: Option<f32>,
+    /// The profile carries a `ProfileGainTableMap` (`52525`).
+    pub has_gain_table_map: bool,
+}
+
+impl DngTags {
+    /// The profile's tone curve where it can stand in for the default one:
+    /// valid as the DNG specification has it (two points or more, all within
+    /// `0..=1`, inputs rising) and not one made to follow a gain table map.
+    pub fn usable_tone_curve(&self) -> Option<Vec<[f32; 2]>> {
+        let pts = self.profile_tone_curve.as_ref()?;
+        let valid = pts.len() >= 2
+            && pts.iter().all(|p| (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1]))
+            && pts.windows(2).all(|w| w[1][0] > w[0][0]);
+        (valid && !self.has_gain_table_map).then(|| pts.clone())
+    }
+
+    /// `BaselineExposure` with the profile's offset added, in EV.
+    pub fn baseline_exposure(&self, baseline_ev: f32) -> f32 {
+        match self.baseline_exposure_offset {
+            Some(off) if off.is_finite() && (-20.0..=20.0).contains(&off) => baseline_ev + off,
+            _ => baseline_ev,
+        }
+    }
+}
+
+/// Largest `ProfileToneCurve` taken: the specification sets no limit, real
+/// files carry a few hundred points at most.
+const MAX_TONE_CURVE_POINTS: usize = 8192;
+
 /// Scans a TIFF/DNG file's IFD chain and SubIFDs (`330`) for `OpcodeList1`
 /// (`51008`), `OpcodeList2` (`51009`), and `OpcodeList3` (`51022`), extracting
 /// any embedded `WarpRectilinear` and `FixVignetteRadial` opcodes.
 pub fn extract_dng_opcodes_from_tiff(
     bytes: &[u8],
 ) -> (Option<DngWarpRectilinear>, Option<DngFixVignetteRadial>) {
+    let tags = scan_dng_tags(bytes);
+    (tags.warp, tags.vignette)
+}
+
+/// Scans a TIFF/DNG file's IFD chain and SubIFDs (`330`) for the lens opcode
+/// lists and the camera profile's `ProfileToneCurve`, `BaselineExposureOffset`
+/// and `ProfileGainTableMap`. Anything malformed is left out; nothing here fails.
+pub fn scan_dng_tags(bytes: &[u8]) -> DngTags {
+    let mut tags = DngTags::default();
     if bytes.len() < 8 {
-        return (None, None);
+        return tags;
     }
     let le = match &bytes[0..2] {
         b"II" => true,
         b"MM" => false,
-        _ => return (None, None),
+        _ => return tags,
     };
     let r16 = |off: usize| -> Option<u16> {
-        let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        let s: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
         Some(if le { u16::from_le_bytes(s) } else { u16::from_be_bytes(s) })
     };
     let r32 = |off: usize| -> Option<u32> {
-        let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+        let s: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
         Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
     };
     if r16(2) != Some(42) {
-        return (None, None);
+        return tags;
     }
     let Some(first_ifd) = r32(4) else {
-        return (None, None);
+        return tags;
     };
 
     let mut queue = vec![first_ifd as usize];
@@ -1039,6 +1089,32 @@ pub fn extract_dng_opcodes_from_tiff(
                         lists[slot] = Some(slice);
                     }
                 }
+                // ProfileToneCurve: FLOAT pairs, always more than fit in the entry.
+                // The first one met is the main profile's (IFD 0 is read first).
+                50940 if ty == 11 && cnt >= 4 && cnt.is_multiple_of(2) && cnt / 2 <= MAX_TONE_CURVE_POINTS => {
+                    if tags.profile_tone_curve.is_some() {
+                        continue;
+                    }
+                    let Some(data_off) = r32(val_off).map(|o| o as usize) else { continue };
+                    let f = |k: usize| r32(data_off.checked_add(k * 4)?).map(f32::from_bits);
+                    let pts: Option<Vec<[f32; 2]>> = (0..cnt / 2)
+                        .map(|k| Some([f(2 * k)?, f(2 * k + 1)?]))
+                        .collect();
+                    if let Some(pts) = pts.filter(|p| p.iter().all(|v| v[0].is_finite() && v[1].is_finite())) {
+                        tags.profile_tone_curve = Some(pts);
+                    }
+                }
+                // BaselineExposureOffset: one SRATIONAL.
+                51109 if ty == 10 && cnt == 1 => {
+                    let Some(data_off) = r32(val_off).map(|o| o as usize) else { continue };
+                    if let (Some(n), Some(d)) = (r32(data_off), data_off.checked_add(4).and_then(r32))
+                        && d as i32 != 0
+                    {
+                        tags.baseline_exposure_offset = Some(n as i32 as f32 / d as i32 as f32);
+                    }
+                }
+                // ProfileGainTableMap
+                52525 if cnt > 0 => tags.has_gain_table_map = true,
                 _ => {}
             }
         }
@@ -1049,18 +1125,16 @@ pub fn extract_dng_opcodes_from_tiff(
         }
     }
 
-    let mut warp = None;
-    let mut vignette = None;
     for payload in lists.into_iter().flatten() {
         let (w, v) = parse_dng_opcode_list(payload);
         if w.is_some() {
-            warp = w;
+            tags.warp = w;
         }
         if v.is_some() {
-            vignette = v;
+            tags.vignette = v;
         }
     }
-    (warp, vignette)
+    tags
 }
 
 // ---------------------------------------------------------------------------
@@ -1351,7 +1425,7 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
         (Mat3::IDENTITY.to_f32(), None, None)
     };
 
-    let (dng_warp, dng_vignette) = extract_dng_opcodes_from_tiff(bytes);
+    let dng = scan_dng_tags(bytes);
 
     let meta = RawMeta {
         width,
@@ -1362,14 +1436,15 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
         white_level: white,
         as_shot_wb,
         cam_to_srgb,
-        baseline_exposure_ev: baseline_ev,
+        baseline_exposure_ev: dng.baseline_exposure(baseline_ev),
         orientation,
         make,
         model,
         as_shot_kelvin,
         as_shot_tint,
-        dng_warp,
-        dng_vignette,
+        profile_tone_curve: dng.usable_tone_curve(),
+        dng_warp: dng.warp,
+        dng_vignette: dng.vignette,
     };
     Ok(RawFrame { meta, pixels })
 }
@@ -1624,6 +1699,7 @@ mod tests {
             as_shot_tint: None,
             dng_warp: None,
             dng_vignette: None,
+            profile_tone_curve: None,
         };
         let pixels = (0..48u16).map(|i| 1000 + i * 200).collect();
         RawFrame { meta, pixels }
@@ -1736,6 +1812,7 @@ mod tests {
                 as_shot_tint: None,
                 dng_warp: None,
                 dng_vignette: None,
+                profile_tone_curve: None,
             },
             pixels,
         };
@@ -1774,6 +1851,7 @@ mod tests {
                 as_shot_tint: None,
                 dng_warp: None,
                 dng_vignette: None,
+                profile_tone_curve: None,
             },
             pixels,
         };
@@ -1841,6 +1919,7 @@ mod tests {
                 as_shot_tint: None,
                 dng_warp: None,
                 dng_vignette: Some(vignette.clone()),
+                profile_tone_curve: None,
             },
             pixels,
         };
@@ -1851,5 +1930,62 @@ mod tests {
         assert_eq!(decoded.meta.height, h);
         assert_eq!(decoded.pixels, orig.pixels);
         assert_eq!(decoded.meta.dng_vignette, Some(vignette));
+    }
+
+    /// A little-endian TIFF of one IFD with the given `(tag, type, count, data)` entries.
+    fn tiff_with(entries: &[(u16, u16, u32, Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![b'I', b'I', 42, 0, 8, 0, 0, 0];
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        let mut data_off = 8 + 2 + entries.len() * 12 + 4;
+        let mut blob = Vec::new();
+        for (tag, ty, cnt, data) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&cnt.to_le_bytes());
+            out.extend_from_slice(&(data_off as u32).to_le_bytes());
+            blob.extend_from_slice(data);
+            data_off += data.len();
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&blob);
+        out
+    }
+
+    fn floats(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|f| f.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn the_profile_tone_curve_and_exposure_offset_are_read_from_a_dng() {
+        let curve = [0.0f32, 0.0, 0.25, 0.1, 0.5, 0.45, 1.0, 1.0];
+        let offset: Vec<u8> = [(-1i32).to_le_bytes(), 4i32.to_le_bytes()].concat();
+        let file = tiff_with(&[(50940, 11, 8, floats(&curve)), (51109, 10, 1, offset.clone())]);
+        let tags = scan_dng_tags(&file);
+        let want = vec![[0.0f32, 0.0], [0.25, 0.1], [0.5, 0.45], [1.0, 1.0]];
+        assert_eq!(tags.profile_tone_curve.as_ref(), Some(&want));
+        assert_eq!(tags.usable_tone_curve(), Some(want.clone()));
+        assert_eq!(tags.baseline_exposure_offset, Some(-0.25));
+        assert!((tags.baseline_exposure(0.5) - 0.25).abs() < 1e-6);
+        assert!(!tags.has_gain_table_map);
+
+        // A curve made to follow a gain table map is not used on its own.
+        let with_map = tiff_with(&[(50940, 11, 8, floats(&curve)), (52525, 7, 8, vec![0; 8])]);
+        let tags = scan_dng_tags(&with_map);
+        assert!(tags.has_gain_table_map && tags.profile_tone_curve.is_some());
+        assert_eq!(tags.usable_tone_curve(), None);
+
+        // Nor is one whose inputs do not rise, or that leaves 0..=1.
+        for bad in [[0.0f32, 0.0, 0.5, 0.2, 0.5, 0.6, 1.0, 1.0], [0.0, 0.0, 0.5, 1.5, 0.8, 0.9, 1.0, 1.0]] {
+            assert_eq!(scan_dng_tags(&tiff_with(&[(50940, 11, 8, floats(&bad))])).usable_tone_curve(), None);
+        }
+
+        // A file cut short anywhere is read as far as it goes, without a panic.
+        for len in 0..file.len() {
+            let _ = scan_dng_tags(&file[..len]);
+        }
+        // (the curve's last value sits ahead of the eight bytes of the offset)
+        assert_eq!(scan_dng_tags(&file[..file.len() - 12]).profile_tone_curve, None);
+        // No such tags: nothing.
+        assert_eq!(scan_dng_tags(&tiff_with(&[])), DngTags::default());
     }
 }

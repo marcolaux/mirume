@@ -484,6 +484,58 @@ fn luminance_noise_reduction_measures_the_noise_on_gpu_and_cpu_alike() {
 }
 
 #[test]
+fn colour_noise_reduction_measures_the_noise_on_gpu_and_cpu_alike() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU adapter, skipping: {e}");
+            return;
+        }
+    };
+    let (w, h) = (512u32, 384u32);
+    // Six brightness steps of a warm colour, each channel with its own photon noise.
+    let mut state = 0xD1B5_4A32_D192_ED03u64;
+    let mut uniform = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+    };
+    let mut src = Vec::with_capacity((w * h) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let level = 0.02 * 2f32.powi((x * 6 / w) as i32);
+            let mut ch = |v: f32| {
+                let g = (uniform() + uniform() + uniform() + uniform() - 2.0) * 3f32.sqrt();
+                (v + (6e-4 * v).sqrt() * g).max(0.0)
+            };
+            src.push([ch(level), ch(level * 0.8), ch(level * 0.6), 1.0]);
+        }
+    }
+    let src = quantize_f16(&src);
+    let colour = |img: &[[f32; 4]]| -> f32 {
+        // Mean absolute difference of R − G between horizontal neighbours inside one brightness step.
+        let mut sum = 0.0f32;
+        let mut n = 0u32;
+        for y in 0..h {
+            for x in 8..(w / 6 - 8) {
+                let i = (y * w + x) as usize;
+                sum += ((img[i][0] - img[i][1]) - (img[i + 1][0] - img[i + 1][1])).abs();
+                n += 1;
+            }
+        }
+        sum / n as f32
+    };
+    for (name, luminance) in [("cnr_measured", 0.0), ("cnr_after_luma", 40.0)] {
+        let r = EditRecipe {
+            noise_reduction: Some(NoiseReduction { luminance: Some(luminance), color: Some(60.0), ..Default::default() }),
+            ..Default::default()
+        };
+        let (out, _, _) = assert_gpu_cpu_parity(name, &gpu, &src, w, h, 1, &r, None, None, 1.0);
+        let (before, after) = (colour(&src), colour(&out));
+        assert!(after < before * 0.4, "{name}: the measured thresholds must take the colour noise down: {before} -> {after}");
+    }
+}
+
+#[test]
 fn lut_stack_all_domains_bundled_spektrafilm_and_export_lut() {
     // 1. Bundled spektrafilm manifest + all 20 .cube files load cleanly.
     let reg = bundled_film_luts().expect("bundled spektrafilm FilmLuts registry must load");
@@ -918,6 +970,37 @@ fn raw_base_characteristics_normalized_auto_vs_linear_highlight_recovery_and_as_
     let (dh_lsb, _) = max_srgb_diff_lsb(&cpu_raw_dehaze, &gpu_raw_dehaze_tiles.to_rgba_f32());
     assert!(dh_lsb <= 1.0, "RAW Dehaze GPU/CPU diff {dh_lsb} > 1 LSB");
     assert!(max_srgb_diff_lsb(&cpu_raw_dehaze, &cpu_raw_auto).0 > 4.0, "Dehaze must change the picture");
+
+    // 1d. A file's own base curve (DNG `ProfileToneCurve`) takes the default one's place on
+    //     GPU and CPU alike, in the monochrome stages that run after the curve as well, and
+    //     leaves a Linear recipe alone.
+    let profile = mirume_develop::base_curve::from_profile_points(&[[0.0, 0.0], [0.05, 0.02], [0.2, 0.2], [0.5, 0.62], [1.0, 1.0]])
+        .expect("a valid profile curve");
+    let ctx_profile = DevelopContext { is_raw: true, base_curve: Some(&profile), ..Default::default() };
+    let r_mono = EditRecipe {
+        monochrome: Some(Monochrome { structure: 40.0, ..Default::default() }),
+        ..Default::default()
+    }
+    .normalized();
+    for (name, recipe) in [("auto", &r_default_norm), ("hdr", &r_raw_hdr), ("monochrome", &r_mono)] {
+        let (cpu_profile, _, _) = render_cpu_with_context(&src, w, h, recipe, MomentsQuality::Full, ctx_profile);
+        eng.set_base_curve(Some(profile.clone()));
+        let (gpu_profile, _) = eng.export_tiled(recipe).expect("gpu profile curve");
+        let (lsb, _) = max_srgb_diff_lsb(&cpu_profile, &gpu_profile.to_rgba_f32());
+        assert!(lsb <= 1.0, "profile curve, {name}: GPU/CPU diff {lsb} > 1 LSB");
+        let (cpu_default, _, _) = render_cpu_with_context(&src, w, h, recipe, MomentsQuality::Full, ctx_raw);
+        assert!(max_srgb_diff_lsb(&cpu_profile, &cpu_default).0 > 8.0, "profile curve, {name}: must differ from the default curve");
+        // Back to the default curve: the engine must not keep the profile's picture.
+        eng.set_base_curve(None);
+        let (gpu_default, _) = eng.export_tiled(recipe).expect("gpu default curve");
+        let (lsb, _) = max_srgb_diff_lsb(&cpu_default, &gpu_default.to_rgba_f32());
+        assert!(lsb <= 1.0, "default curve after a profile's, {name}: GPU/CPU diff {lsb} > 1 LSB");
+    }
+    // Mid-grey through the profile is the profile's value: 0.2 stays 0.2 where the default lifts it to 0.42.
+    let grey = [[0.2f32, 0.2, 0.2, 1.0]; 16];
+    let (g_profile, _, _) = render_cpu_with_context(&grey, 4, 4, &r_default_norm, MomentsQuality::Full, ctx_profile);
+    let (g_default, _, _) = render_cpu_with_context(&grey, 4, 4, &r_default_norm, MomentsQuality::Full, ctx_raw);
+    assert!((g_profile[5][1] - 0.2).abs() < 0.01 && g_default[5][1] > 0.38, "{:?} / {:?}", g_profile[5], g_default[5]);
 
     // 2. Switching RAW (`is_raw = true`) to `BaseToneCurve::Linear` genuinely switches to linear response!
     let r_raw_linear = EditRecipe {

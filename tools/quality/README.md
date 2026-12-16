@@ -37,6 +37,24 @@ Swift. The Swift half runs on macOS only.
 Only pictures you pass (default `examples/`) are opened, read-only. Never point
 it at the NAS or a library folder: the report contains the pictures.
 
+### More test pictures
+
+`examples/` is not searched below its top level, so a second set can sit in a
+subfolder and be run on its own (`--images examples/online`). The set used on
+2026-12-16 for noise and DNG profile work is four public-domain (CC0) samples
+from <https://raw.pixls.us>, each checked against the archive's SHA-256:
+
+| File (as saved) | Archive entry | Why |
+|---|---|---|
+| `sigma-fp-iso3200.DNG` | Sigma fp, 14bit (3:2), id 7273 | ISO 3200; `ProfileToneCurve` (128 points), `BaselineExposure` +1, `NoiseProfile`, `ProfileHueSatMap` |
+| `dji-osmo-action.DNG` | DJI Osmo Action, id 3214 | `ProfileToneCurve` (32 points). The Swift engine cannot open it: run it with `--engines rust` |
+| `iphone12pro-proraw.DNG` | Apple iPhone 12 Pro, id 4264 | Linear DNG with `ProfileToneCurve` and `ProfileGainTableMap` |
+| `huawei-p9-iso1239.DNG` | Huawei EVA-AL00, id 1822 | Phone sensor at ISO 1239: heavy colour noise |
+
+The archive's list is `https://raw.pixls.us/json/getrepository.php?set=all`;
+its EXIF listings name the DNG tags a file carries. Most of its samples are at
+base ISO, so it is a source of formats and profiles more than of noise.
+
 ## The parts
 
 | Part | What it does |
@@ -54,7 +72,9 @@ sensor region for both engines.
 
 `mirume-quality probe <raw> [cx cy [size]]` prints what the RAW stage knows
 about a spot (sensor ceilings, what clipped, the surrounding colour, the
-reconstruction's result); on a TIFF/PNG/JPEG it prints how the still decodes
+reconstruction's result) and about the file (`baselineExposureEv`, and
+`profileToneCurvePoints`: how many points of a DNG profile's own tone curve
+will be used, 0 for the default curve); on a TIFF/PNG/JPEG it prints how the still decodes
 (size, bit depth, colour profile handling, bytes read, time).
 
 `mirume-quality linear <raw> <out.f32> [cx cy [size]]` writes a crop of the
