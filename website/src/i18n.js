@@ -173,7 +173,7 @@ export const COPY = {
           bullets: [
             '<strong>Crop & Auto Straighten</strong> — Classic aspect ratios (1:1, 4:5, 3:2, 16:9, and more), flip, and one-click horizon leveling.',
             '<strong>Keystone Guides</strong> — Place guide lines along building edges to straighten vertical and horizontal perspective.',
-            '<strong>Lens Correction</strong> — Camera lens profiles plus manual Distortion, Chromatic Aberration, and Vignette controls.',
+            '<strong>Lens Correction</strong> — The correction your camera records in the file (DNG, Sony, Panasonic), plus manual Distortion, Chromatic Aberration, and Vignette controls.',
             '<strong>Masks follow your crop</strong> — Local adjustments stay locked to your subject whenever you reframe.',
           ],
         },
@@ -643,7 +643,7 @@ export const COPY = {
       q5: 'Is there an account, telemetry, or a subscription?',
       a5: 'None. Mirume is free, open-source software under the MIT License. Everything — RAW processing, smart masks, face detection, and Match a Look — runs locally on your Mac.',
       q6: 'What Mac do I need, and how is it built?',
-      a6: 'An Apple silicon Mac running macOS 27.0 or newer. Mirume is written natively in Swift with AppKit, Metal, and Core Image (16-bit Display P3). Download the ready-to-run disk image directly from GitHub Releases, or build from source with Xcode (Swift 6) and XcodeGen.',
+      a6: 'An Apple silicon Mac running macOS 27.0 or newer. Mirume is written natively in Rust: its own RAW and develop pipeline runs on the GPU through Metal, in 16-bit floating point. Download the ready-to-run disk image directly from GitHub Releases, or build from source with the Rust toolchain.',
     },
     close: {
       eyebrow: 'v0.2.0 · Apple Silicon · MIT License',
@@ -834,7 +834,7 @@ export const COPY = {
           bullets: [
             '<strong>Beschnitt & Auto-Begradigen</strong> — Klassische Formate (1:1, 4:5, 3:2, 16:9 u. v. m.), Spiegeln und automatischer Horizont.',
             '<strong>Keystone-Hilfslinien</strong> — Hilfslinien an Gebäudekanten anlegen und stürzende Linien mühelos ausrichten.',
-            '<strong>Objektivkorrektur</strong> — Kameraprofile sowie manuelle Korrektur für Verzeichnung, Farbsäume und Vignette.',
+            '<strong>Objektivkorrektur</strong> — Die Korrektur, die deine Kamera in der Datei mitschreibt (DNG, Sony, Panasonic), sowie manuelle Korrektur für Verzeichnung, Farbsäume und Vignette.',
             '<strong>Masken folgen dem Beschnitt</strong> — Lokale Anpassungen bleiben auch beim neuen Bildausschnitt fest am Motiv.',
           ],
         },
@@ -1304,7 +1304,7 @@ export const COPY = {
       q5: 'Gibt es ein Konto, Telemetrie oder ein Abo?',
       a5: 'Nichts davon. Mirume ist kostenlose Open-Source-Software unter der MIT-Lizenz. Alles — RAW-Entwicklung, KI-Masken, Gesichtserkennung und Look übertragen — läuft lokal auf deinem Mac.',
       q6: 'Welchen Mac brauche ich und wie ist die App gebaut?',
-      a6: 'Einen Mac mit Apple Silicon und macOS 27.0 oder neuer. Mirume ist nativ in Swift mit AppKit, Metal und Core Image (16-Bit Display P3) geschrieben. Lade das fertige Disk-Image direkt über GitHub Releases oder baue die App selbst mit Xcode (Swift 6) und XcodeGen.',
+      a6: 'Einen Mac mit Apple Silicon und macOS 27.0 oder neuer. Mirume ist nativ in Rust geschrieben: Die eigene RAW- und Entwicklungs-Pipeline läuft per Metal auf der GPU, in 16-Bit-Gleitkomma. Lade das fertige Disk-Image direkt über GitHub Releases oder baue die App selbst mit der Rust-Toolchain.',
     },
     close: {
       eyebrow: 'v0.2.0 · Apple Silicon · MIT-Lizenz',

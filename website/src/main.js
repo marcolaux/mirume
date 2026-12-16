@@ -838,8 +838,9 @@ function initCopyButton() {
   const cmd = [
     'git clone https://github.com/marcolaux/mirume.git',
     'cd mirume',
-    'brew install xcodegen',
+    'brew install rust libraw jpeg-turbo',
     './scripts/build-app.sh',
+    'cargo test --workspace',
   ].join('\n');
 
   btn.addEventListener('click', async () => {

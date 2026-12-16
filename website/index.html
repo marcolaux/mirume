@@ -942,7 +942,7 @@
                   </div>
                 </div>
 
-                <!-- Dynamic Mask Controls Section (mirrors LayerMaskSection in EditLayers.swift) -->
+                <!-- Dynamic Mask Controls Section (mirrors the app's layer mask section) -->
                 <div id="layers-mask-sec" class="mw-sec"></div>
 
                 <!-- Local Exposure Section (mirrors Exposure sliders on active layer) -->
@@ -1406,7 +1406,7 @@
             </div>
             <div>
               <dt data-i18n="faq.q6">What Mac do I need, and how is it built?</dt>
-              <dd data-i18n="faq.a6">An Apple silicon Mac running macOS 27.0 or newer. Mirume is written natively in Swift with AppKit, Metal, and Core Image (16-bit Display P3). Download the ready-to-run disk image directly from GitHub Releases, or build from source with Xcode (Swift 6) and XcodeGen.</dd>
+              <dd data-i18n="faq.a6">An Apple silicon Mac running macOS 27.0 or newer. Mirume is written natively in Rust: its own RAW and develop pipeline runs on the GPU through Metal, in 16-bit floating point. Download the ready-to-run disk image directly from GitHub Releases, or build from source with the Rust toolchain.</dd>
             </div>
           </dl>
         </div>
@@ -1474,9 +1474,9 @@
                 </div>
                 <pre><code><span class="c-p">$</span> git clone https://github.com/marcolaux/mirume.git
 <span class="c-p">$</span> cd mirume
-<span class="c-p">$</span> brew install xcodegen
+<span class="c-p">$</span> brew install rust libraw jpeg-turbo
 <span class="c-p">$</span> ./scripts/build-app.sh
-<span class="c-p">$</span> swift test</code></pre>
+<span class="c-p">$</span> cargo test --workspace</code></pre>
               </div>
             </div>
           </details>
