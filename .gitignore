@@ -76,3 +76,7 @@ research_notes/
 
 # Agents' list of leftovers safe to delete (machine-specific); see scripts/leftovers.py
 /SAFE-TO-DELETE.txt
+
+# The user's own example pictures for the develop quality review (tools/quality).
+# Private originals: never committed.
+/examples/
