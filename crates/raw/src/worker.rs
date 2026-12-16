@@ -728,7 +728,7 @@ mod libraw_ffi {
                 } else {
                     0.0
                 },
-            ),
+            ) + super::maker_baseline_exposure(&c_str_buf(&r.make), dng.is_dng),
             orientation: r.orientation.clamp(1, 8),
             make: c_str_buf(&r.make),
             model: c_str_buf(&r.model),
@@ -969,6 +969,23 @@ pub struct DngTags {
     pub baseline_exposure_offset: Option<f32>,
     /// The profile carries a `ProfileGainTableMap` (`52525`).
     pub has_gain_table_map: bool,
+    /// The file names a DNG version (`50706`): it is a DNG, whatever camera made it.
+    pub is_dng: bool,
+}
+
+/// How much brighter a Sony RAW's own JPEG is than the same RAW through the
+/// DNG rendering model, in EV: measured at the midtones on six pictures from
+/// four bodies (an α7-series with a 50 mm, an α7C, an α5100 and an RX100 III)
+/// at +0.17 to +0.34, against −0.25 to +0.32 for Panasonic (`tools/quality`,
+/// 2026-12-16). It plays the part of the `BaselineExposure` a DNG carries for
+/// its camera, which an ARW does not have.
+pub const SONY_BASELINE_EXPOSURE_EV: f32 = 0.25;
+
+/// The baseline exposure a camera's own RAW format implies, in EV, added to
+/// what the file says. A DNG carries its own and gets nothing here.
+pub fn maker_baseline_exposure(make: &str, is_dng: bool) -> f32 {
+    let sony = make.trim().get(..4).is_some_and(|m| m.eq_ignore_ascii_case("sony"));
+    if sony && !is_dng { SONY_BASELINE_EXPOSURE_EV } else { 0.0 }
 }
 
 impl DngTags {
@@ -1121,6 +1138,8 @@ pub fn scan_dng_tags(bytes: &[u8]) -> DngTags {
                 }
                 // ProfileGainTableMap
                 52525 if cnt > 0 => tags.has_gain_table_map = true,
+                // DNGVersion
+                50706 if cnt == 4 => tags.is_dng = true,
                 _ => {}
             }
         }
@@ -1993,5 +2012,20 @@ mod tests {
         assert_eq!(scan_dng_tags(&file[..file.len() - 12]).profile_tone_curve, None);
         // No such tags: nothing.
         assert_eq!(scan_dng_tags(&tiff_with(&[])), DngTags::default());
+    }
+
+    #[test]
+    fn a_sony_raw_is_rendered_as_bright_as_its_camera_renders_it_and_a_dng_as_it_says() {
+        let dng = tiff_with(&[(50706, 1, 4, vec![1, 4, 0, 0])]);
+        assert!(scan_dng_tags(&dng).is_dng);
+        assert!(!scan_dng_tags(&tiff_with(&[])).is_dng);
+
+        assert_eq!(maker_baseline_exposure("Sony", false), SONY_BASELINE_EXPOSURE_EV);
+        assert_eq!(maker_baseline_exposure("SONY ", false), SONY_BASELINE_EXPOSURE_EV);
+        // A DNG carries its own baseline, also one from a Sony camera.
+        assert_eq!(maker_baseline_exposure("Sony", true), 0.0);
+        for other in ["Panasonic", "Canon", "RICOH IMAGING COMPANY, LTD.", "", "So"] {
+            assert_eq!(maker_baseline_exposure(other, false), 0.0, "{other}");
+        }
     }
 }
