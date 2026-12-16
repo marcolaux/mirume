@@ -7,6 +7,7 @@ pub mod cpu;
 pub mod gpu_pipe;
 pub mod highlights;
 pub mod meta;
+pub mod vendor_lens;
 pub mod worker;
 
 pub use color::estimate_auto_wb;
@@ -17,4 +18,5 @@ pub use meta::{
     CfaPattern, DngFixVignetteRadial, DngWarpPlane, DngWarpRectilinear, HighlightMode, RawFrame,
     RawMeta, RawRenderParams, CH_B, CH_G, CH_R,
 };
+pub use vendor_lens::vendor_warp;
 pub use worker::{libraw_version, unpack_bytes, RawError, RawWorker};

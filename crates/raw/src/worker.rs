@@ -700,7 +700,13 @@ mod libraw_ffi {
             dng_matrix_and_cct(&r, as_shot_wb)
         };
 
-        let dng = scan_dng_tags(bytes);
+        let mut dng = scan_dng_tags(bytes);
+        // A DNG carries its lens correction as opcodes. Sony and Panasonic
+        // write their own tags, which give the same kind of warp.
+        let warp = dng
+            .warp
+            .take()
+            .or_else(|| crate::vendor_lens::vendor_warp(bytes, (r.width.max(1), r.height.max(1))));
 
         let meta = RawMeta {
             width: r.raw_width,
@@ -729,7 +735,7 @@ mod libraw_ffi {
             as_shot_kelvin,
             as_shot_tint,
             profile_tone_curve: dng.usable_tone_curve(),
-            dng_warp: dng.warp,
+            dng_warp: warp,
             dng_vignette: dng.vignette,
         };
         Ok(RawFrame { meta, pixels })

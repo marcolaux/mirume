@@ -260,6 +260,10 @@ fn probe(source: &Path, rest: &[String]) -> Result<(), String> {
         "ceiling": guide.clip, "anyClipped": guide.any_clipped,
         "baselineExposureEv": meta.baseline_exposure_ev,
         "profileToneCurvePoints": meta.profile_tone_curve.as_ref().map_or(0, Vec::len),
+        // The lens correction the file carries: one radial polynomial for all
+        // colours, or one each for red, green and blue.
+        "lensWarp": meta.dng_warp.as_ref().map(|w| w.planes.iter().map(|p| p.radial).collect::<Vec<_>>()),
+        "lensVignette": meta.dng_vignette.as_ref().map(|v| v.coeffs),
         "guide": {"cell": guide.cell, "size": [guide.width, guide.height]},
         "window": {"x": x0, "y": y0, "size": size, "mean": stats.mean, "clippedShare": stats.clipped},
         "surroundingColour": chroma, "reconstructed": rebuilt,

@@ -115,7 +115,9 @@ pub struct RawMeta {
     /// Estimated as-shot green–magenta tint (negative = green, positive = magenta).
     #[serde(default)]
     pub as_shot_tint: Option<f32>,
-    /// Embedded DNG `WarpRectilinear` (opcode ID 1) lens distortion model.
+    /// The file's own lens distortion and lateral colour model: a DNG's
+    /// `WarpRectilinear` opcode (ID 1), or what a Sony or Panasonic camera
+    /// wrote for its own JPEGs, brought into the same form (`vendor_lens`).
     #[serde(default)]
     pub dng_warp: Option<DngWarpRectilinear>,
     /// Embedded DNG `FixVignetteRadial` (opcode ID 3) radial vignetting model.

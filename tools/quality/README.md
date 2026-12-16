@@ -51,6 +51,22 @@ from <https://raw.pixls.us>, each checked against the archive's SHA-256:
 | `iphone12pro-proraw.DNG` | Apple iPhone 12 Pro, id 4264 | Linear DNG with `ProfileToneCurve` and `ProfileGainTableMap` |
 | `huawei-p9-iso1239.DNG` | Huawei EVA-AL00, id 1822 | Phone sensor at ISO 1239: heavy colour noise |
 
+Five more, also CC0 from the same archive, were added for the lens correction
+Sony and Panasonic write into their RAWs (`crates/raw/src/vendor_lens.rs`). Each
+carries the camera's own JPEG as a preview, which is what the correction was
+measured against:
+
+| File (as saved) | Archive entry | Why |
+|---|---|---|
+| `sony-a5100-16-50.ARW` | Sony ILCE-5100, id 2191 | APS-C kit zoom at its wide end: 9 % barrel distortion, 11 knots, lateral colour |
+| `sony-rx100m3.ARW` | Sony DSC-RX100M3, id 2156 | 1-inch compact, strong distortion, 5496×3672 frame |
+| `sony-a7c-24-105.ARW` | Sony ILCE-7C, id 4144 | Full frame shot as a 4:3 crop; clear lateral colour |
+| `panasonic-gx80.RW2` | Panasonic DMC-GX80, id 1569 | Micro Four Thirds, cubic distortion term only |
+| `panasonic-lx100.RW2` | Panasonic DMC-LX100, id 1136 | Compact's wide end: 19 % in the cubic term |
+
+`mirume-quality probe <raw>` prints the model a file gives as `lensWarp` (one
+radial polynomial, or three for red, green and blue).
+
 The archive's list is `https://raw.pixls.us/json/getrepository.php?set=all`;
 its EXIF listings name the DNG tags a file carries. Most of its samples are at
 base ISO, so it is a source of formats and profiles more than of noise.
