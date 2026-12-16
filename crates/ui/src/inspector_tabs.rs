@@ -5332,8 +5332,11 @@ fn show_tab_detail(
         delta.record(r, false);
 
         if !st.extra.is_monochrome_sensor {
-            let mut col = recipe.noise_reduction.and_then(|n| n.color).unwrap_or(0.0) as f32;
-            let r = widgets::precision_slider(ui, p, "adv-nr-col", "Color NR", &mut col, 0.0..=100.0, 0.0, 0, "");
+            // Unset on a RAW is the engine's default, not zero: show what runs.
+            let col_default =
+                if st.extra.is_raw_selected { mirume_develop::params::RAW_DEFAULT_COLOR_NR as f32 } else { 0.0 };
+            let mut col = recipe.noise_reduction.and_then(|n| n.color).map_or(col_default, |v| v as f32);
+            let r = widgets::precision_slider(ui, p, "adv-nr-col", "Color NR", &mut col, 0.0..=100.0, col_default, 0, "");
             if r.changed { recipe.noise_reduction.get_or_insert_with(NoiseReduction::default).color = Some(f64::from(col)); }
             delta.record(r, false);
         }
