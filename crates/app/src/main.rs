@@ -5258,11 +5258,16 @@ impl App {
             .selected
             .and_then(|i| win.items.get(i))
             .is_some_and(|i| i.kind == MediaKind::Raw);
-        let is_monochrome_sensor = win
-            .selected
-            .and_then(|i| win.items.get(i))
-            .and_then(|i| i.camera_model.as_deref())
-            .is_some_and(|m| m.to_ascii_lowercase().contains("monochrom"));
+        // Whether the picture carries colour comes from its own data (the RAW's sensor
+        // layout, a finished picture's pixels), which the viewer reports once it has
+        // decoded it. Until then the camera's name is the only hint there is, and so it
+        // is while a RAW is shown through its companion JPEG: that JPEG may be the
+        // camera's black-and-white rendering of a colour RAW.
+        let is_monochrome_sensor = win.selected.and_then(|i| win.items.get(i)).is_some_and(|item| {
+            win.layer.monochrome_slot().for_item(item.key, item.kind).unwrap_or_else(|| {
+                item.camera_model.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("monochrom"))
+            })
+        });
         let as_shot_wb = win.layer.as_shot_wb_slot().get();
 
         // Multi-select tag counts & cached multi-select EXIF range summary.

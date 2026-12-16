@@ -12,7 +12,7 @@ pub use loader::{
     PreviewProvider,
 };
 pub use model::{
-    AsShotWbSlot, CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MAX_ZOOM,
+    AsShotWbSlot, CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MAX_ZOOM, MonochromeSlot,
     MIN_COMPARE_SPLIT, MIN_ZOOM, MagnifierRequest, MultiGridLayout, PointerSample,
     PointerSampleSlot, RenditionKey, ViewSlot, ViewerBackground, ViewerDiagnostics, ViewerItem,
     ViewerMaskOverlayStyle, ViewerModel, ViewerView, ZoomMode, clamp_pan, ease_out_cubic, fit_scale, image_rect,

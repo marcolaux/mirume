@@ -246,8 +246,13 @@ pub fn dehaze_scene_gain(recipe: &EditRecipe, is_raw: bool) -> f32 {
 /// RAW an unset colour amount is [`RAW_DEFAULT_COLOR_NR`] and an unset
 /// luminance amount [`RAW_DEFAULT_LUMA_NR`]; everything the recipe sets,
 /// including an explicit `0`, is taken as it is.
-pub fn effective_noise_reduction(norm: &EditRecipe, is_raw: bool) -> Option<NoiseReduction> {
-    if !is_raw {
+///
+/// A monochrome sensor's RAW (`monochrome_sensor`) gets no default at all,
+/// the owner's decision of 2026-12-16: it has no colour noise to remove, and
+/// its fine luminance grain is what such a camera is bought for. Only what
+/// the recipe sets runs.
+pub fn effective_noise_reduction(norm: &EditRecipe, is_raw: bool, monochrome_sensor: bool) -> Option<NoiseReduction> {
+    if !is_raw || monochrome_sensor {
         return norm.noise_reduction;
     }
     let mut nr = norm.noise_reduction.unwrap_or_default();
@@ -273,9 +278,9 @@ pub fn effective_sharpening(norm: &EditRecipe, is_raw: bool) -> Option<Sharpenin
 /// the engine runs for this kind of source ([`effective_noise_reduction`],
 /// [`effective_sharpening`]). Every stage reads the recipe through this, so
 /// flags, cache keys and passes agree.
-pub fn normalized_for_source(recipe: &EditRecipe, is_raw: bool) -> EditRecipe {
+pub fn normalized_for_source(recipe: &EditRecipe, is_raw: bool, monochrome_sensor: bool) -> EditRecipe {
     let mut norm = recipe.normalized();
-    norm.noise_reduction = effective_noise_reduction(&norm, is_raw);
+    norm.noise_reduction = effective_noise_reduction(&norm, is_raw, monochrome_sensor);
     norm.sharpening = effective_sharpening(&norm, is_raw);
     norm
 }
@@ -315,13 +320,20 @@ pub fn effective_base_characteristics(recipe: &EditRecipe, is_raw: bool) -> (Bas
 
 impl StageFlags {
     pub fn from_recipe(recipe: &EditRecipe, has_dng_optics: bool) -> Self {
-        Self::from_recipe_with_source(recipe, has_dng_optics, false)
+        Self::from_recipe_with_source(recipe, has_dng_optics, false, false)
     }
 
-    pub fn from_recipe_with_source(recipe: &EditRecipe, has_dng_optics: bool, is_raw: bool) -> Self {
+    /// `monochrome_sensor`: the source is a monochrome sensor's RAW, which
+    /// gets no default noise reduction ([`effective_noise_reduction`]).
+    pub fn from_recipe_with_source(
+        recipe: &EditRecipe,
+        has_dng_optics: bool,
+        is_raw: bool,
+        monochrome_sensor: bool,
+    ) -> Self {
         let (tone_curve, _hl_recovery, _hdr_headroom, vendor_lens) =
             effective_base_characteristics(recipe, is_raw);
-        let norm = normalized_for_source(recipe, is_raw);
+        let norm = normalized_for_source(recipe, is_raw, monochrome_sensor);
         let has_pre_lens = norm.lens.is_some_and(|l| !l.is_identity()) || (has_dng_optics && vendor_lens);
         let has_noise_reduction = norm.noise_reduction.is_some_and(|nr| {
             nr.luminance.unwrap_or(0.0) > 0.0 || nr.color.unwrap_or(0.0) > 0.0
@@ -988,44 +1000,58 @@ mod tests {
     fn a_raw_gets_colour_noise_reduction_and_capture_sharpening_unless_told_otherwise() {
         let plain = EditRecipe::default();
         // A finished picture gets neither.
-        let still = normalized_for_source(&plain, false);
+        let still = normalized_for_source(&plain, false, false);
         assert!(still.noise_reduction.is_none() && still.sharpening.is_none());
-        assert!(!StageFlags::from_recipe_with_source(&plain, false, false).has_noise_reduction);
+        assert!(!StageFlags::from_recipe_with_source(&plain, false, false, false).has_noise_reduction);
 
         // A RAW gets both, and the stages are switched on for them.
-        let raw = normalized_for_source(&plain, true);
+        let raw = normalized_for_source(&plain, true, false);
         assert_eq!(raw.noise_reduction.and_then(|n| n.color), Some(RAW_DEFAULT_COLOR_NR));
         assert_eq!(raw.noise_reduction.and_then(|n| n.luminance), Some(RAW_DEFAULT_LUMA_NR));
         assert_eq!(raw.sharpening, Some(RAW_CAPTURE_SHARPENING));
-        let flags = StageFlags::from_recipe_with_source(&plain, false, true);
+        let flags = StageFlags::from_recipe_with_source(&plain, false, true, false);
         assert!(flags.has_noise_reduction && flags.has_sharpening);
+
+        // A monochrome sensor's RAW gets no noise reduction unless the recipe asks for
+        // it, and keeps its capture sharpening.
+        let mono = normalized_for_source(&plain, true, true);
+        assert!(mono.noise_reduction.is_none());
+        assert_eq!(mono.sharpening, Some(RAW_CAPTURE_SHARPENING));
+        assert!(!StageFlags::from_recipe_with_source(&plain, false, true, true).has_noise_reduction);
+        let mono_set = EditRecipe {
+            noise_reduction: Some(NoiseReduction { luminance: Some(40.0), color: None, detail: None }),
+            ..Default::default()
+        };
+        let nr = normalized_for_source(&mono_set, true, true).noise_reduction.expect("kept");
+        assert_eq!((nr.luminance, nr.color), (Some(40.0), None));
+        assert!(StageFlags::from_recipe_with_source(&mono_set, false, true, true).has_noise_reduction);
 
         // An explicit zero switches colour noise reduction off; other fields keep their values.
         let off = EditRecipe {
             noise_reduction: Some(NoiseReduction { luminance: Some(30.0), color: Some(0.0), detail: None }),
             ..Default::default()
         };
-        let nr = normalized_for_source(&off, true).noise_reduction.expect("kept");
+        let nr = normalized_for_source(&off, true, false).noise_reduction.expect("kept");
         assert_eq!((nr.luminance, nr.color), (Some(30.0), Some(0.0)));
         // An explicit zero switches luminance noise reduction off as well.
         let luma_off = EditRecipe {
             noise_reduction: Some(NoiseReduction { luminance: Some(0.0), color: None, detail: None }),
             ..Default::default()
         };
-        assert_eq!(normalized_for_source(&luma_off, true).noise_reduction.and_then(|n| n.luminance), Some(0.0));
+        assert_eq!(normalized_for_source(&luma_off, true, false).noise_reduction.and_then(|n| n.luminance), Some(0.0));
         // Setting only luminance leaves colour at the default.
         let luma = EditRecipe {
             noise_reduction: Some(NoiseReduction { luminance: Some(30.0), color: None, detail: None }),
             ..Default::default()
         };
-        assert_eq!(normalized_for_source(&luma, true).noise_reduction.and_then(|n| n.color), Some(RAW_DEFAULT_COLOR_NR));
+        assert_eq!(normalized_for_source(&luma, true, false).noise_reduction.and_then(|n| n.color), Some(RAW_DEFAULT_COLOR_NR));
 
         // The Sharpening tool adds to capture sharpening and brings its own radius.
         let tool = EditRecipe {
             sharpening: Some(Sharpening { amount: 200.0, radius: 1.4, threshold: 2.0, halo_suppression: 0.0 }),
             ..Default::default()
         };
-        let sh = normalized_for_source(&tool, true).sharpening.expect("sharpening");
+        let sh = normalized_for_source(&tool, true, false).sharpening.expect("sharpening");
         assert_eq!(sh.amount, 200.0 + RAW_CAPTURE_SHARPENING.amount);
         assert_eq!((sh.radius, sh.threshold), (1.4, 2.0));
     }
@@ -1110,8 +1136,8 @@ mod tests {
         let r0 = make_recipe(0.0);
         let r1 = make_recipe(0.001);
 
-        let f0 = StageFlags::from_recipe_with_source(&r0, false, false);
-        let f1 = StageFlags::from_recipe_with_source(&r1, false, false);
+        let f0 = StageFlags::from_recipe_with_source(&r0, false, false, false);
+        let f1 = StageFlags::from_recipe_with_source(&r1, false, false, false);
         assert!(f0.has_stage3, "enabled B&W on non-RAW must always activate Stage 3");
         assert!(f1.has_stage3);
 

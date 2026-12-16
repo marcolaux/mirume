@@ -2904,6 +2904,7 @@ impl PreparedSource {
         let render_params = params.unwrap_or_else(|| RawRenderParams::from_meta(&unpacked.meta));
         let mut raw_ctx = base_ctx.clone();
         raw_ctx.is_raw = true;
+        raw_ctx.monochrome_sensor = matches!(unpacked.meta.cfa, mirume_raw::CfaPattern::Monochrome);
         if raw_ctx.dng_warp.is_none() {
             raw_ctx.dng_warp = unpacked.meta.dng_warp.clone();
         }

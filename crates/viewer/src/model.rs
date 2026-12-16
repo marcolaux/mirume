@@ -782,6 +782,50 @@ impl AsShotWbSlot {
     }
 }
 
+/// Shared non-blocking slot telling the UI thread whether the picture on
+/// screen carries colour, as `(item id, is monochrome)`. It is read from the
+/// picture's own data, not from the camera's name: a RAW's sensor layout once
+/// the RAW is unpacked, a finished picture's pixels once they are decoded.
+/// `None` until then (a RAW's embedded preview says nothing: the camera may
+/// have rendered a colour RAW in black and white) and for video.
+///
+/// The slot also keeps the kind of file the answer was read from, and
+/// [`Self::for_item`] only gives an answer about that kind: a RAW shown
+/// through its companion JPEG is a finished picture under the RAW's id, and a
+/// black-and-white JPEG says nothing about the sensor behind it.
+#[derive(Clone, Default)]
+pub struct MonochromeSlot(Arc<Mutex<Option<(i64, MediaKind, bool)>>>);
+
+impl std::fmt::Debug for MonochromeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let v = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("MonochromeSlot").field("monochrome", &v).finish()
+    }
+}
+
+impl MonochromeSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `value` is `(item id, kind of the file that was read, is monochrome)`.
+    pub fn set(&self, value: Option<(i64, MediaKind, bool)>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = value;
+    }
+
+    pub fn get(&self) -> Option<(i64, bool)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).map(|(id, _, mono)| (id, mono))
+    }
+
+    /// What is known about `item_id`, a file of `kind`: `None` while the slot
+    /// holds nothing, another picture, or an answer read from a file of
+    /// another kind (the companion JPEG of a RAW).
+    pub fn for_item(&self, item_id: i64, kind: MediaKind) -> Option<bool> {
+        let held = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.and_then(|(id, k, mono)| (id == item_id && k == kind).then_some(mono))
+    }
+}
+
 /// Main-thread viewer controller.
 pub struct ViewerModel {
     items: Arc<Vec<ViewerItem>>,

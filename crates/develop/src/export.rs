@@ -91,6 +91,8 @@ pub struct ExportDevelopContext {
     pub dng_warp: Option<DngWarpRectilinear>,
     pub dng_vignette: Option<DngFixVignetteRadial>,
     pub is_raw: bool,
+    /// The source is a monochrome sensor's RAW: no default noise reduction.
+    pub monochrome_sensor: bool,
     pub as_shot_wb: Option<(f64, f64)>,
     /// The source's own base curve (a DNG profile's `ProfileToneCurve`); `None` for the default one.
     pub base_curve: Option<BaseLut>,
@@ -104,6 +106,7 @@ impl std::fmt::Debug for ExportDevelopContext {
             .field("has_dng_warp", &self.dng_warp.is_some())
             .field("has_dng_vignette", &self.dng_vignette.is_some())
             .field("is_raw", &self.is_raw)
+            .field("monochrome_sensor", &self.monochrome_sensor)
             .field("as_shot_wb", &self.as_shot_wb)
             .field("has_base_curve", &self.base_curve.is_some())
             .finish()
@@ -133,6 +136,11 @@ impl ExportDevelopContext {
 
     pub fn with_is_raw(mut self, is_raw: bool) -> Self {
         self.is_raw = is_raw;
+        self
+    }
+
+    pub fn with_monochrome_sensor(mut self, monochrome_sensor: bool) -> Self {
+        self.monochrome_sensor = monochrome_sensor;
         self
     }
 
@@ -231,7 +239,7 @@ pub fn develop_upright_tiles_with_context(
         })
     };
     let has_dng = dng.as_ref().is_some_and(|d| !d.is_empty());
-    let flags = StageFlags::from_recipe_with_source(recipe, has_dng, dev_ctx.is_raw);
+    let flags = StageFlags::from_recipe_with_source(recipe, has_dng, dev_ctx.is_raw, dev_ctx.monochrome_sensor);
 
     // When extended stages (DNG lens opcodes in sensor space, Stage 3 LUTs/base curve, or
     // upright LayerCompositor) are active, keep sensor pixels un-rotated on input and pass
@@ -253,6 +261,7 @@ pub fn develop_upright_tiles_with_context(
             external_masks: dev_ctx.external_masks.as_deref(),
             mask_overlay: Default::default(),
             is_raw: dev_ctx.is_raw,
+            monochrome_sensor: dev_ctx.monochrome_sensor,
             as_shot_wb: dev_ctx.as_shot_wb,
             base_curve: dev_ctx.base_curve.as_ref(),
             render_scale: 1.0,
@@ -269,6 +278,7 @@ pub fn develop_upright_tiles_with_context(
         {
             let mut engine = DevelopEngine::new(ctx.device.clone(), ctx.queue.clone());
             engine.set_is_raw(dev_ctx.is_raw);
+            engine.set_monochrome_sensor(dev_ctx.monochrome_sensor);
             engine.set_as_shot_wb(dev_ctx.as_shot_wb);
             engine.set_base_curve(dev_ctx.base_curve.clone());
             engine.set_dng_opcodes(dev_ctx.dng_warp.clone(), dev_ctx.dng_vignette.clone());

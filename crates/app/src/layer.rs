@@ -16,7 +16,7 @@ use mirume_grid::{
 };
 use mirume_media::{DecodedImage, DecoderScratch, ThumbnailStore};
 use mirume_viewer::{
-    AsShotWbSlot, FsPreviewProvider, HeroTransitionParams, HistogramSlot, ImageSizeSlot,
+    AsShotWbSlot, FsPreviewProvider, HeroTransitionParams, HistogramSlot, ImageSizeSlot, MonochromeSlot,
     MagnifierRequest, PointerSampleSlot, SandboxedRawProvider, ThumbStandInProvider,
     ViewSlot as ViewerViewSlot, ViewerItem, ViewerLayer, ViewerOptions, ViewerRenderer,
     ViewerView,
@@ -177,6 +177,7 @@ pub struct LayerHandle {
     image_size_slot: ImageSizeSlot,
     pointer_sample_slot: PointerSampleSlot,
     as_shot_wb_slot: AsShotWbSlot,
+    monochrome_slot: MonochromeSlot,
 }
 
 impl LayerHandle {
@@ -208,6 +209,7 @@ impl LayerHandle {
             image_size_slot: ImageSizeSlot::new(),
             pointer_sample_slot: PointerSampleSlot::new(),
             as_shot_wb_slot: AsShotWbSlot::new(),
+            monochrome_slot: MonochromeSlot::new(),
         }
     }
 
@@ -464,6 +466,11 @@ impl LayerHandle {
     /// Camera As-Shot `(kelvin, tint)` slot populated by `ViewerRenderer` on RAW decode.
     pub fn as_shot_wb_slot(&self) -> AsShotWbSlot {
         self.as_shot_wb_slot.clone()
+    }
+
+    /// Whether the picture on screen carries colour, read from its own data by `ViewerRenderer`.
+    pub fn monochrome_slot(&self) -> MonochromeSlot {
+        self.monochrome_slot.clone()
     }
 }
 
@@ -734,6 +741,7 @@ impl ContentLayer {
             image_size_slot: Some(self.handle.image_size_slot.clone()),
             pointer_sample_slot: Some(self.handle.pointer_sample_slot.clone()),
             as_shot_wb_slot: Some(self.handle.as_shot_wb_slot()),
+            monochrome_slot: Some(self.handle.monochrome_slot()),
             standin_provider,
             ..ViewerOptions::default()
         };

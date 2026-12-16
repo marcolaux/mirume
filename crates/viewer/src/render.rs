@@ -34,7 +34,7 @@ use mirume_video::{ColorHookParams, GpuVideoFrame, VideoRenderer, f16_to_f32};
 use crate::loader::{LoaderOptions, LoaderStats, PreviewLoader, PreviewProvider, wanted_window};
 use crate::model::{
     AsShotWbSlot, CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MIN_COMPARE_SPLIT,
-    MagnifierRequest, PointerSample, PointerSampleSlot, RenditionKey, ViewSlot, ViewerDiagnostics,
+    MagnifierRequest, MonochromeSlot, PointerSample, PointerSampleSlot, RenditionKey, ViewSlot, ViewerDiagnostics,
     ViewerItem, ViewerView, ZoomMode, image_rect, interpolate_hero_transition, loupe_rect,
     loupe_zoom, multi_grid_rects,
 };
@@ -134,6 +134,8 @@ pub struct ViewerOptions {
     pub pointer_sample_slot: Option<PointerSampleSlot>,
     /// Optional pre-created RAW as-shot Kelvin/Tint slot shared with the UI thread.
     pub as_shot_wb_slot: Option<AsShotWbSlot>,
+    /// Told whether the picture on screen carries colour ([`MonochromeSlot`]).
+    pub monochrome_slot: Option<MonochromeSlot>,
     /// Optional fast stand-in thumbnail provider to eliminate blank grey
     /// frame-0 placeholders before `PreviewLoader` finishes decoding.
     pub standin_provider: Option<Arc<dyn ThumbStandInProvider>>,
@@ -149,6 +151,7 @@ impl std::fmt::Debug for ViewerOptions {
             .field("image_size_slot", &self.image_size_slot)
             .field("pointer_sample_slot", &self.pointer_sample_slot)
             .field("as_shot_wb_slot", &self.as_shot_wb_slot)
+            .field("monochrome_slot", &self.monochrome_slot)
             .field("has_standin_provider", &self.standin_provider.is_some())
             .finish()
     }
@@ -164,6 +167,7 @@ impl Default for ViewerOptions {
             image_size_slot: None,
             pointer_sample_slot: None,
             as_shot_wb_slot: None,
+            monochrome_slot: None,
             standin_provider: None,
         }
     }
@@ -285,6 +289,11 @@ struct GpuEntry {
     dng_vignette: Option<mirume_raw::DngFixVignetteRadial>,
     /// The file's own base curve (DNG `ProfileToneCurve`), for the develop engine.
     base_curve: Option<mirume_develop::base_curve::BaseLut>,
+    /// A monochrome sensor's RAW: the develop engine runs no default noise reduction.
+    monochrome_sensor: bool,
+    /// A decoded picture whose pixels carry no colour (`DecodedImage::is_monochrome`).
+    /// Says nothing about a RAW when this entry is its embedded preview.
+    colourless: bool,
     texture: wgpu::Texture,
     touch: u64,
 }
@@ -407,6 +416,7 @@ pub struct ViewerRenderer {
     image_size_slot: ImageSizeSlot,
     pointer_sample_slot: PointerSampleSlot,
     as_shot_wb_slot: AsShotWbSlot,
+    monochrome_slot: MonochromeSlot,
     pointer_readbacks: [PointerReadbackSlot; 2],
     pointer_next_slot: usize,
     histogram_key: Option<(DevelopSourceKey, u64)>,
@@ -510,6 +520,7 @@ impl ViewerRenderer {
         let image_size_slot = options.image_size_slot.clone().unwrap_or_default();
         let pointer_sample_slot = options.pointer_sample_slot.clone().unwrap_or_default();
         let as_shot_wb_slot = options.as_shot_wb_slot.clone().unwrap_or_default();
+        let monochrome_slot = options.monochrome_slot.clone().unwrap_or_default();
         let pointer_readbacks = [make_readback_slot(device), make_readback_slot(device)];
 
         let standin_provider = options.standin_provider.clone();
@@ -532,6 +543,7 @@ impl ViewerRenderer {
             image_size_slot,
             pointer_sample_slot,
             as_shot_wb_slot,
+            monochrome_slot,
             pointer_readbacks,
             pointer_next_slot: 0,
             histogram_key: None,
@@ -587,6 +599,11 @@ impl ViewerRenderer {
     /// Shared slot carrying the active RAW item's camera as-shot `(kelvin, tint)`.
     pub fn as_shot_wb_slot(&self) -> AsShotWbSlot {
         self.as_shot_wb_slot.clone()
+    }
+
+    /// Shared slot telling whether the picture on screen carries colour.
+    pub fn monochrome_slot(&self) -> MonochromeSlot {
+        self.monochrome_slot.clone()
     }
 
     /// Shared slot carrying the active frame's GPU-rendered `(width, height)`.
@@ -761,6 +778,7 @@ impl ViewerRenderer {
                 self.image_size_slot.set(None);
                 self.pointer_sample_slot.set(None);
                 self.as_shot_wb_slot.set(None);
+                self.monochrome_slot.set(None);
             }
             let (backdrop_alpha, _) = resolve_transition(transition, (vp_w, vp_h), view.zoom, viewport_rect);
             self.write_pane_bg(pane_id, vp_w, vp_h, bg, backdrop_alpha);
@@ -806,6 +824,7 @@ impl ViewerRenderer {
         if active_item.kind == MediaKind::Video {
             if is_primary {
                 self.as_shot_wb_slot.set(None);
+                self.monochrome_slot.set(None);
             }
             if let Some(src) = &view.video_source {
                 if self.active_video_id != Some(active_id) {
@@ -1025,6 +1044,8 @@ impl ViewerRenderer {
                             .profile_tone_curve
                             .as_deref()
                             .and_then(mirume_develop::base_curve::from_profile_points),
+                        monochrome_sensor: matches!(raw_frame.meta.cfa, CfaPattern::Monochrome),
+                        colourless: false,
                         texture: tex,
                         touch: self.clock,
                     },
@@ -1036,11 +1057,15 @@ impl ViewerRenderer {
         }
 
         if is_primary {
+            let entry = self.gpu_cache.get(&active_rkey);
             if active_item.kind == MediaKind::Raw {
-                let wb = self.gpu_cache.get(&active_rkey).and_then(|e| e.as_shot_wb);
-                self.as_shot_wb_slot.set(wb);
+                self.as_shot_wb_slot.set(entry.and_then(|e| e.as_shot_wb));
+                // Only the unpacked RAW knows its sensor; its embedded preview does not.
+                let mono = entry.filter(|e| e.full_raw).map(|e| e.monochrome_sensor);
+                self.monochrome_slot.set(mono.map(|m| (active_id, MediaKind::Raw, m)));
             } else {
                 self.as_shot_wb_slot.set(None);
+                self.monochrome_slot.set(entry.map(|e| (active_id, active_item.kind, e.colourless)));
             }
         }
 
@@ -1085,6 +1110,7 @@ impl ViewerRenderer {
                 (entry.width, entry.height)
             };
             let is_full = entry.full_raw;
+            let is_mono = entry.monochrome_sensor;
             let has_dng = entry.dng_warp.is_some() || entry.dng_vignette.is_some();
             let (ew, eh) = (entry.width, entry.height);
 
@@ -1093,7 +1119,7 @@ impl ViewerRenderer {
             // `BaseCharacteristics` (default `BaseToneCurve::Auto`) or DNG optics apply,
             // matching export parity and avoiding a sudden jump on the first slider move.
             let raw_needs_base = is_full
-                && StageFlags::from_recipe_with_source(&eff_recipe, has_dng, true).uses_extended_pipeline();
+                && StageFlags::from_recipe_with_source(&eff_recipe, has_dng, true, is_mono).uses_extended_pipeline();
             let need_develop = (!eff_recipe.is_visually_neutral() || raw_needs_base || view.mask_overlay_layer.is_some())
                 && compare != CompareMode::Before;
             let source_key = DevelopSourceKey {
@@ -1343,6 +1369,7 @@ impl ViewerRenderer {
             self.image_size_slot.set(None);
             self.pointer_sample_slot.set(None);
             self.as_shot_wb_slot.set(None);
+            self.monochrome_slot.set(None);
         }
 
         let mut wanted_for_loader: Vec<ViewerItem> = Vec::new();
@@ -1676,6 +1703,7 @@ impl ViewerRenderer {
             .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
         sync_engine_view_context(eng, view, &mut self.last_lut_serial, &mut self.last_masks_serial);
         eng.set_is_raw(false);
+        eng.set_monochrome_sensor(false);
         eng.set_as_shot_wb(None);
         eng.set_base_curve(None);
         if self.develop_loaded != Some(source_key) {
@@ -1736,12 +1764,13 @@ impl ViewerRenderer {
         let eng = self
             .develop
             .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
-        let (dng_warp, dng_vig, as_shot_wb, base_curve) = self
+        let (dng_warp, dng_vig, as_shot_wb, base_curve, monochrome_sensor) = self
             .gpu_cache
             .get(&rkey)
-            .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone(), e.as_shot_wb, e.base_curve.clone()))
-            .unwrap_or((None, None, None, None));
+            .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone(), e.as_shot_wb, e.base_curve.clone(), e.monochrome_sensor))
+            .unwrap_or((None, None, None, None, false));
         eng.set_is_raw(source_key.full_raw);
+        eng.set_monochrome_sensor(source_key.full_raw && monochrome_sensor);
         eng.set_as_shot_wb(if source_key.full_raw { as_shot_wb } else { None });
         eng.set_base_curve(if source_key.full_raw { base_curve } else { None });
         if self.develop_loaded != Some(source_key) {
@@ -1850,12 +1879,13 @@ impl ViewerRenderer {
         let eng = self
             .develop
             .get_or_insert_with(|| DevelopEngine::new(self.device.clone(), self.queue.clone()));
-        let (dng_warp, dng_vig, as_shot_wb, base_curve) = self
+        let (dng_warp, dng_vig, as_shot_wb, base_curve, monochrome_sensor) = self
             .gpu_cache
             .get(&rkey)
-            .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone(), e.as_shot_wb, e.base_curve.clone()))
-            .unwrap_or((None, None, None, None));
+            .map(|e| (e.dng_warp.clone(), e.dng_vignette.clone(), e.as_shot_wb, e.base_curve.clone(), e.monochrome_sensor))
+            .unwrap_or((None, None, None, None, false));
         eng.set_is_raw(true);
+        eng.set_monochrome_sensor(monochrome_sensor);
         eng.set_as_shot_wb(as_shot_wb);
         eng.set_base_curve(base_curve);
         if self.develop_loaded != Some(source_key)
@@ -2683,6 +2713,8 @@ impl ViewerRenderer {
                 dng_warp: None,
                 dng_vignette: None,
                 base_curve: None,
+                monochrome_sensor: false,
+                colourless: img.is_monochrome(),
                 texture: tex,
                 touch: self.clock,
             },
@@ -3122,6 +3154,10 @@ impl ViewerLayer {
 
     pub fn as_shot_wb_slot(&self) -> AsShotWbSlot {
         self.renderer.as_shot_wb_slot()
+    }
+
+    pub fn monochrome_slot(&self) -> MonochromeSlot {
+        self.renderer.monochrome_slot()
     }
 
     pub fn image_size_slot(&self) -> ImageSizeSlot {

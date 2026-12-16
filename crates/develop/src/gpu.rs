@@ -715,6 +715,7 @@ pub struct DevelopEngine {
     dng_optics: Option<DngOptics>,
     lut_resolver: Option<Arc<dyn LutResolver>>,
     is_raw: bool,
+    monochrome_sensor: bool,
     as_shot_wb: Option<(f64, f64)>,
     base_curve: Option<BaseLut>,
     compositor: LayerCompositor,
@@ -852,6 +853,7 @@ impl DevelopEngine {
             dng_optics: None,
             lut_resolver: None,
             is_raw: false,
+            monochrome_sensor: false,
             as_shot_wb: None,
             base_curve: None,
             compositor,
@@ -935,6 +937,20 @@ impl DevelopEngine {
 
     pub fn is_raw(&self) -> bool {
         self.is_raw
+    }
+
+    /// Marks the loaded source as a monochrome sensor's RAW, which gets no
+    /// default noise reduction ([`crate::params::effective_noise_reduction`]).
+    pub fn set_monochrome_sensor(&mut self, monochrome_sensor: bool) {
+        if self.monochrome_sensor != monochrome_sensor {
+            self.monochrome_sensor = monochrome_sensor;
+            if let Some(a) = self.active.as_mut() {
+                if let Some(prev) = a.extended_cache.take() {
+                    self.tex_pool.release(prev.texture);
+                }
+                a.stage_caches.clear_into_pool(&mut self.tex_pool);
+            }
+        }
     }
 
     /// Sets the source's own base curve (a DNG profile's `ProfileToneCurve`,
@@ -2743,9 +2759,9 @@ impl DevelopEngine {
     /// pipeline matching `cpu::render_cpu_with_context` instruction-for-instruction, using pooled
     /// `Rgba16Float` intermediates, stage-specific sub-hash caching, and pure-GPU TonalityProtection.
     fn run_extended_gpu(&mut self, recipe: &EditRecipe) -> Option<(wgpu::Texture, u32, u32)> {
-        let norm = crate::params::normalized_for_source(recipe, self.is_raw);
+        let norm = crate::params::normalized_for_source(recipe, self.is_raw, self.monochrome_sensor);
         let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
-        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw);
+        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw, self.monochrome_sensor);
         let plan = DevelopPlan::from_recipe_with_source(recipe, self.is_raw, self.as_shot_wb);
 
         let (src_w, src_h, orientation) = {
@@ -3497,7 +3513,7 @@ impl DevelopEngine {
         format!(
             "{}:{}:{:?}:{:?}:{:?}:{:?}",
             recipe.content_hash(),
-            u8::from(self.is_raw),
+            u8::from(self.is_raw) | (u8::from(self.monochrome_sensor) << 1),
             wb_key,
             self.mask_overlay.active_layer_index,
             self.mask_overlay.color.map(f32::to_bits),
@@ -3587,7 +3603,7 @@ impl DevelopEngine {
             return PrepareStats::default();
         };
         let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
-        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw);
+        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw, self.monochrome_sensor);
         let pipe_idx = self.ensure_view_pipeline(format);
 
         if flags.uses_extended_pipeline() || self.mask_overlay.active_layer_index.is_some() {
@@ -3734,7 +3750,7 @@ impl DevelopEngine {
     pub fn compute_histogram(&mut self, recipe: &EditRecipe) -> Option<Histogram> {
         let _ = self.active.as_ref()?;
         let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
-        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw);
+        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw, self.monochrome_sensor);
 
         if flags.uses_extended_pipeline() || self.mask_overlay.active_layer_index.is_some() {
             self.ensure_extended_cache(recipe);
@@ -3846,7 +3862,7 @@ impl DevelopEngine {
         let started = Instant::now();
 
         let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
-        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw);
+        let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw, self.monochrome_sensor);
         if flags.uses_extended_pipeline() {
             let (tex, out_w, out_h) = self.run_extended_gpu(recipe)?;
             let pixels = self.readback_texture_rgba_f32(&tex, out_w, out_h)?;

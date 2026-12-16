@@ -1608,3 +1608,112 @@ fn as_shot_wb_slot_and_gpu_100pct_loupe_and_video_log_interpretation() {
         "toggling LogInterpretation must still reuse the existing VideoLinearCache texture"
     );
 }
+
+#[test]
+fn whether_a_picture_carries_colour_is_read_from_its_data_not_its_name() {
+    use mirume_raw::color::Mat3;
+    use mirume_raw::{CfaPattern, RawFrame, RawMeta};
+    use mirume_viewer::{MemoryPreviews, MonochromeSlot, RawProvider};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    // Item 1 is a monochrome sensor's RAW from a camera whose name does not say so;
+    // item 2 a colour sensor's RAW whose camera rendered its preview in black and white.
+    struct TwoSensors;
+    impl RawProvider for TwoSensors {
+        fn unpack(&self, item: &ViewerItem) -> Option<RawFrame> {
+            if item.kind != MediaKind::Raw {
+                return None;
+            }
+            Some(RawFrame {
+                meta: RawMeta {
+                    width: 32,
+                    height: 32,
+                    active_rect: [0, 0, 32, 32],
+                    cfa: if item.id == 1 { CfaPattern::Monochrome } else { CfaPattern::RGGB },
+                    black_level: [0.0; 4],
+                    white_level: [16384.0; 4],
+                    as_shot_wb: [1.0, 1.0, 1.0],
+                    cam_to_srgb: Mat3::IDENTITY.to_f32(),
+                    baseline_exposure_ev: 0.0,
+                    orientation: 1,
+                    make: "Test".into(),
+                    model: "Plain Name".into(),
+                    as_shot_kelvin: None,
+                    as_shot_tint: None,
+                    dng_warp: None,
+                    dng_vignette: None,
+                    profile_tone_curve: None,
+                },
+                pixels: vec![8192u16; 32 * 32],
+            })
+        }
+    }
+
+    let solid = |rgb: [u8; 3]| DecodedImage {
+        width: 64,
+        height: 64,
+        rgba: (0..64 * 64).flat_map(|_| [rgb[0], rgb[1], rgb[2], 255]).collect(),
+    };
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::from([
+        (2, solid([90, 90, 90])),   // the colour RAW's black-and-white preview
+        (3, solid([90, 90, 90])),   // a finished picture without colour
+        (4, solid([90, 120, 60])),  // a finished picture with colour
+    ]))));
+
+    let slot = MonochromeSlot::new();
+    let opts = ViewerOptions { monochrome_slot: Some(slot.clone()), ..Default::default() };
+    let off = make_offscreen(&gpu, 128, 128);
+    let renderer = ViewerRenderer::new_with_raw(
+        &gpu.device,
+        &gpu.queue,
+        off.format,
+        previews,
+        Some(Arc::new(TwoSensors)),
+        opts,
+    );
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![
+        ViewerItem { id: 1, path: "mono.dng".into(), kind: MediaKind::Raw, orientation: Some(1) },
+        ViewerItem { id: 2, path: "colour.rw2".into(), kind: MediaKind::Raw, orientation: Some(1) },
+        ViewerItem { id: 3, path: "grey.tif".into(), kind: MediaKind::Image, orientation: Some(1) },
+        ViewerItem { id: 4, path: "colour.jpg".into(), kind: MediaKind::Image, orientation: Some(1) },
+    ]));
+    model.set_current(Some(0));
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+
+    let _ = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(slot.get(), Some((1, true)), "a monochrome sensor is known from the RAW itself");
+    assert_eq!(slot.for_item(1, MediaKind::Raw), Some(true));
+    assert_eq!(slot.for_item(2, MediaKind::Raw), None, "and says nothing about another picture");
+
+    model.set_current(Some(1));
+    let _ = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(slot.get(), Some((2, false)), "a colour RAW stays one, whatever its preview looks like");
+
+    model.set_current(Some(2));
+    let _ = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(slot.get(), Some((3, true)), "a finished picture without colour is read from its pixels");
+
+    model.set_current(Some(3));
+    let _ = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(slot.get(), Some((4, false)), "and one with colour is not monochrome");
+
+    // A colour RAW shown through its companion JPEG is a finished picture under the
+    // RAW's id. The camera rendered that JPEG in black and white; it says nothing
+    // about the sensor, so nothing is answered about the RAW.
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 2,
+        path: "colour.jpg".into(),
+        kind: MediaKind::Image,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+    let _ = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert_eq!(slot.get(), Some((2, true)), "the companion's own pixels carry no colour");
+    assert_eq!(slot.for_item(2, MediaKind::Image), Some(true));
+    assert_eq!(slot.for_item(2, MediaKind::Raw), None, "which is no answer about the RAW's sensor");
+}

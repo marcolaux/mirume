@@ -39,6 +39,9 @@ pub struct DevelopContext<'a> {
     pub external_masks: Option<&'a ExternalMaskProvider>,
     pub mask_overlay: MaskOverlayConfig,
     pub is_raw: bool,
+    /// The source is a monochrome sensor's RAW: no default noise reduction
+    /// ([`crate::params::effective_noise_reduction`]).
+    pub monochrome_sensor: bool,
     pub as_shot_wb: Option<(f64, f64)>,
     /// The source's own base curve (a DNG profile's `ProfileToneCurve`), used
     /// in place of the default one wherever the base curve is on.
@@ -57,6 +60,7 @@ impl Default for DevelopContext<'_> {
             external_masks: None,
             mask_overlay: MaskOverlayConfig::default(),
             is_raw: false,
+            monochrome_sensor: false,
             as_shot_wb: None,
             base_curve: None,
             render_scale: 1.0,
@@ -67,6 +71,11 @@ impl Default for DevelopContext<'_> {
 impl<'a> DevelopContext<'a> {
     pub fn with_is_raw(mut self, is_raw: bool) -> Self {
         self.is_raw = is_raw;
+        self
+    }
+
+    pub fn with_monochrome_sensor(mut self, monochrome_sensor: bool) -> Self {
+        self.monochrome_sensor = monochrome_sensor;
         self
     }
 
@@ -870,10 +879,10 @@ pub fn render_cpu_with_context(
     quality: MomentsQuality,
     ctx: DevelopContext<'_>,
 ) -> (Vec<[f32; 4]>, u32, u32) {
-    let norm = crate::params::normalized_for_source(recipe, ctx.is_raw);
+    let norm = crate::params::normalized_for_source(recipe, ctx.is_raw, ctx.monochrome_sensor);
     let plan = DevelopPlan::from_recipe_with_source(recipe, ctx.is_raw, ctx.as_shot_wb);
     let has_dng = ctx.dng.is_some_and(|d| !d.is_empty());
-    let flags = StageFlags::from_recipe_with_source(recipe, has_dng, ctx.is_raw);
+    let flags = StageFlags::from_recipe_with_source(recipe, has_dng, ctx.is_raw, ctx.monochrome_sensor);
 
     if !flags.uses_extended_pipeline() && ctx.mask_overlay.active_layer_index.is_none() {
         if ctx.orientation == 1 {
@@ -1090,7 +1099,7 @@ pub fn render_cpu_tiled_with_context(
     let height = source.height();
     let flat = source.to_rgba_f32();
     let has_dng = ctx.dng.is_some_and(|d| !d.is_empty());
-    let flags = StageFlags::from_recipe_with_source(recipe, has_dng, ctx.is_raw);
+    let flags = StageFlags::from_recipe_with_source(recipe, has_dng, ctx.is_raw, ctx.monochrome_sensor);
     if flags.uses_extended_pipeline() || ctx.orientation != 1 || ctx.mask_overlay.active_layer_index.is_some() {
         let (out, ow, oh) = render_cpu_with_context(&flat, width, height, recipe, quality, ctx);
         return TileImage::from_rgba_f32(ow, oh, &out);

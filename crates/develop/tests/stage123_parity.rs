@@ -484,6 +484,76 @@ fn luminance_noise_reduction_measures_the_noise_on_gpu_and_cpu_alike() {
 }
 
 #[test]
+fn a_monochrome_sensors_raw_gets_no_default_noise_reduction_on_gpu_and_cpu() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU adapter, skipping: {e}");
+            return;
+        }
+    };
+    let (w, h) = (512u32, 384u32);
+    // Six grey brightness steps with photon noise, as a monochrome sensor delivers them.
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut uniform = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+    };
+    let mut src = Vec::with_capacity((w * h) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let level = 0.02 * 2f32.powi((x * 6 / w) as i32);
+            let g = (uniform() + uniform() + uniform() + uniform() - 2.0) * 3f32.sqrt();
+            let v = (level + (4e-4 * level).sqrt() * g).max(0.0);
+            src.push([v, v, v, 1.0]);
+        }
+    }
+    let src = quantize_f16(&src);
+    let plain = EditRecipe::default();
+    let off = EditRecipe {
+        noise_reduction: Some(NoiseReduction { luminance: Some(0.0), color: Some(0.0), ..Default::default() }),
+        ..Default::default()
+    };
+    let set = EditRecipe {
+        noise_reduction: Some(NoiseReduction { luminance: Some(60.0), ..Default::default() }),
+        ..Default::default()
+    };
+    let ctx_raw = DevelopContext { is_raw: true, ..Default::default() };
+    let ctx_mono = DevelopContext { is_raw: true, monochrome_sensor: true, ..Default::default() };
+
+    // CPU: an untouched recipe on a monochrome sensor's RAW is the picture with noise
+    // reduction switched off, not the one a colour RAW's defaults give.
+    let (cpu_mono, _, _) = render_cpu_with_context(&src, w, h, &plain, MomentsQuality::Full, ctx_mono);
+    let (cpu_off, _, _) = render_cpu_with_context(&src, w, h, &off, MomentsQuality::Full, ctx_raw);
+    let (cpu_raw, _, _) = render_cpu_with_context(&src, w, h, &plain, MomentsQuality::Full, ctx_raw);
+    assert_eq!(max_srgb_diff_lsb(&cpu_mono, &cpu_off).0, 0.0, "monochrome default must equal noise reduction off");
+    assert!(max_srgb_diff_lsb(&cpu_mono, &cpu_raw).0 > 1.0, "a colour RAW's defaults must still denoise");
+    // What the recipe sets still runs.
+    let (cpu_mono_set, _, _) = render_cpu_with_context(&src, w, h, &set, MomentsQuality::Full, ctx_mono);
+    assert!(max_srgb_diff_lsb(&cpu_mono_set, &cpu_mono).0 > 1.0, "an explicit amount must denoise");
+
+    // GPU: the same, and switching the flag drops what was cached under the other setting.
+    let mut eng = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+    eng.set_is_raw(true);
+    eng.set_monochrome_sensor(true);
+    eng.load_rgba_f32(w, h, &src, 1);
+    let gpu_mono = eng.export_tiled(&plain).expect("gpu mono").0.to_rgba_f32();
+    let (lsb, _) = max_srgb_diff_lsb(&cpu_mono, &gpu_mono);
+    assert!(lsb <= 1.0, "monochrome default GPU/CPU diff {lsb} > 1 LSB");
+    let gpu_mono_set = eng.export_tiled(&set).expect("gpu mono set").0.to_rgba_f32();
+    let (lsb, _) = max_srgb_diff_lsb(&cpu_mono_set, &gpu_mono_set);
+    assert!(lsb <= 1.0, "monochrome explicit amount GPU/CPU diff {lsb} > 1 LSB");
+    eng.set_monochrome_sensor(false);
+    let gpu_raw = eng.export_tiled(&plain).expect("gpu raw").0.to_rgba_f32();
+    let (lsb, _) = max_srgb_diff_lsb(&cpu_raw, &gpu_raw);
+    assert!(lsb <= 1.0, "colour RAW default GPU/CPU diff {lsb} > 1 LSB");
+    assert!(max_srgb_diff_lsb(&gpu_mono, &gpu_raw).0 > 1.0, "the flag must change the GPU render");
+    eng.set_monochrome_sensor(true);
+    let gpu_mono_again = eng.export_tiled(&plain).expect("gpu mono again").0.to_rgba_f32();
+    assert_eq!(max_srgb_diff_lsb(&gpu_mono, &gpu_mono_again).0, 0.0, "and switching back must give the first render");
+}
+
+#[test]
 fn colour_noise_reduction_measures_the_noise_on_gpu_and_cpu_alike() {
     let gpu = match GpuContext::new_headless() {
         Ok(g) => g,

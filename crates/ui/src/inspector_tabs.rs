@@ -5327,8 +5327,12 @@ fn show_tab_detail(
     if widgets::collapsible_section_reset(ui, p, "adv-det-nr", "Noise Reduction", false, nr_mod, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         // Unset on a RAW is the engine's default, not zero: show what runs.
-        let lum_default =
-            if st.extra.is_raw_selected { mirume_develop::params::RAW_DEFAULT_LUMA_NR as f32 } else { 0.0 };
+        // A monochrome sensor's RAW has no default: nothing runs until it is set.
+        let lum_default = if st.extra.is_raw_selected && !st.extra.is_monochrome_sensor {
+            mirume_develop::params::RAW_DEFAULT_LUMA_NR as f32
+        } else {
+            0.0
+        };
         let mut lum = recipe.noise_reduction.and_then(|n| n.luminance).map_or(lum_default, |v| v as f32);
         let r = widgets::precision_slider(ui, p, "adv-nr-lum", "Luminance NR", &mut lum, 0.0..=100.0, lum_default, 0, "");
         if r.changed { recipe.noise_reduction.get_or_insert_with(NoiseReduction::default).luminance = Some(f64::from(lum)); }
