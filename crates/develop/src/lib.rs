@@ -14,6 +14,7 @@
 //!   baking are shared by `gpu::DevelopEngine` and `cpu::render_cpu`, verified
 //!   within `1/255`.
 
+pub mod base_curve;
 pub mod brush;
 pub mod compositor;
 pub mod cpu;

@@ -899,7 +899,7 @@ pub fn render_cpu_with_context(
     if flags.has_dehaze
         && let Some(dh) = norm.dehaze.as_ref()
     {
-        cur = apply_dehaze_cpu(&cur, cur_w, cur_h, dh);
+        cur = apply_dehaze_cpu(&cur, cur_w, cur_h, dh, crate::params::dehaze_scene_gain(recipe, ctx.is_raw));
     }
 
     // 3. Core Guided/Local-Laplacian Tone/HDR/Clarity/Layers pass.
@@ -925,7 +925,7 @@ pub fn render_cpu_with_context(
         if stage3.uniforms.dims[2] > 0.5 {
             let mode = stage3.uniforms.dims[2];
             for px in &mut cur {
-                let rgb = apply_base_curve([px[0], px[1], px[2]], mode);
+                let rgb = apply_base_curve([px[0], px[1], px[2]], mode, &stage3.base_lut);
                 px[0] = rgb[0];
                 px[1] = rgb[1];
                 px[2] = rgb[2];

@@ -285,7 +285,9 @@ fn box_blur_cpu(src: &[[f32; 4]], w: u32, h: u32, radius: i32) -> Vec<[f32; 4]> 
     out
 }
 
-fn erode_x_cpu(src: &[[f32; 4]], w: u32, h: u32, radius: i32) -> Vec<[f32; 4]> {
+/// The smallest (`grow = false`) or largest (`grow = true`) first channel within `radius`, across then down.
+fn erode_x_cpu(src: &[[f32; 4]], w: u32, h: u32, radius: i32, grow: bool) -> Vec<[f32; 4]> {
+    let pick = |a: f32, b: f32| if grow { a.max(b) } else { a.min(b) };
     let r = radius.clamp(1, 32);
     let wi = w as i32;
     let hi = h as i32;
@@ -297,7 +299,7 @@ fn erode_x_cpu(src: &[[f32; 4]], w: u32, h: u32, radius: i32) -> Vec<[f32; 4]> {
             let mut m = center[0];
             for k in -r..=r {
                 let sx = (x + k).clamp(0, wi - 1) as usize;
-                m = m.min(src[row + sx][0]);
+                m = pick(m, src[row + sx][0]);
             }
             tmp[row + x as usize] = [m, center[1], center[2], center[3]];
         }
@@ -309,7 +311,7 @@ fn erode_x_cpu(src: &[[f32; 4]], w: u32, h: u32, radius: i32) -> Vec<[f32; 4]> {
             let mut m = center[0];
             for k in -r..=r {
                 let sy = (y + k).clamp(0, hi - 1) as usize;
-                m = m.min(tmp[sy * w as usize + x as usize][0]);
+                m = pick(m, tmp[sy * w as usize + x as usize][0]);
             }
             out[y as usize * w as usize + x as usize] = [m, center[1], center[2], center[3]];
         }
@@ -417,13 +419,18 @@ pub fn resolve_airlight_from_bins(bins: &[u32; 1024], total_pixels: u32) -> [f32
 
 // ---- Dehaze (CPU) ---------------------------------------------------------------
 
-pub fn apply_dehaze_cpu(src: &[[f32; 4]], width: u32, height: u32, dehaze: &Dehaze) -> Vec<[f32; 4]> {
+/// `gain` is `params::dehaze_scene_gain`: the picture is taken that much
+/// brighter throughout and handed back at its own level.
+pub fn apply_dehaze_cpu(src: &[[f32; 4]], width: u32, height: u32, dehaze: &Dehaze, gain: f32) -> Vec<[f32; 4]> {
     if dehaze.is_identity() || width == 0 || height == 0 {
         return src.to_vec();
     }
     let amount = (dehaze.amount / 100.0).clamp(-1.0, 1.0) as f32;
     let (pw, ph) = proxy_dims(width, height, 512);
-    let proxy = downsample_rgba_cpu(src, width, height, pw, ph);
+    let mut proxy = downsample_rgba_cpu(src, width, height, pw, ph);
+    for p in &mut proxy {
+        *p = [p[0] * gain, p[1] * gain, p[2] * gain, p[3]];
+    }
     let long = pw.max(ph) as f32;
 
     // 1. Dark channel + display luma on proxy.
@@ -438,7 +445,11 @@ pub fn apply_dehaze_cpu(src: &[[f32; 4]], width: u32, height: u32, dehaze: &Deha
         })
         .collect();
     let erode_r = (long * 0.007).round().max(1.0) as i32;
-    let dark_eroded = erode_x_cpu(&dark, pw, ph, erode_r);
+    // The smallest value over a patch, then the largest over the same patch
+    // of that: what is dark for less than a patch's width (a bright speck in
+    // foliage) is gone, and a dark object keeps its own outline instead of
+    // growing a band of "clear" sky around it, which showed as a bright fringe.
+    let dark_eroded = erode_x_cpu(&erode_x_cpu(&dark, pw, ph, erode_r, false), pw, ph, erode_r, true);
 
     // 2. Top-0.1% atmospheric airlight via exact same 256-bin fixed-point accumulator as GPU.
     let mut bins = [0u32; 1024];
@@ -487,7 +498,7 @@ pub fn apply_dehaze_cpu(src: &[[f32; 4]], width: u32, height: u32, dehaze: &Deha
     for y in 0..height {
         for x in 0..width {
             let px = src[y as usize * width as usize + x as usize];
-            let rgb = [px[0].max(0.0), px[1].max(0.0), px[2].max(0.0)];
+            let rgb = [px[0].max(0.0) * gain, px[1].max(0.0) * gain, px[2].max(0.0) * gain];
             let i_disp = encode_display3(rgb);
             let j = if amount >= 0.0 {
                 let ab = sample_bilin_rgba(&guided_ab, pw, ph, [x as f32 + 0.5, y as f32 + 0.5], [width as f32, height as f32]);
@@ -507,7 +518,7 @@ pub fn apply_dehaze_cpu(src: &[[f32; 4]], width: u32, height: u32, dehaze: &Deha
                 ]
             };
             let o = decode_display3([j[0].max(0.0), j[1].max(0.0), j[2].max(0.0)]);
-            out.push([o[0], o[1], o[2], px[3]]);
+            out.push([o[0] / gain, o[1] / gain, o[2] / gain, px[3]]);
         }
     }
     out
@@ -838,6 +849,165 @@ fn shrink_band_cpu(d: f32, thr: f32, detail_keep: f32) -> f32 {
     soft + (d - soft) * mix_t
 }
 
+/// Offset of the square-root domain the luminance denoiser works in,
+/// `s = sqrt(y + NR_FLOOR)`: photon noise has about the same strength at
+/// every brightness there, and the offset keeps the deepest shadows, where
+/// the sensor's own noise takes over, from being stretched without limit.
+pub const NR_FLOOR: f32 = 0.375 / 255.0;
+/// Side of the square cells the noise is measured in, in pixels.
+pub const NOISE_CELL: u32 = 32;
+/// A band's threshold at Luminance 100, in standard deviations of its noise.
+pub const NR_SIGMAS_AT_100: f32 = 3.0;
+/// Cells brighter than this are left out of the measurement: near sensor
+/// white the noise is clipped away and would read as none.
+const NOISE_MAX_LUMA: f32 = 0.7;
+/// A brightness step needs this many cells before it counts.
+const NOISE_MIN_CELLS: usize = 16;
+/// The quietest cells of a brightness step are taken for flat ones. Their
+/// median variance reads low by these factors, per band (measured on white
+/// noise by `noise_model_tests`; a coarser band has fewer independent
+/// samples in a cell, so its quiet cells read lower).
+const NOISE_QUIET_SHARE: f32 = 0.3;
+const NOISE_QUIET_BIAS: [f32; 3] = [0.95, 0.90, 0.80];
+
+/// How strong a picture's noise is in each of the luminance denoiser's three
+/// bands, by brightness. In the square-root domain the variance of band `k`
+/// at luminance `y` is `(bands[k][0] · y + bands[k][1]) / (y + NR_FLOOR)`:
+/// the first term is photon noise (constant there), the second what the
+/// sensor adds in the dark.
+///
+/// Measured from the picture itself ([`noise_stats_cpu`], [`fit_noise_model`])
+/// at the place in the pipeline where the denoiser runs, so demosaic, white
+/// balance, the colour matrix and a preview's reduced size are all in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoiseModel {
+    pub bands: [[f32; 2]; 3],
+}
+
+impl NoiseModel {
+    /// What the denoiser took the noise to be before it measured: one fixed
+    /// strength, that of a high ISO, at every brightness. Kept for pictures
+    /// too small or too uniform to measure.
+    pub const ASSUMED: NoiseModel = {
+        // The thresholds were 1.8 · (1, 0.7, 0.45) at 100 where `s` is scaled by 2·sqrt(255).
+        const S: f32 = 1.8 / (NR_SIGMAS_AT_100 * 31.937_439);
+        const V: [f32; 3] = [S * S, S * S * 0.49, S * S * 0.2025];
+        NoiseModel { bands: [[V[0], V[0] * NR_FLOOR], [V[1], V[1] * NR_FLOOR], [V[2], V[2] * NR_FLOOR]] }
+    };
+
+    /// Standard deviation of `band`'s noise at luminance `y`.
+    #[inline]
+    pub fn sigma(&self, band: usize, y: f32) -> f32 {
+        let [a, b] = self.bands[band];
+        ((a * y + b) / (y + NR_FLOOR)).max(0.0).sqrt()
+    }
+}
+
+/// Per [`NOISE_CELL`] cell of the denoiser's pyramid (`c[0]` the picture in
+/// the square-root domain, `c[1..=3]` its three smoothings): the cell's mean
+/// of the smoothest level and the mean square of each band. Returns the cells
+/// row by row and their count across and down; a picture smaller than a cell
+/// has none.
+pub fn noise_stats_cpu(c: [&[[f32; 4]]; 4], width: u32, height: u32) -> (Vec<[f32; 4]>, u32, u32) {
+    let (cw, ch) = (width / NOISE_CELL, height / NOISE_CELL);
+    let n = (NOISE_CELL * NOISE_CELL) as f32;
+    let mut out = Vec::with_capacity((cw * ch) as usize);
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let mut acc = [0.0f32; 4];
+            for y in 0..NOISE_CELL {
+                let row = ((cy * NOISE_CELL + y) * width + cx * NOISE_CELL) as usize;
+                for x in 0..NOISE_CELL as usize {
+                    let i = row + x;
+                    let (v0, v1, v2, v3) = (c[0][i][0], c[1][i][0], c[2][i][0], c[3][i][0]);
+                    acc[0] += v3;
+                    acc[1] += (v0 - v1) * (v0 - v1);
+                    acc[2] += (v1 - v2) * (v1 - v2);
+                    acc[3] += (v2 - v3) * (v2 - v3);
+                }
+            }
+            out.push([acc[0] / n, acc[1] / n, acc[2] / n, acc[3] / n]);
+        }
+    }
+    (out, cw, ch)
+}
+
+/// The noise model of a picture from its cell statistics, or `None` when
+/// there is too little to go by. Texture reads as noise, so per half stop of
+/// brightness only the quietest cells count; a line through those steps, in
+/// the form photon noise plus dark noise takes, is the model.
+pub fn fit_noise_model(stats: &[[f32; 4]]) -> Option<NoiseModel> {
+    const BINS: usize = 18;
+    let mut bins: Vec<Vec<(f32, [f32; 3])>> = vec![Vec::new(); BINS];
+    for st in stats {
+        let y = st[0] * st[0] - NR_FLOOR;
+        if !(st.iter().all(|v| v.is_finite()) && (0.0..=NOISE_MAX_LUMA).contains(&y)) {
+            continue;
+        }
+        // Half stops of `y + NR_FLOOR`, from the floor (2^-9.4) up.
+        let step = (2.0 * (y + NR_FLOOR).log2()).floor() as i32 + 19;
+        bins[step.clamp(0, BINS as i32 - 1) as usize].push((y, [st[1], st[2], st[3]]));
+    }
+    let median = |v: &mut [f32]| -> f32 {
+        v.sort_by(f32::total_cmp);
+        v[v.len() / 2]
+    };
+    let mut bands = [[0.0f32; 2]; 3];
+    for (k, band) in bands.iter_mut().enumerate() {
+        // One point per brightness step: (luminance, variance · (y + floor), cells).
+        let mut pts: Vec<(f64, f64, f64)> = Vec::new();
+        for cells in bins.iter_mut().filter(|b| b.len() >= NOISE_MIN_CELLS) {
+            cells.sort_by(|a, b| a.1[k].total_cmp(&b.1[k]));
+            let quiet = &cells[..((cells.len() as f32 * NOISE_QUIET_SHARE).ceil() as usize).max(5)];
+            let mut ys: Vec<f32> = quiet.iter().map(|c| c.0).collect();
+            let mut vs: Vec<f32> = quiet.iter().map(|c| c.1[k]).collect();
+            let (y, v) = (median(&mut ys), median(&mut vs) / NOISE_QUIET_BIAS[k]);
+            pts.push((f64::from(y), f64::from(v) * f64::from(y + NR_FLOOR), cells.len() as f64));
+        }
+        if pts.is_empty() {
+            return None;
+        }
+        let floor = f64::from(NR_FLOOR);
+        let (mut a, mut b);
+        if pts.len() == 1 {
+            // One step cannot tell the two terms apart: the same strength everywhere.
+            a = pts[0].1 / (pts[0].0 + floor);
+            b = a * floor;
+        } else {
+            // Weighted by cells and relative to the size of the value; a step
+            // far above the line (a brightness that is all texture) is then
+            // weighted down and the line laid again.
+            (a, b) = (0.0, 0.0);
+            for pass in 0..3 {
+                let (mut sw, mut sx, mut st, mut sxx, mut sxt) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for &(y, t, n) in &pts {
+                    let t_w = t.max(1e-14);
+                    let fit = a * y + b;
+                    let trust = if pass == 0 || fit <= 0.0 { 1.0 } else { (fit / t_w).min(1.0).powi(2) };
+                    let w = n * trust / (t_w * t_w);
+                    sw += w;
+                    sx += w * y;
+                    st += w * t;
+                    sxx += w * y * y;
+                    sxt += w * y * t;
+                }
+                let det = sw * sxx - sx * sx;
+                a = if det > 1e-12 * sw * sxx { (sw * sxt - sx * st) / det } else { -1.0 };
+                b = (st - a * sx) / sw;
+                if a < 0.0 {
+                    a = 0.0;
+                    b = st / sw;
+                } else if b < 0.0 {
+                    b = 0.0;
+                    a = if sxx > 0.0 { sxt / sxx } else { 0.0 };
+                }
+            }
+        }
+        *band = [a.max(0.0) as f32, b.max(0.0) as f32];
+    }
+    Some(NoiseModel { bands })
+}
+
 pub fn apply_noise_reduction_cpu(
     src: &[[f32; 4]],
     width: u32,
@@ -853,19 +1023,22 @@ pub fn apply_noise_reduction_cpu(
 
     let mut cur = src.to_vec();
 
-    // 1. Anscombe 3-level à-trous wavelet luminance denoising.
+    // 1. Three-level à-trous wavelet luminance denoising in the square-root
+    //    domain, each band thresholded against the noise measured in it.
     if lum_amt > 0.0 {
         let c0: Vec<[f32; 4]> = cur
             .iter()
             .map(|p| {
                 let y = dot3([p[0], p[1], p[2]], LUMA).max(0.0);
-                [2.0 * (y * 255.0 + 0.375).sqrt(), 0.0, 0.0, 1.0]
+                [(y + NR_FLOOR).sqrt(), 0.0, 0.0, 1.0]
             })
             .collect();
         let c1 = atrous_plain_step_cpu(&c0, width, height, 1);
         let c2 = atrous_plain_step_cpu(&c1, width, height, 2);
         let c3 = atrous_plain_step_cpu(&c2, width, height, 4);
-        let sig = (lum_amt / 100.0) * 1.8;
+        let (stats, _, _) = noise_stats_cpu([&c0, &c1, &c2, &c3], width, height);
+        let model = fit_noise_model(&stats).unwrap_or(NoiseModel::ASSUMED);
+        let sig = (lum_amt / 100.0) * NR_SIGMAS_AT_100;
         for i in 0..cur.len() {
             let px = cur[i];
             let y0 = dot3([px[0], px[1], px[2]], LUMA);
@@ -875,11 +1048,12 @@ pub fn apply_noise_reduction_cpu(
             let d0 = c0[i][0] - c1[i][0];
             let d1 = c1[i][0] - c2[i][0];
             let d2 = c2[i][0] - c3[i][0];
-            let a_out = c3[i][0]
-                + shrink_band_cpu(d0, sig * 1.0, detail_keep)
-                + shrink_band_cpu(d1, sig * 0.7, detail_keep)
-                + shrink_band_cpu(d2, sig * 0.45, detail_keep);
-            let y_out = ((a_out * 0.5) * (a_out * 0.5) - 0.375).max(0.0) / 255.0;
+            let y_loc = (c3[i][0] * c3[i][0] - NR_FLOOR).max(0.0);
+            let s_out = c3[i][0]
+                + shrink_band_cpu(d0, sig * model.sigma(0, y_loc), detail_keep)
+                + shrink_band_cpu(d1, sig * model.sigma(1, y_loc), detail_keep)
+                + shrink_band_cpu(d2, sig * model.sigma(2, y_loc), detail_keep);
+            let y_out = (s_out * s_out - NR_FLOOR).max(0.0);
             let scale = (y_out / y0).clamp(0.0, 4.0);
             cur[i] = [px[0] * scale, px[1] * scale, px[2] * scale, px[3]];
         }
@@ -1135,6 +1309,39 @@ fn make_storage_tex(device: &wgpu::Device, label: &str, w: u32, h: u32, extra: w
     })
 }
 
+/// Reads a small `Rgba32Float` texture back, waiting for it.
+fn read_rgba32f(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, h: u32) -> Vec<[f32; 4]> {
+    let row_bytes = (w * 16).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("spatial readback"),
+        size: u64::from(row_bytes) * u64::from(h),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("spatial readback") });
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    queue.submit([enc.finish()]);
+    let slice = buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |r| r.expect("map spatial readback"));
+    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let mut out = Vec::with_capacity((w * h) as usize);
+    {
+        let mapped = slice.get_mapped_range().expect("mapped spatial readback");
+        for row in mapped.chunks(row_bytes as usize).take(h as usize) {
+            out.extend_from_slice(bytemuck::cast_slice::<u8, [f32; 4]>(&row[..(w * 16) as usize]));
+        }
+    }
+    buf.unmap();
+    out
+}
+
 fn make_uniform_buf(device: &wgpu::Device, queue: &wgpu::Queue, u: &SpatialUniforms) -> wgpu::Buffer {
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("spatial uniform"),
@@ -1178,6 +1385,7 @@ pub struct SpatialGpuPass {
     monochrome_structure_apply: wgpu::ComputePipeline,
     anscombe_fwd: wgpu::ComputePipeline,
     nr_luma_reconstruct: wgpu::ComputePipeline,
+    nr_noise_stats: wgpu::ComputePipeline,
     nr_chroma_apply: wgpu::ComputePipeline,
     moire_apply: wgpu::ComputePipeline,
     sharpen_apply: wgpu::ComputePipeline,
@@ -1232,6 +1440,7 @@ impl SpatialGpuPass {
             monochrome_structure_apply: p("monochrome_structure_apply"),
             anscombe_fwd: p("anscombe_fwd"),
             nr_luma_reconstruct: p("nr_luma_reconstruct"),
+            nr_noise_stats: p("nr_noise_stats"),
             nr_chroma_apply: p("nr_chroma_apply"),
             moire_apply: p("moire_apply"),
             sharpen_apply: p("sharpen_apply"),
@@ -1470,6 +1679,7 @@ impl SpatialGpuPass {
     }
 
     /// GPU dark-channel Dehaze with top-0.1% atmospheric airlight and self-guided transmission.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_dehaze(
         &self,
         device: &wgpu::Device,
@@ -1478,6 +1688,7 @@ impl SpatialGpuPass {
         w: u32,
         h: u32,
         dehaze: &Dehaze,
+        gain: f32,
     ) -> wgpu::Texture {
         let amount = (dehaze.amount / 100.0).clamp(-1.0, 1.0) as f32;
         let (pw, ph) = proxy_dims(w, h, 512);
@@ -1503,7 +1714,11 @@ impl SpatialGpuPass {
         let proxy_v = view(&proxy);
         let dark = make_storage_tex(device, "dehaze dark", pw, ph, wgpu::TextureUsages::empty());
         let dark_v = view(&dark);
-        let u_p = SpatialUniforms { dims: [pw as f32, ph as f32, pw as f32, ph as f32], ..Default::default() };
+        let u_p = SpatialUniforms {
+            dims: [pw as f32, ph as f32, pw as f32, ph as f32],
+            p0: [gain, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
         Self::dispatch(device, queue, &mut enc, &self.dark_channel, &u_p, &[(1, &proxy_v)], &dark_v, pw, ph);
 
         let erode_r = (long * 0.007).round().max(1.0) as i32;
@@ -1516,8 +1731,14 @@ impl SpatialGpuPass {
             p0: [erode_r as f32, 0.0, 0.0, 0.0],
             ..Default::default()
         };
+        // Smallest over the patch, then largest over the same patch (see `apply_dehaze_cpu`).
+        let er_mid = make_storage_tex(device, "dehaze er mid", pw, ph, wgpu::TextureUsages::empty());
+        let er_mv = view(&er_mid);
+        let u_grow = SpatialUniforms { p0: [erode_r as f32, 1.0, 0.0, 0.0], ..u_er };
         Self::dispatch(device, queue, &mut enc, &self.erode_h, &u_er, &[(1, &dark_v)], &er_tv, pw, ph);
-        Self::dispatch(device, queue, &mut enc, &self.erode_v, &u_er, &[(1, &er_tv)], &er_dv, pw, ph);
+        Self::dispatch(device, queue, &mut enc, &self.erode_v, &u_er, &[(1, &er_tv)], &er_mv, pw, ph);
+        Self::dispatch(device, queue, &mut enc, &self.erode_h, &u_grow, &[(1, &er_mv)], &er_tv, pw, ph);
+        Self::dispatch(device, queue, &mut enc, &self.erode_v, &u_grow, &[(1, &er_tv)], &er_dv, pw, ph);
 
         // Airlight bins pass
         let ubuf = make_uniform_buf(device, queue, &u_p);
@@ -1585,6 +1806,7 @@ impl SpatialGpuPass {
         let u_app = SpatialUniforms {
             dims: [w as f32, h as f32, w as f32, h as f32],
             p0: [amount, a_disp[0], a_disp[1], a_disp[2]],
+            p1: [gain, 0.0, 0.0, 0.0],
             ..Default::default()
         };
         Self::dispatch(device, queue, &mut enc2, &self.dehaze_apply, &u_app, &[(1, src_view), (2, &ab_v)], &out_v, w, h);
@@ -1827,7 +2049,6 @@ impl SpatialGpuPass {
         if lum_amt > 0.0 {
             let c0 = self.acquire_scratch(device, "nr c0", w, h, wgpu::TextureUsages::empty());
             let c0_v = view(&c0);
-            Self::dispatch(device, queue, enc, &self.anscombe_fwd, &u_dim, &[(1, src_view)], &c0_v, w, h);
 
             // Reuse ONE single scratch `tmp` across all 3 à-trous scales (saves 2 full-res Rgba32Float buffers!).
             let at_tmp = self.acquire_scratch(device, "nr at tmp", w, h, wgpu::TextureUsages::empty());
@@ -1845,18 +2066,45 @@ impl SpatialGpuPass {
                 dst
             };
 
-            let c1 = atrous(&c0_v, 1, enc);
+            // The pyramid and the noise measured in it go ahead of the rest:
+            // the thresholds are not known until the measurement is back.
+            let mut pre = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nr pyramid") });
+            Self::dispatch(device, queue, &mut pre, &self.anscombe_fwd, &u_dim, &[(1, src_view)], &c0_v, w, h);
+            let c1 = atrous(&c0_v, 1, &mut pre);
             let c1_v = view(&c1);
-            let c2 = atrous(&c1_v, 2, enc);
+            let c2 = atrous(&c1_v, 2, &mut pre);
             let c2_v = view(&c2);
-            let c3 = atrous(&c2_v, 4, enc);
+            let c3 = atrous(&c2_v, 4, &mut pre);
             let c3_v = view(&c3);
+            let (cw, ch) = (w / NOISE_CELL, h / NOISE_CELL);
+            let stats_tex = (cw > 0 && ch > 0).then(|| {
+                let tex = make_storage_tex(device, "nr noise stats", cw, ch, wgpu::TextureUsages::COPY_SRC);
+                let u = SpatialUniforms { dims: [w as f32, h as f32, cw as f32, ch as f32], ..Default::default() };
+                Self::dispatch(
+                    device,
+                    queue,
+                    &mut pre,
+                    &self.nr_noise_stats,
+                    &u,
+                    &[(1, &c0_v), (2, &c1_v), (3, &c2_v), (4, &c3_v)],
+                    &view(&tex),
+                    cw,
+                    ch,
+                );
+                tex
+            });
+            queue.submit([pre.finish()]);
+            let model = stats_tex
+                .and_then(|tex| fit_noise_model(&read_rgba32f(device, queue, &tex, cw, ch)))
+                .unwrap_or(NoiseModel::ASSUMED);
 
             let out = make_storage_tex(device, "nr luma out", w, h, wgpu::TextureUsages::COPY_SRC);
             let out_v = view(&out);
             let u_rec = SpatialUniforms {
                 dims: [w as f32, h as f32, w as f32, h as f32],
-                p0: [(lum_amt / 100.0) * 1.8, detail_keep, 0.0, 0.0],
+                p0: [(lum_amt / 100.0) * NR_SIGMAS_AT_100, detail_keep, 0.0, 0.0],
+                p1: [model.bands[0][0], model.bands[0][1], model.bands[1][0], model.bands[1][1]],
+                s0: [model.bands[2][0], model.bands[2][1], 0.0, 0.0],
                 ..Default::default()
             };
             Self::dispatch(
@@ -2138,5 +2386,162 @@ mod structure_tests {
         let (bright, w, h) = checker(0.93, 0.1);
         let peak = apply_structure_cpu(&bright, w, h, 1.0, 3.0).iter().map(|p| p[1]).fold(0.0f32, f32::max);
         assert!(peak <= 1.0 + 1e-5, "peak {peak}");
+    }
+}
+
+#[cfg(test)]
+mod noise_model_tests {
+    use super::*;
+
+    /// Deterministic standard-normal samples.
+    struct Gauss(u64);
+    impl Gauss {
+        fn uniform(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+        }
+        fn next(&mut self) -> f32 {
+            let (u, v) = (self.uniform(), self.uniform());
+            (-2.0 * u.ln()).sqrt() * (std::f32::consts::TAU * v).cos()
+        }
+    }
+
+    /// A grey picture of luminance `y(x, y)` with noise of the photon-plus-dark
+    /// kind: variance `a · y + b`, white.
+    fn noisy(w: u32, h: u32, a: f32, b: f32, seed: u64, level: impl Fn(u32, u32) -> f32) -> Vec<[f32; 4]> {
+        let mut g = Gauss(seed);
+        let mut out = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let l = level(x, y);
+                let v = (l + (a * l + b).sqrt() * g.next()).max(0.0);
+                out.push([v, v, v, 1.0]);
+            }
+        }
+        out
+    }
+
+    fn pyramid(src: &[[f32; 4]], w: u32, h: u32) -> [Vec<[f32; 4]>; 4] {
+        let c0: Vec<[f32; 4]> = src.iter().map(|p| [(p[0].max(0.0) + NR_FLOOR).sqrt(), 0.0, 0.0, 1.0]).collect();
+        let c1 = atrous_plain_step_cpu(&c0, w, h, 1);
+        let c2 = atrous_plain_step_cpu(&c1, w, h, 2);
+        let c3 = atrous_plain_step_cpu(&c2, w, h, 4);
+        [c0, c1, c2, c3]
+    }
+
+    fn band_rms(p: &[Vec<[f32; 4]>; 4], k: usize) -> f32 {
+        let n = p[0].len() as f32;
+        (p[k].iter().zip(&p[k + 1]).map(|(a, b)| (a[0] - b[0]) * (a[0] - b[0])).sum::<f32>() / n).sqrt()
+    }
+
+    fn model_of(src: &[[f32; 4]], w: u32, h: u32) -> Option<NoiseModel> {
+        let p = pyramid(src, w, h);
+        fit_noise_model(&noise_stats_cpu([&p[0], &p[1], &p[2], &p[3]], w, h).0)
+    }
+
+    #[test]
+    fn white_noise_is_measured_in_every_band() {
+        // `NOISE_QUIET_BIAS` comes from this: with it at 1 the three bands
+        // read 0.95, 0.90 and 0.80 of their true variance.
+        let (w, h) = (768u32, 768u32);
+        for (seed, level) in [(1u64, 0.2f32), (2, 0.05), (3, 0.4)] {
+            let src = noisy(w, h, 2e-4, 0.0, seed, |_, _| level);
+            let p = pyramid(&src, w, h);
+            let m = model_of(&src, w, h).expect("a flat noisy picture can be measured");
+            for k in 0..3 {
+                let (truth, got) = (band_rms(&p, k), m.sigma(k, level));
+                assert!((got / truth - 1.0).abs() < 0.05, "level {level} band {k}: true {truth} measured {got}");
+            }
+        }
+    }
+
+    #[test]
+    fn photon_noise_and_dark_noise_are_told_apart() {
+        // Twelve brightness steps from 0.002 to 0.5, photon noise plus a dark
+        // term that dominates below about 0.005.
+        let (w, h, a, b) = (1536u32, 512u32, 2e-4f32, 1e-6f32);
+        let level = |x: u32, _: u32| 0.002 * 2f32.powf((x / 128) as f32 * 8.0 / 11.0);
+        let m = model_of(&noisy(w, h, a, b, 7, level), w, h).expect("model");
+        // White noise of variance `v` in `y` is `v / (4 (y + floor))` in the
+        // square-root domain, and the finest band holds 0.8908² of it.
+        for y in [0.002f32, 0.02, 0.4] {
+            let truth = 0.8908 * ((a * y + b) / (4.0 * (y + NR_FLOOR))).sqrt();
+            let got = m.sigma(0, y);
+            assert!((got / truth - 1.0).abs() < 0.12, "y {y}: true {truth} measured {got}");
+        }
+        // The dark term is what makes the shadows noisier than photon noise alone would.
+        assert!(m.bands[0][1] > 0.0, "{m:?}");
+    }
+
+    #[test]
+    fn texture_is_not_taken_for_noise() {
+        let (w, h) = (768u32, 768u32);
+        let plain = noisy(w, h, 2e-4, 0.0, 11, |_, _| 0.2);
+        // Two cells in three carry a strong fine pattern on top.
+        let mut textured = plain.clone();
+        for y in 0..h {
+            for x in 0..w {
+                if !(x / NOISE_CELL + y / NOISE_CELL).is_multiple_of(3) {
+                    let d = if (x + y) % 2 == 0 { 0.03 } else { -0.03 };
+                    let p = &mut textured[(y * w + x) as usize];
+                    *p = [p[0] + d, p[1] + d, p[2] + d, 1.0];
+                }
+            }
+        }
+        let (clean, busy) = (model_of(&plain, w, h).expect("model"), model_of(&textured, w, h).expect("model"));
+        for k in 0..3 {
+            let (c, t) = (clean.sigma(k, 0.2), busy.sigma(k, 0.2));
+            assert!((t / c - 1.0).abs() < 0.15, "band {k}: {c} without texture, {t} with");
+        }
+    }
+
+    #[test]
+    fn a_picture_too_small_to_measure_keeps_the_old_assumption() {
+        let src = noisy(96, 72, 2e-4, 0.0, 5, |_, _| 0.2);
+        assert_eq!(model_of(&src, 96, 72), None);
+        // Which is the fixed threshold the denoiser used to have: 1.8 at 100
+        // for the finest band, where `s` was scaled by 2·sqrt(255).
+        let old = 1.8 / (2.0 * 255f32.sqrt());
+        for (k, r) in [1.0f32, 0.7, 0.45].into_iter().enumerate() {
+            for y in [0.0f32, 0.01, 0.5] {
+                let thr = NR_SIGMAS_AT_100 * NoiseModel::ASSUMED.sigma(k, y);
+                assert!((thr / (old * r) - 1.0).abs() < 1e-3, "band {k} y {y}: {thr} vs {}", old * r);
+            }
+        }
+    }
+
+    fn fine_rms(img: &[[f32; 4]], w: u32, h: u32) -> f32 {
+        let blur = gaussian_blur_cpu(img, w, h, 1.5, false);
+        let n = img.len() as f32;
+        (img.iter().zip(&blur).map(|(a, b)| (a[0] - b[0]) * (a[0] - b[0])).sum::<f32>() / n).sqrt()
+    }
+
+    #[test]
+    fn the_same_setting_cleans_a_noisy_picture_and_spares_a_clean_one() {
+        let (w, h) = (512u32, 512u32);
+        let nr = NoiseReduction { luminance: Some(50.0), ..Default::default() };
+        // A high-ISO grey: half the fine noise or more is gone.
+        let noisy_src = noisy(w, h, 2e-3, 1e-6, 21, |_, _| 0.1);
+        let cleaned = apply_noise_reduction_cpu(&noisy_src, w, h, &nr);
+        let (before, after) = (fine_rms(&noisy_src, w, h), fine_rms(&cleaned, w, h));
+        assert!(after < before * 0.6, "noise {before} -> {after}");
+        // A base-ISO picture of fine texture a hundred times stronger than its
+        // noise: the texture stays. (At the one strength the denoiser used to
+        // assume, this setting took most of it away.)
+        let mut fine = noisy(w, h, 2e-5, 0.0, 22, |_, _| 0.1);
+        let mut g = Gauss(23);
+        for (i, p) in fine.iter_mut().enumerate() {
+            // Texture in the left half only, so the right half shows what the noise is.
+            if (i as u32 % w) < w / 2 {
+                let d = 0.012 * g.next();
+                *p = [(p[0] + d).max(0.0), (p[1] + d).max(0.0), (p[2] + d).max(0.0), 1.0];
+            }
+        }
+        let kept = apply_noise_reduction_cpu(&fine, w, h, &nr);
+        let left = |img: &[[f32; 4]]| -> Vec<[f32; 4]> {
+            img.chunks(w as usize).flat_map(|row| row[..(w / 2) as usize].to_vec()).collect()
+        };
+        let (before, after) = (fine_rms(&left(&fine), w / 2, h), fine_rms(&left(&kept), w / 2, h));
+        assert!(after > before * 0.9, "texture {before} -> {after}");
     }
 }

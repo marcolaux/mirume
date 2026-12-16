@@ -43,7 +43,7 @@ it at the NAS or a library folder: the report contains the pictures.
 |---|---|
 | `scenarios.json` | The suite: one entry per trial, a tool at a setting, as a partial `EditRecipe`. Add a scenario here; nothing else needs to know. |
 | `swiftref/` | A small Swift package that depends on the repo's `MirumeDevelop` and renders a job with the frozen engine. Kept out of the root package so the frozen tree is not touched. |
-| `crates/cli/src/bin/mirume-quality.rs` | The Rust renderer (`render`), the suite normaliser (`suite`) and a diagnostic (`probe`). Decodes the way the app's export does: sandboxed LibRaw worker for unpacking, our own demosaic and develop. |
+| `crates/cli/src/bin/mirume-quality.rs` | The Rust renderer (`render`), the suite normaliser (`suite`) and two diagnostics (`probe`, `linear`). Decodes the way the app's export does: sandboxed LibRaw worker for unpacking, our own demosaic and develop. |
 | `quality.py` | Drives both, picks the crops, measures, judges, writes the report. |
 
 Both renderers take the same job file and write the same thing: each scenario
@@ -56,6 +56,15 @@ sensor region for both engines.
 about a spot (sensor ceilings, what clipped, the surrounding colour, the
 reconstruction's result); on a TIFF/PNG/JPEG it prints how the still decodes
 (size, bit depth, colour profile handling, bytes read, time).
+
+`mirume-quality linear <raw> <out.f32> [cx cy [size]]` writes a crop of the
+decoded picture before any develop (demosaiced, white-balanced, scene-linear;
+no curve, noise reduction or sharpening) as raw `f32` RGB rows. It is there to
+judge the demosaic on its own against another one: on 2026-12-16 ours measured
+level with LibRaw's AHD and AAHD and just under its DHT in edge sharpness, with
+less noise, on four of the example RAWs. Where a render is softer than the
+Swift engine's, that is the system decoder's stronger sharpening and not lost
+resolution.
 
 ## What is measured
 

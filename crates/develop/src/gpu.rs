@@ -698,6 +698,7 @@ pub struct DevelopEngine {
     stage3_u_buf: wgpu::Buffer,
     finish_u_buf: wgpu::Buffer,
     tone_lut_buf: wgpu::Buffer,
+    base_lut_buf: wgpu::Buffer,
     color_lut_buf: wgpu::Buffer,
     lut_data_buf: wgpu::Buffer,
     lut_data_cap: usize,
@@ -766,6 +767,12 @@ impl DevelopEngine {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let base_lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop base curve"),
+            size: (crate::base_curve::BASE_LUT_LEN * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let color_lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("develop color_lut 361x2"),
             size: (COLOR_LUT_LEN * 16) as u64,
@@ -827,6 +834,7 @@ impl DevelopEngine {
             stage3_u_buf,
             finish_u_buf,
             tone_lut_buf,
+            base_lut_buf,
             color_lut_buf,
             lut_data_buf,
             lut_data_cap,
@@ -1933,6 +1941,8 @@ impl DevelopEngine {
         self.queue
             .write_buffer(&self.tone_lut_buf, 0, bytemuck::cast_slice(&stage3.tone_lut.data));
         self.queue
+            .write_buffer(&self.base_lut_buf, 0, bytemuck::cast_slice(&stage3.base_lut[..]));
+        self.queue
             .write_buffer(&self.color_lut_buf, 0, bytemuck::cast_slice(&stage3.color_lut.data));
 
         // Reuse 3D LUT storage buffer and skip redundant uploads when LUT stack is unchanged.
@@ -2000,6 +2010,7 @@ impl DevelopEngine {
                     (3, self.tone_lut_buf.as_entire_binding()),
                     (4, self.color_lut_buf.as_entire_binding()),
                     (5, self.lut_data_buf.as_entire_binding()),
+                    (6, self.base_lut_buf.as_entire_binding()),
                 ],
             );
             {
@@ -2079,6 +2090,7 @@ impl DevelopEngine {
                 (3, self.tone_lut_buf.as_entire_binding()),
                 (4, self.color_lut_buf.as_entire_binding()),
                 (5, self.lut_data_buf.as_entire_binding()),
+                    (6, self.base_lut_buf.as_entire_binding()),
             ],
         );
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2403,7 +2415,7 @@ impl DevelopEngine {
         hsh.finalize().into()
     }
 
-    fn hash_stage2b_pre_core(stage2a_key: &[u8; 32], flags: StageFlags, norm: &EditRecipe) -> [u8; 32] {
+    fn hash_stage2b_pre_core(stage2a_key: &[u8; 32], flags: StageFlags, norm: &EditRecipe, dehaze_gain: f32) -> [u8; 32] {
         let mut hsh = Sha256::new();
         hsh.update(b"s2b_pre_core");
         hsh.update(stage2a_key);
@@ -2412,6 +2424,7 @@ impl DevelopEngine {
             && let Some(dh) = norm.dehaze
         {
             hsh.update(dh.amount.to_bits().to_le_bytes());
+            hsh.update(dehaze_gain.to_bits().to_le_bytes());
         }
         hsh.finalize().into()
     }
@@ -2500,6 +2513,7 @@ impl DevelopEngine {
             u.burn_high = [0.0; 4];
             hsh.update(bytemuck::bytes_of(&u));
             hsh.update(bytemuck::cast_slice(&stage3.tone_lut.data));
+            hsh.update(bytemuck::cast_slice(&stage3.base_lut[..]));
             hsh.update(bytemuck::cast_slice(&stage3.color_lut.data));
             for (d, dom, int_bits) in stage3.lut_stack.cache_key() {
                 hsh.update(d.as_bytes());
@@ -2571,6 +2585,7 @@ impl DevelopEngine {
             u.burn_high = [0.0; 4];
             hsh.update(bytemuck::bytes_of(&u));
             hsh.update(bytemuck::cast_slice(&stage3.tone_lut.data));
+            hsh.update(bytemuck::cast_slice(&stage3.base_lut[..]));
             hsh.update(bytemuck::cast_slice(&stage3.color_lut.data));
             for (d, dom, int_bits) in stage3.lut_stack.cache_key() {
                 hsh.update(d.as_bytes());
@@ -2744,7 +2759,8 @@ impl DevelopEngine {
         let has_layers = flags.has_compositor_layers || self.mask_overlay.active_layer_index.is_some();
         let s1_key = self.hash_stage1_lens(src_w, src_h, has_pre_lens_active, lens_uniforms.as_ref());
         let s2a_key = Self::hash_stage2a_nr_moire(&s1_key, flags, &norm);
-        let s2b_key = Self::hash_stage2b_pre_core(&s2a_key, flags, &norm);
+        let dehaze_gain = crate::params::dehaze_scene_gain(recipe, self.is_raw);
+        let s2b_key = Self::hash_stage2b_pre_core(&s2a_key, flags, &norm, dehaze_gain);
         let s2c_key = Self::hash_stage2c_core(&s2b_key, &plan, &core_u);
         let s3b_key = Self::hash_stage3b_pre_compositor(&s2c_key, flags, &norm, &stage3, orientation);
         let s4c_key = self.hash_stage4c_pre_finish(&s2c_key, flags, &norm, &stage3, orientation);
@@ -2935,7 +2951,8 @@ impl DevelopEngine {
                     && let Some(dh) = norm.dehaze.as_ref()
                 {
                     let sv = self.working_view(&cur)?;
-                    let next = self.pipes.spatial.run_dehaze(&self.device, &self.queue, &sv, cur_w, cur_h, dh);
+                    let next =
+                        self.pipes.spatial.run_dehaze(&self.device, &self.queue, &sv, cur_w, cur_h, dh, dehaze_gain);
                     self.release_working(cur);
                     cur = WorkingTex::Owned(next);
                 }

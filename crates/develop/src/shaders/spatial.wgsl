@@ -4,7 +4,7 @@
 // - Dark-channel Dehaze + top-0.1% airlight bins + self-guided transmission
 // - AdaptiveTone (4-blur Silver-Efex 9-knot dynamic tone curves)
 // - Monochrome spatial engine (7-step à-trous + smoothedBase + FineStructure)
-// - Anscombe wavelet Luma + OKLab Chroma NoiseReduction
+// - Wavelet Luma (measured noise model) + OKLab Chroma NoiseReduction
 // - Multi-scale OKLab Moire suppression
 // - USM Sharpening (tanh halo suppression) + OKLab PurpleFringe
 // - ClarityMethod::{Natural, Punch, Neutral} local contrast
@@ -229,7 +229,9 @@ fn erode_h(@builtin(global_invocation_id) id: vec3<u32>) {
     var m = center.x;
     for (var k = -r; k <= r; k = k + 1) {
         let sx = clamp(x + k, 0, w - 1);
-        m = min(m, textureLoad(tex0, vec2<i32>(sx, y), 0).x);
+        let v = textureLoad(tex0, vec2<i32>(sx, y), 0).x;
+        // p0.y: 0 = the smallest value in reach, 1 = the largest.
+        m = select(min(m, v), max(m, v), su.p0.y > 0.5);
     }
     textureStore(dst_tex, vec2<i32>(x, y), vec4<f32>(m, center.y, center.z, center.w));
 }
@@ -246,7 +248,9 @@ fn erode_v(@builtin(global_invocation_id) id: vec3<u32>) {
     var m = center.x;
     for (var k = -r; k <= r; k = k + 1) {
         let sy = clamp(y + k, 0, h - 1);
-        m = min(m, textureLoad(tex0, vec2<i32>(x, sy), 0).x);
+        let v = textureLoad(tex0, vec2<i32>(x, sy), 0).x;
+        // p0.y: 0 = the smallest value in reach, 1 = the largest.
+        m = select(min(m, v), max(m, v), su.p0.y > 0.5);
     }
     textureStore(dst_tex, vec2<i32>(x, y), vec4<f32>(m, center.y, center.z, center.w));
 }
@@ -354,7 +358,8 @@ fn dark_channel(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = u32(su.dims.x + 0.5);
     let h = u32(su.dims.y + 0.5);
     if (id.x >= w || id.y >= h) { return; }
-    let rgb = max(textureLoad(tex0, vec2<i32>(id.xy), 0).rgb, vec3<f32>(0.0));
+    // p0.x = scene gain (`params::dehaze_scene_gain`)
+    let rgb = max(textureLoad(tex0, vec2<i32>(id.xy), 0).rgb, vec3<f32>(0.0)) * su.p0.x;
     let e = sp_encode_disp3(rgb);
     let d = min(e.r, min(e.g, e.b));
     let y = sp_encode_disp(dot(rgb, SP_LUMA));
@@ -367,7 +372,8 @@ fn dehaze_airlight_bins(@builtin(global_invocation_id) id: vec3<u32>) {
     let h = u32(su.dims.y + 0.5);
     if (id.x >= w || id.y >= h) { return; }
     // tex0 = proxy RGBA linear, tex1 = dark_eroded (.x = dark)
-    let rgb = clamp(textureLoad(tex0, vec2<i32>(id.xy), 0).rgb, vec3<f32>(0.0), vec3<f32>(4.0));
+    // p0.x = scene gain
+    let rgb = clamp(textureLoad(tex0, vec2<i32>(id.xy), 0).rgb * su.p0.x, vec3<f32>(0.0), vec3<f32>(4.0));
     let d = clamp(textureLoad(tex1, vec2<i32>(id.xy), 0).x, 0.0, 1.0);
     let bin = min(u32(d * 255.0 + 0.5), 255u);
     let base = bin * 4u;
@@ -412,9 +418,9 @@ fn dehaze_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     let h = u32(su.dims.y + 0.5);
     if (id.x >= w || id.y >= h) { return; }
     // tex0 = full-res linear RGBA, tex1 = proxy guided (mean_a, mean_b)
-    // p0 = [amount (-1..1), a_disp_r, a_disp_g, a_disp_b]
+    // p0 = [amount (-1..1), a_disp_r, a_disp_g, a_disp_b]; p1.x = scene gain
     let px = textureLoad(tex0, vec2<i32>(id.xy), 0);
-    let rgb = max(px.rgb, vec3<f32>(0.0));
+    let rgb = max(px.rgb, vec3<f32>(0.0)) * su.p1.x;
     let i_disp = sp_encode_disp3(rgb);
     let a_disp = su.p0.yzw;
     var j: vec3<f32>;
@@ -427,7 +433,7 @@ fn dehaze_apply(@builtin(global_invocation_id) id: vec3<u32>) {
         let t = 1.0 + 0.6 * su.p0.x;
         j = i_disp * t + a_disp * (1.0 - t);
     }
-    let out_rgb = sp_decode_disp3(max(j, vec3<f32>(0.0)));
+    let out_rgb = sp_decode_disp3(max(j, vec3<f32>(0.0))) / su.p1.x;
     textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(out_rgb, px.a));
 }
 
@@ -571,7 +577,12 @@ fn monochrome_structure_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(px.rgb * (nl / l), px.a));
 }
 
-// ---- Anscombe Wavelet Luma + OKLab Chroma Noise Reduction ------------------------
+// ---- Wavelet Luma + OKLab Chroma Noise Reduction ---------------------------------
+// The luminance half works in `s = sqrt(y + NR_FLOOR)` and thresholds each band
+// against the noise measured in it (`spatial.rs`, `NoiseModel`).
+
+const NR_FLOOR: f32 = 0.375 / 255.0;
+const NOISE_CELL: u32 = 32u;
 
 @compute @workgroup_size(16, 16)
 fn anscombe_fwd(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -580,8 +591,29 @@ fn anscombe_fwd(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= w || id.y >= h) { return; }
     let rgb = textureLoad(tex0, vec2<i32>(id.xy), 0).rgb;
     let y = max(dot(rgb, SP_LUMA), 0.0);
-    let a = 2.0 * sqrt(y * 255.0 + 0.375);
-    textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(a, 0.0, 0.0, 1.0));
+    textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(sqrt(y + NR_FLOOR), 0.0, 0.0, 1.0));
+}
+
+// One texel per NOISE_CELL cell: the mean of the smoothest level and the mean
+// square of each band. `noise_stats_cpu`, operation for operation.
+// tex0 = c0, tex1 = c1, tex2 = c2, tex3 = c3; dims.zw = cells across, down.
+@compute @workgroup_size(16, 16)
+fn nr_noise_stats(@builtin(global_invocation_id) id: vec3<u32>) {
+    let cw = u32(su.dims.z + 0.5);
+    let ch = u32(su.dims.w + 0.5);
+    if (id.x >= cw || id.y >= ch) { return; }
+    var acc = vec4<f32>(0.0);
+    for (var y = 0u; y < NOISE_CELL; y = y + 1u) {
+        for (var x = 0u; x < NOISE_CELL; x = x + 1u) {
+            let p = vec2<i32>(i32(id.x * NOISE_CELL + x), i32(id.y * NOISE_CELL + y));
+            let v0 = textureLoad(tex0, p, 0).x;
+            let v1 = textureLoad(tex1, p, 0).x;
+            let v2 = textureLoad(tex2, p, 0).x;
+            let v3 = textureLoad(tex3, p, 0).x;
+            acc = acc + vec4<f32>(v3, (v0 - v1) * (v0 - v1), (v1 - v2) * (v1 - v2), (v2 - v3) * (v2 - v3));
+        }
+    }
+    textureStore(dst_tex, vec2<i32>(id.xy), acc / f32(NOISE_CELL * NOISE_CELL));
 }
 
 fn shrink_band(d: f32, thr: f32, detail_keep: f32) -> f32 {
@@ -592,13 +624,18 @@ fn shrink_band(d: f32, thr: f32, detail_keep: f32) -> f32 {
     return mix(soft, d, clamp(detail_keep * 0.65 + edge_preserve * 0.5, 0.0, 1.0));
 }
 
+// Standard deviation of a band's noise at luminance `y`; `ab` = the band's two terms.
+fn nr_band_sigma(ab: vec2<f32>, y: f32) -> f32 {
+    return sqrt(max((ab.x * y + ab.y) / (y + NR_FLOOR), 0.0));
+}
+
 @compute @workgroup_size(16, 16)
 fn nr_luma_reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = u32(su.dims.x + 0.5);
     let h = u32(su.dims.y + 0.5);
     if (id.x >= w || id.y >= h) { return; }
-    // tex0 = linear RGB, tex1 = c0 (Anscombe), tex2 = c1, tex3 = c2, tex4 = c3
-    // p0 = [sigma_n, detail_keep (0..1), 0, 0]
+    // tex0 = linear RGB, tex1 = c0 (square-root domain), tex2 = c1, tex3 = c2, tex4 = c3
+    // p0 = [sigmas, detail_keep (0..1), 0, 0]; p1 = bands 0 and 1; s0.xy = band 2
     let px = textureLoad(tex0, vec2<i32>(id.xy), 0);
     let y0 = dot(px.rgb, SP_LUMA);
     if (y0 < 1e-6) {
@@ -615,11 +652,12 @@ fn nr_luma_reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     let d2 = c2 - c3;
     let sig = su.p0.x;
     let dk = su.p0.y;
-    let a_out = c3
-        + shrink_band(d0, sig * 1.0, dk)
-        + shrink_band(d1, sig * 0.7, dk)
-        + shrink_band(d2, sig * 0.45, dk);
-    let y_out = max((a_out * 0.5) * (a_out * 0.5) - 0.375, 0.0) / 255.0;
+    let y_loc = max(c3 * c3 - NR_FLOOR, 0.0);
+    let s_out = c3
+        + shrink_band(d0, sig * nr_band_sigma(su.p1.xy, y_loc), dk)
+        + shrink_band(d1, sig * nr_band_sigma(su.p1.zw, y_loc), dk)
+        + shrink_band(d2, sig * nr_band_sigma(su.s0.xy, y_loc), dk);
+    let y_out = max(s_out * s_out - NR_FLOOR, 0.0);
     let scale = clamp(y_out / y0, 0.0, 4.0);
     textureStore(dst_tex, p, vec4<f32>(px.rgb * scale, px.a));
 }

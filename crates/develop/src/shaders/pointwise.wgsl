@@ -64,6 +64,7 @@ struct PointwiseUniforms {
 @group(0) @binding(3) var<storage, read> tone_lut: array<vec4<f32>, 1024>;
 @group(0) @binding(4) var<storage, read> color_lut: array<vec4<f32>, 722>;
 @group(0) @binding(5) var<storage, read> lut_data: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> base_lut: array<f32, 1025>;
 
 const PW_LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
@@ -151,39 +152,64 @@ fn from_oklab(lab: vec3<f32>) -> vec3<f32> {
     );
 }
 
-fn filmic_curve(x: f32, ceiling: f32) -> f32 {
-    if (x <= 0.0) {
+// The base curve of `base_curve.rs`, operation for operation.
+const BASE_LUT_LAST: f32 = 1024.0;
+const BASE_KNEE: f32 = 0.75;
+const HDR_PIVOT: f32 = 0.25;
+const HDR_CEILING: f32 = 4.0;
+const HDR_SHOULDER_Q: f32 = 1.8;
+
+fn base_lut_sample(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0) * BASE_LUT_LAST;
+    let i0 = min(u32(floor(t)), 1023u);
+    let frac = t - f32(i0);
+    return base_lut[i0] + (base_lut[i0 + 1u] - base_lut[i0]) * frac;
+}
+
+fn base_curve(x: f32, mode: f32) -> f32 {
+    // `!(x > 0)` also catches NaN.
+    if (!(x > 0.0)) {
         return 0.0;
     }
-    let x0: f32 = 0.15;
-    let y0: f32 = 0.24;
-    let p: f32 = 1.35;
-    let q: f32 = 1.8;
-    let s0: f32 = p * y0 / x0;
-    if (x <= x0) {
-        return y0 * pow(x / x0, p);
+    if (mode > 1.5) {
+        if (x <= HDR_PIVOT) {
+            return base_lut_sample(x);
+        }
+        let y0 = base_lut[256];
+        let s0 = max((base_lut[257] - base_lut[255]) * 512.0, 1e-3);
+        let span = HDR_CEILING - y0;
+        let u = s0 * (x - HDR_PIVOT) / span;
+        let q = HDR_SHOULDER_Q;
+        var roll: f32;
+        if (u <= 1.0) {
+            roll = u / pow(1.0 + pow(u, q), 1.0 / q);
+        } else {
+            roll = 1.0 / pow(1.0 + pow(1.0 / u, q), 1.0 / q);
+        }
+        return y0 + span * roll;
     }
-    let span = ceiling - y0;
-    let u = s0 * (x - x0) / span;
-    var roll: f32;
-    if (u <= 1.0) {
-        roll = u / pow(1.0 + pow(u, q), 1.0 / q);
-    } else {
-        roll = 1.0 / pow(1.0 + pow(1.0 / u, q), 1.0 / q);
+    if (x <= BASE_KNEE) {
+        return base_lut_sample(x);
     }
-    return y0 + span * roll;
+    let u = (x - BASE_KNEE) / (1.0 - BASE_KNEE);
+    return base_lut_sample(BASE_KNEE + (1.0 - BASE_KNEE) * (1.0 - 1.0 / (1.0 + u)));
 }
 
 fn apply_base_curve(rgb: vec3<f32>, mode: f32) -> vec3<f32> {
     if (mode < 0.5) {
         return rgb;
     }
-    let ceiling = select(1.0, 4.0, mode > 1.5);
-    return vec3<f32>(
-        filmic_curve(rgb.r, ceiling),
-        filmic_curve(rgb.g, ceiling),
-        filmic_curve(rgb.b, ceiling),
-    );
+    let c = max(rgb, vec3<f32>(0.0));
+    let hi = max(c.r, max(c.g, c.b));
+    let lo = min(c.r, min(c.g, c.b));
+    let fh = base_curve(hi, mode);
+    let range = hi - lo;
+    if (range <= hi * 1e-6) {
+        return vec3<f32>(fh);
+    }
+    let fl = base_curve(lo, mode);
+    let k = (fh - fl) / range;
+    return vec3<f32>(fl) + (c - vec3<f32>(lo)) * k;
 }
 
 fn sample_tone_lut_1024(x: f32, ch: u32) -> f32 {
@@ -367,7 +393,7 @@ fn stage3_color(@builtin(global_invocation_id) id: vec3<u32>) {
     let px = textureLoad(src_tex, vec2<i32>(id.xy), 0);
     var c = px.rgb;
 
-    // 1. BaseCharacteristics filmic curve (Auto SDR / Auto HDR vs Linear).
+    // 1. BaseCharacteristics base curve (Auto SDR / Auto HDR vs Linear).
     c = apply_base_curve(c, pu.dims.z);
 
     // 2. 1024-sample ToneLUT (RGB channels + Luma, with optional slope-1 beyond ends).

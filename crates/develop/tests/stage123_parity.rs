@@ -431,6 +431,58 @@ fn stage2_spatial_tools_gpu_cpu_parity() {
 
 // ---- 3. 4-Slot Tetrahedral 3D LutStack, LOG Domains, Bundled spektrafilm, ExportLUT ---
 
+/// A picture big and noisy enough for the denoiser to measure its noise: the
+/// GPU measures in a pass of its own and reads the result back, the CPU in a
+/// loop, and both must come to the same thresholds.
+#[test]
+fn luminance_noise_reduction_measures_the_noise_on_gpu_and_cpu_alike() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU adapter, skipping: {e}");
+            return;
+        }
+    };
+    let (w, h) = (512u32, 384u32);
+    // Six brightness steps, photon noise (variance 4e-4 · y) on each.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut uniform = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+    };
+    let mut src = Vec::with_capacity((w * h) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let level = 0.02 * 2f32.powi((x * 6 / w) as i32);
+            // Sum of four uniforms: close enough to a bell, variance 1/3.
+            let g = (uniform() + uniform() + uniform() + uniform() - 2.0) * 3f32.sqrt();
+            let v = (level + (4e-4 * level).sqrt() * g).max(0.0);
+            src.push([v, v * 0.9, v * 0.8, 1.0]);
+        }
+    }
+    let src = quantize_f16(&src);
+    let fine = |img: &[[f32; 4]]| -> f32 {
+        // Mean absolute difference between horizontal neighbours inside one brightness step.
+        let mut sum = 0.0f32;
+        let mut n = 0u32;
+        for y in 0..h {
+            for x in 8..(w / 6 - 8) {
+                let i = (y * w + x) as usize;
+                sum += (img[i][1] - img[i + 1][1]).abs();
+                n += 1;
+            }
+        }
+        sum / n as f32
+    };
+    let r = EditRecipe {
+        noise_reduction: Some(NoiseReduction { luminance: Some(60.0), ..Default::default() }),
+        ..Default::default()
+    };
+    let (out, _, _) = assert_gpu_cpu_parity("nr_measured", &gpu, &src, w, h, 1, &r, None, None, 1.0);
+    let (before, after) = (fine(&src), fine(&out));
+    assert!(after < before * 0.6, "the measured thresholds must take the noise down: {before} -> {after}");
+}
+
 #[test]
 fn lut_stack_all_domains_bundled_spektrafilm_and_export_lut() {
     // 1. Bundled spektrafilm manifest + all 20 .cube files load cleanly.
@@ -837,6 +889,35 @@ fn raw_base_characteristics_normalized_auto_vs_linear_highlight_recovery_and_as_
     assert!(max_lsb <= 1.0, "RAW default Auto GPU/CPU diff {max_lsb} > 1 LSB");
     let auto_peak = cpu_raw_auto.iter().map(|p| p[0].max(p[1]).max(p[2])).fold(0.0f32, f32::max);
     assert!(auto_peak <= 1.02, "RAW default Auto must roll off highlights <= 1.02, got {auto_peak}");
+
+    // 1b. The HDR base curve: the same picture up to a quarter of sensor white, then its own
+    //     shoulder above display white. GPU == CPU, and the warm patch keeps its channel order.
+    let r_raw_hdr = EditRecipe {
+        base: Some(BaseCharacteristics { high_dynamic_range: true, ..Default::default() }),
+        ..Default::default()
+    }
+    .normalized();
+    let (cpu_raw_hdr, _, _) = render_cpu_with_context(&src, w, h, &r_raw_hdr, MomentsQuality::Full, ctx_raw);
+    let (gpu_raw_hdr_tiles, _) = eng.export_tiled(&r_raw_hdr).expect("gpu raw hdr");
+    let (hdr_lsb, _) = max_srgb_diff_lsb(&cpu_raw_hdr, &gpu_raw_hdr_tiles.to_rgba_f32());
+    assert!(hdr_lsb <= 1.0, "RAW Auto HDR GPU/CPU diff {hdr_lsb} > 1 LSB");
+    let warm = cpu_raw_hdr[(10 * w + 10) as usize];
+    assert!(warm[0] > 1.3 && warm[0] <= 4.0, "HDR keeps the patch above display white: {warm:?}");
+    assert!(warm[0] > warm[1] && warm[1] > warm[2], "and warm: {warm:?}");
+    let warm_sdr = cpu_raw_auto[(10 * w + 10) as usize];
+    // In SDR every channel of it is at or past sensor white: nearly white, still in order.
+    assert!(warm_sdr[0] > warm_sdr[1] && warm_sdr[1] > warm_sdr[2], "SDR keeps its order: {warm_sdr:?}");
+
+    // 1c. Dehaze on a RAW works a stop brighter than the scene values it is given
+    //     (`params::dehaze_scene_gain`) and hands them back at their own level. GPU == CPU.
+    let r_raw_dehaze = EditRecipe { dehaze: Some(Dehaze { amount: 80.0 }), ..Default::default() }.normalized();
+    assert_eq!(mirume_develop::params::dehaze_scene_gain(&r_raw_dehaze, true), 2.0);
+    assert_eq!(mirume_develop::params::dehaze_scene_gain(&r_raw_dehaze, false), 1.0);
+    let (cpu_raw_dehaze, _, _) = render_cpu_with_context(&src, w, h, &r_raw_dehaze, MomentsQuality::Full, ctx_raw);
+    let (gpu_raw_dehaze_tiles, _) = eng.export_tiled(&r_raw_dehaze).expect("gpu raw dehaze");
+    let (dh_lsb, _) = max_srgb_diff_lsb(&cpu_raw_dehaze, &gpu_raw_dehaze_tiles.to_rgba_f32());
+    assert!(dh_lsb <= 1.0, "RAW Dehaze GPU/CPU diff {dh_lsb} > 1 LSB");
+    assert!(max_srgb_diff_lsb(&cpu_raw_dehaze, &cpu_raw_auto).0 > 4.0, "Dehaze must change the picture");
 
     // 2. Switching RAW (`is_raw = true`) to `BaseToneCurve::Linear` genuinely switches to linear response!
     let r_raw_linear = EditRecipe {

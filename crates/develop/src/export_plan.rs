@@ -2924,6 +2924,12 @@ impl PreparedSource {
         Self { tiles, orientation, context: base_ctx.clone(), decoded_on_gpu: false }
     }
 
+    /// The decoded picture before any develop: scene-linear, in the sensor's
+    /// own orientation. For diagnostics (`mirume-quality linear`).
+    pub fn linear_tiles(&self) -> &TileImage {
+        &self.tiles
+    }
+
     /// Size of the decoded source before orientation, crop and geometry.
     pub fn decoded_size(&self) -> (u32, u32) {
         (self.tiles.width(), self.tiles.height())

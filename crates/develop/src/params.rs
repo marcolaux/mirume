@@ -163,6 +163,14 @@ pub struct StageFlags {
 /// that engine left (`tools/quality`, 2026-12-16).
 pub const RAW_DEFAULT_COLOR_NR: f64 = 50.0;
 
+/// Luminance noise reduction a RAW gets when its recipe does not say
+/// (`0..=100`, where 100 is [`crate::spatial::NR_SIGMAS_AT_100`] standard
+/// deviations of the noise measured in the picture). Because the amount is
+/// relative to the picture's own noise, one default serves every ISO: at base
+/// ISO it removes next to nothing, at a high one what a RAW converter is
+/// expected to. An explicit `0` turns it off.
+pub const RAW_DEFAULT_LUMA_NR: f64 = 30.0;
+
 /// Capture sharpening every RAW gets: it makes up for the softness of the
 /// sensor's filter stack and of demosaicing, which the v0.1.4 engine had from
 /// the system decoder. The Sharpening tool adds to it, as it did there. 150
@@ -218,15 +226,33 @@ pub fn clarity_fine_sigma(width: u32, height: u32) -> (f32, f32) {
     (sigma.max(0.35), (sigma / 0.7).min(1.0))
 }
 
+/// How much brighter the base curve makes a RAW's midtones (mid-grey goes
+/// from about an eighth of sensor white to about a quarter of display white).
+pub const DEHAZE_SCENE_GAIN: f32 = 2.0;
+
+/// The gain Dehaze works under. Its dark-channel prior, the airlight limits
+/// and the transmission floor are all tuned for a picture at display
+/// brightness, which the v0.1.4 engine's RAW decoder delivered. A RAW reaches
+/// Dehaze before its base curve, a stop darker: there the same formula pushed
+/// the midtones under black channel by channel, and what was cut off came
+/// out as a hue shift. So Dehaze lifts a RAW by the curve's midtone gain for
+/// its own purposes and takes the lift out again afterwards.
+pub fn dehaze_scene_gain(recipe: &EditRecipe, is_raw: bool) -> f32 {
+    let (tone_curve, ..) = effective_base_characteristics(recipe, is_raw);
+    if tone_curve == BaseToneCurve::Auto { DEHAZE_SCENE_GAIN } else { 1.0 }
+}
+
 /// The noise reduction the engine runs for `norm` (a normalised recipe): on a
-/// RAW an unset colour amount is [`RAW_DEFAULT_COLOR_NR`]; everything the
-/// recipe sets, including an explicit `0`, is taken as it is.
+/// RAW an unset colour amount is [`RAW_DEFAULT_COLOR_NR`] and an unset
+/// luminance amount [`RAW_DEFAULT_LUMA_NR`]; everything the recipe sets,
+/// including an explicit `0`, is taken as it is.
 pub fn effective_noise_reduction(norm: &EditRecipe, is_raw: bool) -> Option<NoiseReduction> {
     if !is_raw {
         return norm.noise_reduction;
     }
     let mut nr = norm.noise_reduction.unwrap_or_default();
     nr.color.get_or_insert(RAW_DEFAULT_COLOR_NR);
+    nr.luminance.get_or_insert(RAW_DEFAULT_LUMA_NR);
     Some(nr)
 }
 
@@ -969,7 +995,7 @@ mod tests {
         // A RAW gets both, and the stages are switched on for them.
         let raw = normalized_for_source(&plain, true);
         assert_eq!(raw.noise_reduction.and_then(|n| n.color), Some(RAW_DEFAULT_COLOR_NR));
-        assert_eq!(raw.noise_reduction.and_then(|n| n.luminance), None);
+        assert_eq!(raw.noise_reduction.and_then(|n| n.luminance), Some(RAW_DEFAULT_LUMA_NR));
         assert_eq!(raw.sharpening, Some(RAW_CAPTURE_SHARPENING));
         let flags = StageFlags::from_recipe_with_source(&plain, false, true);
         assert!(flags.has_noise_reduction && flags.has_sharpening);
@@ -981,6 +1007,12 @@ mod tests {
         };
         let nr = normalized_for_source(&off, true).noise_reduction.expect("kept");
         assert_eq!((nr.luminance, nr.color), (Some(30.0), Some(0.0)));
+        // An explicit zero switches luminance noise reduction off as well.
+        let luma_off = EditRecipe {
+            noise_reduction: Some(NoiseReduction { luminance: Some(0.0), color: None, detail: None }),
+            ..Default::default()
+        };
+        assert_eq!(normalized_for_source(&luma_off, true).noise_reduction.and_then(|n| n.luminance), Some(0.0));
         // Setting only luminance leaves colour at the default.
         let luma = EditRecipe {
             noise_reduction: Some(NoiseReduction { luminance: Some(30.0), color: None, detail: None }),

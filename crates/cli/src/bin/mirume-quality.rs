@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: mirume-quality suite <scenarios.json>\n       mirume-quality render <job.json>\n       mirume-quality probe <raw> [cx cy [size]]"
+        "usage: mirume-quality suite <scenarios.json>\n       mirume-quality render <job.json>\n       mirume-quality probe <raw> [cx cy [size]]\n       mirume-quality linear <source> <out.f32> [cx cy [size]]"
     );
     ExitCode::from(2)
 }
@@ -49,6 +49,7 @@ fn main() -> ExitCode {
         (Some("suite"), Some(path)) => suite(Path::new(path)),
         (Some("render"), Some(path)) => render(Path::new(path)),
         (Some("probe"), Some(path)) => probe(Path::new(path), &args[2..]),
+        (Some("linear"), Some(path)) => linear(Path::new(path), &args[2..]),
         _ => return usage(),
     };
     match result {
@@ -305,6 +306,41 @@ fn probe_still(source: &Path) -> Result<(), String> {
         "developSource": linear, "developSourceMs": linear_ms,
     });
     println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+/// Writes a crop of the decoded source before any develop (demosaiced,
+/// white-balanced, scene-linear; no curve, noise reduction or sharpening) as
+/// raw little-endian `f32` RGB rows, and prints its geometry. `cx`, `cy` are
+/// the crop's centre as fractions of the decoded size, in the sensor's own
+/// orientation. For judging the demosaic on its own against another one.
+fn linear(source: &Path, rest: &[String]) -> Result<(), String> {
+    let out = rest.first().ok_or("linear: missing output path")?;
+    let num = |i: usize, default: f64| rest.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(default);
+    let (cx, cy, size) = (num(1, 0.5), num(2, 0.5), num(3, 1024.0) as u32);
+    let gpu = GpuContext::new_headless().ok();
+    let prepared = prepare(source, gpu.as_deref())?;
+    let (w, h) = prepared.decoded_size();
+    let flat = prepared.linear_tiles().to_rgba_f32();
+    let size = size.min(w).min(h);
+    let left = ((cx * f64::from(w)) as i64 - i64::from(size / 2)).clamp(0, i64::from(w - size)) as u32;
+    let top = ((cy * f64::from(h)) as i64 - i64::from(size / 2)).clamp(0, i64::from(h - size)) as u32;
+    let mut bytes = Vec::with_capacity((size * size * 12) as usize);
+    for y in top..top + size {
+        for x in left..left + size {
+            for c in &flat[(y * w + x) as usize][..3] {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+    // The same guard as `render`: the source's folder is protected, only the output's is writable.
+    let out_path = PathBuf::from(out);
+    let out_dir = out_path.parent().filter(|d| !d.as_os_str().is_empty()).ok_or("linear: the output needs a folder")?;
+    let gate = WriteGate::new();
+    gate.protect(source.parent().ok_or("the source has no folder")?).map_err(|e| format!("protect: {e}"))?;
+    gate.allow(out_dir).map_err(|e| format!("allow {}: {e}", out_dir.display()))?;
+    gate.replace_own(&out_path, &bytes).map_err(|e| format!("write {out}: {e}"))?;
+    println!("{}", json!({"width": w, "height": h, "left": left, "top": top, "size": size}));
     Ok(())
 }
 

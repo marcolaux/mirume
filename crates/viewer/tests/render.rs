@@ -380,7 +380,7 @@ fn progressive_raw_upgrade_renders_full_res_rgba16float() {
     let r = f16_to_f32(u16::from_le_bytes([buf[base], buf[base + 1]]));
     let g = f16_to_f32(u16::from_le_bytes([buf[base + 2], buf[base + 3]]));
     let b = f16_to_f32(u16::from_le_bytes([buf[base + 4], buf[base + 5]]));
-    let expected_auto = mirume_develop::pointwise::apply_base_curve([0.5, 0.5, 0.5], 1.0)[0];
+    let expected_auto = mirume_develop::base_curve::base_curve(0.5, 1.0, &mirume_develop::base_curve::adobe_default());
     assert!(
         (r - expected_auto).abs() < 0.02
             && (g - expected_auto).abs() < 0.02

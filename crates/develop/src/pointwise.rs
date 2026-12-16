@@ -1,5 +1,5 @@
-//! Stage 3 Fused Pointwise Passes: `BaseCharacteristics` (`Auto` filmic S-curve
-//! SDR/HDR vs `Linear` + `0.4` RAW highlight desaturation), `1024×1` `ToneLUT`,
+//! Stage 3 Fused Pointwise Passes: `BaseCharacteristics` (`Auto`, the DNG default
+//! tone curve of `base_curve.rs`, SDR/HDR vs `Linear`), `1024×1` `ToneLUT`,
 //! `361×2` OKLCh `ColorLUT` (8 Basic bands + custom ranges + `SkinTone` uniformity),
 //! 4-wheel `ColorBalance`, B&W 6-filter/6-hue/Duplex + 8 Darkroom Toning presets,
 //! `TonalityProtection`, 4-slot Tetrahedral 3D `LutStack`, full `Vignette`
@@ -136,49 +136,7 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// Photographic S-curve for `BaseToneCurve::Auto` (SDR `ceiling = 1.0`, HDR `ceiling = 4.0`).
-///
-/// - Shadows & midtones (`x <= 0.15`): gentle toe power curve (`0.24 * (x / 0.15)^1.35`)
-///   mapping standard raw 18% grey (~`0.12` linear, ~3 stops below sensor clip) to ~`0.18`
-///   display linear (`0.46` sRGB) with clean shadow depth.
-/// - Highlights (`x > 0.15`): `C¹`-continuous rational shoulder `y0 + span * u / (1 + u^q)^(1/q)`
-///   (`q = 1.8`) in overflow-safe form. Shadows and midtones match identically between SDR and HDR;
-///   only highlights diverge smoothly toward `ceiling`.
-#[inline]
-fn filmic_curve(x: f32, ceiling: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    const X0: f32 = 0.15;
-    const Y0: f32 = 0.24;
-    const P: f32 = 1.35;
-    const Q: f32 = 1.8;
-    const S0: f32 = P * Y0 / X0; // 2.16
-    if x <= X0 {
-        return Y0 * (x / X0).powf(P);
-    }
-    let span = ceiling - Y0;
-    let u = S0 * (x - X0) / span;
-    let roll = if u <= 1.0 {
-        u / (1.0 + u.powf(Q)).powf(1.0 / Q)
-    } else {
-        1.0 / (1.0 + (1.0 / u).powf(Q)).powf(1.0 / Q)
-    };
-    Y0 + span * roll
-}
-
-#[inline]
-pub fn apply_base_curve(rgb: [f32; 3], mode: f32) -> [f32; 3] {
-    if mode < 0.5 {
-        return rgb;
-    }
-    let ceiling = if mode > 1.5 { 4.0 } else { 1.0 };
-    [
-        filmic_curve(rgb[0], ceiling),
-        filmic_curve(rgb[1], ceiling),
-        filmic_curve(rgb[2], ceiling),
-    ]
-}
+pub use crate::base_curve::{BaseLut, apply_base_curve};
 
 // ---- 1024×1 ToneLUT (matching ToneLUT.swift) ------------------------------------
 
@@ -583,6 +541,8 @@ fn burn_ramp(edge: BurnEdge) -> (f32, f32, f32) {
 #[derive(Clone, Debug)]
 pub struct Stage3Plan {
     pub uniforms: PointwiseUniforms,
+    /// The base curve `uniforms.dims[2]` switches on (`base_curve.rs`).
+    pub base_lut: BaseLut,
     pub tone_lut: ToneLut1024,
     pub color_lut: ColorLut361,
     pub lut_stack: LutStack,
@@ -783,7 +743,16 @@ impl Stage3Plan {
             }
         }
 
-        Self { uniforms: u, tone_lut, color_lut, lut_stack, lut_gpu_data, stage3_active, finish_active }
+        Self {
+            uniforms: u,
+            base_lut: crate::base_curve::adobe_default(),
+            tone_lut,
+            color_lut,
+            lut_stack,
+            lut_gpu_data,
+            stage3_active,
+            finish_active,
+        }
     }
 
     pub fn set_protection_extremes(&mut self, scene_high_disp: f32, scene_low_disp: f32) {
@@ -799,6 +768,7 @@ impl Stage3Plan {
         u.dims[2] = base_mode;
         Self {
             uniforms: u,
+            base_lut: crate::base_curve::adobe_default(),
             tone_lut: ToneLut1024::bake(None, None, false, false),
             color_lut: ColorLut361::bake(None, None),
             lut_stack: LutStack::default(),
@@ -856,7 +826,7 @@ pub fn compute_tonality_extremes_cpu(src: &[[f32; 4]], width: u32, height: u32, 
 /// Shared between full `eval_stage3_pixel` and `compute_tonality_extremes_cpu`.
 pub fn eval_stage3_pre_protection_pixel(rgb_in: [f32; 3], plan: &Stage3Plan) -> [f32; 3] {
     let u = &plan.uniforms;
-    let mut c = apply_base_curve(rgb_in, u.dims[2]);
+    let mut c = apply_base_curve(rgb_in, u.dims[2], &plan.base_lut);
 
     // 2. 1024-sample ToneLUT
     if u.dims[3] > 0.5 || u.flags0[0] > 0.5 {
@@ -1394,59 +1364,5 @@ impl PointwiseGpuPass {
         pass.set_pipeline(&self.finish_pipe);
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base_curve_auto_is_smooth_monotone_and_photographic() {
-        // Linear mode (0.0) is exact identity, including HDR values.
-        assert_eq!(apply_base_curve([0.5, 1.5, 3.2], 0.0), [0.5, 1.5, 3.2]);
-
-        // Non-positive values clamp cleanly to 0 without NaN.
-        assert_eq!(apply_base_curve([0.0, -0.25, -1e6], 1.0), [0.0, 0.0, 0.0]);
-
-        // Strict monotonicity and C¹ smoothness across pivot (x = 0.15) and u = 1.0 branch.
-        for &mode in &[1.0f32, 2.0f32] {
-            let ceiling = if mode > 1.5 { 4.0 } else { 1.0 };
-            let mut prev = -1.0f32;
-            for i in 0..=400 {
-                let x = i as f32 * 0.01;
-                let y = apply_base_curve([x, x, x], mode)[0];
-                assert!(y.is_finite() && y >= 0.0 && y <= ceiling, "mode={mode} x={x} y={y}");
-                assert!(y > prev, "not strictly increasing at x={x}: {prev} -> {y}");
-                prev = y;
-            }
-            // C¹ continuity at pivot x0 = 0.15 (slope = 2.16 from both sides).
-            let eps = 1e-4f32;
-            let y_lo = apply_base_curve([0.15 - eps, 0.0, 0.0], mode)[0];
-            let y_mid = apply_base_curve([0.15, 0.0, 0.0], mode)[0];
-            let y_hi = apply_base_curve([0.15 + eps, 0.0, 0.0], mode)[0];
-            let s_left = (y_mid - y_lo) / eps;
-            let s_right = (y_hi - y_mid) / eps;
-            assert!((s_left - s_right).abs() < 0.05, "slope discontinuity at pivot: {s_left} vs {s_right}");
-
-            // Overflow-safe extreme HDR asymptote.
-            let huge = apply_base_curve([1e6, 1e20, 1e30], mode);
-            for v in huge {
-                assert!(v.is_finite() && (v - ceiling).abs() < 1e-4, "huge input failed: {v}");
-            }
-        }
-
-        // Shadow toe deepens blacks, raw 18% grey (~0.12) lifts to ~0.18, white rolls off smoothly.
-        let toe = apply_base_curve([0.004, 0.0, 0.0], 1.0)[0];
-        assert!(toe < 0.0025, "shadow toe should deepen dark shadows: {toe}");
-        let mid = apply_base_curve([0.12, 0.0, 0.0], 1.0)[0];
-        assert!((mid - 0.18).abs() < 0.015, "raw 18% grey (0.12) should land near 0.18: {mid}");
-        let white = apply_base_curve([1.0, 0.0, 0.0], 1.0)[0];
-        assert!(white > 0.90 && white < 0.96, "SDR white should roll off cleanly near 1.0: {white}");
-
-        // SDR and HDR match identically in shadows/midtones (<= 0.15) and diverge in highlights.
-        assert_eq!(apply_base_curve([0.05, 0.10, 0.15], 1.0), apply_base_curve([0.05, 0.10, 0.15], 2.0));
-        let hdr_hi = apply_base_curve([3.2, 0.0, 0.0], 2.0)[0];
-        assert!(hdr_hi > 3.0 && hdr_hi <= 4.0, "HDR highlight headroom: {hdr_hi}");
     }
 }
