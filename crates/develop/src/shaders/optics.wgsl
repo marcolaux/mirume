@@ -44,17 +44,53 @@ struct OpticsUniforms {
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var dst_tex: texture_storage_2d<rgba32float, write>;
 
-fn sample_rgba_bilinear(tex: texture_2d<f32>, px: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+// Cubic convolution weights (Keys 1981, a = -0.5, the "Catmull-Rom" cubic) for
+// the four texels around a point `t` of the way from the second to the third.
+fn cubic_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>(
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    );
+}
+
+fn cubic_row(tex: texture_2d<f32>, i: vec2<i32>, dy: i32, hi: vec2<i32>, w: vec4<f32>) -> vec4<f32> {
+    let c0 = textureLoad(tex, clamp(i + vec2<i32>(-1, dy), vec2<i32>(0), hi), 0);
+    let c1 = textureLoad(tex, clamp(i + vec2<i32>(0, dy), vec2<i32>(0), hi), 0);
+    let c2 = textureLoad(tex, clamp(i + vec2<i32>(1, dy), vec2<i32>(0), hi), 0);
+    let c3 = textureLoad(tex, clamp(i + vec2<i32>(2, dy), vec2<i32>(0), hi), 0);
+    return c0 * w.x + c1 * w.y + c2 * w.z + c3 * w.w;
+}
+
+// What a warp reads at `px`: bicubic over 4×4 texels, kept within the range of
+// the four nearest so an edge gets no over- or undershoot (in scene-linear
+// light a highlight's undershoot would be a black rim). A point on a texel's
+// centre returns that texel untouched. Mirrors `sample_rgba_cubic_cpu`.
+fn sample_rgba_cubic(tex: texture_2d<f32>, px: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
     let clamped = clamp(px, vec2<f32>(0.5), size - vec2<f32>(0.5));
     let f = clamped - vec2<f32>(0.5);
     let i = vec2<i32>(floor(f));
     let t = f - floor(f);
     let hi = vec2<i32>(size) - vec2<i32>(1);
     let c00 = textureLoad(tex, clamp(i, vec2<i32>(0), hi), 0);
+    if (t.x == 0.0 && t.y == 0.0) {
+        return c00;
+    }
     let c10 = textureLoad(tex, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), hi), 0);
     let c01 = textureLoad(tex, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), hi), 0);
     let c11 = textureLoad(tex, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), hi), 0);
-    return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+    let lo = min(min(c00, c10), min(c01, c11));
+    let up = max(max(c00, c10), max(c01, c11));
+    let wx = cubic_weights(t.x);
+    let wy = cubic_weights(t.y);
+    let v = cubic_row(tex, i, -1, hi, wx) * wy.x
+        + cubic_row(tex, i, 0, hi, wx) * wy.y
+        + cubic_row(tex, i, 1, hi, wx) * wy.z
+        + cubic_row(tex, i, 2, hi, wx) * wy.w;
+    return clamp(v, lo, up);
 }
 
 fn dng_warp_coord(p: vec2<f32>, size: vec2<f32>, center_norm: vec2<f32>, rad: vec4<f32>, tan: vec2<f32>) -> vec2<f32> {
@@ -124,10 +160,16 @@ fn lens_correct(@builtin(global_invocation_id) id: vec3<u32>) {
         pb = dng_warp_coord(pb, size, ou.centers.xy, ou.warp_rad_b, ou.warp_tan_b.xy);
     }
 
-    let sr = sample_rgba_bilinear(src_tex, pr, size);
-    let sg = sample_rgba_bilinear(src_tex, pg, size);
-    let sb = sample_rgba_bilinear(src_tex, pb, size);
-    var rgb = vec3<f32>(sr.r, sg.g, sb.b);
+    // One read serves all three colours unless they are moved apart
+    // (lateral colour correction).
+    let sg = sample_rgba_cubic(src_tex, pg, size);
+    var rgb = sg.rgb;
+    if (any(pr != pg)) {
+        rgb.r = sample_rgba_cubic(src_tex, pr, size).r;
+    }
+    if (any(pb != pg)) {
+        rgb.b = sample_rgba_cubic(src_tex, pb, size).b;
+    }
 
     rgb = rgb * dng_vignette_gain(pg, size);
 
@@ -210,6 +252,6 @@ fn geometry_warp(@builtin(global_invocation_id) id: vec3<u32>) {
     let src_uv = exif_inv_uv(oriented_uv, exif);
     let src_px = src_uv * ou.geom_dims.xy;
 
-    let px = sample_rgba_bilinear(src_tex, src_px, ou.geom_dims.xy);
+    let px = sample_rgba_cubic(src_tex, src_px, ou.geom_dims.xy);
     textureStore(dst_tex, vec2<i32>(id.xy), px);
 }

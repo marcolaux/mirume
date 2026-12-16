@@ -1162,8 +1162,30 @@ impl OpticsUniforms {
     }
 }
 
+/// Cubic convolution weights (Keys 1981, `a = -0.5`, the "Catmull-Rom" cubic)
+/// for the four texels around a point `t` of the way from the second to the third.
 #[inline]
-pub(crate) fn sample_rgba_bilinear_cpu(src: &[[f32; 4]], w: u32, h: u32, px: [f32; 2]) -> [f32; 4] {
+fn cubic_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    ]
+}
+
+/// What a warp (lens correction, straighten, keystone) reads at `px`: bicubic
+/// over 4×4 texels, kept within the range of the four nearest so an edge gets
+/// no over- or undershoot (in scene-linear light a highlight's undershoot
+/// would be a black rim). A point on a texel's centre returns that texel
+/// untouched, so a plain turn or crop stays exact. Bilinear reading, which
+/// this replaces, cost a lens-corrected picture up to 14 % of its edge
+/// sharpness at 100 % and a fifth of its fine detail (`tools/quality`,
+/// 2026-12-16). Mirrors `sample_rgba_cubic` in `shaders/optics.wgsl`.
+#[inline]
+pub(crate) fn sample_rgba_cubic_cpu(src: &[[f32; 4]], w: u32, h: u32, px: [f32; 2]) -> [f32; 4] {
     let wf = w as f32;
     let hf = h as f32;
     let cx = px[0].clamp(0.5, (wf - 0.5).max(0.5));
@@ -1178,16 +1200,24 @@ pub(crate) fn sample_rgba_bilinear_cpu(src: &[[f32; 4]], w: u32, h: u32, px: [f3
     let max_y = h as i32 - 1;
     let at = |x: i32, y: i32| -> [f32; 4] { src[y.clamp(0, max_y) as usize * w as usize + x.clamp(0, max_x) as usize] };
     let c00 = at(ix, iy);
+    if tx == 0.0 && ty == 0.0 {
+        return c00;
+    }
     let c10 = at(ix + 1, iy);
     let c01 = at(ix, iy + 1);
     let c11 = at(ix + 1, iy + 1);
-    let mut out = [0.0f32; 4];
-    for c in 0..4 {
-        let top = c00[c] + (c10[c] - c00[c]) * tx;
-        let bot = c01[c] + (c11[c] - c01[c]) * tx;
-        out[c] = top + (bot - top) * ty;
-    }
-    out
+    let wx = cubic_weights(tx);
+    let wy = cubic_weights(ty);
+    let row = |dy: i32| -> [f32; 4] {
+        let (c0, c1, c2, c3) = (at(ix - 1, iy + dy), at(ix, iy + dy), at(ix + 1, iy + dy), at(ix + 2, iy + dy));
+        std::array::from_fn(|c| c0[c] * wx[0] + c1[c] * wx[1] + c2[c] * wx[2] + c3[c] * wx[3])
+    };
+    let (r0, r1, r2, r3) = (row(-1), row(0), row(1), row(2));
+    std::array::from_fn(|c| {
+        let lo = c00[c].min(c10[c]).min(c01[c].min(c11[c]));
+        let up = c00[c].max(c10[c]).max(c01[c].max(c11[c]));
+        (r0[c] * wy[0] + r1[c] * wy[1] + r2[c] * wy[2] + r3[c] * wy[3]).clamp(lo, up)
+    })
 }
 
 #[inline]
@@ -1277,10 +1307,16 @@ pub fn apply_lens_cpu(
                 pb = dng_warp_coord_f32(pb, size, cn, u.warp_rad_b, [u.warp_tan_b[0], u.warp_tan_b[1]]);
             }
 
-            let sr = sample_rgba_bilinear_cpu(src, width, height, pr);
-            let sg = sample_rgba_bilinear_cpu(src, width, height, pg);
-            let sb = sample_rgba_bilinear_cpu(src, width, height, pb);
-            let mut rgb = [sr[0], sg[1], sb[2]];
+            // One read serves all three colours unless they are moved apart
+            // (lateral colour correction).
+            let sg = sample_rgba_cubic_cpu(src, width, height, pg);
+            let mut rgb = [sg[0], sg[1], sg[2]];
+            if pr != pg {
+                rgb[0] = sample_rgba_cubic_cpu(src, width, height, pr)[0];
+            }
+            if pb != pg {
+                rgb[2] = sample_rgba_cubic_cpu(src, width, height, pb)[2];
+            }
 
             let dvg = dng_vignette_gain_f32(pg, size, &u);
             rgb = [rgb[0] * dvg, rgb[1] * dvg, rgb[2] * dvg];
@@ -1374,7 +1410,7 @@ pub fn apply_geometry_cpu(
                 _ => (qx, qy),
             };
             let src_px = [su * width as f32, sv * height as f32];
-            out[y as usize * out_w as usize + x as usize] = sample_rgba_bilinear_cpu(src, width, height, src_px);
+            out[y as usize * out_w as usize + x as usize] = sample_rgba_cubic_cpu(src, width, height, src_px);
         }
     }
     (out, out_w, out_h)

@@ -876,6 +876,73 @@ fn stage1_optics_geometry_keystone_dng_and_exif_parity() {
     assert_eq!(rot_only.len(), (rw * rh) as usize);
 }
 
+/// What a warp reads between texels (`optics::sample_rgba_cubic_cpu`, mirrored
+/// in `optics.wgsl`): bicubic, so fine detail survives a lens correction or a
+/// straighten; within the range of its nearest texels, so an edge in
+/// scene-linear light gets no dark rim; and exact where no reading between
+/// texels is needed.
+#[test]
+fn a_warp_keeps_fine_detail_never_overshoots_and_leaves_a_plain_turn_exact() {
+    let (w, h) = (240u32, 160u32);
+    let straighten = |angle: f64| Geometry { angle, ..Default::default() };
+
+    // 1. A sinusoid four pixels long, turned by a fraction of a degree so every
+    //    reading falls between texels. Bilinear reading keeps 82 % of it,
+    //    bicubic 94 %.
+    let wave: Vec<[f32; 4]> = (0..w * h)
+        .map(|i| {
+            let v = 0.5 + 0.4 * ((i % w) as f32 * std::f32::consts::FRAC_PI_2).sin();
+            [v, v, v, 1.0]
+        })
+        .collect();
+    let (out, ow, oh) = apply_geometry_cpu(&wave, w, h, 1, Some(&straighten(0.4)), None);
+    let rms = |px: &[[f32; 4]], pw: u32, ph: u32| {
+        let (mut sum, mut n) = (0.0f64, 0u32);
+        for y in ph / 4..ph * 3 / 4 {
+            for x in pw / 4..pw * 3 / 4 {
+                sum += f64::from(px[(y * pw + x) as usize][1] - 0.5).powi(2);
+                n += 1;
+            }
+        }
+        (sum / f64::from(n)).sqrt()
+    };
+    let kept = rms(&out, ow, oh) / rms(&wave, w, h);
+    assert!(kept > 0.90, "a four-pixel wave keeps {kept:.3} of its strength through a warp");
+
+    // 2. Hard edges between deep shadow and a highlight well above white:
+    //    nothing in the turned picture is darker or brighter than the picture was.
+    let (dark, bright) = (0.01f32, 8.0f32);
+    let checker: Vec<[f32; 4]> = (0..w * h)
+        .map(|i| {
+            let v = if ((i % w) / 5 + (i / w) / 5) % 2 == 0 { dark } else { bright };
+            [v, v, v, 1.0]
+        })
+        .collect();
+    let (turned, _, _) = apply_geometry_cpu(&checker, w, h, 1, Some(&straighten(3.0)), None);
+    let inside: Vec<f32> = turned.iter().filter(|p| p[3] > 0.0).map(|p| p[1]).collect();
+    assert!(!inside.is_empty());
+    let (lo, hi) = inside.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    assert!(lo >= dark && hi <= bright, "turned edges stay within {dark}..{bright}, got {lo}..{hi}");
+    assert!(inside.iter().any(|&v| v > dark + 0.5 && v < bright - 0.5), "the turn did read between texels");
+
+    // 3. A half turn reads every texel on its centre: the picture comes back
+    //    value for value.
+    let noise: Vec<[f32; 4]> = (0..w * h)
+        .map(|i| {
+            let v = (i.wrapping_mul(2_654_435_761) >> 8) as f32 / 16_777_216.0;
+            [v, v * 0.5, 1.0 - v, 1.0]
+        })
+        .collect();
+    let (half_turn, tw, th) = apply_geometry_cpu(&noise, w, h, 3, None, None);
+    assert_eq!((tw, th), (w, h));
+    for (i, px) in noise.iter().enumerate() {
+        let back = half_turn[half_turn.len() - 1 - i];
+        for c in 0..4 {
+            assert!((px[c] - back[c]).abs() <= 1e-5, "texel {i} channel {c}: {} became {}", px[c], back[c]);
+        }
+    }
+}
+
 #[test]
 fn auto_straighten_horizon_solver_recovers_tilt_and_rejects_flat() {
     let (w, h) = (256u32, 192u32);
