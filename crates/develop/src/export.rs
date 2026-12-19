@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mirume_fsio::write::{WriteError, WriteGate};
-use mirume_gpu::GpuContext;
+use mirume_gpu::{GpuContext, wgpu};
 use mirume_raw::{DngFixVignetteRadial, DngWarpRectilinear};
+use rayon::prelude::*;
 
 use crate::base_curve::BaseLut;
 use crate::cpu::{DevelopContext, MomentsQuality, render_cpu_tiled_with_context};
@@ -173,21 +174,21 @@ pub fn orient_rgba_f32(w: u32, h: u32, pixels: Vec<[f32; 4]>, orientation: u16) 
     let (w_us, h_us) = (w as usize, h as usize);
     let (nw, nh) = if orientation >= 5 { (h_us, w_us) } else { (w_us, h_us) };
     let mut out = vec![[0.0f32; 4]; expected];
-    for y in 0..h_us {
-        for x in 0..w_us {
-            let (dx, dy) = match orientation {
-                2 => (w_us - 1 - x, y),
-                3 => (w_us - 1 - x, h_us - 1 - y),
-                4 => (x, h_us - 1 - y),
-                5 => (y, x),
-                6 => (h_us - 1 - y, x),
-                7 => (h_us - 1 - y, w_us - 1 - x),
-                8 => (y, w_us - 1 - x),
-                _ => (x, y),
+    out.par_chunks_mut(nw).enumerate().for_each(|(dy, dst_row)| {
+        for (dx, slot) in dst_row.iter_mut().enumerate() {
+            let (sx, sy) = match orientation {
+                2 => (w_us - 1 - dx, dy),
+                3 => (w_us - 1 - dx, h_us - 1 - dy),
+                4 => (dx, h_us - 1 - dy),
+                5 => (dy, dx),
+                6 => (dy, h_us - 1 - dx),
+                7 => (w_us - 1 - dy, h_us - 1 - dx),
+                8 => (w_us - 1 - dy, dx),
+                _ => (dx, dy),
             };
-            out[dy * nw + dx] = pixels[y * w_us + x];
+            *slot = pixels[sy * w_us + sx];
         }
-    }
+    });
     (nw as u32, nh as u32, out)
 }
 
@@ -212,23 +213,72 @@ pub fn develop_upright_tiles(
     develop_upright_tiles_with_context(source, orientation, recipe, gpu, &ExportDevelopContext::default())
 }
 
-/// Like [`develop_upright_tiles`], binding [`ExportDevelopContext`] (`lut_resolver` with
-/// automatic bundled `spektrafilm` fallback, `external_masks`, `dng_warp`/`dng_vignette`,
-/// `is_raw`, and `as_shot_wb`) on both GPU and CPU fallback paths.
-pub fn develop_upright_tiles_with_context(
+fn resolve_effective_lut_resolver(dev_ctx: &ExportDevelopContext) -> Option<Arc<dyn LutResolver>> {
+    let fallback_bundled: Option<Arc<dyn LutResolver>> =
+        if dev_ctx.lut_resolver.is_none() && bundled_film_luts().is_none() {
+            FilmLutRegistry::load_bundled().ok().map(|r| Arc::new(r) as Arc<dyn LutResolver>)
+        } else {
+            None
+        };
+    dev_ctx.lut_resolver.clone().or(fallback_bundled)
+}
+
+pub(crate) fn configure_export_engine(
+    engine: &mut DevelopEngine,
+    dev_ctx: &ExportDevelopContext,
+    effective_lut_resolver: Option<Arc<dyn LutResolver>>,
+) {
+    engine.set_is_raw(dev_ctx.is_raw);
+    engine.set_monochrome_sensor(dev_ctx.monochrome_sensor);
+    engine.set_as_shot_wb(dev_ctx.as_shot_wb);
+    engine.set_base_curve(dev_ctx.base_curve.clone());
+    engine.set_dng_opcodes(dev_ctx.dng_warp.clone(), dev_ctx.dng_vignette.clone());
+    engine.set_lut_resolver(effective_lut_resolver);
+    engine.set_external_masks(dev_ctx.external_masks.clone());
+    engine.set_active_layer_index(None);
+    engine.set_mask_overlay(Default::default());
+}
+
+/// Zero-CPU-roundtrip GPU-to-GPU develop of an existing scene-linear `Rgba16Float`
+/// texture (e.g. `RawGpuPipeline::render` output) using a shared [`DevelopEngine`].
+pub(crate) fn develop_rgba16f_texture_with_engine(
+    tex: &wgpu::Texture,
+    orientation: u16,
+    recipe: &EditRecipe,
+    ctx: &GpuContext,
+    engine: &mut DevelopEngine,
+    dev_ctx: &ExportDevelopContext,
+) -> Option<TileImage> {
+    let sz = tex.size();
+    let engine_orient = orientation.clamp(1, 8);
+    let (upright_w, upright_h) = GeometryMath::exif_oriented_size(sz.width, sz.height, engine_orient);
+    let max_dim = ctx.device.limits().max_texture_dimension_2d;
+    if sz.width == 0
+        || sz.height == 0
+        || sz.width > max_dim
+        || sz.height > max_dim
+        || upright_w > max_dim
+        || upright_h > max_dim
+    {
+        return None;
+    }
+    let effective_lut_resolver = resolve_effective_lut_resolver(dev_ctx);
+    configure_export_engine(engine, dev_ctx, effective_lut_resolver);
+    engine.reload_rgba16f_texture_in_place(tex, sz.width, sz.height, engine_orient);
+    engine.export_tiled(recipe).map(|(tiles, _)| tiles)
+}
+
+/// Like [`develop_upright_tiles_with_context`], reusing a caller-provided [`DevelopEngine`]
+/// across an export batch so ~65 WGSL pipelines are compiled once per batch instead of per photo.
+pub(crate) fn develop_upright_tiles_with_engine(
     source: &TileImage,
     orientation: u16,
     recipe: &EditRecipe,
     gpu: Option<&GpuContext>,
+    shared_engine: Option<&mut DevelopEngine>,
     dev_ctx: &ExportDevelopContext,
 ) -> (TileImage, bool) {
-    let fallback_bundled: Option<Arc<dyn LutResolver>> = if dev_ctx.lut_resolver.is_none() && bundled_film_luts().is_none()
-    {
-        FilmLutRegistry::load_bundled().ok().map(|r| Arc::new(r) as Arc<dyn LutResolver>)
-    } else {
-        None
-    };
-    let effective_lut_resolver = dev_ctx.lut_resolver.clone().or(fallback_bundled);
+    let effective_lut_resolver = resolve_effective_lut_resolver(dev_ctx);
 
     let dng = if dev_ctx.dng_warp.is_none() && dev_ctx.dng_vignette.is_none() {
         None
@@ -276,14 +326,15 @@ pub fn develop_upright_tiles_with_context(
             && upright_w <= max_dim
             && upright_h <= max_dim
         {
-            let mut engine = DevelopEngine::new(ctx.device.clone(), ctx.queue.clone());
-            engine.set_is_raw(dev_ctx.is_raw);
-            engine.set_monochrome_sensor(dev_ctx.monochrome_sensor);
-            engine.set_as_shot_wb(dev_ctx.as_shot_wb);
-            engine.set_base_curve(dev_ctx.base_curve.clone());
-            engine.set_dng_opcodes(dev_ctx.dng_warp.clone(), dev_ctx.dng_vignette.clone());
-            engine.set_lut_resolver(effective_lut_resolver.clone());
-            engine.set_external_masks(dev_ctx.external_masks.clone());
+            let mut owned_engine;
+            let engine: &mut DevelopEngine = match shared_engine {
+                Some(eng) => eng,
+                None => {
+                    owned_engine = DevelopEngine::new(ctx.device.clone(), ctx.queue.clone());
+                    &mut owned_engine
+                }
+            };
+            configure_export_engine(engine, dev_ctx, effective_lut_resolver.clone());
             let flat = work_tiles.to_rgba_f32();
             engine.load_rgba_f32(work_tiles.width(), work_tiles.height(), &flat, engine_orient);
             if let Some((tiles, _)) = engine.export_tiled(recipe) {
@@ -292,6 +343,19 @@ pub fn develop_upright_tiles_with_context(
         }
     }
     (cpu_fallback(), false)
+}
+
+/// Like [`develop_upright_tiles`], binding [`ExportDevelopContext`] (`lut_resolver` with
+/// automatic bundled `spektrafilm` fallback, `external_masks`, `dng_warp`/`dng_vignette`,
+/// `is_raw`, and `as_shot_wb`) on both GPU and CPU fallback paths.
+pub fn develop_upright_tiles_with_context(
+    source: &TileImage,
+    orientation: u16,
+    recipe: &EditRecipe,
+    gpu: Option<&GpuContext>,
+    dev_ctx: &ExportDevelopContext,
+) -> (TileImage, bool) {
+    develop_upright_tiles_with_engine(source, orientation, recipe, gpu, None, dev_ctx)
 }
 
 /// Applies `recipe` to a scene-linear [`TileImage`] (GPU tiled when `gpu` is

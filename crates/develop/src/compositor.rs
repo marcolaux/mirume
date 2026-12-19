@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::masks::{
     ExternalMaskProvider, MaskBounds, MaskGpuEvaluator, compute_analytical_mask_bounds, compute_mask_bounds,
     copy_tex_2d, decode_display_rgb, decode_display_scalar, encode_display_rgb, encode_display_scalar,
-    evaluate_mask_cpu, linear_rgb_to_oklab, make_rgba32f_tex, mask_depends_on_image, oklab_to_linear_rgb,
+    evaluate_mask_cpu, linear_rgb_to_oklab, mask_depends_on_image, oklab_to_linear_rgb,
     readback_rgba32f_texture, sstep, upload_rgba32f_texture,
 };
 use crate::params::{CURVE_LUT_LEN, bake_tone_lut, wb_multipliers};
@@ -19,9 +19,9 @@ use crate::retouch::{
 
 pub(crate) const COMPOSITOR_WGSL: &str = include_str!("shaders/compositor.wgsl");
 
-pub(crate) const BLIT_RGBA32F_WGSL: &str = r#"
+pub(crate) const BLIT_RGBA16F_WGSL: &str = r#"
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
-@group(0) @binding(1) var dst_tex: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(1) var dst_tex: texture_storage_2d<rgba16float, write>;
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -33,6 +33,59 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst_tex, vec2<i32>(id.xy), px);
 }
 "#;
+
+pub(crate) const BLIT_MASK_TO_R16F_WGSL: &str = r#"
+@group(0) @binding(0) var src_mask: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vid & 1u) * 4u) - 1.0;
+    let y = f32((vid & 2u) * 2u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let v = textureLoad(src_mask, vec2<i32>(i32(pos.x), i32(pos.y)), 0).r;
+    return vec4<f32>(v, 0.0, 0.0, 1.0);
+}
+"#;
+
+pub(crate) const BLIT_ATLAS_SLICE_TO_R32F_WGSL: &str = r#"
+struct SliceUniform {
+    slice: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> u: SliceUniform;
+@group(0) @binding(1) var atlas: texture_2d_array<f32>;
+@group(0) @binding(2) var dst_mask: texture_storage_2d<r32float, write>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(dst_mask);
+    if (id.x >= size.x || id.y >= size.y) {
+        return;
+    }
+    let v = textureLoad(atlas, vec2<i32>(id.xy), i32(u.slice.x), 0).r;
+    textureStore(dst_mask, vec2<i32>(id.xy), vec4<f32>(v, 0.0, 0.0, 1.0));
+}
+"#;
+
+fn make_rgba16f_tex(device: &wgpu::Device, label: &str, w: u32, h: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
 
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
@@ -882,7 +935,7 @@ struct CompositorWorkTextures {
     h: u32,
     running: wgpu::Texture,
     next: wgpu::Texture,
-    base_f32: Option<wgpu::Texture>,
+    base_f16: Option<wgpu::Texture>,
 }
 
 impl CompositorWorkTextures {
@@ -890,9 +943,9 @@ impl CompositorWorkTextures {
         Self {
             w,
             h,
-            running: make_rgba32f_tex(device, "compositor running", w, h),
-            next: make_rgba32f_tex(device, "compositor next", w, h),
-            base_f32: None,
+            running: make_rgba16f_tex(device, "compositor running f16", w, h),
+            next: make_rgba16f_tex(device, "compositor next f16", w, h),
+            base_f16: None,
         }
     }
 }
@@ -983,7 +1036,8 @@ fn hash_rgba32f_pixels(pixels: &[[f32; 4]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// Dynamic `D2Array` `R32Float` mask atlas supporting arbitrary layer counts.
+/// Dynamic `D2Array` `R16Float` mask atlas supporting arbitrary layer counts
+/// (halves mask VRAM vs `R32Float` while preserving 11-bit mantissa precision).
 struct MaskAtlas {
     texture: wgpu::Texture,
     width: u32,
@@ -997,13 +1051,16 @@ impl MaskAtlas {
         let h = height.max(1);
         let cap = capacity.max(1);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("compositor mask atlas"),
+            label: Some("compositor mask atlas r16f"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: cap },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            format: wgpu::TextureFormat::R16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         Self { texture, width: w, height: h, capacity: cap }
@@ -1030,76 +1087,30 @@ impl MaskAtlas {
         })
     }
 
-    fn copy_slice_from(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        src: &wgpu::Texture,
-        slice_index: u32,
-        w: u32,
-        h: u32,
-    ) {
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("copy mask to atlas"),
-        });
-        enc.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: src,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: 0, y: 0, z: slice_index },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        queue.submit([enc.finish()]);
-    }
-
-    fn copy_slice_to_2d(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        slice_index: u32,
-        dst: &wgpu::Texture,
-        w: u32,
-        h: u32,
-    ) {
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("copy atlas slice to 2d"),
-        });
-        enc.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: 0, y: 0, z: slice_index },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: dst,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        queue.submit([enc.finish()]);
+    fn slice_2d_view(&self, slice_index: u32) -> wgpu::TextureView {
+        self.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("compositor mask atlas slice view"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: slice_index,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
     }
 }
 
-/// Unlimited-layer GPU compositor with dynamic `MaskAtlas` (`D2Array`), per-slot mask cache,
-/// dynamic storage buffer for layer adjustments, `below_active_cache` for O(1) active-layer
-/// slider drags, persistent working textures, spatial blur cache, analytical `MaskBounds`
-/// scissor dispatch, and on-GPU Red Mask Overlay (`M`).
+/// Unlimited-layer GPU compositor with dynamic `R16Float` `MaskAtlas` (`D2Array`),
+/// `Rgba16Float` working buffers, per-slot mask cache, dynamic storage buffer for layer
+/// adjustments, `below_active_cache` for O(1) active-layer slider drags, persistent working
+/// textures, spatial blur cache, analytical `MaskBounds` scissor dispatch (zero full-image
+/// copies per layer), and on-GPU Red Mask Overlay (`M`).
 pub struct LayerCompositor {
     composite_pipe: wgpu::ComputePipeline,
     overlay_pipe: wgpu::ComputePipeline,
-    blit_to_f32_pipe: wgpu::ComputePipeline,
+    blit_to_f16_pipe: wgpu::ComputePipeline,
+    mask_to_r16f_pipe: wgpu::RenderPipeline,
+    atlas_to_r32f_pipe: wgpu::ComputePipeline,
     dispatch_buf: wgpu::Buffer,
+    slice_u_buf: wgpu::Buffer,
     layer_storage_buf: wgpu::Buffer,
     layer_storage_cap: usize,
     mask_eval: MaskGpuEvaluator,
@@ -1135,13 +1146,54 @@ impl LayerCompositor {
             cache: None,
         });
         let blit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("compositor blit rgba32f"),
-            source: wgpu::ShaderSource::Wgsl(BLIT_RGBA32F_WGSL.into()),
+            label: Some("compositor blit rgba16f"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_RGBA16F_WGSL.into()),
         });
-        let blit_to_f32_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("blit_rgba32f"),
+        let blit_to_f16_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("blit_rgba16f"),
             layout: None,
             module: &blit_mod,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let mask_r16f_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compositor mask r16f"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_MASK_TO_R16F_WGSL.into()),
+        });
+        let mask_to_r16f_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("compositor mask to r16f"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &mask_r16f_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mask_r16f_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let atlas_r32f_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compositor atlas slice to r32f"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_ATLAS_SLICE_TO_R32F_WGSL.into()),
+        });
+        let atlas_to_r32f_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("atlas_slice_to_r32f"),
+            layout: None,
+            module: &atlas_r32f_mod,
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
@@ -1149,6 +1201,12 @@ impl LayerCompositor {
         let dispatch_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("compositor dispatch uniforms"),
             size: std::mem::size_of::<LayerDispatchUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let slice_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compositor atlas slice uniform"),
+            size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1162,8 +1220,11 @@ impl LayerCompositor {
         Self {
             composite_pipe,
             overlay_pipe,
-            blit_to_f32_pipe,
+            blit_to_f16_pipe,
+            mask_to_r16f_pipe,
+            atlas_to_r32f_pipe,
             dispatch_buf,
+            slice_u_buf,
             layer_storage_buf,
             layer_storage_cap,
             mask_eval: MaskGpuEvaluator::new(device),
@@ -1192,7 +1253,88 @@ impl LayerCompositor {
         }
     }
 
-    fn copy_or_convert_to_f32(
+    fn copy_mask_to_atlas(
+        pipe: &wgpu::RenderPipeline,
+        atlas: &MaskAtlas,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &wgpu::Texture,
+        slice_index: u32,
+    ) {
+        let src_v = src.create_view(&wgpu::TextureViewDescriptor::default());
+        let dst_v = atlas.slice_2d_view(slice_index);
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask to r16f atlas bg"),
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&src_v),
+            }],
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mask to r16f atlas"),
+        });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mask to r16f atlas"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_v,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([enc.finish()]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_atlas_slice_to_r32f(
+        pipe: &wgpu::ComputePipeline,
+        slice_u_buf: &wgpu::Buffer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        atlas_view: &wgpu::TextureView,
+        slice_index: u32,
+        dst: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) {
+        let slice_data: [u32; 4] = [slice_index, 0, 0, 0];
+        queue.write_buffer(slice_u_buf, 0, bytemuck::bytes_of(&slice_data));
+        let dst_v = dst.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("atlas slice to r32f bg"),
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: slice_u_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(atlas_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dst_v) },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("atlas slice to r32f"),
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("atlas slice to r32f"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        }
+        queue.submit([enc.finish()]);
+    }
+
+    fn copy_or_convert_to_f16(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1201,7 +1343,7 @@ impl LayerCompositor {
         w: u32,
         h: u32,
     ) {
-        if src.format() == wgpu::TextureFormat::Rgba32Float && src.mip_level_count() == 1 {
+        if src.format() == wgpu::TextureFormat::Rgba16Float && src.mip_level_count() == 1 {
             copy_tex_2d(device, queue, src, dst, w, h);
             return;
         }
@@ -1212,22 +1354,22 @@ impl LayerCompositor {
         });
         let dst_v = dst.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("compositor blit f32 bg"),
-            layout: &self.blit_to_f32_pipe.get_bind_group_layout(0),
+            label: Some("compositor blit f16 bg"),
+            layout: &self.blit_to_f16_pipe.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_v) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dst_v) },
             ],
         });
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("compositor blit f32"),
+            label: Some("compositor blit f16"),
         });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("compositor blit f32"),
+                label: Some("compositor blit f16"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.blit_to_f32_pipe);
+            pass.set_pipeline(&self.blit_to_f16_pipe);
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         }
@@ -1235,8 +1377,9 @@ impl LayerCompositor {
     }
 
     /// Zero-readback GPU-to-GPU compositor taking `base_tex` (`Rgba16Float` or `Rgba32Float`)
-    /// directly on the GPU, reusing persistent working/mask textures, and returning a borrow
-    /// of the internal `Rgba32Float` output texture alongside [`CompositorStats`].
+    /// directly on the GPU, reusing persistent `Rgba16Float` working and `R16Float` mask
+    /// textures, and returning a borrow of the internal `Rgba16Float` output texture
+    /// alongside [`CompositorStats`].
     #[allow(clippy::too_many_arguments)]
     pub fn composite_layers_from_gpu_texture(
         &mut self,
@@ -1289,7 +1432,7 @@ impl LayerCompositor {
         let mut work = self.take_or_alloc_work(device, w, h);
 
         if count == 0 && fallback_overlay_layer.is_none() {
-            self.copy_or_convert_to_f32(device, queue, base_tex, &work.running, w, h);
+            self.copy_or_convert_to_f16(device, queue, base_tex, &work.running, w, h);
             self.work_tex = Some(work);
             return (&self.work_tex.as_ref().expect("work stored").running, stats);
         }
@@ -1335,7 +1478,7 @@ impl LayerCompositor {
             below_digest: hash_layers_slice(&effective[..k]),
         });
 
-        let mut base_f32_ready = false;
+        let mut base_f16_ready = false;
         let start_idx = if let (Some(want), Some(have), Some((cw, ch, cached_tex))) =
             (&desired_cache_key, &self.below_cache_key, &self.below_cache_tex)
             && want == have
@@ -1346,7 +1489,7 @@ impl LayerCompositor {
             stats.below_active_cache_hit = true;
             want.active_index
         } else {
-            self.copy_or_convert_to_f32(device, queue, base_tex, &work.running, w, h);
+            self.copy_or_convert_to_f16(device, queue, base_tex, &work.running, w, h);
             0
         };
 
@@ -1381,14 +1524,14 @@ impl LayerCompositor {
                 let orig_for_mask = if original_tex.is_some() {
                     original_tex
                 } else if mask_has_selective_gradient(ov_mask) {
-                    if !base_f32_ready {
-                        let bf32 = work
-                            .base_f32
-                            .get_or_insert_with(|| make_rgba32f_tex(device, "compositor base f32", w, h));
-                        self.copy_or_convert_to_f32(device, queue, base_tex, bf32, w, h);
-                        base_f32_ready = true;
+                    if !base_f16_ready {
+                        let bf16 = work
+                            .base_f16
+                            .get_or_insert_with(|| make_rgba16f_tex(device, "compositor base f16", w, h));
+                        self.copy_or_convert_to_f16(device, queue, base_tex, bf16, w, h);
+                        base_f16_ready = true;
                     }
-                    work.base_f32.as_ref()
+                    work.base_f16.as_ref()
                 } else {
                     None
                 };
@@ -1405,7 +1548,7 @@ impl LayerCompositor {
                     external,
                     false,
                 );
-                self.atlas.copy_slice_from(device, queue, m_tex, ov_idx as u32, w, h);
+                Self::copy_mask_to_atlas(&self.mask_to_r16f_pipe, &self.atlas, device, queue, m_tex, ov_idx as u32);
                 let b = compute_analytical_mask_bounds(ov_mask, w, h, external, false);
                 self.mask_cache_slots[ov_idx] = Some(MaskCacheSlot { key: want_key, bounds: b });
                 stats.mask_evaluations += 1;
@@ -1420,7 +1563,7 @@ impl LayerCompositor {
             {
                 let need_alloc = self.below_cache_tex.as_ref().is_none_or(|(cw, ch, _)| *cw != w || *ch != h);
                 if need_alloc {
-                    let cache_tex = make_rgba32f_tex(device, "compositor below cache", w, h);
+                    let cache_tex = make_rgba16f_tex(device, "compositor below cache f16", w, h);
                     self.below_cache_tex = Some((w, h, cache_tex));
                 }
                 let cache_tex = &self.below_cache_tex.as_ref().expect("below cache allocated").2;
@@ -1451,14 +1594,14 @@ impl LayerCompositor {
                 let orig_for_mask = if original_tex.is_some() {
                     original_tex
                 } else if mask_has_selective_gradient(&layer.mask) {
-                    if !base_f32_ready {
-                        let bf32 = work
-                            .base_f32
-                            .get_or_insert_with(|| make_rgba32f_tex(device, "compositor base f32", w, h));
-                        self.copy_or_convert_to_f32(device, queue, base_tex, bf32, w, h);
-                        base_f32_ready = true;
+                    if !base_f16_ready {
+                        let bf16 = work
+                            .base_f16
+                            .get_or_insert_with(|| make_rgba16f_tex(device, "compositor base f16", w, h));
+                        self.copy_or_convert_to_f16(device, queue, base_tex, bf16, w, h);
+                        base_f16_ready = true;
                     }
-                    work.base_f32.as_ref()
+                    work.base_f16.as_ref()
                 } else {
                     None
                 };
@@ -1475,7 +1618,7 @@ impl LayerCompositor {
                     external,
                     false,
                 );
-                self.atlas.copy_slice_from(device, queue, mask_tex_ref, idx as u32, w, h);
+                Self::copy_mask_to_atlas(&self.mask_to_r16f_pipe, &self.atlas, device, queue, mask_tex_ref, idx as u32);
                 let b = compute_analytical_mask_bounds(&layer.mask, w, h, external, false);
                 self.mask_cache_slots[idx] = Some(MaskCacheSlot { key: want_mask_key, bounds: b });
                 stats.mask_evaluations += 1;
@@ -1491,7 +1634,17 @@ impl LayerCompositor {
             let retouched = layer.retouch.map(|r| {
                 let mask_2d = self.mask_eval.ensure_scratch_r32f(device, w, h);
                 if mask_hit || r.mode == crate::recipe::RetouchMode::Heal {
-                    self.atlas.copy_slice_to_2d(device, queue, idx as u32, mask_2d, w, h);
+                    Self::copy_atlas_slice_to_r32f(
+                        &self.atlas_to_r32f_pipe,
+                        &self.slice_u_buf,
+                        device,
+                        queue,
+                        &atlas_view,
+                        idx as u32,
+                        mask_2d,
+                        w,
+                        h,
+                    );
                 }
                 self.retouch_gpu.apply_retouch(device, queue, &work.running, mask_2d, w, h, r)
             });
@@ -1538,8 +1691,12 @@ impl LayerCompositor {
                 (None, None)
             };
 
-            // Copy untouched exterior pixels into `next`, then dispatch ONLY inside `MaskBounds` scissor.
-            copy_tex_2d(device, queue, &work.running, &work.next, w, h);
+            // Avoid full-image copy per layer:
+            // - Full-frame scissor: dispatch directly into `next` (overwriting 100% of pixels)
+            //   and ping-pong swap `running <-> next` (0 bytes copied!).
+            // - Sub-rect scissor: dispatch ONLY inside `scissor` into `next`, then copy ONLY
+            //   the tight `scissor` sub-rect back into `running` in the same encoder!
+            let is_full_frame = scissor.x0 == 0 && scissor.y0 == 0 && scissor.x1 == w && scissor.y1 == h;
 
             let du = LayerDispatchUniforms {
                 scissor: [scissor.x0, scissor.y0, scissor.x1, scissor.y1],
@@ -1584,8 +1741,31 @@ impl LayerCompositor {
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(scissor.width().div_ceil(16), scissor.height().div_ceil(16), 1);
             }
+            if !is_full_frame {
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &work.next,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: scissor.x0, y: scissor.y0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &work.running,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: scissor.x0, y: scissor.y0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: scissor.width(),
+                        height: scissor.height(),
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
             queue.submit([enc.finish()]);
-            std::mem::swap(&mut work.running, &mut work.next);
+            if is_full_frame {
+                std::mem::swap(&mut work.running, &mut work.next);
+            }
             stats.layers_executed += 1;
         }
 
@@ -1596,7 +1776,7 @@ impl LayerCompositor {
         {
             let need_alloc = self.below_cache_tex.as_ref().is_none_or(|(cw, ch, _)| *cw != w || *ch != h);
             if need_alloc {
-                let cache_tex = make_rgba32f_tex(device, "compositor below cache", w, h);
+                let cache_tex = make_rgba16f_tex(device, "compositor below cache f16", w, h);
                 self.below_cache_tex = Some((w, h, cache_tex));
             }
             let cache_tex = &self.below_cache_tex.as_ref().expect("below cache allocated").2;
@@ -1633,13 +1813,13 @@ impl LayerCompositor {
                 let orig_for_mask = if original_tex.is_some() {
                     original_tex
                 } else if mask_has_selective_gradient(&raw_layer.mask) {
-                    if !base_f32_ready {
-                        let bf32 = work
-                            .base_f32
-                            .get_or_insert_with(|| make_rgba32f_tex(device, "compositor base f32", w, h));
-                        self.copy_or_convert_to_f32(device, queue, base_tex, bf32, w, h);
+                    if !base_f16_ready {
+                        let bf16 = work
+                            .base_f16
+                            .get_or_insert_with(|| make_rgba16f_tex(device, "compositor base f16", w, h));
+                        self.copy_or_convert_to_f16(device, queue, base_tex, bf16, w, h);
                     }
-                    work.base_f32.as_ref()
+                    work.base_f16.as_ref()
                 } else {
                     None
                 };
@@ -1656,7 +1836,7 @@ impl LayerCompositor {
                     external,
                     false,
                 );
-                self.atlas.copy_slice_from(device, queue, m_tex, slot_idx as u32, w, h);
+                Self::copy_mask_to_atlas(&self.mask_to_r16f_pipe, &self.atlas, device, queue, m_tex, slot_idx as u32);
                 let b = compute_analytical_mask_bounds(&raw_layer.mask, w, h, external, false);
                 self.mask_cache_slots[slot_idx] = Some(MaskCacheSlot { key: want_key, bounds: b });
                 stats.mask_evaluations += 1;
@@ -1761,7 +1941,7 @@ impl LayerCompositor {
             active_layer_index,
             overlay,
         );
-        let out = make_rgba32f_tex(device, "compositor out", w, h);
+        let out = make_rgba16f_tex(device, "compositor out f16", w, h);
         copy_tex_2d(device, queue, out_ref, &out, w, h);
         (out, stats)
     }
@@ -1774,7 +1954,64 @@ impl LayerCompositor {
         w: u32,
         h: u32,
     ) -> Vec<[f32; 4]> {
-        readback_rgba32f_texture(device, queue, tex, w, h)
+        if tex.format() == wgpu::TextureFormat::Rgba32Float {
+            return readback_rgba32f_texture(device, queue, tex, w, h);
+        }
+        let unpadded_row = w * 8;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = unpadded_row.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rgba16f readback"),
+            size: u64::from(padded_row) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rgba16f readback"),
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        let mapped = match slice.get_mapped_range() {
+            Ok(m) => m,
+            Err(_) => return vec![[0.0; 4]; w as usize * h as usize],
+        };
+        let mut out = Vec::with_capacity(w as usize * h as usize);
+        let row_stride_u16 = (padded_row / 2) as usize;
+        let all_u16: &[u16] = bytemuck::cast_slice(&mapped);
+        for y in 0..h as usize {
+            let row_start = y * row_stride_u16;
+            for x in 0..w as usize {
+                let i = row_start + x * 4;
+                out.push([
+                    half::f16::from_bits(all_u16[i]).to_f32(),
+                    half::f16::from_bits(all_u16[i + 1]).to_f32(),
+                    half::f16::from_bits(all_u16[i + 2]).to_f32(),
+                    half::f16::from_bits(all_u16[i + 3]).to_f32(),
+                ]);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+        out
     }
 }
 
@@ -1811,5 +2048,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compositor_uses_half_float_vram_formats_and_subrect_scissor_without_full_copy() {
+        let Ok(gpu) = mirume_gpu::GpuContext::new_headless() else {
+            return;
+        };
+        let (w, h) = (96u32, 64u32);
+        let base: Vec<[f32; 4]> = (0..(w * h) as usize)
+            .map(|i| {
+                let x = (i % w as usize) as f32 / w as f32;
+                let y = (i / w as usize) as f32 / h as f32;
+                [0.1 + 0.4 * x, 0.15 + 0.3 * y, 0.2, 1.0]
+            })
+            .collect();
+
+        // Tight radial gradient covering only the top-left quadrant (triggers sub-rect scissor path).
+        let mask = SwiftMask {
+            components: vec![crate::recipe::MaskComponent {
+                id: crate::recipe::new_swift_uuid(),
+                mode: crate::recipe::MaskComponentMode::Add,
+                shape: MaskShape::Radial(crate::recipe::RadialGradient {
+                    center: crate::recipe::NormalizedPoint { x: 0.2, y: 0.25 },
+                    radius_x: 0.12,
+                    radius_y: 0.15,
+                    angle: 0.0,
+                    feather: 30.0,
+                    falloff: crate::recipe::RadialFalloff::Plain,
+                    tone: 0.0,
+                    color: 0.0,
+                }),
+                feather: 0.0,
+                is_inverted: false,
+            }],
+            feather: 0.0,
+        };
+        let layer = MaskLayer::new(
+            "Radial Subrect",
+            mask,
+            crate::recipe::EditRecipe {
+                exposure: Some(crate::recipe::Exposure {
+                    exposure: 1.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+
+        let mut compositor = LayerCompositor::new(&gpu.device);
+        let (gpu_tex, stats) = compositor.composite_layers(
+            &gpu.device,
+            &gpu.queue,
+            &base,
+            Some(&base),
+            w,
+            h,
+            1,
+            std::slice::from_ref(&layer),
+            None,
+            None,
+            MaskOverlayConfig::default(),
+        );
+        assert_eq!(gpu_tex.format(), wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(compositor.atlas.texture.format(), wgpu::TextureFormat::R16Float);
+        assert_eq!(stats.layers_executed, 1);
+
+        let gpu_px = compositor.readback_rgba(&gpu.device, &gpu.queue, &gpu_tex, w, h);
+        let (cpu_px, _) =
+            composite_layers_cpu(&base, Some(&base), w, h, std::slice::from_ref(&layer), None, MaskOverlayConfig::default());
+        let max_srgb_diff = gpu_px
+            .iter()
+            .zip(cpu_px.iter())
+            .flat_map(|(g, c)| {
+                (0..3).map(move |ch| {
+                    let gs = (crate::tiles::linear_to_srgb(g[ch].clamp(0.0, 1.0)) * 255.0).round() as i32;
+                    let cs = (crate::tiles::linear_to_srgb(c[ch].clamp(0.0, 1.0)) * 255.0).round() as i32;
+                    (gs - cs).abs()
+                })
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(max_srgb_diff <= 1, "half-float sub-rect compositor max_srgb_diff={max_srgb_diff} > 1 LSB");
     }
 }

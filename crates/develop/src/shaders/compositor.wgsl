@@ -169,7 +169,7 @@ fn ce_band_weight(hue_deg: f32, bi: u32) -> f32 {
 @group(0) @binding(4) var coarse_tex: texture_2d<f32>;
 @group(0) @binding(5) var fine_tex: texture_2d<f32>;
 @group(0) @binding(6) var mask_atlas: texture_2d_array<f32>;
-@group(0) @binding(7) var out_tex: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(7) var out_tex: texture_storage_2d<rgba16float, write>;
 
 @compute @workgroup_size(16, 16)
 fn composite_layer(@builtin(global_invocation_id) id: vec3<u32>) {

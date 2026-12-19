@@ -7,6 +7,10 @@
 //! 1. the CI parity oracle (verifying GPU/CPU agreement within `1/255`), and
 //! 2. the headless fallback renderer when no GPU adapter is available.
 
+use std::sync::Arc;
+
+use rayon::prelude::*;
+
 use crate::compositor::{MaskOverlayConfig, composite_layers_cpu};
 use crate::lut::LutResolver;
 use crate::masks::ExternalMaskProvider;
@@ -27,7 +31,7 @@ use crate::spatial::{
     apply_detail_band_cpu, apply_noise_reduction_cpu, apply_purple_fringe_cpu, apply_sharpening_cpu,
     apply_structure_cpu, downsample_rgba_cpu, proxy_dims,
 };
-use crate::tiles::{TILE_SIZE, TileImage};
+use crate::tiles::{RgbaTile, TILE_SIZE, TileImage};
 
 /// Optional context for [`render_cpu_with_context`] (EXIF orientation, DNG opcodes, LUT resolver,
 /// external AI/Face masks, Red Mask Overlay `M`, RAW source flag, and as-shot white balance).
@@ -533,24 +537,26 @@ pub fn develop_pixel(
 pub fn downsample_rgba_2x(src: &[[f32; 4]], sw: u32, sh: u32) -> (Vec<[f32; 4]>, u32, u32) {
     let (dw, dh) = mip_size(sw, sh, 1);
     let mut dst = vec![[0.0f32; 4]; dw as usize * dh as usize];
-    for y in 0..dh {
+    dst.par_chunks_mut(dw as usize).enumerate().for_each(|(y_us, row)| {
+        let y = y_us as u32;
         let y0 = (y * 2).min(sh - 1) as usize;
         let y1 = (y * 2 + 1).min(sh - 1) as usize;
-        for x in 0..dw {
+        for (x_us, out_px) in row.iter_mut().enumerate() {
+            let x = x_us as u32;
             let x0 = (x * 2).min(sw - 1) as usize;
             let x1 = (x * 2 + 1).min(sw - 1) as usize;
             let a = src[y0 * sw as usize + x0];
             let b = src[y0 * sw as usize + x1];
             let c = src[y1 * sw as usize + x0];
             let d = src[y1 * sw as usize + x1];
-            dst[y as usize * dw as usize + x as usize] = [
+            *out_px = [
                 (a[0] + b[0] + c[0] + d[0]) * 0.25,
                 (a[1] + b[1] + c[1] + d[1]) * 0.25,
                 (a[2] + b[2] + c[2] + d[2]) * 0.25,
                 (a[3] + b[3] + c[3] + d[3]) * 0.25,
             ];
         }
-    }
+    });
     (dst, dw, dh)
 }
 
@@ -561,10 +567,10 @@ pub fn compute_moments(src: &[[f32; 4]], sw: u32, sh: u32, dw: u32, dh: u32, wb:
     let by = (sh / dh).max(1);
     let inv_n = 1.0 / (bx * by) as f32;
     let mut out = vec![[0.0f32; 2]; dw as usize * dh as usize];
-    for y in 0..dh {
-        let oy = y * by;
-        for x in 0..dw {
-            let ox = x * bx;
+    out.par_chunks_mut(dw as usize).enumerate().for_each(|(y_us, row)| {
+        let oy = y_us as u32 * by;
+        for (x_us, slot) in row.iter_mut().enumerate() {
+            let ox = x_us as u32 * bx;
             let mut s = 0.0f32;
             let mut s2 = 0.0f32;
             for dy in 0..by {
@@ -578,9 +584,9 @@ pub fn compute_moments(src: &[[f32; 4]], sw: u32, sh: u32, dw: u32, dh: u32, wb:
                     s2 += i * i;
                 }
             }
-            out[y as usize * dw as usize + x as usize] = [s * inv_n, s2 * inv_n];
+            *slot = [s * inv_n, s2 * inv_n];
         }
-    }
+    });
     out
 }
 
@@ -851,21 +857,24 @@ fn run_core_develop_cpu(
     u.dest = [width as f32, height as f32, 1.0, 1.0];
 
     let mut out = vec![[0.0f32; 4]; width as usize * height as usize];
-    for y in 0..height {
-        for x in 0..width {
-            let idx = y as usize * width as usize + x as usize;
-            let px = src[idx];
-            let src_pos = [x as f32 + 0.5, y as f32 + 0.5];
-            let ab_v = sample_field_2d(&ab, pw, ph, src_pos, [width as f32, height as f32]);
-            let llap_v = if plan.llap_active {
-                sample_scalar_2d(&llap, pw, ph, src_pos, [width as f32, height as f32])
+    let w_us = width as usize;
+    let dst_size = [width as f32, height as f32];
+    let llap_active = plan.llap_active;
+    out.par_chunks_mut(w_us).enumerate().for_each(|(y_us, out_row)| {
+        let src_row = &src[y_us * w_us..(y_us + 1) * w_us];
+        let gy = y_us as f32 + 0.5;
+        for (x_us, (dst_px, &px)) in out_row.iter_mut().zip(src_row.iter()).enumerate() {
+            let src_pos = [x_us as f32 + 0.5, gy];
+            let ab_v = sample_field_2d(&ab, pw, ph, src_pos, dst_size);
+            let llap_v = if llap_active {
+                sample_scalar_2d(&llap, pw, ph, src_pos, dst_size)
             } else {
                 0.0
             };
             let rgb = develop_pixel([px[0], px[1], px[2]], ab_v, llap_v, src_pos, &u);
-            out[idx] = [rgb[0], rgb[1], rgb[2], px[3]];
+            *dst_px = [rgb[0], rgb[1], rgb[2], px[3]];
         }
-    }
+    });
     out
 }
 
@@ -1123,29 +1132,43 @@ pub fn render_cpu_tiled_with_context(
     u.view = [0.0, 0.0, 1.0, 0.0];
     u.dest = [TILE_SIZE as f32, TILE_SIZE as f32, 1.0, 1.0];
 
-    let mut dst = TileImage::new(width, height);
-    for ty in 0..source.tiles_y() {
-        for tx in 0..source.tiles_x() {
+    let tiles_x = source.tiles_x();
+    let tiles_y = source.tiles_y();
+    let tile_total = (tiles_x as usize) * (tiles_y as usize);
+    let dst_size = [width as f32, height as f32];
+    let llap_active = plan.llap_active;
+
+    let rendered_tiles: Vec<(u32, u32, Arc<RgbaTile>)> = (0..tile_total)
+        .into_par_iter()
+        .map(|idx| {
+            let ty = (idx as u32) / tiles_x;
+            let tx = (idx as u32) % tiles_x;
             let rect = source.tile_rect(tx, ty);
             let src_tile = source.tile(tx, ty);
-            let dst_tile = dst.tile_mut(tx, ty);
+            let mut pixels = vec![[0.0f32; 4]; rect.width as usize * rect.height as usize];
             for ly in 0..rect.height {
+                let gy = (rect.y + ly) as f32 + 0.5;
+                let row_off = ly as usize * rect.width as usize;
                 for lx in 0..rect.width {
                     let px = src_tile.get(lx, ly);
-                    let gx = rect.x + lx;
-                    let gy = rect.y + ly;
-                    let src_pos = [gx as f32 + 0.5, gy as f32 + 0.5];
-                    let ab_v = sample_field_2d(&ab, pw, ph, src_pos, [width as f32, height as f32]);
-                    let llap_v = if plan.llap_active {
-                        sample_scalar_2d(&llap, pw, ph, src_pos, [width as f32, height as f32])
+                    let src_pos = [(rect.x + lx) as f32 + 0.5, gy];
+                    let ab_v = sample_field_2d(&ab, pw, ph, src_pos, dst_size);
+                    let llap_v = if llap_active {
+                        sample_scalar_2d(&llap, pw, ph, src_pos, dst_size)
                     } else {
                         0.0
                     };
                     let rgb = develop_pixel([px[0], px[1], px[2]], ab_v, llap_v, src_pos, &u);
-                    dst_tile.set(lx, ly, [rgb[0], rgb[1], rgb[2], px[3]]);
+                    pixels[row_off + lx as usize] = [rgb[0], rgb[1], rgb[2], px[3]];
                 }
             }
-        }
+            (tx, ty, Arc::new(RgbaTile { width: rect.width, height: rect.height, pixels }))
+        })
+        .collect();
+
+    let mut dst = TileImage::new(width, height);
+    for (tx, ty, tile) in rendered_tiles {
+        dst.replace_tile(tx, ty, tile);
     }
     dst
 }

@@ -2,6 +2,8 @@
 //! `demosaic.wgsl` (plan, design rule 5: shared parameter struct and GPU/CPU
 //! parity within 1/255).
 
+use rayon::prelude::*;
+
 use crate::highlights::{self, HighlightGuide};
 use crate::meta::{CfaPattern, HighlightMode, RawFrame, RawRenderParams};
 
@@ -44,8 +46,9 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
     // 3-channel LinearRgb: exact 1:1 passthrough with per-channel black/white/WB.
     if matches!(meta.cfa, CfaPattern::LinearRgb) {
         let mut out = vec![0.0f32; (out_w as usize) * (out_h as usize) * 4];
-        for oy in 0..out_h {
-            let sy = (ay + oy) as usize;
+        let out_row_floats = out_w as usize * 4;
+        out.par_chunks_mut(out_row_floats).enumerate().for_each(|(oy, dst_row)| {
+            let sy = (ay + oy as u32) as usize;
             for ox in 0..out_w {
                 let sx = (ax + ox) as usize;
                 let base = (sy * w + sx) * 3;
@@ -63,23 +66,25 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
                     cam[c] = v * params.wb[c];
                 }
                 cam = handle_highlights_cpu(cam, clipped, ceil, params.highlights, guide.as_ref(), sx as u32, sy as u32);
-                let dst = (oy as usize * out_w as usize + ox as usize) * 4;
-                out[dst] = (m[0][0] * cam[0] + m[0][1] * cam[1] + m[0][2] * cam[2]).max(0.0) * gain;
-                out[dst + 1] =
+                let dst = ox as usize * 4;
+                dst_row[dst] = (m[0][0] * cam[0] + m[0][1] * cam[1] + m[0][2] * cam[2]).max(0.0) * gain;
+                dst_row[dst + 1] =
                     (m[1][0] * cam[0] + m[1][1] * cam[1] + m[1][2] * cam[2]).max(0.0) * gain;
-                out[dst + 2] =
+                dst_row[dst + 2] =
                     (m[2][0] * cam[0] + m[2][1] * cam[1] + m[2][2] * cam[2]).max(0.0) * gain;
-                out[dst + 3] = 1.0;
+                dst_row[dst + 3] = 1.0;
             }
-        }
+        });
         return Ok(LinearImage { width: out_w, height: out_h, rgba_f32: out });
     }
 
     let is_mono = matches!(meta.cfa, CfaPattern::Monochrome);
     let mut norm = vec![(0.0f32, false); total];
-    for y in 0..meta.height {
+    norm.par_chunks_mut(w).enumerate().for_each(|(y_us, norm_row)| {
+        let y = y_us as u32;
+        let row_off = y_us * w;
         for x in 0..meta.width {
-            let idx = y as usize * w + x as usize;
+            let idx = row_off + x as usize;
             let raw = f32::from(frame.pixels[idx]);
             let q = CfaPattern::quad_index(x, y);
             let blk = meta.black_level[q];
@@ -89,9 +94,9 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
             let clipped = raw >= wht - 2.0;
             let ch = meta.cfa.channel_at(x, y) as usize;
             let wb = if is_mono { 1.0 } else { params.wb[ch.min(2)] };
-            norm[idx] = (v * wb, clipped);
+            norm_row[x as usize] = (v * wb, clipped);
         }
-    }
+    });
 
     let clamp_x = |x: i32| -> i32 { x.clamp(0, meta.width as i32 - 1) };
     let clamp_y = |y: i32| -> i32 { y.clamp(0, meta.height as i32 - 1) };
@@ -208,7 +213,9 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
     };
 
     let mut out = vec![0.0f32; (out_w as usize) * (out_h as usize) * 4];
-    for oy in 0..out_h {
+    let out_row_floats = out_w as usize * 4;
+    out.par_chunks_mut(out_row_floats).enumerate().for_each(|(oy_us, dst_row)| {
+        let oy = oy_us as u32;
         for ox in 0..out_w {
             let sx = (ax + ox) as i32;
             let sy = (ay + oy) as i32;
@@ -337,13 +344,13 @@ pub fn render_cpu(frame: &RawFrame, params: &RawRenderParams) -> Result<LinearIm
                     (m[2][0] * cam[0] + m[2][1] * cam[1] + m[2][2] * cam[2]).max(0.0) * gain,
                 ]
             };
-            let dst = (oy as usize * out_w as usize + ox as usize) * 4;
-            out[dst] = srgb[0];
-            out[dst + 1] = srgb[1];
-            out[dst + 2] = srgb[2];
-            out[dst + 3] = 1.0;
+            let dst = ox as usize * 4;
+            dst_row[dst] = srgb[0];
+            dst_row[dst + 1] = srgb[1];
+            dst_row[dst + 2] = srgb[2];
+            dst_row[dst + 3] = 1.0;
         }
-    }
+    });
 
     Ok(LinearImage { width: out_w, height: out_h, rgba_f32: out })
 }

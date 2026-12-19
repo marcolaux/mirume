@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use half::f16;
 use mirume_fsio::write::WriteGate;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -217,16 +218,17 @@ impl LookMatchPicture {
         let scale = (f64::from(max_edge) / ow.max(oh) as f64).min(1.0);
         let w = ((ow as f64 * scale).round() as usize).max(1);
         let h = ((oh as f64 * scale).round() as usize).max(1);
-        let mut lab = Vec::with_capacity(w * h);
-        for y in 0..h {
+        let mut lab = vec![[0.0f32; 3]; w * h];
+        lab.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
             let sy = (((y as f64 + 0.5) * oh as f64 / h as f64).floor() as usize).min(oh - 1);
-            for x in 0..w {
+            let row_off = sy * ow;
+            for (x, slot) in row.iter_mut().enumerate() {
                 let sx = (((x as f64 + 0.5) * ow as f64 / w as f64).floor() as usize).min(ow - 1);
-                let px = pixels[sy * ow + sx];
+                let px = pixels[row_off + sx];
                 let srgb = [srgb_encode(px[0]), srgb_encode(px[1]), srgb_encode(px[2])];
-                lab.push(srgb_to_oklab(srgb));
+                *slot = srgb_to_oklab(srgb);
             }
-        }
+        });
         Self { width: w, height: h, lab }
     }
 
@@ -237,20 +239,21 @@ impl LookMatchPicture {
         let scale = (f64::from(max_edge) / ow.max(oh) as f64).min(1.0);
         let w = ((ow as f64 * scale).round() as usize).max(1);
         let h = ((oh as f64 * scale).round() as usize).max(1);
-        let mut lab = Vec::with_capacity(w * h);
-        for y in 0..h {
+        let mut lab = vec![[0.0f32; 3]; w * h];
+        lab.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
             let sy = (((y as f64 + 0.5) * oh as f64 / h as f64).floor() as usize).min(oh - 1);
-            for x in 0..w {
+            let row_off = sy * ow;
+            for (x, slot) in row.iter_mut().enumerate() {
                 let sx = (((x as f64 + 0.5) * ow as f64 / w as f64).floor() as usize).min(ow - 1);
-                let i = (sy * ow + sx) * 4;
+                let i = (row_off + sx) * 4;
                 let srgb = [
                     f32::from(rgba[i]) / 255.0,
                     f32::from(rgba[i + 1]) / 255.0,
                     f32::from(rgba[i + 2]) / 255.0,
                 ];
-                lab.push(srgb_to_oklab(srgb));
+                *slot = srgb_to_oklab(srgb);
             }
-        }
+        });
         Self { width: w, height: h, lab }
     }
 }
@@ -2299,7 +2302,7 @@ pub fn bake_look_match_lut_33(look: &LookMatch) -> LookMatchLut33 {
     let effective = look.is_effective();
     let t = (look.strength / 100.0).clamp(0.0, 1.0) as f32;
 
-    for (bi, plane) in lut.iter_mut().enumerate() {
+    lut.par_iter_mut().enumerate().for_each(|(bi, plane)| {
         let bf = bi as f32 * step;
         for (gi, row) in plane.iter_mut().enumerate() {
             let gf = gi as f32 * step;
@@ -2317,7 +2320,7 @@ pub fn bake_look_match_lut_33(look: &LookMatch) -> LookMatchLut33 {
                 }
             }
         }
-    }
+    });
     lut
 }
 

@@ -18,6 +18,7 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use mirume_gpu::wgpu;
 use mirume_raw::{DngFixVignetteRadial, DngWarpRectilinear};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::base_curve::BaseLut;
@@ -1105,13 +1106,21 @@ impl DevelopEngine {
     /// Uploads a scene-linear `Rgba32Float` image into `Rgba16Float` with GPU mips.
     pub fn load_rgba_f32(&mut self, width: u32, height: u32, pixels: &[[f32; 4]], orientation: u16) {
         assert_eq!(pixels.len(), width as usize * height as usize);
-        let mut f16_data = Vec::with_capacity(pixels.len() * 4);
-        for p in pixels {
-            f16_data.push(f32_to_f16(p[0]));
-            f16_data.push(f32_to_f16(p[1]));
-            f16_data.push(f32_to_f16(p[2]));
-            f16_data.push(f32_to_f16(p[3]));
-        }
+        let mut f16_data = vec![0u16; pixels.len() * 4];
+        f16_data
+            .par_chunks_mut(4096)
+            .enumerate()
+            .for_each(|(chunk_idx, dst_chunk)| {
+                let px_start = chunk_idx * 1024;
+                let px_count = dst_chunk.len() / 4;
+                let src_slice = &pixels[px_start..px_start + px_count];
+                for (p, dst) in src_slice.iter().zip(dst_chunk.as_chunks_mut::<4>().0.iter_mut()) {
+                    dst[0] = f32_to_f16(p[0]);
+                    dst[1] = f32_to_f16(p[1]);
+                    dst[2] = f32_to_f16(p[2]);
+                    dst[3] = f32_to_f16(p[3]);
+                }
+            });
         self.load_rgba16f_bytes(width, height, bytemuck::cast_slice(&f16_data), orientation);
     }
 
@@ -1181,7 +1190,12 @@ impl DevelopEngine {
         self.replace_active_image(loaded);
     }
 
-    /// Zero-CPU-copy load from an existing GPU `Rgba16Float` texture (e.g. `mirume-raw` output).
+    /// Zero-CPU-copy load from an existing GPU `Rgba16Float` texture (e.g. `mirume-raw`
+    /// output or decoded video frame).
+    ///
+    /// Automatically reuses the active `source`, mip chain, guided-filter, and Local
+    /// Laplacian textures in-place whenever `(width, height)` matches the currently loaded
+    /// image (avoiding ~25 GPU texture reallocations per video frame or burst still).
     pub fn load_from_rgba16f_texture(
         &mut self,
         src_tex: &wgpu::Texture,
@@ -1189,7 +1203,66 @@ impl DevelopEngine {
         height: u32,
         orientation: u16,
     ) {
-        let mut loaded = self.alloc_image(width, height, orientation);
+        self.reload_rgba16f_texture_in_place(src_tex, width, height, orientation);
+    }
+
+    /// Reuses existing `source`, mip, guided-filter, and Local Laplacian GPU textures in-place
+    /// when `(width, height)` matches the active image, falling back to fresh allocation only
+    /// on first load or resolution change.
+    pub fn reload_rgba16f_texture_in_place(
+        &mut self,
+        src_tex: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        orientation: u16,
+    ) {
+        let clamped_orient = orientation.clamp(1, 8);
+        let reuse_in_place = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.width == width && a.height == height);
+
+        if reuse_in_place {
+            let mut loaded = self.active.take().expect("active checked");
+            loaded.orientation = clamped_orient;
+            if let Some(prev) = loaded.extended_cache.take() {
+                self.tex_pool.release(prev.texture);
+            }
+            loaded.stage_caches.clear_into_pool(&mut self.tex_pool);
+            loaded.moments_cache = None;
+            loaded.guided_cache = None;
+            loaded.llap_cache = None;
+            loaded.use_extended_view = false;
+
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("develop reload copy+mips"),
+            });
+            enc.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: src_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &loaded.source,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            self.encode_mips(&mut enc, &loaded);
+            self.queue.submit([enc.finish()]);
+
+            self.pipes.spatial.clear_caches();
+            self.source_tag = self.source_tag.wrapping_add(1);
+            self.compositor.invalidate_cache();
+            self.active = Some(loaded);
+            return;
+        }
+
+        let mut loaded = self.alloc_image(width, height, clamped_orient);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("develop copy+mips"),
         });
@@ -1249,9 +1322,52 @@ impl DevelopEngine {
     }
 
     fn load_rgba16f_bytes(&mut self, width: u32, height: u32, bytes: &[u8], orientation: u16) {
+        let clamped_orient = orientation.clamp(1, 8);
         self.source_tag = self.source_tag.wrapping_add(1);
         self.compositor.invalidate_cache();
-        let loaded = self.alloc_image(width, height, orientation);
+
+        let reuse_in_place = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.width == width && a.height == height);
+        if reuse_in_place {
+            let mut loaded = self.active.take().expect("active checked");
+            loaded.orientation = clamped_orient;
+            if let Some(prev) = loaded.extended_cache.take() {
+                self.tex_pool.release(prev.texture);
+            }
+            loaded.stage_caches.clear_into_pool(&mut self.tex_pool);
+            loaded.moments_cache = None;
+            loaded.guided_cache = None;
+            loaded.llap_cache = None;
+            loaded.use_extended_view = false;
+
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &loaded.source,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 8),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("develop reload mips"),
+            });
+            self.encode_mips(&mut enc, &loaded);
+            self.queue.submit([enc.finish()]);
+            self.pipes.spatial.clear_caches();
+            self.active = Some(loaded);
+            return;
+        }
+
+        let loaded = self.alloc_image(width, height, clamped_orient);
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &loaded.source,
@@ -1887,65 +2003,114 @@ impl DevelopEngine {
             wgpu::TextureFormat::Rgba32Float => 16,
             _ => return None,
         };
+        if w == 0 || h == 0 {
+            return Some(Vec::new());
+        }
         let unpadded = w * bpp;
         let row_bytes = unpadded.div_ceil(256) * 256;
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("develop texture readback"),
-            size: u64::from(row_bytes) * u64::from(h),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("develop readback"),
-        });
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row_bytes),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        self.queue.submit([enc.finish()]);
-        let slice = buf.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map texture readback"));
-        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-        let mapped = slice.get_mapped_range().ok()?;
-        let mut pixels = Vec::with_capacity(w as usize * h as usize);
-        if bpp == 8 {
-            let row_stride = (row_bytes / 2) as usize;
-            let all: &[u16] = bytemuck::cast_slice(&mapped);
-            for y in 0..h as usize {
-                let start = y * row_stride;
-                for x in 0..w as usize {
-                    let i = start + x * 4;
-                    pixels.push([
-                        half::f16::from_bits(all[i]).to_f32(),
-                        half::f16::from_bits(all[i + 1]).to_f32(),
-                        half::f16::from_bits(all[i + 2]).to_f32(),
-                        half::f16::from_bits(all[i + 3]).to_f32(),
-                    ]);
-                }
-            }
-        } else {
-            let row_stride = (row_bytes / 16) as usize;
-            let all: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
-            for y in 0..h as usize {
-                let start = y * row_stride;
-                pixels.extend_from_slice(&all[start..start + w as usize]);
-            }
+        // Double-buffered horizontal strip readback capped at ~64 MiB per staging buffer
+        // so large 60–100 MP exports overlap GPU copy with multi-core CPU f16->f32 decode
+        // and avoid single 480–960 MB staging allocations.
+        const TARGET_STRIP_BYTES: u64 = 64 * 1024 * 1024;
+        let strip_h = (TARGET_STRIP_BYTES / u64::from(row_bytes)).clamp(1, u64::from(h)) as u32;
+        let mut strips: Vec<(u32, u32)> = Vec::new();
+        let mut y0 = 0u32;
+        while y0 < h {
+            let sh = (h - y0).min(strip_h);
+            strips.push((y0, sh));
+            y0 += sh;
         }
-        drop(mapped);
-        buf.unmap();
+        let slot_count = strips.len().min(2);
+        let max_strip_bytes = u64::from(row_bytes) * u64::from(strip_h);
+        let staging: Vec<wgpu::Buffer> = (0..slot_count)
+            .map(|i| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(if i == 0 { "develop readback strip 0" } else { "develop readback strip 1" }),
+                    size: max_strip_bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+
+        let submit_strip = |slot: usize, sy: u32, sh: u32| -> (wgpu::SubmissionIndex, u64) {
+            let copy_bytes = u64::from(row_bytes) * u64::from(sh);
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("develop readback strip"),
+            });
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: sy, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging[slot],
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row_bytes),
+                        rows_per_image: Some(sh),
+                    },
+                },
+                wgpu::Extent3d { width: w, height: sh, depth_or_array_layers: 1 },
+            );
+            let sub = self.queue.submit([enc.finish()]);
+            staging[slot]
+                .slice(0..copy_bytes)
+                .map_async(wgpu::MapMode::Read, |r| r.expect("map texture readback"));
+            (sub, copy_bytes)
+        };
+
+        let mut pixels = vec![[0.0f32; 4]; w as usize * h as usize];
+        let w_us = w as usize;
+
+        let mut pending = Some(submit_strip(0, strips[0].0, strips[0].1));
+        for i in 0..strips.len() {
+            let cur_slot = i % slot_count;
+            let (cur_y, cur_sh) = strips[i];
+            let (cur_sub, cur_bytes) = pending.take().expect("strip submitted");
+
+            // Submit the next strip BEFORE waiting for the current strip so GPU stays busy.
+            if i + 1 < strips.len() {
+                let next_slot = (i + 1) % slot_count;
+                let (ny, nsh) = strips[i + 1];
+                pending = Some(submit_strip(next_slot, ny, nsh));
+            }
+
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(cur_sub),
+                timeout: None,
+            });
+            let slice = staging[cur_slot].slice(0..cur_bytes);
+            let mapped = slice.get_mapped_range().ok()?;
+            let dst_strip = &mut pixels[cur_y as usize * w_us..(cur_y + cur_sh) as usize * w_us];
+            if bpp == 8 {
+                let row_stride_u16 = (row_bytes / 2) as usize;
+                let all: &[u16] = bytemuck::cast_slice(&mapped);
+                dst_strip.par_chunks_mut(w_us).enumerate().for_each(|(ly, dst_row)| {
+                    let row_start = ly * row_stride_u16;
+                    let src_row = &all[row_start..row_start + w_us * 4];
+                    for (dst_px, q) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0.iter()) {
+                        *dst_px = [
+                            half::f16::from_bits(q[0]).to_f32(),
+                            half::f16::from_bits(q[1]).to_f32(),
+                            half::f16::from_bits(q[2]).to_f32(),
+                            half::f16::from_bits(q[3]).to_f32(),
+                        ];
+                    }
+                });
+            } else {
+                let row_stride_px = (row_bytes / 16) as usize;
+                let all: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+                dst_strip.par_chunks_mut(w_us).enumerate().for_each(|(ly, dst_row)| {
+                    let start = ly * row_stride_px;
+                    dst_row.copy_from_slice(&all[start..start + w_us]);
+                });
+            }
+            drop(mapped);
+            staging[cur_slot].unmap();
+        }
         Some(pixels)
     }
 
@@ -3427,20 +3592,38 @@ impl DevelopEngine {
                         (cur_w, cur_h),
                         wgpu::TextureFormat::Rgba16Float,
                     );
-                    let sv = view_of(layered_ref);
-                    let dv = view_of(&dst);
                     let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("ext layered f16"),
                     });
-                    Self::encode_blit_f16_pipe(
-                        &self.device,
-                        &self.pipes.blit_f16,
-                        &mut enc,
-                        &sv,
-                        &dv,
-                        cur_w,
-                        cur_h,
-                    );
+                    if layered_ref.format() == wgpu::TextureFormat::Rgba16Float {
+                        enc.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: layered_ref,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &dst,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d { width: cur_w, height: cur_h, depth_or_array_layers: 1 },
+                        );
+                    } else {
+                        let sv = view_of(layered_ref);
+                        let dv = view_of(&dst);
+                        Self::encode_blit_f16_pipe(
+                            &self.device,
+                            &self.pipes.blit_f16,
+                            &mut enc,
+                            &sv,
+                            &dv,
+                            cur_w,
+                            cur_h,
+                        );
+                    }
                     self.queue.submit([enc.finish()]);
                     dst
                 };
@@ -4076,102 +4259,193 @@ impl DevelopEngine {
             self.queue.submit([enc.finish()]);
         }
 
-        let tile_tex = storage_tex(
-            &self.device,
-            "develop export tile",
-            (TILE_SIZE, TILE_SIZE),
-            wgpu::TextureFormat::Rgba32Float,
-            wgpu::TextureUsages::COPY_SRC,
-        );
-        let row_bytes = TILE_SIZE * 16; // 256 * 16 = 4096 (exact multiple of 256)
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("develop tile readback"),
-            size: u64::from(row_bytes) * u64::from(TILE_SIZE),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let loaded = self.active.as_ref().expect("active checked");
         let orientation = loaded.orientation;
         let (out_w, out_h) = GeometryMath::exif_oriented_size(width, height, orientation);
         let ab_v = view_of(&loaded.guided.textures[2]);
         let llap_v = view_of(&loaded.llap.collapse_pyr[0]);
-        let tile_v = view_of(&tile_tex);
-        let bg = bind(
-            &self.device,
-            &self.pipes.export.get_bind_group_layout(0),
-            &[
-                (0, self.uniforms_buf.as_entire_binding()),
-                (1, wgpu::BindingResource::TextureView(&loaded.source_all)),
-                (2, wgpu::BindingResource::TextureView(&ab_v)),
-                (3, wgpu::BindingResource::TextureView(&llap_v)),
-                (4, wgpu::BindingResource::TextureView(&tile_v)),
-            ],
-        );
+
+        // Double-buffered large-chunk readback (up to 2048² = 64 × 256² tiles per chunk),
+        // replacing ~950 sequential 256² `device.poll(Wait)` stalls on 60 MP exports with
+        // ~20 overlapped GPU/CPU chunks.
+        const EXPORT_CHUNK_DIM: u32 = 2048; // exact multiple of TILE_SIZE (256)
+        let max_chunk_w = out_w.min(EXPORT_CHUNK_DIM);
+        let max_chunk_h = out_h.min(EXPORT_CHUNK_DIM);
+        let row_bytes = (max_chunk_w * 16).div_ceil(256) * 256;
+
+        #[derive(Clone, Copy)]
+        struct ExportChunk {
+            x0: u32,
+            y0: u32,
+            w: u32,
+            h: u32,
+        }
+        let mut chunks = Vec::new();
+        let mut cy = 0u32;
+        while cy < out_h {
+            let ch = (out_h - cy).min(EXPORT_CHUNK_DIM);
+            let mut cx = 0u32;
+            while cx < out_w {
+                let cw = (out_w - cx).min(EXPORT_CHUNK_DIM);
+                chunks.push(ExportChunk { x0: cx, y0: cy, w: cw, h: ch });
+                cx += cw;
+            }
+            cy += ch;
+        }
+
+        struct ChunkSlot {
+            tile_tex: wgpu::Texture,
+            uniform_buf: wgpu::Buffer,
+            readback: wgpu::Buffer,
+            bg: wgpu::BindGroup,
+        }
+
+        let slot_count = chunks.len().min(2);
+        let slots: Vec<ChunkSlot> = (0..slot_count)
+            .map(|i| {
+                let tile_tex = storage_tex(
+                    &self.device,
+                    if i == 0 { "develop export chunk 0" } else { "develop export chunk 1" },
+                    (max_chunk_w, max_chunk_h),
+                    wgpu::TextureFormat::Rgba32Float,
+                    wgpu::TextureUsages::COPY_SRC,
+                );
+                let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("develop export chunk uniforms"),
+                    size: std::mem::size_of::<DevelopUniforms>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("develop chunk readback"),
+                    size: u64::from(row_bytes) * u64::from(max_chunk_h),
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let tile_v = view_of(&tile_tex);
+                let bg = bind(
+                    &self.device,
+                    &self.pipes.export.get_bind_group_layout(0),
+                    &[
+                        (0, uniform_buf.as_entire_binding()),
+                        (1, wgpu::BindingResource::TextureView(&loaded.source_all)),
+                        (2, wgpu::BindingResource::TextureView(&ab_v)),
+                        (3, wgpu::BindingResource::TextureView(&llap_v)),
+                        (4, wgpu::BindingResource::TextureView(&tile_v)),
+                    ],
+                );
+                ChunkSlot { tile_tex, uniform_buf, readback, bg }
+            })
+            .collect();
+
+        let submit_chunk = |slot_idx: usize, chunk: ExportChunk| -> (wgpu::SubmissionIndex, u64) {
+            let slot = &slots[slot_idx];
+            let mut u = plan.uniforms;
+            u.sizes = [
+                width as f32,
+                height as f32,
+                loaded.guided.proxy_size.0 as f32,
+                loaded.guided.proxy_size.1 as f32,
+            ];
+            u.view = [chunk.x0 as f32, chunk.y0 as f32, 1.0, 0.0];
+            u.dest = [max_chunk_w as f32, max_chunk_h as f32, 1.0, f32::from(orientation)];
+            self.queue.write_buffer(&slot.uniform_buf, 0, bytemuck::bytes_of(&u));
+
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("develop export chunk"),
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("develop export chunk"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipes.export);
+                pass.set_bind_group(0, &slot.bg, &[]);
+                let (gx, gy) = groups(chunk.w, chunk.h);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            let copy_bytes = u64::from(row_bytes) * u64::from(chunk.h);
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &slot.tile_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &slot.readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row_bytes),
+                        rows_per_image: Some(chunk.h),
+                    },
+                },
+                wgpu::Extent3d { width: chunk.w, height: chunk.h, depth_or_array_layers: 1 },
+            );
+            let sub = self.queue.submit([enc.finish()]);
+            slot.readback
+                .slice(0..copy_bytes)
+                .map_async(wgpu::MapMode::Read, |res| res.expect("map chunk"));
+            (sub, copy_bytes)
+        };
 
         let mut out = TileImage::new(out_w, out_h);
+        let row_stride_px = (row_bytes / 16) as usize;
         let mut tiles_done = 0u32;
-        for ty in 0..out.tiles_y() {
-            for tx in 0..out.tiles_x() {
-                let r = out.tile_rect(tx, ty);
-                let mut u = plan.uniforms;
-                u.sizes = [
-                    width as f32,
-                    height as f32,
-                    loaded.guided.proxy_size.0 as f32,
-                    loaded.guided.proxy_size.1 as f32,
-                ];
-                u.view = [r.x as f32, r.y as f32, 1.0, 0.0];
-                u.dest = [TILE_SIZE as f32, TILE_SIZE as f32, 1.0, f32::from(orientation)];
-                self.queue.write_buffer(&self.uniforms_buf, 0, bytemuck::bytes_of(&u));
 
-                let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("develop export tile"),
-                });
-                {
-                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("develop export tile"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.pipes.export);
-                    pass.set_bind_group(0, &bg, &[]);
-                    let (gx, gy) = groups(r.width, r.height);
-                    pass.dispatch_workgroups(gx, gy, 1);
+        if !chunks.is_empty() {
+            let mut pending = Some(submit_chunk(0, chunks[0]));
+            for i in 0..chunks.len() {
+                let cur_slot = i % slot_count;
+                let chunk = chunks[i];
+                let (cur_sub, cur_bytes) = pending.take().expect("chunk submitted");
+
+                // Queue next chunk onto the alternate staging slot before blocking on the current chunk.
+                if i + 1 < chunks.len() {
+                    let next_slot = (i + 1) % slot_count;
+                    pending = Some(submit_chunk(next_slot, chunks[i + 1]));
                 }
-                enc.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tile_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &readback,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(row_bytes),
-                            rows_per_image: Some(TILE_SIZE),
-                        },
-                    },
-                    wgpu::Extent3d { width: TILE_SIZE, height: r.height, depth_or_array_layers: 1 },
-                );
-                self.queue.submit([enc.finish()]);
 
-                let slice = readback.slice(0..u64::from(row_bytes) * u64::from(r.height));
-                slice.map_async(wgpu::MapMode::Read, |res| res.expect("map tile"));
-                let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+                let _ = self.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(cur_sub),
+                    timeout: None,
+                });
+                let slice = slots[cur_slot].readback.slice(0..cur_bytes);
                 let mapped = slice.get_mapped_range().ok()?;
                 let floats: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
-                let mut pixels = Vec::with_capacity(r.width as usize * r.height as usize);
-                for ly in 0..r.height {
-                    let start = ly as usize * TILE_SIZE as usize;
-                    pixels.extend_from_slice(&floats[start..start + r.width as usize]);
-                }
-                drop(mapped);
-                readback.unmap();
 
-                out.replace_tile(tx, ty, std::sync::Arc::new(RgbaTile { width: r.width, height: r.height, pixels }));
-                tiles_done += 1;
+                let tx0 = chunk.x0 / TILE_SIZE;
+                let tx1 = (chunk.x0 + chunk.w).div_ceil(TILE_SIZE);
+                let ty0 = chunk.y0 / TILE_SIZE;
+                let ty1 = (chunk.y0 + chunk.h).div_ceil(TILE_SIZE);
+                let chunk_tiles_x = (tx1 - tx0) as usize;
+                let chunk_tiles_y = (ty1 - ty0) as usize;
+                let chunk_tile_count = chunk_tiles_x * chunk_tiles_y;
+
+                let unpacked: Vec<(u32, u32, Arc<RgbaTile>)> = (0..chunk_tile_count)
+                    .into_par_iter()
+                    .map(|idx| {
+                        let ty = ty0 + (idx / chunk_tiles_x) as u32;
+                        let tx = tx0 + (idx % chunk_tiles_x) as u32;
+                        let r = out.tile_rect(tx, ty);
+                        let local_x0 = (r.x - chunk.x0) as usize;
+                        let local_y0 = (r.y - chunk.y0) as usize;
+                        let mut pixels = Vec::with_capacity(r.width as usize * r.height as usize);
+                        for ly in 0..r.height as usize {
+                            let start = (local_y0 + ly) * row_stride_px + local_x0;
+                            pixels.extend_from_slice(&floats[start..start + r.width as usize]);
+                        }
+                        (tx, ty, Arc::new(RgbaTile { width: r.width, height: r.height, pixels }))
+                    })
+                    .collect();
+
+                drop(mapped);
+                slots[cur_slot].readback.unmap();
+
+                for (tx, ty, tile) in unpacked {
+                    out.replace_tile(tx, ty, tile);
+                    tiles_done += 1;
+                }
             }
         }
 
@@ -4291,7 +4565,9 @@ impl DevelopEngine {
 
     /// Renders the currently loaded image with `recipe` into the reusable offscreen
     /// `Rgba16Float` target (`COPY_SRC`) and returns a reference to it for GPU readback
-    /// (used by full-recipe hardware video export).
+    /// (used by full-recipe hardware video export). Does NOT perform a redundant sync
+    /// `device.poll(Wait)` because the caller's subsequent `copy_texture_to_buffer`
+    /// executes in strict queue order.
     pub fn render_graded_frame_rgba16f(
         &mut self,
         width: u32,
@@ -4299,7 +4575,38 @@ impl DevelopEngine {
         recipe: &EditRecipe,
         quality: MomentsQuality,
     ) -> Option<&wgpu::Texture> {
-        let _ = self.render_offscreen_rgba16f((width, height), DevelopView::Fit, recipe, quality);
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let target_size = (width.max(1), height.max(1));
+        let _ = self.prepare_view(format, target_size, DevelopView::Fit, recipe, quality);
+        if self.offscreen_target.as_ref().is_none_or(|(sz, _)| *sz != target_size) {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("develop offscreen"),
+                size: wgpu::Extent3d { width: target_size.0, height: target_size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            self.offscreen_target = Some((target_size, tex));
+        }
+        let tv = view_of(&self.offscreen_target.as_ref().expect("offscreen target allocated").1);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("develop offscreen"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &tv,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            self.draw_view(&mut pass, format);
+        }
+        self.queue.submit([enc.finish()]);
         self.offscreen_target.as_ref().map(|(_, tex)| tex)
     }
 
@@ -4340,29 +4647,11 @@ impl DevelopEngine {
 /// Converts IEEE-754 `f32` to `f16` bits (round-to-nearest-even, clamping overflow to max finite f16).
 #[inline]
 pub fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-
-    if exp == 0xff {
-        if mant != 0 {
-            return sign | 0x7e00; // NaN
-        }
-        return sign | 0x7c00; // Inf
+    if value.is_finite() {
+        half::f16::from_f32(value.clamp(-65504.0, 65504.0)).to_bits()
+    } else {
+        half::f16::from_f32(value).to_bits()
     }
-    let half_exp = exp - 127 + 15;
-    if half_exp >= 31 {
-        return sign | 0x7bff; // Clamp to 65504.0 (max finite f16)
-    }
-    if half_exp <= 0 {
-        if half_exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x0080_0000) >> (1 - half_exp);
-        return sign | (((m + 0x1000) >> 13) as u16);
-    }
-    sign | ((half_exp as u16) << 10) | (((mant + 0x1000) >> 13) as u16)
 }
 
 #[cfg(test)]
@@ -4395,7 +4684,9 @@ mod tests {
         validate_wgsl("masks", crate::masks::MASKS_WGSL);
         validate_wgsl("retouch", include_str!("shaders/retouch.wgsl"));
         validate_wgsl("compositor", crate::compositor::COMPOSITOR_WGSL);
-        validate_wgsl("compositor_blit_rgba32f", crate::compositor::BLIT_RGBA32F_WGSL);
+        validate_wgsl("compositor_blit_rgba16f", crate::compositor::BLIT_RGBA16F_WGSL);
+        validate_wgsl("compositor_mask_to_r16f", crate::compositor::BLIT_MASK_TO_R16F_WGSL);
+        validate_wgsl("compositor_atlas_to_r32f", crate::compositor::BLIT_ATLAS_SLICE_TO_R32F_WGSL);
         validate_wgsl("view", &format!("{COMMON_WGSL}\n{VIEW_WGSL}"));
         validate_wgsl("export", &format!("{COMMON_WGSL}\n{EXPORT_WGSL}"));
         validate_wgsl("export_f16", &with_rgba16f_storage(&format!("{COMMON_WGSL}\n{EXPORT_WGSL}")));
@@ -4959,5 +5250,144 @@ mod tests {
             assert_eq!(async_res.1.luma, sync_h.luma);
             assert!(!engine.has_pending_histogram_readback());
         }
+    }
+
+    #[test]
+    fn reload_rgba16f_texture_in_place_reuses_allocations_and_updates_pixels() {
+        let gpu = match mirume_gpu::GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU adapter, skipping in-place reload test: {e}");
+                return;
+            }
+        };
+        let (w, h) = (128u32, 96u32);
+        let make_frame = |val: [f32; 4]| -> wgpu::Texture {
+            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("video frame f16"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let f16_px: Vec<u16> = (0..(w as usize * h as usize))
+                .flat_map(|_| [f32_to_f16(val[0]), f32_to_f16(val[1]), f32_to_f16(val[2]), f32_to_f16(val[3])])
+                .collect();
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&f16_px),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 8),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            tex
+        };
+
+        let frame1 = make_frame([0.10, 0.20, 0.30, 1.0]);
+        let frame2 = make_frame([0.50, 0.25, 0.12, 1.0]);
+
+        let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+        engine.reload_rgba16f_texture_in_place(&frame1, w, h, 1);
+        let src_tex_1 = engine.active.as_ref().expect("active").source.clone();
+        let guided_tex_1 = engine.active.as_ref().expect("active").guided.textures[0].clone();
+        let llap_tex_1 = engine.active.as_ref().expect("active").llap.collapse_pyr[0].clone();
+
+        let recipe = EditRecipe {
+            exposure: Some(crate::recipe::Exposure { exposure: 0.5, ..Default::default() }),
+            ..Default::default()
+        };
+        let graded1 = engine
+            .render_graded_frame_rgba16f(w, h, &recipe, MomentsQuality::Full)
+            .expect("graded1")
+            .clone();
+        let px1 = engine.readback_texture_rgba_f32(&graded1, w, h).expect("rb1");
+
+        // Reload frame 2 with identical dimensions: MUST reuse source, guided, and llap textures in-place!
+        engine.reload_rgba16f_texture_in_place(&frame2, w, h, 1);
+        assert_eq!(engine.active.as_ref().expect("active").source, src_tex_1);
+        assert_eq!(engine.active.as_ref().expect("active").guided.textures[0], guided_tex_1);
+        assert_eq!(engine.active.as_ref().expect("active").llap.collapse_pyr[0], llap_tex_1);
+
+        let graded2 = engine
+            .render_graded_frame_rgba16f(w, h, &recipe, MomentsQuality::Full)
+            .expect("graded2")
+            .clone();
+        let px2 = engine.readback_texture_rgba_f32(&graded2, w, h).expect("rb2");
+
+        // Frame 2 red channel (~0.5 * sqrt(2) = 0.707) must differ cleanly from frame 1 (~0.1 * sqrt(2) = 0.141).
+        assert!((px1[0][0] - 0.10 * 0.5f32.exp2()).abs() < 0.01, "got {}", px1[0][0]);
+        assert!((px2[0][0] - 0.50 * 0.5f32.exp2()).abs() < 0.01, "got {}", px2[0][0]);
+    }
+
+    #[test]
+    fn double_buffered_multi_chunk_export_tiled_matches_cpu_within_one_lsb() {
+        let gpu = match mirume_gpu::GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU adapter, skipping multi-chunk export test: {e}");
+                return;
+            }
+        };
+        // Width > 2048 forces at least 2 chunks, exercising the double-buffered staging overlap path!
+        let (w, h) = (2100u32, 280u32);
+        let src = crate::cpu::generate_synthetic_target(w, h);
+        let tiles_in = TileImage::from_rgba_f32(w, h, &src);
+        let recipe = EditRecipe {
+            exposure: Some(crate::recipe::Exposure {
+                exposure: 0.35,
+                contrast: 15.0,
+                brightness: 10.0,
+                saturation: 12.0,
+            }),
+            ..Default::default()
+        };
+
+        let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+        engine.load_rgba_f32(w, h, &src, 1);
+        let (gpu_tiles, stats) = engine.export_tiled(&recipe).expect("gpu export_tiled");
+        assert_eq!((gpu_tiles.width(), gpu_tiles.height()), (w, h));
+        assert_eq!(stats.tiles as usize, gpu_tiles.tile_count());
+
+        let cpu_tiles = crate::cpu::render_cpu_tiled(&tiles_in, &recipe, MomentsQuality::Full);
+        let gpu_u8 = gpu_tiles.to_rgba8_srgb();
+        let cpu_u8 = cpu_tiles.to_rgba8_srgb();
+        let mut max_diff = 0u8;
+        let mut worst = (0usize, 0usize, [0u8; 4], [0u8; 4]);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                for c in 0..4 {
+                    let d = gpu_u8[i + c].abs_diff(cpu_u8[i + c]);
+                    if d > max_diff {
+                        max_diff = d;
+                        worst = (
+                            x,
+                            y,
+                            [gpu_u8[i], gpu_u8[i + 1], gpu_u8[i + 2], gpu_u8[i + 3]],
+                            [cpu_u8[i], cpu_u8[i + 1], cpu_u8[i + 2], cpu_u8[i + 3]],
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "double-buffered multi-chunk export max_diff={max_diff} > 1 LSB at ({}, {}): gpu={:?} cpu={:?}",
+            worst.0,
+            worst.1,
+            worst.2,
+            worst.3
+        );
     }
 }

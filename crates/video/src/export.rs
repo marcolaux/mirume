@@ -5,7 +5,7 @@
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use mirume_fsio::write::{WriteError, WriteGate};
 use mirume_gpu::wgpu;
@@ -106,32 +106,66 @@ pub fn is_location_metadata(common_key: Option<&str>, identifier: Option<&str>) 
     false
 }
 
-/// Reads an `Rgba16Float` `wgpu::Texture` (which must include `COPY_SRC` usage)
-/// back into a tightly packed `Vec<u16>` (`width * height * 4` IEEE-754 `f16`s).
-pub fn readback_rgba16f_texture(
+/// Reusable GPU staging buffer for repeated `Rgba16Float` video frame readbacks,
+/// eliminating per-frame 16–64 MB `MAP_READ` buffer allocations during export.
+#[derive(Default)]
+pub struct Rgba16fReadbackScratch {
+    staging: Option<wgpu::Buffer>,
+    capacity: u64,
+}
+
+impl Rgba16fReadbackScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads an `Rgba16Float` `wgpu::Texture` (`COPY_SRC`) into tightly packed IEEE-754 `f16`
+    /// RGBA `u16`s, reusing the internal staging buffer whenever its capacity suffices.
+    pub fn readback(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+    ) -> Result<Vec<u16>, String> {
+        let size = texture.size();
+        let w = size.width;
+        let h = size.height;
+        if w == 0 || h == 0 {
+            return Err("cannot read back empty Rgba16Float texture".into());
+        }
+        let bpp = 8u32; // 4 * 2 bytes (f16)
+        let unpadded = w.checked_mul(bpp).ok_or_else(|| "texture row overflow".to_string())?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let buf_size = u64::from(padded) * u64::from(h);
+
+        if self.staging.is_none() || self.capacity < buf_size {
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("video export rgba16f readback"),
+                size: buf_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.staging = Some(staging);
+            self.capacity = buf_size;
+        }
+        let staging = self.staging.as_ref().expect("staging allocated");
+        readback_rgba16f_with_buffer(device, queue, texture, staging, w, h, unpadded, padded, buf_size)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn readback_rgba16f_with_buffer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
+    staging: &wgpu::Buffer,
+    w: u32,
+    h: u32,
+    unpadded: u32,
+    padded: u32,
+    buf_size: u64,
 ) -> Result<Vec<u16>, String> {
-    let size = texture.size();
-    let w = size.width;
-    let h = size.height;
-    if w == 0 || h == 0 {
-        return Err("cannot read back empty Rgba16Float texture".into());
-    }
-    let bpp = 8u32; // 4 * 2 bytes (f16)
-    let unpadded = w.checked_mul(bpp).ok_or_else(|| "texture row overflow".to_string())?;
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let padded = unpadded.div_ceil(align) * align;
-    let buf_size = u64::from(padded) * u64::from(h);
-
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("video export rgba16f readback"),
-        size: buf_size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("video export readback"),
     });
@@ -143,7 +177,7 @@ pub fn readback_rgba16f_texture(
             aspect: wgpu::TextureAspect::All,
         },
         wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
+            buffer: staging,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded),
@@ -154,7 +188,7 @@ pub fn readback_rgba16f_texture(
     );
     queue.submit([enc.finish()]);
 
-    let slice = staging.slice(..);
+    let slice = staging.slice(0..buf_size);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
@@ -168,16 +202,49 @@ pub fn readback_rgba16f_texture(
         .get_mapped_range()
         .map_err(|e| format!("GPU staging readback range failed: {e:?}"))?;
     let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for row in 0..(h as usize) {
-        let start = row * (padded as usize);
-        let row_bytes = &mapped[start..start + (unpadded as usize)];
-        for pair in row_bytes.as_chunks::<2>().0 {
-            out.push(u16::from_le_bytes(*pair));
+    let unpadded_us = unpadded as usize;
+    let padded_us = padded as usize;
+    if padded_us == unpadded_us {
+        #[cfg(target_endian = "little")]
+        {
+            out.extend_from_slice(bytemuck::cast_slice::<u8, u16>(&mapped[..buf_size as usize]));
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for pair in mapped[..buf_size as usize].as_chunks::<2>().0 {
+                out.push(u16::from_le_bytes(*pair));
+            }
+        }
+    } else {
+        for row in 0..(h as usize) {
+            let start = row * padded_us;
+            let row_bytes = &mapped[start..start + unpadded_us];
+            #[cfg(target_endian = "little")]
+            {
+                out.extend_from_slice(bytemuck::cast_slice::<u8, u16>(row_bytes));
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for pair in row_bytes.as_chunks::<2>().0 {
+                    out.push(u16::from_le_bytes(*pair));
+                }
+            }
         }
     }
     drop(mapped);
     staging.unmap();
     Ok(out)
+}
+
+/// Reads an `Rgba16Float` `wgpu::Texture` (which must include `COPY_SRC` usage)
+/// back into a tightly packed `Vec<u16>` (`width * height * 4` IEEE-754 `f16`s).
+pub fn readback_rgba16f_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Result<Vec<u16>, String> {
+    let mut scratch = Rgba16fReadbackScratch::new();
+    scratch.readback(device, queue, texture)
 }
 
 /// Converts a scene-linear float channel to an 8-bit sRGB code value (IEC 61966-2-1).
@@ -190,6 +257,115 @@ pub fn linear_to_srgb_u8(v: f32) -> u8 {
         1.055 * x.powf(1.0 / 2.4) - 0.055
     };
     (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+struct F16BgraLuts {
+    srgb: Box<[u8; 65536]>,
+    alpha: Box<[u8; 65536]>,
+}
+
+fn f16_bgra_luts() -> &'static F16BgraLuts {
+    static LUTS: OnceLock<F16BgraLuts> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut srgb = vec![0u8; 65536].into_boxed_slice();
+        let mut alpha = vec![0u8; 65536].into_boxed_slice();
+        for bits in 0u32..65536 {
+            let v = f16_to_f32(bits as u16);
+            srgb[bits as usize] = linear_to_srgb_u8(v);
+            alpha[bits as usize] =
+                ((if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }) * 255.0).round() as u8;
+        }
+        F16BgraLuts {
+            srgb: srgb.try_into().expect("65536 entries"),
+            alpha: alpha.try_into().expect("65536 entries"),
+        }
+    })
+}
+
+/// IEEE-754 `f16` bit test equivalent to `v.is_finite() && v > 1.0 + 1e-4`
+/// (`0x3C00 == 1.0`, `0x3C01 == 1.0009765625 > 1.0 + 1e-4`, `0x7C00 == +Inf`).
+#[inline(always)]
+fn f16_bits_gt_one(bits: u16) -> bool {
+    bits > 0x3C00 && bits < 0x7C00
+}
+
+/// IEEE-754 `f16` bit test equivalent to `v.is_finite() && v > 0.80`
+/// (`0x3A66 == 0.7998046875 <= 0.80`, `0x3A67 == 0.80029296875 > 0.80`).
+#[inline(always)]
+fn f16_bits_gt_knee(bits: u16) -> bool {
+    bits > 0x3A66 && bits < 0x7C00
+}
+
+fn convert_rows_f16_to_srgb_bgra8(
+    src_rows: &[u16],
+    dst_rows: &mut [u8],
+    width: usize,
+    row_count: usize,
+    dst_bytes_per_row: usize,
+    has_hdr: bool,
+    luts: &F16BgraLuts,
+) {
+    // Fixed, deterministic HDR -> SDR highlight rolloff (no per-frame peak pumping).
+    // Preserves SDR clips (<= 1.0) verbatim and smoothly compresses HDR (> 0.80) into [0.80, 1.0).
+    const KNEE: f32 = 0.80;
+    const SPAN: f32 = 1.0 - KNEE;
+
+    let min_row_bytes = width * 4;
+    let src_row_u16 = width * 4;
+    let srgb_lut = &luts.srgb;
+    let alpha_lut = &luts.alpha;
+
+    if !has_hdr {
+        for y in 0..row_count {
+            let src_row = &src_rows[y * src_row_u16..(y + 1) * src_row_u16];
+            let dst_row = &mut dst_rows[y * dst_bytes_per_row..y * dst_bytes_per_row + min_row_bytes];
+            for (px, dst) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+                dst[0] = srgb_lut[px[2] as usize];
+                dst[1] = srgb_lut[px[1] as usize];
+                dst[2] = srgb_lut[px[0] as usize];
+                dst[3] = alpha_lut[px[3] as usize];
+            }
+        }
+        return;
+    }
+
+    for y in 0..row_count {
+        let src_row = &src_rows[y * src_row_u16..(y + 1) * src_row_u16];
+        let dst_row = &mut dst_rows[y * dst_bytes_per_row..y * dst_bytes_per_row + min_row_bytes];
+        for (px, dst) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+            let r_bits = px[0];
+            let g_bits = px[1];
+            let b_bits = px[2];
+            if !f16_bits_gt_knee(r_bits) && !f16_bits_gt_knee(g_bits) && !f16_bits_gt_knee(b_bits) {
+                dst[0] = srgb_lut[b_bits as usize];
+                dst[1] = srgb_lut[g_bits as usize];
+                dst[2] = srgb_lut[r_bits as usize];
+                dst[3] = alpha_lut[px[3] as usize];
+                continue;
+            }
+            let rf_raw = f16_to_f32(r_bits);
+            let gf_raw = f16_to_f32(g_bits);
+            let bf_raw = f16_to_f32(b_bits);
+            let mut rf = if rf_raw.is_finite() { rf_raw.max(0.0) } else { 0.0 };
+            let mut gf = if gf_raw.is_finite() { gf_raw.max(0.0) } else { 0.0 };
+            let mut bf = if bf_raw.is_finite() { bf_raw.max(0.0) } else { 0.0 };
+
+            let m = rf.max(gf).max(bf);
+            if m > KNEE {
+                let t = m - KNEE;
+                let mapped = KNEE + SPAN * t / (SPAN + t);
+                let scale = mapped / m;
+                rf *= scale;
+                gf *= scale;
+                bf *= scale;
+            }
+
+            dst[0] = linear_to_srgb_u8(bf);
+            dst[1] = linear_to_srgb_u8(gf);
+            dst[2] = linear_to_srgb_u8(rf);
+            dst[3] = alpha_lut[px[3] as usize];
+        }
+    }
 }
 
 /// Converts tightly packed linear `f16` RGBA (`width * height * 4` `u16`s) into
@@ -219,52 +395,59 @@ pub fn linear_f16_rgba_to_srgb_bgra8(
     if dst_bytes_per_row < min_row_bytes || dst_bgra.len() < dst_bytes_per_row * height {
         return Err("destination BGRA buffer too small".into());
     }
-
-    let has_hdr = src_f16[..expected_u16].as_chunks::<4>().0.iter().any(|px| {
-        px[..3].iter().any(|&ch_bits| {
-            let v = f16_to_f32(ch_bits);
-            v.is_finite() && v > 1.0 + 1e-4
-        })
-    });
-    // Fixed, deterministic HDR -> SDR highlight rolloff (no per-frame peak pumping).
-    // Preserves SDR clips (<= 1.0) verbatim and smoothly compresses HDR (> 0.80) into [0.80, 1.0).
-    const KNEE: f32 = 0.80;
-    const SPAN: f32 = 1.0 - KNEE;
-
-    for y in 0..height {
-        let src_row = &src_f16[y * width * 4..(y + 1) * width * 4];
-        let dst_row = &mut dst_bgra[y * dst_bytes_per_row..y * dst_bytes_per_row + min_row_bytes];
-        for (px, dst) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
-            let mut rf = f16_to_f32(px[0]);
-            let mut gf = f16_to_f32(px[1]);
-            let mut bf = f16_to_f32(px[2]);
-            rf = if rf.is_finite() { rf.max(0.0) } else { 0.0 };
-            gf = if gf.is_finite() { gf.max(0.0) } else { 0.0 };
-            bf = if bf.is_finite() { bf.max(0.0) } else { 0.0 };
-
-            if has_hdr {
-                let m = rf.max(gf).max(bf);
-                if m > KNEE {
-                    let t = m - KNEE;
-                    let mapped = KNEE + SPAN * t / (SPAN + t);
-                    let scale = mapped / m;
-                    rf *= scale;
-                    gf *= scale;
-                    bf *= scale;
-                }
-            }
-
-            let r = linear_to_srgb_u8(rf);
-            let g = linear_to_srgb_u8(gf);
-            let b = linear_to_srgb_u8(bf);
-            let af = f16_to_f32(px[3]);
-            let a = ((if af.is_finite() { af.clamp(0.0, 1.0) } else { 1.0 }) * 255.0).round() as u8;
-            dst[0] = b;
-            dst[1] = g;
-            dst[2] = r;
-            dst[3] = a;
-        }
+    if width == 0 || height == 0 {
+        return Ok(());
     }
+
+    let has_hdr = src_f16[..expected_u16]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| f16_bits_gt_one(px[0]) || f16_bits_gt_one(px[1]) || f16_bits_gt_one(px[2]));
+    let luts = f16_bgra_luts();
+
+    let n_threads = if height >= 64 && width * height >= 65_536 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(height / 16).max(1)
+    } else {
+        1
+    };
+
+    if n_threads <= 1 {
+        convert_rows_f16_to_srgb_bgra8(
+            &src_f16[..expected_u16],
+            &mut dst_bgra[..dst_bytes_per_row * height],
+            width,
+            height,
+            dst_bytes_per_row,
+            has_hdr,
+            luts,
+        );
+        return Ok(());
+    }
+
+    let rows_per_band = height.div_ceil(n_threads);
+    let src_row_u16 = width * 4;
+    let src_slice = &src_f16[..expected_u16];
+    let dst_slice = &mut dst_bgra[..dst_bytes_per_row * height];
+
+    std::thread::scope(|scope| {
+        for (band_idx, dst_band) in dst_slice.chunks_mut(rows_per_band * dst_bytes_per_row).enumerate() {
+            let y0 = band_idx * rows_per_band;
+            let band_rows = dst_band.len() / dst_bytes_per_row;
+            let src_band = &src_slice[y0 * src_row_u16..(y0 + band_rows) * src_row_u16];
+            scope.spawn(move || {
+                convert_rows_f16_to_srgb_bgra8(
+                    src_band,
+                    dst_band,
+                    width,
+                    band_rows,
+                    dst_bytes_per_row,
+                    has_hdr,
+                    luts,
+                );
+            });
+        }
+    });
     Ok(())
 }
 
@@ -355,7 +538,7 @@ mod macos {
 
     use super::{
         check_export_destination, create_gated_export_output, is_location_metadata,
-        linear_f16_rgba_to_srgb_bgra8, readback_rgba16f_texture, FrameDevelopFn, VideoExportCodec,
+        linear_f16_rgba_to_srgb_bgra8, FrameDevelopFn, Rgba16fReadbackScratch, VideoExportCodec,
         VideoExportConfig, VideoExportMetadata, VideoExportReport,
     };
     use crate::color::ColorHookParams;
@@ -600,6 +783,7 @@ mod macos {
             }
         })?;
         let mut renderer = VideoRenderer::new(device, queue, wgpu::TextureFormat::Rgba16Float);
+        let mut readback_scratch = Rgba16fReadbackScratch::new();
         let base_hook = ColorHookParams {
             log_profile: config.log_profile.or(config.color_hook.log_profile),
             ..config.color_hook
@@ -702,7 +886,7 @@ mod macos {
                                     Ok(px) => px,
                                     Err(e) => return abort(format!("frame develop callback failed: {e}")),
                                 },
-                                None => match readback_rgba16f_texture(device, queue, linear_tex) {
+                                None => match readback_scratch.readback(device, queue, linear_tex) {
                                     Ok(px) => px,
                                     Err(e) => return abort(format!("linear readback failed: {e}")),
                                 },
@@ -879,5 +1063,92 @@ mod macos {
         };
         let _ = unsafe { CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags(0)) };
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::f32_to_f16;
+
+    fn scalar_reference_f16_to_bgra8(src_f16: &[u16], width: usize, height: usize, stride: usize) -> Vec<u8> {
+        let expected_u16 = width * height * 4;
+        let has_hdr = src_f16[..expected_u16].as_chunks::<4>().0.iter().any(|px| {
+            px[..3].iter().any(|&ch_bits| {
+                let v = f16_to_f32(ch_bits);
+                v.is_finite() && v > 1.0 + 1e-4
+            })
+        });
+        const KNEE: f32 = 0.80;
+        const SPAN: f32 = 1.0 - KNEE;
+        let mut dst = vec![0u8; stride * height];
+        for y in 0..height {
+            let src_row = &src_f16[y * width * 4..(y + 1) * width * 4];
+            let dst_row = &mut dst[y * stride..y * stride + width * 4];
+            for (px, out) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+                let mut rf = f16_to_f32(px[0]);
+                let mut gf = f16_to_f32(px[1]);
+                let mut bf = f16_to_f32(px[2]);
+                rf = if rf.is_finite() { rf.max(0.0) } else { 0.0 };
+                gf = if gf.is_finite() { gf.max(0.0) } else { 0.0 };
+                bf = if bf.is_finite() { bf.max(0.0) } else { 0.0 };
+                if has_hdr {
+                    let m = rf.max(gf).max(bf);
+                    if m > KNEE {
+                        let t = m - KNEE;
+                        let mapped = KNEE + SPAN * t / (SPAN + t);
+                        let scale = mapped / m;
+                        rf *= scale;
+                        gf *= scale;
+                        bf *= scale;
+                    }
+                }
+                let af = f16_to_f32(px[3]);
+                let a = ((if af.is_finite() { af.clamp(0.0, 1.0) } else { 1.0 }) * 255.0).round() as u8;
+                out[0] = linear_to_srgb_u8(bf);
+                out[1] = linear_to_srgb_u8(gf);
+                out[2] = linear_to_srgb_u8(rf);
+                out[3] = a;
+            }
+        }
+        dst
+    }
+
+    #[test]
+    fn lut_and_parallel_f16_to_bgra8_is_bit_exact_for_sdr_and_hdr() {
+        // 512x256 exercises the multi-threaded band path (>= 64 rows, >= 65536 px).
+        let (w, h) = (512usize, 256usize);
+        let stride = w * 4 + 16; // non-tight row stride
+
+        // 1. SDR with edge bit patterns (-0.0, negative, NaN, +Inf, 1.0)
+        let mut sdr = Vec::with_capacity(w * h * 4);
+        for i in 0..(w * h) {
+            let v = (i % 1024) as f32 / 1023.0;
+            match i % 13 {
+                0 => sdr.extend_from_slice(&[0x8000, f32_to_f16(-0.5), 0x7C00, 0x7E00]),
+                1 => sdr.extend_from_slice(&[0x3C00, f32_to_f16(0.80), f32_to_f16(0.003), f32_to_f16(0.5)]),
+                _ => sdr.extend_from_slice(&[f32_to_f16(v), f32_to_f16(1.0 - v), f32_to_f16(v * 0.5), 0x3C00]),
+            }
+        }
+        let mut got_sdr = vec![0u8; stride * h];
+        linear_f16_rgba_to_srgb_bgra8(&sdr, &mut got_sdr, w, h, stride).expect("sdr");
+        let exp_sdr = scalar_reference_f16_to_bgra8(&sdr, w, h, stride);
+        assert_eq!(got_sdr, exp_sdr, "SDR LUT/parallel conversion must be bit-exact");
+
+        // 2. HDR with values spanning below knee, knee boundary (0.80..1.0), and bright highlights (> 1.0..12.0)
+        let mut hdr = sdr;
+        hdr[0] = f32_to_f16(4.5);
+        hdr[1] = f32_to_f16(1.2);
+        hdr[2] = f32_to_f16(0.85);
+        for i in (0..(w * h)).step_by(7) {
+            let base = i * 4;
+            hdr[base] = f32_to_f16(0.75 + (i % 40) as f32 * 0.25);
+            hdr[base + 1] = f32_to_f16(0.4 + (i % 20) as f32 * 0.1);
+            hdr[base + 2] = f32_to_f16(0.80);
+        }
+        let mut got_hdr = vec![0u8; stride * h];
+        linear_f16_rgba_to_srgb_bgra8(&hdr, &mut got_hdr, w, h, stride).expect("hdr");
+        let exp_hdr = scalar_reference_f16_to_bgra8(&hdr, w, h, stride);
+        assert_eq!(got_hdr, exp_hdr, "HDR LUT/parallel conversion must be bit-exact");
     }
 }

@@ -20,8 +20,8 @@ pub use color::{
 pub use export::export_video_macos;
 pub use export::{
     export_video, is_location_metadata, linear_f16_rgba_to_srgb_bgra8, linear_to_srgb_u8,
-    readback_rgba16f_texture, FrameDevelopFn, VideoExportCodec, VideoExportConfig,
-    VideoExportMetadata, VideoExportReport,
+    readback_rgba16f_texture, FrameDevelopFn, Rgba16fReadbackScratch, VideoExportCodec,
+    VideoExportConfig, VideoExportMetadata, VideoExportReport,
 };
 pub use player::{
     ShuttleAction, ShuttleCapabilities, VideoFrameSource, VideoPlayer, VideoTransportState,

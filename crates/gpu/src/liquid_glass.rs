@@ -9,6 +9,13 @@
 //!   Inspector remain strictly `alpha = 1.0` neutral opaque surfaces so desktop
 //!   wallpaper hues never bias color judgement.
 
+use std::time::{Duration, Instant};
+
+/// Default grace period before releasing offscreen `LiquidGlassPass` pyramid
+/// textures (~80–150 MB VRAM) after all glass rects disappear (e.g. HUD
+/// auto-hide), preventing per-second texture thrashing on pointer hover/show.
+pub const DEFAULT_RELEASE_HYSTERESIS: Duration = Duration::from_secs(8);
+
 /// Analytic SDF shape rendered by `LiquidGlassPass`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum GlassShape {
@@ -199,6 +206,9 @@ pub struct LiquidGlassPass {
     solid_glass_bg: wgpu::BindGroup,
     targets: Option<BlurTargets>,
     active_blur: bool,
+    release_hysteresis: Duration,
+    idle_since: Option<Instant>,
+    blur_valid_size: Option<(u32, u32)>,
 }
 
 impl LiquidGlassPass {
@@ -415,6 +425,9 @@ impl LiquidGlassPass {
             solid_glass_bg,
             targets: None,
             active_blur: false,
+            release_hysteresis: DEFAULT_RELEASE_HYSTERESIS,
+            idle_since: None,
+            blur_valid_size: None,
         }
     }
 
@@ -424,6 +437,7 @@ impl LiquidGlassPass {
         let size = (width.max(1), height.max(1));
         let needs_alloc = self.targets.as_ref().is_none_or(|t| t.size != size);
         if needs_alloc {
+            self.blur_valid_size = None;
             let (w, h) = size;
             let (w1, h1) = ((w / 2).max(1), (h / 2).max(1));
             let (w2, h2) = ((w / 4).max(1), (h / 4).max(1));
@@ -506,6 +520,89 @@ impl LiquidGlassPass {
     pub fn release_targets(&mut self) {
         self.targets = None;
         self.active_blur = false;
+        self.idle_since = None;
+        self.blur_valid_size = None;
+    }
+
+    /// Returns whether offscreen scene + Dual-Kawase pyramid targets are currently allocated.
+    #[inline]
+    pub fn has_targets(&self) -> bool {
+        self.targets.is_some()
+    }
+
+    /// Returns whether optical refraction + Dual-Kawase blur is active for the current frame.
+    #[inline]
+    pub fn is_active_blur(&self) -> bool {
+        self.active_blur
+    }
+
+    /// Overrides the idle release hysteresis duration (defaults to [`DEFAULT_RELEASE_HYSTERESIS`]).
+    pub fn set_release_hysteresis(&mut self, duration: Duration) {
+        self.release_hysteresis = duration;
+    }
+
+    /// Marks the pass idle for this frame (zero visible glass primitives).
+    ///
+    /// When `immediate_release` is `true` (e.g. Liquid Glass disabled or Reduce Transparency),
+    /// frees offscreen pyramid targets immediately. Otherwise starts/advances the release
+    /// hysteresis timer so auto-hiding/showing HUD pills doesn't thrash GPU allocations.
+    pub fn note_idle(&mut self, now: Instant, immediate_release: bool) {
+        self.active_blur = false;
+        self.instance_count = 0;
+        self.blur_valid_size = None;
+        if immediate_release {
+            self.targets = None;
+            self.idle_since = None;
+            return;
+        }
+        if self.targets.is_some() {
+            let since = *self.idle_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= self.release_hysteresis {
+                self.targets = None;
+                self.idle_since = None;
+            }
+        }
+    }
+
+    /// Releases idle offscreen pyramid targets once the hysteresis timer has elapsed.
+    /// Returns `true` if targets were freed.
+    pub fn maybe_release_idle_targets(&mut self, now: Instant) -> bool {
+        if self.targets.is_some()
+            && let Some(since) = self.idle_since
+            && now.saturating_duration_since(since) >= self.release_hysteresis
+        {
+            self.release_targets();
+            return true;
+        }
+        false
+    }
+
+    /// Returns how long until idle offscreen pyramid targets should be released,
+    /// or `None` if no targets are waiting on the hysteresis timer.
+    pub fn time_until_target_release(&self, now: Instant) -> Option<Duration> {
+        self.targets.as_ref()?;
+        let since = self.idle_since?;
+        Some(self.release_hysteresis.saturating_sub(now.saturating_duration_since(since)))
+    }
+
+    /// Returns `true` when the cached scene texture and 3-mip Dual-Kawase blur pyramid
+    /// are valid for `(width, height)` and can be reused without re-blurring.
+    #[inline]
+    pub fn has_valid_blur(&self, size: (u32, u32)) -> bool {
+        let norm = (size.0.max(1), size.1.max(1));
+        self.active_blur && self.targets.is_some() && self.blur_valid_size == Some(norm)
+    }
+
+    /// Marks the cached scene/blur pyramid stale without freeing the underlying textures.
+    #[inline]
+    pub fn invalidate_blur(&mut self) {
+        self.blur_valid_size = None;
+    }
+
+    /// Records that the offscreen scene texture and Dual-Kawase blur pyramid were just populated.
+    #[inline]
+    pub fn mark_blur_valid(&mut self) {
+        self.blur_valid_size = self.targets.as_ref().map(|t| t.size);
     }
 
     /// Uploads uniforms and instanced `GlassPrimitive` data for this frame.
@@ -517,11 +614,44 @@ impl LiquidGlassPass {
         config: LiquidGlassConfig,
         primitives: &[GlassPrimitive],
     ) {
-        self.active_blur = config.active() && !primitives.is_empty();
+        self.prepare_at(device, queue, size, config, primitives, Instant::now());
+    }
+
+    /// Time-parameterized variant of [`Self::prepare`] for deterministic hysteresis testing.
+    pub fn prepare_at(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        config: LiquidGlassConfig,
+        primitives: &[GlassPrimitive],
+        now: Instant,
+    ) {
+        self.instances_scratch.clear();
+        self.instances_scratch.extend(
+            primitives
+                .iter()
+                .filter(|p| p.rect_px[2] > 0.5 && p.rect_px[3] > 0.5 && p.opacity > 0.0)
+                .map(GlassInstance::from),
+        );
+        self.instance_count = self.instances_scratch.len() as u32;
+        self.active_blur = config.active() && self.instance_count > 0;
+
         if self.active_blur {
+            self.idle_since = None;
             self.ensure_targets(device, size.0, size.1);
         } else {
-            self.targets = None;
+            self.blur_valid_size = None;
+            if !config.active() {
+                self.targets = None;
+                self.idle_since = None;
+            } else {
+                self.note_idle(now, false);
+            }
+        }
+
+        if self.instance_count == 0 {
+            return;
         }
 
         let u = GlassUniforms {
@@ -531,17 +661,6 @@ impl LiquidGlassPass {
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
 
-        self.instances_scratch.clear();
-        self.instances_scratch.extend(
-            primitives
-                .iter()
-                .filter(|p| p.rect_px[2] > 0.5 && p.rect_px[3] > 0.5 && p.opacity > 0.0)
-                .map(GlassInstance::from),
-        );
-        self.instance_count = self.instances_scratch.len() as u32;
-        if self.instances_scratch.is_empty() {
-            return;
-        }
         if self.instances_scratch.len() > self.instance_capacity {
             self.instance_capacity = self.instances_scratch.len().next_power_of_two();
             self.instance_buffer = make_instance_buffer(device, self.instance_capacity);
@@ -650,4 +769,71 @@ fn make_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer 
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GpuContext;
+
+    #[test]
+    fn glass_release_hysteresis_and_idle_bypass() {
+        let Ok(gpu) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut pass = LiquidGlassPass::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+        let cfg = LiquidGlassConfig::default();
+        let pill = GlassPrimitive::pill_pts([20.0, 20.0, 120.0, 32.0], 2.0, false);
+        let t0 = Instant::now();
+
+        // 1. Active glass allocates pyramid targets.
+        pass.prepare_at(&gpu.device, &gpu.queue, (640, 480), cfg, &[pill], t0);
+        assert!(pass.has_targets());
+        assert!(pass.is_active_blur());
+        assert!(pass.time_until_target_release(t0).is_none());
+
+        // 2. Zero glass rects (HUD auto-hide) skips blur immediately but retains targets for 8s.
+        let t1 = t0 + Duration::from_secs(1);
+        pass.note_idle(t1, false);
+        assert!(!pass.is_active_blur());
+        assert!(pass.has_targets(), "targets must stay warm during hysteresis window");
+        assert!(pass.time_until_target_release(t1).is_some());
+
+        // 3. Still warm at t1 + 7s (before 8s hysteresis).
+        let t2 = t1 + Duration::from_secs(7);
+        assert!(!pass.maybe_release_idle_targets(t2));
+        assert!(pass.has_targets());
+
+        // 4. HUD reappears before 8s: cancels hysteresis timer without reallocation.
+        let scene_ptr_before = pass.scene_texture().map(|t| t as *const wgpu::Texture);
+        pass.prepare_at(&gpu.device, &gpu.queue, (640, 480), cfg, &[pill], t2);
+        assert!(pass.is_active_blur());
+        assert!(pass.has_targets());
+        assert!(pass.time_until_target_release(t2).is_none());
+        assert_eq!(
+            pass.scene_texture().map(|t| t as *const wgpu::Texture),
+            scene_ptr_before,
+            "reappearing glass within hysteresis must reuse existing targets"
+        );
+
+        // 5. All-invisible primitives (opacity == 0) bypass blur and start hysteresis.
+        let hidden = GlassPrimitive { opacity: 0.0, ..pill };
+        let t3 = t2 + Duration::from_secs(1);
+        pass.prepare_at(&gpu.device, &gpu.queue, (640, 480), cfg, &[hidden], t3);
+        assert!(!pass.is_active_blur());
+        assert!(pass.has_targets());
+
+        // 6. Once 8s elapses with no glass, targets are freed to reclaim VRAM.
+        let t4 = t3 + DEFAULT_RELEASE_HYSTERESIS;
+        assert!(pass.maybe_release_idle_targets(t4));
+        assert!(!pass.has_targets());
+
+        // 7. Explicit Reduce Transparency frees targets immediately.
+        pass.prepare_at(&gpu.device, &gpu.queue, (640, 480), cfg, &[pill], t4);
+        assert!(pass.has_targets());
+        let reduced = LiquidGlassConfig { reduce_transparency: true, ..cfg };
+        pass.prepare_at(&gpu.device, &gpu.queue, (640, 480), reduced, &[pill], t4);
+        assert!(!pass.is_active_blur());
+        assert!(!pass.has_targets());
+    }
 }

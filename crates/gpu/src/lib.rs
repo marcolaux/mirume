@@ -203,6 +203,7 @@ struct State {
     ticket: u64,
     presented_ticket: u64,
     dirty: bool,
+    scene_dirty: bool,
     messages: Vec<LayerMessage>,
     sync_hooks: Vec<FrameSyncHook>,
     /// Minimum time between presents (a frame-rate cap); zero for none.
@@ -218,16 +219,21 @@ impl State {
             if size != self.size {
                 self.size = size;
                 self.size_dirty = true;
+                self.scene_dirty = true;
             }
         }
         if let Some(chrome) = update.chrome {
             self.chrome = Some(chrome);
         }
-        if let Some(content) = update.content {
+        if let Some(content) = update.content
+            && content != self.content
+        {
             self.content = content;
+            self.scene_dirty = true;
         }
         if let Some(hook) = sync {
             self.sync_hooks.push(hook);
+            self.scene_dirty = true;
         }
         self.ticket += 1;
         self.dirty = true;
@@ -326,6 +332,7 @@ impl WindowRenderer {
                 ticket: 0,
                 presented_ticket: 0,
                 dirty: true,
+                scene_dirty: true,
                 messages: Vec::new(),
                 sync_hooks: Vec::new(),
                 min_interval: Duration::ZERO,
@@ -410,7 +417,10 @@ impl WindowRenderer {
 
     /// Asks for one frame without changing anything.
     pub fn request_frame(&self) {
-        lock(&self.shared.state).dirty = true;
+        let mut st = lock(&self.shared.state);
+        st.dirty = true;
+        st.scene_dirty = true;
+        drop(st);
         self.shared.wake.notify_one();
     }
 
@@ -527,7 +537,7 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
 
     loop {
         // Wait for work: a change from the main thread, or a moving layer.
-        let (size_dirty, size, chrome, content, ticket, min_interval, glass_config, glass_primitives, sync_hooks) = {
+        let (size_dirty, scene_dirty, size, chrome, content, ticket, min_interval, glass_config, glass_primitives, sync_hooks) = {
             let mut st = lock(&shared.state);
             loop {
                 if !st.running {
@@ -541,19 +551,38 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
                     }
                     st = lock(&shared.state);
                     st.dirty = true;
+                    st.scene_dirty = true;
                     continue;
                 }
                 if st.dirty || layer.animating() {
                     break;
                 }
                 continuous = false;
-                st = shared.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                if let Some(rem) = glass.time_until_target_release(Instant::now()) {
+                    if rem.is_zero() {
+                        drop(st);
+                        glass.maybe_release_idle_targets(Instant::now());
+                        st = lock(&shared.state);
+                        continue;
+                    }
+                    let (guard, _) = shared.wake.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    if !st.dirty && st.messages.is_empty() && st.running {
+                        drop(st);
+                        glass.maybe_release_idle_targets(Instant::now());
+                        st = lock(&shared.state);
+                    }
+                } else {
+                    st = shared.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
             }
             st.dirty = false;
             let size_dirty = std::mem::take(&mut st.size_dirty);
+            let scene_dirty = std::mem::take(&mut st.scene_dirty) || size_dirty || layer.animating();
             let sync_hooks = std::mem::take(&mut st.sync_hooks);
             (
                 size_dirty,
+                scene_dirty,
                 st.size,
                 st.chrome.clone(),
                 st.content,
@@ -596,6 +625,9 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
                 continuous = false;
                 let mut st = lock(&shared.state);
                 st.dirty = true;
+                if scene_dirty {
+                    st.scene_dirty = true;
+                }
                 if st.running {
                     let _ = shared.wake.wait_timeout(st, Duration::from_millis(250));
                 }
@@ -603,7 +635,9 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
             }
             _ => {
                 configure(&gpu, &shared.surface, &config);
-                lock(&shared.state).dirty = true;
+                let mut st = lock(&shared.state);
+                st.dirty = true;
+                st.scene_dirty = true;
                 continue;
             }
         };
@@ -617,8 +651,10 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
 
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let viewport = content.clamp(config.width, config.height);
-        let has_glass = !glass_primitives.is_empty();
-        let use_glass_blur = has_glass && glass_config.active();
+        let now = Instant::now();
+        let has_visible_glass = glass_primitives
+            .iter()
+            .any(|p| p.rect_px[2] > 0.5 && p.rect_px[3] > 0.5 && p.opacity > 0.0);
         let info = FrameInfo {
             gpu: &gpu,
             format: shared.format,
@@ -629,41 +665,49 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
         if !viewport.is_empty() {
             layer.prepare(&info);
         }
-        if has_glass {
-            glass.prepare(&gpu.device, &gpu.queue, (config.width, config.height), glass_config, &glass_primitives);
+        if has_visible_glass {
+            glass.prepare_at(&gpu.device, &gpu.queue, (config.width, config.height), glass_config, &glass_primitives, now);
         } else {
-            glass.release_targets();
+            // Skip blur passes completely when no glass rects are visible; keep pyramid
+            // textures warm for the hysteresis window when glass is still enabled so
+            // auto-hiding/showing HUD pills doesn't thrash ~150 MB of GPU targets.
+            glass.note_idle(now, !glass_config.active());
         }
+        let use_glass_blur = glass.is_active_blur();
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         if use_glass_blur {
-            // 1. Render content layer into offscreen Rgba16Float scene texture.
-            if let Some(scene_view) = glass.scene_view() {
-                let mut scene_pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("scene"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: scene_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                if !viewport.is_empty() {
-                    scene_pass.set_viewport(viewport.x, viewport.y, viewport.w, viewport.h, 0.0, 1.0);
-                    scene_pass.set_scissor_rect(
-                        viewport.x as u32,
-                        viewport.y as u32,
-                        viewport.w as u32,
-                        viewport.h as u32,
-                    );
-                    layer.draw(&mut scene_pass);
+            let need_scene_and_blur = scene_dirty || !glass.has_valid_blur((config.width, config.height));
+            if need_scene_and_blur {
+                // 1. Render content layer into offscreen Rgba16Float scene texture.
+                if let Some(scene_view) = glass.scene_view() {
+                    let mut scene_pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("scene"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: scene_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    if !viewport.is_empty() {
+                        scene_pass.set_viewport(viewport.x, viewport.y, viewport.w, viewport.h, 0.0, 1.0);
+                        scene_pass.set_scissor_rect(
+                            viewport.x as u32,
+                            viewport.y as u32,
+                            viewport.w as u32,
+                            viewport.h as u32,
+                        );
+                        layer.draw(&mut scene_pass);
+                    }
                 }
+                // 2. Build 3-mip Dual-Kawase blur pyramid.
+                glass.encode_blur(&mut enc);
+                glass.mark_blur_valid();
             }
-            // 2. Build 3-mip Dual-Kawase blur pyramid.
-            glass.encode_blur(&mut enc);
             // 3. Blit scene -> composite Liquid Glass -> composite egui chrome.
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame"),
@@ -684,7 +728,8 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
                 compose.draw(&mut pass, bind);
             }
         } else {
-            // Fast path (no glass primitives) or Reduce Transparency (solid pills, zero blur cost).
+            // Fast path (no visible glass primitives) or Reduce Transparency (solid pills, zero blur cost).
+            glass.invalidate_blur();
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -705,7 +750,7 @@ fn render_loop(shared: Arc<Shared>, mut layer: Box<dyn Layer>, mut config: wgpu:
                 pass.set_viewport(0.0, 0.0, config.width as f32, config.height as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, config.width, config.height);
             }
-            if has_glass {
+            if has_visible_glass {
                 glass.draw_primitives(&mut pass);
             }
             if let Some((_, bind)) = chrome_bind.as_ref().filter(|_| !skip_chrome) {
@@ -759,6 +804,7 @@ mod tests {
             ticket: 0,
             presented_ticket: 0,
             dirty: false,
+            scene_dirty: false,
             messages: Vec::new(),
             sync_hooks: Vec::new(),
             min_interval: Duration::ZERO,

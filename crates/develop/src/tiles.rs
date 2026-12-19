@@ -9,6 +9,8 @@
 
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 /// Tile edge length in pixels (Design Rule 4: 256² copy-on-write tiles).
 pub const TILE_SIZE: u32 = 256;
 
@@ -91,21 +93,26 @@ impl TileImage {
         assert_eq!(src.len(), width as usize * height as usize, "pixel count mismatch");
         let tiles_x = width.div_ceil(TILE_SIZE);
         let tiles_y = height.div_ceil(TILE_SIZE);
-        let mut tiles = Vec::with_capacity(tiles_x as usize * tiles_y as usize);
-        for ty in 0..tiles_y {
+        let total = tiles_x as usize * tiles_y as usize;
+        let build_tile = |idx: usize| -> Arc<RgbaTile> {
+            let ty = (idx as u32) / tiles_x;
+            let tx = (idx as u32) % tiles_x;
             let y0 = ty * TILE_SIZE;
             let th = (height - y0).min(TILE_SIZE);
-            for tx in 0..tiles_x {
-                let x0 = tx * TILE_SIZE;
-                let tw = (width - x0).min(TILE_SIZE);
-                let mut pixels = Vec::with_capacity(tw as usize * th as usize);
-                for ly in 0..th {
-                    let row = (y0 + ly) as usize * width as usize + x0 as usize;
-                    pixels.extend_from_slice(&src[row..row + tw as usize]);
-                }
-                tiles.push(Arc::new(RgbaTile { width: tw, height: th, pixels }));
+            let x0 = tx * TILE_SIZE;
+            let tw = (width - x0).min(TILE_SIZE);
+            let mut pixels = Vec::with_capacity(tw as usize * th as usize);
+            for ly in 0..th {
+                let row = (y0 + ly) as usize * width as usize + x0 as usize;
+                pixels.extend_from_slice(&src[row..row + tw as usize]);
             }
-        }
+            Arc::new(RgbaTile { width: tw, height: th, pixels })
+        };
+        let tiles = if total >= 4 {
+            (0..total).into_par_iter().map(build_tile).collect()
+        } else {
+            (0..total).map(build_tile).collect()
+        };
         Self { width, height, tiles_x, tiles_y, tiles }
     }
 
@@ -115,7 +122,7 @@ impl TileImage {
         let linear: Vec<[f32; 4]> = rgba
             .as_chunks::<4>()
             .0
-            .iter()
+            .par_iter()
             .map(|c| {
                 [
                     srgb_to_linear(c[0] as f32 / 255.0),
@@ -203,61 +210,71 @@ impl TileImage {
 
     /// Unpacks tiles into a flat row-major linear `Rgba32Float` buffer.
     pub fn to_rgba_f32(&self) -> Vec<[f32; 4]> {
-        let mut out = vec![[0.0f32; 4]; self.width as usize * self.height as usize];
-        for ty in 0..self.tiles_y {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut out = vec![[0.0f32; 4]; w * h];
+        out.par_chunks_mut(w).enumerate().for_each(|(y, dst_row)| {
+            let ty = (y as u32) / TILE_SIZE;
+            let ly = (y as u32) % TILE_SIZE;
             for tx in 0..self.tiles_x {
-                let r = self.tile_rect(tx, ty);
+                let x0 = (tx * TILE_SIZE) as usize;
                 let tile = self.tile(tx, ty);
-                for ly in 0..r.height {
-                    let dst = (r.y + ly) as usize * self.width as usize + r.x as usize;
-                    let src = ly as usize * r.width as usize;
-                    out[dst..dst + r.width as usize].copy_from_slice(&tile.pixels[src..src + r.width as usize]);
-                }
+                let tw = tile.width as usize;
+                let src_off = ly as usize * tw;
+                dst_row[x0..x0 + tw].copy_from_slice(&tile.pixels[src_off..src_off + tw]);
             }
-        }
+        });
         out
     }
 
     /// Encodes linear scene-referred pixels into clamped 8-bit sRGB RGBA.
     pub fn to_rgba8_srgb(&self) -> Vec<u8> {
-        let mut out = vec![0u8; self.width as usize * self.height as usize * 4];
-        for ty in 0..self.tiles_y {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut out = vec![0u8; w * h * 4];
+        out.par_chunks_mut(w * 4).enumerate().for_each(|(y, dst_row)| {
+            let ty = (y as u32) / TILE_SIZE;
+            let ly = (y as u32) % TILE_SIZE;
             for tx in 0..self.tiles_x {
-                let r = self.tile_rect(tx, ty);
+                let x0 = (tx * TILE_SIZE) as usize;
                 let tile = self.tile(tx, ty);
-                for ly in 0..r.height {
-                    for lx in 0..r.width {
-                        let px = tile.get(lx, ly);
-                        let i = ((r.y + ly) as usize * self.width as usize + (r.x + lx) as usize) * 4;
-                        out[i] = (linear_to_srgb(px[0]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        out[i + 1] = (linear_to_srgb(px[1]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        out[i + 2] = (linear_to_srgb(px[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        out[i + 3] = (px[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    }
+                let tw = tile.width as usize;
+                let src_off = ly as usize * tw;
+                let src_slice = &tile.pixels[src_off..src_off + tw];
+                let dst_slice = &mut dst_row[x0 * 4..(x0 + tw) * 4];
+                for (px, dst) in src_slice.iter().zip(dst_slice.as_chunks_mut::<4>().0.iter_mut()) {
+                    dst[0] = (linear_to_srgb(px[0]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst[1] = (linear_to_srgb(px[1]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst[2] = (linear_to_srgb(px[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst[3] = (px[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 }
             }
-        }
+        });
         out
     }
 
     /// Encodes linear scene-referred pixels into 16-bit sRGB RGB (for 16-bit PNG/TIFF export).
     pub fn to_rgb16_srgb(&self) -> Vec<u16> {
-        let mut out = vec![0u16; self.width as usize * self.height as usize * 3];
-        for ty in 0..self.tiles_y {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut out = vec![0u16; w * h * 3];
+        out.par_chunks_mut(w * 3).enumerate().for_each(|(y, dst_row)| {
+            let ty = (y as u32) / TILE_SIZE;
+            let ly = (y as u32) % TILE_SIZE;
             for tx in 0..self.tiles_x {
-                let r = self.tile_rect(tx, ty);
+                let x0 = (tx * TILE_SIZE) as usize;
                 let tile = self.tile(tx, ty);
-                for ly in 0..r.height {
-                    for lx in 0..r.width {
-                        let px = tile.get(lx, ly);
-                        let i = ((r.y + ly) as usize * self.width as usize + (r.x + lx) as usize) * 3;
-                        out[i] = (linear_to_srgb(px[0]).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-                        out[i + 1] = (linear_to_srgb(px[1]).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-                        out[i + 2] = (linear_to_srgb(px[2]).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-                    }
+                let tw = tile.width as usize;
+                let src_off = ly as usize * tw;
+                let src_slice = &tile.pixels[src_off..src_off + tw];
+                let dst_slice = &mut dst_row[x0 * 3..(x0 + tw) * 3];
+                for (px, dst) in src_slice.iter().zip(dst_slice.as_chunks_mut::<3>().0.iter_mut()) {
+                    dst[0] = (linear_to_srgb(px[0]).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                    dst[1] = (linear_to_srgb(px[1]).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                    dst[2] = (linear_to_srgb(px[2]).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
                 }
             }
-        }
+        });
         out
     }
 }

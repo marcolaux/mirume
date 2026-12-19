@@ -5,6 +5,7 @@
 use bytemuck::{Pod, Zeroable};
 use mirume_gpu::wgpu;
 use mirume_raw::{DngFixVignetteRadial, DngWarpPlane, DngWarpRectilinear};
+use rayon::prelude::*;
 
 use crate::params::LUMA;
 use crate::recipe::{Geometry, Keystone, LensCorrection, NormalizedPoint, NormalizedRect};
@@ -891,36 +892,41 @@ pub fn estimate_auto_straighten(rgba_f32: &[[f32; 4]], width: u32, height: u32) 
         return None;
     }
 
-    // Downsample to <= 384 px long edge for deterministic speed & noise smoothing.
+    // Downsample to <= 384 px long edge in linear light FIRST, then apply the
+    // display-sRGB gamma transform once per analysis cell (avoiding millions of
+    // redundant full-resolution `powf` calls on 24–100 MP images).
     let long = width.max(height);
     let step = long.div_ceil(384).max(1);
     let gw = (width / step).max(8) as usize;
     let gh = (height / step).max(8) as usize;
+    let width_us = width as usize;
+    let height_us = height as usize;
+    let step_us = step as usize;
     let mut luma = vec![0.0f32; gw * gh];
-    for y in 0..gh {
-        let sy0 = (y * step as usize).min(height as usize - 1);
-        let sy1 = ((y + 1) * step as usize).min(height as usize);
-        for x in 0..gw {
-            let sx0 = (x * step as usize).min(width as usize - 1);
-            let sx1 = ((x + 1) * step as usize).min(width as usize);
-            let mut sum = 0.0f32;
+    luma.par_chunks_mut(gw).enumerate().for_each(|(y, luma_row)| {
+        let sy0 = (y * step_us).min(height_us - 1);
+        let sy1 = ((y + 1) * step_us).min(height_us);
+        for (x, cell) in luma_row.iter_mut().enumerate() {
+            let sx0 = (x * step_us).min(width_us - 1);
+            let sx1 = ((x + 1) * step_us).min(width_us);
+            let mut sum_lin = 0.0f32;
             let mut cnt = 0.0f32;
             for sy in sy0..sy1 {
+                let row_off = sy * width_us;
                 for sx in sx0..sx1 {
-                    let p = rgba_f32[sy * width as usize + sx];
-                    let lin = (p[0] * LUMA[0] + p[1] * LUMA[1] + p[2] * LUMA[2]).max(0.0);
-                    let disp = if lin <= 0.0031308 {
-                        lin * 12.92
-                    } else {
-                        1.055 * lin.powf(1.0 / 2.4) - 0.055
-                    };
-                    sum += disp;
+                    let p = rgba_f32[row_off + sx];
+                    sum_lin += (p[0] * LUMA[0] + p[1] * LUMA[1] + p[2] * LUMA[2]).max(0.0);
                     cnt += 1.0;
                 }
             }
-            luma[y * gw + x] = sum / cnt.max(1.0);
+            let lin = sum_lin / cnt.max(1.0);
+            *cell = if lin <= 0.0031308 {
+                lin * 12.92
+            } else {
+                1.055 * lin.powf(1.0 / 2.4) - 0.055
+            };
         }
-    }
+    });
 
     // 3x3 Scharr gradients -> collect strong edgelets within ±16° of horizontal or vertical.
     struct Edgelet {
