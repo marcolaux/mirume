@@ -867,14 +867,13 @@ impl Library {
         self.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT a.key, a.id, a.name, a.parent_key, a.created_at,
-                        (SELECT count(*)
-                         FROM album_member m
-                         JOIN file f ON f.key = m.file_key
-                         LEFT JOIN file_bin b ON b.file_key = f.key
-                         WHERE m.album_key = a.key
-                           AND f.missing_since IS NULL
-                           AND b.file_key IS NULL)
-                 FROM album a ORDER BY a.name COLLATE NOCASE, a.key",
+                        COUNT(CASE WHEN f.key IS NOT NULL AND b.file_key IS NULL THEN 1 END)
+                 FROM album a
+                 LEFT JOIN album_member m ON m.album_key = a.key
+                 LEFT JOIN file f ON f.key = m.file_key AND f.missing_since IS NULL
+                 LEFT JOIN file_bin b ON b.file_key = f.key
+                 GROUP BY a.key, a.id, a.name, a.parent_key, a.created_at
+                 ORDER BY a.name COLLATE NOCASE, a.key",
             )?;
             let rows = st
                 .query_map([], |r| {

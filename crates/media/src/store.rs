@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -74,16 +74,25 @@ impl KnownThumbnail {
 
 const THUMB_READERS: usize = 4;
 
+/// Default byte budget for persisted edited thumbnails (`edited_thumb` table) in `thumbs.sqlite` (256 MiB).
+pub const DEFAULT_EDITED_THUMB_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Minimum interval (ms) before a hot `get_edited_thumb` refreshes `updated_at` in SQLite.
+const EDITED_THUMB_TOUCH_THROTTLE_MS: i64 = 60_000;
+
 /// The writable thumbnail cache (`thumbs.sqlite`).
 ///
 /// Uses one serialized writer connection and a small pool of WAL read-only
-/// connections so `get()`, `dimensions()`, `known()`, and `total_bytes()` never
-/// contend with background `put_batch()` or `clear()` writes.
+/// connections so `get()`, `get_edited_thumb()`, `dimensions()`, `known()`, and
+/// `total_bytes()` never contend with background `put_batch()` or `clear()` writes.
 pub struct ThumbnailStore {
     writer: Mutex<Connection>,
     readers: Vec<Mutex<Connection>>,
     next_reader: AtomicU64,
     path: Option<PathBuf>,
+    edited_thumb_max_bytes: u64,
+    edited_thumb_bytes: AtomicU64,
+    edited_thumb_clock: AtomicI64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -92,6 +101,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
 }
 
 fn same_date(a: Option<f64>, b: Option<f64>) -> bool {
@@ -113,6 +128,17 @@ CREATE TABLE IF NOT EXISTS thumbnail (
     generated_at REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS thumbnail_on_dims ON thumbnail(file_id, width, height);
+CREATE TABLE IF NOT EXISTS edited_thumb (
+    file_key TEXT NOT NULL,
+    recipe_hash TEXT NOT NULL,
+    engine_version INTEGER NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    jpeg BLOB NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (file_key, recipe_hash, engine_version)
+);
+CREATE INDEX IF NOT EXISTS idx_edited_thumb_updated_at ON edited_thumb(updated_at);
 ";
 
 impl ThumbnailStore {
@@ -135,6 +161,7 @@ impl ThumbnailStore {
         configure(&conn, true)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         ensure_rust_schema(&conn)?;
+        let (edited_bytes, edited_max_ts) = load_edited_thumb_stats(&conn)?;
         let mut readers = Vec::with_capacity(THUMB_READERS);
         for _ in 0..THUMB_READERS {
             let r = Connection::open_with_flags(
@@ -149,6 +176,9 @@ impl ThumbnailStore {
             readers,
             next_reader: AtomicU64::new(0),
             path: Some(checked),
+            edited_thumb_max_bytes: DEFAULT_EDITED_THUMB_MAX_BYTES,
+            edited_thumb_bytes: AtomicU64::new(edited_bytes),
+            edited_thumb_clock: AtomicI64::new(edited_max_ts.max(unix_millis())),
         })
     }
 
@@ -162,7 +192,31 @@ impl ThumbnailStore {
             readers: Vec::new(),
             next_reader: AtomicU64::new(0),
             path: None,
+            edited_thumb_max_bytes: DEFAULT_EDITED_THUMB_MAX_BYTES,
+            edited_thumb_bytes: AtomicU64::new(0),
+            edited_thumb_clock: AtomicI64::new(unix_millis()),
         })
+    }
+
+    /// Overrides the maximum byte budget for the `edited_thumb` LRU cache.
+    pub fn with_edited_thumb_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.edited_thumb_max_bytes = max_bytes;
+        self
+    }
+
+    /// Current total JPEG payload bytes tracked in `edited_thumb`.
+    pub fn edited_thumb_bytes(&self) -> u64 {
+        self.edited_thumb_bytes.load(Ordering::Acquire)
+    }
+
+    fn next_edited_timestamp(&self) -> i64 {
+        let now_ms = unix_millis();
+        match self
+            .edited_thumb_clock
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| Some(now_ms.max(prev + 1)))
+        {
+            Ok(prev) | Err(prev) => now_ms.max(prev + 1),
+        }
     }
 
     fn read<T>(&self, f: impl FnOnce(&Connection) -> StoreResult<T>) -> StoreResult<T> {
@@ -224,6 +278,156 @@ impl ThumbnailStore {
             let mut st = conn.prepare_cached("SELECT data FROM thumbnail WHERE file_id = ?1")?;
             Ok(st.query_row([file_id], |r| r.get(0)).optional()?)
         })
+    }
+
+    /// Reads a persisted edited-thumbnail JPEG keyed by `(file_key, recipe_hash, engine_version)`.
+    ///
+    /// Uses the non-blocking WAL reader pool; only refreshes `updated_at` on the writer
+    /// connection when the stored timestamp is more than 60 seconds old.
+    pub fn get_edited_thumb(
+        &self,
+        file_key: &str,
+        recipe_hash: &str,
+        engine_version: u32,
+    ) -> StoreResult<Option<(u32, u32, Vec<u8>)>> {
+        let row: Option<(i64, i64, Vec<u8>, i64)> = self.read(|conn| {
+            let mut st = conn.prepare_cached(
+                "SELECT width, height, jpeg, updated_at
+                 FROM edited_thumb
+                 WHERE file_key = ?1 AND recipe_hash = ?2 AND engine_version = ?3",
+            )?;
+            Ok(st
+                .query_row(params![file_key, recipe_hash, i64::from(engine_version)], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()?)
+        })?;
+        let Some((w, h, jpeg, existing_updated_at)) = row else {
+            return Ok(None);
+        };
+        let now_ms = unix_millis();
+        if now_ms.saturating_sub(existing_updated_at) > EDITED_THUMB_TOUCH_THROTTLE_MS {
+            let ts = self.next_edited_timestamp();
+            let conn = lock(&self.writer);
+            let mut touch = conn.prepare_cached(
+                "UPDATE edited_thumb SET updated_at = ?1
+                 WHERE file_key = ?2 AND recipe_hash = ?3 AND engine_version = ?4",
+            )?;
+            let _ = touch.execute(params![ts, file_key, recipe_hash, i64::from(engine_version)]);
+        }
+        Ok(Some((w.max(0) as u32, h.max(0) as u32, jpeg)))
+    }
+
+    /// Persists an edited-thumbnail JPEG keyed by `(file_key, recipe_hash, engine_version)`
+    /// and prunes oldest rows when total `edited_thumb` bytes exceed the configured LRU cap.
+    pub fn put_edited_thumb(
+        &self,
+        file_key: &str,
+        recipe_hash: &str,
+        engine_version: u32,
+        width: u32,
+        height: u32,
+        jpeg: &[u8],
+    ) -> StoreResult<()> {
+        let ts = self.next_edited_timestamp();
+        let ev = i64::from(engine_version);
+        let mut conn = lock(&self.writer);
+        let tx = conn.transaction()?;
+
+        let old_len: u64 = tx
+            .prepare_cached(
+                "SELECT length(jpeg) FROM edited_thumb
+                 WHERE file_key = ?1 AND recipe_hash = ?2 AND engine_version = ?3",
+            )?
+            .query_row(params![file_key, recipe_hash, ev], |r| r.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(0)
+            .max(0) as u64;
+
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO edited_thumb (file_key, recipe_hash, engine_version, width, height, jpeg, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(file_key, recipe_hash, engine_version) DO UPDATE SET
+                    width = excluded.width,
+                    height = excluded.height,
+                    jpeg = excluded.jpeg,
+                    updated_at = excluded.updated_at",
+            )?;
+            st.execute(params![
+                file_key,
+                recipe_hash,
+                ev,
+                i64::from(width),
+                i64::from(height),
+                jpeg,
+                ts,
+            ])?;
+        }
+
+        let mut total_bytes = self
+            .edited_thumb_bytes
+            .load(Ordering::Acquire)
+            .saturating_sub(old_len)
+            .saturating_add(jpeg.len() as u64);
+
+        if total_bytes > self.edited_thumb_max_bytes {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM edited_thumb WHERE file_key = ?1 AND recipe_hash = ?2 AND engine_version = ?3",
+            )?;
+            while total_bytes > self.edited_thumb_max_bytes {
+                let candidates: Vec<(String, String, i64, u64)> = {
+                    let mut sel = tx.prepare_cached(
+                        "SELECT file_key, recipe_hash, engine_version, length(jpeg)
+                         FROM edited_thumb
+                         WHERE NOT (file_key = ?1 AND recipe_hash = ?2 AND engine_version = ?3)
+                         ORDER BY updated_at ASC
+                         LIMIT 256",
+                    )?;
+                    sel.query_map(params![file_key, recipe_hash, ev], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?.max(0) as u64,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                if candidates.is_empty() {
+                    break;
+                }
+                for (fk, rh, ver, sz) in candidates {
+                    if total_bytes <= self.edited_thumb_max_bytes {
+                        break;
+                    }
+                    del.execute(params![fk, rh, ver])?;
+                    total_bytes = total_bytes.saturating_sub(sz);
+                }
+            }
+        }
+
+        tx.commit()?;
+        self.edited_thumb_bytes.store(total_bytes, Ordering::Release);
+        Ok(())
+    }
+
+    /// Deletes every persisted edited thumbnail belonging to `file_key`.
+    pub fn delete_edited_thumbs_for_file(&self, file_key: &str) -> StoreResult<()> {
+        let mut conn = lock(&self.writer);
+        let tx = conn.transaction()?;
+        let removed_bytes: u64 = tx
+            .prepare_cached("SELECT COALESCE(SUM(length(jpeg)), 0) FROM edited_thumb WHERE file_key = ?1")?
+            .query_row([file_key], |r| r.get::<_, i64>(0))?
+            .max(0) as u64;
+        tx.execute("DELETE FROM edited_thumb WHERE file_key = ?1", [file_key])?;
+        tx.commit()?;
+        if removed_bytes > 0 {
+            let _ = self
+                .edited_thumb_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(cur.saturating_sub(removed_bytes)));
+        }
+        Ok(())
     }
 
     /// Returns the validity keys of every stored thumbnail so a scan can skip
@@ -323,10 +527,23 @@ impl ThumbnailStore {
 
     /// Removes every cached thumbnail (source files, ratings, and edits are untouched).
     pub fn clear(&self) -> StoreResult<usize> {
-        let conn = lock(&self.writer);
-        let deleted = conn.execute("DELETE FROM thumbnail", [])?;
+        let mut conn = lock(&self.writer);
+        let tx = conn.transaction()?;
+        let deleted = tx.execute("DELETE FROM thumbnail", [])?;
+        tx.execute("DELETE FROM edited_thumb", [])?;
+        tx.commit()?;
+        self.edited_thumb_bytes.store(0, Ordering::Release);
         Ok(deleted)
     }
+}
+
+fn load_edited_thumb_stats(conn: &Connection) -> StoreResult<(u64, i64)> {
+    let (bytes, max_ts): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(length(jpeg)), 0), COALESCE(MAX(updated_at), 0) FROM edited_thumb",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((bytes.max(0) as u64, max_ts))
 }
 
 /// Ensures `thumbnail` matches the Rust schema (`file_id INTEGER PRIMARY KEY`,
@@ -558,5 +775,63 @@ mod tests {
         store.clear().unwrap();
         assert_eq!(store.count().unwrap(), 0);
         assert_eq!(store.total_bytes().unwrap(), 0);
+    }
+
+    #[test]
+    fn edited_thumb_put_get_delete_and_lru_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let gate = WriteGate::new();
+        gate.allow(&own).unwrap();
+        let path = own.join("thumbs.sqlite");
+
+        // 2500-byte LRU budget holds two 1000-byte JPEGs, evicting the oldest on the 3rd.
+        let store = ThumbnailStore::open(&path, &gate)
+            .unwrap()
+            .with_edited_thumb_max_bytes(2500);
+
+        let jpeg_a = vec![0xA1; 1000];
+        let jpeg_b = vec![0xB2; 1000];
+        let jpeg_c = vec![0xC3; 1000];
+
+        assert!(store.get_edited_thumb("file-1", "hash-a", 1).unwrap().is_none());
+        store.put_edited_thumb("file-1", "hash-a", 1, 512, 341, &jpeg_a).unwrap();
+        store.put_edited_thumb("file-1", "hash-b", 1, 512, 341, &jpeg_b).unwrap();
+        assert_eq!(store.edited_thumb_bytes(), 2000);
+
+        // Engine version isolates cache keys cleanly.
+        assert!(store.get_edited_thumb("file-1", "hash-a", 2).unwrap().is_none());
+        let (w, h, data) = store.get_edited_thumb("file-1", "hash-a", 1).unwrap().expect("hit A");
+        assert_eq!((w, h, data), (512, 341, jpeg_a));
+
+        // Third 1000-byte entry exceeds 2500 bytes -> evicts oldest (`file-1`, `hash-a`, 1).
+        store.put_edited_thumb("file-2", "hash-c", 1, 400, 300, &jpeg_c).unwrap();
+        assert!(store.edited_thumb_bytes() <= 2500);
+        assert!(store.get_edited_thumb("file-1", "hash-a", 1).unwrap().is_none(), "oldest row must be pruned");
+        assert!(store.get_edited_thumb("file-1", "hash-b", 1).unwrap().is_some());
+        assert_eq!(
+            store.get_edited_thumb("file-2", "hash-c", 1).unwrap(),
+            Some((400, 300, jpeg_c.clone()))
+        );
+
+        // Persists across reopen and initializes tracked byte count from SQLite.
+        drop(store);
+        let reopened = ThumbnailStore::open(&path, &gate).unwrap();
+        assert_eq!(reopened.edited_thumb_bytes(), 2000);
+        assert_eq!(
+            reopened.get_edited_thumb("file-2", "hash-c", 1).unwrap(),
+            Some((400, 300, jpeg_c))
+        );
+
+        // Delete all edited thumbs for file-1 leaves file-2 intact and updates byte count.
+        reopened.delete_edited_thumbs_for_file("file-1").unwrap();
+        assert!(reopened.get_edited_thumb("file-1", "hash-b", 1).unwrap().is_none());
+        assert!(reopened.get_edited_thumb("file-2", "hash-c", 1).unwrap().is_some());
+        assert_eq!(reopened.edited_thumb_bytes(), 1000);
+
+        reopened.clear().unwrap();
+        assert_eq!(reopened.edited_thumb_bytes(), 0);
+        assert!(reopened.get_edited_thumb("file-2", "hash-c", 1).unwrap().is_none());
     }
 }

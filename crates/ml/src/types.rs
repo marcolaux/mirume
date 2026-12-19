@@ -2,6 +2,7 @@
 //! segmentation, top-left normalized face landmarks, and 768-d feature prints.
 
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 use half::f16;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -117,12 +118,13 @@ impl<'a> Rgba8ImageView<'a> {
         };
 
         let mut out = vec![0u8; dst_w as usize * dst_h as usize * 4];
+        let lut = linear_to_srgb_lut();
         if dst_w == width && dst_h == height {
             for i in 0..(width as usize * height as usize) {
                 let s = i * 4;
-                out[s] = linear_to_srgb_u8(linear[s]);
-                out[s + 1] = linear_to_srgb_u8(linear[s + 1]);
-                out[s + 2] = linear_to_srgb_u8(linear[s + 2]);
+                out[s] = linear_to_srgb_u8_with_lut(linear[s], lut);
+                out[s + 1] = linear_to_srgb_u8_with_lut(linear[s + 1], lut);
+                out[s + 2] = linear_to_srgb_u8_with_lut(linear[s + 2], lut);
                 out[s + 3] = unit_to_u8(linear[s + 3]);
             }
             return Ok(Rgba8Image { width: dst_w, height: dst_h, data: out });
@@ -171,9 +173,9 @@ impl<'a> Rgba8ImageView<'a> {
 
                 let inv = if weight_sum > 0.0 { 1.0 / weight_sum } else { 0.0 };
                 let dst_idx = (dy * dst_w as usize + dx) * 4;
-                out[dst_idx] = linear_to_srgb_u8((acc[0] * inv) as f32);
-                out[dst_idx + 1] = linear_to_srgb_u8((acc[1] * inv) as f32);
-                out[dst_idx + 2] = linear_to_srgb_u8((acc[2] * inv) as f32);
+                out[dst_idx] = linear_to_srgb_u8_with_lut((acc[0] * inv) as f32, lut);
+                out[dst_idx + 1] = linear_to_srgb_u8_with_lut((acc[1] * inv) as f32, lut);
+                out[dst_idx + 2] = linear_to_srgb_u8_with_lut((acc[2] * inv) as f32, lut);
                 out[dst_idx + 3] = unit_to_u8((acc[3] * inv) as f32);
             }
         }
@@ -199,12 +201,44 @@ fn validate_rgba8(width: u32, height: u32, data: &[u8]) -> MlResult<()> {
     Ok(())
 }
 
-/// Encodes a single linear-light component `[0..1]` to 8-bit sRGB (IEC 61966-2-1).
+const LINEAR_TO_SRGB_LUT_SIZE: usize = 4096;
+static LINEAR_TO_SRGB_LUT: OnceLock<[u8; LINEAR_TO_SRGB_LUT_SIZE]> = OnceLock::new();
+
+#[inline]
+fn linear_to_srgb_lut() -> &'static [u8; LINEAR_TO_SRGB_LUT_SIZE] {
+    LINEAR_TO_SRGB_LUT.get_or_init(|| {
+        let mut lut = [0u8; LINEAR_TO_SRGB_LUT_SIZE];
+        let inv = 1.0 / (LINEAR_TO_SRGB_LUT_SIZE - 1) as f32;
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let c = i as f32 * inv;
+            let srgb = if c <= 0.003_130_8 {
+                12.92 * c
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (srgb.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        lut
+    })
+}
+
+#[inline]
+fn linear_to_srgb_u8_with_lut(linear: f32, lut: &[u8; LINEAR_TO_SRGB_LUT_SIZE]) -> u8 {
+    if !linear.is_finite() || linear <= 0.0 {
+        return 0;
+    }
+    if linear >= 1.0 {
+        return 255;
+    }
+    let idx = (linear * (LINEAR_TO_SRGB_LUT_SIZE - 1) as f32 + 0.5) as usize;
+    lut[idx.min(LINEAR_TO_SRGB_LUT_SIZE - 1)]
+}
+
+/// Encodes a single linear-light component `[0..1]` to 8-bit sRGB (IEC 61966-2-1)
+/// via a precomputed 4096-entry lookup table (accurate within ≤ 1 LSB).
 #[inline]
 pub fn linear_to_srgb_u8(linear: f32) -> u8 {
-    let c = if linear.is_finite() { linear.clamp(0.0, 1.0) } else { 0.0 };
-    let srgb = if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-    unit_to_u8(srgb)
+    linear_to_srgb_u8_with_lut(linear, linear_to_srgb_lut())
 }
 
 #[inline]
@@ -1173,5 +1207,44 @@ impl<'de> Deserialize<'de> for FeaturePrint768 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let repr = FeaturePrintRepr::deserialize(deserializer)?;
         Ok(Self::from_slice_adapted(&repr.values, repr.revision))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_linear_to_srgb_u8(linear: f32) -> u8 {
+        let c = if linear.is_finite() { linear.clamp(0.0, 1.0) } else { 0.0 };
+        let srgb = if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    #[test]
+    fn linear_to_srgb_lut_matches_exact_powf_within_one_lsb() {
+        // Boundary and non-finite inputs.
+        assert_eq!(linear_to_srgb_u8(0.0), 0);
+        assert_eq!(linear_to_srgb_u8(1.0), 255);
+        assert_eq!(linear_to_srgb_u8(-0.5), 0);
+        assert_eq!(linear_to_srgb_u8(1.5), 255);
+        assert_eq!(linear_to_srgb_u8(f32::NAN), 0);
+        assert_eq!(linear_to_srgb_u8(f32::INFINITY), 0);
+        assert_eq!(linear_to_srgb_u8(f32::NEG_INFINITY), 0);
+
+        // Dense sweep across [0, 1] including the linear-segment knee near 0.0031308.
+        let mut max_err = 0u8;
+        const STEPS: usize = 100_000;
+        for i in 0..=STEPS {
+            let x = i as f32 / STEPS as f32;
+            let got = linear_to_srgb_u8(x);
+            let exact = reference_linear_to_srgb_u8(x);
+            let err = got.abs_diff(exact);
+            max_err = max_err.max(err);
+            assert!(
+                err <= 1,
+                "LUT error {err} > 1 LSB at linear={x}: got={got}, exact={exact}"
+            );
+        }
+        assert!(max_err <= 1);
     }
 }

@@ -7,7 +7,8 @@
 //!   open file as a stream and converted from their embedded colour profile
 //!   (`still.rs`); the decoded picture is capped, the file size is not.
 //! - Uses `fast_image_resize` for SIMD downscaling.
-//! - Applies EXIF orientation (`orient::apply_rgba`) before resizing.
+//! - Downscales to the target box before applying EXIF orientation (`orient::apply_rgba`)
+//!   to avoid allocating a full-resolution rotated buffer on large stills.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -349,13 +350,11 @@ impl DecoderScratch {
                 if preview::jpeg_orientation(jpeg).is_some() || orientation == 1 {
                     return Ok(img);
                 }
-                let (rw, rh, rpx) = orient::apply_rgba(img.width, img.height, img.rgba, orientation);
-                return self.resize_fit(rw, rh, rpx, max_edge);
+                return self.resize_fit_then_orient(img.width, img.height, img.rgba, max_edge, orientation);
             }
             return Err(MediaError::DecodeFailed("invalid JPEG".into()));
         };
-        let (w, h, rgba) = orient::apply_rgba(w, h, rgba, orientation);
-        self.resize_fit(w, h, rgba, max_edge)
+        self.resize_fit_then_orient(w, h, rgba, max_edge, orientation)
     }
 
     fn decode_raster_scaled(
@@ -383,21 +382,39 @@ impl DecoderScratch {
         let (rgba, converted) = match raster.image {
             D::ImageRgb16(mut img) if icc.is_some() => {
                 let done = crate::still::convert_rgb16_to_srgb(&mut img, 3, icc);
-                (D::ImageRgb16(img).to_rgba8(), done)
+                (D::ImageRgb16(img).into_rgba8(), done)
             }
             D::ImageRgba16(mut img) if icc.is_some() => {
                 let done = crate::still::convert_rgb16_to_srgb(&mut img, 4, icc);
-                (D::ImageRgba16(img).to_rgba8(), done)
+                (D::ImageRgba16(img).into_rgba8(), done)
             }
-            other => (other.to_rgba8(), false),
+            other => (other.into_rgba8(), false),
         };
         let (w, h) = rgba.dimensions();
-        let (w, h, pixels) = orient::apply_rgba(w, h, rgba.into_raw(), orientation);
-        let mut img = self.resize_fit(w, h, pixels, max_edge)?;
+        let mut img = self.resize_fit_then_orient(w, h, rgba.into_raw(), max_edge, orientation)?;
         if !converted {
             crate::still::convert_rgba8_to_srgb(&mut img.rgba, icc);
         }
         Ok(img)
+    }
+
+    /// Downscales `rgba` to fit within `max_edge` BEFORE applying EXIF orientation,
+    /// avoiding a second full-resolution allocation for rotation/flipping on large stills.
+    ///
+    /// Because `max(w, h)` is invariant under 90°/270° axis swaps (EXIF orientations 5–8),
+    /// scaling `(w, h)` to fit `max_edge` and then applying `orient::apply_rgba` produces
+    /// the exact same oriented dimensions `(nw, nh)` as orienting first and scaling after.
+    fn resize_fit_then_orient(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        max_edge: u32,
+        orientation: u16,
+    ) -> Result<DecodedImage, MediaError> {
+        let resized = self.resize_fit(w, h, rgba, max_edge)?;
+        let (ow, oh, pixels) = orient::apply_rgba(resized.width, resized.height, resized.rgba, orientation);
+        Ok(DecodedImage { width: ow, height: oh, rgba: pixels })
     }
 
     /// Decodes an already-oriented JPEG thumbnail blob into RGBA8 (capped at `max_edge`).
@@ -748,5 +765,51 @@ mod tests {
         let t_jpg = scratch.thumbnail_from_encoded_bytes(&jpg_buf, 300, 80).unwrap();
         assert!(t_jpg.data.starts_with(&[0xFF, 0xD8]));
         assert_eq!((t_jpg.width, t_jpg.height), (300, 200));
+    }
+
+    #[test]
+    fn resize_before_orient_matches_orient_before_resize_for_all_eight_exif_orientations() {
+        // Non-square asymmetric gradient with distinct corners so every reflection/rotation is distinguishable.
+        let (w, h) = (240u32, 160u32);
+        let max_edge = 60u32;
+        let mut src = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 255) / (w - 1)) as u8;
+                let g = ((y * 255) / (h - 1)) as u8;
+                let b = if x < w / 3 && y < h / 2 { 220 } else { 30 };
+                src.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let mut scratch = DecoderScratch::new();
+        for orientation in 1..=8u16 {
+            let fast = scratch
+                .resize_fit_then_orient(w, h, src.clone(), max_edge, orientation)
+                .expect("resize_fit_then_orient");
+
+            let (ow, oh, oriented) = orient::apply_rgba(w, h, src.clone(), orientation);
+            let reference = scratch.resize_fit(ow, oh, oriented, max_edge).expect("orient_then_resize");
+
+            assert_eq!(
+                (fast.width, fast.height),
+                (reference.width, reference.height),
+                "dimension mismatch for orientation {orientation}"
+            );
+            let expected_dims = if orientation >= 5 { (40, 60) } else { (60, 40) };
+            assert_eq!((fast.width, fast.height), expected_dims, "orientation {orientation}");
+
+            let max_diff = fast
+                .rgba
+                .iter()
+                .zip(reference.rgba.iter())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "pixel drift {max_diff} > 1 LSB for orientation {orientation}"
+            );
+        }
     }
 }

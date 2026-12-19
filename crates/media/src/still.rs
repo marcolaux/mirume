@@ -120,8 +120,11 @@ fn rgb_profile(icc: Option<&[u8]>) -> Option<ColorProfile> {
     (profile.color_space == DataColorSpace::Rgb).then_some(profile)
 }
 
-/// Converts 8-bit RGBA from the embedded profile to sRGB in place. Leaves the
-/// pixels alone when there is no usable RGB profile (they are sRGB by default).
+/// Pixels processed per chunk during in-place ICC profile transforms (64–128 KiB scratch).
+const ICC_CHUNK_PIXELS: usize = 16 * 1024;
+
+/// Converts 8-bit RGBA from the embedded profile to sRGB in place using a bounded
+/// row-chunk scratch buffer so large stills never allocate a full-frame copy.
 pub(crate) fn convert_rgba8_to_srgb(rgba: &mut [u8], icc: Option<&[u8]>) {
     let Some(profile) = rgb_profile(icc) else { return };
     let Ok(transform) =
@@ -129,15 +132,21 @@ pub(crate) fn convert_rgba8_to_srgb(rgba: &mut [u8], icc: Option<&[u8]>) {
     else {
         return;
     };
-    let mut out = vec![0u8; rgba.len()];
-    if transform.transform(rgba, &mut out).is_ok() {
-        rgba.copy_from_slice(&out);
+    let chunk_len = ICC_CHUNK_PIXELS * 4;
+    let mut scratch = vec![0u8; rgba.len().min(chunk_len)];
+    for chunk in rgba.chunks_mut(chunk_len) {
+        let dst = &mut scratch[..chunk.len()];
+        if transform.transform(chunk, dst).is_err() {
+            return;
+        }
+        chunk.copy_from_slice(dst);
     }
 }
 
-/// Converts 16-bit samples (`channels` 3 or 4 per pixel) to sRGB in place, so
+/// Converts 16-bit samples (`channels` 3 or 4 per pixel) to sRGB in place per chunk, so
 /// a wide-gamut 16-bit picture is not quantised to 8 bits in its own space
-/// first (ProPhoto's 256 steps band in a sky). True if it converted.
+/// first (ProPhoto's 256 steps band in a sky) and never duplicates the full image in RAM.
+/// True if it converted.
 pub(crate) fn convert_rgb16_to_srgb(samples: &mut [u16], channels: usize, icc: Option<&[u8]>) -> bool {
     let Some(profile) = rgb_profile(icc) else { return false };
     let layout = if channels == 4 { Layout::Rgba } else { Layout::Rgb };
@@ -145,11 +154,15 @@ pub(crate) fn convert_rgb16_to_srgb(samples: &mut [u16], channels: usize, icc: O
     else {
         return false;
     };
-    let mut out = vec![0u16; samples.len()];
-    if transform.transform(samples, &mut out).is_err() {
-        return false;
+    let chunk_len = ICC_CHUNK_PIXELS * channels;
+    let mut scratch = vec![0u16; samples.len().min(chunk_len)];
+    for chunk in samples.chunks_mut(chunk_len) {
+        let dst = &mut scratch[..chunk.len()];
+        if transform.transform(chunk, dst).is_err() {
+            return false;
+        }
+        chunk.copy_from_slice(dst);
     }
-    samples.copy_from_slice(&out);
     true
 }
 
@@ -217,6 +230,120 @@ pub fn load_linear_still(
     Ok((linearise(raster.image, raster.icc.as_deref(), orientation), cost))
 }
 
+/// Converts a `DynamicImage` directly into packed `Vec<[f32; 4]>` in one allocation
+/// (or zero copies for `ImageRgba32F`), eliminating the intermediate `into_rgba32f()`
+/// + `.to_vec()` full-frame duplication on large stills.
+fn dynamic_image_to_rgba_f32(image: DynamicImage) -> Vec<[f32; 4]> {
+    use image::DynamicImage as D;
+    const INV_U8: f32 = 1.0 / 255.0;
+    const INV_U16: f32 = 1.0 / 65_535.0;
+
+    let pixel_count = (image.width() as usize).saturating_mul(image.height() as usize);
+    match image {
+        D::ImageRgb8(buf) => {
+            let raw = buf.into_raw();
+            let mut out = Vec::with_capacity(pixel_count);
+            for &[r, g, b] in raw.as_chunks::<3>().0 {
+                out.push([f32::from(r) * INV_U8, f32::from(g) * INV_U8, f32::from(b) * INV_U8, 1.0]);
+            }
+            out
+        }
+        D::ImageRgba8(buf) => {
+            let raw = buf.into_raw();
+            let mut out = Vec::with_capacity(pixel_count);
+            for &[r, g, b, a] in raw.as_chunks::<4>().0 {
+                out.push([
+                    f32::from(r) * INV_U8,
+                    f32::from(g) * INV_U8,
+                    f32::from(b) * INV_U8,
+                    f32::from(a) * INV_U8,
+                ]);
+            }
+            out
+        }
+        D::ImageRgb16(buf) => {
+            let raw = buf.into_raw();
+            let mut out = Vec::with_capacity(pixel_count);
+            for &[r, g, b] in raw.as_chunks::<3>().0 {
+                out.push([f32::from(r) * INV_U16, f32::from(g) * INV_U16, f32::from(b) * INV_U16, 1.0]);
+            }
+            out
+        }
+        D::ImageRgba16(buf) => {
+            let raw = buf.into_raw();
+            let mut out = Vec::with_capacity(pixel_count);
+            for &[r, g, b, a] in raw.as_chunks::<4>().0 {
+                out.push([
+                    f32::from(r) * INV_U16,
+                    f32::from(g) * INV_U16,
+                    f32::from(b) * INV_U16,
+                    f32::from(a) * INV_U16,
+                ]);
+            }
+            out
+        }
+        D::ImageLuma8(buf) => {
+            let raw = buf.into_raw();
+            let mut out = Vec::with_capacity(pixel_count);
+            for y in raw {
+                let v = f32::from(y) * INV_U8;
+                out.push([v, v, v, 1.0]);
+            }
+            out
+        }
+        D::ImageLumaA8(buf) => {
+            let raw = buf.into_raw();
+            let mut out = Vec::with_capacity(pixel_count);
+            for &[y, a] in raw.as_chunks::<2>().0 {
+                let v = f32::from(y) * INV_U8;
+                out.push([v, v, v, f32::from(a) * INV_U8]);
+            }
+            out
+        }
+        D::ImageLuma16(buf) => {
+            let raw = buf.into_raw();
+            let mut out = Vec::with_capacity(pixel_count);
+            for y in raw {
+                let v = f32::from(y) * INV_U16;
+                out.push([v, v, v, 1.0]);
+            }
+            out
+        }
+        D::ImageLumaA16(buf) => {
+            let raw = buf.into_raw();
+            let mut out = Vec::with_capacity(pixel_count);
+            for &[y, a] in raw.as_chunks::<2>().0 {
+                let v = f32::from(y) * INV_U16;
+                out.push([v, v, v, f32::from(a) * INV_U16]);
+            }
+            out
+        }
+        D::ImageRgb32F(buf) => {
+            let raw = buf.into_raw();
+            let mut out = Vec::with_capacity(pixel_count);
+            for &[r, g, b] in raw.as_chunks::<3>().0 {
+                out.push([r, g, b, 1.0]);
+            }
+            out
+        }
+        D::ImageRgba32F(buf) => {
+            let raw = buf.into_raw();
+            if raw.len().is_multiple_of(4) && raw.capacity().is_multiple_of(4) {
+                let (ptr, len, cap) = raw.into_raw_parts();
+                // SAFETY: `[f32; 4]` has the same alignment as `f32` and exactly 4× its size;
+                // both `len` and `cap` are multiples of 4 so the allocation layout is identical.
+                unsafe { Vec::from_raw_parts(ptr.cast::<[f32; 4]>(), len / 4, cap / 4) }
+            } else {
+                raw.as_chunks::<4>().0.to_vec()
+            }
+        }
+        other => {
+            let raw = other.into_rgba32f().into_raw();
+            raw.as_chunks::<4>().0.to_vec()
+        }
+    }
+}
+
 /// Turns decoded samples into scene-linear sRGB floats.
 pub(crate) fn linearise(image: DynamicImage, icc: Option<&[u8]>, orientation: u16) -> LinearStill {
     use image::DynamicImage as D;
@@ -226,8 +353,7 @@ pub(crate) fn linearise(image: DynamicImage, icc: Option<&[u8]>, orientation: u1
         _ => 8,
     };
     let (width, height) = (image.width(), image.height());
-    let float = image.into_rgba32f();
-    let mut rgba: Vec<[f32; 4]> = float.into_raw().as_chunks::<4>().0.to_vec();
+    let mut rgba = dynamic_image_to_rgba_f32(image);
 
     let profile = rgb_profile(icc);
     let colour = match &profile {
@@ -267,15 +393,21 @@ fn through_engine(profile: &ColorProfile, rgba: &mut [[f32; 4]]) -> bool {
     };
     let lut = Curve::srgb();
     let mut ok = true;
-    // Row-sized pieces keep the scratch buffers small.
-    for piece in rgba.chunks_mut(16 * 1024) {
-        let src: Vec<f32> = piece.iter().flat_map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0), p[3]]).collect();
-        let mut dst = vec![0.0f32; src.len()];
-        if transform.transform(&src, &mut dst).is_err() {
+    // Reuse row-sized scratch buffers across chunks so large images never allocate per chunk.
+    let cap = rgba.len().min(ICC_CHUNK_PIXELS) * 4;
+    let mut src = Vec::with_capacity(cap);
+    let mut dst = vec![0.0f32; cap];
+    for piece in rgba.chunks_mut(ICC_CHUNK_PIXELS) {
+        src.clear();
+        for p in piece.iter() {
+            src.extend_from_slice(&[p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0), p[3]]);
+        }
+        let dst_slice = &mut dst[..src.len()];
+        if transform.transform(&src, dst_slice).is_err() {
             ok = false;
             break;
         }
-        for (px, out) in piece.iter_mut().zip(dst.as_chunks::<4>().0) {
+        for (px, out) in piece.iter_mut().zip(dst_slice.as_chunks::<4>().0) {
             *px = [lut.eval(out[0]), lut.eval(out[1]), lut.eval(out[2]), px[3]];
         }
     }
@@ -422,5 +554,32 @@ mod tests {
         let mut untouched = before;
         convert_rgba8_to_srgb(&mut untouched, None);
         assert_eq!(untouched, before);
+
+        // Multi-chunk in-place ICC conversion (> ICC_CHUNK_PIXELS) converts every chunk uniformly.
+        let n_pixels = ICC_CHUNK_PIXELS + 37;
+        let mut big8 = vec![0u8; n_pixels * 4];
+        for chunk in big8.as_chunks_mut::<4>().0 {
+            *chunk = before;
+        }
+        convert_rgba8_to_srgb(&mut big8, Some(&p3_icc));
+        assert_eq!(&big8[..4], &px);
+        assert_eq!(&big8[(n_pixels - 1) * 4..], &px);
+
+        let mut big16 = vec![0u16; n_pixels * 3];
+        for chunk in big16.as_chunks_mut::<3>().0 {
+            *chunk = [50_000, 10_000, 10_000];
+        }
+        assert!(convert_rgb16_to_srgb(&mut big16, 3, Some(&p3_icc)));
+        assert_eq!(&big16[..3], &big16[(n_pixels - 1) * 3..]);
+        assert!(big16[0] > 50_000 && big16[1] < 10_000);
+
+        // Zero-copy ImageRgba32F path in linearise preserves linear floats exactly.
+        let f32_img = DynamicImage::ImageRgba32F(
+            ImageBuffer::from_raw(2, 1, vec![0.25, 0.5, 0.75, 1.0, 1.2, -0.1, 0.0, 0.5]).unwrap(),
+        );
+        let lin32 = linearise(f32_img, None, 1);
+        assert_eq!(lin32.source_bits, 32);
+        assert_eq!(lin32.rgba[0], [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(lin32.rgba[1], [1.2, -0.1, 0.0, 0.5]);
     }
 }

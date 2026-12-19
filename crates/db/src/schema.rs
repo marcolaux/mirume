@@ -30,6 +30,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { id: "rust.v4.xmp_dismiss", run: v4_xmp_dismiss },
     Migration { id: "rust.v5.perf_indexes", run: v5_perf_indexes },
     Migration { id: "rust.v6.root_selection", run: v6_root_selection },
+    Migration { id: "rust.v7.query_indexes", run: v7_query_indexes },
 ];
 
 /// Every GRDB migration identifier shipped by the Swift app (`v1` through `v22`).
@@ -579,6 +580,20 @@ pub(crate) fn v6_root_selection(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             relative_path TEXT    NOT NULL,
             PRIMARY KEY (root_key, relative_path)
         ) WITHOUT ROWID;
+        ",
+    )
+}
+
+/// Query performance indexes (`rust.v7.query_indexes`):
+/// - partial index on `file(size)` for duplicate candidate narrowing
+/// - composite index on `file_tag(source, tag_key, file_key)` for tag filtering and counts
+/// - index on `file_metadata(capture_date)` for capture-date ordering and range predicates
+pub(crate) fn v7_query_indexes(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_file_size_present ON file(size) WHERE missing_since IS NULL AND size > 0;
+        CREATE INDEX IF NOT EXISTS idx_file_tag_source_key ON file_tag(source, tag_key, file_key);
+        CREATE INDEX IF NOT EXISTS idx_file_metadata_capture_date ON file_metadata(capture_date);
         ",
     )
 }

@@ -1708,3 +1708,92 @@ fn a_partial_root_is_created_with_its_list_and_never_narrows_a_whole_one() {
     lib.add_partial_root("/photos", &volume(), &["x.jpg".into()]).unwrap();
     assert_eq!(lib.root_selection(whole.key).unwrap(), None, "a whole-folder root stays whole");
 }
+
+#[test]
+fn v7_query_indexes_albums_group_by_and_smart_album_counts_parity() {
+    use mirume_core::smart_album::{SmartAlbumField, SmartAlbumOperator, SmartAlbumPredicate, SmartAlbumRule, SmartAlbumValue};
+
+    let lib = Library::open_in_memory().unwrap();
+
+    // Verify all 3 rust.v7.query_indexes exist in sqlite_master.
+    let expected_indexes = [
+        "idx_file_size_present",
+        "idx_file_tag_source_key",
+        "idx_file_metadata_capture_date",
+    ];
+    for idx_name in expected_indexes {
+        let exists: bool = lib
+            .read(|c| {
+                let n: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [idx_name],
+                    |r| r.get(0),
+                )?;
+                Ok(n == 1)
+            })
+            .unwrap();
+        assert!(exists, "rust.v7.query_indexes must create index {idx_name}");
+    }
+
+    // Empty library smart album count returns 0 (never NULL error).
+    let pred_5star = SmartAlbumPredicate::all([SmartAlbumRule::new(
+        SmartAlbumField::Rating,
+        SmartAlbumOperator::Equals,
+        SmartAlbumValue::Int(5),
+    )]);
+    let pred_iso = SmartAlbumPredicate::all([SmartAlbumRule::new(
+        SmartAlbumField::Iso,
+        SmartAlbumOperator::GreaterThanOrEqual,
+        SmartAlbumValue::Int(800),
+    )]);
+    let sa_stars = lib.create_smart_album("Five Stars", &pred_5star, None).unwrap();
+    let sa_iso = lib.create_smart_album("High ISO", &pred_iso, None).unwrap();
+    let empty_counts = lib.smart_album_counts().unwrap();
+    assert_eq!(empty_counts.get(&sa_stars.key), Some(&0));
+    assert_eq!(empty_counts.get(&sa_iso.key), Some(&0));
+
+    // Populate roots, files, ratings, metadata, bin, missing, and albums.
+    let root = lib.add_root("/shoot-v7", &volume()).unwrap();
+    let keys = lib
+        .apply_listing(
+            root.key,
+            &root.volume_id,
+            &[
+                file("a.arw", 1000, 10.0),
+                file("b.arw", 1000, 20.0),
+                file("c.jpg", 500, 30.0),
+                file("d.jpg", 600, 40.0),
+            ],
+            &[],
+        )
+        .unwrap();
+    lib.set_rating(keys[0], Some(5)).unwrap();
+    lib.set_rating(keys[1], Some(5)).unwrap();
+    lib.set_binned(keys[1], true).unwrap();
+    lib.mark_missing(&[keys[2]]).unwrap();
+    lib.write_metadata(&[(
+        keys[0],
+        FileMetadata { iso: Some(1600), capture_date: Some(1_700_000_000.0), ..Default::default() },
+    )])
+    .unwrap();
+
+    // Albums: empty album, mixed album (present + binned + missing), and ordering by name COLLATE NOCASE.
+    let alb_zeta = lib.create_album("zeta", None).unwrap();
+    let alb_alpha = lib.create_album("Alpha", None).unwrap();
+    let alb_empty = lib.create_album("middle", None).unwrap();
+    lib.add_to_album_batch(alb_zeta.key, &keys).unwrap(); // keys[0] & keys[3] are present+unbinned -> 2
+    lib.add_to_album(alb_alpha.key, keys[1]).unwrap(); // binned -> 0
+    lib.add_to_album(alb_alpha.key, keys[2]).unwrap(); // missing -> 0
+
+    let albums = lib.albums().unwrap();
+    let summary: Vec<(&str, i64)> = albums.iter().map(|a| (a.name.as_str(), a.member_count)).collect();
+    assert_eq!(summary, vec![("Alpha", 0), ("middle", 0), ("zeta", 2)]);
+    assert_eq!(albums[1].key, alb_empty.key);
+
+    // Multi-album single-pass smart_album_counts parity against smart_album_file_keys.
+    let counts = lib.smart_album_counts().unwrap();
+    assert_eq!(counts.get(&sa_stars.key), Some(&(lib.smart_album_file_keys(&pred_5star).unwrap().len() as i64)));
+    assert_eq!(counts.get(&sa_iso.key), Some(&(lib.smart_album_file_keys(&pred_iso).unwrap().len() as i64)));
+    assert_eq!(counts.get(&sa_stars.key), Some(&1)); // keys[1] is binned
+    assert_eq!(counts.get(&sa_iso.key), Some(&1)); // keys[3] has NULL iso
+}

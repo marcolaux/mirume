@@ -26,6 +26,16 @@ pub const EFFECTIVE_REJECTED_EXPR: &str =
 /// Effective color label SQL expression: user `rating` row wins over external XMP.
 pub const EFFECTIVE_LABEL_EXPR: &str = "(CASE WHEN r.file_key IS NOT NULL THEN r.label ELSE m.external_label END)";
 
+/// Shared base `WHERE` filter applied to every smart album query:
+/// present displayable media (`photo`/`raw`/`video`), not binned, not locked in
+/// Immich, and not residing on a camera card volume. Expects alias `f` (`file`).
+pub const SMART_ALBUM_BASE_WHERE: &str =
+    "f.missing_since IS NULL \
+     AND f.kind IN ('photo', 'raw', 'video') \
+     AND NOT EXISTS (SELECT 1 FROM file_bin fb WHERE fb.file_key = f.key) \
+     AND NOT EXISTS (SELECT 1 FROM immich_asset ia WHERE ia.file_key = f.key AND ia.visibility = 'locked') \
+     AND NOT EXISTS (SELECT 1 FROM root rt JOIN volume v ON v.id = rt.volume_id WHERE rt.key = f.root_key AND v.is_card = 1)";
+
 /// Parameterized SQL predicate fragment produced by [`SmartAlbumSqlCompiler`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompiledSql {
@@ -51,15 +61,7 @@ impl SmartAlbumSqlCompiler {
     pub fn compile(predicate: &SmartAlbumPredicate, now_secs: f64) -> CompiledSql {
         let tree = Self::compile_node(predicate, now_secs);
         CompiledSql {
-            sql: format!(
-                "(f.missing_since IS NULL \
-                 AND f.kind != 'companion' \
-                 AND f.key NOT IN (SELECT file_key FROM file_bin) \
-                 AND NOT EXISTS (SELECT 1 FROM immich_asset ia WHERE ia.file_key = f.key AND ia.visibility = 'locked') \
-                 AND NOT EXISTS (SELECT 1 FROM root rt JOIN volume v ON v.id = rt.volume_id WHERE rt.key = f.root_key AND v.is_card = 1) \
-                 AND ({}))",
-                tree.sql
-            ),
+            sql: format!("({SMART_ALBUM_BASE_WHERE} AND ({}))", tree.sql),
             params: tree.params,
         }
     }
@@ -459,11 +461,7 @@ fn compile_any_text(op: SmartAlbumOperator, value: &SmartAlbumValue) -> Compiled
 
 const SMART_ALBUM_FROM: &str = "file f \
     LEFT JOIN file_metadata m ON m.file_key = f.key \
-    LEFT JOIN rating r ON r.file_key = f.key \
-    JOIN volume v ON v.id = f.volume_id";
-
-const SMART_ALBUM_BASE_WHERE: &str =
-    "f.missing_since IS NULL AND f.kind IN ('photo', 'raw', 'video') AND v.is_card = 0 AND f.key NOT IN (SELECT file_key FROM file_bin)";
+    LEFT JOIN rating r ON r.file_key = f.key";
 
 impl Library {
     // ---- Album Group CRUD ----
@@ -779,7 +777,7 @@ impl Library {
     pub fn smart_album_file_keys_at(&self, predicate: &SmartAlbumPredicate, now_secs: f64) -> Result<Vec<i64>> {
         let compiled = SmartAlbumSqlCompiler::compile(predicate, now_secs);
         let sql = format!(
-            "SELECT f.key FROM {SMART_ALBUM_FROM} WHERE ({SMART_ALBUM_BASE_WHERE}) AND ({}) \
+            "SELECT f.key FROM {SMART_ALBUM_FROM} WHERE {} \
              ORDER BY f.modification_date, f.filename_lower, f.key",
             compiled.sql
         );
@@ -796,10 +794,7 @@ impl Library {
     /// materialising or sorting every matching `file.key`.
     pub fn smart_album_match_count(&self, predicate: &SmartAlbumPredicate) -> Result<usize> {
         let compiled = SmartAlbumSqlCompiler::compile(predicate, now());
-        let sql = format!(
-            "SELECT COUNT(*) FROM {SMART_ALBUM_FROM} WHERE ({SMART_ALBUM_BASE_WHERE}) AND ({})",
-            compiled.sql
-        );
+        let sql = format!("SELECT COUNT(*) FROM {SMART_ALBUM_FROM} WHERE {}", compiled.sql);
         self.read(|c| {
             let n: i64 = c.query_row(&sql, params_from_iter(compiled.params.iter()), |r| r.get(0))?;
             Ok(n.max(0) as usize)
@@ -816,21 +811,65 @@ impl Library {
         if albums.is_empty() {
             return Ok(HashMap::new());
         }
+        // Compile all valid predicates first, then evaluate up to 32 albums per
+        // single-pass aggregate query so the base table scan + joins run once.
+        const MAX_ALBUMS_PER_QUERY: usize = 32;
+        const MAX_PARAMS_PER_QUERY: usize = 500;
+
+        let mut counts = HashMap::with_capacity(albums.len());
+        let mut compiled_albums: Vec<(i64, CompiledSql)> = Vec::with_capacity(albums.len());
+        for album in &albums {
+            let Ok(pred) = serde_json::from_str::<SmartAlbumPredicate>(&album.predicate_json) else {
+                counts.insert(album.key, 0);
+                continue;
+            };
+            compiled_albums.push((album.key, SmartAlbumSqlCompiler::compile_node(&pred, now_secs)));
+        }
+        if compiled_albums.is_empty() {
+            return Ok(counts);
+        }
+
         self.read(|c| {
-            let mut counts = HashMap::with_capacity(albums.len());
-            for album in &albums {
-                let Ok(pred) = serde_json::from_str::<SmartAlbumPredicate>(&album.predicate_json) else {
-                    counts.insert(album.key, 0);
-                    continue;
-                };
-                let compiled = SmartAlbumSqlCompiler::compile(&pred, now_secs);
+            let mut batch_keys: Vec<i64> = Vec::with_capacity(MAX_ALBUMS_PER_QUERY);
+            let mut batch_exprs: Vec<String> = Vec::with_capacity(MAX_ALBUMS_PER_QUERY);
+            let mut batch_params: Vec<SqlValue> = Vec::new();
+
+            let flush = |keys: &mut Vec<i64>,
+                         exprs: &mut Vec<String>,
+                         params: &mut Vec<SqlValue>,
+                         out: &mut HashMap<i64, i64>|
+             -> Result<()> {
+                if keys.is_empty() {
+                    return Ok(());
+                }
                 let sql = format!(
-                    "SELECT COUNT(*) FROM {SMART_ALBUM_FROM} WHERE ({SMART_ALBUM_BASE_WHERE}) AND ({})",
-                    compiled.sql
+                    "SELECT {} FROM {SMART_ALBUM_FROM} WHERE {SMART_ALBUM_BASE_WHERE}",
+                    exprs.join(", ")
                 );
-                let n: i64 = c.query_row(&sql, params_from_iter(compiled.params.iter()), |r| r.get(0))?;
-                counts.insert(album.key, n);
+                let row_counts: Vec<i64> = c.query_row(&sql, params_from_iter(params.iter()), |r| {
+                    (0..keys.len()).map(|i| r.get::<_, i64>(i)).collect()
+                })?;
+                for (&album_key, n) in keys.iter().zip(row_counts) {
+                    out.insert(album_key, n);
+                }
+                keys.clear();
+                exprs.clear();
+                params.clear();
+                Ok(())
+            };
+
+            for (album_key, compiled) in compiled_albums {
+                if !batch_keys.is_empty()
+                    && (batch_keys.len() >= MAX_ALBUMS_PER_QUERY
+                        || batch_params.len() + compiled.params.len() > MAX_PARAMS_PER_QUERY)
+                {
+                    flush(&mut batch_keys, &mut batch_exprs, &mut batch_params, &mut counts)?;
+                }
+                batch_keys.push(album_key);
+                batch_exprs.push(format!("COALESCE(SUM(CASE WHEN ({}) THEN 1 ELSE 0 END), 0)", compiled.sql));
+                batch_params.extend(compiled.params);
             }
+            flush(&mut batch_keys, &mut batch_exprs, &mut batch_params, &mut counts)?;
             Ok(counts)
         })
     }

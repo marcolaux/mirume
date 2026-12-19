@@ -28,6 +28,13 @@ pub const DEFAULT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Default in-memory hot LRU entry cap for [`CachedVisionService`].
 pub const DEFAULT_MEMORY_LRU_CAPACITY: usize = 64;
 
+/// Minimum interval (ms) before a hot `get_raw` executes an `UPDATE updated_at`
+/// in SQLite, avoiding write-lock contention on repeated reads.
+const TOUCH_THROTTLE_MS: i64 = 60_000;
+
+/// Cap on deferred in-memory LRU touch timestamps held between evictions.
+const MAX_PENDING_TOUCHES: usize = 4096;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS ai_mask_cache (
     cache_key TEXT PRIMARY KEY,
@@ -294,12 +301,18 @@ fn decode_instances(payload: &[u8], width: u32, height: u32) -> MlResult<Instanc
 
 // ---- Persistent SQLite cache (`thumbs.sqlite` `ai_mask_cache`) -------------------
 
+struct CacheState {
+    conn: Connection,
+    pending_touches: HashMap<String, i64>,
+}
+
 /// Persistent SQLite cache (`ai_mask_cache` table inside `thumbs.sqlite`) with
 /// [`WriteGate`] enforcement and byte-budget LRU eviction.
 pub struct AiMaskCache {
-    conn: Mutex<Connection>,
+    state: Mutex<CacheState>,
     path: Option<PathBuf>,
     max_bytes: u64,
+    total_payload_bytes: AtomicU64,
     clock: AtomicI64,
 }
 
@@ -353,13 +366,17 @@ impl AiMaskCache {
         configure_connection(&conn, true)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
-        let max_ts: i64 = conn
-            .query_row("SELECT COALESCE(MAX(updated_at), 0) FROM ai_mask_cache", [], |r| r.get(0))?;
+        let (initial_bytes, max_ts): (i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(length(payload)), 0), COALESCE(MAX(updated_at), 0) FROM ai_mask_cache",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
 
         Ok(Self {
-            conn: Mutex::new(conn),
+            state: Mutex::new(CacheState { conn, pending_touches: HashMap::new() }),
             path: Some(checked),
             max_bytes,
+            total_payload_bytes: AtomicU64::new(initial_bytes.max(0) as u64),
             clock: AtomicI64::new(max_ts.max(unix_millis())),
         })
     }
@@ -375,9 +392,10 @@ impl AiMaskCache {
         configure_connection(&conn, false)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            state: Mutex::new(CacheState { conn, pending_touches: HashMap::new() }),
             path: None,
             max_bytes,
+            total_payload_bytes: AtomicU64::new(0),
             clock: AtomicI64::new(unix_millis()),
         })
     }
@@ -413,8 +431,15 @@ impl AiMaskCache {
         payload: &[u8],
     ) -> MlResult<()> {
         let ts = self.next_timestamp();
-        let mut conn = lock(&self.conn);
+        let mut state = lock(&self.state);
+        let CacheState { conn, pending_touches } = &mut *state;
         let tx = conn.transaction()?;
+        let old_len: u64 = tx
+            .prepare_cached("SELECT length(payload) FROM ai_mask_cache WHERE cache_key = ?1")?
+            .query_row(params![cache_key], |r| r.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(0)
+            .max(0) as u64;
         {
             let mut st = tx.prepare_cached(
                 "INSERT INTO ai_mask_cache (cache_key, kind, source_hash, width, height, payload, updated_at)
@@ -437,32 +462,64 @@ impl AiMaskCache {
                 ts
             ])?;
         }
-        evict_lru_in_tx(&tx, self.max_bytes, cache_key)?;
+        let mut running_total = self
+            .total_payload_bytes
+            .load(Ordering::Acquire)
+            .saturating_sub(old_len)
+            .saturating_add(payload.len() as u64);
+        let flushed_touches = evict_lru_in_tx(
+            &tx,
+            self.max_bytes,
+            cache_key,
+            &mut running_total,
+            pending_touches,
+        )?;
         tx.commit()?;
+        self.total_payload_bytes.store(running_total, Ordering::Release);
+        if flushed_touches {
+            pending_touches.clear();
+        } else {
+            pending_touches.remove(cache_key);
+        }
         Ok(())
     }
 
-    /// Fetches a raw cache row and refreshes its `updated_at` LRU timestamp.
+    /// Fetches a raw cache row and throttles `updated_at` writes to once per 60 seconds
+    /// per entry so hot cache reads never acquire a SQLite write lock.
     fn get_raw(&self, cache_key: &str, expected_kind: MaskKind) -> MlResult<Option<(u32, u32, Vec<u8>)>> {
-        let conn = lock(&self.conn);
-        let row: Option<(i64, i64, Vec<u8>)> = {
-            let mut st = conn.prepare_cached(
-                "SELECT width, height, payload FROM ai_mask_cache WHERE cache_key = ?1 AND kind = ?2",
+        let mut state = lock(&self.state);
+        let row: Option<(i64, i64, Vec<u8>, i64)> = {
+            let mut st = state.conn.prepare_cached(
+                "SELECT width, height, payload, updated_at FROM ai_mask_cache WHERE cache_key = ?1 AND kind = ?2",
             )?;
             st.query_row(params![cache_key, expected_kind.as_str()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()?
         };
 
-        let Some((w, h, payload)) = row else {
+        let Some((w, h, payload, existing_updated_at)) = row else {
             return Ok(None);
         };
-        let ts = self.next_timestamp();
-        let mut touch = conn.prepare_cached(
-            "UPDATE ai_mask_cache SET updated_at = ?1 WHERE cache_key = ?2",
-        )?;
-        let _ = touch.execute(params![ts, cache_key]);
+        let now_ms = unix_millis();
+        if now_ms.saturating_sub(existing_updated_at) > TOUCH_THROTTLE_MS {
+            let ts = self.next_timestamp();
+            {
+                let mut touch = state.conn.prepare_cached(
+                    "UPDATE ai_mask_cache SET updated_at = ?1 WHERE cache_key = ?2",
+                )?;
+                let _ = touch.execute(params![ts, cache_key]);
+            }
+            state.pending_touches.remove(cache_key);
+        } else {
+            let ts = self.next_timestamp();
+            if state.pending_touches.len() >= MAX_PENDING_TOUCHES
+                && !state.pending_touches.contains_key(cache_key)
+            {
+                state.pending_touches.clear();
+            }
+            state.pending_touches.insert(cache_key.to_owned(), ts);
+        }
 
         let width = u32::try_from(w).map_err(|_| MlError::Cache("negative cached width".into()))?;
         let height = u32::try_from(h).map_err(|_| MlError::Cache("negative cached height".into()))?;
@@ -576,37 +633,47 @@ impl AiMaskCache {
 
     /// Deletes all cached entries for a given `source_hash`.
     pub fn remove_for_source(&self, source_hash: &str) -> MlResult<usize> {
-        let conn = lock(&self.conn);
-        let deleted = conn.execute(
+        let mut state = lock(&self.state);
+        let tx = state.conn.transaction()?;
+        let removed_bytes: u64 = tx
+            .prepare_cached(
+                "SELECT COALESCE(SUM(length(payload)), 0) FROM ai_mask_cache WHERE source_hash = ?1",
+            )?
+            .query_row(params![source_hash], |r| r.get::<_, i64>(0))?
+            .max(0) as u64;
+        let deleted = tx.execute(
             "DELETE FROM ai_mask_cache WHERE source_hash = ?1",
             params![source_hash],
         )?;
+        tx.commit()?;
+        if removed_bytes > 0 {
+            let _ = self.total_payload_bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(removed_bytes))
+            });
+        }
+        state.pending_touches.clear();
         Ok(deleted)
     }
 
     /// Removes every entry from `ai_mask_cache`.
     pub fn clear(&self) -> MlResult<usize> {
-        let conn = lock(&self.conn);
-        let deleted = conn.execute("DELETE FROM ai_mask_cache", [])?;
+        let mut state = lock(&self.state);
+        let deleted = state.conn.execute("DELETE FROM ai_mask_cache", [])?;
+        self.total_payload_bytes.store(0, Ordering::Release);
+        state.pending_touches.clear();
         Ok(deleted)
     }
 
     /// Total number of cached entries currently stored in SQLite.
     pub fn count(&self) -> MlResult<usize> {
-        let conn = lock(&self.conn);
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM ai_mask_cache", [], |r| r.get(0))?;
+        let state = lock(&self.state);
+        let n: i64 = state.conn.query_row("SELECT COUNT(*) FROM ai_mask_cache", [], |r| r.get(0))?;
         Ok(n.max(0) as usize)
     }
 
-    /// Total compressed payload bytes currently stored in `ai_mask_cache`.
+    /// Total compressed payload bytes currently stored in `ai_mask_cache` (O(1) atomic counter).
     pub fn total_bytes(&self) -> MlResult<u64> {
-        let conn = lock(&self.conn);
-        let n: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(length(payload)), 0) FROM ai_mask_cache",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(n.max(0) as u64)
+        Ok(self.total_payload_bytes.load(Ordering::Acquire))
     }
 }
 
@@ -614,38 +681,52 @@ fn evict_lru_in_tx(
     tx: &rusqlite::Transaction<'_>,
     max_bytes: u64,
     keep_key: &str,
-) -> MlResult<()> {
-    let mut total: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(length(payload)), 0) FROM ai_mask_cache",
-        [],
-        |r| r.get(0),
-    )?;
-    if total <= 0 || (total as u64) <= max_bytes {
-        return Ok(());
+    total_bytes: &mut u64,
+    pending_touches: &HashMap<String, i64>,
+) -> MlResult<bool> {
+    if *total_bytes <= max_bytes {
+        return Ok(false);
     }
 
-    let mut candidates: Vec<(String, i64)> = Vec::new();
-    {
-        let mut st = tx.prepare_cached(
-            "SELECT cache_key, length(payload) FROM ai_mask_cache
-             WHERE cache_key != ?1
-             ORDER BY updated_at ASC",
+    // Flush deferred hot-read LRU timestamps inside this eviction transaction so
+    // recently-read entries are never evicted ahead of colder rows.
+    if !pending_touches.is_empty() {
+        let mut touch = tx.prepare_cached(
+            "UPDATE ai_mask_cache SET updated_at = ?1 WHERE cache_key = ?2 AND updated_at < ?1",
         )?;
-        let mut rows = st.query(params![keep_key])?;
-        while let Some(row) = rows.next()? {
-            candidates.push((row.get(0)?, row.get(1)?));
+        for (key, &ts) in pending_touches {
+            if key != keep_key {
+                let _ = touch.execute(params![ts, key]);
+            }
         }
     }
 
     let mut del = tx.prepare_cached("DELETE FROM ai_mask_cache WHERE cache_key = ?1")?;
-    for (key, size) in candidates {
-        if (total as u64) <= max_bytes {
+    while *total_bytes > max_bytes {
+        let candidates: Vec<(String, u64)> = {
+            let mut st = tx.prepare_cached(
+                "SELECT cache_key, length(payload) FROM ai_mask_cache
+                 WHERE cache_key != ?1
+                 ORDER BY updated_at ASC
+                 LIMIT 256",
+            )?;
+            st.query_map(params![keep_key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if candidates.is_empty() {
             break;
         }
-        del.execute(params![key])?;
-        total = (total - size).max(0);
+        for (key, size) in candidates {
+            if *total_bytes <= max_bytes {
+                break;
+            }
+            del.execute(params![key])?;
+            *total_bytes = total_bytes.saturating_sub(size);
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 // ---- CachedVisionService (hot in-memory LRU + SQLite cache + VisionBackend) ------
@@ -960,5 +1041,92 @@ impl CachedVisionService {
         self.cache.put_horizon(&key, source_hash, angle)?;
         lock(&self.hot).insert(key, source_hash.to_owned(), HotValue::Horizon(angle));
         Ok(angle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttled_updated_at_touch_and_atomic_payload_byte_tracking() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let gate = WriteGate::new();
+        gate.allow(&own).unwrap();
+        let db_path = own.join("thumbs.sqlite");
+
+        let cache = AiMaskCache::open(&db_path, &gate).unwrap();
+        let k1 = build_cache_key("src-1", 1, MaskKind::Subject, None);
+        let k2 = build_cache_key("src-2", 1, MaskKind::Subject, None);
+
+        let mask1 = R8Mask::filled(16, 16, 200);
+        let mask2 = R8Mask::new(16, 16, (0..256).map(|i| (i * 73 % 256) as u8).collect()).unwrap();
+
+        cache.put_mask(&k1, MaskKind::Subject, "src-1", &mask1).unwrap();
+        cache.put_mask(&k2, MaskKind::Subject, "src-2", &mask2).unwrap();
+
+        let sql_sum = |c: &AiMaskCache| -> u64 {
+            let st = lock(&c.state);
+            let n: i64 = st
+                .conn
+                .query_row("SELECT COALESCE(SUM(length(payload)), 0) FROM ai_mask_cache", [], |r| r.get(0))
+                .unwrap();
+            n as u64
+        };
+        let get_updated_at = |c: &AiMaskCache, key: &str| -> i64 {
+            let st = lock(&c.state);
+            st.conn
+                .query_row("SELECT updated_at FROM ai_mask_cache WHERE cache_key = ?1", [key], |r| r.get(0))
+                .unwrap()
+        };
+
+        // Atomic total_payload_bytes matches SQLite sum on insert.
+        assert_eq!(cache.total_bytes().unwrap(), sql_sum(&cache));
+        assert!(cache.total_bytes().unwrap() > 0);
+
+        // Hot read within 60 seconds must NOT execute an UPDATE on updated_at in SQLite.
+        let initial_ts = get_updated_at(&cache, &k1);
+        assert!(cache.get_mask(&k1, MaskKind::Subject).unwrap().is_some());
+        assert_eq!(
+            get_updated_at(&cache, &k1),
+            initial_ts,
+            "hot read within 60s must not write updated_at to SQLite"
+        );
+
+        // Backdate updated_at by 120 seconds; next read MUST refresh updated_at in SQLite.
+        let stale_ts = unix_millis() - 120_000;
+        {
+            let st = lock(&cache.state);
+            st.conn
+                .execute("UPDATE ai_mask_cache SET updated_at = ?1 WHERE cache_key = ?2", params![stale_ts, &k1])
+                .unwrap();
+        }
+        assert!(cache.get_mask(&k1, MaskKind::Subject).unwrap().is_some());
+        assert!(
+            get_updated_at(&cache, &k1) > stale_ts + 60_000,
+            "stale read (> 60s old) must refresh updated_at in SQLite"
+        );
+
+        // Overwrite existing key with larger payload -> atomic counter stays exact.
+        cache.put_mask(&k1, MaskKind::Subject, "src-1", &mask2).unwrap();
+        assert_eq!(cache.total_bytes().unwrap(), sql_sum(&cache));
+
+        // Reopen initializes AtomicU64 from SQLite accurately.
+        let expected_bytes = cache.total_bytes().unwrap();
+        drop(cache);
+        let reopened = AiMaskCache::open(&db_path, &gate).unwrap();
+        assert_eq!(reopened.total_bytes().unwrap(), expected_bytes);
+        assert_eq!(reopened.total_bytes().unwrap(), sql_sum(&reopened));
+
+        // remove_for_source updates AtomicU64 accurately.
+        assert_eq!(reopened.remove_for_source("src-1").unwrap(), 1);
+        assert_eq!(reopened.total_bytes().unwrap(), sql_sum(&reopened));
+
+        // clear resets AtomicU64 to 0.
+        reopened.clear().unwrap();
+        assert_eq!(reopened.total_bytes().unwrap(), 0);
+        assert_eq!(sql_sum(&reopened), 0);
     }
 }

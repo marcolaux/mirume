@@ -84,9 +84,11 @@ impl LruState {
     }
 }
 
-/// Thread-safe on-demand metadata reader with a 48-entry `(file_key, size)` LRU cache.
+/// Thread-safe on-demand metadata reader with a 48-entry `(file_key, size)` LRU cache
+/// and a reusable prefix read buffer to avoid per-file 1 MiB heap churn.
 pub struct MetadataReader {
     lru: Mutex<LruState>,
+    scratch: Mutex<Vec<u8>>,
 }
 
 impl Default for MetadataReader {
@@ -99,7 +101,7 @@ impl MetadataReader {
     pub const CAPACITY: usize = CACHE_CAPACITY;
 
     pub fn new() -> Self {
-        Self { lru: Mutex::new(LruState::default()) }
+        Self { lru: Mutex::new(LruState::default()), scratch: Mutex::new(Vec::new()) }
     }
 
     /// Reads (or returns cached) complete metadata for one file via `fs`.
@@ -115,7 +117,14 @@ impl MetadataReader {
         if let Some(hit) = self.lru.lock().unwrap_or_else(|e| e.into_inner()).get(cache_key) {
             return hit;
         }
-        let result = read_uncached(fs, path, kind);
+        let mut scratch_buf = std::mem::take(&mut *self.scratch.lock().unwrap_or_else(|e| e.into_inner()));
+        let result = read_uncached_with_buf(fs, path, kind, &mut scratch_buf);
+        if scratch_buf.capacity() <= STILL_PREFIX_BYTES {
+            let mut slot = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.capacity() < scratch_buf.capacity() {
+                *slot = scratch_buf;
+            }
+        }
         self.lru
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -136,6 +145,11 @@ impl MetadataReader {
 
 /// Reads complete metadata without consulting any cache.
 pub fn read_uncached(fs: &dyn SourceFs, path: &Path, kind: MediaKind) -> FullMetadata {
+    let mut buf = Vec::new();
+    read_uncached_with_buf(fs, path, kind, &mut buf)
+}
+
+fn read_uncached_with_buf(fs: &dyn SourceFs, path: &Path, kind: MediaKind, buf: &mut Vec<u8>) -> FullMetadata {
     if kind == MediaKind::Sidecar {
         return FullMetadata {
             groups: Vec::new(),
@@ -150,7 +164,7 @@ pub fn read_uncached(fs: &dyn SourceFs, path: &Path, kind: MediaKind) -> FullMet
     };
     let file_size = file.len().unwrap_or(0);
     match kind {
-        MediaKind::Image | MediaKind::Raw => read_still_metadata(&mut file, file_size),
+        MediaKind::Image | MediaKind::Raw => read_still_metadata(&mut file, file_size, buf),
         MediaKind::Video => read_video_metadata(&mut file, file_size),
         MediaKind::Sidecar => FullMetadata::default(),
     }
@@ -158,9 +172,14 @@ pub fn read_uncached(fs: &dyn SourceFs, path: &Path, kind: MediaKind) -> FullMet
 
 // ---- Stills: EXIF, TIFF, GPS Location, IPTC IIM, MakerNotes ----
 
-fn read_still_metadata(file: &mut SourceFile, file_size: u64) -> FullMetadata {
-    let mut buf = vec![0u8; STILL_PREFIX_BYTES];
-    let n = match read_prefix(file, &mut buf) {
+fn read_still_metadata(file: &mut SourceFile, file_size: u64, buf: &mut Vec<u8>) -> FullMetadata {
+    let target_len = if file_size > 0 {
+        (file_size as usize).min(STILL_PREFIX_BYTES)
+    } else {
+        STILL_PREFIX_BYTES
+    };
+    buf.resize(target_len, 0);
+    let n = match read_prefix(file, buf) {
         Ok(n) => n,
         Err(_) => {
             return FullMetadata { groups: Vec::new(), failure: Some("The file could not be read.".into()) };
@@ -181,7 +200,7 @@ fn read_still_metadata(file: &mut SourceFile, file_size: u64) -> FullMetadata {
 
     if buf.starts_with(&[0xFF, 0xD8]) {
         image_entries.insert("FileFormat".into(), "JPEG".into());
-        parse_jpeg_segments(&buf, &mut image_entries, &mut parsed_exif, &mut iptc_entries);
+        parse_jpeg_segments(buf, &mut image_entries, &mut parsed_exif, &mut iptc_entries);
     } else if buf.starts_with(b"\x89PNG") {
         image_entries.insert("FileFormat".into(), "PNG".into());
         if buf.len() >= 24 {
@@ -206,16 +225,17 @@ fn read_still_metadata(file: &mut SourceFile, file_size: u64) -> FullMetadata {
         image_entries.insert("FileFormat".into(), "Fujifilm RAF".into());
         let off = u64::from(be32(&buf[84..88]));
         let len = (be32(&buf[88..92]) as usize).min(STILL_PREFIX_BYTES);
-        let mut jpg = vec![0u8; len];
+        buf.resize(len, 0);
         if file.seek(SeekFrom::Start(off)).is_ok()
-            && let Ok(got) = read_full(file, &mut jpg)
+            && let Ok(got) = read_full(file, buf)
         {
-            jpg.truncate(got);
-            parse_jpeg_segments(&jpg, &mut image_entries, &mut parsed_exif, &mut iptc_entries);
+            buf.truncate(got);
+            parse_jpeg_segments(buf, &mut image_entries, &mut parsed_exif, &mut iptc_entries);
         }
-    } else if let Some(tiff_bytes) = normalize_tiff_header(&buf) {
+    } else if normalize_tiff_header_in_place(buf) {
         image_entries.insert("FileFormat".into(), "TIFF / RAW".into());
-        parsed_exif = exif::Reader::new().read_raw(tiff_bytes).ok();
+        let mut cursor = io::Cursor::new(buf.as_slice());
+        parsed_exif = exif::Reader::new().read_from_container(&mut cursor).ok();
     } else {
         let mut cursor = io::Cursor::new(buf.as_slice());
         parsed_exif = exif::Reader::new().read_from_container(&mut cursor).ok();
@@ -549,17 +569,18 @@ fn identify_maker_note_vendor(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn normalize_tiff_header(head: &[u8]) -> Option<Vec<u8>> {
-    let magic = head.get(0..4)?;
+fn normalize_tiff_header_in_place(head: &mut [u8]) -> bool {
+    let Some(magic) = head.get(0..4) else {
+        return false;
+    };
     match magic {
-        b"II*\0" | b"MM\0*" => Some(head.to_vec()),
+        b"II*\0" | b"MM\0*" => true,
         b"IIU\0" | b"IIRO" | b"IIRS" => {
-            let mut v = head.to_vec();
-            v[2] = 0x2A;
-            v[3] = 0;
-            Some(v)
+            head[2] = 0x2A;
+            head[3] = 0;
+            true
         }
-        _ => None,
+        _ => false,
     }
 }
 
@@ -1414,5 +1435,35 @@ mod tests {
 
         let ud = meta.group("User Data").expect("User Data");
         assert!(ud.entries.iter().any(|e| e.key == "Make" && e.value == "Sony"));
+    }
+
+    #[test]
+    fn tiff_and_orf_headers_parse_in_place_and_reuse_scratch_buffer() {
+        let tiff = build_tiff_with_gps_and_makernote();
+        let mut orf = tiff.clone();
+        // Olympus ORF magic (`IIRO`) must be patched to standard TIFF (`II*\0`) in place.
+        orf[2] = b'R';
+        orf[3] = b'O';
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tiff_path = dir.path().join("frame.tif");
+        let orf_path = dir.path().join("frame.orf");
+        std::fs::write(&tiff_path, &tiff).expect("write tiff");
+        std::fs::write(&orf_path, &orf).expect("write orf");
+
+        let reader = MetadataReader::new();
+        let m1 = reader.read(&LocalFs, 1, tiff.len() as u64, &tiff_path, MediaKind::Raw);
+        let m2 = reader.read(&LocalFs, 2, orf.len() as u64, &orf_path, MediaKind::Raw);
+
+        assert!(m1.failure.is_none());
+        assert!(m2.failure.is_none());
+        assert_eq!(m1.group("Location"), m2.group("Location"));
+        assert!(
+            m2.group("MakerNotes")
+                .is_some_and(|g| g.entries.iter().any(|e| e.key == "Vendor" && e.value == "Sony"))
+        );
+        // Reusable scratch buffer retained after reads (never exceeding STILL_PREFIX_BYTES).
+        let cap = reader.scratch.lock().unwrap().capacity();
+        assert!(cap >= tiff.len() && cap <= STILL_PREFIX_BYTES);
     }
 }
