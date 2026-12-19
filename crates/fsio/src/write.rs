@@ -8,10 +8,37 @@
 //! file is never overwritten by accident; replacing one of our own files
 //! goes through [`WriteGate::replace_own`], which writes a sibling and renames.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
+
+/// Fallback TTL for cached mounted camera-card roots and `.immich` ancestor probes.
+/// Volume mount/unmount events also invalidate both caches immediately via
+/// [`WriteGate::invalidate_card_roots_cache`].
+const CARD_ROOTS_TTL: Duration = Duration::from_secs(30);
+
+/// Upper bound on cached `.immich` ancestor probe directory entries.
+const IMMICH_PROBE_CACHE_MAX_ENTRIES: usize = 4096;
+
+#[derive(Debug, Default)]
+struct CardRootsCache {
+    /// Resolved mount points of mounted volumes that look like camera cards.
+    roots: Vec<PathBuf>,
+    /// When `roots` was last refreshed from `mounted_volumes()`. `None` means invalid/unpopulated.
+    populated_at: Option<Instant>,
+    /// Number of times mounted camera card roots were enumerated (for diagnostics/tests).
+    refreshes: u64,
+}
+
+#[derive(Debug, Default)]
+struct ImmichAncestorCache {
+    /// Directory -> whether `.immich` exists in that directory or any ancestor up to 36 levels.
+    entries: HashMap<PathBuf, bool>,
+    populated_at: Option<Instant>,
+}
 
 #[derive(Debug)]
 pub enum WriteError {
@@ -66,6 +93,12 @@ pub struct WriteGate {
     /// Explicitly forbidden Immich media roots (from DB `immich_path_mapping` —
     /// never allow exports, imports, sidecars, or `.mirume-team`).
     immich_media_roots: RwLock<Vec<PathBuf>>,
+    /// Cached snapshot of mounted camera-card volume roots, invalidated on OS
+    /// volume changes via [`WriteGate::invalidate_card_roots_cache`] or after [`CARD_ROOTS_TTL`].
+    mounted_card_roots: RwLock<CardRootsCache>,
+    /// Bounded cache for `.immich` ancestor directory probes so high-frequency writes
+    /// do not re-stat up to 36 ancestors per file on network volumes.
+    immich_ancestor_cache: RwLock<ImmichAncestorCache>,
 }
 
 impl WriteGate {
@@ -73,10 +106,32 @@ impl WriteGate {
         Self::default()
     }
 
+    /// Invalidates cached mounted camera-card roots and `.immich` ancestor probes.
+    /// Call whenever OS volumes mount or unmount (e.g. `VolumeChanged`).
+    pub fn invalidate_card_roots_cache(&self) {
+        {
+            let mut cache = write_lock(&self.mounted_card_roots);
+            cache.roots.clear();
+            cache.populated_at = None;
+        }
+        {
+            let mut cache = write_lock(&self.immich_ancestor_cache);
+            cache.entries.clear();
+            cache.populated_at = None;
+        }
+    }
+
+    fn clear_immich_ancestor_cache(&self) {
+        let mut cache = write_lock(&self.immich_ancestor_cache);
+        cache.entries.clear();
+        cache.populated_at = None;
+    }
+
     /// Allows writes under `root` (our own data, or a folder the user picked).
     pub fn allow(&self, root: &Path) -> io::Result<()> {
         let root = resolve(root)?;
         write_lock(&self.allowed).push(root);
+        self.clear_immich_ancestor_cache();
         Ok(())
     }
 
@@ -84,6 +139,7 @@ impl WriteGate {
     pub fn protect(&self, root: &Path) -> io::Result<()> {
         let root = resolve(root)?;
         write_lock(&self.protected).push(root);
+        self.clear_immich_ancestor_cache();
         Ok(())
     }
 
@@ -106,13 +162,18 @@ impl WriteGate {
         if !guard.contains(&root) {
             guard.push(root);
         }
+        self.clear_immich_ancestor_cache();
         Ok(())
     }
 
     /// Checks a path we are about to write.
     pub fn check(&self, path: &Path) -> Result<PathBuf, WriteError> {
+        self.check_inner(path, false)
+    }
+
+    fn check_inner(&self, path: &Path, target_is_file: bool) -> Result<PathBuf, WriteError> {
         let resolved = resolve(path)?;
-        if self.is_forbidden_card_or_immich(&resolved, false) {
+        if self.is_forbidden_card_or_immich(&resolved, false, target_is_file) {
             return Err(WriteError::NotAllowed(resolved));
         }
         let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
@@ -130,7 +191,7 @@ impl WriteGate {
 
     /// Creates a new file. Fails if anything exists at `path`.
     pub fn create_new(&self, path: &Path) -> Result<File, WriteError> {
-        let path = self.check(path)?;
+        let path = self.check_inner(path, true)?;
         Ok(std::fs::OpenOptions::new().write(true).create_new(true).open(path)?)
     }
 
@@ -139,7 +200,7 @@ impl WriteGate {
     /// is nor holds a protected source root.
     pub fn create_allowed_root(&self, root: &Path) -> Result<(), WriteError> {
         let resolved = resolve(root)?;
-        if self.is_forbidden_card_or_immich(&resolved, false) {
+        if self.is_forbidden_card_or_immich(&resolved, false, false) {
             return Err(WriteError::NotAllowed(resolved));
         }
         let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
@@ -156,14 +217,14 @@ impl WriteGate {
 
     /// Creates the folders leading to `path`'s parent, inside an allowed root.
     pub fn create_dirs(&self, dir: &Path) -> Result<(), WriteError> {
-        let dir = self.check(dir)?;
+        let dir = self.check_inner(dir, false)?;
         std::fs::create_dir_all(dir)?;
         Ok(())
     }
 
     /// Replaces one of our own files atomically (UUID `create_new` sibling, `sync_all`, rename).
     pub fn replace_own(&self, path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
-        let path = self.check(path)?;
+        let path = self.check_inner(path, true)?;
         atomic_write_sibling(&path, ".mirume-tmp", bytes)?;
         Ok(())
     }
@@ -205,8 +266,8 @@ impl WriteGate {
         {
             return Err(WriteError::NotAllowed(sidecar_resolved));
         }
-        if self.is_forbidden_card_or_immich(&media_resolved, false)
-            || self.is_forbidden_card_or_immich(&sidecar_resolved, false)
+        if self.is_forbidden_card_or_immich(&media_resolved, false, true)
+            || self.is_forbidden_card_or_immich(&sidecar_resolved, false, true)
         {
             return Err(WriteError::NotAllowed(sidecar_resolved));
         }
@@ -249,7 +310,7 @@ impl WriteGate {
         if resolved.file_name().and_then(|n| n.to_str()) != Some(".mirume-team") {
             return Err(WriteError::NotAllowed(resolved));
         }
-        if self.is_forbidden_card_or_immich(&resolved, true) {
+        if self.is_forbidden_card_or_immich(&resolved, true, false) {
             return Err(WriteError::NotAllowed(resolved));
         }
         let mut guard = write_lock(&self.team_roots);
@@ -365,7 +426,7 @@ impl WriteGate {
         if !is_project_document_extension(&resolved) || resolved.is_dir() {
             return Err(WriteError::NotAllowed(resolved));
         }
-        if self.is_forbidden_card_or_immich(&resolved, true) {
+        if self.is_forbidden_card_or_immich(&resolved, true, true) {
             return Err(WriteError::NotAllowed(resolved));
         }
         let mut guard = write_lock(&self.project_docs);
@@ -457,7 +518,7 @@ impl WriteGate {
             return Err(WriteError::NotAllowed(dir.to_path_buf()));
         }
         let resolved = resolve(dir)?;
-        if self.is_forbidden_card_or_immich(&resolved, true) {
+        if self.is_forbidden_card_or_immich(&resolved, true, false) {
             return Err(WriteError::NotAllowed(resolved));
         }
         let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
@@ -512,7 +573,7 @@ impl WriteGate {
             return Err(WriteError::NotAllowed(root.to_path_buf()));
         }
         let resolved = resolve(root)?;
-        if self.is_forbidden_card_or_immich(&resolved, true) {
+        if self.is_forbidden_card_or_immich(&resolved, true, false) {
             return Err(WriteError::NotAllowed(resolved));
         }
         let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
@@ -563,8 +624,13 @@ impl WriteGate {
         }
     }
 
-    fn is_forbidden_card_or_immich(&self, resolved: &Path, check_parent_card_layout: bool) -> bool {
-        if has_immich_marker_above(resolved) {
+    fn is_forbidden_card_or_immich(
+        &self,
+        resolved: &Path,
+        check_parent_card_layout: bool,
+        target_is_file: bool,
+    ) -> bool {
+        if self.has_immich_marker_above_cached(resolved, target_is_file) {
             return true;
         }
         if self
@@ -594,26 +660,111 @@ impl WriteGate {
         {
             return true;
         }
+        self.is_under_mounted_camera_card(resolved)
+    }
+
+    fn is_under_mounted_camera_card(&self, resolved: &Path) -> bool {
+        {
+            let cache = self.mounted_card_roots.read().unwrap_or_else(|e| e.into_inner());
+            if cache.populated_at.is_some_and(|t| t.elapsed() < CARD_ROOTS_TTL) {
+                return cache.roots.iter().any(|mp| resolved.starts_with(mp));
+            }
+        }
+        // Enumerate mounted volumes outside the lock so concurrent readers are never blocked on I/O.
+        let mut fresh_roots = Vec::new();
         for entry in crate::volume::mounted_volumes() {
             if entry.can_be_camera_card()
                 && let Ok(mp) = resolve(&entry.volume.mount_point)
-                && resolved.starts_with(&mp)
                 && looks_like_camera_card_root(&mp)
+                && !fresh_roots.contains(&mp)
             {
-                return true;
+                fresh_roots.push(mp);
             }
         }
-        false
+        let mut cache = write_lock(&self.mounted_card_roots);
+        if cache.populated_at.is_none_or(|t| t.elapsed() >= CARD_ROOTS_TTL) {
+            cache.roots = fresh_roots;
+            cache.populated_at = Some(Instant::now());
+            cache.refreshes = cache.refreshes.saturating_add(1);
+        }
+        cache.roots.iter().any(|mp| resolved.starts_with(mp))
     }
-}
 
-fn has_immich_marker_above(path: &Path) -> bool {
-    for anc in path.ancestors().take(36) {
-        if anc.join(".immich").is_file() {
+    fn has_immich_marker_above_cached(&self, resolved: &Path, target_is_file: bool) -> bool {
+        let start_dir = if target_is_file {
+            resolved.parent().unwrap_or(resolved)
+        } else {
+            resolved
+        };
+
+        // Fast read-lock probe: stop as soon as we hit any cached ancestor.
+        let mut uncached: Vec<PathBuf> = Vec::new();
+        let mut cached_hit: Option<bool> = None;
+        {
+            let cache = self.immich_ancestor_cache.read().unwrap_or_else(|e| e.into_inner());
+            let fresh = cache.populated_at.is_some_and(|t| t.elapsed() < CARD_ROOTS_TTL);
+            if fresh {
+                if let Some(&hit) = cache.entries.get(start_dir) {
+                    return hit;
+                }
+                for anc in start_dir.ancestors().take(36) {
+                    if let Some(&hit) = cache.entries.get(anc) {
+                        cached_hit = Some(hit);
+                        break;
+                    }
+                    uncached.push(anc.to_path_buf());
+                }
+            } else {
+                for anc in start_dir.ancestors().take(36) {
+                    uncached.push(anc.to_path_buf());
+                }
+            }
+        }
+
+        if cached_hit == Some(true) {
+            // An ancestor already had `.immich`; record visited descendants as `true` too.
+            self.record_immich_cache_entries(&uncached, true);
             return true;
         }
+
+        // Probe only uncached ancestors below the first cached-false ancestor (if any).
+        let mut probed_below = Vec::with_capacity(uncached.len());
+        for anc in uncached {
+            if anc.join(".immich").is_file() {
+                probed_below.push(anc);
+                self.record_immich_cache_entries(&probed_below, true);
+                return true;
+            }
+            probed_below.push(anc);
+        }
+        self.record_immich_cache_entries(&probed_below, false);
+        false
     }
-    false
+
+    fn record_immich_cache_entries(&self, dirs: &[PathBuf], has_marker: bool) {
+        if dirs.is_empty() {
+            return;
+        }
+        let mut cache = write_lock(&self.immich_ancestor_cache);
+        let expired = cache.populated_at.is_none_or(|t| t.elapsed() >= CARD_ROOTS_TTL);
+        if expired || cache.entries.len().saturating_add(dirs.len()) > IMMICH_PROBE_CACHE_MAX_ENTRIES {
+            cache.entries.clear();
+            cache.populated_at = Some(Instant::now());
+        }
+        for dir in dirs {
+            cache.entries.insert(dir.clone(), has_marker);
+        }
+    }
+
+    #[cfg(test)]
+    fn card_roots_refresh_count(&self) -> u64 {
+        self.mounted_card_roots.read().unwrap_or_else(|e| e.into_inner()).refreshes
+    }
+
+    #[cfg(test)]
+    fn immich_cache_len(&self) -> usize {
+        self.immich_ancestor_cache.read().unwrap_or_else(|e| e.into_inner()).entries.len()
+    }
 }
 
 fn has_dcim_component(path: &Path) -> bool {
@@ -936,5 +1087,42 @@ mod tests {
             gate.write_xmp_sidecar(&immich_img, &immich_sub.join("IMG_0001.xmp"), b"<x:xmpmeta/>"),
             Err(WriteError::NotAllowed(_))
         ));
+    }
+
+    #[test]
+    fn card_roots_and_immich_caches_reuse_snapshots_and_invalidate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let own = dir.path().join("own");
+        let sub = own.join("nested/sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+
+        let gate = WriteGate::new();
+        gate.allow(&own).expect("allow own");
+        assert_eq!(gate.card_roots_refresh_count(), 0);
+        assert_eq!(gate.immich_cache_len(), 0);
+
+        // First file check populates both caches once.
+        gate.create_new(&sub.join("a.txt")).expect("first create_new");
+        assert_eq!(gate.card_roots_refresh_count(), 1);
+        assert!(gate.immich_cache_len() > 0);
+
+        // Second check in the same folder reuses cached mounted card roots & `.immich` probe.
+        gate.create_new(&sub.join("b.txt")).expect("second create_new");
+        assert_eq!(gate.card_roots_refresh_count(), 1);
+
+        // Introduce a `.immich` marker at `own` and invalidate (as `VolumeChanged` does).
+        std::fs::write(own.join(".immich"), b"").expect("write .immich");
+        gate.invalidate_card_roots_cache();
+        assert_eq!(gate.immich_cache_len(), 0);
+
+        // Next check sees `.immich` immediately and refuses the write.
+        assert!(matches!(gate.create_new(&sub.join("c.txt")), Err(WriteError::NotAllowed(_))));
+        assert!(gate.immich_cache_len() > 0);
+
+        // Remove `.immich`, invalidate again, and confirm mounted card roots refresh on next check.
+        std::fs::remove_file(own.join(".immich")).expect("remove .immich");
+        gate.invalidate_card_roots_cache();
+        gate.create_new(&sub.join("d.txt")).expect("create_new after invalidate");
+        assert_eq!(gate.card_roots_refresh_count(), 2);
     }
 }

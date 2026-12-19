@@ -17,9 +17,9 @@ pub mod team_sync;
 pub mod workflow;
 
 pub use develop_services::{
-    LinearPixelSlice, SessionAiMaskKind, convert_detected_faces, estimate_auto_wb,
-    estimate_auto_wb_relative, pick_white_balance_at, pick_white_balance_at_relative,
-    pick_white_balance_relative, sample_color_range_at, sample_linear_patch,
+    LinearPixelSlice, SessionAiMaskKind, convert_detected_faces, estimate_auto_straighten_for_pixels,
+    estimate_auto_wb, estimate_auto_wb_relative, pick_white_balance_at, pick_white_balance_at_relative,
+    pick_white_balance_relative, sample_color_range_at, sample_linear_patch, solve_auto_light_for_pixels,
 };
 pub use immich_service::{ImmichConfigInput, is_under_immich_marker};
 pub use team_folder::{SegmentContents, TeamFolder, TeamFolderError};
@@ -144,6 +144,12 @@ pub struct Session {
     cancel_handle: SessionCancelHandle,
     roots: Vec<PathBuf>,
     items: Vec<Item>,
+    /// When `true` (default for CLI/tests), `Session::items` is eagerly loaded on startup
+    /// and kept synchronized after scans/mutations. When `false` (used by `mirume-app`,
+    /// which maintains its own async WAL `LibrarySnapshot`), `Session::items` stays empty
+    /// to avoid synchronously loading 100k–300k unused rows before window creation or after
+    /// every background scan.
+    eager_items: bool,
     selected: Option<usize>,
     viewing: bool,
     last_scan: Option<ScanStats>,
@@ -195,6 +201,29 @@ impl Session {
         library: Arc<Library>,
         thumbs: Arc<ThumbnailStore>,
     ) -> Self {
+        Self::with_shared_inner(fs, gate, library, thumbs, true)
+    }
+
+    /// Like [`Self::with_shared`], but skips eagerly loading and repopulating
+    /// [`Session::items`]. Intended for GUI shells (`mirume-app`) that read the
+    /// grid asynchronously via WAL snapshots instead of holding a duplicate
+    /// 100k–300k item vector inside `Session`.
+    pub fn with_shared_no_items(
+        fs: Arc<dyn SourceFs>,
+        gate: Arc<WriteGate>,
+        library: Arc<Library>,
+        thumbs: Arc<ThumbnailStore>,
+    ) -> Self {
+        Self::with_shared_inner(fs, gate, library, thumbs, false)
+    }
+
+    fn with_shared_inner(
+        fs: Arc<dyn SourceFs>,
+        gate: Arc<WriteGate>,
+        library: Arc<Library>,
+        thumbs: Arc<ThumbnailStore>,
+        eager_items: bool,
+    ) -> Self {
         let team = TeamSync::new(
             Arc::clone(&library),
             Arc::clone(&gate),
@@ -215,6 +244,7 @@ impl Session {
             cancel_handle: SessionCancelHandle::new(),
             roots: Vec::new(),
             items: Vec::new(),
+            eager_items,
             selected: None,
             viewing: false,
             last_scan: None,
@@ -236,7 +266,9 @@ impl Session {
                 s.roots.push(path);
             }
         }
-        s.reload_items();
+        if s.eager_items {
+            s.reload_items();
+        }
         s
     }
 
@@ -266,6 +298,9 @@ impl Session {
     }
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+    pub fn eager_items(&self) -> bool {
+        self.eager_items
     }
     pub fn selected(&self) -> Option<usize> {
         self.selected
@@ -489,7 +524,14 @@ impl Session {
 
     /// Rebuilds the item list from the library, keeping the selection on the
     /// same file where it is still shown.
+    ///
+    /// When `self.eager_items` is `false` (GUI shell mode), skips the full
+    /// `library.grid_rows()` load and only bumps `self.revision`.
     fn reload_items(&mut self) {
+        if !self.eager_items {
+            self.revision += 1;
+            return;
+        }
         let previous = self.selected.and_then(|i| self.items.get(i)).map(|i| i.key);
         let roots: std::collections::HashMap<i64, PathBuf> =
             self.library.roots().unwrap_or_default().into_iter().map(|r| (r.key, PathBuf::from(r.path))).collect();
@@ -570,7 +612,7 @@ impl Session {
 
         if token.is_cancelled() {
             self.reload_items();
-            stats.items = self.items.len();
+            stats.items = self.present_item_count();
             stats.seconds = t0.elapsed().as_secs_f64();
             self.last_scan = Some(stats.clone());
             return Ok(stats);
@@ -810,10 +852,119 @@ impl Session {
             let _ = self.library.mark_scanned(root.key, mirume_db::now());
         }
         self.reload_items();
-        stats.items = self.items.len();
+        stats.items = self.present_item_count();
         stats.seconds = t0.elapsed().as_secs_f64();
         self.last_scan = Some(stats.clone());
         Ok(stats)
+    }
+
+    fn present_item_count(&self) -> usize {
+        if self.eager_items {
+            self.items.len()
+        } else {
+            self.library.counts().map(|c| c.present as usize).unwrap_or(0)
+        }
+    }
+
+    /// Moves explicit `(file_key, root_key, path)` targets to the OS Trash strictly
+    /// via [`mirume_fsio::TrashGate`] without consulting `self.items` (so lazy-items
+    /// GUI sessions work identically without loading the full item list).
+    pub fn move_files_to_trash(
+        &mut self,
+        targets: &[(i64, i64, PathBuf)],
+        backend: Option<&dyn mirume_fsio::TrashBackend>,
+    ) -> Result<mirume_fsio::TrashOutcome, CommandError> {
+        let roots: HashMap<i64, (PathBuf, String)> = self
+            .library
+            .roots()
+            .map_err(db_error)?
+            .into_iter()
+            .map(|r| (r.key, (PathBuf::from(r.path), r.volume_id)))
+            .collect();
+        let immich_roots: HashSet<i64> = self
+            .library
+            .immich_sources()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.root_key)
+            .collect();
+
+        let mut candidates = Vec::with_capacity(targets.len());
+        for (file_key, root_key, path) in targets {
+            let Some((root_path, volume_id)) = roots.get(root_key) else { continue };
+            candidates.push(mirume_fsio::TrashCandidate {
+                file_key: *file_key,
+                path: path.clone(),
+                root_path: root_path.clone(),
+                expected_volume_id: volume_id.clone(),
+                is_local_placement: !immich_roots.contains(root_key),
+            });
+        }
+
+        let card_vols: Vec<String> = self
+            .mounted_camera_cards()
+            .into_iter()
+            .map(|c| c.volume.id)
+            .collect();
+        let mut protected_folders: Vec<PathBuf> = Vec::new();
+        if let Some(lib_dir) = self.library.path().and_then(|p| p.parent()) {
+            protected_folders.push(lib_dir.to_path_buf());
+        }
+        if let Ok(prefixes) = self.library.all_immich_local_prefixes() {
+            for lp in prefixes {
+                protected_folders.push(PathBuf::from(lp));
+            }
+        }
+        let trash_gate = mirume_fsio::TrashGate::new(protected_folders, card_vols);
+        let outcome = match backend {
+            Some(b) => trash_gate.move_to_trash_with(&candidates, b),
+            None => trash_gate.move_to_trash(&candidates),
+        };
+
+        if !outcome.forgotten.is_empty() {
+            let _ = self.library.set_binned_batch(&outcome.forgotten, false);
+            self.library.mark_missing(&outcome.forgotten).map_err(db_error)?;
+        }
+        if !outcome.moves.is_empty() {
+            self.trash_history.record(outcome.moves.clone());
+        }
+        self.reload_items();
+        Ok(outcome)
+    }
+
+    /// Resolves a foreign Lightroom/ACR `.xmp` sidecar using caller-supplied
+    /// `(is_raw, orientation)` metadata without consulting `self.items`.
+    pub fn resolve_foreign_xmp_with_meta(
+        &mut self,
+        file_key: i64,
+        media_path: &Path,
+        is_raw: bool,
+        orientation: Option<u16>,
+        import_theirs: bool,
+    ) -> Result<Option<EditRecipe>, CommandError> {
+        use std::io::Read;
+        let sidecar = mirume_media::xmp::sidecar_path_for(media_path);
+        let imported = if import_theirs {
+            let mut f = self
+                .fs
+                .open(&sidecar)
+                .map_err(|e| CommandError::Failed(format!("open {}: {e}", sidecar.display())))?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)
+                .map_err(|e| CommandError::Failed(format!("read {}: {e}", sidecar.display())))?;
+            let crs = mirume_develop::extract_crs_settings(&bytes)
+                .map_err(|e| CommandError::Failed(format!("parse XMP crs: {e}")))?;
+            let recipe = mirume_develop::recipe_from_crs(&crs, is_raw, orientation);
+            self.set_recipe(file_key, recipe.clone())?;
+            Some(recipe)
+        } else {
+            None
+        };
+
+        if let Some(info) = detect_foreign_xmp_with(&*self.fs, &self.library, None, media_path)? {
+            self.acknowledge_foreign_xmp(file_key, &info.crs_hash)?;
+        }
+        Ok(imported)
     }
 
     /// Generates thumbnails for every present library item whose thumbnail is
@@ -2201,5 +2352,81 @@ mod tests {
         let c2 = r.run(&mut s, "copy.create", &[]).unwrap();
         assert_eq!(c2.data["number"], 2);
         assert_eq!(s.library().virtual_copies(s.items()[0].key).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn with_shared_no_items_skips_eager_load_and_scan_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("photos");
+        let own = dir.path().join("own");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        for i in 0..3u64 {
+            let p = photos.join(format!("{i}.jpg"));
+            let date = format!("2025:02:0{} 10:00:00", i + 1);
+            std::fs::write(&p, mirume_ingest::fixtures::jpeg_with_exif(&date, None, "Sony", "A7", 400, 300, 1)).unwrap();
+            set_mtime(&p, 1_750_000_000 + i);
+        }
+
+        let gate = Arc::new(WriteGate::new());
+        gate.allow(&own).unwrap();
+        let lib_path = own.join("library.sqlite");
+
+        // Populate library first via standard eager session.
+        {
+            let lib = Arc::new(Library::open(&lib_path, &gate).unwrap());
+            let thumbs = Arc::new(ThumbnailStore::open_in_memory().unwrap());
+            let mut eager = Session::with_shared(Arc::new(LocalFs), Arc::clone(&gate), lib, thumbs);
+            assert!(eager.eager_items());
+            let r = registry();
+            r.run(&mut eager, "library.add-folder", &[photos.to_string_lossy().into_owned()]).unwrap();
+            let st = eager.scan();
+            assert_eq!(st.items, 3);
+            assert_eq!(eager.items().len(), 3);
+        }
+
+        // Reopen with lazy-items GUI mode: startup must NOT load `Session::items`.
+        let lib = Arc::new(Library::open(&lib_path, &gate).unwrap());
+        let thumbs = Arc::new(ThumbnailStore::open_in_memory().unwrap());
+        let mut lazy = Session::with_shared_no_items(Arc::new(LocalFs), Arc::clone(&gate), Arc::clone(&lib), Arc::clone(&thumbs));
+        assert!(!lazy.eager_items());
+        assert_eq!(lazy.roots().len(), 1);
+        assert!(lazy.items().is_empty(), "lazy-items mode must not synchronously load Session::items on open");
+
+        // Scanning updates SQLite and reports accurate `stats.items` while still keeping `Session::items` empty.
+        let p_new = photos.join("3.jpg");
+        std::fs::write(&p_new, mirume_ingest::fixtures::jpeg_with_exif("2025:02:04 10:00:00", None, "Sony", "A7", 400, 300, 1)).unwrap();
+        let rev_before = lazy.revision();
+        let st = lazy.scan();
+        assert_eq!(st.new, 1);
+        assert_eq!(st.items, 4);
+        assert!(lazy.items().is_empty(), "lazy-items mode must not repopulate Session::items after scan");
+        assert!(lazy.revision() > rev_before);
+        assert_eq!(lazy.library().counts().unwrap().present, 4);
+
+        // Existing `Session::with_shared` remains 100% backwards-compatible.
+        let eager2 = Session::with_shared(Arc::new(LocalFs), Arc::clone(&gate), lib, thumbs);
+        assert!(eager2.eager_items());
+        assert_eq!(eager2.items().len(), 4);
+    }
+
+    #[test]
+    fn auto_light_and_straighten_free_functions_run_without_session() {
+        let mut pixels = Vec::with_capacity(32 * 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                let v = if x < 16 { 0.02f32 } else { 0.92f32 } + (y as f32) * 0.001;
+                pixels.push([v, v, v, 1.0]);
+            }
+        }
+        let base = EditRecipe::default();
+        let sess = Session::new(Arc::new(LocalFs), Arc::new(WriteGate::new()));
+        let free_light = solve_auto_light_for_pixels(&pixels, 32, 32, &base);
+        let sess_light = sess.solve_auto_light_for_pixels(&pixels, 32, 32, &base);
+        assert_eq!(free_light, sess_light);
+        assert_eq!(
+            estimate_auto_straighten_for_pixels(&pixels, 32, 32),
+            sess.estimate_auto_straighten_for_pixels(&pixels, 32, 32)
+        );
     }
 }

@@ -215,6 +215,37 @@ pub fn sample_color_range_at(
     sample_color_range_from_patch(&oklab)
 }
 
+/// Computes an automatic exposure/contrast/highlights/shadows recipe from linear RGBA pixels
+/// without touching [`Session`] state (lock-free, safe to run on interactive worker threads).
+pub fn solve_auto_light_for_pixels(
+    linear_rgba: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    base: &EditRecipe,
+) -> EditRecipe {
+    let (exp, hdr) = solve_auto_light(linear_rgba, width, height);
+    let mut out = base.clone();
+    let mut e = out.exposure.unwrap_or_default();
+    e.exposure = exp.exposure;
+    e.contrast = exp.contrast;
+    out.exposure = Some(e);
+    let mut h = out.high_dynamic_range.unwrap_or_default();
+    h.highlights = hdr.highlights;
+    h.shadows = hdr.shadows;
+    out.high_dynamic_range = Some(h);
+    out.normalized()
+}
+
+/// Estimates an automatic straighten angle (in degrees) from linear RGBA pixels without
+/// touching [`Session`] state (lock-free, safe to run on interactive worker threads).
+pub fn estimate_auto_straighten_for_pixels(
+    linear_rgba: &[[f32; 4]],
+    width: u32,
+    height: u32,
+) -> Option<f64> {
+    estimate_auto_straighten(linear_rgba, width, height)
+}
+
 impl Session {
     // ---- Bundled Film LUTs, Vision Service & Reference Looks ----
 
@@ -285,17 +316,7 @@ impl Session {
         height: u32,
         base: &EditRecipe,
     ) -> EditRecipe {
-        let (exp, hdr) = solve_auto_light(linear_rgba, width, height);
-        let mut out = base.clone();
-        let mut e = out.exposure.unwrap_or_default();
-        e.exposure = exp.exposure;
-        e.contrast = exp.contrast;
-        out.exposure = Some(e);
-        let mut h = out.high_dynamic_range.unwrap_or_default();
-        h.highlights = hdr.highlights;
-        h.shadows = hdr.shadows;
-        out.high_dynamic_range = Some(h);
-        out.normalized()
+        solve_auto_light_for_pixels(linear_rgba, width, height, base)
     }
 
     pub fn estimate_auto_straighten_for_pixels(
@@ -304,7 +325,7 @@ impl Session {
         width: u32,
         height: u32,
     ) -> Option<f64> {
-        estimate_auto_straighten(linear_rgba, width, height)
+        estimate_auto_straighten_for_pixels(linear_rgba, width, height)
     }
 
     /// Synchronizes [`PortraitSliders`] into `"Portrait · …"` mask layers on `file_key` and persists.

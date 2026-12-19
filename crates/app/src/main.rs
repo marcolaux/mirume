@@ -56,9 +56,9 @@ use mirume_gpu::liquid_glass::LiquidGlassConfig;
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{CHROME_FORMAT, FrameUpdate, GpuContext, PxRect, SurfaceOptions, WindowRenderer, wgpu};
 use mirume_grid::{
-    Colors as GridColors, CopyGroupRole, EDITED_THUMB_MAX_EDGE, EditedThumbStore, GridModel, Hit, Item as GridItem,
-    Modifiers as GridModifiers, Nav, Params, PlaceAnchor, Placed, Selection as GridSelection, day_number,
-    render_edited_thumbnail_jpeg_with_context,
+    Colors as GridColors, CopyGroupRole, EDITED_THUMB_JPEG_QUALITY, EDITED_THUMB_MAX_EDGE, EditedThumbStore,
+    GridModel, Hit, Item as GridItem, Modifiers as GridModifiers, Nav, Params, PlaceAnchor, Placed,
+    Selection as GridSelection, day_number,
 };
 use mirume_immich::{
     ImmichClient, ImmichClientConfig, ImmichMirror, ImmichPreviewResolver, PreviewDiscoveryCache, PreviewOrigin,
@@ -67,14 +67,15 @@ use mirume_immich::{
 use mirume_media::log_color::LogProfile;
 use mirume_media::log_detect::LogDetectionOutcome;
 use mirume_media::{
-    DecoderScratch, PRIORITY_AHEAD, PRIORITY_VISIBLE, ThumbJob, ThumbOptions, ThumbnailStore, ViewportThumbHooks,
-    ViewportThumbProgress, ViewportThumbRequest, ViewportThumbService, ViewportThumbUpdate,
+    DecodedImage, DecoderScratch, PRIORITY_AHEAD, PRIORITY_VISIBLE, ThumbJob, ThumbOptions, ThumbnailStore,
+    ViewportThumbHooks, ViewportThumbProgress, ViewportThumbRequest, ViewportThumbService, ViewportThumbUpdate,
 };
 use mirume_ml::{AiMaskCache, Rgba8ImageView};
 use mirume_session::{
     CardImportRequest, ImmichConfigInput, ImportDiscoverySummary, Item as SessionItem, ScanStats, Session,
     SessionAiMaskKind, SessionCancelHandle, detect_foreign_xmp_with, detect_log_profile_with,
-    estimate_auto_wb_relative, pick_white_balance_at_relative, sample_color_range_at,
+    estimate_auto_straighten_for_pixels, estimate_auto_wb_relative, pick_white_balance_at_relative,
+    sample_color_range_at, solve_auto_light_for_pixels,
 };
 use mirume_ui::chrome::{
     self, Action, ActiveMagnifierUi, ActivityEntryUi, AiMaskRequestKind, AlbumEntry, AlbumGroupEntry, Appearance,
@@ -411,6 +412,7 @@ enum UserEvent {
         file_key: i64,
         recipe_hash: String,
         jpeg: Option<Vec<u8>>,
+        rgba: Option<(u32, u32, Arc<[u8]>)>,
         histogram: Option<Arc<Histogram>>,
     },
     /// Strictly-lazy Develop look / B&W / LUT preview tiles finished rendering on the background worker.
@@ -560,12 +562,39 @@ impl FilmstripThumbCache {
         }
     }
 
+    fn contains(&self, key: i64) -> bool {
+        self.ids.contains_key(&key)
+    }
+
+    fn invalidate(&mut self, key: i64) {
+        self.handles.remove(&key);
+        self.ids.remove(&key);
+        self.sizes.remove(&key);
+        self.order.retain(|&k| k != key);
+        self.missing.remove(&key);
+    }
+
+    fn update_rgba(&mut self, ctx: &egui::Context, key: i64, width: u32, height: u32, rgba: &[u8]) {
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba);
+        let handle = ctx.load_texture(format!("filmstrip-{key}"), color_img, egui::TextureOptions::LINEAR);
+        let tid = handle.id();
+        self.handles.insert(key, handle);
+        self.ids.insert(key, tid);
+        self.sizes.insert(key, [width, height]);
+        self.missing.remove(&key);
+        if !self.order.contains(&key) {
+            self.order.push_back(key);
+        }
+    }
+
     /// Lazily decodes up to [`FILMSTRIP_DECODE_BUDGET_PER_FRAME`] visible filmstrip
-    /// thumbnails from `thumbs` into egui textures. Returns `true` if more remain.
+    /// thumbnails from `edited_thumbs` (when available) or `thumbs` into egui textures.
+    /// Returns `true` if more remain.
     fn pump(
         &mut self,
         ctx: &egui::Context,
         thumbs: &ThumbnailStore,
+        edited_thumbs: Option<&EditedThumbStore>,
         snap: &LibrarySnapshot,
         items: &[SessionItem],
         selected: Option<usize>,
@@ -593,9 +622,14 @@ impl FilmstripThumbCache {
                 more_pending = true;
                 break;
             }
-            let master_key = snap.master_file_key(key);
-            match thumbs.get(master_key) {
-                Ok(Some(bytes)) => {
+            let bytes = edited_thumbs
+                .and_then(|ed| ed.get(key))
+                .or_else(|| {
+                    let master_key = snap.master_file_key(key);
+                    thumbs.get(master_key).ok().flatten()
+                });
+            match bytes {
+                Some(bytes) => {
                     if let Ok(img) = self.scratch.decode_jpeg_bytes(&bytes, FILMSTRIP_THUMB_MAX_EDGE) {
                         let color_img = egui::ColorImage::from_rgba_unmultiplied(
                             [img.width as usize, img.height as usize],
@@ -612,7 +646,7 @@ impl FilmstripThumbCache {
                         self.missing.insert(key);
                     }
                 }
-                Ok(None) | Err(_) => {
+                None => {
                     self.missing.insert(key);
                 }
             }
@@ -899,6 +933,12 @@ impl SnapshotWorker {
     }
 }
 
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 fn render_and_send_edited_thumb(
     thumbs: &ThumbnailStore,
     proxy: &EventLoopProxy<UserEvent>,
@@ -911,6 +951,7 @@ fn render_and_send_edited_thumb(
             file_key: job.item_key,
             recipe_hash,
             jpeg: None,
+            rgba: None,
             histogram: None,
         });
         return;
@@ -922,6 +963,7 @@ fn render_and_send_edited_thumb(
                 file_key: job.item_key,
                 recipe_hash,
                 jpeg: None,
+                rgba: None,
                 histogram: None,
             });
         }
@@ -935,9 +977,20 @@ fn render_and_send_edited_thumb(
     // `thumbs.sqlite` stores display-referred embedded JPEG previews (never scene-linear
     // RAW sensor pixels), so `is_raw` stays `false` here to avoid double-applying the RAW
     // `BaseToneCurve::Auto` S-curve on top of the camera's baked JPEG preview.
-    let jpeg = if neutral {
-        None
-    } else {
+    let mut jpeg: Option<Vec<u8>> = None;
+    let mut rgba: Option<(u32, u32, Arc<[u8]>)> = None;
+    let mut histogram: Option<Arc<Histogram>> = None;
+
+    if !neutral {
+        let mut linear = Vec::with_capacity((decoded.width as usize) * (decoded.height as usize));
+        for px in decoded.rgba.as_chunks::<4>().0 {
+            linear.push([
+                srgb_to_linear(f32::from(px[0]) / 255.0),
+                srgb_to_linear(f32::from(px[1]) / 255.0),
+                srgb_to_linear(f32::from(px[2]) / 255.0),
+                f32::from(px[3]) / 255.0,
+            ]);
+        }
         let ctx = DevelopContext {
             lut_resolver: Some(&*job.lut_resolver as &dyn LutResolver),
             external_masks: job.external_masks.as_deref(),
@@ -946,10 +999,32 @@ fn render_and_send_edited_thumb(
             orientation: 1,
             ..DevelopContext::default()
         };
-        render_edited_thumbnail_jpeg_with_context(&decoded, 1, &job.recipe, EDITED_THUMB_MAX_EDGE, ctx).ok()
-    };
-
-    let histogram = if job.compute_histogram {
+        let (developed, out_w, out_h) = render_cpu_with_context(
+            &linear,
+            decoded.width,
+            decoded.height,
+            &job.recipe,
+            MomentsQuality::Drag,
+            ctx,
+        );
+        if out_w > 0 && out_h > 0 && developed.len() == (out_w as usize) * (out_h as usize) {
+            if job.compute_histogram {
+                histogram = Some(Arc::new(compute_histogram_cpu(&developed)));
+            }
+            let mut rgba_out = Vec::with_capacity(developed.len() * 4);
+            for px in &developed {
+                rgba_out.push(linear_to_srgb_u8(px[0]));
+                rgba_out.push(linear_to_srgb_u8(px[1]));
+                rgba_out.push(linear_to_srgb_u8(px[2]));
+                rgba_out.push((px[3].clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8);
+            }
+            let out_img = DecodedImage { width: out_w, height: out_h, rgba: rgba_out };
+            jpeg = scratch.encode_jpeg(&out_img, EDITED_THUMB_JPEG_QUALITY).ok();
+            if jpeg.is_some() {
+                rgba = Some((out_img.width, out_img.height, Arc::from(out_img.rgba)));
+            }
+        }
+    } else if job.compute_histogram {
         let hist_img = if decoded.width.max(decoded.height) > GRID_HISTOGRAM_MAX_EDGE {
             scratch
                 .decode_jpeg_bytes(&orig_bytes, GRID_HISTOGRAM_MAX_EDGE)
@@ -957,7 +1032,7 @@ fn render_and_send_edited_thumb(
         } else {
             decoded
         };
-        let mut linear = Vec::with_capacity((hist_img.width * hist_img.height) as usize);
+        let mut linear = Vec::with_capacity((hist_img.width as usize) * (hist_img.height as usize));
         for px in hist_img.rgba.as_chunks::<4>().0 {
             linear.push([
                 srgb_to_linear(f32::from(px[0]) / 255.0),
@@ -966,36 +1041,14 @@ fn render_and_send_edited_thumb(
                 1.0,
             ]);
         }
-        let hist = if neutral {
-            compute_histogram_cpu(&linear)
-        } else {
-            let ctx = DevelopContext {
-                lut_resolver: Some(&*job.lut_resolver as &dyn LutResolver),
-                external_masks: job.external_masks.as_deref(),
-                is_raw: false,
-                as_shot_wb: job.as_shot_wb,
-                orientation: 1,
-                ..DevelopContext::default()
-            };
-            let (developed, _ow, _oh) = render_cpu_with_context(
-                &linear,
-                hist_img.width,
-                hist_img.height,
-                &job.recipe,
-                MomentsQuality::Drag,
-                ctx,
-            );
-            compute_histogram_cpu(&developed)
-        };
-        Some(Arc::new(hist))
-    } else {
-        None
-    };
+        histogram = Some(Arc::new(compute_histogram_cpu(&linear)));
+    }
 
     let _ = proxy.send_event(UserEvent::EditedThumbReady {
         file_key: job.item_key,
         recipe_hash,
         jpeg,
+        rgba,
         histogram,
     });
 }
@@ -1751,7 +1804,6 @@ impl Win {
             dst.is_binned = it.is_binned;
         }
         self.dirty = true;
-        self.window.request_redraw();
         true
     }
 
@@ -1856,7 +1908,6 @@ impl Win {
         self.viewer.set_current(self.selected);
         self.sync_video_player();
         self.dirty = true;
-        self.window.request_redraw();
     }
 
     fn companion_jpeg_orientation(&mut self, snap: &LibrarySnapshot, jpg_path: &Path) -> Option<u16> {
@@ -1946,7 +1997,6 @@ impl Win {
         self.viewer.set_current(next);
         self.sync_video_player();
         self.dirty = true;
-        self.window.request_redraw();
     }
 
     fn selected_file_keys(&self) -> Vec<i64> {
@@ -2120,7 +2170,6 @@ impl Win {
         }
         self.viewer.set_log_profile(self.log_profile);
         self.dirty = true;
-        self.window.request_redraw();
     }
 
     fn set_log_correction(&mut self, enabled: bool) {
@@ -2139,7 +2188,6 @@ impl Win {
         }
         self.viewer.set_log_profile(self.log_profile);
         self.dirty = true;
-        self.window.request_redraw();
     }
 
     fn log_profile_label(&self) -> Option<&'static str> {
@@ -2366,7 +2414,6 @@ impl Win {
             self.pending_xmp_edit = Some((fk, cid.clone(), norm.clone()));
             self.viewer.set_recipe(norm.clone(), false);
             self.dirty = true;
-            self.window.request_redraw();
             return Some((fk, cid, norm));
         }
         None
@@ -2388,7 +2435,6 @@ impl Win {
             self.pending_xmp_edit = Some((fk, cid.clone(), prev.clone()));
             self.viewer.set_recipe(prev.clone(), false);
             self.dirty = true;
-            self.window.request_redraw();
             return Some((fk, cid, prev));
         }
         None
@@ -2410,7 +2456,6 @@ impl Win {
             self.pending_xmp_edit = Some((fk, cid.clone(), next.clone()));
             self.viewer.set_recipe(next.clone(), false);
             self.dirty = true;
-            self.window.request_redraw();
             return Some((fk, cid, next));
         }
         None
@@ -2432,7 +2477,6 @@ impl Win {
             self.pending_xmp_edit = Some((fk, cid.clone(), target.clone()));
             self.viewer.set_recipe(target.clone(), false);
             self.dirty = true;
-            self.window.request_redraw();
             return Some((fk, cid, target));
         }
         None
@@ -2446,14 +2490,12 @@ impl Win {
         self.compare = clamped;
         self.viewer.set_compare(to_viewer_compare(clamped));
         self.dirty = true;
-        self.window.request_redraw();
     }
 
     fn set_surround_bg(&mut self, bg: SurroundBg) {
         self.surround_bg = bg;
         self.viewer.set_background(to_viewer_bg(bg));
         self.dirty = true;
-        self.window.request_redraw();
     }
 
     fn open_export_sheet(&mut self) {
@@ -2494,7 +2536,6 @@ impl Win {
             self.viewer.animate_toggle_fit_or_actual(anchor, vp, img, Instant::now());
         }
         self.dirty = true;
-        self.window.request_redraw();
     }
 
     fn viewer_image_px(&self) -> [f32; 2] {
@@ -2719,7 +2760,6 @@ impl Win {
             self.restore_tab_scroll_anchor(false);
         }
         self.dirty = true;
-        self.window.request_redraw();
         true
     }
 
@@ -5097,13 +5137,21 @@ impl App {
 
         // Pump real thumbnail textures lazily whenever ANY unlinked Viewer pane's filmstrip
         // OR the Navigator needs them.
+        let edited_thumbs = win.layer.edited_thumbs();
         let any_unlinked_viewer = viewing || (split_active && win.workspace.has_any_unlinked_viewer());
         let need_filmstrip_thumbs =
             any_unlinked_viewer && !win.ui.focus_mode && (win.ui.filmstrip_pinned || win.ui.filmstrip_peeked);
         let need_navigator_thumb =
             !edit_disabled && win.ui.inspector && win.ui.inspector_face == InspectorFace::Edit && win.ui.navigator_open;
         if need_filmstrip_thumbs || need_navigator_thumb {
-            let mut more = win.filmstrip_thumbs.pump(&win.ctx, &thumbs, &self.snapshot, &win.items, win.selected);
+            let mut more = win.filmstrip_thumbs.pump(
+                &win.ctx,
+                &thumbs,
+                Some(&edited_thumbs),
+                &self.snapshot,
+                &win.items,
+                win.selected,
+            );
             if need_filmstrip_thumbs && !more && split_active {
                 let extra_viewer_lists: Vec<(Arc<[SessionItem]>, Option<usize>)> = win
                     .workspace
@@ -5120,7 +5168,14 @@ impl App {
                     })
                     .collect();
                 for (items, sel) in extra_viewer_lists {
-                    if win.filmstrip_thumbs.pump(&win.ctx, &thumbs, &self.snapshot, &items, sel) {
+                    if win.filmstrip_thumbs.pump(
+                        &win.ctx,
+                        &thumbs,
+                        Some(&edited_thumbs),
+                        &self.snapshot,
+                        &items,
+                        sel,
+                    ) {
                         more = true;
                         break;
                     }
@@ -5182,7 +5237,6 @@ impl App {
             .set_want_histogram(want_hist_edit && win.is_viewing() && win.selected.is_some());
 
         win.grid.set_group_by_day(win.tab().filter.sort.groups_by_day());
-        let edited_thumbs = win.layer.edited_thumbs();
         let selected_item_key = win.selected.and_then(|i| win.items.get(i)).map(|it| it.key);
         if need_navigator_thumb
             && let Some(sk) = selected_item_key
@@ -5772,7 +5826,6 @@ impl App {
             if win.viewer.crop_editing() != live_crop_editing {
                 win.viewer.set_crop_editing(live_crop_editing);
                 win.dirty = true;
-                win.window.request_redraw();
             }
             win.viewer.set_diagnostics(ViewerDiagnostics {
                 focus_peaking: win.ui.diagnostics.focus_peaking,
@@ -6331,7 +6384,6 @@ impl App {
                             win.restore_tab_scroll_anchor(true);
                         }
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     if needs_remote {
                         self.refresh_snapshot(None);
@@ -6386,7 +6438,6 @@ impl App {
                         win.sync_items(&self.snapshot);
                         win.restore_tab_scroll_anchor(true);
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     if self.snapshot.immich_connected
                         && !self.snapshot.immich_remote_loaded
@@ -6403,7 +6454,6 @@ impl App {
                         win.last_scope_anchor = scope;
                         win.activate_current_tab(&self.snapshot, false);
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     if self.snapshot.immich_connected
                         && !self.snapshot.immich_remote_loaded
@@ -6445,9 +6495,15 @@ impl App {
                 }
                 Action::SearchChanged(q) => {
                     if let Some(win) = self.windows.get_mut(&id) {
+                        let debounce = !q.trim().is_empty();
                         win.tab_mut().filter.search = q;
-                        win.filter_sync_due = None;
-                        win.sync_items(&self.snapshot);
+                        if debounce {
+                            win.filter_sync_due = Some(Instant::now() + SEARCH_DEBOUNCE);
+                            win.dirty = true;
+                        } else {
+                            win.filter_sync_due = None;
+                            win.sync_items(&self.snapshot);
+                        }
                     }
                 }
                 Action::CreateAlbum(name) => {
@@ -6923,12 +6979,12 @@ impl App {
                 // ---- Foreign XMP (Lightroom crs:) ----
                 Action::ResolveForeignXmp { item_key, import_theirs } => {
                     let master_key = self.snapshot.master_file_key(item_key);
-                    let path_opt = self
+                    let meta_opt = self
                         .snapshot
                         .item_by_key(item_key)
                         .or_else(|| self.snapshot.item_by_key(master_key))
-                        .map(|it| it.path.clone());
-                    if let Some(path) = path_opt {
+                        .map(|it| (it.path.clone(), it.kind == MediaKind::Raw, it.orientation));
+                    if let Some((path, is_raw, orientation)) = meta_opt {
                         if let Some(win) = self.windows.get_mut(&id) {
                             win.foreign_xmp = None;
                             win.dirty = true;
@@ -6938,7 +6994,15 @@ impl App {
                         let _ = std::thread::Builder::new().name("mirume-foreign-xmp".into()).spawn(move || {
                             let imported = {
                                 let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                                s.resolve_foreign_xmp(master_key, &path, import_theirs).ok().flatten()
+                                s.resolve_foreign_xmp_with_meta(
+                                    master_key,
+                                    &path,
+                                    is_raw,
+                                    orientation,
+                                    import_theirs,
+                                )
+                                .ok()
+                                .flatten()
                             };
                             let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
                                 window: id,
@@ -6975,7 +7039,6 @@ impl App {
                             }
                             win.sync_video_player();
                             win.dirty = true;
-                            win.window.request_redraw();
                         }
                         win.ui.focus_area = if win.is_viewing() {
                             KeyboardFocusArea::Viewer
@@ -7020,7 +7083,6 @@ impl App {
                         let focus = win.grid.focus().map(|i| i as usize);
                         win.set_selected(&self.snapshot, focus, false);
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::GridSelectIndex(idx) => {
@@ -7095,7 +7157,6 @@ impl App {
                             win.grid.scroll_by(-delta_y as f64);
                         }
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     self.sync_viewport_thumbnails(false);
                 }
@@ -7112,7 +7173,6 @@ impl App {
                             win.grid.set_scroll_fraction(f64::from(frac));
                         }
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     self.sync_viewport_thumbnails(false);
                 }
@@ -7121,7 +7181,6 @@ impl App {
                         let animate = !win.ui.extra.reduce_motion;
                         win.grid.zoom_to(f64::from(tile).clamp(64.0, 320.0), None, animate, Instant::now());
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     self.sync_viewport_thumbnails(false);
                 }
@@ -7138,7 +7197,6 @@ impl App {
                         let anchor = pos.filter(|_| !over_secondary).map(|p| (f64::from(p[0]), f64::from(p[1])));
                         win.grid.zoom_to(target, anchor, animate, Instant::now());
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     self.sync_viewport_thumbnails(false);
                 }
@@ -7159,7 +7217,6 @@ impl App {
                         }
                         win.ui.focus_area = KeyboardFocusArea::Grid;
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     self.sync_viewport_thumbnails(false);
                 }
@@ -7180,7 +7237,6 @@ impl App {
                         toggled_companion = Some(win.showing_jpeg_companion);
                         win.rebuild_viewer_items(&self.snapshot);
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     if let Some(preferred) = toggled_companion {
                         self.prefs.preferred_jpeg_companion = preferred;
@@ -7232,7 +7288,6 @@ impl App {
                         win.queue_viewer_to_grid_transition(&self.snapshot);
                         win.sync_video_player();
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::ViewerToggleZoom { pos } => {
@@ -7252,7 +7307,6 @@ impl App {
                                 win.viewer.animate_toggle_fit_or_actual(anchor, vp, img, Instant::now());
                             }
                             win.dirty = true;
-                            win.window.request_redraw();
                         }
                     }
                 }
@@ -7265,7 +7319,6 @@ impl App {
                             _ => win.viewer.set_fit(),
                         }
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::ViewerSetActual => {
@@ -7277,7 +7330,6 @@ impl App {
                             _ => win.viewer.set_actual(1.0),
                         }
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::ViewerPanToNormalized(center) => {
@@ -7289,7 +7341,6 @@ impl App {
                         let img = win.viewer_image_px();
                         win.viewer.pan_to_normalized(center, vp, img);
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::ViewerZoom { factor, pos } => {
@@ -7304,7 +7355,6 @@ impl App {
                             let img = win.viewer_image_px();
                             win.viewer.zoom_by(factor, [pos[0] * s, pos[1] * s], vp, img);
                             win.dirty = true;
-                            win.window.request_redraw();
                         }
                     }
                 }
@@ -7322,7 +7372,6 @@ impl App {
                                 win.viewer.animate_zoom_by(factor, anchor, vp, img, Instant::now());
                             }
                             win.dirty = true;
-                            win.window.request_redraw();
                         }
                     }
                 }
@@ -7338,7 +7387,6 @@ impl App {
                             let img = win.viewer_image_px();
                             win.viewer.pan_by([delta[0] * s, delta[1] * s], vp, img);
                             win.dirty = true;
-                            win.window.request_redraw();
                         }
                     }
                 }
@@ -7381,7 +7429,6 @@ impl App {
                             );
                         }
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::VideoTogglePlay => {
@@ -7483,7 +7530,6 @@ impl App {
                         win.last_preview_dragging = wb_dragging;
                         win.viewer.set_recipe(recipe, wb_dragging);
                         win.dirty = true;
-                        win.window.request_redraw();
                         should_submit_live = !(win.uses_gpu_viewer_for_selected() && wb_dragging);
                     }
                     if should_submit_live {
@@ -7573,7 +7619,6 @@ impl App {
                             edit_mut.recipe = recipe.clone();
                             win.viewer.set_recipe(recipe, false);
                             win.dirty = true;
-                            win.window.request_redraw();
                             live_updated = true;
                         }
                     }
@@ -7640,7 +7685,6 @@ impl App {
                             edit_mut.recipe = recipe.clone();
                             win.viewer.set_recipe(recipe, true);
                             win.dirty = true;
-                            win.window.request_redraw();
                         }
                     }
                 }
@@ -7693,7 +7737,6 @@ impl App {
                                 win.hover_preview_active = true;
                                 win.last_hover_preview_hash = Some(h);
                                 win.dirty = true;
-                                win.window.request_redraw();
                             }
                         }
                     }
@@ -7719,7 +7762,6 @@ impl App {
                                 win.hover_preview_active = true;
                                 win.last_hover_preview_hash = Some(h);
                                 win.dirty = true;
-                                win.window.request_redraw();
                             }
                         }
                     }
@@ -7962,7 +8004,6 @@ impl App {
                             }
                         }
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
 
@@ -8187,7 +8228,6 @@ impl App {
                                 win.activate_current_tab(&self.snapshot, false);
                             } else {
                                 win.dirty = true;
-                                win.window.request_redraw();
                             }
                         }
                     }
@@ -8203,7 +8243,6 @@ impl App {
                                 win.activate_current_tab(&self.snapshot, false);
                             } else {
                                 win.dirty = true;
-                                win.window.request_redraw();
                             }
                         }
                     }
@@ -8251,7 +8290,6 @@ impl App {
                         && win.workspace.set_split_ratio(split_id, ratio)
                     {
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::FocusPane(pane_id) => {
@@ -8345,7 +8383,6 @@ impl App {
                                 }
                             }
                             win.dirty = true;
-                            win.window.request_redraw();
                         }
                     }
                 }
@@ -8924,14 +8961,12 @@ impl App {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.grid.set_top_inset(f64::from(inset.max(0.0)));
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::SetCropEditing(on) => {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.viewer.set_crop_editing(on);
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::PickSkinToneAt(pt) => self.run_pick_skin_tone(id, pt),
@@ -9157,7 +9192,6 @@ impl App {
                                 win.activate_current_tab(&self.snapshot, false);
                             } else {
                                 win.dirty = true;
-                                win.window.request_redraw();
                             }
                         }
                     }
@@ -9175,7 +9209,6 @@ impl App {
                                 win.activate_current_tab(&self.snapshot, false);
                             } else {
                                 win.dirty = true;
-                                win.window.request_redraw();
                             }
                         }
                     }
@@ -9201,7 +9234,6 @@ impl App {
                                 win.activate_current_tab(&self.snapshot, false);
                             } else {
                                 win.dirty = true;
-                                win.window.request_redraw();
                             }
                         }
                     }
@@ -9421,7 +9453,6 @@ impl App {
                                 edit_mut.recipe = recipe.clone();
                                 win.viewer.set_recipe(recipe, false);
                                 win.dirty = true;
-                                win.window.request_redraw();
                                 live_updated = true;
                             }
                         }
@@ -9454,7 +9485,6 @@ impl App {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.ui.color_range_preview = on;
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::OpenNewAlbumPrompt => {
@@ -9463,7 +9493,6 @@ impl App {
                         win.ui.focus_mode = false;
                         win.ui.new_album_open = true;
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
                 Action::ViewerMultiClick { pane_id, file_key, double, toggle } => {
@@ -9550,7 +9579,6 @@ impl App {
                                 win.ui.viewer_multi_scroll_pts.remove(&viewer_pid);
                             }
                             win.dirty = true;
-                            win.window.request_redraw();
                         }
                     }
                 }
@@ -9566,7 +9594,6 @@ impl App {
             let committed = win.active_edit.as_ref().map(|e| e.recipe.clone()).unwrap_or_default();
             win.viewer.set_recipe(committed, false);
             win.dirty = true;
-            win.window.request_redraw();
         }
     }
 
@@ -9743,6 +9770,13 @@ impl App {
             format!("Moving {total} item(s) to Trash…"),
             false,
         );
+        let trash_targets: Vec<(i64, i64, PathBuf)> = master_keys
+            .iter()
+            .filter_map(|&k| {
+                let it = self.snapshot.item_by_key(k)?;
+                Some((it.key, it.root_key, it.path.clone()))
+            })
+            .collect();
         let library = Arc::clone(&self.library);
         let session = Arc::clone(&self.session);
         let proxy = self.proxy.clone();
@@ -9755,9 +9789,9 @@ impl App {
                     Err(e) => error = Some(e.to_string()),
                 }
             }
-            if !master_keys.is_empty() {
+            if !trash_targets.is_empty() {
                 let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                match s.move_items_to_trash(&master_keys, None) {
+                match s.move_files_to_trash(&trash_targets, None) {
                     Ok(rep) => trashed += rep.moves.len(),
                     Err(e) => error = Some(e.to_string()),
                 }
@@ -10086,15 +10120,11 @@ impl App {
             return;
         };
         let fs = Arc::clone(&self.fs);
-        let session = Arc::clone(&self.session);
         let proxy = self.proxy.clone();
         let item_key = item.key;
         let _ = std::thread::Builder::new().name("mirume-dev-light".into()).spawn(move || {
             if let Ok((w, h, linear, _)) = decode_item_pixels(&*fs, &item, 512) {
-                let next = {
-                    let s = session.lock().unwrap_or_else(|e| e.into_inner());
-                    s.solve_auto_light_for_pixels(&linear, w, h, &base)
-                };
+                let next = solve_auto_light_for_pixels(&linear, w, h, &base);
                 let _ = proxy.send_event(UserEvent::DevelopComputeFinished {
                     window: id,
                     item_key,
@@ -10145,15 +10175,11 @@ impl App {
             return;
         };
         let fs = Arc::clone(&self.fs);
-        let session = Arc::clone(&self.session);
         let proxy = self.proxy.clone();
         let item_key = item.key;
         let _ = std::thread::Builder::new().name("mirume-dev-straighten".into()).spawn(move || {
             if let Ok((w, h, linear, _)) = decode_item_pixels(&*fs, &item, 512) {
-                let angle_opt = {
-                    let s = session.lock().unwrap_or_else(|e| e.into_inner());
-                    s.estimate_auto_straighten_for_pixels(&linear, w, h)
-                };
+                let angle_opt = estimate_auto_straighten_for_pixels(&linear, w, h);
                 if let Some(angle) = angle_opt {
                     let mut next = base;
                     let mut geo = next.geometry.unwrap_or_default();
@@ -10510,11 +10536,9 @@ impl App {
                 if win.ui.extra.external_workspace_drag != next {
                     win.ui.extra.external_workspace_drag = next;
                     win.dirty = true;
-                    win.window.request_redraw();
                 }
             } else if win.ui.extra.external_workspace_drag.take().is_some() {
                 win.dirty = true;
-                win.window.request_redraw();
             }
         }
     }
@@ -10523,7 +10547,6 @@ impl App {
         for win in self.windows.values_mut() {
             if win.ui.extra.external_workspace_drag.take().is_some() {
                 win.dirty = true;
-                win.window.request_redraw();
             }
         }
     }
@@ -10713,7 +10736,6 @@ impl App {
             win.pending_grid_hist_sig = None;
             win.viewer.set_recipe(merged, false);
             win.dirty = true;
-            win.window.request_redraw();
         }
 
         self.snapshot.patch_has_edit_in_memory(&edit_patches);
@@ -10989,6 +11011,7 @@ impl App {
         if events.is_empty() {
             return;
         }
+        self.gate.invalidate_card_roots_cache();
         for ev in events {
             if let VolumeEvent::Unmounted(unmounted_path) = ev {
                 self.card_media_counts.retain(|p, _| !p.starts_with(unmounted_path));
@@ -11687,7 +11710,6 @@ impl App {
             _ => return,
         }
         sw.dirty = true;
-        sw.window.request_redraw();
     }
 
     fn dispatch(&mut self, event_loop: &ActiveEventLoop, window: Option<WindowId>, id: CommandId, args: Vec<String>) {
@@ -12033,7 +12055,6 @@ impl App {
                                 win.viewer.animate_toggle_fit_or_actual(centre, vp, img, Instant::now());
                             }
                             win.dirty = true;
-                            win.window.request_redraw();
                         }
                     }
                     catalog::ITEM_NOTE_POPOVER => {
@@ -12091,7 +12112,6 @@ impl App {
                             win.ui.overlay_tool == OverlayTool::Crop || win.ui.straighten_dragging,
                         );
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     catalog::TOOL_BRUSH => {
                         win.ui.overlay_tool = if win.ui.overlay_tool == OverlayTool::MaskBrush {
@@ -12104,7 +12124,6 @@ impl App {
                             win.ui.overlay_tool == OverlayTool::Crop || win.ui.straighten_dragging,
                         );
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     catalog::TOOL_HEAL => {
                         win.ui.overlay_tool = if win.ui.overlay_tool == OverlayTool::Heal {
@@ -12117,7 +12136,6 @@ impl App {
                             win.ui.overlay_tool == OverlayTool::Crop || win.ui.straighten_dragging,
                         );
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                     catalog::TOOL_BRUSH_SIZE_DEC => {
                         win.ui.brush_radius_norm = (win.ui.brush_radius_norm * 0.8).clamp(0.002, 0.25);
@@ -12218,7 +12236,6 @@ impl App {
                             win.tab_mut().selected_keys = sel_keys.clone();
                             win.workspace.sync_linked_selection(cur_key, &sel_keys);
                             win.dirty = true;
-                            win.window.request_redraw();
                         }
                     }
                     _ => eprintln!("mirume: {id} has no handler yet"),
@@ -12260,7 +12277,6 @@ impl App {
                     win.ui.focus_mode = false;
                     win.ui.new_album_open = true;
                     win.dirty = true;
-                    win.window.request_redraw();
                 }
             }
             catalog::SELECT_NEXT => {
@@ -12314,7 +12330,6 @@ impl App {
                         win.viewer.set_current(win.selected);
                         win.sync_video_player();
                         win.dirty = true;
-                        win.window.request_redraw();
                     }
                 }
             }
@@ -12977,6 +12992,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::VolumeChanged(ev) => {
+                self.gate.invalidate_card_roots_cache();
                 let mut batch = vec![ev];
                 for extra in self.volume_watcher.poll_events() {
                     if !batch.contains(&extra) {
@@ -13471,10 +13487,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.mark_all_dirty();
             }
-            UserEvent::EditedThumbReady { file_key, recipe_hash, jpeg, histogram } => {
-                let decoded_preview = jpeg.as_ref().and_then(|bytes| {
-                    DecoderScratch::new().decode_jpeg_bytes(bytes, EDITED_THUMB_MAX_EDGE).ok()
-                });
+            UserEvent::EditedThumbReady { file_key, recipe_hash, jpeg, rgba, histogram } => {
                 for win in self.windows.values_mut() {
                     let store = win.layer.edited_thumbs();
                     match &jpeg {
@@ -13485,6 +13498,21 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     win.layer.invalidate_thumb_ids(&[file_key]);
 
+                    // Keep cached Viewer filmstrip thumbnails synchronized with live edits
+                    // directly from worker RGBA (zero main-thread JPEG decode).
+                    if win.filmstrip_thumbs.contains(file_key) {
+                        match &rgba {
+                            Some((w, h, pixels)) => {
+                                win.filmstrip_thumbs.update_rgba(&win.ctx, file_key, *w, *h, pixels);
+                            }
+                            None => {
+                                win.filmstrip_thumbs.invalidate(file_key);
+                            }
+                        }
+                    } else if rgba.is_some() {
+                        win.filmstrip_thumbs.clear_missing_for(&[file_key]);
+                    }
+
                     if histogram.is_some()
                         && win
                             .pending_grid_hist_sig
@@ -13494,21 +13522,21 @@ impl ApplicationHandler<UserEvent> for App {
                         win.pending_grid_hist_sig = None;
                     }
 
-                    // Live Navigator / Filmstrip texture for the selected item.
+                    // Live Navigator texture for the selected item directly from worker RGBA.
                     let is_selected = win.selected.and_then(|i| win.items.get(i)).is_some_and(|it| it.key == file_key);
                     if is_selected {
-                        match &decoded_preview {
-                            Some(img) => {
+                        match &rgba {
+                            Some((w, h, pixels)) => {
                                 let color = egui::ColorImage::from_rgba_unmultiplied(
-                                    [img.width as usize, img.height as usize],
-                                    &img.rgba,
+                                    [*w as usize, *h as usize],
+                                    pixels,
                                 );
                                 let handle = win.ctx.load_texture(
                                     format!("edited-preview-{file_key}"),
                                     color,
                                     egui::TextureOptions::LINEAR,
                                 );
-                                win.edited_preview_tex = Some((file_key, handle, [img.width, img.height]));
+                                win.edited_preview_tex = Some((file_key, handle, [*w, *h]));
                             }
                             None => {
                                 if win.edited_preview_tex.as_ref().is_some_and(|(k, _, _)| *k == file_key) {
@@ -13531,7 +13559,6 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::LookPreviewsReady => {
                 for win in self.windows.values_mut() {
                     win.dirty = true;
-                    win.window.request_redraw();
                 }
             }
             UserEvent::OpenFiles(paths) => {
@@ -13873,7 +13900,7 @@ fn main() {
     let prefs_path = if args.memory { None } else { UiPrefs::path_for_library(library.path()) };
     let prefs = UiPrefs::load(prefs_path.as_deref());
     let recent_projects = prefs.recent_projects.clone();
-    let mut session_inner = Session::with_shared(
+    let mut session_inner = Session::with_shared_no_items(
         Arc::clone(&fs),
         Arc::clone(&gate),
         Arc::clone(&library),
