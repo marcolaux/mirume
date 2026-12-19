@@ -450,3 +450,56 @@ fn guided_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     let q = clamp(ab.x * I + ab.y, 0.0, 1.0);
     textureStore(gu_r32_out, vec2<i32>(i32(id.x), i32(id.y)), vec4<f32>(q, 0.0, 0.0, 1.0));
 }
+
+// ---- GPU 1-Workgroup Selective Reference Patch Reduction -------------------------
+// Computes the exact mean positive linear RGB over `[x0..x0+pw, y0..y0+ph)` into a
+// 16-byte storage buffer that is copied directly into `ShapeUniforms.sel_ref` on GPU
+// (zero CPU readbacks / zero `device.poll(Wait)` stalls!).
+
+struct RefPatchUniforms {
+    // [x0, y0, pw, ph]
+    rect: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> rp_u: RefPatchUniforms;
+@group(0) @binding(1) var rp_tex: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> rp_out: array<vec4<f32>, 1>;
+
+var<workgroup> rp_sum: array<vec3<f32>, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn sample_ref_patch(@builtin(local_invocation_index) lid: u32) {
+    let x0 = rp_u.rect.x;
+    let y0 = rp_u.rect.y;
+    let pw = rp_u.rect.z;
+    let ph = rp_u.rect.w;
+    let total = pw * ph;
+
+    var acc = vec3<f32>(0.0);
+    for (var idx = lid; idx < total; idx = idx + 256u) {
+        let lx = idx % pw;
+        let ly = idx / pw;
+        let p = textureLoad(rp_tex, vec2<i32>(i32(x0 + lx), i32(y0 + ly)), 0).rgb;
+        acc = acc + max(p, vec3<f32>(0.0));
+    }
+
+    rp_sum[lid] = acc;
+    workgroupBarrier();
+
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lid < stride) {
+            rp_sum[lid] = rp_sum[lid] + rp_sum[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+
+    if (lid == 0u) {
+        let inv = 1.0 / f32(max(total, 1u));
+        rp_out[0] = vec4<f32>(rp_sum[0] * inv, 0.0);
+    }
+}

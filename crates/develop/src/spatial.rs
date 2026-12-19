@@ -1736,48 +1736,118 @@ pub fn apply_clarity_cpu(src: &[[f32; 4]], width: u32, height: u32, clarity: &Cl
 
 // ---- GPU Spatial Pipelines (`SpatialGpuPass`) -----------------------------------
 
-fn make_storage_tex(device: &wgpu::Device, label: &str, w: u32, h: u32, extra: wgpu::TextureUsages) -> wgpu::Texture {
+fn make_storage_tex_fmt(
+    device: &wgpu::Device,
+    label: &str,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+    extra: wgpu::TextureUsages,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba32Float,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING | extra,
         view_formats: &[],
     })
 }
 
-/// Reads a small `Rgba32Float` texture back, waiting for it.
-fn read_rgba32f(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, h: u32) -> Vec<[f32; 4]> {
+fn make_storage_tex(device: &wgpu::Device, label: &str, w: u32, h: u32, extra: wgpu::TextureUsages) -> wgpu::Texture {
+    make_storage_tex_fmt(device, label, w, h, wgpu::TextureFormat::Rgba32Float, extra)
+}
+
+/// Telemetry for cached spatial measurements (NR noise models and Dehaze airlight).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpatialCacheStats {
+    pub nr_luma_model_hits: u64,
+    pub nr_luma_model_misses: u64,
+    pub nr_chroma_model_hits: u64,
+    pub nr_chroma_model_misses: u64,
+    pub dehaze_airlight_hits: u64,
+    pub dehaze_airlight_misses: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NrModelCacheKey {
+    input_key: [u8; 32],
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NrModelCacheEntry {
+    key: NrModelCacheKey,
+    luma: Option<NoiseModel>,
+    chroma: Option<ChromaNoiseModel>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DehazeAirlightKey {
+    input_key: [u8; 32],
+    width: u32,
+    height: u32,
+    gain_bits: u32,
+}
+
+struct DehazeAirlightEntry {
+    key: DehazeAirlightKey,
+    a_disp: [f32; 3],
+    dark_eroded: wgpu::Texture,
+}
+
+/// Copies a batch of equal-sized `Rgba32Float` stats textures into a single staging
+/// buffer inside `enc`, submits once, and performs a single `device.poll(Wait)`.
+fn read_rgba32f_batch<const N: usize>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut enc: wgpu::CommandEncoder,
+    textures: &[wgpu::Texture; N],
+    w: u32,
+    h: u32,
+) -> [Vec<[f32; 4]>; N] {
     let row_bytes = (w * 16).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let slice_bytes = u64::from(row_bytes) * u64::from(h);
+    let total_bytes = slice_bytes * (N as u64);
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("spatial readback"),
-        size: u64::from(row_bytes) * u64::from(h),
+        label: Some("spatial batch readback"),
+        size: total_bytes.max(16),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("spatial readback") });
-    enc.copy_texture_to_buffer(
-        tex.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
-        },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-    );
+    for (i, tex) in textures.iter().enumerate() {
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: slice_bytes * (i as u64),
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
     queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |r| r.expect("map spatial readback"));
+    slice.map_async(wgpu::MapMode::Read, |r| r.expect("map spatial batch readback"));
     let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-    let mut out = Vec::with_capacity((w * h) as usize);
-    {
-        let mapped = slice.get_mapped_range().expect("mapped spatial readback");
-        for row in mapped.chunks(row_bytes as usize).take(h as usize) {
-            out.extend_from_slice(bytemuck::cast_slice::<u8, [f32; 4]>(&row[..(w * 16) as usize]));
-        }
-    }
+    let out = {
+        let mapped = slice.get_mapped_range().expect("mapped spatial batch readback");
+        std::array::from_fn(|i| {
+            let start = (slice_bytes * (i as u64)) as usize;
+            let end = start + slice_bytes as usize;
+            let mut v = Vec::with_capacity((w * h) as usize);
+            for row in mapped[start..end].chunks(row_bytes as usize).take(h as usize) {
+                v.extend_from_slice(bytemuck::cast_slice::<u8, [f32; 4]>(&row[..(w * 16) as usize]));
+            }
+            v
+        })
+    };
     buf.unmap();
     out
 }
@@ -1797,6 +1867,16 @@ fn view(tex: &wgpu::Texture) -> wgpu::TextureView {
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+pub(crate) fn spatial_wgsl_with_storage(storage_fmt: &str) -> String {
+    SPATIAL_WGSL.replace(
+        "texture_storage_2d<rgba32float, write>",
+        &format!("texture_storage_2d<{storage_fmt}, write>"),
+    )
+}
+
+type ScratchPoolKey = (u32, u32, wgpu::TextureFormat, wgpu::TextureUsages);
+type ScratchPoolMap = std::collections::HashMap<ScratchPoolKey, Vec<wgpu::Texture>>;
+
 /// GPU Stage 2A/2B spatial pipelines mirroring every CPU pass in `spatial.rs`.
 pub struct SpatialGpuPass {
     downsample: wgpu::ComputePipeline,
@@ -1810,35 +1890,43 @@ pub struct SpatialGpuPass {
     oklab_encode: wgpu::ComputePipeline,
     edge_aware_h: wgpu::ComputePipeline,
     edge_aware_v: wgpu::ComputePipeline,
-    atrous_plain_h: wgpu::ComputePipeline,
-    atrous_plain_v: wgpu::ComputePipeline,
+    atrous_plain_h_r32: wgpu::ComputePipeline,
+    atrous_plain_v_r32: wgpu::ComputePipeline,
+    atrous_plain_h_f32: wgpu::ComputePipeline,
+    atrous_plain_v_f32: wgpu::ComputePipeline,
     dark_channel: wgpu::ComputePipeline,
     dehaze_airlight_bins: wgpu::ComputePipeline,
     dehaze_guide_moments: wgpu::ComputePipeline,
     dehaze_guide_coef: wgpu::ComputePipeline,
-    dehaze_apply: wgpu::ComputePipeline,
+    dehaze_apply_f16: wgpu::ComputePipeline,
     adaptive_spread: wgpu::ComputePipeline,
     adaptive_tone_apply: wgpu::ComputePipeline,
     structure_moments: wgpu::ComputePipeline,
     structure_coef: wgpu::ComputePipeline,
     structure_smooth: wgpu::ComputePipeline,
     monochrome_structure_apply: wgpu::ComputePipeline,
-    anscombe_fwd: wgpu::ComputePipeline,
+    anscombe_fwd_r32: wgpu::ComputePipeline,
     nr_band_stats: wgpu::ComputePipeline,
-    nr_band_shrink: wgpu::ComputePipeline,
-    nr_luma_reconstruct: wgpu::ComputePipeline,
-    cnr_opponent: wgpu::ComputePipeline,
+    nr_band_shrink_r32: wgpu::ComputePipeline,
+    nr_luma_reconstruct_f32: wgpu::ComputePipeline,
+    nr_luma_reconstruct_f16: wgpu::ComputePipeline,
+    cnr_opponent_f32: wgpu::ComputePipeline,
     cnr_stats: wgpu::ComputePipeline,
-    cnr_shrink: wgpu::ComputePipeline,
-    cnr_reconstruct: wgpu::ComputePipeline,
+    cnr_shrink_f32: wgpu::ComputePipeline,
+    cnr_reconstruct_f16: wgpu::ComputePipeline,
     moire_apply: wgpu::ComputePipeline,
     sharpen_apply: wgpu::ComputePipeline,
     purple_fringe_apply: wgpu::ComputePipeline,
     clarity_apply: wgpu::ComputePipeline,
-    /// Bounded pool of reusable `Rgba32Float` scratch textures keyed by `(w, h, extra_usage)`
+    /// Bounded pool of reusable scratch textures keyed by `(w, h, format, extra_usage)`
     /// so heavy spatial passes (NR, Moiré, Clarity, Structure) avoid allocating gigabytes
     /// of transient textures every drag frame.
-    scratch_pool: std::sync::Mutex<std::collections::HashMap<(u32, u32, wgpu::TextureUsages), Vec<wgpu::Texture>>>,
+    scratch_pool: std::sync::Mutex<ScratchPoolMap>,
+    /// Cached host-readable `(NoiseModel, ChromaNoiseModel)` keyed by pre-NR input identity + dims.
+    nr_model_cache: std::sync::Mutex<Option<NrModelCacheEntry>>,
+    /// Cached Dehaze atmospheric airlight + eroded proxy dark channel keyed by pre-dehaze input + gain.
+    dehaze_cache: std::sync::Mutex<Option<DehazeAirlightEntry>>,
+    cache_stats: std::sync::Mutex<SpatialCacheStats>,
 }
 
 impl SpatialGpuPass {
@@ -1847,16 +1935,29 @@ impl SpatialGpuPass {
             label: Some("develop spatial"),
             source: wgpu::ShaderSource::Wgsl(SPATIAL_WGSL.into()),
         });
-        let p = |entry: &str| {
+        let r32_src = spatial_wgsl_with_storage("r32float");
+        let module_r32 = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("develop spatial r32f"),
+            source: wgpu::ShaderSource::Wgsl(r32_src.into()),
+        });
+        let f16_src = spatial_wgsl_with_storage("rgba16float");
+        let module_f16 = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("develop spatial f16"),
+            source: wgpu::ShaderSource::Wgsl(f16_src.into()),
+        });
+        let mk = |m: &wgpu::ShaderModule, entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: None,
-                module: &module,
+                module: m,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
             })
         };
+        let p = |entry: &str| mk(&module, entry);
+        let p_r32 = |entry: &str| mk(&module_r32, entry);
+        let p_f16 = |entry: &str| mk(&module_f16, entry);
         Self {
             downsample: p("downsample_rgba"),
             gauss_h: p("gauss_h"),
@@ -1869,57 +1970,113 @@ impl SpatialGpuPass {
             oklab_encode: p("oklab_encode"),
             edge_aware_h: p("edge_aware_h"),
             edge_aware_v: p("edge_aware_v"),
-            atrous_plain_h: p("atrous_plain_h"),
-            atrous_plain_v: p("atrous_plain_v"),
+            atrous_plain_h_r32: p_r32("atrous_plain_h"),
+            atrous_plain_v_r32: p_r32("atrous_plain_v"),
+            atrous_plain_h_f32: p("atrous_plain_h"),
+            atrous_plain_v_f32: p("atrous_plain_v"),
             dark_channel: p("dark_channel"),
             dehaze_airlight_bins: p("dehaze_airlight_bins"),
             dehaze_guide_moments: p("dehaze_guide_moments"),
             dehaze_guide_coef: p("dehaze_guide_coef"),
-            dehaze_apply: p("dehaze_apply"),
+            dehaze_apply_f16: p_f16("dehaze_apply"),
             adaptive_spread: p("adaptive_spread"),
             adaptive_tone_apply: p("adaptive_tone_apply"),
             structure_moments: p("structure_moments"),
             structure_coef: p("structure_coef"),
             structure_smooth: p("structure_smooth"),
             monochrome_structure_apply: p("monochrome_structure_apply"),
-            anscombe_fwd: p("anscombe_fwd"),
+            anscombe_fwd_r32: p_r32("anscombe_fwd"),
             nr_band_stats: p("nr_band_stats"),
-            nr_band_shrink: p("nr_band_shrink"),
-            nr_luma_reconstruct: p("nr_luma_reconstruct"),
-            cnr_opponent: p("cnr_opponent"),
+            nr_band_shrink_r32: p_r32("nr_band_shrink"),
+            nr_luma_reconstruct_f32: p("nr_luma_reconstruct"),
+            nr_luma_reconstruct_f16: p_f16("nr_luma_reconstruct"),
+            cnr_opponent_f32: p("cnr_opponent"),
             cnr_stats: p("cnr_stats"),
-            cnr_shrink: p("cnr_shrink"),
-            cnr_reconstruct: p("cnr_reconstruct"),
+            cnr_shrink_f32: p("cnr_shrink"),
+            cnr_reconstruct_f16: p_f16("cnr_reconstruct"),
             moire_apply: p("moire_apply"),
             sharpen_apply: p("sharpen_apply"),
             purple_fringe_apply: p("purple_fringe_apply"),
             clarity_apply: p("clarity_apply"),
             scratch_pool: std::sync::Mutex::new(std::collections::HashMap::new()),
+            nr_model_cache: std::sync::Mutex::new(None),
+            dehaze_cache: std::sync::Mutex::new(None),
+            cache_stats: std::sync::Mutex::new(SpatialCacheStats::default()),
         }
     }
 
-    fn acquire_scratch(&self, device: &wgpu::Device, label: &str, w: u32, h: u32, extra: wgpu::TextureUsages) -> wgpu::Texture {
+    pub fn cache_stats(&self) -> SpatialCacheStats {
+        self.cache_stats.lock().map(|s| *s).unwrap_or_default()
+    }
+
+    /// Returns the most recently cached host-readable `(NoiseModel, ChromaNoiseModel)`.
+    pub fn cached_nr_models(&self) -> (Option<NoiseModel>, Option<ChromaNoiseModel>) {
+        self.nr_model_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|e| (e.luma, e.chroma)))
+            .unwrap_or((None, None))
+    }
+
+    /// Drops cached NR models, Dehaze airlight proxies, and pooled scratch textures
+    /// (called when unloading or switching images).
+    pub fn clear_caches(&self) {
+        if let Ok(mut g) = self.nr_model_cache.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.dehaze_cache.lock() {
+            *g = None;
+        }
+        if let Ok(mut pool) = self.scratch_pool.lock() {
+            pool.clear();
+        }
+    }
+
+    fn acquire_scratch_fmt(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        w: u32,
+        h: u32,
+        format: wgpu::TextureFormat,
+        extra: wgpu::TextureUsages,
+    ) -> wgpu::Texture {
         if let Ok(mut pool) = self.scratch_pool.lock()
-            && let Some(vec) = pool.get_mut(&(w, h, extra))
+            && let Some(vec) = pool.get_mut(&(w, h, format, extra))
             && let Some(tex) = vec.pop()
         {
             return tex;
         }
-        make_storage_tex(device, label, w, h, extra)
+        make_storage_tex_fmt(device, label, w, h, format, extra)
     }
 
-    fn recycle_scratch(&self, tex: wgpu::Texture, w: u32, h: u32, extra: wgpu::TextureUsages) {
+    fn recycle_scratch_fmt(
+        &self,
+        tex: wgpu::Texture,
+        w: u32,
+        h: u32,
+        format: wgpu::TextureFormat,
+        extra: wgpu::TextureUsages,
+    ) {
         if let Ok(mut pool) = self.scratch_pool.lock() {
             // Keep pool bounded and evict stale dimensions so switching photos never retains old VRAM.
             let total: usize = pool.values().map(Vec::len).sum();
-            if total >= 6 && !pool.contains_key(&(w, h, extra)) {
-                pool.clear();
+            if total >= 8 && !pool.contains_key(&(w, h, format, extra)) {
+                pool.retain(|&(pw, ph, _, _), _| pw == w && ph == h);
             }
-            let bucket = pool.entry((w, h, extra)).or_default();
-            if bucket.len() < 3 {
+            let bucket = pool.entry((w, h, format, extra)).or_default();
+            if bucket.len() < 4 {
                 bucket.push(tex);
             }
         }
+    }
+
+    fn acquire_scratch(&self, device: &wgpu::Device, label: &str, w: u32, h: u32, extra: wgpu::TextureUsages) -> wgpu::Texture {
+        self.acquire_scratch_fmt(device, label, w, h, wgpu::TextureFormat::Rgba32Float, extra)
+    }
+
+    fn recycle_scratch(&self, tex: wgpu::Texture, w: u32, h: u32, extra: wgpu::TextureUsages) {
+        self.recycle_scratch_fmt(tex, w, h, wgpu::TextureFormat::Rgba32Float, extra)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2138,91 +2295,145 @@ impl SpatialGpuPass {
         dehaze: &Dehaze,
         gain: f32,
     ) -> wgpu::Texture {
+        self.run_dehaze_cached(device, queue, src_view, w, h, dehaze, gain, None)
+    }
+
+    /// GPU dark-channel Dehaze with optional airlight & eroded dark-channel caching keyed by
+    /// `(input_key, w, h, gain.to_bits())` so dragging the Dehaze slider performs 0 readbacks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_dehaze_cached(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        dehaze: &Dehaze,
+        gain: f32,
+        cache_key: Option<[u8; 32]>,
+    ) -> wgpu::Texture {
         let amount = (dehaze.amount / 100.0).clamp(-1.0, 1.0) as f32;
         let (pw, ph) = proxy_dims(w, h, 512);
         let long = pw.max(ph) as f32;
 
-        // Stage A: compute proxy, dark channel, erode, and 256-bin airlight histogram.
-        let bins_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("dehaze airlight bins"),
-            size: 1024 * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bins_read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("dehaze airlight readback"),
-            size: 1024 * 4,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let want_key = cache_key.map(|input_key| DehazeAirlightKey {
+            input_key,
+            width: w,
+            height: h,
+            gain_bits: gain.to_bits(),
         });
 
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dehaze stage A") });
-        enc.clear_buffer(&bins_buf, 0, None);
-        let proxy = self.run_downsample(device, queue, &mut enc, src_view, w, h, pw, ph);
-        let proxy_v = view(&proxy);
-        let dark = make_storage_tex(device, "dehaze dark", pw, ph, wgpu::TextureUsages::empty());
-        let dark_v = view(&dark);
-        let u_p = SpatialUniforms {
-            dims: [pw as f32, ph as f32, pw as f32, ph as f32],
-            p0: [gain, 0.0, 0.0, 0.0],
-            ..Default::default()
+        let cached_stage_a: Option<([f32; 3], wgpu::TextureView)> = want_key.and_then(|k| {
+            let guard = self.dehaze_cache.lock().ok()?;
+            let entry = guard.as_ref().filter(|e| e.key == k)?;
+            Some((entry.a_disp, view(&entry.dark_eroded)))
+        });
+
+        let (a_disp, owned_dark_eroded, cached_er_dv) = if let Some((a_disp, er_dv)) = cached_stage_a {
+            if let Ok(mut st) = self.cache_stats.lock() {
+                st.dehaze_airlight_hits += 1;
+            }
+            (a_disp, None, Some(er_dv))
+        } else {
+            if want_key.is_some()
+                && let Ok(mut st) = self.cache_stats.lock()
+            {
+                st.dehaze_airlight_misses += 1;
+            }
+            // Stage A: compute proxy, dark channel, erode, and 256-bin airlight histogram.
+            let bins_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dehaze airlight bins"),
+                size: 1024 * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bins_read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dehaze airlight readback"),
+                size: 1024 * 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dehaze stage A") });
+            enc.clear_buffer(&bins_buf, 0, None);
+            let proxy = self.run_downsample(device, queue, &mut enc, src_view, w, h, pw, ph);
+            let proxy_v = view(&proxy);
+            let dark = make_storage_tex(device, "dehaze dark", pw, ph, wgpu::TextureUsages::empty());
+            let dark_v = view(&dark);
+            let u_p = SpatialUniforms {
+                dims: [pw as f32, ph as f32, pw as f32, ph as f32],
+                p0: [gain, 0.0, 0.0, 0.0],
+                ..Default::default()
+            };
+            Self::dispatch(device, queue, &mut enc, &self.dark_channel, &u_p, &[(1, &proxy_v)], &dark_v, pw, ph);
+
+            let erode_r = (long * 0.007).round().max(1.0) as i32;
+            let er_tmp = make_storage_tex(device, "dehaze er tmp", pw, ph, wgpu::TextureUsages::empty());
+            let dark_eroded = make_storage_tex(device, "dehaze er dst", pw, ph, wgpu::TextureUsages::empty());
+            let er_tv = view(&er_tmp);
+            let er_dv = view(&dark_eroded);
+            let u_er = SpatialUniforms {
+                dims: [pw as f32, ph as f32, pw as f32, ph as f32],
+                p0: [erode_r as f32, 0.0, 0.0, 0.0],
+                ..Default::default()
+            };
+            // Smallest over the patch, then largest over the same patch (see `apply_dehaze_cpu`).
+            let er_mid = make_storage_tex(device, "dehaze er mid", pw, ph, wgpu::TextureUsages::empty());
+            let er_mv = view(&er_mid);
+            let u_grow = SpatialUniforms { p0: [erode_r as f32, 1.0, 0.0, 0.0], ..u_er };
+            Self::dispatch(device, queue, &mut enc, &self.erode_h, &u_er, &[(1, &dark_v)], &er_tv, pw, ph);
+            Self::dispatch(device, queue, &mut enc, &self.erode_v, &u_er, &[(1, &er_tv)], &er_mv, pw, ph);
+            Self::dispatch(device, queue, &mut enc, &self.erode_h, &u_grow, &[(1, &er_mv)], &er_tv, pw, ph);
+            Self::dispatch(device, queue, &mut enc, &self.erode_v, &u_grow, &[(1, &er_tv)], &er_dv, pw, ph);
+
+            // Airlight bins pass
+            let ubuf = make_uniform_buf(device, queue, &u_p);
+            let bg_bins = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("dehaze bins bg"),
+                layout: &self.dehaze_airlight_bins.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&proxy_v) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&er_dv) },
+                    wgpu::BindGroupEntry { binding: 7, resource: bins_buf.as_entire_binding() },
+                ],
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&self.dehaze_airlight_bins);
+                pass.set_bind_group(0, &bg_bins, &[]);
+                pass.dispatch_workgroups(pw.div_ceil(16), ph.div_ceil(16), 1);
+            }
+            enc.copy_buffer_to_buffer(&bins_buf, 0, &bins_read, 0, 1024 * 4);
+            queue.submit([enc.finish()]);
+
+            let slice = bins_read.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |r| r.expect("map dehaze bins"));
+            let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            let mut bins = [0u32; 1024];
+            {
+                let mapped = slice.get_mapped_range().expect("mapped dehaze bins");
+                bins.copy_from_slice(bytemuck::cast_slice(&mapped));
+            }
+            bins_read.unmap();
+
+            let a_disp = resolve_airlight_from_bins(&bins, pw * ph);
+            if let Some(k) = want_key
+                && let Ok(mut guard) = self.dehaze_cache.lock()
+            {
+                *guard = Some(DehazeAirlightEntry { key: k, a_disp, dark_eroded });
+                (a_disp, None, Some(er_dv))
+            } else {
+                drop(er_dv);
+                (a_disp, Some(dark_eroded), None)
+            }
         };
-        Self::dispatch(device, queue, &mut enc, &self.dark_channel, &u_p, &[(1, &proxy_v)], &dark_v, pw, ph);
 
-        let erode_r = (long * 0.007).round().max(1.0) as i32;
-        let er_tmp = make_storage_tex(device, "dehaze er tmp", pw, ph, wgpu::TextureUsages::empty());
-        let dark_eroded = make_storage_tex(device, "dehaze er dst", pw, ph, wgpu::TextureUsages::empty());
-        let er_tv = view(&er_tmp);
-        let er_dv = view(&dark_eroded);
-        let u_er = SpatialUniforms {
-            dims: [pw as f32, ph as f32, pw as f32, ph as f32],
-            p0: [erode_r as f32, 0.0, 0.0, 0.0],
-            ..Default::default()
-        };
-        // Smallest over the patch, then largest over the same patch (see `apply_dehaze_cpu`).
-        let er_mid = make_storage_tex(device, "dehaze er mid", pw, ph, wgpu::TextureUsages::empty());
-        let er_mv = view(&er_mid);
-        let u_grow = SpatialUniforms { p0: [erode_r as f32, 1.0, 0.0, 0.0], ..u_er };
-        Self::dispatch(device, queue, &mut enc, &self.erode_h, &u_er, &[(1, &dark_v)], &er_tv, pw, ph);
-        Self::dispatch(device, queue, &mut enc, &self.erode_v, &u_er, &[(1, &er_tv)], &er_mv, pw, ph);
-        Self::dispatch(device, queue, &mut enc, &self.erode_h, &u_grow, &[(1, &er_mv)], &er_tv, pw, ph);
-        Self::dispatch(device, queue, &mut enc, &self.erode_v, &u_grow, &[(1, &er_tv)], &er_dv, pw, ph);
-
-        // Airlight bins pass
-        let ubuf = make_uniform_buf(device, queue, &u_p);
-        let bg_bins = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("dehaze bins bg"),
-            layout: &self.dehaze_airlight_bins.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&proxy_v) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&er_dv) },
-                wgpu::BindGroupEntry { binding: 7, resource: bins_buf.as_entire_binding() },
-            ],
-        });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.dehaze_airlight_bins);
-            pass.set_bind_group(0, &bg_bins, &[]);
-            pass.dispatch_workgroups(pw.div_ceil(16), ph.div_ceil(16), 1);
-        }
-        enc.copy_buffer_to_buffer(&bins_buf, 0, &bins_read, 0, 1024 * 4);
-        queue.submit([enc.finish()]);
-
-        let slice = bins_read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map dehaze bins"));
-        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-        let mut bins = [0u32; 1024];
-        {
-            let mapped = slice.get_mapped_range().expect("mapped dehaze bins");
-            bins.copy_from_slice(bytemuck::cast_slice(&mapped));
-        }
-        bins_read.unmap();
-
-        let a_disp = resolve_airlight_from_bins(&bins, pw * ph);
         let a_mean = ((a_disp[0] + a_disp[1] + a_disp[2]) / 3.0).max(0.3);
+        let owned_er_dv = owned_dark_eroded.as_ref().map(view);
+        let er_dv_ref = cached_er_dv.as_ref().or(owned_er_dv.as_ref()).expect("dark_eroded view");
 
-        // Stage B: self-guided transmission refinement + full-res apply.
+        // Stage B: self-guided transmission refinement + full-res apply (0 readbacks!).
         let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dehaze stage B") });
         let guided_ab = if amount >= 0.0 {
             let mom = make_storage_tex(device, "dehaze mom", pw, ph, wgpu::TextureUsages::empty());
@@ -2232,7 +2443,7 @@ impl SpatialGpuPass {
                 p0: [amount, a_mean, 0.0, 0.0],
                 ..Default::default()
             };
-            Self::dispatch(device, queue, &mut enc2, &self.dehaze_guide_moments, &u_mom, &[(1, &er_dv)], &mom_v, pw, ph);
+            Self::dispatch(device, queue, &mut enc2, &self.dehaze_guide_moments, &u_mom, &[(1, er_dv_ref)], &mom_v, pw, ph);
             let gr = (long * 0.015).round().max(2.0) as i32;
             let mean_m = self.run_box(device, queue, &mut enc2, &mom_v, pw, ph, gr);
             let mean_mv = view(&mean_m);
@@ -2249,7 +2460,14 @@ impl SpatialGpuPass {
             make_storage_tex(device, "dehaze dummy ab", 1, 1, wgpu::TextureUsages::empty())
         };
         let ab_v = view(&guided_ab);
-        let out = make_storage_tex(device, "dehaze out", w, h, wgpu::TextureUsages::COPY_SRC);
+        let out = make_storage_tex_fmt(
+            device,
+            "dehaze out",
+            w,
+            h,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::COPY_SRC,
+        );
         let out_v = view(&out);
         let u_app = SpatialUniforms {
             dims: [w as f32, h as f32, w as f32, h as f32],
@@ -2257,7 +2475,7 @@ impl SpatialGpuPass {
             p1: [gain, 0.0, 0.0, 0.0],
             ..Default::default()
         };
-        Self::dispatch(device, queue, &mut enc2, &self.dehaze_apply, &u_app, &[(1, src_view), (2, &ab_v)], &out_v, w, h);
+        Self::dispatch(device, queue, &mut enc2, &self.dehaze_apply_f16, &u_app, &[(1, src_view), (2, &ab_v)], &out_v, w, h);
         queue.submit([enc2.finish()]);
         out
     }
@@ -2484,6 +2702,30 @@ impl SpatialGpuPass {
         h: u32,
         nr: &NoiseReduction,
     ) -> Option<wgpu::Texture> {
+        self.encode_noise_reduction_cached(device, queue, enc, src_view, w, h, nr, None)
+    }
+
+    /// GPU noise reduction with optional `(NoiseModel, ChromaNoiseModel)` host caching keyed by
+    /// `(input_key, w, h)`.
+    ///
+    /// - Uses `R32Float` for the 5-band luminance pyramid (4× less VRAM/bandwidth, exact f32 precision)
+    ///   and `Rgba16Float` for the 5-band chroma pyramid & outputs (2× less VRAM/bandwidth), while
+    ///   keeping the tiny `cw × ch` stats textures in `Rgba32Float`.
+    /// - Batches all 5 stats copies per pass into a single staging buffer + single `device.poll(Wait)`
+    ///   on cache miss, and performs 0 stats passes and 0 readbacks on cache hit (e.g. dragging
+    ///   Luminance NR, Color NR, or NR Detail).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_noise_reduction_cached(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        nr: &NoiseReduction,
+        cache_key: Option<[u8; 32]>,
+    ) -> Option<wgpu::Texture> {
         let lum_amt = nr.luminance.unwrap_or(0.0).clamp(0.0, 100.0) as f32;
         let col_amt = nr.color.unwrap_or(0.0).clamp(0.0, 100.0) as f32;
         let detail_keep = (nr.detail.unwrap_or(50.0).clamp(0.0, 100.0) / 100.0) as f32;
@@ -2491,59 +2733,101 @@ impl SpatialGpuPass {
             return None;
         }
         let u_dim = SpatialUniforms { dims: [w as f32, h as f32, w as f32, h as f32], ..Default::default() };
+        let (cw, ch) = (w / NOISE_CELL, h / NOISE_CELL);
+
+        let want_key = cache_key.map(|input_key| NrModelCacheKey { input_key, width: w, height: h });
+        let (cached_luma, cached_chroma) = want_key
+            .and_then(|k| {
+                self.nr_model_cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.filter(|e| e.key == k).map(|e| (e.luma, e.chroma)))
+            })
+            .unwrap_or((None, None));
 
         let mut cur_tex: Option<wgpu::Texture> = None;
+        let mut pre_chroma_enc: Option<wgpu::CommandEncoder> = None;
 
         if lum_amt > 0.0 {
             let none = wgpu::TextureUsages::empty();
-            let at_tmp = self.acquire_scratch(device, "nr at tmp", w, h, none);
+            let r32 = wgpu::TextureFormat::R32Float;
+            let at_tmp = self.acquire_scratch_fmt(device, "nr at tmp r32", w, h, r32, none);
             let at_tmp_v = view(&at_tmp);
-            // One level of the pyramid from the one before.
+            // One level of the luminance pyramid from the one before (`R32Float`: 4 bytes/px).
             let coarser = |fine: &wgpu::TextureView, k: usize, enc: &mut wgpu::CommandEncoder| -> wgpu::Texture {
-                let dst = self.acquire_scratch(device, "nr level", w, h, none);
+                let dst = self.acquire_scratch_fmt(device, "nr level r32", w, h, r32, none);
                 let u = SpatialUniforms {
                     dims: [w as f32, h as f32, w as f32, h as f32],
                     p0: [(1u32 << k) as f32, 0.0, 0.0, 0.0],
                     ..Default::default()
                 };
-                Self::dispatch(device, queue, enc, &self.atrous_plain_h, &u, &[(1, fine)], &at_tmp_v, w, h);
-                Self::dispatch(device, queue, enc, &self.atrous_plain_v, &u, &[(1, &at_tmp_v)], &view(&dst), w, h);
+                Self::dispatch(device, queue, enc, &self.atrous_plain_h_r32, &u, &[(1, fine)], &at_tmp_v, w, h);
+                Self::dispatch(device, queue, enc, &self.atrous_plain_v_r32, &u, &[(1, &at_tmp_v)], &view(&dst), w, h);
                 dst
             };
             let sqrt_domain = |enc: &mut wgpu::CommandEncoder| -> wgpu::Texture {
-                let dst = self.acquire_scratch(device, "nr level", w, h, none);
-                Self::dispatch(device, queue, enc, &self.anscombe_fwd, &u_dim, &[(1, src_view)], &view(&dst), w, h);
+                let dst = self.acquire_scratch_fmt(device, "nr level r32", w, h, r32, none);
+                Self::dispatch(device, queue, enc, &self.anscombe_fwd_r32, &u_dim, &[(1, src_view)], &view(&dst), w, h);
                 dst
             };
 
-            // The noise in each band first, as for colour: the pyramid is
-            // built once to measure it and once more to use it, two levels
-            // alive at a time. The bands' thresholds are not known until the
-            // measurement is back.
-            let (cw, ch) = (w / NOISE_CELL, h / NOISE_CELL);
-            let model = if cw > 0 && ch > 0 {
+            let model = if let Some(m) = cached_luma {
+                if let Ok(mut st) = self.cache_stats.lock() {
+                    st.nr_luma_model_hits += 1;
+                }
+                m
+            } else if cw > 0 && ch > 0 {
+                if want_key.is_some()
+                    && let Ok(mut st) = self.cache_stats.lock()
+                {
+                    st.nr_luma_model_misses += 1;
+                }
                 let mut pre = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nr noise") });
                 let u_cells = SpatialUniforms { dims: [w as f32, h as f32, cw as f32, ch as f32], ..Default::default() };
                 let mut fine = sqrt_domain(&mut pre);
                 let stats_tex: [wgpu::Texture; NR_LEVELS] = std::array::from_fn(|k| {
                     let next = coarser(&view(&fine), k, &mut pre);
                     let tex = make_storage_tex(device, "nr noise stats", cw, ch, wgpu::TextureUsages::COPY_SRC);
-                    Self::dispatch(device, queue, &mut pre, &self.nr_band_stats, &u_cells, &[(1, &view(&fine)), (2, &view(&next))], &view(&tex), cw, ch);
-                    self.recycle_scratch(std::mem::replace(&mut fine, next), w, h, none);
+                    Self::dispatch(
+                        device,
+                        queue,
+                        &mut pre,
+                        &self.nr_band_stats,
+                        &u_cells,
+                        &[(1, &view(&fine)), (2, &view(&next))],
+                        &view(&tex),
+                        cw,
+                        ch,
+                    );
+                    self.recycle_scratch_fmt(std::mem::replace(&mut fine, next), w, h, r32, none);
                     tex
                 });
-                self.recycle_scratch(fine, w, h, none);
-                queue.submit([pre.finish()]);
-                let stats: [Vec<[f32; 4]>; NR_LEVELS] = std::array::from_fn(|k| read_rgba32f(device, queue, &stats_tex[k], cw, ch));
-                fit_noise_model(&stats, cw, ch).unwrap_or(NoiseModel::ASSUMED)
+                self.recycle_scratch_fmt(fine, w, h, r32, none);
+                // Single batched submission + single `device.poll(Wait)` for all 5 luminance bands.
+                let stats = read_rgba32f_batch(device, queue, pre, &stats_tex, cw, ch);
+                let fitted = fit_noise_model(&stats, cw, ch).unwrap_or(NoiseModel::ASSUMED);
+                if let Some(k) = want_key
+                    && let Ok(mut guard) = self.nr_model_cache.lock()
+                {
+                    match guard.as_mut() {
+                        Some(entry) if entry.key == k => entry.luma = Some(fitted),
+                        _ => *guard = Some(NrModelCacheEntry { key: k, luma: Some(fitted), chroma: None }),
+                    }
+                }
+                fitted
             } else {
                 NoiseModel::ASSUMED
             };
 
-            // The colour half measures its noise in this result, so then it
-            // cannot wait for the caller's submit.
-            let mut now = (col_amt > 0.0).then(|| device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nr luma") }));
-            let target: &mut wgpu::CommandEncoder = match now.as_mut() {
+            // Only split into a separate encoder when chroma needs to measure its noise model
+            // from the luma-denoised output; when chroma's model is already cached (or chroma
+            // is inactive), everything encodes directly into the caller's single encoder!
+            let need_chroma_measure = col_amt > 0.0 && cached_chroma.is_none() && cw > 0 && ch > 0;
+            if need_chroma_measure {
+                pre_chroma_enc =
+                    Some(device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nr luma + cnr noise") }));
+            }
+            let target: &mut wgpu::CommandEncoder = match pre_chroma_enc.as_mut() {
                 Some(e) => e,
                 None => &mut *enc,
             };
@@ -2555,7 +2839,7 @@ impl SpatialGpuPass {
             let mut sum: Option<wgpu::Texture> = None;
             for k in 0..NR_LEVELS {
                 let next2 = (k + 1 < NR_LEVELS).then(|| coarser(&view(&next), k + 1, target));
-                let kept = self.acquire_scratch(device, "nr kept", w, h, none);
+                let kept = self.acquire_scratch_fmt(device, "nr kept r32", w, h, r32, none);
                 let (band, parent) = (model.bands[k], if next2.is_some() { model.bands[k + 1] } else { [0.0; 2] });
                 let u = SpatialUniforms {
                     dims: [w as f32, h as f32, w as f32, h as f32],
@@ -2568,24 +2852,39 @@ impl SpatialGpuPass {
                 // Slots with nothing to hold still want a texture.
                 let sum_v = sum.as_ref().map_or_else(|| view(&fine), view);
                 let par_v = next2.as_ref().map_or_else(|| view(&fine), view);
-                Self::dispatch(device, queue, target, &self.nr_band_shrink, &u, &[(1, &fine_v), (2, &next_v), (3, &sum_v), (4, &par_v)], &view(&kept), w, h);
+                Self::dispatch(
+                    device,
+                    queue,
+                    target,
+                    &self.nr_band_shrink_r32,
+                    &u,
+                    &[(1, &fine_v), (2, &next_v), (3, &sum_v), (4, &par_v)],
+                    &view(&kept),
+                    w,
+                    h,
+                );
                 if let Some(old) = sum.replace(kept) {
-                    self.recycle_scratch(old, w, h, none);
+                    self.recycle_scratch_fmt(old, w, h, r32, none);
                 }
                 match next2 {
                     Some(n2) => {
                         let old = std::mem::replace(&mut fine, std::mem::replace(&mut next, n2));
-                        self.recycle_scratch(old, w, h, none);
+                        self.recycle_scratch_fmt(old, w, h, r32, none);
                     }
                     None => {
                         // The coarsest level, for the rebuild.
                         let old = std::mem::replace(&mut fine, next);
-                        self.recycle_scratch(old, w, h, none);
+                        self.recycle_scratch_fmt(old, w, h, r32, none);
                         break;
                     }
                 }
             }
-            let out = make_storage_tex(device, "nr luma out", w, h, wgpu::TextureUsages::COPY_SRC);
+            let (out_fmt, out_pipe) = if col_amt > 0.0 {
+                (wgpu::TextureFormat::Rgba32Float, &self.nr_luma_reconstruct_f32)
+            } else {
+                (wgpu::TextureFormat::Rgba16Float, &self.nr_luma_reconstruct_f16)
+            };
+            let out = make_storage_tex_fmt(device, "nr luma out", w, h, out_fmt, wgpu::TextureUsages::COPY_SRC);
             let m = &model.bands;
             let u_rec = SpatialUniforms {
                 dims: [w as f32, h as f32, w as f32, h as f32],
@@ -2596,15 +2895,22 @@ impl SpatialGpuPass {
                 ..Default::default()
             };
             if let Some(sum) = sum {
-                Self::dispatch(device, queue, target, &self.nr_luma_reconstruct, &u_rec, &[(1, src_view), (2, &view(&sum)), (3, &view(&fine))], &view(&out), w, h);
-                self.recycle_scratch(sum, w, h, none);
+                Self::dispatch(
+                    device,
+                    queue,
+                    target,
+                    out_pipe,
+                    &u_rec,
+                    &[(1, src_view), (2, &view(&sum)), (3, &view(&fine))],
+                    &view(&out),
+                    w,
+                    h,
+                );
+                self.recycle_scratch_fmt(sum, w, h, r32, none);
             }
-            if let Some(now) = now {
-                queue.submit([now.finish()]);
-            }
-            self.recycle_scratch(fine, w, h, none);
+            self.recycle_scratch_fmt(fine, w, h, r32, none);
             drop(at_tmp_v);
-            self.recycle_scratch(at_tmp, w, h, none);
+            self.recycle_scratch_fmt(at_tmp, w, h, r32, none);
             cur_tex = Some(out);
         }
 
@@ -2612,45 +2918,76 @@ impl SpatialGpuPass {
             let cur_v_owned = cur_tex.as_ref().map(view);
             let inp_v = cur_v_owned.as_ref().unwrap_or(src_view);
             let none = wgpu::TextureUsages::empty();
-            let at_tmp = self.acquire_scratch(device, "cnr at tmp", w, h, none);
+            let f32_fmt = wgpu::TextureFormat::Rgba32Float;
+            let f16 = wgpu::TextureFormat::Rgba16Float;
+            let at_tmp = self.acquire_scratch_fmt(device, "cnr at tmp", w, h, f32_fmt, none);
             let at_tmp_v = view(&at_tmp);
-            // One level of the pyramid from the one before.
+            // One level of the chroma pyramid from the one before (`Rgba32Float` preserves exact
+            // opponent differences `f - c` against tiny shadow noise variances `a*y + b`).
             let coarser = |fine: &wgpu::TextureView, k: usize, enc: &mut wgpu::CommandEncoder| -> wgpu::Texture {
-                let dst = self.acquire_scratch(device, "cnr level", w, h, none);
+                let dst = self.acquire_scratch_fmt(device, "cnr level", w, h, f32_fmt, none);
                 let u = SpatialUniforms {
                     dims: [w as f32, h as f32, w as f32, h as f32],
                     p0: [(1u32 << k) as f32, 0.0, 0.0, 0.0],
                     ..Default::default()
                 };
-                Self::dispatch(device, queue, enc, &self.atrous_plain_h, &u, &[(1, fine)], &at_tmp_v, w, h);
-                Self::dispatch(device, queue, enc, &self.atrous_plain_v, &u, &[(1, &at_tmp_v)], &view(&dst), w, h);
+                Self::dispatch(device, queue, enc, &self.atrous_plain_h_f32, &u, &[(1, fine)], &at_tmp_v, w, h);
+                Self::dispatch(device, queue, enc, &self.atrous_plain_v_f32, &u, &[(1, &at_tmp_v)], &view(&dst), w, h);
                 dst
             };
             let opponent = |enc: &mut wgpu::CommandEncoder| -> wgpu::Texture {
-                let dst = self.acquire_scratch(device, "cnr level", w, h, none);
-                Self::dispatch(device, queue, enc, &self.cnr_opponent, &u_dim, &[(1, inp_v)], &view(&dst), w, h);
+                let dst = self.acquire_scratch_fmt(device, "cnr level", w, h, f32_fmt, none);
+                Self::dispatch(device, queue, enc, &self.cnr_opponent_f32, &u_dim, &[(1, inp_v)], &view(&dst), w, h);
                 dst
             };
 
-            // First the noise in each band: the pyramid is built once to
-            // measure it and once more to use it, two levels alive at a time,
-            // rather than held whole (six full-size textures).
-            let (cw, ch) = (w / NOISE_CELL, h / NOISE_CELL);
-            let model = if cw > 0 && ch > 0 {
-                let mut pre = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("cnr noise") });
+            let model = if let Some(m) = cached_chroma {
+                if let Ok(mut st) = self.cache_stats.lock() {
+                    st.nr_chroma_model_hits += 1;
+                }
+                m
+            } else if cw > 0 && ch > 0 {
+                if want_key.is_some()
+                    && let Ok(mut st) = self.cache_stats.lock()
+                {
+                    st.nr_chroma_model_misses += 1;
+                }
+                let mut pre = pre_chroma_enc.take().unwrap_or_else(|| {
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("cnr noise") })
+                });
                 let u_cells = SpatialUniforms { dims: [w as f32, h as f32, cw as f32, ch as f32], ..Default::default() };
                 let mut fine = opponent(&mut pre);
                 let stats_tex: [wgpu::Texture; CNR_LEVELS] = std::array::from_fn(|k| {
                     let next = coarser(&view(&fine), k, &mut pre);
                     let tex = make_storage_tex(device, "cnr noise stats", cw, ch, wgpu::TextureUsages::COPY_SRC);
-                    Self::dispatch(device, queue, &mut pre, &self.cnr_stats, &u_cells, &[(1, &view(&fine)), (2, &view(&next))], &view(&tex), cw, ch);
-                    self.recycle_scratch(std::mem::replace(&mut fine, next), w, h, none);
+                    Self::dispatch(
+                        device,
+                        queue,
+                        &mut pre,
+                        &self.cnr_stats,
+                        &u_cells,
+                        &[(1, &view(&fine)), (2, &view(&next))],
+                        &view(&tex),
+                        cw,
+                        ch,
+                    );
+                    self.recycle_scratch_fmt(std::mem::replace(&mut fine, next), w, h, f32_fmt, none);
                     tex
                 });
-                self.recycle_scratch(fine, w, h, none);
-                queue.submit([pre.finish()]);
-                let stats: [Vec<[f32; 4]>; CNR_LEVELS] = std::array::from_fn(|k| read_rgba32f(device, queue, &stats_tex[k], cw, ch));
-                fit_chroma_noise_model(&stats, cw, ch)
+                self.recycle_scratch_fmt(fine, w, h, f32_fmt, none);
+                // Single batched submission + single `device.poll(Wait)` for all 5 chroma bands
+                // (also flushes the preceding luma reconstruct in the same command buffer!).
+                let stats = read_rgba32f_batch(device, queue, pre, &stats_tex, cw, ch);
+                let fitted = fit_chroma_noise_model(&stats, cw, ch);
+                if let Some(k) = want_key
+                    && let Ok(mut guard) = self.nr_model_cache.lock()
+                {
+                    match guard.as_mut() {
+                        Some(entry) if entry.key == k => entry.chroma = Some(fitted),
+                        _ => *guard = Some(NrModelCacheEntry { key: k, luma: None, chroma: Some(fitted) }),
+                    }
+                }
+                fitted
             } else {
                 ChromaNoiseModel::ASSUMED
             };
@@ -2662,7 +2999,7 @@ impl SpatialGpuPass {
             let mut sum: Option<wgpu::Texture> = None;
             for k in 0..CNR_LEVELS {
                 let next2 = (k + 1 < CNR_LEVELS).then(|| coarser(&view(&next), k + 1, enc));
-                let kept = self.acquire_scratch(device, "cnr kept", w, h, none);
+                let kept = self.acquire_scratch_fmt(device, "cnr kept", w, h, f32_fmt, none);
                 let band = model.bands[k];
                 let parent = if next2.is_some() { model.bands[k + 1] } else { [[0.0; 2]; 2] };
                 let u = SpatialUniforms {
@@ -2676,24 +3013,34 @@ impl SpatialGpuPass {
                 // Slots with nothing to hold still want a texture.
                 let sum_v = sum.as_ref().map_or_else(|| view(&fine), view);
                 let par_v = next2.as_ref().map_or_else(|| view(&fine), view);
-                Self::dispatch(device, queue, enc, &self.cnr_shrink, &u, &[(1, &fine_v), (2, &next_v), (3, &sum_v), (4, &par_v)], &view(&kept), w, h);
+                Self::dispatch(
+                    device,
+                    queue,
+                    enc,
+                    &self.cnr_shrink_f32,
+                    &u,
+                    &[(1, &fine_v), (2, &next_v), (3, &sum_v), (4, &par_v)],
+                    &view(&kept),
+                    w,
+                    h,
+                );
                 if let Some(old) = sum.replace(kept) {
-                    self.recycle_scratch(old, w, h, none);
+                    self.recycle_scratch_fmt(old, w, h, f32_fmt, none);
                 }
                 match next2 {
                     Some(n2) => {
                         let old = std::mem::replace(&mut fine, std::mem::replace(&mut next, n2));
-                        self.recycle_scratch(old, w, h, none);
+                        self.recycle_scratch_fmt(old, w, h, f32_fmt, none);
                     }
                     None => {
                         // The coarsest level, for the rebuild.
                         let old = std::mem::replace(&mut fine, next);
-                        self.recycle_scratch(old, w, h, none);
+                        self.recycle_scratch_fmt(old, w, h, f32_fmt, none);
                         break;
                     }
                 }
             }
-            let out = make_storage_tex(device, "nr chroma out", w, h, wgpu::TextureUsages::COPY_SRC);
+            let out = make_storage_tex_fmt(device, "nr chroma out", w, h, f16, wgpu::TextureUsages::COPY_SRC);
             if let Some(sum) = sum {
                 let shadow = model.pixel_noise_line();
                 let u_rec = SpatialUniforms {
@@ -2701,12 +3048,22 @@ impl SpatialGpuPass {
                     p0: [shadow[0], shadow[1], 0.0, 0.0],
                     ..Default::default()
                 };
-                Self::dispatch(device, queue, enc, &self.cnr_reconstruct, &u_rec, &[(1, inp_v), (2, &view(&sum)), (3, &view(&fine))], &view(&out), w, h);
-                self.recycle_scratch(sum, w, h, none);
+                Self::dispatch(
+                    device,
+                    queue,
+                    enc,
+                    &self.cnr_reconstruct_f16,
+                    &u_rec,
+                    &[(1, inp_v), (2, &view(&sum)), (3, &view(&fine))],
+                    &view(&out),
+                    w,
+                    h,
+                );
+                self.recycle_scratch_fmt(sum, w, h, f32_fmt, none);
             }
-            self.recycle_scratch(fine, w, h, none);
+            self.recycle_scratch_fmt(fine, w, h, f32_fmt, none);
             drop(at_tmp_v);
-            self.recycle_scratch(at_tmp, w, h, none);
+            self.recycle_scratch_fmt(at_tmp, w, h, f32_fmt, none);
             cur_tex = Some(out);
         }
 

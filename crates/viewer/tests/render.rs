@@ -1717,3 +1717,82 @@ fn whether_a_picture_carries_colour_is_read_from_its_data_not_its_name() {
     assert_eq!(slot.for_item(2, MediaKind::Image), Some(true));
     assert_eq!(slot.for_item(2, MediaKind::Raw), None, "which is no answer about the RAW's sensor");
 }
+
+#[test]
+fn zero_copy_video_hover_preserves_zero_linear_allocations_and_samples_pointer() {
+    use mirume_viewer::MemoryPreviews;
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU, skipped: {e}");
+            return;
+        }
+    };
+
+    let (w, h) = (128u32, 128u32);
+    let off = make_offscreen(&gpu, w, h);
+
+    // Build a synthetic NV12 mid-grey video frame (Y = 126, UV = 128 -> BT.709 neutral mid-grey).
+    let y_plane = vec![126u8; (w * h) as usize];
+    let uv_plane = vec![128u8; ((w / 2) * (h / 2) * 2) as usize];
+    let desc = mirume_video::ColorDesc {
+        width: w,
+        height: h,
+        layout: mirume_video::PlaneLayout::SemiPlanar2,
+        alignment: mirume_video::BitAlignment::Unorm8,
+        ..Default::default()
+    };
+    let cpu_frame = mirume_video::CpuVideoFrame {
+        color: desc,
+        plane_y: y_plane,
+        stride_y: w,
+        plane_u: Some(uv_plane),
+        stride_u: w,
+        chroma_size: (w / 2, h / 2),
+        plane_v: None,
+        stride_v: 0,
+    };
+    let gpu_frame = cpu_frame.upload(&gpu.device, &gpu.queue).expect("upload video frame");
+
+    let previews = Arc::new(MemoryPreviews(Arc::new(std::collections::HashMap::new())));
+    let mut renderer = ViewerRenderer::new(&gpu.device, &gpu.queue, off.format, previews, ViewerOptions::default());
+    renderer.inject_video_frame(501, gpu_frame);
+
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 501,
+        path: std::path::PathBuf::from("hover_clip.mov"),
+        kind: MediaKind::Video,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+    model.set_pointer_uv(Some([0.5, 0.5]));
+    let mut layer = ViewerLayer::new(renderer, model.view_slot());
+
+    let (_, buf) = render_until_settled(&gpu, &mut layer, &mut model, &off);
+    assert!(layer.renderer().last_stats().video_active);
+    assert_eq!(
+        layer.renderer().video_linear_allocations(),
+        0,
+        "hovering over an unedited video must stay zero-copy (0 linear cache allocations)"
+    );
+    assert_eq!(
+        layer.renderer().develop_renders(),
+        0,
+        "hovering over an unedited video must not reload DevelopEngine"
+    );
+
+    // Main video pixel still rendered cleanly, AND the 3x3 zero-copy pointer probe populated PointerSample!
+    let center = read_px(&off, &buf, 64, 64);
+    assert!(center[0] > 0.15 && center[0] < 0.35, "expected neutral mid-grey video pixel, got {center:?}");
+    let sample = layer
+        .renderer_mut()
+        .flush_pointer_sample()
+        .expect("zero-copy video pointer probe must populate PointerSampleSlot");
+    assert!(
+        (sample.display_luma - 0.5).abs() < 0.08,
+        "expected mid-grey display_luma (~0.5), got {sample:?}"
+    );
+    assert_eq!(sample.zone, 5, "mid-grey video hover should report Zone 5, got {sample:?}");
+}

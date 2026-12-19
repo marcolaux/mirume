@@ -18,7 +18,7 @@ pub use model::{
     ViewerMaskOverlayStyle, ViewerModel, ViewerView, ZoomMode, clamp_pan, ease_out_cubic, fit_scale, image_rect,
     interpolate_hero_transition, lerp_rect, loupe_rect, loupe_zoom, multi_grid_rects,
 };
-pub use raw_loader::{RawLoader, RawProvider, SandboxedRawProvider};
+pub use raw_loader::{LoadedRaw, RawLoader, RawProvider, SandboxedRawProvider};
 pub use render::{
     HeroTransitionParams, ThumbStandInProvider, TransitionOverride, ViewerColors, ViewerFrameStats,
     ViewerLayer, ViewerOptions, ViewerRenderer, ViewerViewportId,

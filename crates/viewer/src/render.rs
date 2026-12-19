@@ -19,6 +19,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use mirume_core::MediaKind;
@@ -378,6 +379,8 @@ struct PreparedPane {
 
 const READBACK_ROW_BYTES: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256 bytes >= 3 * 8 bytes
 const READBACK_BUF_SIZE: u64 = (READBACK_ROW_BYTES * 3) as u64;
+/// Minimum interval between GPU histogram dispatches while a video is actively playing (~12.5 Hz).
+const VIDEO_HISTOGRAM_MIN_INTERVAL: Duration = Duration::from_millis(80);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadbackState {
@@ -385,12 +388,29 @@ enum ReadbackState {
     Mapping,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerTexFormat {
+    Rgba16Float,
+    Rgba8Srgb,
+    Bgra8Srgb,
+}
+
+impl PointerTexFormat {
+    fn from_wgpu(fmt: wgpu::TextureFormat) -> Self {
+        match fmt {
+            wgpu::TextureFormat::Rgba16Float => Self::Rgba16Float,
+            wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm => Self::Bgra8Srgb,
+            _ => Self::Rgba8Srgb,
+        }
+    }
+}
+
 struct PointerReadbackSlot {
     buffer: wgpu::Buffer,
     state: ReadbackState,
     ready: Arc<AtomicBool>,
     ok: Arc<AtomicBool>,
-    is_f16: bool,
+    tex_format: PointerTexFormat,
     width: u32,
     height: u32,
 }
@@ -398,6 +418,7 @@ struct PointerReadbackSlot {
 pub struct ViewerRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    surface_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     fallback_tex: wgpu::Texture,
@@ -420,6 +441,11 @@ pub struct ViewerRenderer {
     pointer_readbacks: [PointerReadbackSlot; 2],
     pointer_next_slot: usize,
     histogram_key: Option<(DevelopSourceKey, u64)>,
+    hist_in_flight: Vec<(u64, (DevelopSourceKey, u64))>,
+    hist_next_tag: u64,
+    hist_min_valid_tag: u64,
+    hist_published_tag: u64,
+    last_video_histogram_at: Option<Instant>,
     histogram_computes: u64,
     last_lut_serial: u64,
     last_masks_serial: u64,
@@ -429,6 +455,7 @@ pub struct ViewerRenderer {
     active_video_frame: Option<GpuVideoFrame>,
     video_frame_seq: u64,
     video_linear_cache: Option<VideoLinearCache>,
+    video_probe_tex: Option<wgpu::Texture>,
     video_linear_allocations: u64,
     video_playing: bool,
 
@@ -527,6 +554,7 @@ impl ViewerRenderer {
         Self {
             device: device.clone(),
             queue: queue.clone(),
+            surface_format: format,
             pipeline,
             sampler,
             fallback_tex,
@@ -547,6 +575,11 @@ impl ViewerRenderer {
             pointer_readbacks,
             pointer_next_slot: 0,
             histogram_key: None,
+            hist_in_flight: Vec::with_capacity(2),
+            hist_next_tag: 0,
+            hist_min_valid_tag: 0,
+            hist_published_tag: 0,
+            last_video_histogram_at: None,
             histogram_computes: 0,
             last_lut_serial: 0,
             last_masks_serial: 0,
@@ -555,6 +588,7 @@ impl ViewerRenderer {
             active_video_frame: None,
             video_frame_seq: 0,
             video_linear_cache: None,
+            video_probe_tex: None,
             video_linear_allocations: 0,
             video_playing: false,
             options,
@@ -659,8 +693,13 @@ impl ViewerRenderer {
             .raw_loader
             .as_ref()
             .is_some_and(|r| r.settled_count() != self.raw_settled_seen);
+        let hist_pending = self
+            .develop
+            .as_ref()
+            .is_some_and(DevelopEngine::has_pending_histogram_readback);
         self.pending
             || self.video_playing
+            || hist_pending
             || self.loader.settled_count() != self.settled_seen
             || raw_changed
     }
@@ -722,9 +761,10 @@ impl ViewerRenderer {
         is_primary: bool,
         transition: Option<TransitionSpec>,
     ) -> ViewerFrameStats {
-        // Non-blocking harvest of any completed 3×3 pointer readback.
+        // Non-blocking harvest of any completed 3×3 pointer or double-buffered histogram readback.
         let _ = self.device.poll(wgpu::PollType::Poll);
         self.harvest_pointer_readbacks();
+        self.harvest_histogram_readback();
 
         if is_primary {
             self.settled_seen = self.loader.settled_count();
@@ -768,6 +808,9 @@ impl ViewerRenderer {
                 self.video_linear_cache = None;
                 self.video_playing = false;
                 self.pending = false;
+                self.hist_min_valid_tag = self.hist_next_tag.wrapping_add(1);
+                self.hist_in_flight.clear();
+                self.last_video_histogram_at = None;
                 if self.histogram_key.take().is_some() {
                     self.histogram.set(None);
                 }
@@ -854,6 +897,9 @@ impl ViewerRenderer {
                 let eff_recipe = effective_video_recipe(view);
                 let need_develop = (!eff_recipe.is_visually_neutral() || view.mask_overlay_layer.is_some())
                     && compare != CompareMode::Before;
+                // Preserve zero-copy direct video playback on mouse hover (`view.pointer_uv.is_some()`):
+                // pointer readouts sample a tiny 3×3 probe directly instead of forcing a 4K linear copy
+                // and `DevelopEngine` reload.
                 let need_linear = need_develop
                     || view.crop_editing
                     || transition.is_some()
@@ -861,13 +907,21 @@ impl ViewerRenderer {
                     || diag.loupe_enabled
                     || view.magnifier.is_some()
                     || matches!(compare, CompareMode::Split { .. } | CompareMode::SideBySide)
-                    || view.pointer_uv.is_some()
                     || view.want_histogram;
 
                 let out_video_size = if !need_linear {
                     self.write_pane_bg(pane_id, vp_w, vp_h, bg, 1.0);
                     let rect = image_rect(vw as f32, vh as f32, vp_w, vp_h, view.zoom);
                     let hook = ColorHookParams { log_profile: effective_log, ..Default::default() };
+                    // Submit the tiny 3×3 zero-copy video pointer probe BEFORE updating
+                    // `VideoRenderer`'s shared uniform buffer for the main display bind group.
+                    if is_primary {
+                        if let Some(puv) = view.pointer_uv {
+                            self.enqueue_video_zero_copy_pointer_sample(puv, (vw, vh), &hook);
+                        } else {
+                            self.pointer_sample_slot.set(None);
+                        }
+                    }
                     let vbind = {
                         let vf = self.active_video_frame.as_ref().expect("video frame present");
                         self.video.prepare_bind_group(
@@ -1013,15 +1067,17 @@ impl ViewerRenderer {
             let already_full = self.gpu_cache.get(&active_rkey).is_some_and(|e| e.full_raw);
             if !already_full
                 && active_item.kind == MediaKind::Raw
-                && let Some(raw_frame) = rl.take_or_get_rendition(active_rkey)
+                && let Some(loaded_raw) = rl.take_or_get_loaded_rendition(active_rkey)
                 && let Some(pipe) = &self.raw_pipe
-                && let Ok(tex) = pipe.render_with_device(
+                && let Ok(tex) = pipe.render_with_device_and_guide(
                     &self.device,
                     &self.queue,
-                    &raw_frame,
-                    &RawRenderParams::from_meta(&raw_frame.meta),
+                    &loaded_raw.frame,
+                    &RawRenderParams::from_meta(&loaded_raw.frame.meta),
+                    Some(&loaded_raw.highlight_guide),
                 )
             {
+                let raw_frame = &loaded_raw.frame;
                 let (rw, rh) = raw_frame.meta.output_size();
                 let orient = if (2..=8).contains(&raw_frame.meta.orientation) {
                     raw_frame.meta.orientation
@@ -1360,6 +1416,9 @@ impl ViewerRenderer {
             self.active_video_frame = None;
             self.video_linear_cache = None;
             self.video_playing = false;
+            self.hist_min_valid_tag = self.hist_next_tag.wrapping_add(1);
+            self.hist_in_flight.clear();
+            self.last_video_histogram_at = None;
             if self.histogram_key.take().is_some() {
                 self.histogram.set(None);
             }
@@ -1676,6 +1735,30 @@ impl ViewerRenderer {
         });
     }
 
+    fn harvest_histogram_readback(&mut self) {
+        let Some(eng) = self.develop.as_mut() else { return };
+        if let Some((tag, hist)) = eng.poll_histogram_readback() {
+            let matched_key = self
+                .hist_in_flight
+                .iter()
+                .find(|(t, _)| *t == tag)
+                .map(|(_, k)| *k);
+            self.hist_in_flight.retain(|(t, _)| *t > tag);
+            if tag >= self.hist_min_valid_tag
+                && tag > self.hist_published_tag
+                && let Some(key) = matched_key
+            {
+                self.histogram.set(Some(Arc::new(hist)));
+                self.histogram_key = Some(key);
+                self.hist_published_tag = tag;
+                self.histogram_computes += 1;
+            }
+        }
+        if !eng.has_pending_histogram_readback() {
+            self.hist_in_flight.clear();
+        }
+    }
+
     fn ensure_developed_for_video(
         &mut self,
         source_key: DevelopSourceKey,
@@ -1690,7 +1773,16 @@ impl ViewerRenderer {
         } else {
             None
         };
-        let need_histogram = hist_key.is_some() && (hist_key != self.histogram_key || self.histogram.latest().is_none());
+        let hist_in_flight = hist_key.is_some_and(|k| self.hist_in_flight.iter().any(|(_, fk)| *fk == k));
+        let video_hist_due = !self.video_playing
+            || self.histogram.latest().is_none()
+            || self
+                .last_video_histogram_at
+                .is_none_or(|t| t.elapsed() >= VIDEO_HISTOGRAM_MIN_INTERVAL);
+        let need_histogram = hist_key.is_some()
+            && !hist_in_flight
+            && video_hist_due
+            && (hist_key != self.histogram_key || self.histogram.latest().is_none());
         let dev_key = DevelopedKey { source: source_key, recipe_hash: rhash, wb_dragging: view.wb_dragging };
         let cache_hit = self.developed_cache.as_ref().is_some_and(|d| d.key == dev_key);
         if (!need_develop || cache_hit) && !need_histogram {
@@ -1717,14 +1809,15 @@ impl ViewerRenderer {
         if need_histogram
             && let Some(key) = hist_key
         {
-            // Compute histogram on the clean developed photo without baking mask overlay pixels.
+            // Non-blocking double-buffered histogram readback on the clean developed frame.
+            let tag = self.hist_next_tag.wrapping_add(1).max(1);
             eng.set_mask_overlay(mirume_develop::compositor::MaskOverlayConfig::default());
-            let hist_opt = eng.compute_histogram(eff_recipe);
+            let started = eng.begin_histogram_readback(eff_recipe, tag);
             eng.set_mask_overlay(mask_overlay_config_for_view(view));
-            if let Some(hist) = hist_opt {
-                self.histogram.set(Some(Arc::new(hist)));
-                self.histogram_key = Some(key);
-                self.histogram_computes += 1;
+            if started {
+                self.hist_next_tag = tag;
+                self.hist_in_flight.push((tag, key));
+                self.last_video_histogram_at = Some(Instant::now());
             }
         }
         if need_develop && !cache_hit {
@@ -1754,7 +1847,10 @@ impl ViewerRenderer {
         } else {
             None
         };
-        let need_histogram = hist_key.is_some() && (hist_key != self.histogram_key || self.histogram.latest().is_none());
+        let hist_in_flight = hist_key.is_some_and(|k| self.hist_in_flight.iter().any(|(_, fk)| *fk == k));
+        let need_histogram = hist_key.is_some()
+            && !hist_in_flight
+            && (hist_key != self.histogram_key || self.histogram.latest().is_none());
         let dev_key = DevelopedKey { source: source_key, recipe_hash: rhash, wb_dragging: view.wb_dragging };
         let cache_hit = self.developed_cache.as_ref().is_some_and(|d| d.key == dev_key);
         if (!need_develop || cache_hit) && !need_histogram {
@@ -1780,6 +1876,11 @@ impl ViewerRenderer {
                     eng.set_dng_opcodes(dng_warp, dng_vig);
                     self.develop_loaded = Some(source_key);
                 }
+            } else if let Some(entry) = self.gpu_cache.get(&rkey) {
+                // Zero-CPU-copy GPU sRGB -> linear Rgba16Float load directly from the resident preview texture!
+                eng.load_from_rgba8_srgb_texture(&entry.texture, ew, eh, orient);
+                eng.set_dng_opcodes(dng_warp, dng_vig);
+                self.develop_loaded = Some(source_key);
             } else if let Some(loaded) = self.loader.get_rendition(rkey) {
                 eng.load_rgba8_srgb(loaded.image.width, loaded.image.height, &loaded.image.rgba, orient);
                 eng.set_dng_opcodes(dng_warp, dng_vig);
@@ -1797,14 +1898,14 @@ impl ViewerRenderer {
         if need_histogram
             && let Some(key) = hist_key
         {
-            // Compute histogram on the clean developed photo without baking mask overlay pixels.
+            // Non-blocking double-buffered histogram readback on the clean developed photo.
+            let tag = self.hist_next_tag.wrapping_add(1).max(1);
             eng.set_mask_overlay(mirume_develop::compositor::MaskOverlayConfig::default());
-            let hist_opt = eng.compute_histogram(eff_recipe);
+            let started = eng.begin_histogram_readback(eff_recipe, tag);
             eng.set_mask_overlay(mask_overlay_config_for_view(view));
-            if let Some(hist) = hist_opt {
-                self.histogram.set(Some(Arc::new(hist)));
-                self.histogram_key = Some(key);
-                self.histogram_computes += 1;
+            if started {
+                self.hist_next_tag = tag;
+                self.hist_in_flight.push((tag, key));
             }
         }
         if need_develop && !cache_hit {
@@ -2567,6 +2668,97 @@ impl ViewerRenderer {
         }
     }
 
+    /// Samples a tiny 3×3 neighborhood directly from the zero-copy GPU video frame
+    /// using `VideoRenderer` into a 3×3 probe texture (9 pixels instead of a 4K full-frame
+    /// copy + `DevelopEngine` reload). Must be called before preparing the display bind group.
+    fn enqueue_video_zero_copy_pointer_sample(
+        &mut self,
+        uv: [f32; 2],
+        video_dims: (u32, u32),
+        hook: &ColorHookParams,
+    ) {
+        let slot_idx = self.pointer_next_slot;
+        if self.pointer_readbacks[slot_idx].state != ReadbackState::Idle {
+            return;
+        }
+        let Some(vf) = self.active_video_frame.as_ref() else { return };
+        let vw = video_dims.0.max(1) as f32;
+        let vh = video_dims.1.max(1) as f32;
+        let u = uv[0].clamp(0.0, 1.0);
+        let v = uv[1].clamp(0.0, 1.0);
+        let probe_rect = [1.5 - u * vw, 1.5 - v * vh, vw, vh];
+        let probe_bind = self.video.prepare_bind_group(vf, hook, (3, 3), Some(probe_rect));
+
+        let fmt = self.surface_format;
+        let probe_tex = self.video_probe_tex.get_or_insert_with(|| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewer video 3x3 pointer probe"),
+                size: wgpu::Extent3d { width: 3, height: 3, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+        let probe_view = probe_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let rb = &mut self.pointer_readbacks[slot_idx];
+        rb.tex_format = PointerTexFormat::from_wgpu(fmt);
+        rb.width = 3;
+        rb.height = 3;
+        rb.ready.store(false, Ordering::Release);
+        rb.ok.store(false, Ordering::Release);
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("viewer video 3x3 pointer probe"),
+        });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewer video 3x3 pointer probe"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &probe_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            self.video.draw(&mut pass, &probe_bind);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: probe_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rb.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(READBACK_ROW_BYTES),
+                    rows_per_image: Some(3),
+                },
+            },
+            wgpu::Extent3d { width: 3, height: 3, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+
+        let ready = Arc::clone(&rb.ready);
+        let ok = Arc::clone(&rb.ok);
+        rb.buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            ok.store(res.is_ok(), Ordering::Release);
+            ready.store(true, Ordering::Release);
+        });
+        rb.state = ReadbackState::Mapping;
+        self.pointer_next_slot = (slot_idx + 1) % self.pointer_readbacks.len();
+    }
+
     fn enqueue_pointer_sample(&mut self, uv: [f32; 2], orient: u16, origin: TextureOrigin, use_dev: bool) {
         let slot_idx = self.pointer_next_slot;
         if self.pointer_readbacks[slot_idx].state != ReadbackState::Idle {
@@ -2595,7 +2787,7 @@ impl ViewerRenderer {
                 }
             }
         };
-        let is_f16 = tex.format() == wgpu::TextureFormat::Rgba16Float;
+        let tex_format = PointerTexFormat::from_wgpu(tex.format());
         let size = tex.size();
         if size.width == 0 || size.height == 0 {
             return;
@@ -2609,7 +2801,7 @@ impl ViewerRenderer {
         let copy_h = (size.height - y0).clamp(1, 3);
 
         let rb = &mut self.pointer_readbacks[slot_idx];
-        rb.is_f16 = is_f16;
+        rb.tex_format = tex_format;
         rb.width = copy_w;
         rb.height = copy_h;
         rb.ready.store(false, Ordering::Release);
@@ -2658,16 +2850,25 @@ impl ViewerRenderer {
                     for y in 0..rb.height {
                         let row = (y * READBACK_ROW_BYTES) as usize;
                         for x in 0..rb.width {
-                            if rb.is_f16 {
-                                let i = row + (x * 8) as usize;
-                                sum[0] += f64::from(f16_to_f32(u16::from_le_bytes([view[i], view[i + 1]])));
-                                sum[1] += f64::from(f16_to_f32(u16::from_le_bytes([view[i + 2], view[i + 3]])));
-                                sum[2] += f64::from(f16_to_f32(u16::from_le_bytes([view[i + 4], view[i + 5]])));
-                            } else {
-                                let i = row + (x * 4) as usize;
-                                sum[0] += f64::from(srgb_u8_to_linear(view[i]));
-                                sum[1] += f64::from(srgb_u8_to_linear(view[i + 1]));
-                                sum[2] += f64::from(srgb_u8_to_linear(view[i + 2]));
+                            match rb.tex_format {
+                                PointerTexFormat::Rgba16Float => {
+                                    let i = row + (x * 8) as usize;
+                                    sum[0] += f64::from(f16_to_f32(u16::from_le_bytes([view[i], view[i + 1]])));
+                                    sum[1] += f64::from(f16_to_f32(u16::from_le_bytes([view[i + 2], view[i + 3]])));
+                                    sum[2] += f64::from(f16_to_f32(u16::from_le_bytes([view[i + 4], view[i + 5]])));
+                                }
+                                PointerTexFormat::Rgba8Srgb => {
+                                    let i = row + (x * 4) as usize;
+                                    sum[0] += f64::from(srgb_u8_to_linear(view[i]));
+                                    sum[1] += f64::from(srgb_u8_to_linear(view[i + 1]));
+                                    sum[2] += f64::from(srgb_u8_to_linear(view[i + 2]));
+                                }
+                                PointerTexFormat::Bgra8Srgb => {
+                                    let i = row + (x * 4) as usize;
+                                    sum[0] += f64::from(srgb_u8_to_linear(view[i + 2]));
+                                    sum[1] += f64::from(srgb_u8_to_linear(view[i + 1]));
+                                    sum[2] += f64::from(srgb_u8_to_linear(view[i]));
+                                }
                             }
                             count += 1;
                         }
@@ -3049,7 +3250,7 @@ fn make_readback_slot(device: &wgpu::Device) -> PointerReadbackSlot {
         state: ReadbackState::Idle,
         ready: Arc::new(AtomicBool::new(false)),
         ok: Arc::new(AtomicBool::new(false)),
-        is_f16: false,
+        tex_format: PointerTexFormat::Rgba8Srgb,
         width: 1,
         height: 1,
     }

@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -36,8 +37,8 @@ use crate::pointwise::{
 };
 use crate::recipe::EditRecipe;
 use crate::retouch::RetouchGpuProcessor;
-use crate::spatial::SpatialGpuPass;
-use crate::tiles::{RgbaTile, TILE_SIZE, TileImage, srgb_to_linear};
+use crate::spatial::{ChromaNoiseModel, NoiseModel, SpatialCacheStats, SpatialGpuPass};
+use crate::tiles::{RgbaTile, TILE_SIZE, TileImage};
 
 pub(crate) const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
 pub(crate) const MIP_WGSL: &str = include_str!("shaders/mip.wgsl");
@@ -688,6 +689,30 @@ struct LoadedImage {
     use_extended_view: bool,
 }
 
+struct AsyncHistSlot {
+    buffer: wgpu::Buffer,
+    mapping: bool,
+    ready: Arc<AtomicBool>,
+    ok: Arc<AtomicBool>,
+    tag: u64,
+}
+
+fn make_async_hist_slot(device: &wgpu::Device, label: &str) -> AsyncHistSlot {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: 1024 * 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    AsyncHistSlot {
+        buffer,
+        mapping: false,
+        ready: Arc::new(AtomicBool::new(false)),
+        ok: Arc::new(AtomicBool::new(false)),
+        tag: 0,
+    }
+}
+
 /// Production GPU develop engine for live editing, histograms, and tiled export.
 pub struct DevelopEngine {
     device: wgpu::Device,
@@ -711,6 +736,8 @@ pub struct DevelopEngine {
     active: Option<LoadedImage>,
     hist_buf: wgpu::Buffer,
     hist_read: wgpu::Buffer,
+    hist_async_slots: [AsyncHistSlot; 2],
+    hist_async_next: usize,
     hist_linear_u_buf: wgpu::Buffer,
     dng_optics: Option<DngOptics>,
     lut_resolver: Option<Arc<dyn LutResolver>>,
@@ -819,6 +846,10 @@ impl DevelopEngine {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let hist_async_slots = [
+            make_async_hist_slot(&device, "develop histogram async 0"),
+            make_async_hist_slot(&device, "develop histogram async 1"),
+        ];
         let hist_linear_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("develop histogram linear cfg"),
             size: 16,
@@ -849,6 +880,8 @@ impl DevelopEngine {
             active: None,
             hist_buf,
             hist_read,
+            hist_async_slots,
+            hist_async_next: 0,
             hist_linear_u_buf,
             dng_optics: None,
             lut_resolver: None,
@@ -878,6 +911,16 @@ impl DevelopEngine {
     /// Returns stage-specific cache hit counters for the extended pipeline.
     pub fn stage_cache_stats(&self) -> StageCacheStats {
         self.stage_cache_stats
+    }
+
+    /// Returns telemetry for spatial measurement caches (NR noise models & Dehaze airlight).
+    pub fn spatial_cache_stats(&self) -> SpatialCacheStats {
+        self.pipes.spatial.cache_stats()
+    }
+
+    /// Returns the most recently cached host-readable `(NoiseModel, ChromaNoiseModel)`.
+    pub fn cached_nr_models(&self) -> (Option<NoiseModel>, Option<ChromaNoiseModel>) {
+        self.pipes.spatial.cached_nr_models()
     }
 
     /// Returns telemetry from the most recent [`LayerCompositor`] execution, if any.
@@ -1053,6 +1096,7 @@ impl DevelopEngine {
             old.stage_caches.clear_into_pool(&mut self.tex_pool);
         }
         self.tex_pool.clear();
+        self.pipes.spatial.clear_caches();
         self.offscreen_target = None;
         self.source_tag = self.source_tag.wrapping_add(1);
         self.compositor.invalidate_cache();
@@ -1071,17 +1115,70 @@ impl DevelopEngine {
         self.load_rgba16f_bytes(width, height, bytemuck::cast_slice(&f16_data), orientation);
     }
 
-    /// Uploads an 8-bit sRGB RGBA image (decoded preview / JPEG) into linear `Rgba16Float` with mips.
+    /// Uploads an 8-bit sRGB RGBA image (decoded preview / JPEG) into linear `Rgba16Float` with mips
+    /// via a hardware `Rgba8UnormSrgb` upload + GPU `blit_f16` compute pass (zero CPU `powf` loop).
     pub fn load_rgba8_srgb(&mut self, width: u32, height: u32, rgba: &[u8], orientation: u16) {
         assert_eq!(rgba.len(), width as usize * height as usize * 4);
-        let mut f16_data = Vec::with_capacity(width as usize * height as usize * 4);
-        for px in rgba.as_chunks::<4>().0 {
-            f16_data.push(f32_to_f16(srgb_to_linear(f32::from(px[0]) / 255.0)));
-            f16_data.push(f32_to_f16(srgb_to_linear(f32::from(px[1]) / 255.0)));
-            f16_data.push(f32_to_f16(srgb_to_linear(f32::from(px[2]) / 255.0)));
-            f16_data.push(f32_to_f16(f32::from(px[3]) / 255.0));
-        }
-        self.load_rgba16f_bytes(width, height, bytemuck::cast_slice(&f16_data), orientation);
+        let staging = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("develop srgb8 upload"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &staging,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.load_from_rgba8_srgb_texture(&staging, width, height, orientation);
+    }
+
+    /// Zero-CPU-copy load from an existing GPU `Rgba8UnormSrgb` texture (hardware sRGB -> linear
+    /// decode inside a single GPU compute pass + mipmap generation).
+    pub fn load_from_rgba8_srgb_texture(
+        &mut self,
+        src_tex: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        orientation: u16,
+    ) {
+        let mut loaded = self.alloc_image(width, height, orientation);
+        let src_v = src_tex.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let dst_v = loaded.source.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("develop srgb8->f16+mips"),
+        });
+        self.encode_blit_f16(&mut enc, &src_v, &dst_v, width, height);
+        self.encode_mips(&mut enc, &loaded);
+        self.queue.submit([enc.finish()]);
+        loaded.moments_cache = None;
+        loaded.guided_cache = None;
+        loaded.llap_cache = None;
+        self.source_tag = self.source_tag.wrapping_add(1);
+        self.compositor.invalidate_cache();
+        self.replace_active_image(loaded);
     }
 
     /// Zero-CPU-copy load from an existing GPU `Rgba16Float` texture (e.g. `mirume-raw` output).
@@ -1186,6 +1283,7 @@ impl DevelopEngine {
             }
             old.stage_caches.clear_into_pool(&mut self.tex_pool);
         }
+        self.pipes.spatial.clear_caches();
         self.tex_pool.evict_other_dimensions(w, h);
     }
 
@@ -2949,7 +3047,7 @@ impl DevelopEngine {
                     {
                         let sv = self.working_view(&cur)?;
                         let mut enc = self.device.create_command_encoder(&Default::default());
-                        if let Some(next) = self.pipes.spatial.encode_noise_reduction(
+                        if let Some(next) = self.pipes.spatial.encode_noise_reduction_cached(
                             &self.device,
                             &self.queue,
                             &mut enc,
@@ -2957,6 +3055,7 @@ impl DevelopEngine {
                             cur_w,
                             cur_h,
                             nr,
+                            Some(s1_key),
                         ) {
                             self.queue.submit([enc.finish()]);
                             self.release_working(cur);
@@ -2993,8 +3092,16 @@ impl DevelopEngine {
                     && let Some(dh) = norm.dehaze.as_ref()
                 {
                     let sv = self.working_view(&cur)?;
-                    let next =
-                        self.pipes.spatial.run_dehaze(&self.device, &self.queue, &sv, cur_w, cur_h, dh, dehaze_gain);
+                    let next = self.pipes.spatial.run_dehaze_cached(
+                        &self.device,
+                        &self.queue,
+                        &sv,
+                        cur_w,
+                        cur_h,
+                        dh,
+                        dehaze_gain,
+                        Some(s2a_key),
+                    );
                     self.release_working(cur);
                     cur = WorkingTex::Owned(next);
                 }
@@ -3744,18 +3851,21 @@ impl DevelopEngine {
         pass.draw(0..3, 0..1);
     }
 
-    /// Computes a 256-bin R/G/B/Luma histogram on the GPU over the proxy level
-    /// (or over the post-Stage-1..7 `extended_cache` texture when Stage 1–6 tools are active;
-    /// workgroup-privatised atomics; reads back only 4 KiB).
-    pub fn compute_histogram(&mut self, recipe: &EditRecipe) -> Option<Histogram> {
-        let _ = self.active.as_ref()?;
+    fn encode_histogram_into(&mut self, recipe: &EditRecipe, async_slot: Option<usize>) -> bool {
+        if self.active.is_none() {
+            return false;
+        }
         let has_dng = self.dng_optics.as_ref().is_some_and(|d| !d.is_empty());
         let flags = StageFlags::from_recipe_with_source(recipe, has_dng, self.is_raw, self.monochrome_sensor);
 
         if flags.uses_extended_pipeline() || self.mask_overlay.active_layer_index.is_some() {
             self.ensure_extended_cache(recipe);
-            let loaded = self.active.as_ref()?;
-            let ext = loaded.extended_cache.as_ref()?;
+            let Some(loaded) = self.active.as_ref() else {
+                return false;
+            };
+            let Some(ext) = loaded.extended_cache.as_ref() else {
+                return false;
+            };
             let (ew, eh) = ext.out_size;
             let hist_level = choose_proxy_level(ew, eh);
             let stride = 1u32 << hist_level;
@@ -3777,6 +3887,10 @@ impl DevelopEngine {
                     (5, self.hist_linear_u_buf.as_entire_binding()),
                 ],
             );
+            let dst_read = match async_slot {
+                Some(idx) => &self.hist_async_slots[idx].buffer,
+                None => &self.hist_read,
+            };
             let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop histogram linear"),
             });
@@ -3791,7 +3905,7 @@ impl DevelopEngine {
                 let (gx, gy) = groups(sw, sh);
                 pass.dispatch_workgroups(gx, gy, 1);
             }
-            enc.copy_buffer_to_buffer(&self.hist_buf, 0, &self.hist_read, 0, 1024 * 4);
+            enc.copy_buffer_to_buffer(&self.hist_buf, 0, dst_read, 0, 1024 * 4);
             self.queue.submit([enc.finish()]);
         } else {
             let plan = DevelopPlan::from_recipe_with_source(recipe, self.is_raw, self.as_shot_wb);
@@ -3825,6 +3939,10 @@ impl DevelopEngine {
                     (4, self.hist_buf.as_entire_binding()),
                 ],
             );
+            let dst_read = match async_slot {
+                Some(idx) => &self.hist_async_slots[idx].buffer,
+                None => &self.hist_read,
+            };
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("develop histogram"),
@@ -3835,10 +3953,19 @@ impl DevelopEngine {
                 let (gx, gy) = groups(pw, ph);
                 pass.dispatch_workgroups(gx, gy, 1);
             }
-            enc.copy_buffer_to_buffer(&self.hist_buf, 0, &self.hist_read, 0, 1024 * 4);
+            enc.copy_buffer_to_buffer(&self.hist_buf, 0, dst_read, 0, 1024 * 4);
             self.queue.submit([enc.finish()]);
         }
+        true
+    }
 
+    /// Computes a 256-bin R/G/B/Luma histogram on the GPU over the proxy level
+    /// (or over the post-Stage-1..7 `extended_cache` texture when Stage 1–6 tools are active;
+    /// workgroup-privatised atomics; reads back only 4 KiB).
+    pub fn compute_histogram(&mut self, recipe: &EditRecipe) -> Option<Histogram> {
+        if !self.encode_histogram_into(recipe, None) {
+            return None;
+        }
         let slice = self.hist_read.slice(..);
         slice.map_async(wgpu::MapMode::Read, |r| r.expect("map hist"));
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
@@ -3852,6 +3979,73 @@ impl DevelopEngine {
         drop(data);
         self.hist_read.unmap();
         Some(h)
+    }
+
+    /// Starts a non-blocking double-buffered GPU histogram readback tagged with `tag`.
+    /// Returns `true` if a free readback slot was available and the GPU pass was submitted;
+    /// returns `false` without blocking if both slots are currently in flight or no image is loaded.
+    pub fn begin_histogram_readback(&mut self, recipe: &EditRecipe, tag: u64) -> bool {
+        let first = self.hist_async_next;
+        let second = (first + 1) % self.hist_async_slots.len();
+        let slot_idx = if !self.hist_async_slots[first].mapping {
+            first
+        } else if !self.hist_async_slots[second].mapping {
+            second
+        } else {
+            return false;
+        };
+
+        if !self.encode_histogram_into(recipe, Some(slot_idx)) {
+            return false;
+        }
+
+        let slot = &mut self.hist_async_slots[slot_idx];
+        slot.tag = tag;
+        slot.ready.store(false, Ordering::Release);
+        slot.ok.store(false, Ordering::Release);
+        let ready = Arc::clone(&slot.ready);
+        let ok = Arc::clone(&slot.ok);
+        slot.buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            ok.store(res.is_ok(), Ordering::Release);
+            ready.store(true, Ordering::Release);
+        });
+        slot.mapping = true;
+        self.hist_async_next = (slot_idx + 1) % self.hist_async_slots.len();
+        true
+    }
+
+    /// Polls the device non-blockingly (`PollType::Poll`) and harvests any completed
+    /// async histogram readback, returning the newest completed `(tag, Histogram)`.
+    pub fn poll_histogram_readback(&mut self) -> Option<(u64, Histogram)> {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let mut newest: Option<(u64, Histogram)> = None;
+        for slot in &mut self.hist_async_slots {
+            if slot.mapping && slot.ready.load(Ordering::Acquire) {
+                if slot.ok.load(Ordering::Acquire)
+                    && let Ok(data) = slot.buffer.slice(..).get_mapped_range()
+                {
+                    let raw: &[u32] = bytemuck::cast_slice(&data);
+                    let mut h = Histogram::default();
+                    h.r.copy_from_slice(&raw[0..256]);
+                    h.g.copy_from_slice(&raw[256..512]);
+                    h.b.copy_from_slice(&raw[512..768]);
+                    h.luma.copy_from_slice(&raw[768..1024]);
+                    drop(data);
+                    if newest.as_ref().is_none_or(|(t, _)| slot.tag >= *t) {
+                        newest = Some((slot.tag, h));
+                    }
+                }
+                slot.buffer.unmap();
+                slot.mapping = false;
+                slot.ready.store(false, Ordering::Release);
+            }
+        }
+        newest
+    }
+
+    /// Returns `true` if at least one double-buffered async histogram readback is in flight.
+    pub fn has_pending_histogram_readback(&self) -> bool {
+        self.hist_async_slots.iter().any(|s| s.mapping)
     }
 
     /// Full-resolution tiled GPU export into a copy-on-write 256² [`TileImage`].
@@ -4194,6 +4388,8 @@ mod tests {
         validate_wgsl("laplacian", LAPLACIAN_WGSL);
         validate_wgsl("optics", crate::optics::OPTICS_WGSL);
         validate_wgsl("spatial", crate::spatial::SPATIAL_WGSL);
+        validate_wgsl("spatial_r32f", &crate::spatial::spatial_wgsl_with_storage("r32float"));
+        validate_wgsl("spatial_f16", &crate::spatial::spatial_wgsl_with_storage("rgba16float"));
         validate_wgsl("pointwise", crate::pointwise::POINTWISE_WGSL);
         validate_wgsl("brush", include_str!("shaders/brush.wgsl"));
         validate_wgsl("masks", crate::masks::MASKS_WGSL);
@@ -4518,5 +4714,250 @@ mod tests {
             }
         }
         assert!(g_diff <= 1.0 / 255.0, "Global edit after layer drag GPU vs CPU parity diff {g_diff} > 1/255");
+    }
+
+    #[test]
+    fn nr_model_cache_hits_and_host_readability_on_slider_drags() {
+        let gpu = match mirume_gpu::GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU adapter, skipping NR cache test: {e}");
+                return;
+            }
+        };
+        let (w, h) = (512u32, 384u32);
+        let mut state = 0x517C_C1B7_2722_0A95u64;
+        let mut uniform = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+        };
+        let mut src = Vec::with_capacity((w * h) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let level = 0.02 * 2f32.powi((x * 6 / w) as i32);
+                let mut ch = |v: f32| {
+                    let g = (uniform() + uniform() + uniform() + uniform() - 2.0) * 3f32.sqrt();
+                    (v + (4e-4 * v).sqrt() * g).max(0.0)
+                };
+                src.push([ch(level), ch(level * 0.9), ch(level * 0.8), 1.0]);
+            }
+        }
+        let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+        engine.load_rgba_f32(w, h, &src, 1);
+
+        let fmt = wgpu::TextureFormat::Rgba16Float;
+        let mut recipe = EditRecipe {
+            noise_reduction: Some(crate::recipe::NoiseReduction {
+                luminance: Some(30.0),
+                color: Some(50.0),
+                detail: Some(50.0),
+            }),
+            ..Default::default()
+        };
+
+        // Frame 1: cold miss populates host-readable (NoiseModel, ChromaNoiseModel).
+        engine.prepare_view(fmt, (256, 192), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        let st1 = engine.spatial_cache_stats();
+        assert_eq!(st1.nr_luma_model_misses, 1);
+        assert_eq!(st1.nr_chroma_model_misses, 1);
+        assert_eq!(st1.nr_luma_model_hits, 0);
+        assert_eq!(st1.nr_chroma_model_hits, 0);
+        let (luma_m, chroma_m) = engine.cached_nr_models();
+        assert!(luma_m.is_some() && chroma_m.is_some(), "both NR models must be host-readable");
+
+        // Dragging Luminance NR, Color NR, and NR Detail must hit both caches with 0 extra readbacks!
+        for (l, c, d) in [(45.0, 50.0, 50.0), (65.0, 50.0, 50.0), (65.0, 75.0, 50.0), (65.0, 75.0, 20.0)] {
+            recipe.noise_reduction = Some(crate::recipe::NoiseReduction {
+                luminance: Some(l),
+                color: Some(c),
+                detail: Some(d),
+            });
+            engine.prepare_view(fmt, (256, 192), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        }
+        let st_drag = engine.spatial_cache_stats();
+        assert_eq!(st_drag.nr_luma_model_misses, 1, "dragging NR sliders must never re-measure luma model");
+        assert_eq!(st_drag.nr_chroma_model_misses, 1, "dragging NR sliders must never re-measure chroma model");
+        assert_eq!(st_drag.nr_luma_model_hits, 4);
+        assert_eq!(st_drag.nr_chroma_model_hits, 4);
+
+        // Upstream Stage 1 Lens edit changes s1_key -> cleanly invalidates and re-measures!
+        recipe.lens = Some(crate::recipe::LensCorrection {
+            distortion: 6.0,
+            ..Default::default()
+        });
+        engine.prepare_view(fmt, (256, 192), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        let st_lens = engine.spatial_cache_stats();
+        assert_eq!(st_lens.nr_luma_model_misses, 2, "upstream Lens edit must invalidate luma NR model");
+        assert_eq!(st_lens.nr_chroma_model_misses, 2, "upstream Lens edit must invalidate chroma NR model");
+    }
+
+    #[test]
+    fn dehaze_airlight_cache_hits_on_slider_drags_with_cpu_parity() {
+        let gpu = match mirume_gpu::GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU adapter, skipping Dehaze cache test: {e}");
+                return;
+            }
+        };
+        let (w, h) = (160u32, 128u32);
+        let src: Vec<[f32; 4]> = crate::cpu::generate_synthetic_target(w, h)
+            .into_iter()
+            .map(|p| {
+                [
+                    half::f16::from_bits(f32_to_f16(p[0])).to_f32(),
+                    half::f16::from_bits(f32_to_f16(p[1])).to_f32(),
+                    half::f16::from_bits(f32_to_f16(p[2])).to_f32(),
+                    half::f16::from_bits(f32_to_f16(p[3])).to_f32(),
+                ]
+            })
+            .collect();
+        let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+        engine.load_rgba_f32(w, h, &src, 1);
+
+        let fmt = wgpu::TextureFormat::Rgba16Float;
+        let mut recipe = EditRecipe {
+            dehaze: Some(crate::recipe::Dehaze { amount: 30.0 }),
+            ..Default::default()
+        };
+        engine.prepare_view(fmt, (160, 128), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        let st1 = engine.spatial_cache_stats();
+        assert_eq!(st1.dehaze_airlight_misses, 1);
+        assert_eq!(st1.dehaze_airlight_hits, 0);
+
+        for amt in [55.0, 80.0, -40.0] {
+            recipe.dehaze = Some(crate::recipe::Dehaze { amount: amt });
+            engine.prepare_view(fmt, (160, 128), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        }
+        let st2 = engine.spatial_cache_stats();
+        assert_eq!(st2.dehaze_airlight_misses, 1, "dragging Dehaze must perform 0 extra airlight readbacks");
+        assert_eq!(st2.dehaze_airlight_hits, 3);
+
+        // Verify strict CPU/GPU parity <= 1/255 on a cache-hit dragged Dehaze state!
+        recipe.dehaze = Some(crate::recipe::Dehaze { amount: 65.0 });
+        let (gpu_tiles, _) = engine.export_tiled(&recipe).expect("dehaze export");
+        let gpu_px = gpu_tiles.to_rgba_f32();
+        let (cpu_px, _, _) = crate::cpu::render_cpu_with_context(
+            &src,
+            w,
+            h,
+            &recipe,
+            MomentsQuality::Full,
+            crate::cpu::DevelopContext::default(),
+        );
+        let mut max_diff = 0.0f32;
+        for (g, c) in gpu_px.iter().zip(&cpu_px) {
+            for ch in 0..3 {
+                let gd = crate::tiles::linear_to_srgb(g[ch].clamp(0.0, 1.0));
+                let cd = crate::tiles::linear_to_srgb(c[ch].clamp(0.0, 1.0));
+                max_diff = max_diff.max((gd - cd).abs());
+            }
+        }
+        assert!(max_diff <= 1.0 / 255.0, "cached Dehaze GPU/CPU diff {max_diff} > 1/255");
+    }
+
+    #[test]
+    fn load_rgba8_srgb_gpu_matches_cpu_srgb_to_linear_across_all_256_values() {
+        let gpu = match mirume_gpu::GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU adapter, skipping load_rgba8_srgb parity test: {e}");
+                return;
+            }
+        };
+        let (w, h) = (256u32, 4u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = x as u8;
+                let g = (255 - x) as u8;
+                let b = ((x * 3 + y * 17) & 255) as u8;
+                let a = ((x + y * 63) & 255) as u8;
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+
+        let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+        engine.load_rgba8_srgb(w, h, &rgba, 1);
+        let src_tex = &engine.active.as_ref().expect("active image").source;
+        let gpu_px = engine.readback_texture_rgba_f32(src_tex, w, h).expect("readback source");
+
+        let mut max_lin_diff = 0.0f32;
+        let mut max_srgb_lsb = 0.0f32;
+        let mut max_u8_diff = 0u8;
+        for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            let expected = [
+                half::f16::from_bits(f32_to_f16(crate::tiles::srgb_to_linear(f32::from(px[0]) / 255.0))).to_f32(),
+                half::f16::from_bits(f32_to_f16(crate::tiles::srgb_to_linear(f32::from(px[1]) / 255.0))).to_f32(),
+                half::f16::from_bits(f32_to_f16(crate::tiles::srgb_to_linear(f32::from(px[2]) / 255.0))).to_f32(),
+                half::f16::from_bits(f32_to_f16(f32::from(px[3]) / 255.0)).to_f32(),
+            ];
+            let got = gpu_px[i];
+            for c in 0..4 {
+                max_lin_diff = max_lin_diff.max((got[c] - expected[c]).abs());
+            }
+            for c in 0..3 {
+                let sg = crate::tiles::linear_to_srgb(got[c].clamp(0.0, 1.0)) * 255.0;
+                let se = crate::tiles::linear_to_srgb(expected[c].clamp(0.0, 1.0)) * 255.0;
+                max_srgb_lsb = max_srgb_lsb.max((sg - se).abs());
+                let round_got = sg.round().clamp(0.0, 255.0) as u8;
+                max_u8_diff = max_u8_diff.max(round_got.abs_diff(px[c]));
+            }
+        }
+        assert!(
+            max_lin_diff <= 1e-3 && max_srgb_lsb < 0.5 && max_u8_diff == 0,
+            "GPU Rgba8UnormSrgb load mismatch: max_lin_diff={max_lin_diff}, max_srgb_lsb={max_srgb_lsb}, max_u8_diff={max_u8_diff}"
+        );
+    }
+
+    #[test]
+    fn double_buffered_async_histogram_matches_sync_histogram() {
+        let gpu = match mirume_gpu::GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU adapter, skipping async histogram test: {e}");
+                return;
+            }
+        };
+        let (w, h) = (160u32, 128u32);
+        let src = crate::cpu::generate_synthetic_target(w, h);
+        let mut engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+        engine.load_rgba_f32(w, h, &src, 1);
+
+        let recipes = [
+            EditRecipe {
+                exposure: Some(crate::recipe::Exposure { exposure: 0.4, ..Default::default() }),
+                ..Default::default()
+            },
+            EditRecipe {
+                color_balance: Some(crate::recipe::ColorBalance {
+                    midtones: crate::recipe::ColorBalanceZone::new(45.0, 30.0, 0.0, 0.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+
+        for (idx, recipe) in recipes.iter().enumerate() {
+            let sync_h = engine.compute_histogram(recipe).expect("sync histogram");
+            let tag = (idx as u64) + 1;
+            assert!(engine.begin_histogram_readback(recipe, tag));
+            assert!(engine.has_pending_histogram_readback());
+
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let async_res = loop {
+                if let Some(res) = engine.poll_histogram_readback() {
+                    break res;
+                }
+                assert!(Instant::now() < deadline, "async histogram never completed");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            assert_eq!(async_res.0, tag);
+            assert_eq!(async_res.1.r, sync_h.r);
+            assert_eq!(async_res.1.g, sync_h.g);
+            assert_eq!(async_res.1.b, sync_h.b);
+            assert_eq!(async_res.1.luma, sync_h.luma);
+            assert!(!engine.has_pending_histogram_readback());
+        }
     }
 }

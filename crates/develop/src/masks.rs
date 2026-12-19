@@ -1141,6 +1141,29 @@ struct GuidedUpsampleUniforms {
     params: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct RefPatchUniforms {
+    rect: [u32; 4],
+}
+
+fn ref_patch_rect(width: u32, height: u32, point: NormalizedPoint) -> Option<[u32; 4]> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let long = f64::from(width.max(height));
+    let reach = (0.004 * long).max(1.0);
+    let cx = point.x.clamp(0.0, 1.0) * f64::from(width);
+    let cy = point.y.clamp(0.0, 1.0) * f64::from(height);
+    let x0 = (cx - reach).floor().max(0.0) as u32;
+    let y0 = (cy - reach).floor().max(0.0) as u32;
+    let x1 = ((cx + reach).ceil() as u32).min(width).max(x0 + 1).min(width);
+    let y1 = ((cy + reach).ceil() as u32).min(height).max(y0 + 1).min(height);
+    let pw = x1.saturating_sub(x0);
+    let ph = y1.saturating_sub(y0);
+    (pw > 0 && ph > 0).then_some([x0, y0, pw, ph])
+}
+
 struct MaskScratchTextures {
     w: u32,
     h: u32,
@@ -1166,6 +1189,7 @@ impl MaskScratchTextures {
 /// GPU `wgpu` compute evaluator for [`SwiftMask`] and joint self-guided mask upsampling.
 pub struct MaskGpuEvaluator {
     eval_shape_pipe: wgpu::ComputePipeline,
+    sample_ref_patch_pipe: wgpu::ComputePipeline,
     sample_ext_pipe: wgpu::ComputePipeline,
     compose_pipe: wgpu::ComputePipeline,
     gauss_h_pipe: wgpu::ComputePipeline,
@@ -1176,6 +1200,8 @@ pub struct MaskGpuEvaluator {
     guided_solve_pipe: wgpu::ComputePipeline,
     guided_apply_pipe: wgpu::ComputePipeline,
     shape_buf: wgpu::Buffer,
+    ref_patch_u_buf: wgpu::Buffer,
+    ref_patch_out_buf: wgpu::Buffer,
     compose_buf: wgpu::Buffer,
     gauss_buf: wgpu::Buffer,
     guided_buf: wgpu::Buffer,
@@ -1206,6 +1232,18 @@ impl MaskGpuEvaluator {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let ref_patch_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mask ref patch uniforms"),
+            size: std::mem::size_of::<RefPatchUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ref_patch_out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mask ref patch out"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let compose_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mask compose uniforms"),
             size: std::mem::size_of::<ComposeUniforms>() as u64,
@@ -1229,6 +1267,7 @@ impl MaskGpuEvaluator {
 
         Self {
             eval_shape_pipe: mk("eval_shape"),
+            sample_ref_patch_pipe: mk("sample_ref_patch"),
             sample_ext_pipe: mk("sample_external"),
             compose_pipe: mk("compose_component"),
             gauss_h_pipe: mk("gauss_h"),
@@ -1239,6 +1278,8 @@ impl MaskGpuEvaluator {
             guided_solve_pipe: mk("guided_solve"),
             guided_apply_pipe: mk("guided_apply"),
             shape_buf,
+            ref_patch_u_buf,
+            ref_patch_out_buf,
             compose_buf,
             gauss_buf,
             guided_buf,
@@ -1293,7 +1334,7 @@ impl MaskGpuEvaluator {
             // Clear to 0 (kind = 6 -> m = 0.0) or 1 (kind = 0 -> m = 1.0) on GPU without CPU upload.
             let kind = if invert { 0.0 } else { 6.0 };
             let u = ShapeUniforms { meta: [kind, w as f32, h as f32, 0.0], ..Default::default() };
-            self.dispatch_shape(device, queue, &u, None, None, &scratch.acc_tex);
+            self.dispatch_shape(device, queue, &u, None, None, None, &scratch.acc_tex);
             self.scratch = Some(scratch);
             return &self.scratch.as_ref().expect("scratch stored").acc_tex;
         }
@@ -1500,52 +1541,58 @@ impl MaskGpuEvaluator {
                     queue.submit([enc.finish()]);
                 } else {
                     let u = ShapeUniforms { meta: [6.0, w as f32, h as f32, 0.0], ..Default::default() };
-                    self.dispatch_shape(device, queue, &u, None, None, dst_tex);
+                    self.dispatch_shape(device, queue, &u, None, None, None, dst_tex);
                 }
             }
             MaskShape::Full => {
                 let u = ShapeUniforms { meta: [0.0, w as f32, h as f32, 0.0], ..Default::default() };
-                self.dispatch_shape(device, queue, &u, picture_tex, original_tex, dst_tex);
+                self.dispatch_shape(device, queue, &u, picture_tex, original_tex, None, dst_tex);
             }
             MaskShape::Linear(g) => {
-                let ref_rgb = if g.tone > 0.0 || g.color > 0.0 {
+                let mut gpu_ref_patch = None;
+                let cpu_ref_rgb = if g.tone > 0.0 || g.color > 0.0 {
                     if let Some(src) = sel_cpu {
                         Some(sample_reference_patch_rgb(src, w, h, g.start))
+                    } else if let Some(tex) = original_tex.or(picture_tex) {
+                        gpu_ref_patch = ref_patch_rect(w, h, g.start).map(|rect| (tex, rect));
+                        None
                     } else {
-                        original_tex.or(picture_tex).map(|tex| {
-                            sample_reference_patch_rgb_gpu(device, queue, tex, w, h, g.start)
-                        })
+                        None
                     }
                 } else {
                     None
                 };
-                let selective = ref_rgb.is_some();
+                let selective = cpu_ref_rgb.is_some() || gpu_ref_patch.is_some();
                 let mut u = ShapeUniforms {
                     meta: [1.0, w as f32, h as f32, if selective { 1.0 } else { 0.0 }],
                     p0: [g.start.x as f32, g.start.y as f32, g.end.x as f32, g.end.y as f32],
                     ..Default::default()
                 };
-                if let Some(ref_rgb) = ref_rgb {
+                if selective {
                     let (th, te) = tone_selectivity_params(g.tone);
-                    u.sel_ref = [ref_rgb[0], ref_rgb[1], ref_rgb[2], 0.0];
+                    if let Some(ref_rgb) = cpu_ref_rgb {
+                        u.sel_ref = [ref_rgb[0], ref_rgb[1], ref_rgb[2], 0.0];
+                    }
                     u.sel_params = [th, te, color_selectivity_param(g.color), 0.0];
                     u.sel_blend = [(g.tone / 10.0).clamp(0.0, 1.0) as f32, (g.color / 10.0).clamp(0.0, 1.0) as f32, 0.0, 0.0];
                 }
-                self.dispatch_shape(device, queue, &u, picture_tex, original_tex, dst_tex);
+                self.dispatch_shape(device, queue, &u, picture_tex, original_tex, gpu_ref_patch, dst_tex);
             }
             MaskShape::Radial(g) => {
-                let ref_rgb = if g.tone > 0.0 || g.color > 0.0 {
+                let mut gpu_ref_patch = None;
+                let cpu_ref_rgb = if g.tone > 0.0 || g.color > 0.0 {
                     if let Some(src) = sel_cpu {
                         Some(sample_reference_patch_rgb(src, w, h, g.center))
+                    } else if let Some(tex) = original_tex.or(picture_tex) {
+                        gpu_ref_patch = ref_patch_rect(w, h, g.center).map(|rect| (tex, rect));
+                        None
                     } else {
-                        original_tex.or(picture_tex).map(|tex| {
-                            sample_reference_patch_rgb_gpu(device, queue, tex, w, h, g.center)
-                        })
+                        None
                     }
                 } else {
                     None
                 };
-                let selective = ref_rgb.is_some();
+                let selective = cpu_ref_rgb.is_some() || gpu_ref_patch.is_some();
                 let cx = (g.center.x * f64::from(w)) as f32;
                 let cy = (g.center.y * f64::from(h)) as f32;
                 let rx = (g.radius_x * long).max(1.0) as f32;
@@ -1566,13 +1613,15 @@ impl MaskGpuEvaluator {
                         u.p1 = [1.0 / rx, 1.0 / ry, a, p];
                     }
                 }
-                if let Some(ref_rgb) = ref_rgb {
+                if selective {
                     let (th, te) = tone_selectivity_params(g.tone);
-                    u.sel_ref = [ref_rgb[0], ref_rgb[1], ref_rgb[2], 0.0];
+                    if let Some(ref_rgb) = cpu_ref_rgb {
+                        u.sel_ref = [ref_rgb[0], ref_rgb[1], ref_rgb[2], 0.0];
+                    }
                     u.sel_params = [th, te, color_selectivity_param(g.color), 0.0];
                     u.sel_blend = [(g.tone / 10.0).clamp(0.0, 1.0) as f32, (g.color / 10.0).clamp(0.0, 1.0) as f32, 0.0, 0.0];
                 }
-                self.dispatch_shape(device, queue, &u, picture_tex, original_tex, dst_tex);
+                self.dispatch_shape(device, queue, &u, picture_tex, original_tex, gpu_ref_patch, dst_tex);
             }
             MaskShape::ColorRange(r) => {
                 let u = ShapeUniforms {
@@ -1580,7 +1629,7 @@ impl MaskGpuEvaluator {
                     p0: [r.hue as f32, r.width as f32, r.smoothness as f32, 0.0],
                     ..Default::default()
                 };
-                self.dispatch_shape(device, queue, &u, picture_tex, original_tex, dst_tex);
+                self.dispatch_shape(device, queue, &u, picture_tex, original_tex, None, dst_tex);
             }
             MaskShape::LuminanceRange(r) => {
                 let u = ShapeUniforms {
@@ -1588,11 +1637,12 @@ impl MaskGpuEvaluator {
                     p0: [r.low as f32, r.high as f32, r.softness as f32, 0.0],
                     ..Default::default()
                 };
-                self.dispatch_shape(device, queue, &u, picture_tex, original_tex, dst_tex);
+                self.dispatch_shape(device, queue, &u, picture_tex, original_tex, None, dst_tex);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_shape(
         &self,
         device: &wgpu::Device,
@@ -1600,6 +1650,7 @@ impl MaskGpuEvaluator {
         u: &ShapeUniforms,
         pic: Option<&wgpu::Texture>,
         orig: Option<&wgpu::Texture>,
+        gpu_ref_patch: Option<(&wgpu::Texture, [u32; 4])>,
         dst: &wgpu::Texture,
     ) {
         let w = u.meta[1] as u32;
@@ -1619,6 +1670,40 @@ impl MaskGpuEvaluator {
             ],
         });
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mask shape") });
+        if let Some((ref_tex, rect)) = gpu_ref_patch {
+            let rpu = RefPatchUniforms { rect };
+            queue.write_buffer(&self.ref_patch_u_buf, 0, bytemuck::bytes_of(&rpu));
+            let ref_v = ref_tex.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            let rp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mask ref patch bg"),
+                layout: &self.sample_ref_patch_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.ref_patch_u_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&ref_v) },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.ref_patch_out_buf.as_entire_binding() },
+                ],
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("mask sample ref patch"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.sample_ref_patch_pipe);
+                pass.set_bind_group(0, &rp_bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(
+                &self.ref_patch_out_buf,
+                0,
+                &self.shape_buf,
+                std::mem::offset_of!(ShapeUniforms, sel_ref) as u64,
+                16,
+            );
+        }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("mask shape"),
@@ -1942,106 +2027,6 @@ pub(crate) fn readback_rgba32f_texture(
     drop(mapped);
     staging.unmap();
     out
-}
-
-/// Reads back a tiny `[x0..x0+patch_w, y0..y0+patch_h]` region from an `Rgba32Float` GPU texture
-/// (e.g. a selective gradient reference patch, costing ~1–80 KB instead of 384–1600 MB).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn readback_rgba32f_patch(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    tex: &wgpu::Texture,
-    x0: u32,
-    y0: u32,
-    patch_w: u32,
-    patch_h: u32,
-) -> Vec<[f32; 4]> {
-    if patch_w == 0 || patch_h == 0 {
-        return Vec::new();
-    }
-    let unpadded_row = patch_w * 16;
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let padded_row = unpadded_row.div_ceil(align) * align;
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("rgba32f patch readback"),
-        size: u64::from(padded_row) * u64::from(patch_h),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("rgba32f patch readback"),
-    });
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_row),
-                rows_per_image: Some(patch_h),
-            },
-        },
-        wgpu::Extent3d { width: patch_w, height: patch_h, depth_or_array_layers: 1 },
-    );
-    queue.submit([enc.finish()]);
-    let slice = staging.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-    let mapped = match slice.get_mapped_range() {
-        Ok(m) => m,
-        Err(_) => return vec![[0.0; 4]; patch_w as usize * patch_h as usize],
-    };
-    let mut out = vec![[0.0f32; 4]; patch_w as usize * patch_h as usize];
-    for y in 0..patch_h as usize {
-        let off = y * padded_row as usize;
-        let row: &[[f32; 4]] = bytemuck::cast_slice(&mapped[off..off + patch_w as usize * 16]);
-        out[y * patch_w as usize..(y + 1) * patch_w as usize].copy_from_slice(row);
-    }
-    drop(mapped);
-    staging.unmap();
-    out
-}
-
-/// Samples the exact `0.4% × long_edge` reference patch directly from an `Rgba32Float` GPU texture
-/// (bit-exact with [`sample_reference_patch_rgb`], reading only the tiny reference patch!).
-pub(crate) fn sample_reference_patch_rgb_gpu(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    tex: &wgpu::Texture,
-    width: u32,
-    height: u32,
-    point: NormalizedPoint,
-) -> [f32; 3] {
-    if width == 0 || height == 0 {
-        return [0.0; 3];
-    }
-    let long = f64::from(width.max(height));
-    let reach = (0.004 * long).max(1.0);
-    let cx = point.x.clamp(0.0, 1.0) * f64::from(width);
-    let cy = point.y.clamp(0.0, 1.0) * f64::from(height);
-    let x0 = (cx - reach).floor().max(0.0) as u32;
-    let y0 = (cy - reach).floor().max(0.0) as u32;
-    let x1 = ((cx + reach).ceil() as u32).min(width).max(x0 + 1).min(width);
-    let y1 = ((cy + reach).ceil() as u32).min(height).max(y0 + 1).min(height);
-    let pw = x1.saturating_sub(x0);
-    let ph = y1.saturating_sub(y0);
-    if pw == 0 || ph == 0 {
-        return [0.0; 3];
-    }
-    let patch = readback_rgba32f_patch(device, queue, tex, x0, y0, pw, ph);
-    let mut sum = [0.0f64; 3];
-    for p in &patch {
-        sum[0] += f64::from(p[0].max(0.0));
-        sum[1] += f64::from(p[1].max(0.0));
-        sum[2] += f64::from(p[2].max(0.0));
-    }
-    let inv = 1.0 / (patch.len().max(1) as f64);
-    [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
 }
 
 pub(crate) fn copy_tex_2d(

@@ -235,6 +235,20 @@ impl RawGpuPipeline {
         frame: &RawFrame,
         params: &RawRenderParams,
     ) -> Result<wgpu::Texture, String> {
+        self.render_with_device_and_guide(device, queue, frame, params, None)
+    }
+
+    /// Same as [`Self::render_with_device`], accepting an optional precomputed
+    /// [`HighlightGuide`] (computed off the render thread by `RawLoader`) so the
+    /// 120 Hz render thread never scans 24–100 MP sensor buffers synchronously.
+    pub fn render_with_device_and_guide(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &RawFrame,
+        params: &RawRenderParams,
+        precomputed_guide: Option<&HighlightGuide>,
+    ) -> Result<wgpu::Texture, String> {
         let meta = &frame.meta;
         let spp = meta.cfa.samples_per_pixel();
         let pixel_count = (meta.width as usize)
@@ -280,12 +294,19 @@ impl RawGpuPipeline {
             mapped_at_creation: false,
         });
 
-        // Highlight reconstruction: one whole-frame measurement on the CPU
-        // (per-channel ceilings + a coarse chromaticity map), shared by every tile.
-        let guide = if params.highlights == HighlightMode::Reconstruct {
-            HighlightGuide::analyse(frame, params.wb)
+        // Highlight reconstruction: reuse a background-computed guide when supplied,
+        // otherwise compute one whole-frame measurement on the CPU.
+        let owned_guide;
+        let guide: &HighlightGuide = if params.highlights == HighlightMode::Reconstruct {
+            if let Some(g) = precomputed_guide {
+                g
+            } else {
+                owned_guide = HighlightGuide::analyse(frame, params.wb);
+                &owned_guide
+            }
         } else {
-            HighlightGuide::neutral(params.wb)
+            owned_guide = HighlightGuide::neutral(params.wb);
+            &owned_guide
         };
         let guide_extent = wgpu::Extent3d { width: guide.width, height: guide.height, depth_or_array_layers: 1 };
         let guide_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -320,7 +341,7 @@ impl RawGpuPipeline {
             let uniforms = build_uniforms(
                 meta,
                 params,
-                &guide,
+                guide,
                 [full_tex_w, meta.height, out_w, out_h],
                 [ax, ay],
                 [0, 0, 0, 0],
@@ -538,7 +559,7 @@ impl RawGpuPipeline {
                 let uniforms = build_uniforms(
                     meta,
                     params,
-                    &guide,
+                    guide,
                     [tile_tex_w, tile_raw_h, tile_out_w, tile_out_h],
                     [local_ax, local_ay],
                     [src_x0, src_y0, out_x0, out_y0],

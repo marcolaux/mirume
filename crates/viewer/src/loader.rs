@@ -109,6 +109,7 @@ struct Entry {
 
 struct State {
     queue: VecDeque<ViewerItem>,
+    wanted_keys: Vec<RenditionKey>,
     in_flight: HashSet<RenditionKey>,
     failed: HashSet<RenditionKey>,
     cache: HashMap<RenditionKey, Entry>,
@@ -123,6 +124,9 @@ struct Shared {
     state: Mutex<State>,
     ready: Condvar,
     stop: AtomicBool,
+    /// Bumped whenever the wanted rendition window changes so workers skip
+    /// stale decodes during rapid arrow-key scrubbing.
+    generation: AtomicU64,
     /// Bumped after every cache insert or final failure so the render thread
     /// never drops the final frame once an item settles.
     settled: AtomicU64,
@@ -145,6 +149,7 @@ impl PreviewLoader {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
+                wanted_keys: Vec::new(),
                 in_flight: HashSet::new(),
                 failed: HashSet::new(),
                 cache: HashMap::new(),
@@ -156,6 +161,7 @@ impl PreviewLoader {
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             settled: AtomicU64::new(0),
             max_edge: options.max_edge.max(1),
             max_cached: options.max_cached.max(1),
@@ -179,7 +185,12 @@ impl PreviewLoader {
     /// then neighbours ahead, then neighbours behind). Items already cached,
     /// in flight, or known to have failed for the same [`RenditionKey`] are skipped.
     pub fn set_wanted(&self, wanted: &[ViewerItem]) {
+        let new_keys: Vec<RenditionKey> = wanted.iter().map(ViewerItem::rendition_key).collect();
         let mut st = lock(&self.shared.state);
+        if st.wanted_keys != new_keys {
+            st.wanted_keys = new_keys;
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        }
         st.queue.clear();
         for item in wanted {
             let key = item.rendition_key();
@@ -200,6 +211,9 @@ impl PreviewLoader {
     pub fn request_priority(&self, item: ViewerItem) {
         let key = item.rendition_key();
         let mut st = lock(&self.shared.state);
+        if !st.wanted_keys.contains(&key) {
+            st.wanted_keys.push(key);
+        }
         if st.cache.contains_key(&key) || st.in_flight.contains(&key) || st.failed.contains(&key) {
             return;
         }
@@ -281,7 +295,7 @@ impl Drop for PreviewLoader {
 fn worker(shared: Arc<Shared>, provider: Arc<dyn PreviewProvider>) {
     let mut scratch = DecoderScratch::new();
     loop {
-        let (item, rkey) = {
+        let (item, rkey, epoch) = {
             let mut st = lock(&shared.state);
             loop {
                 if shared.stop.load(Ordering::Acquire) {
@@ -292,12 +306,23 @@ fn worker(shared: Arc<Shared>, provider: Arc<dyn PreviewProvider>) {
                     if st.cache.contains_key(&key) || st.in_flight.contains(&key) || st.failed.contains(&key) {
                         continue;
                     }
+                    let epoch = shared.generation.load(Ordering::Acquire);
                     st.in_flight.insert(key);
-                    break (next, key);
+                    break (next, key, epoch);
                 }
                 st = shared.ready.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
+
+        // Stale-generation guard before calling provider.load (avoids wasted decode when
+        // wanted window changed between popping and starting).
+        if shared.generation.load(Ordering::Acquire) != epoch {
+            let mut st = lock(&shared.state);
+            if !st.wanted_keys.contains(&rkey) {
+                st.in_flight.remove(&rkey);
+                continue;
+            }
+        }
 
         let t0 = Instant::now();
         let loaded = provider.load(&item, shared.max_edge, &mut scratch);
@@ -305,6 +330,11 @@ fn worker(shared: Arc<Shared>, provider: Arc<dyn PreviewProvider>) {
 
         let mut st = lock(&shared.state);
         st.in_flight.remove(&rkey);
+        // If the user scrubbed past this item while it was decoding, discard the stale
+        // result instead of evicting currently visible/wanted entries from the LRU cache.
+        if shared.generation.load(Ordering::Acquire) != epoch && !st.wanted_keys.contains(&rkey) {
+            continue;
+        }
         match loaded {
             Some(img) => {
                 let bytes = img.rgba.len();
