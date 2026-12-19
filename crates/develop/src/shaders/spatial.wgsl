@@ -595,72 +595,123 @@ fn anscombe_fwd(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(sqrt(y + NR_FLOOR), 0.0, 0.0, 1.0));
 }
 
-// One texel per NOISE_CELL cell: the mean of the smoothest level and the mean
-// square of each band. `noise_stats_cpu`, operation for operation.
-// tex0 = c0, tex1 = c1, tex2 = c2, tex3 = c3; dims.zw = cells across, down.
+// One texel per NOISE_CELL cell of one band: the mean of the coarser level and
+// the mean square of the band. `noise_stats_cpu`, operation for operation.
+// tex0 = the finer level, tex1 = the coarser; dims.zw = cells across, down.
 @compute @workgroup_size(16, 16)
-fn nr_noise_stats(@builtin(global_invocation_id) id: vec3<u32>) {
+fn nr_band_stats(@builtin(global_invocation_id) id: vec3<u32>) {
     let cw = u32(su.dims.z + 0.5);
     let ch = u32(su.dims.w + 0.5);
     if (id.x >= cw || id.y >= ch) { return; }
-    var acc = vec4<f32>(0.0);
+    var acc = vec2<f32>(0.0);
     for (var y = 0u; y < NOISE_CELL; y = y + 1u) {
         for (var x = 0u; x < NOISE_CELL; x = x + 1u) {
             let p = vec2<i32>(i32(id.x * NOISE_CELL + x), i32(id.y * NOISE_CELL + y));
-            let v0 = textureLoad(tex0, p, 0).x;
-            let v1 = textureLoad(tex1, p, 0).x;
-            let v2 = textureLoad(tex2, p, 0).x;
-            let v3 = textureLoad(tex3, p, 0).x;
-            acc = acc + vec4<f32>(v3, (v0 - v1) * (v0 - v1), (v1 - v2) * (v1 - v2), (v2 - v3) * (v2 - v3));
+            let f = textureLoad(tex0, p, 0).x;
+            let c = textureLoad(tex1, p, 0).x;
+            acc = acc + vec2<f32>(c, (f - c) * (f - c));
         }
     }
-    textureStore(dst_tex, vec2<i32>(id.xy), acc / f32(NOISE_CELL * NOISE_CELL));
+    textureStore(dst_tex, vec2<i32>(id.xy), vec4<f32>(acc / f32(NOISE_CELL * NOISE_CELL), 0.0, 0.0));
 }
 
-fn shrink_band(d: f32, thr: f32, detail_keep: f32) -> f32 {
-    let ad = abs(d);
-    let s = select(-1.0, 1.0, d >= 0.0);
-    let soft = s * max(ad - thr, 0.0);
-    let edge_preserve = 1.0 - 1.0 / (1.0 + (ad / max(thr * 1.5, 1e-4)) * (ad / max(thr * 1.5, 1e-4)));
-    return mix(soft, d, clamp(detail_keep * 0.65 + edge_preserve * 0.5, 0.0, 1.0));
+const NR_VAR_FLOOR: f32 = 1e-12;
+const NR_COHERENT_ENERGY: f32 = 1.6;
+const NR_RATIO_FROM: f32 = 3.0;
+const NR_RATIO_FULL: f32 = 12.0;
+const NR_RATIO_MAX: f32 = 4.0;
+
+const NR_PARENT_WEIGHT: f32 = 0.5;
+
+// One band: how much of it survives at each pixel, added to the bands so far.
+// `nr_band_gain_cpu`, operation for operation.
+// tex0 = the finer level, tex1 = the coarser, tex2 = the sum so far, tex3 = the level below tex1.
+// p0 = [step, 1 when tex2 counts, the band's threshold, Detail's reach];
+// p1 = the band's [a, b], the parent band's [a, b]; s0.x = 1 when tex3 counts.
+@compute @workgroup_size(16, 16)
+fn nr_band_shrink(@builtin(global_invocation_id) id: vec3<u32>) {
+    let w = i32(su.dims.x + 0.5);
+    let h = i32(su.dims.y + 0.5);
+    let x = i32(id.x);
+    let y = i32(id.y);
+    if (x >= w || y >= h) { return; }
+    let step = i32(su.p0.x + 0.5);
+    let has_parent = su.s0.x > 0.5;
+    var e = 0.0;
+    var ep = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let q = vec2<i32>(clamp(x + dx * step, 0, w - 1), clamp(y + dy * step, 0, h - 1));
+            let f = textureLoad(tex0, q, 0).x;
+            let c = textureLoad(tex1, q, 0).x;
+            let d = f - c;
+            let yq = max(c * c - NR_FLOOR, 0.0);
+            e = e + d * d / max((su.p1.x * yq + su.p1.y) / (yq + NR_FLOOR), NR_VAR_FLOOR);
+            if (has_parent) {
+                let pq = textureLoad(tex3, q, 0).x;
+                let dp = c - pq;
+                let yp = max(pq * pq - NR_FLOOR, 0.0);
+                ep = ep + dp * dp / max((su.p1.z * yp + su.p1.w) / (yp + NR_FLOOR), NR_VAR_FLOOR);
+            }
+        }
+    }
+    if (has_parent) {
+        e = (e + NR_PARENT_WEIGHT * ep) * (1.0 / (9.0 * (1.0 + NR_PARENT_WEIGHT)));
+    } else {
+        e = e * (1.0 / 9.0);
+    }
+    let coh = clamp((e - NR_COHERENT_ENERGY) / (e + NR_COHERENT_ENERGY), 0.0, 1.0);
+    let k = su.p0.z * (1.0 - su.p0.w * coh);
+    let g = max(1.0 - k * k / max(e, 1e-12), 0.0);
+    let p = vec2<i32>(x, y);
+    let band = textureLoad(tex0, p, 0).x - textureLoad(tex1, p, 0).x;
+    var sum = 0.0;
+    if (su.p0.y > 0.5) { sum = textureLoad(tex2, p, 0).x; }
+    textureStore(dst_tex, p, vec4<f32>(sum + band * g, 0.0, 0.0, 1.0));
 }
 
-// Standard deviation of a band's noise at luminance `y`; `ab` = the band's two terms.
-fn nr_band_sigma(ab: vec2<f32>, y: f32) -> f32 {
-    return sqrt(max((ab.x * y + ab.y) / (y + NR_FLOOR), 0.0));
+// `nr_luma_sigma`: a pixel's luminance noise, scene-linear, from all five bands.
+fn nr_luma_sigma(y_in: f32) -> f32 {
+    let y = max(y_in, 0.0);
+    var v = 0.0;
+    v = v + max((su.p1.x * y + su.p1.y) / (y + NR_FLOOR), 0.0);
+    v = v + max((su.p1.z * y + su.p1.w) / (y + NR_FLOOR), 0.0);
+    v = v + max((su.s0.x * y + su.s0.y) / (y + NR_FLOOR), 0.0);
+    v = v + max((su.s0.z * y + su.s0.w) / (y + NR_FLOOR), 0.0);
+    v = v + max((su.s1.x * y + su.s1.y) / (y + NR_FLOOR), 0.0);
+    return max(2.0 * sqrt(y + NR_FLOOR) * sqrt(v), 1e-4);
 }
 
+// `nr_nonneg`: no channel below black unless the luminance is.
+fn nr_nonneg(rgb: vec3<f32>, y: f32) -> vec3<f32> {
+    let lo = min(min(rgb.r, rgb.g), rgb.b);
+    if (lo >= 0.0 || y < 0.0) { return rgb; }
+    let k = y / (y - lo);
+    return vec3<f32>(y) + (rgb - vec3<f32>(y)) * k;
+}
+
+// `nr_luma_reconstruct_px`. tex0 = linear RGB, tex1 = the kept bands' sum, tex2 = the coarsest level.
+// p0.x = 1 when no colour pass follows (the result is made non-negative here);
+// p1, s0, s1.xy = the five bands' [a, b].
 @compute @workgroup_size(16, 16)
 fn nr_luma_reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = u32(su.dims.x + 0.5);
     let h = u32(su.dims.y + 0.5);
     if (id.x >= w || id.y >= h) { return; }
-    // tex0 = linear RGB, tex1 = c0 (square-root domain), tex2 = c1, tex3 = c2, tex4 = c3
-    // p0 = [sigmas, detail_keep (0..1), 0, 0]; p1 = bands 0 and 1; s0.xy = band 2
-    let px = textureLoad(tex0, vec2<i32>(id.xy), 0);
-    let y0 = dot(px.rgb, SP_LUMA);
-    if (y0 < 1e-6) {
-        textureStore(dst_tex, vec2<i32>(id.xy), px);
-        return;
-    }
     let p = vec2<i32>(id.xy);
-    let c0 = textureLoad(tex1, p, 0).x;
-    let c1 = textureLoad(tex2, p, 0).x;
-    let c2 = textureLoad(tex3, p, 0).x;
-    let c3 = textureLoad(tex4, p, 0).x;
-    let d0 = c0 - c1;
-    let d1 = c1 - c2;
-    let d2 = c2 - c3;
-    let sig = su.p0.x;
-    let dk = su.p0.y;
-    let y_loc = max(c3 * c3 - NR_FLOOR, 0.0);
-    let s_out = c3
-        + shrink_band(d0, sig * nr_band_sigma(su.p1.xy, y_loc), dk)
-        + shrink_band(d1, sig * nr_band_sigma(su.p1.zw, y_loc), dk)
-        + shrink_band(d2, sig * nr_band_sigma(su.s0.xy, y_loc), dk);
+    let px = textureLoad(tex0, p, 0);
+    let s_base = textureLoad(tex2, p, 0).x;
+    let s_out = s_base + textureLoad(tex1, p, 0).x;
+    let y0 = dot(px.rgb, SP_LUMA);
     let y_out = max(s_out * s_out - NR_FLOOR, 0.0);
-    let scale = clamp(y_out / y0, 0.0, 4.0);
-    textureStore(dst_tex, p, vec4<f32>(px.rgb * scale, px.a));
+    let y_loc = max(s_base * s_base - NR_FLOOR, 0.0);
+    let sig = nr_luma_sigma(y_loc);
+    let wr = sp_sstep(NR_RATIO_FROM * sig, NR_RATIO_FULL * sig, y_out);
+    let t = 1.0 + wr * (min(y_out / max(y0, sig), NR_RATIO_MAX) - 1.0);
+    let add = y_out - t * y0;
+    var rgb = px.rgb * t + vec3<f32>(add);
+    if (su.p0.x > 0.5) { rgb = nr_nonneg(rgb, dot(rgb, SP_LUMA)); }
+    textureStore(dst_tex, p, vec4<f32>(rgb, px.a));
 }
 
 // ---- Colour noise reduction ------------------------------------------------------
@@ -699,8 +750,10 @@ fn cnr_stats(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // One band: how much of it survives at each pixel, added to the bands so far.
-// tex0 = the finer level, tex1 = the coarser, tex2 = the sum so far.
-// p0 = [step, 1 when tex2 counts, sigmas, 0]; p1 = [a, b] of R − G, [a, b] of B − G.
+// `cnr_band_gain_cpu`, operation for operation.
+// tex0 = the finer level, tex1 = the coarser, tex2 = the sum so far, tex3 = the level below tex1.
+// p0 = [step, 1 when tex2 counts, sigmas, 1 when tex3 counts];
+// p1 = [a, b] of R − G, [a, b] of B − G; s0 = the same for the parent band.
 @compute @workgroup_size(16, 16)
 fn cnr_shrink(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = i32(su.dims.x + 0.5);
@@ -710,7 +763,9 @@ fn cnr_shrink(@builtin(global_invocation_id) id: vec3<u32>) {
     if (x >= w || y >= h) { return; }
     let step = i32(su.p0.x + 0.5);
     let sig = su.p0.z;
+    let has_parent = su.p0.w > 0.5;
     var e = 0.0;
+    var ep = 0.0;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
             let q = vec2<i32>(clamp(x + dx * step, 0, w - 1), clamp(y + dy * step, 0, h - 1));
@@ -720,9 +775,21 @@ fn cnr_shrink(@builtin(global_invocation_id) id: vec3<u32>) {
             let yl = max(c.z, 0.0);
             e = e + d.x * d.x / max(su.p1.x * yl + su.p1.y, CNR_VAR_FLOOR)
                   + d.y * d.y / max(su.p1.z * yl + su.p1.w, CNR_VAR_FLOOR);
+            if (has_parent) {
+                let pq = textureLoad(tex3, q, 0).xyz;
+                let dp = c.xy - pq.xy;
+                let ypl = max(pq.z, 0.0);
+                ep = ep + dp.x * dp.x / max(su.s0.x * ypl + su.s0.y, CNR_VAR_FLOOR)
+                        + dp.y * dp.y / max(su.s0.z * ypl + su.s0.w, CNR_VAR_FLOOR);
+            }
         }
     }
-    let g = max(1.0 - sig * sig / max(e / 18.0, 1e-12), 0.0);
+    if (has_parent) {
+        e = (e + CNR_PARENT_WEIGHT * ep) / (18.0 * (1.0 + CNR_PARENT_WEIGHT));
+    } else {
+        e = e / 18.0;
+    }
+    let g = max(1.0 - sig * sig / max(e, 1e-12), 0.0);
     let p = vec2<i32>(x, y);
     let band = textureLoad(tex0, p, 0).xyz - textureLoad(tex1, p, 0).xyz;
     var sum = vec3<f32>(0.0);
@@ -730,7 +797,12 @@ fn cnr_shrink(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst_tex, p, vec4<f32>(sum + band * g, 1.0));
 }
 
+const CNR_SHADOW_FROM: f32 = 0.25;
+const CNR_PARENT_WEIGHT: f32 = 1.0;
+const CNR_SHADOW_FULL: f32 = 1.0;
+
 // tex0 = linear RGB, tex1 = the kept bands' sum, tex2 = the coarsest level.
+// p0.xy = a pixel's colour noise as the line `a · y + b` (`pixel_noise_line`).
 @compute @workgroup_size(16, 16)
 fn cnr_reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = u32(su.dims.x + 0.5);
@@ -738,14 +810,17 @@ fn cnr_reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= w || id.y >= h) { return; }
     let p = vec2<i32>(id.xy);
     let px = textureLoad(tex0, p, 0);
-    let sm = textureLoad(tex2, p, 0).xyz + textureLoad(tex1, p, 0).xyz;
-    let yd = sm.z;
+    let sm0 = textureLoad(tex2, p, 0).xyz + textureLoad(tex1, p, 0).xyz;
+    let yd = sm0.z;
+    let q = sp_sstep(CNR_SHADOW_FROM, CNR_SHADOW_FULL, yd / sqrt(max(su.p0.x * max(yd, 0.0) + su.p0.y, CNR_VAR_FLOOR)));
+    let sm = vec3<f32>(sm0.xy * q, yd);
     let g = yd - SP_LUMA.x * sm.x - SP_LUMA.z * sm.y;
     let y0 = dot(px.rgb, SP_LUMA);
     var sc = 1.0;
     if (yd > 1e-5) { sc = clamp(y0 / yd, 0.0, 2.0); }
     let rest = y0 - yd * sc;
-    textureStore(dst_tex, p, vec4<f32>(vec3<f32>(g + sm.x, g, g + sm.y) * sc + vec3<f32>(rest), px.a));
+    let rgb = vec3<f32>(g + sm.x, g, g + sm.y) * sc + vec3<f32>(rest);
+    textureStore(dst_tex, p, vec4<f32>(nr_nonneg(rgb, y0), px.a));
 }
 
 // ---- Multi-Scale OKLab Moire Suppression -----------------------------------------

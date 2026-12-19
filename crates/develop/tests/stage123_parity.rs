@@ -605,6 +605,49 @@ fn colour_noise_reduction_measures_the_noise_on_gpu_and_cpu_alike() {
     }
 }
 
+/// Deep shadows at an extreme ISO, cut off at black as a decoded file is: the
+/// luminance pass lifts the black pixels, keeps every channel at or above black
+/// when no colour pass follows, and the colour pass fades the cut's violet,
+/// all alike on GPU and CPU.
+#[test]
+fn black_shadows_are_denoised_on_gpu_and_cpu_alike() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no GPU adapter, skipping: {e}");
+            return;
+        }
+    };
+    let (w, h) = (512u32, 384u32);
+    let mut state = 0x5851_F42D_4C95_7F2Du64;
+    let mut uniform = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+    };
+    let mut src = Vec::with_capacity((w * h) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            // Six steps from almost black up, shared luminance noise and red and blue noisier.
+            let level = 0.002 * 2f32.powi((x * 6 / w) as i32);
+            let mut g = || (uniform() + uniform() + uniform() + uniform() - 2.0) * 3f32.sqrt();
+            let y = 0.012 * g();
+            let (nr, nb) = (g(), g());
+            src.push([(level + y + 0.02 * nr).max(0.0), (level + y - 0.004 * (nr + nb)).max(0.0), (level + y + 0.022 * nb).max(0.0), 1.0]);
+        }
+    }
+    let src = quantize_f16(&src);
+    let black = |img: &[[f32; 4]]| img.iter().filter(|p| p[0].max(p[1]).max(p[2]) <= 0.0).count() as f32 / img.len() as f32;
+    for (name, l, c, d) in [("nr_black_luma_only", 55.0, 0.0, 50.0), ("nr_black_luma_colour", 55.0, 65.0, 25.0), ("nr_black_default", 30.0, 50.0, 50.0)] {
+        let r = EditRecipe {
+            noise_reduction: Some(NoiseReduction { luminance: Some(l), color: Some(c), detail: Some(d) }),
+            ..Default::default()
+        };
+        let (out, _, _) = assert_gpu_cpu_parity(name, &gpu, &src, w, h, 1, &r, None, None, 1.0);
+        assert!(black(&src) > 0.04, "the input must have black pixels: {}", black(&src));
+        assert!(black(&out) < 0.01 * black(&src) + 0.002, "{name}: black pixels {} -> {}", black(&src), black(&out));
+    }
+}
+
 #[test]
 fn lut_stack_all_domains_bundled_spektrafilm_and_export_lut() {
     // 1. Bundled spektrafilm manifest + all 20 .cube files load cleanly.
