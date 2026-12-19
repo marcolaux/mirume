@@ -3,11 +3,13 @@
 //! without rebuilding the window's render thread or swapchain.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use mirume_fsio::SourceFs;
+use mirume_core::MediaKind;
+use mirume_fsio::{SourceFs, Volume};
 use mirume_gpu::test_pattern::TestPattern;
 use mirume_gpu::{FrameInfo, GpuContext, Layer, PxRect, wgpu};
 use mirume_grid::{
@@ -15,9 +17,10 @@ use mirume_grid::{
     SourceError, SqliteThumbnails, ThumbnailReader, ThumbnailSource, View as GridView, ViewSlot as GridViewSlot,
 };
 use mirume_media::{DecodedImage, DecoderScratch, ThumbnailStore};
+use mirume_session::{Scheduler, priority};
 use mirume_viewer::{
     AsShotWbSlot, FsPreviewProvider, HeroTransitionParams, HistogramSlot, ImageSizeSlot, MonochromeSlot,
-    MagnifierRequest, PointerSampleSlot, SandboxedRawProvider, ThumbStandInProvider,
+    MagnifierRequest, PointerSampleSlot, PreviewProvider, RawProvider, SandboxedRawProvider, ThumbStandInProvider,
     ViewSlot as ViewerViewSlot, ViewerItem, ViewerLayer, ViewerOptions, ViewerRenderer,
     ViewerView,
 };
@@ -615,9 +618,105 @@ struct GridInit {
     slot: GridViewSlot,
 }
 
+fn probe_volume_cached(cache: &Mutex<HashMap<PathBuf, Volume>>, path: &Path) -> Option<Volume> {
+    let dir = path.parent().unwrap_or(path);
+    if let Some(vol) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(dir).cloned() {
+        return Some(vol);
+    }
+    let vol = mirume_fsio::probe(dir).ok().or_else(|| mirume_fsio::probe(path).ok())?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(dir.to_path_buf(), vol.clone());
+    Some(vol)
+}
+
+/// Runs [`FsPreviewProvider`] loads through the per-volume [`Scheduler`] at
+/// [`priority::VIEWER`] so interactive Viewer reads preempt background NAS
+/// scans instead of competing unmanaged against them.
+struct ScheduledPreviewProvider {
+    inner: Arc<FsPreviewProvider>,
+    scheduler: Arc<Scheduler>,
+    volume_cache: Mutex<HashMap<PathBuf, Volume>>,
+}
+
+impl ScheduledPreviewProvider {
+    fn new(fs: Arc<dyn SourceFs>, scheduler: Arc<Scheduler>) -> Self {
+        Self {
+            inner: Arc::new(FsPreviewProvider::new(fs)),
+            scheduler,
+            volume_cache: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl PreviewProvider for ScheduledPreviewProvider {
+    fn load(&self, item: &ViewerItem, max_edge: u32, scratch: &mut DecoderScratch) -> Option<DecodedImage> {
+        let Some(vol) = probe_volume_cached(&self.volume_cache, &item.path) else {
+            return self.inner.load(item, max_edge, scratch);
+        };
+        let queue = self.scheduler.queue(&vol);
+        let inner = Arc::clone(&self.inner);
+        let item_owned = item.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        queue.submit(priority::VIEWER, None, move || {
+            thread_local! {
+                static VIEWER_SCRATCH: std::cell::RefCell<DecoderScratch> =
+                    std::cell::RefCell::new(DecoderScratch::new());
+            }
+            let decoded = VIEWER_SCRATCH.with(|cell| {
+                let mut local = cell.borrow_mut();
+                inner.load(&item_owned, max_edge, &mut local)
+            });
+            let _ = tx.send(decoded);
+        });
+        rx.recv().ok().flatten()
+    }
+}
+
+/// Runs [`SandboxedRawProvider`] unpacks through the per-volume [`Scheduler`]
+/// at [`priority::VIEWER`] so interactive RAW reads preempt lower-priority
+/// background NAS scans and obey per-volume concurrency budgets.
+struct ScheduledRawProvider {
+    inner: Arc<SandboxedRawProvider>,
+    scheduler: Arc<Scheduler>,
+    volume_cache: Mutex<HashMap<PathBuf, Volume>>,
+}
+
+impl ScheduledRawProvider {
+    fn new(fs: Arc<dyn SourceFs>, scheduler: Arc<Scheduler>) -> Self {
+        Self {
+            inner: Arc::new(SandboxedRawProvider::new(fs)),
+            scheduler,
+            volume_cache: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl RawProvider for ScheduledRawProvider {
+    fn unpack(&self, item: &ViewerItem) -> Option<mirume_raw::RawFrame> {
+        if item.kind != MediaKind::Raw {
+            return None;
+        }
+        let Some(vol) = probe_volume_cached(&self.volume_cache, &item.path) else {
+            return self.inner.unpack(item);
+        };
+        let queue = self.scheduler.queue(&vol);
+        let inner = Arc::clone(&self.inner);
+        let item_owned = item.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        queue.submit(priority::VIEWER, None, move || {
+            let _ = tx.send(inner.unpack(&item_owned));
+        });
+        rx.recv().ok().flatten()
+    }
+}
+
 struct ViewerInit {
     slot: ViewerViewSlot,
     fs: Arc<dyn SourceFs>,
+    scheduler: Arc<Scheduler>,
 }
 
 pub struct ContentConfig {
@@ -625,6 +724,7 @@ pub struct ContentConfig {
     pub grid_slot: GridViewSlot,
     pub viewer_slot: ViewerViewSlot,
     pub fs: Arc<dyn SourceFs>,
+    pub scheduler: Arc<Scheduler>,
     pub thumbs: Arc<ThumbnailStore>,
     pub thumbs_path: Option<std::path::PathBuf>,
     pub test_pattern: Option<((u32, u32), bool)>,
@@ -675,7 +775,7 @@ impl ContentLayer {
             handle: cfg.handle,
             thumb_source: Some(vc_aware),
             grid_cfg: Some(GridInit { slot: cfg.grid_slot }),
-            viewer_cfg: Some(ViewerInit { slot: cfg.viewer_slot, fs: cfg.fs }),
+            viewer_cfg: Some(ViewerInit { slot: cfg.viewer_slot, fs: cfg.fs, scheduler: cfg.scheduler }),
             grid: None,
             viewer: None,
             test_pattern: None,
@@ -723,8 +823,11 @@ impl ContentLayer {
             return;
         }
         let Some(init) = self.viewer_cfg.take() else { return };
-        let provider = Arc::new(FsPreviewProvider::new(Arc::clone(&init.fs)));
-        let raw_provider = Arc::new(SandboxedRawProvider::new(init.fs));
+        let provider = Arc::new(ScheduledPreviewProvider::new(
+            Arc::clone(&init.fs),
+            Arc::clone(&init.scheduler),
+        ));
+        let raw_provider = Arc::new(ScheduledRawProvider::new(init.fs, init.scheduler));
         let standin_provider = self.thumb_source.as_ref().map(|base| {
             Arc::new(ContentThumbStandIn {
                 edited: self.handle.edited_thumbs(),
@@ -1409,6 +1512,7 @@ mod tests {
                 grid_slot: grid_model.view_slot(),
                 viewer_slot: viewer_model.view_slot(),
                 fs: Arc::new(mirume_fsio::LocalFs),
+                scheduler: Arc::new(Scheduler::new()),
                 thumbs,
                 thumbs_path: None,
                 test_pattern: None,
@@ -1521,6 +1625,7 @@ mod tests {
                 grid_slot: grid_model.view_slot(),
                 viewer_slot: viewer_model.view_slot(),
                 fs: Arc::new(mirume_fsio::LocalFs),
+                scheduler: Arc::new(Scheduler::new()),
                 thumbs,
                 thumbs_path: None,
                 test_pattern: None,
@@ -1562,6 +1667,7 @@ mod tests {
                 grid_slot: grid_model.view_slot(),
                 viewer_slot: viewer_model.view_slot(),
                 fs: Arc::new(mirume_fsio::LocalFs),
+                scheduler: Arc::new(Scheduler::new()),
                 thumbs,
                 thumbs_path: None,
                 test_pattern: None,

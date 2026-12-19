@@ -36,7 +36,7 @@ use mirume_media::full_meta::{FullMetadata, MetadataReader};
 use mirume_media::log_detect::{LogDetectionOutcome, LogDetector, LumaFlatness};
 use mirume_media::xmp::{CrsHashPatch, LabelPatch, RatingPatch, XmpPatch, merge_xmp, sidecar_path_for};
 
-use crate::{Item, Session, db_error, to_system_time};
+use crate::{Item, Session, SessionHandles, db_error, to_system_time};
 
 /// Summary of an opened `.mirume` project document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,7 +232,7 @@ impl Session {
         let info = ProjectInfo::from_doc(&doc);
         self.record_recent_project(info.path.clone());
         self.project = Some(doc);
-        self.revision += 1;
+        self.bump_revision();
         Ok(info)
     }
 
@@ -253,7 +253,7 @@ impl Session {
         let info = ProjectInfo::from_doc(&new_doc);
         self.record_recent_project(info.path.clone());
         self.project = Some(new_doc);
-        self.revision += 1;
+        self.bump_revision();
         Ok(info)
     }
 
@@ -309,14 +309,14 @@ impl Session {
         if resolved.is_dir() {
             let _ = self.add_folder(&resolved);
         }
-        self.revision += 1;
+        self.bump_revision();
         Ok(inserted)
     }
 
     pub fn close_project(&mut self) -> Result<(), CommandError> {
         if let Some(prev) = self.project.take() {
             prev.release_lock().map_err(db_error)?;
-            self.revision += 1;
+            self.bump_revision();
         }
         Ok(())
     }
@@ -340,7 +340,7 @@ impl Session {
             return Err(CommandError::Failed("no active project".into()));
         };
         doc.set_workspace_layout_json(json).map_err(db_error)?;
-        self.revision += 1;
+        self.bump_revision();
         Ok(())
     }
 
@@ -353,25 +353,25 @@ impl Session {
 
     pub fn create_album_group(&mut self, name: &str, parent_key: Option<i64>) -> Result<AlbumGroupRecord, CommandError> {
         let rec = self.library.create_album_group(name, parent_key).map_err(db_error)?;
-        self.revision += 1;
+        self.bump_revision();
         Ok(rec)
     }
 
     pub fn rename_album_group(&mut self, group_key: i64, name: &str) -> Result<(), CommandError> {
         self.library.rename_album_group(group_key, name).map_err(db_error)?;
-        self.revision += 1;
+        self.bump_revision();
         Ok(())
     }
 
     pub fn move_album_to_group(&mut self, album_key: i64, group_key: Option<i64>) -> Result<(), CommandError> {
         self.library.move_album(album_key, group_key).map_err(db_error)?;
-        self.revision += 1;
+        self.bump_revision();
         Ok(())
     }
 
     pub fn delete_album_group(&mut self, group_key: i64) -> Result<(), CommandError> {
         self.library.delete_album_group(group_key).map_err(db_error)?;
-        self.revision += 1;
+        self.bump_revision();
         Ok(())
     }
 
@@ -382,7 +382,7 @@ impl Session {
         parent_key: Option<i64>,
     ) -> Result<SmartAlbumRecord, CommandError> {
         let rec = self.library.create_smart_album(name, predicate, parent_key).map_err(db_error)?;
-        self.revision += 1;
+        self.bump_revision();
         Ok(rec)
     }
 
@@ -399,7 +399,7 @@ impl Session {
         self.library
             .update_smart_album_preserving_parent(smart_key, name, predicate)
             .map_err(db_error)?;
-        self.revision += 1;
+        self.bump_revision();
         Ok(())
     }
 
@@ -411,13 +411,13 @@ impl Session {
         parent_key: Option<i64>,
     ) -> Result<(), CommandError> {
         self.library.update_smart_album(smart_key, name, predicate, parent_key).map_err(db_error)?;
-        self.revision += 1;
+        self.bump_revision();
         Ok(())
     }
 
     pub fn delete_smart_album(&mut self, smart_key: i64) -> Result<(), CommandError> {
         self.library.delete_smart_album(smart_key).map_err(db_error)?;
-        self.revision += 1;
+        self.bump_revision();
         Ok(())
     }
 
@@ -550,138 +550,7 @@ impl Session {
     /// extracting EXIF `capture_date` when available and checking `v2` partial SHA-256 hashes
     /// against existing non-card library files to populate `is_already_imported`.
     pub fn discover_import_groups(&self, source: &Path) -> Result<Vec<ImportGroup>, CommandError> {
-        let source_canon = source.canonicalize().unwrap_or_else(|_| source.to_path_buf());
-        let mut raw_observed: Vec<ObservedFile> = Vec::new();
-        let mut dirs_seen: HashSet<String> = HashSet::new();
-        let mut rels_seen: HashSet<String> = HashSet::new();
-        let options = ListOptions { threads: 4, excluded: Vec::new(), batch: 512, selection: None };
-        mirume_ingest::list_root(Arc::clone(&self.fs), source, &options, |batch| {
-            for f in batch {
-                let dir_rel = f.rel.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_owned());
-                dirs_seen.insert(dir_rel);
-                rels_seen.insert(f.rel.clone());
-                raw_observed.push(f);
-            }
-        })
-        .map_err(|e| CommandError::Failed(format!("scan source {}: {e}", source.display())))?;
-
-        // Backfill v2 partial hashes on any unhashed non-card library files sharing byte sizes
-        // with candidate files on the card so duplicate detection works even before a duplicate scan.
-        let candidate_sizes: Vec<u64> = raw_observed
-            .iter()
-            .filter(|f| matches!(f.kind, MediaKind::Image | MediaKind::Raw | MediaKind::Video))
-            .map(|f| f.size)
-            .collect();
-        if let Ok(unhashed) = self.library.unhashed_non_card_files_matching_sizes(&candidate_sizes)
-            && !unhashed.is_empty()
-        {
-            let mut computed: Vec<(i64, [u8; 32])> = Vec::new();
-            for (fk, lib_path) in unhashed {
-                let lib_canon = lib_path.canonicalize().unwrap_or_else(|_| lib_path.clone());
-                if lib_canon.starts_with(&source_canon) {
-                    continue;
-                }
-                if let Ok((digest, _)) = mirume_fsio::hash::sample_hash_v2(&*self.fs, &lib_path) {
-                    computed.push((fk, digest));
-                }
-            }
-            if !computed.is_empty() {
-                let entries: Vec<(i64, i32, &[u8])> = computed
-                    .iter()
-                    .map(|(fk, d)| (*fk, mirume_core::team::ContentKey::ALGO_SAMPLED_HEAD_TAIL_V2, d.as_slice()))
-                    .collect();
-                let _ = self.library.store_content_hashes_if_missing(&entries);
-            }
-        }
-        let known_hashes = self.library.non_card_v2_content_hashes().unwrap_or_default();
-
-        let mut files = Vec::with_capacity(raw_observed.len());
-        let mut exif_dates_by_group: HashMap<String, f64> = HashMap::new();
-        let mut has_exif_date: Vec<bool> = Vec::new();
-        let mut meta_buf = Vec::new();
-
-        for f in raw_observed {
-            let filename = f.name().to_owned();
-            let is_displayable = matches!(f.kind, MediaKind::Image | MediaKind::Raw | MediaKind::Video);
-            let full_path = source.join(&f.rel);
-            let mut exif_capture = None;
-            let mut is_already_imported = false;
-
-            if is_displayable {
-                if let Ok(mut sf) = self.fs.open(&full_path)
-                    && let Ok((meta, _)) = mirume_ingest::meta::extract(&mut sf, f.kind, &mut meta_buf)
-                {
-                    exif_capture = meta.capture_date;
-                }
-                if let Ok((digest, _)) = mirume_fsio::hash::sample_hash_v2(&*self.fs, &full_path) {
-                    is_already_imported = known_hashes.contains(&digest);
-                }
-            }
-
-            if let Some(cd) = exif_capture {
-                let gkey = group_stem_key(&f.rel, &filename);
-                exif_dates_by_group
-                    .entry(gkey)
-                    .and_modify(|prev| {
-                        if cd < *prev {
-                            *prev = cd;
-                        }
-                    })
-                    .or_insert(cd);
-            }
-
-            has_exif_date.push(exif_capture.is_some());
-            files.push(ImportFile {
-                relative_path: f.rel,
-                filename,
-                size: f.size,
-                capture_or_modified_date: exif_capture.or(f.modified),
-                is_displayable,
-                is_already_imported,
-            });
-        }
-
-        // Propagate EXIF capture_date across RAW+JPG stem siblings when one member lacked EXIF.
-        for (idx, file) in files.iter_mut().enumerate() {
-            if !has_exif_date[idx] {
-                let gkey = group_stem_key(&file.relative_path, &file.filename);
-                if let Some(&cd) = exif_dates_by_group.get(&gkey) {
-                    file.capture_or_modified_date = Some(cd);
-                }
-            }
-        }
-
-        // Include companion `.xmp` sidecars from every visited directory so RAW+JPG+XMP travel together.
-        for dir_rel in dirs_seen {
-            let dir_path = if dir_rel.is_empty() { source.to_path_buf() } else { source.join(&dir_rel) };
-            let Ok(entries) = self.fs.list_dir(&dir_path) else { continue };
-            for entry in entries {
-                if entry.kind != mirume_fsio::EntryKind::File {
-                    continue;
-                }
-                let Some(name) = entry.name.to_str() else { continue };
-                let is_xmp = Path::new(name)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("xmp"));
-                if !is_xmp {
-                    continue;
-                }
-                let rel = if dir_rel.is_empty() { name.to_owned() } else { format!("{dir_rel}/{name}") };
-                if rels_seen.insert(rel.clone()) {
-                    let _ = system_time_to_secs;
-                    files.push(ImportFile {
-                        relative_path: rel,
-                        filename: name.to_owned(),
-                        size: entry.size,
-                        capture_or_modified_date: None,
-                        is_displayable: false,
-                        is_already_imported: false,
-                    });
-                }
-            }
-        }
-        Ok(ImportGroup::group_by_stem(files))
+        self.handles().discover_import_groups(source)
     }
 
     /// Discovers import groups under `source` and summarizes group, total,
@@ -691,27 +560,7 @@ impl Session {
         source: &Path,
         copy_companions: bool,
     ) -> Result<ImportDiscoverySummary, CommandError> {
-        let groups = self.discover_import_groups(source)?;
-        let mut total_files = 0usize;
-        let mut outstanding_files = 0usize;
-        for g in &groups {
-            total_files += g
-                .members
-                .iter()
-                .filter(|m| copy_companions || m.is_displayable)
-                .count();
-            outstanding_files += g
-                .outstanding()
-                .into_iter()
-                .filter(|m| copy_companions || m.is_displayable)
-                .count();
-        }
-        Ok(ImportDiscoverySummary {
-            groups: groups.len(),
-            total_files,
-            outstanding_files,
-            already_imported_files: total_files.saturating_sub(outstanding_files),
-        })
+        self.handles().summarize_import_source(source, copy_companions)
     }
 
     /// Executes a streaming SHA-256 verified import with `RAW+JPG+XMP` stem grouping,
@@ -744,163 +593,12 @@ impl Session {
         req: &CardImportRequest,
         skip_duplicates: bool,
         cancel: &std::sync::atomic::AtomicBool,
-        mut on_progress: impl FnMut(usize, usize),
+        on_progress: impl FnMut(usize, usize),
     ) -> Result<CardImportReport, CommandError> {
-        if crate::is_under_immich_marker(&req.destination) {
-            return Err(CommandError::Failed(format!(
-                "import destination refused: {} is inside an Immich media root",
-                req.destination.display()
-            )));
-        }
-        let source_canon = req.source.canonicalize().unwrap_or_else(|_| req.source.clone());
-        let groups = self.discover_import_groups(&source_canon)?;
-        let preset = req.preset();
-
-        let dest_gate = WriteGate::new();
-        // Protect source card, app data dir, registered export folders, mounted camera cards,
-        // DB-mapped Immich media roots, and all existing library roots (except destination if already added).
-        let _ = dest_gate.protect(&source_canon);
-        let _ = dest_gate.forbid_card_root(&source_canon);
-        if let Some(lib_dir) = self.library.path().and_then(|p| p.parent()) {
-            let _ = dest_gate.protect(lib_dir);
-        }
-        for card in self.mounted_camera_cards() {
-            let _ = dest_gate.forbid_card_root(&card.volume.mount_point);
-        }
-        if let Ok(prefixes) = self.library.all_immich_local_prefixes() {
-            for lp in prefixes {
-                let _ = dest_gate.forbid_immich_root(Path::new(&lp));
-            }
-        }
-        if let Ok(exp_paths) = self.library.export_folder_paths() {
-            for exp in exp_paths {
-                let _ = dest_gate.protect(Path::new(&exp));
-            }
-        }
-        let dest_canon = req.destination.canonicalize().unwrap_or_else(|_| req.destination.clone());
-        for root in &self.roots {
-            if !dest_canon.starts_with(root) {
-                let _ = dest_gate.protect(root);
-            }
-        }
-        dest_gate
-            .allow(&req.destination)
-            .map_err(|e| CommandError::Failed(format!("import destination refused: {e}")))?;
-        // Verify destination itself passes WriteGate card/Immich checks even when already existing.
-        dest_gate
-            .check(&req.destination.join(".mirume-import-probe"))
-            .map_err(|e| CommandError::Failed(format!("import destination refused: {e}")))?;
-        if !req.destination.exists() {
-            dest_gate
-                .create_allowed_root(&req.destination)
-                .map_err(|e| CommandError::Failed(format!("create destination failed: {e}")))?;
-        }
-
-        let total_files: usize = groups
-            .iter()
-            .map(|g| {
-                let pool: Vec<&ImportFile> = if skip_duplicates {
-                    g.outstanding()
-                } else {
-                    g.members.iter().collect()
-                };
-                pool.into_iter()
-                    .filter(|m| req.copy_companions || m.is_displayable)
-                    .count()
-            })
-            .sum();
-
-        let mut report = CardImportReport { groups_discovered: groups.len(), ..CardImportReport::default() };
-        let mut done = 0usize;
-        on_progress(0, total_files);
-
-        'groups: for group in &groups {
-            if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                report.cancelled = true;
-                break;
-            }
-            let all_wanted_count = group
-                .members
-                .iter()
-                .filter(|m| req.copy_companions || m.is_displayable)
-                .count();
-            let members: Vec<&ImportFile> = if skip_duplicates {
-                group
-                    .outstanding()
-                    .into_iter()
-                    .filter(|m| req.copy_companions || m.is_displayable)
-                    .collect()
-            } else {
-                group
-                    .members
-                    .iter()
-                    .filter(|m| req.copy_companions || m.is_displayable)
-                    .collect()
-            };
-            report.files_skipped += all_wanted_count.saturating_sub(members.len());
-            if members.is_empty() {
-                continue;
-            }
-            let date = group.earliest_date();
-            let sub = preset.subfolder(date);
-            let folder = if sub.is_empty() { req.destination.clone() } else { req.destination.join(&sub) };
-            let desired_base = preset.base_name(&group.stem, date);
-            let base = group.free_base_name(&desired_base, &folder);
-
-            for member in members {
-                if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                    report.cancelled = true;
-                    break 'groups;
-                }
-                let src_path = source_canon.join(&member.relative_path);
-                let suffix = member.filename.get(group.stem.len()..).unwrap_or("");
-                let target_path = folder.join(format!("{base}{suffix}"));
-                match ImportCopier::copy_verified(&*self.fs, &dest_gate, &src_path, &target_path, |_| {}) {
-                    Ok(verified) => {
-                        report.files_copied += 1;
-                        report.bytes_copied = report.bytes_copied.saturating_add(verified.bytes);
-                        report.destinations.push(verified.destination);
-                    }
-                    Err(mirume_fsio::copier::CopyError::NameTaken(_)) => {
-                        report.files_skipped += 1;
-                    }
-                    Err(e) => {
-                        return Err(CommandError::Failed(format!("import {}: {e}", member.filename)));
-                    }
-                }
-                done += 1;
-                on_progress(done, total_files);
-            }
-        }
-
+        let report = self.handles().run_verified_import_cancellable(req, skip_duplicates, cancel, on_progress)?;
         if req.auto_add_and_scan && report.files_copied > 0 {
-            let _ = self.add_folder(&req.destination);
-            let _ = self.scan();
-            // Record v2 content hashes for newly imported files so future card imports recognize them immediately.
-            let mut new_hashes: Vec<(i64, [u8; 32])> = Vec::new();
-            for dest_path in &report.destinations {
-                if let Ok(Some(fk)) = self.library.file_key_for_path(dest_path)
-                    && let Ok((digest, _)) = mirume_fsio::hash::sample_hash_v2(&*self.fs, dest_path)
-                {
-                    new_hashes.push((fk, digest));
-                }
-            }
-            if !new_hashes.is_empty() {
-                let entries: Vec<(i64, i32, &[u8])> = new_hashes
-                    .iter()
-                    .map(|(fk, d)| (*fk, mirume_core::team::ContentKey::ALGO_SAMPLED_HEAD_TAIL_V2, d.as_slice()))
-                    .collect();
-                let _ = self.library.store_content_hashes_if_missing(&entries);
-            }
+            self.sync_roots_and_reload();
         }
-
-        if req.eject_after && !report.cancelled {
-            match eject_volume(&source_canon) {
-                Ok(()) => report.ejected = true,
-                Err(e) => report.eject_error = Some(e.to_string()),
-            }
-        }
-
         Ok(report)
     }
 
@@ -946,18 +644,7 @@ impl Session {
 
     /// Scans `search_folder` read-only and evaluates relink matches for `root_key`.
     pub fn assess_relink_folder(&self, root_key: i64, search_folder: &Path) -> Result<RelinkAssessment, CommandError> {
-        let canon = search_folder.canonicalize().unwrap_or_else(|_| search_folder.to_path_buf());
-        let volume = mirume_fsio::probe(&canon).map_err(|e| CommandError::Failed(e.to_string()))?;
-        let mut candidates: Vec<ObservedFile> = Vec::new();
-        let options = ListOptions { threads: 4, excluded: Vec::new(), batch: 512, selection: None };
-        mirume_ingest::list_root(Arc::clone(&self.fs), &canon, &options, |batch| {
-            candidates.extend(batch);
-        })
-        .map_err(|e| CommandError::Failed(format!("list {}: {e}", canon.display())))?;
-
-        self.library
-            .assess_relink(root_key, &canon.to_string_lossy(), &volume.id, &candidates)
-            .map_err(db_error)
+        self.handles().assess_relink_folder(root_key, search_folder)
     }
 
     pub fn apply_relink_folder(
@@ -985,55 +672,16 @@ impl Session {
 
     /// Relinks every root that has missing files against `search_folder` (picking matching roots).
     pub fn relink_all_missing_from_folder(&mut self, search_folder: &Path) -> Result<Vec<RelinkReport>, CommandError> {
-        let missing_roots = self.library.roots_with_missing_files().map_err(db_error)?;
-        let mut reports = Vec::new();
-        for (root_key, _) in missing_roots {
-            let assessment = self.assess_relink_folder(root_key, search_folder)?;
-            let strong = assessment
-                .matches
-                .iter()
-                .filter(|m| m.evidence >= RelinkEvidence::FilenameAndSize)
-                .count();
-            if strong > 0 {
-                let rep = self
-                    .library
-                    .apply_relink(&assessment, RelinkEvidence::FilenameAndSize)
-                    .map_err(db_error)?;
-                reports.push(rep);
-            }
-        }
+        let reports = self.handles().relink_all_missing_from_folder(search_folder)?;
         if !reports.is_empty() {
-            let canon = search_folder.canonicalize().unwrap_or_else(|_| search_folder.to_path_buf());
-            let _ = self.gate.protect(&canon);
-            self.roots = self
-                .library
-                .roots()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| PathBuf::from(r.path))
-                .collect();
-            self.reload_items();
+            self.sync_roots_and_reload();
         }
         Ok(reports)
     }
 
     /// Hashes size-colliding unhashed files via `content_hash_v2` and returns duplicate groups.
     pub fn scan_duplicates(&mut self) -> Result<Vec<DuplicateGroup>, CommandError> {
-        let candidates = self.library.unhashed_duplicate_candidates().map_err(db_error)?;
-        let mut computed: Vec<(i64, [u8; 32])> = Vec::new();
-        for cand in &candidates {
-            if let Ok((digest, _)) = mirume_fsio::content_hash_v2(&*self.fs, &cand.path) {
-                computed.push((cand.file_key, digest));
-            }
-        }
-        if !computed.is_empty() {
-            let entries: Vec<(i64, i32, &[u8])> = computed
-                .iter()
-                .map(|(fk, d)| (*fk, mirume_core::team::ContentKey::ALGO_SAMPLED_HEAD_TAIL_V2, d.as_slice()))
-                .collect();
-            self.library.store_content_hashes_if_missing(&entries).map_err(db_error)?;
-        }
-        self.library.duplicate_groups().map_err(db_error)
+        self.handles().scan_duplicates()
     }
 
     /// Moves `file_keys` to the OS Trash strictly via [`TrashGate`] (`NSFileManager::trashItemAtURL`
@@ -1127,7 +775,7 @@ impl Session {
     }
 
     pub fn inspect_capture_one(&self, catalog_path: &Path) -> Result<CaptureOneInspection, CommandError> {
-        CaptureOneCatalogImporter::inspect(catalog_path, &self.library).map_err(db_error)
+        self.handles().inspect_capture_one(catalog_path)
     }
 
     pub fn import_capture_one(
@@ -1136,21 +784,7 @@ impl Session {
         mappings: Option<&HashMap<String, String>>,
         options: &CaptureOneImportOptions,
     ) -> Result<CaptureOneImportReport, CommandError> {
-        let auto_map;
-        let map_ref = match mappings {
-            Some(m) => m,
-            None => {
-                let insp = self.inspect_capture_one(catalog_path)?;
-                auto_map = insp
-                    .roots
-                    .into_iter()
-                    .filter_map(|r| r.suggested_local_path.map(|loc| (r.prefix, loc)))
-                    .collect::<HashMap<_, _>>();
-                &auto_map
-            }
-        };
-        let report =
-            CaptureOneCatalogImporter::perform_import(catalog_path, map_ref, options, &self.library).map_err(db_error)?;
+        let report = self.handles().import_capture_one(catalog_path, mappings, options)?;
         self.reload_items();
         Ok(report)
     }
@@ -1252,6 +886,469 @@ impl Session {
         media_path: &Path,
         recipe: &EditRecipe,
     ) -> Result<PathBuf, CommandError> {
+        self.handles().write_develop_xmp_sidecar_with_gate(gate, media_path, recipe)
+    }
+
+    /// Applies a surgical `quick-xml` [`XmpPatch`] to the adjacent `.xmp` sidecar via [`WriteGate`].
+    pub fn write_xmp_sidecar_patch(&self, media_path: &Path, patch: &XmpPatch) -> Result<PathBuf, CommandError> {
+        self.handles().write_xmp_sidecar_patch(media_path, patch)
+    }
+
+    /// Syncs a library item's rating, rejection, color label, and tags into its `.xmp` sidecar via `WriteGate`.
+    pub fn sync_item_xmp(
+        &self,
+        file_key: i64,
+        media_path: &Path,
+        write_ratings: bool,
+    ) -> Result<Option<PathBuf>, CommandError> {
+        self.handles().sync_item_xmp(file_key, media_path, write_ratings)
+    }
+
+    // ---- MetadataReader (48-entry LRU) & 3-Tier LogDetector ----
+
+    pub fn metadata_reader(&self) -> &MetadataReader {
+        &self.metadata_reader
+    }
+
+    pub fn read_full_metadata(&self, item: &Item) -> FullMetadata {
+        self.metadata_reader.read(&*self.fs, item.key, item.size, &item.path, item.kind)
+    }
+
+    pub fn detect_log_profile(
+        &self,
+        clip_path: &Path,
+        poster_flatness: Option<LumaFlatness>,
+    ) -> LogDetectionOutcome {
+        detect_log_profile_with(&*self.fs, clip_path, poster_flatness)
+    }
+}
+
+impl SessionHandles {
+    pub fn mounted_camera_cards(&self) -> Vec<CameraCard> {
+        CameraCard::mounted()
+    }
+
+    pub fn discover_import_groups(&self, source: &Path) -> Result<Vec<ImportGroup>, CommandError> {
+        let source_canon = source.canonicalize().unwrap_or_else(|_| source.to_path_buf());
+        let mut raw_observed: Vec<ObservedFile> = Vec::new();
+        let mut dirs_seen: HashSet<String> = HashSet::new();
+        let mut rels_seen: HashSet<String> = HashSet::new();
+        let options = ListOptions { threads: 4, excluded: Vec::new(), batch: 512, selection: None };
+        mirume_ingest::list_root(Arc::clone(&self.fs), source, &options, |batch| {
+            for f in batch {
+                let dir_rel = f.rel.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_owned());
+                dirs_seen.insert(dir_rel);
+                rels_seen.insert(f.rel.clone());
+                raw_observed.push(f);
+            }
+        })
+        .map_err(|e| CommandError::Failed(format!("scan source {}: {e}", source.display())))?;
+
+        let candidate_sizes: Vec<u64> = raw_observed
+            .iter()
+            .filter(|f| matches!(f.kind, MediaKind::Image | MediaKind::Raw | MediaKind::Video))
+            .map(|f| f.size)
+            .collect();
+        if let Ok(unhashed) = self.library.unhashed_non_card_files_matching_sizes(&candidate_sizes)
+            && !unhashed.is_empty()
+        {
+            let mut computed: Vec<(i64, [u8; 32])> = Vec::new();
+            for (fk, lib_path) in unhashed {
+                let lib_canon = lib_path.canonicalize().unwrap_or_else(|_| lib_path.clone());
+                if lib_canon.starts_with(&source_canon) {
+                    continue;
+                }
+                if let Ok((digest, _)) = mirume_fsio::hash::sample_hash_v2(&*self.fs, &lib_path) {
+                    computed.push((fk, digest));
+                }
+            }
+            if !computed.is_empty() {
+                let entries: Vec<(i64, i32, &[u8])> = computed
+                    .iter()
+                    .map(|(fk, d)| (*fk, mirume_core::team::ContentKey::ALGO_SAMPLED_HEAD_TAIL_V2, d.as_slice()))
+                    .collect();
+                let _ = self.library.store_content_hashes_if_missing(&entries);
+            }
+        }
+        let known_hashes = self.library.non_card_v2_content_hashes().unwrap_or_default();
+
+        let mut files = Vec::with_capacity(raw_observed.len());
+        let mut exif_dates_by_group: HashMap<String, f64> = HashMap::new();
+        let mut has_exif_date: Vec<bool> = Vec::new();
+        let mut meta_buf = Vec::new();
+
+        for f in raw_observed {
+            let filename = f.name().to_owned();
+            let is_displayable = matches!(f.kind, MediaKind::Image | MediaKind::Raw | MediaKind::Video);
+            let full_path = source.join(&f.rel);
+            let mut exif_capture = None;
+            let mut is_already_imported = false;
+
+            if is_displayable {
+                if let Ok(mut sf) = self.fs.open(&full_path)
+                    && let Ok((meta, _)) = mirume_ingest::meta::extract(&mut sf, f.kind, &mut meta_buf)
+                {
+                    exif_capture = meta.capture_date;
+                }
+                if let Ok((digest, _)) = mirume_fsio::hash::sample_hash_v2(&*self.fs, &full_path) {
+                    is_already_imported = known_hashes.contains(&digest);
+                }
+            }
+
+            if let Some(cd) = exif_capture {
+                let gkey = group_stem_key(&f.rel, &filename);
+                exif_dates_by_group
+                    .entry(gkey)
+                    .and_modify(|prev| {
+                        if cd < *prev {
+                            *prev = cd;
+                        }
+                    })
+                    .or_insert(cd);
+            }
+
+            has_exif_date.push(exif_capture.is_some());
+            files.push(ImportFile {
+                relative_path: f.rel,
+                filename,
+                size: f.size,
+                capture_or_modified_date: exif_capture.or(f.modified),
+                is_displayable,
+                is_already_imported,
+            });
+        }
+
+        for (idx, file) in files.iter_mut().enumerate() {
+            if !has_exif_date[idx] {
+                let gkey = group_stem_key(&file.relative_path, &file.filename);
+                if let Some(&cd) = exif_dates_by_group.get(&gkey) {
+                    file.capture_or_modified_date = Some(cd);
+                }
+            }
+        }
+
+        for dir_rel in dirs_seen {
+            let dir_path = if dir_rel.is_empty() { source.to_path_buf() } else { source.join(&dir_rel) };
+            let Ok(entries) = self.fs.list_dir(&dir_path) else { continue };
+            for entry in entries {
+                if entry.kind != mirume_fsio::EntryKind::File {
+                    continue;
+                }
+                let Some(name) = entry.name.to_str() else { continue };
+                let is_xmp = Path::new(name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("xmp"));
+                if !is_xmp {
+                    continue;
+                }
+                let rel = if dir_rel.is_empty() { name.to_owned() } else { format!("{dir_rel}/{name}") };
+                if rels_seen.insert(rel.clone()) {
+                    let _ = system_time_to_secs;
+                    files.push(ImportFile {
+                        relative_path: rel,
+                        filename: name.to_owned(),
+                        size: entry.size,
+                        capture_or_modified_date: None,
+                        is_displayable: false,
+                        is_already_imported: false,
+                    });
+                }
+            }
+        }
+        Ok(ImportGroup::group_by_stem(files))
+    }
+
+    pub fn summarize_import_source(
+        &self,
+        source: &Path,
+        copy_companions: bool,
+    ) -> Result<ImportDiscoverySummary, CommandError> {
+        let groups = self.discover_import_groups(source)?;
+        let mut total_files = 0usize;
+        let mut outstanding_files = 0usize;
+        for g in &groups {
+            total_files += g
+                .members
+                .iter()
+                .filter(|m| copy_companions || m.is_displayable)
+                .count();
+            outstanding_files += g
+                .outstanding()
+                .into_iter()
+                .filter(|m| copy_companions || m.is_displayable)
+                .count();
+        }
+        Ok(ImportDiscoverySummary {
+            groups: groups.len(),
+            total_files,
+            outstanding_files,
+            already_imported_files: total_files.saturating_sub(outstanding_files),
+        })
+    }
+
+    pub fn run_verified_import_cancellable(
+        &self,
+        req: &CardImportRequest,
+        skip_duplicates: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        mut on_progress: impl FnMut(usize, usize),
+    ) -> Result<CardImportReport, CommandError> {
+        if crate::is_under_immich_marker(&req.destination) {
+            return Err(CommandError::Failed(format!(
+                "import destination refused: {} is inside an Immich media root",
+                req.destination.display()
+            )));
+        }
+        let source_canon = req.source.canonicalize().unwrap_or_else(|_| req.source.clone());
+        let groups = self.discover_import_groups(&source_canon)?;
+        let preset = req.preset();
+
+        let dest_gate = WriteGate::new();
+        let _ = dest_gate.protect(&source_canon);
+        let _ = dest_gate.forbid_card_root(&source_canon);
+        if let Some(lib_dir) = self.library.path().and_then(|p| p.parent()) {
+            let _ = dest_gate.protect(lib_dir);
+        }
+        for card in self.mounted_camera_cards() {
+            let _ = dest_gate.forbid_card_root(&card.volume.mount_point);
+        }
+        if let Ok(prefixes) = self.library.all_immich_local_prefixes() {
+            for lp in prefixes {
+                let _ = dest_gate.forbid_immich_root(Path::new(&lp));
+            }
+        }
+        if let Ok(exp_paths) = self.library.export_folder_paths() {
+            for exp in exp_paths {
+                let _ = dest_gate.protect(Path::new(&exp));
+            }
+        }
+        let dest_canon = req.destination.canonicalize().unwrap_or_else(|_| req.destination.clone());
+        if let Ok(db_roots) = self.library.roots() {
+            for r in db_roots {
+                let root = PathBuf::from(&r.path);
+                if !dest_canon.starts_with(&root) {
+                    let _ = dest_gate.protect(&root);
+                }
+            }
+        }
+        dest_gate
+            .allow(&req.destination)
+            .map_err(|e| CommandError::Failed(format!("import destination refused: {e}")))?;
+        dest_gate
+            .check(&req.destination.join(".mirume-import-probe"))
+            .map_err(|e| CommandError::Failed(format!("import destination refused: {e}")))?;
+        if !req.destination.exists() {
+            dest_gate
+                .create_allowed_root(&req.destination)
+                .map_err(|e| CommandError::Failed(format!("create destination failed: {e}")))?;
+        }
+
+        let total_files: usize = groups
+            .iter()
+            .map(|g| {
+                let pool: Vec<&ImportFile> = if skip_duplicates {
+                    g.outstanding()
+                } else {
+                    g.members.iter().collect()
+                };
+                pool.into_iter()
+                    .filter(|m| req.copy_companions || m.is_displayable)
+                    .count()
+            })
+            .sum();
+
+        let mut report = CardImportReport { groups_discovered: groups.len(), ..CardImportReport::default() };
+        let mut done = 0usize;
+        on_progress(0, total_files);
+
+        'groups: for group in &groups {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                report.cancelled = true;
+                break;
+            }
+            let all_wanted_count = group
+                .members
+                .iter()
+                .filter(|m| req.copy_companions || m.is_displayable)
+                .count();
+            let members: Vec<&ImportFile> = if skip_duplicates {
+                group
+                    .outstanding()
+                    .into_iter()
+                    .filter(|m| req.copy_companions || m.is_displayable)
+                    .collect()
+            } else {
+                group
+                    .members
+                    .iter()
+                    .filter(|m| req.copy_companions || m.is_displayable)
+                    .collect()
+            };
+            report.files_skipped += all_wanted_count.saturating_sub(members.len());
+            if members.is_empty() {
+                continue;
+            }
+            let date = group.earliest_date();
+            let sub = preset.subfolder(date);
+            let folder = if sub.is_empty() { req.destination.clone() } else { req.destination.join(&sub) };
+            let desired_base = preset.base_name(&group.stem, date);
+            let base = group.free_base_name(&desired_base, &folder);
+
+            for member in members {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    report.cancelled = true;
+                    break 'groups;
+                }
+                let src_path = source_canon.join(&member.relative_path);
+                let suffix = member.filename.get(group.stem.len()..).unwrap_or("");
+                let target_path = folder.join(format!("{base}{suffix}"));
+                match ImportCopier::copy_verified(&*self.fs, &dest_gate, &src_path, &target_path, |_| {}) {
+                    Ok(verified) => {
+                        report.files_copied += 1;
+                        report.bytes_copied = report.bytes_copied.saturating_add(verified.bytes);
+                        report.destinations.push(verified.destination);
+                    }
+                    Err(mirume_fsio::copier::CopyError::NameTaken(_)) => {
+                        report.files_skipped += 1;
+                    }
+                    Err(e) => {
+                        return Err(CommandError::Failed(format!("import {}: {e}", member.filename)));
+                    }
+                }
+                done += 1;
+                on_progress(done, total_files);
+            }
+        }
+
+        if req.auto_add_and_scan && report.files_copied > 0 {
+            let _ = self.add_folder_to_library(&req.destination);
+            let _ = self.scan_roots(None);
+            let mut new_hashes: Vec<(i64, [u8; 32])> = Vec::new();
+            for dest_path in &report.destinations {
+                if let Ok(Some(fk)) = self.library.file_key_for_path(dest_path)
+                    && let Ok((digest, _)) = mirume_fsio::hash::sample_hash_v2(&*self.fs, dest_path)
+                {
+                    new_hashes.push((fk, digest));
+                }
+            }
+            if !new_hashes.is_empty() {
+                let entries: Vec<(i64, i32, &[u8])> = new_hashes
+                    .iter()
+                    .map(|(fk, d)| (*fk, mirume_core::team::ContentKey::ALGO_SAMPLED_HEAD_TAIL_V2, d.as_slice()))
+                    .collect();
+                let _ = self.library.store_content_hashes_if_missing(&entries);
+            }
+        }
+
+        if req.eject_after && !report.cancelled {
+            match eject_volume(&source_canon) {
+                Ok(()) => report.ejected = true,
+                Err(e) => report.eject_error = Some(e.to_string()),
+            }
+        }
+
+        Ok(report)
+    }
+
+    pub fn assess_relink_folder(&self, root_key: i64, search_folder: &Path) -> Result<RelinkAssessment, CommandError> {
+        let canon = search_folder.canonicalize().unwrap_or_else(|_| search_folder.to_path_buf());
+        let volume = mirume_fsio::probe(&canon).map_err(|e| CommandError::Failed(e.to_string()))?;
+        let mut candidates: Vec<ObservedFile> = Vec::new();
+        let options = ListOptions { threads: 4, excluded: Vec::new(), batch: 512, selection: None };
+        mirume_ingest::list_root(Arc::clone(&self.fs), &canon, &options, |batch| {
+            candidates.extend(batch);
+        })
+        .map_err(|e| CommandError::Failed(format!("list {}: {e}", canon.display())))?;
+
+        self.library
+            .assess_relink(root_key, &canon.to_string_lossy(), &volume.id, &candidates)
+            .map_err(db_error)
+    }
+
+    pub fn relink_all_missing_from_folder(&self, search_folder: &Path) -> Result<Vec<RelinkReport>, CommandError> {
+        let missing_roots = self.library.roots_with_missing_files().map_err(db_error)?;
+        let mut reports = Vec::new();
+        for (root_key, _) in missing_roots {
+            let assessment = self.assess_relink_folder(root_key, search_folder)?;
+            let strong = assessment
+                .matches
+                .iter()
+                .filter(|m| m.evidence >= RelinkEvidence::FilenameAndSize)
+                .count();
+            if strong > 0 {
+                let rep = self
+                    .library
+                    .apply_relink(&assessment, RelinkEvidence::FilenameAndSize)
+                    .map_err(db_error)?;
+                reports.push(rep);
+            }
+        }
+        if !reports.is_empty() {
+            let canon = search_folder.canonicalize().unwrap_or_else(|_| search_folder.to_path_buf());
+            let _ = self.gate.protect(&canon);
+            self.bump_revision();
+        }
+        Ok(reports)
+    }
+
+    pub fn scan_duplicates(&self) -> Result<Vec<DuplicateGroup>, CommandError> {
+        let candidates = self.library.unhashed_duplicate_candidates().map_err(db_error)?;
+        let mut computed: Vec<(i64, [u8; 32])> = Vec::new();
+        for cand in &candidates {
+            if let Ok((digest, _)) = mirume_fsio::content_hash_v2(&*self.fs, &cand.path) {
+                computed.push((cand.file_key, digest));
+            }
+        }
+        if !computed.is_empty() {
+            let entries: Vec<(i64, i32, &[u8])> = computed
+                .iter()
+                .map(|(fk, d)| (*fk, mirume_core::team::ContentKey::ALGO_SAMPLED_HEAD_TAIL_V2, d.as_slice()))
+                .collect();
+            self.library.store_content_hashes_if_missing(&entries).map_err(db_error)?;
+        }
+        self.library.duplicate_groups().map_err(db_error)
+    }
+
+    pub fn inspect_capture_one(&self, catalog_path: &Path) -> Result<CaptureOneInspection, CommandError> {
+        CaptureOneCatalogImporter::inspect(catalog_path, &self.library).map_err(db_error)
+    }
+
+    pub fn import_capture_one(
+        &self,
+        catalog_path: &Path,
+        mappings: Option<&HashMap<String, String>>,
+        options: &CaptureOneImportOptions,
+    ) -> Result<CaptureOneImportReport, CommandError> {
+        let auto_map;
+        let map_ref = match mappings {
+            Some(m) => m,
+            None => {
+                let insp = self.inspect_capture_one(catalog_path)?;
+                auto_map = insp
+                    .roots
+                    .into_iter()
+                    .filter_map(|r| r.suggested_local_path.map(|loc| (r.prefix, loc)))
+                    .collect::<HashMap<_, _>>();
+                &auto_map
+            }
+        };
+        let report =
+            CaptureOneCatalogImporter::perform_import(catalog_path, map_ref, options, &self.library).map_err(db_error)?;
+        self.bump_revision();
+        Ok(report)
+    }
+
+    pub fn write_develop_xmp_sidecar(&self, media_path: &Path, recipe: &EditRecipe) -> Result<PathBuf, CommandError> {
+        self.write_develop_xmp_sidecar_with_gate(&self.gate, media_path, recipe)
+    }
+
+    pub fn write_develop_xmp_sidecar_with_gate(
+        &self,
+        gate: &WriteGate,
+        media_path: &Path,
+        recipe: &EditRecipe,
+    ) -> Result<PathBuf, CommandError> {
         if crate::is_under_immich_marker(media_path) || self.is_in_db_immich_mapping(media_path) {
             return Err(CommandError::Failed(format!(
                 "refused: {} is inside an Immich media root",
@@ -1275,8 +1372,6 @@ impl Session {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(CommandError::Failed(format!("open {}: {e}", sidecar.display()))),
         };
-        // Non-destructive invariant 3: never overwrite foreign `crs:` edits (e.g. Lightroom)
-        // whose canonical hash does not match our own `mirume:crsHash`.
         if let Some(ref xml_str) = existing
             && compute_foreign_crs_digest(xml_str.as_bytes()).is_some()
         {
@@ -1319,7 +1414,6 @@ impl Session {
         })
     }
 
-    /// Applies a surgical `quick-xml` [`XmpPatch`] to the adjacent `.xmp` sidecar via [`WriteGate`].
     pub fn write_xmp_sidecar_patch(&self, media_path: &Path, patch: &XmpPatch) -> Result<PathBuf, CommandError> {
         let sidecar = sidecar_path_for(media_path);
         let existing = match self.fs.open(&sidecar) {
@@ -1342,7 +1436,6 @@ impl Session {
         Ok(sidecar)
     }
 
-    /// Syncs a library item's rating, rejection, color label, and tags into its `.xmp` sidecar via `WriteGate`.
     pub fn sync_item_xmp(
         &self,
         file_key: i64,
@@ -1373,24 +1466,6 @@ impl Session {
             crs_hash: CrsHashPatch::Keep,
         };
         self.write_xmp_sidecar_patch(media_path, &patch).map(Some)
-    }
-
-    // ---- MetadataReader (48-entry LRU) & 3-Tier LogDetector ----
-
-    pub fn metadata_reader(&self) -> &MetadataReader {
-        &self.metadata_reader
-    }
-
-    pub fn read_full_metadata(&self, item: &Item) -> FullMetadata {
-        self.metadata_reader.read(&*self.fs, item.key, item.size, &item.path, item.kind)
-    }
-
-    pub fn detect_log_profile(
-        &self,
-        clip_path: &Path,
-        poster_flatness: Option<LumaFlatness>,
-    ) -> LogDetectionOutcome {
-        detect_log_profile_with(&*self.fs, clip_path, poster_flatness)
     }
 }
 

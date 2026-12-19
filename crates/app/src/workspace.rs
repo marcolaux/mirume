@@ -43,7 +43,7 @@ pub struct TriagePatch {
 #[derive(Default)]
 pub struct LibrarySnapshot {
     pub roots: Vec<PathBuf>,
-    pub items: Vec<SessionItem>,
+    pub items: Arc<[SessionItem]>,
     /// O(1) `item.key -> index` lookup into `items` (eliminates O(N) linear scans on huge libraries).
     pub key_to_index: HashMap<i64, usize>,
     pub missing_items: Vec<SessionItem>,
@@ -57,7 +57,14 @@ pub struct LibrarySnapshot {
     /// Pre-shared `Arc` copy of `raw_jpg_paired_keys` for O(1) pointer-checked handoff to `GridModel`.
     pub raw_jpg_paired_arc: Arc<HashSet<i64>>,
     pub raw_to_jpeg_companion: HashMap<i64, PathBuf>,
-    /// Full-library Virtual Copy rail roles (`[master, copy_1, …]` runs). The grid renders
+    /// Companion JPEG master key -> paired RAW master key for expanded RAW+JPEG pairs
+    /// (`ad9b104`: pairs expand whenever either the RAW or JPEG half is edited, staying
+    /// anchored contiguously in display order and linked by `CopyRailRole` rails).
+    pub expanded_pair_anchor: HashMap<i64, i64>,
+    /// Persisted `recipe_hash` per edited `item.key` (masters and virtual copies) so the
+    /// edited-thumbnail seeder can invalidate stale renders after Team Sync or DB refresh.
+    pub edit_recipe_hashes: HashMap<i64, String>,
+    /// Full-library Virtual Copy & expanded RAW+JPEG rail roles. The grid renders
     /// per-tab roles from `compute_visible_copy_rail_roles`; this snapshot-wide map backs tests.
     #[cfg_attr(not(test), allow(dead_code))]
     pub copy_group_positions: HashMap<i64, CopyRailRole>,
@@ -119,15 +126,43 @@ impl LibrarySnapshot {
             .collect()
     }
 
+    /// Returns the contiguous display/rail group anchor key for `item_key`.
+    /// Virtual copies anchor to their master; an expanded RAW+JPEG companion
+    /// (and its virtual copies) anchors to the paired RAW master so the pair
+    /// stays contiguous in display order and linked by `CopyRailRole` rails.
+    pub fn display_group_anchor_key(&self, item_key: i64) -> i64 {
+        let mk = self.master_file_key(item_key);
+        self.expanded_pair_anchor.get(&mk).copied().unwrap_or(mk)
+    }
+
+    /// Returns `(group_half, copy_number)` ordering within a contiguous rail group:
+    /// RAW master = `(0, 0)`, RAW virtual copies = `(0, copy_num)`,
+    /// expanded JPEG master = `(1, 0)`, expanded JPEG virtual copies = `(1, copy_num)`.
+    pub fn display_group_member_rank(&self, item_key: i64) -> (u8, i64) {
+        let (mk, _, copy_num) = self.resolve_item_target(item_key);
+        let half = u8::from(self.expanded_pair_anchor.contains_key(&mk));
+        (half, copy_num)
+    }
+
     /// O(1) lookup of an item in `self.items` by `item.key`.
     pub fn item_by_key(&self, item_key: i64) -> Option<&SessionItem> {
         self.key_to_index.get(&item_key).and_then(|&idx| self.items.get(idx))
     }
 
+    /// Mutable access to the backing `items` slice (zero-copy when unshared,
+    /// copy-on-write if another `Arc<[SessionItem]>` clone is live).
+    pub fn items_mut_slice(&mut self) -> &mut [SessionItem] {
+        if Arc::get_mut(&mut self.items).is_none() {
+            let owned: Vec<SessionItem> = self.items.to_vec();
+            self.items = Arc::from(owned);
+        }
+        Arc::get_mut(&mut self.items).expect("uniquely owned items Arc")
+    }
+
     /// O(1) mutable lookup of an item in `self.items` by `item.key`.
     pub fn item_by_key_mut(&mut self, item_key: i64) -> Option<&mut SessionItem> {
         let idx = *self.key_to_index.get(&item_key)?;
-        self.items.get_mut(idx)
+        self.items_mut_slice().get_mut(idx)
     }
 
     /// Rebuilds `self.key_to_index` after `self.items` is filtered or reordered.
@@ -154,20 +189,28 @@ impl LibrarySnapshot {
         }
         self.offline_roots.remove(&root_key);
         let mut removed_keys: HashSet<i64> = HashSet::new();
-        self.items.retain(|it| {
-            if it.root_key == root_key {
-                removed_keys.insert(it.key);
-                false
-            } else {
-                true
-            }
-        });
+        let kept: Vec<SessionItem> = self
+            .items
+            .iter()
+            .filter_map(|it| {
+                if it.root_key == root_key {
+                    removed_keys.insert(it.key);
+                    None
+                } else {
+                    Some(it.clone())
+                }
+            })
+            .collect();
+        self.items = Arc::from(kept);
         self.missing_items.retain(|it| it.root_key != root_key);
         self.virtual_copy_map.retain(|k, _| !removed_keys.contains(k));
         if !removed_keys.is_empty() {
             self.raw_jpg_paired_keys.retain(|k| !removed_keys.contains(k));
             self.raw_jpg_paired_arc = Arc::new(self.raw_jpg_paired_keys.clone());
             self.raw_to_jpeg_companion.retain(|k, _| !removed_keys.contains(k));
+            self.expanded_pair_anchor
+                .retain(|k, v| !removed_keys.contains(k) && !removed_keys.contains(v));
+            self.edit_recipe_hashes.retain(|k, _| !removed_keys.contains(k));
             for members in self.album_memberships.values_mut() {
                 members.retain(|k| !removed_keys.contains(k));
             }
@@ -264,7 +307,7 @@ impl LibrarySnapshot {
         let mut root_counts: HashMap<i64, usize> = HashMap::new();
         let mut camera_counts: HashMap<String, usize> = HashMap::new();
         let mut unknown_camera_count = 0usize;
-        for it in &self.items {
+        for it in self.items.iter() {
             if it.is_binned {
                 binned_count += 1;
                 continue;
@@ -600,15 +643,20 @@ pub fn read_snapshot_with_exclusions(
 
     // Collapse RAW+JPEG stem pairs in the same folder:
     // keep the RAW row (tagged with `RAW+JPG` badge + companion path for `J` toggle)
-    // and omit the companion JPEG master row (and any copies of the collapsed JPEG if unedited)
-    // when both sit in the same bin state.
-    let (paired_raw_masters, raw_master_to_jpg_path, collapsed_jpeg_master_keys) =
-        compute_raw_jpg_collapse(&rich_rows, &root_paths);
+    // and omit the companion JPEG master row when BOTH halves are unedited (and the JPEG has no VCs).
+    // When EITHER the RAW or the JPEG half is edited (or the JPEG has VCs), expand the pair
+    // contiguously in display order and connect them with `CopyRailRole` rails (`ad9b104`).
+    let collapse = compute_raw_jpg_collapse(&rich_rows, &root_paths);
+    let paired_raw_masters = collapse.paired_raws;
+    let raw_master_to_jpg_path = collapse.raw_to_jpg;
+    let collapsed_jpeg_master_keys = collapse.collapsed_jpegs;
+    let expanded_pair_anchor = collapse.expanded_jpeg_to_raw;
 
     let mut virtual_copy_map: HashMap<i64, (i64, String, i64)> = HashMap::new();
     let mut items: Vec<SessionItem> = Vec::with_capacity(rich_rows.len());
-    let mut family_runs_unbinned: HashMap<i64, Vec<i64>> = HashMap::new();
-    let mut family_runs_binned: HashMap<i64, Vec<i64>> = HashMap::new();
+    type FamilyRunEntry = ((u8, i64), i64);
+    let mut family_runs_unbinned: HashMap<i64, Vec<FamilyRunEntry>> = HashMap::new();
+    let mut family_runs_binned: HashMap<i64, Vec<FamilyRunEntry>> = HashMap::new();
 
     for r in rich_rows {
         if r.copy_id.is_none() && collapsed_jpeg_master_keys.contains(&r.key) {
@@ -618,6 +666,7 @@ pub fn read_snapshot_with_exclusions(
             continue;
         };
         let eff_date = r.capture_date.or(r.modified);
+        let copy_num = r.copy_number;
         let item_key = if let Some(cid) = r.copy_id {
             let mut sk = synthetic_virtual_copy_key(r.key, &cid, r.copy_number);
             while virtual_copy_map
@@ -632,10 +681,12 @@ pub fn read_snapshot_with_exclusions(
             r.key
         };
 
+        let anchor_key = expanded_pair_anchor.get(&r.key).copied().unwrap_or(r.key);
+        let member_rank = (u8::from(expanded_pair_anchor.contains_key(&r.key)), copy_num);
         if r.is_binned {
-            family_runs_binned.entry(r.key).or_default().push(item_key);
+            family_runs_binned.entry(anchor_key).or_default().push((member_rank, item_key));
         } else {
-            family_runs_unbinned.entry(r.key).or_default().push(item_key);
+            family_runs_unbinned.entry(anchor_key).or_default().push((member_rank, item_key));
         }
 
         items.push(SessionItem {
@@ -671,8 +722,45 @@ pub fn read_snapshot_with_exclusions(
     }
 
     let mut copy_group_positions: HashMap<i64, CopyRailRole> = HashMap::new();
-    for group in family_runs_unbinned.values().chain(family_runs_binned.values()) {
-        assign_copy_rail_roles_for_run(group, &mut copy_group_positions);
+    for group in family_runs_unbinned.values_mut().chain(family_runs_binned.values_mut()) {
+        if group.len() >= 2 {
+            group.sort_unstable_by_key(|&(rank, k)| (rank, k));
+            let keys: Vec<i64> = group.iter().map(|&(_, k)| k).collect();
+            assign_copy_rail_roles_for_run(&keys, &mut copy_group_positions);
+        }
+    }
+
+    // Load recipe hashes for edited masters & virtual copies so edited thumbnails
+    // invalidate cleanly whenever a photo's recipe changes (e.g. via Team Sync).
+    let mut edit_recipe_hashes: HashMap<i64, String> = HashMap::new();
+    if let Ok((master_hashes, vc_hashes)) = library.read(|c| {
+        let mut st_m = c.prepare_cached("SELECT file_key, recipe_hash FROM file_edit")?;
+        let masters: Vec<(i64, String)> = st_m
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut st_v = c.prepare_cached(
+            "SELECT id, edit_recipe_hash FROM virtual_copy WHERE edit_recipe_hash IS NOT NULL",
+        )?;
+        let vcs: Vec<(String, String)> = st_v
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok((masters, vcs))
+    }) {
+        edit_recipe_hashes.reserve(master_hashes.len() + vc_hashes.len());
+        for (fk, hash) in master_hashes {
+            edit_recipe_hashes.insert(fk, hash);
+        }
+        if !vc_hashes.is_empty() {
+            let mut copy_id_to_vc_key: HashMap<&str, i64> = HashMap::with_capacity(virtual_copy_map.len());
+            for (&vc_key, (_, cid, _)) in &virtual_copy_map {
+                copy_id_to_vc_key.insert(cid.as_str(), vc_key);
+            }
+            for (cid, hash) in vc_hashes {
+                if let Some(&vc_key) = copy_id_to_vc_key.get(cid.as_str()) {
+                    edit_recipe_hashes.insert(vc_key, hash);
+                }
+            }
+        }
     }
 
     let missing_items: Vec<SessionItem> = missing_rows_raw
@@ -836,6 +924,7 @@ pub fn read_snapshot_with_exclusions(
     for (idx, it) in items.iter().enumerate() {
         key_to_index.insert(it.key, idx);
     }
+    let items: Arc<[SessionItem]> = Arc::from(items);
     let raw_jpg_paired_arc = Arc::new(raw_jpg_paired_keys.clone());
 
     LibrarySnapshot {
@@ -851,6 +940,8 @@ pub fn read_snapshot_with_exclusions(
         raw_jpg_paired_keys,
         raw_jpg_paired_arc,
         raw_to_jpeg_companion,
+        expanded_pair_anchor,
+        edit_recipe_hashes,
         copy_group_positions,
         immich_connected,
         immich_all_count,
@@ -891,7 +982,8 @@ pub fn assign_copy_rail_roles_for_run(run_keys: &[i64], out: &mut HashMap<i64, C
 }
 
 /// Computes `CopyRailRole::{Leading, Middle, Trailing}` across consecutive items in a sorted/filtered
-/// grid slice that share the same master `file.key`.
+/// grid slice that share the same display group anchor (virtual copies of the same master,
+/// or an expanded RAW+JPEG pair anchored on the RAW master).
 pub fn compute_visible_copy_rail_roles(
     snap: &LibrarySnapshot,
     items: &[SessionItem],
@@ -899,10 +991,10 @@ pub fn compute_visible_copy_rail_roles(
     let mut out = HashMap::new();
     let mut i = 0usize;
     while i < items.len() {
-        let mk = snap.master_file_key(items[i].key);
+        let anchor = snap.display_group_anchor_key(items[i].key);
         let start = i;
         i += 1;
-        while i < items.len() && snap.master_file_key(items[i].key) == mk {
+        while i < items.len() && snap.display_group_anchor_key(items[i].key) == anchor {
             i += 1;
         }
         if i - start >= 2 {
@@ -946,15 +1038,27 @@ fn norm_dir_key(dir: &str) -> String {
     out
 }
 
+struct RawJpgCollapseResult {
+    paired_raws: HashSet<i64>,
+    raw_to_jpg: HashMap<i64, PathBuf>,
+    collapsed_jpegs: HashSet<i64>,
+    expanded_jpeg_to_raw: HashMap<i64, i64>,
+}
+
 fn compute_raw_jpg_collapse(
     rows: &[RichGridRow],
     root_paths: &HashMap<i64, PathBuf>,
-) -> (HashSet<i64>, HashMap<i64, PathBuf>, HashSet<i64>) {
+) -> RawJpgCollapseResult {
     let mut jpegs_by_stem: HashMap<JpegStemKey, (i64, usize, bool)> = HashMap::new();
     let mut jpeg_vc_masters: HashSet<i64> = HashSet::new();
+    let mut raw_edited_vc_masters: HashSet<i64> = HashSet::new();
     for r in rows {
-        if r.copy_id.is_some() && r.kind == MediaKind::Image {
-            jpeg_vc_masters.insert(r.key);
+        if r.copy_id.is_some() {
+            if r.kind == MediaKind::Image {
+                jpeg_vc_masters.insert(r.key);
+            } else if r.kind == MediaKind::Raw && r.has_edit {
+                raw_edited_vc_masters.insert(r.key);
+            }
         }
     }
     for (row_idx, r) in rows.iter().enumerate() {
@@ -967,10 +1071,10 @@ fn compute_raw_jpg_collapse(
                 && (ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
                 && !stem.is_empty()
             {
-                let keep_separate = r.has_edit || jpeg_vc_masters.contains(&r.key);
+                let jpeg_edited_or_vc = r.has_edit || jpeg_vc_masters.contains(&r.key);
                 jpegs_by_stem.insert(
                     (r.root_key, norm_dir_key(dir), stem.to_lowercase(), r.is_binned),
-                    (r.key, row_idx, keep_separate),
+                    (r.key, row_idx, jpeg_edited_or_vc),
                 );
             }
         }
@@ -979,9 +1083,15 @@ fn compute_raw_jpg_collapse(
     let mut paired_raws = HashSet::new();
     let mut raw_to_jpg = HashMap::new();
     let mut collapsed_jpegs = HashSet::new();
+    let mut expanded_jpeg_to_raw = HashMap::new();
 
     if jpegs_by_stem.is_empty() {
-        return (paired_raws, raw_to_jpg, collapsed_jpegs);
+        return RawJpgCollapseResult {
+            paired_raws,
+            raw_to_jpg,
+            collapsed_jpegs,
+            expanded_jpeg_to_raw,
+        };
     }
 
     for r in rows {
@@ -992,19 +1102,27 @@ fn compute_raw_jpg_collapse(
             let (dir, fname) = split_rel_dir_file(&r.rel);
             let stem = fname.rsplit_once('.').map_or(fname, |(s, _)| s);
             if !stem.is_empty()
-                && let Some(&(jpg_key, jpg_row_idx, keep_separate)) =
+                && let Some(&(jpg_key, jpg_row_idx, jpeg_edited_or_vc)) =
                     jpegs_by_stem.get(&(r.root_key, norm_dir_key(dir), stem.to_lowercase(), r.is_binned))
             {
                 paired_raws.insert(r.key);
                 raw_to_jpg.insert(r.key, root.join(&rows[jpg_row_idx].rel));
-                if !keep_separate {
+                let raw_edited = r.has_edit || raw_edited_vc_masters.contains(&r.key);
+                if raw_edited || jpeg_edited_or_vc {
+                    expanded_jpeg_to_raw.insert(jpg_key, r.key);
+                } else {
                     collapsed_jpegs.insert(jpg_key);
                 }
             }
         }
     }
 
-    (paired_raws, raw_to_jpg, collapsed_jpegs)
+    RawJpgCollapseResult {
+        paired_raws,
+        raw_to_jpg,
+        collapsed_jpegs,
+        expanded_jpeg_to_raw,
+    }
 }
 
 #[allow(dead_code)]
@@ -1758,20 +1876,53 @@ pub fn filter_and_sort_items_multi(
         .filter(|it| pred.matches_filter(snap, it))
         .collect();
 
-    // (master_key, copy_number) once per item instead of twice per comparison.
-    let meta: Vec<(i64, i64)> = refs
+    // (anchor_key, (half, copy_number)) once per item instead of twice per comparison.
+    let has_groups = !snap.virtual_copy_map.is_empty() || !snap.expanded_pair_anchor.is_empty();
+    let meta: Vec<(i64, (u8, i64))> = refs
         .iter()
         .map(|it| {
-            let (mk, _, copy_num) = snap.resolve_item_target(it.key);
-            (mk, copy_num)
+            if has_groups {
+                (snap.display_group_anchor_key(it.key), snap.display_group_member_rank(it.key))
+            } else {
+                (it.key, (0, 0))
+            }
         })
         .collect();
-    let date = |i: usize| refs[i].modified_secs.unwrap_or(f64::NEG_INFINITY);
+    // Map only active group anchors (masters with VCs or expanded RAW+JPEG pairs) -> index in `refs`
+    // so grouped tiles stay strictly contiguous under every sort mode without O(N) overhead on ungrouped libraries.
+    let anchor_idx: HashMap<i64, usize> = if has_groups {
+        let mut needed: HashSet<i64> =
+            HashSet::with_capacity(snap.virtual_copy_map.len() + snap.expanded_pair_anchor.len());
+        for &(mk, _, _) in snap.virtual_copy_map.values() {
+            needed.insert(snap.expanded_pair_anchor.get(&mk).copied().unwrap_or(mk));
+        }
+        for &raw_key in snap.expanded_pair_anchor.values() {
+            needed.insert(raw_key);
+        }
+        let mut map = HashMap::with_capacity(needed.len());
+        for (i, it) in refs.iter().enumerate() {
+            if meta[i].1 == (0, 0) && needed.contains(&it.key) {
+                map.insert(it.key, i);
+            }
+        }
+        map
+    } else {
+        HashMap::new()
+    };
+    let anchor_ref_idx = |i: usize| -> usize {
+        if meta[i].1 == (0, 0) {
+            i
+        } else {
+            anchor_idx.get(&meta[i].0).copied().unwrap_or(i)
+        }
+    };
+    let date = |i: usize| refs[anchor_ref_idx(i)].modified_secs.unwrap_or(f64::NEG_INFINITY);
     let mut order_idx: Vec<u32> = (0..refs.len() as u32).collect();
 
     let order = match filter.sort {
         SortMode::DateOldest => {
-            let keys: Vec<(f64, i64, i64)> = (0..refs.len()).map(|i| (date(i), meta[i].0, meta[i].1)).collect();
+            let keys: Vec<(f64, i64, (u8, i64))> =
+                (0..refs.len()).map(|i| (date(i), meta[i].0, meta[i].1)).collect();
             order_idx.sort_unstable_by(|&a, &b| {
                 let (ka, kb) = (&keys[a as usize], &keys[b as usize]);
                 ka.0.total_cmp(&kb.0).then(ka.1.cmp(&kb.1)).then(ka.2.cmp(&kb.2)).then(a.cmp(&b))
@@ -1779,8 +1930,9 @@ pub fn filter_and_sort_items_multi(
             SortOrder::OldestFirst
         }
         SortMode::DateNewest => {
-            // Keep `[master, copy_1, copy_2]` in `[Leading, Middle, Trailing]` order left-to-right!
-            let keys: Vec<(f64, i64, i64)> = (0..refs.len()).map(|i| (date(i), meta[i].0, meta[i].1)).collect();
+            // Keep `[RAW, copy_1, ..., JPG, ...]` in `[Leading, Middle, Trailing]` order left-to-right!
+            let keys: Vec<(f64, i64, (u8, i64))> =
+                (0..refs.len()).map(|i| (date(i), meta[i].0, meta[i].1)).collect();
             order_idx.sort_unstable_by(|&a, &b| {
                 let (ka, kb) = (&keys[a as usize], &keys[b as usize]);
                 kb.0.total_cmp(&ka.0).then(kb.1.cmp(&ka.1)).then(ka.2.cmp(&kb.2)).then(a.cmp(&b))
@@ -1789,19 +1941,21 @@ pub fn filter_and_sort_items_multi(
         }
         SortMode::Filename => {
             order_idx.sort_by(|&a, &b| {
-                let (a, b) = (a as usize, b as usize);
-                cmp_filename_case_insensitive(&refs[a].path, &refs[b].path)
-                    .then(meta[a].0.cmp(&meta[b].0))
-                    .then(meta[a].1.cmp(&meta[b].1))
+                let (ia, ib) = (a as usize, b as usize);
+                let (aa, ab) = (anchor_ref_idx(ia), anchor_ref_idx(ib));
+                cmp_filename_case_insensitive(&refs[aa].path, &refs[ab].path)
+                    .then(meta[ia].0.cmp(&meta[ib].0))
+                    .then(meta[ia].1.cmp(&meta[ib].1))
             });
             SortOrder::OldestFirst
         }
         SortMode::Size => {
             order_idx.sort_unstable_by(|&a, &b| {
                 let (ia, ib) = (a as usize, b as usize);
-                refs[ib]
+                let (aa, ab) = (anchor_ref_idx(ia), anchor_ref_idx(ib));
+                refs[ab]
                     .size
-                    .cmp(&refs[ia].size)
+                    .cmp(&refs[aa].size)
                     .then(meta[ia].0.cmp(&meta[ib].0))
                     .then(meta[ia].1.cmp(&meta[ib].1))
                     .then(a.cmp(&b))
@@ -1809,17 +1963,12 @@ pub fn filter_and_sort_items_multi(
             SortOrder::OldestFirst
         }
         SortMode::Rating => {
-            // Sort by the master item's rating so virtual copy rails always remain contiguous!
-            let master_ratings: HashMap<i64, u8> = refs
-                .iter()
-                .zip(&meta)
-                .filter(|(_, m)| m.1 == 0)
-                .map(|(it, m)| (m.0, it.rating.unwrap_or(0)))
-                .collect();
+            // Sort by the group anchor's rating so virtual copies & expanded RAW+JPEG pairs stay contiguous!
             let keys: Vec<(u8, f64)> = (0..refs.len())
                 .map(|i| {
-                    let r = master_ratings.get(&meta[i].0).copied().unwrap_or_else(|| refs[i].rating.unwrap_or(0));
-                    (r, date(i))
+                    let ai = anchor_ref_idx(i);
+                    let r = refs[ai].rating.unwrap_or(0);
+                    (r, refs[ai].modified_secs.unwrap_or(f64::NEG_INFINITY))
                 })
                 .collect();
             order_idx.sort_unstable_by(|&a, &b| {
@@ -3928,7 +4077,7 @@ mod tests {
         let mut b = make_item(2, 1, "Day1/b.jpg", Some(5), false);
         b.label = Some("green".into());
         let c = make_item(3, 1, "Day2/c.jpg", Some(5), true);
-        let snap = LibrarySnapshot { items: vec![a, b, c], ..Default::default() };
+        let snap = LibrarySnapshot { items: Arc::from(vec![a, b, c]), ..Default::default() };
 
         let filter = GridFilter {
             rating: RatingFilter::AtLeast(4),
@@ -4012,7 +4161,7 @@ mod tests {
         assert_eq!(map.get(&1), Some(&jpg.path));
 
         let snap = LibrarySnapshot {
-            items: vec![raw, jpg, other],
+            items: Arc::from(vec![raw, jpg, other]),
             ..Default::default()
         };
         let (union, _) = filter_and_sort_items_multi(
@@ -4885,7 +5034,7 @@ mod refilter_bench {
     use std::time::Instant;
 
     fn big_snapshot(n: i64) -> LibrarySnapshot {
-        let items = (0..n)
+        let items: Vec<SessionItem> = (0..n)
             .map(|key| SessionItem {
                 key,
                 root_key: 1,
@@ -4909,7 +5058,7 @@ mod refilter_bench {
                 duration_seconds: None,
             })
             .collect();
-        let mut snap = LibrarySnapshot { items, ..Default::default() };
+        let mut snap = LibrarySnapshot { items: Arc::from(items), ..Default::default() };
         snap.rebuild_key_index();
         snap
     }
@@ -4919,7 +5068,7 @@ mod refilter_bench {
     #[test]
     fn item_predicate_agrees_with_full_refilter() {
         let mut snap = big_snapshot(3_000);
-        for it in snap.items.iter_mut() {
+        for it in snap.items_mut_slice().iter_mut() {
             it.is_binned = it.key % 13 == 0;
             it.is_rejected = it.key % 17 == 0;
             if it.key % 5 == 0 {
@@ -4962,6 +5111,125 @@ mod refilter_bench {
         assert!(!rel_under_prefix("2026/0030/a.jpg", "2026/003"));
         assert!(contains_ascii_ci("2026/IMG_0001.ARW", "img_0001"));
         assert!(!contains_ascii_ci("IMG", "img_"));
+    }
+
+    #[test]
+    fn raw_jpg_pair_expands_contiguously_with_rails_when_either_half_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let thumbs = ThumbnailStore::open_in_memory().unwrap();
+        let vol = mirume_fsio::Volume {
+            id: "vol-pair".into(),
+            mount_point: dir.path().to_path_buf(),
+            is_local: true,
+            fs_type: "apfs".into(),
+        };
+        let root_path = dir.path().join("Photos");
+        let root = lib.add_root(&root_path.to_string_lossy(), &vol).unwrap();
+
+        let t_earlier = 1_700_000_000.0;
+        let t_pair = 1_700_050_000.0;
+        let t_later = 1_700_100_000.0;
+        let inserted = lib
+            .apply_listing(
+                root.key,
+                &vol.id,
+                &[
+                    mirume_core::ObservedFile {
+                        rel: "Day1/A_BEFORE.JPG".into(),
+                        kind: MediaKind::Image,
+                        size: 12_000_000,
+                        modified: Some(t_earlier),
+                    },
+                    mirume_core::ObservedFile {
+                        rel: "Day1/DSC0001.JPG".into(),
+                        kind: MediaKind::Image,
+                        size: 4_000_000,
+                        modified: Some(t_pair + 2.0),
+                    },
+                    mirume_core::ObservedFile {
+                        rel: "Day1/DSC0001.ARW".into(),
+                        kind: MediaKind::Raw,
+                        size: 48_000_000,
+                        modified: Some(t_pair),
+                    },
+                    mirume_core::ObservedFile {
+                        rel: "Day1/Z_AFTER.JPG".into(),
+                        kind: MediaKind::Image,
+                        size: 15_000_000,
+                        modified: Some(t_later),
+                    },
+                ],
+                &[],
+            )
+            .unwrap();
+        let before_key = inserted[0];
+        let jpg_key = inserted[1];
+        let raw_key = inserted[2];
+        let after_key = inserted[3];
+
+        // (a) Unedited pair collapses: companion JPEG is omitted, RAW gets no rail.
+        let snap_unedited = read_snapshot(&lib, &thumbs, None);
+        assert_eq!(snap_unedited.items.len(), 3);
+        assert!(!snap_unedited.items.iter().any(|it| it.key == jpg_key));
+        assert!(snap_unedited.raw_jpg_paired_keys.contains(&raw_key));
+        assert!(snap_unedited.expanded_pair_anchor.is_empty());
+        assert_eq!(snap_unedited.copy_group_positions.get(&raw_key), None);
+
+        // (b) Edited RAW expands pair contiguously with CopyRailRole rails across all sort modes!
+        let edited_recipe = EditRecipe {
+            exposure: Some(mirume_develop::Exposure { exposure: 0.75, ..Default::default() }),
+            ..Default::default()
+        };
+        let recipe_bytes = edited_recipe.canonical_json_bytes().unwrap();
+        let recipe_hash = edited_recipe.content_hash();
+        lib.set_file_edit(raw_key, &recipe_bytes, &recipe_hash).unwrap();
+
+        let snap_raw_edited = read_snapshot(&lib, &thumbs, None);
+        assert_eq!(snap_raw_edited.items.len(), 4);
+        assert!(snap_raw_edited.items.iter().any(|it| it.key == raw_key));
+        assert!(snap_raw_edited.items.iter().any(|it| it.key == jpg_key));
+        assert_eq!(snap_raw_edited.expanded_pair_anchor.get(&jpg_key), Some(&raw_key));
+        assert_eq!(snap_raw_edited.copy_group_positions.get(&raw_key), Some(&CopyRailRole::Leading));
+        assert_eq!(snap_raw_edited.copy_group_positions.get(&jpg_key), Some(&CopyRailRole::Trailing));
+        assert_eq!(snap_raw_edited.edit_recipe_hashes.get(&raw_key).map(String::as_str), Some(recipe_hash.as_str()));
+
+        for sort in [SortMode::DateOldest, SortMode::DateNewest, SortMode::Filename, SortMode::Size, SortMode::Rating] {
+            let filter = GridFilter { sort, ..Default::default() };
+            let (sorted, _) = filter_and_sort_items(&snap_raw_edited, &SidebarScope::AllMedia, &filter);
+            let keys: Vec<i64> = sorted.iter().map(|it| it.key).collect();
+            let raw_pos = keys.iter().position(|&k| k == raw_key).expect("RAW present");
+            let jpg_pos = keys.iter().position(|&k| k == jpg_key).expect("JPG present");
+            assert_eq!(jpg_pos, raw_pos + 1, "RAW and JPG must stay contiguous under {sort:?}: {keys:?}");
+            let roles = compute_visible_copy_rail_roles(&snap_raw_edited, &sorted);
+            assert_eq!(roles.get(&raw_key), Some(&CopyRailRole::Leading), "{sort:?}");
+            assert_eq!(roles.get(&jpg_key), Some(&CopyRailRole::Trailing), "{sort:?}");
+            assert_eq!(roles.get(&before_key), None);
+            assert_eq!(roles.get(&after_key), None);
+        }
+
+        // (c) Clear RAW edit and edit ONLY the JPEG half -> pair also expands contiguously with rails!
+        lib.delete_file_edit(raw_key).unwrap();
+        lib.set_file_edit(jpg_key, &recipe_bytes, &recipe_hash).unwrap();
+
+        let snap_jpg_edited = read_snapshot(&lib, &thumbs, None);
+        assert_eq!(snap_jpg_edited.items.len(), 4);
+        assert_eq!(snap_jpg_edited.expanded_pair_anchor.get(&jpg_key), Some(&raw_key));
+        assert_eq!(snap_jpg_edited.copy_group_positions.get(&raw_key), Some(&CopyRailRole::Leading));
+        assert_eq!(snap_jpg_edited.copy_group_positions.get(&jpg_key), Some(&CopyRailRole::Trailing));
+
+        // Even under Size sort (where RAW=48MB, Z_AFTER=15MB, A_BEFORE=12MB, JPG=4MB),
+        // the expanded JPEG stays anchored immediately after its RAW!
+        let (by_size, _) = filter_and_sort_items(
+            &snap_jpg_edited,
+            &SidebarScope::AllMedia,
+            &GridFilter { sort: SortMode::Size, ..Default::default() },
+        );
+        let size_keys: Vec<i64> = by_size.iter().map(|it| it.key).collect();
+        assert_eq!(size_keys, vec![raw_key, jpg_key, after_key, before_key]);
+        let size_roles = compute_visible_copy_rail_roles(&snap_jpg_edited, &by_size);
+        assert_eq!(size_roles.get(&raw_key), Some(&CopyRailRole::Leading));
+        assert_eq!(size_roles.get(&jpg_key), Some(&CopyRailRole::Trailing));
     }
 
     #[test]

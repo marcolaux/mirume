@@ -31,7 +31,8 @@ pub use workflow::{
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use mirume_core::{CommandError, MediaKind, ObservedFile, Outcome, Registry, catalog};
@@ -46,9 +47,9 @@ use mirume_develop::{
 use mirume_fsio::SourceFs;
 use mirume_fsio::write::WriteGate;
 use mirume_immich::{KeyringSecretStore, SecretStore};
-pub use mirume_ingest::CancelToken;
+pub use mirume_ingest::{CancelToken, Scheduler, VolumeQueue, priority};
+use mirume_ingest::ListOptions;
 use mirume_ingest::pass_b::{self, Job};
-use mirume_ingest::{ListOptions, Scheduler, priority};
 use mirume_media::full_meta::MetadataReader;
 use mirume_media::{DecoderScratch, PreviewPurpose, ThumbJob, ThumbOptions, ThumbStats, ThumbnailStore};
 use mirume_ml::CachedVisionService;
@@ -134,6 +135,562 @@ impl SessionCancelHandle {
     }
 }
 
+/// Cheap, cloneable lock-free service handles cloned from [`Session`] so
+/// long-running background I/O (scans, thumbnail generation, card imports,
+/// duplicate hashing, relinking, XMP sidecars, Immich/ML/style operations)
+/// never hold `Arc<Mutex<Session>>` across disk or NAS loops.
+#[derive(Clone)]
+pub struct SessionHandles {
+    pub fs: Arc<dyn SourceFs>,
+    pub gate: Arc<WriteGate>,
+    pub library: Arc<Library>,
+    pub thumbs: Arc<ThumbnailStore>,
+    pub scheduler: Arc<Scheduler>,
+    pub cancel_handle: SessionCancelHandle,
+    pub revision: Arc<AtomicU64>,
+    pub immich_secrets: Arc<dyn SecretStore>,
+    pub reference_looks: Option<Arc<ReferenceLookStore>>,
+    pub film_luts: Option<Arc<FilmLutRegistry>>,
+    pub(crate) vision: Arc<Mutex<Option<Arc<CachedVisionService>>>>,
+    pub(crate) look_match_model: Arc<Mutex<Option<Arc<LookMatchModel>>>>,
+}
+
+impl SessionHandles {
+    pub fn bump_revision(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Creates a standalone [`TeamSync`] sharing the same `library`, `gate`,
+    /// and `fs` so callers can synchronize team state under a dedicated mutex
+    /// without blocking on scans or `Session` state locks.
+    pub fn make_team_sync(&self) -> TeamSync {
+        TeamSync::new(
+            Arc::clone(&self.library),
+            Arc::clone(&self.gate),
+            std::env::consts::OS,
+            concat!("Mirume ", env!("CARGO_PKG_VERSION")),
+        )
+        .with_fs(Arc::clone(&self.fs))
+    }
+
+    pub(crate) fn containing_root(
+        &self,
+        preserved: &Path,
+        canon: &Path,
+    ) -> Result<Option<(mirume_db::Root, String)>, CommandError> {
+        let mut roots = self.library.roots().map_err(db_error)?;
+        roots.sort_by_key(|r| std::cmp::Reverse(Path::new(&r.path).components().count()));
+        for root in roots {
+            let rp = PathBuf::from(&root.path);
+            let rel = preserved.strip_prefix(&rp).ok().map(Path::to_path_buf).or_else(|| {
+                let r_canon = rp.canonicalize().ok()?;
+                canon.strip_prefix(&r_canon).ok().map(Path::to_path_buf)
+            });
+            if let Some(rel) = rel {
+                let rel = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                return Ok(Some((root, rel)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn checked_root_path(&self, preserved: &Path, canon: &Path) -> Result<String, CommandError> {
+        if let Some(lib) = self.library.path() {
+            let lib_dir = lib.parent().unwrap_or(lib);
+            let lib_canon = lib.canonicalize().unwrap_or_else(|_| lib.to_path_buf());
+            let lib_dir_canon = lib_dir.canonicalize().unwrap_or_else(|_| lib_dir.to_path_buf());
+            if lib_canon.starts_with(canon) || canon.starts_with(&lib_dir_canon) {
+                return Err(CommandError::BadArguments(format!(
+                    "{} holds the library, or lies inside its folder; pick another folder",
+                    preserved.display()
+                )));
+            }
+        }
+        Ok(preserved
+            .to_str()
+            .ok_or_else(|| CommandError::BadArguments(format!("{} is not a Unicode path", preserved.display())))?
+            .to_owned())
+    }
+
+    /// Lock-free equivalent of [`Session::add_folder`] (writes only to `library`
+    /// and protects via `gate`; callers that also maintain `Session::project` or
+    /// `Session::roots` should sync those afterwards).
+    pub fn add_folder_to_library(&self, folder: &Path) -> Result<bool, CommandError> {
+        let canon = folder.canonicalize().map_err(|e| CommandError::Failed(format!("{}: {e}", folder.display())))?;
+        if !canon.is_dir() {
+            return Err(CommandError::BadArguments(format!("{} is not a folder", folder.display())));
+        }
+        let preserved = normalize_lexical_absolute(folder).unwrap_or_else(|_| canon.clone());
+        let partial = self.library.partial_roots().map_err(db_error)?;
+        if let Some((root, rel)) = self.containing_root(&preserved, &canon)? {
+            if !partial.contains_key(&root.key) {
+                return Ok(false);
+            }
+            if rel.is_empty() {
+                self.library.clear_root_selection(root.key).map_err(db_error)?;
+            } else {
+                self.library.add_root_selection(root.key, &[rel]).map_err(db_error)?;
+            }
+            self.bump_revision();
+            return Ok(true);
+        }
+        let path_text = self.checked_root_path(&preserved, &canon)?;
+        self.gate.protect(&preserved).map_err(|e| CommandError::Failed(e.to_string()))?;
+        let volume = mirume_fsio::probe(&preserved).map_err(|e| CommandError::Failed(e.to_string()))?;
+        self.library.add_root(&path_text, &volume).map_err(db_error)?;
+        for r in self.library.roots().map_err(db_error)? {
+            let rp = PathBuf::from(&r.path);
+            if partial.contains_key(&r.key) && rp != preserved && rp.starts_with(&preserved) {
+                self.library.clear_root_selection(r.key).map_err(db_error)?;
+            }
+        }
+        self.bump_revision();
+        Ok(true)
+    }
+
+    /// Lock-free `"Include Whole Folder"` (`library.clear_root_selection`).
+    pub fn include_whole_folder(&self, root_key: i64) -> Result<bool, CommandError> {
+        let cleared = self.library.clear_root_selection(root_key).map_err(db_error)?;
+        if cleared {
+            self.bump_revision();
+        }
+        Ok(cleared)
+    }
+
+    /// Lock-free Pass A + Pass B + read-only XMP sidecar scan across all roots
+    /// (`only_root_keys == None`) or a specific subset (`Some(keys)`).
+    pub fn scan_roots(&self, only_root_keys: Option<&[i64]>) -> Result<ScanStats, CommandError> {
+        if let Some(wanted) = only_root_keys
+            && wanted.is_empty()
+        {
+            return Ok(ScanStats::default());
+        }
+        let t0 = Instant::now();
+        let token = self.cancel_handle.current();
+        let mut stats = ScanStats::default();
+        let all_roots = self.library.roots().map_err(db_error)?;
+        let all_root_paths: Vec<PathBuf> = all_roots.iter().map(|r| PathBuf::from(&r.path)).collect();
+        let roots: Vec<_> = match only_root_keys {
+            Some(wanted) => {
+                let matched: Vec<_> = all_roots.into_iter().filter(|r| wanted.contains(&r.key)).collect();
+                if matched.is_empty() {
+                    return Err(CommandError::BadArguments(format!("unknown root keys {wanted:?}")));
+                }
+                matched
+            }
+            None => all_roots,
+        };
+
+        if token.is_cancelled() {
+            stats.items = self.library.counts().map(|c| c.present as usize).unwrap_or(0);
+            stats.seconds = t0.elapsed().as_secs_f64();
+            self.bump_revision();
+            return Ok(stats);
+        }
+
+        let export_folder_paths: Vec<PathBuf> = self
+            .library
+            .export_folder_paths()
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let export_records = self.library.export_folders().unwrap_or_default();
+
+        for root in &roots {
+            if token.is_cancelled() {
+                break;
+            }
+            let root_path = PathBuf::from(&root.path);
+            let Ok(volume) = mirume_fsio::probe(&root_path) else {
+                stats.unreadable_dirs += 1;
+                continue;
+            };
+            let effective_volume_id = if root.volume_id.trim().is_empty() {
+                let _ = self.library.record_root_volume(root.key, &volume);
+                volume.id.clone()
+            } else if volume.id != root.volume_id {
+                stats.unreadable_dirs += 1;
+                continue;
+            } else {
+                root.volume_id.clone()
+            };
+
+            let t_list = Instant::now();
+            let known = match self.library.known_files(root.key) {
+                Ok(k) => k,
+                Err(_) => continue,
+            };
+
+            let mut excluded: Vec<PathBuf> = all_root_paths
+                .iter()
+                .filter(|r| **r != root_path && r.starts_with(&root_path))
+                .cloned()
+                .collect();
+            let mut export_rel_prefixes: Vec<String> = Vec::new();
+            for rec in &export_records {
+                if rec.root_key == root.key {
+                    let clean_rel = rec.relative_path.replace('\\', "/").trim_matches('/').to_owned();
+                    if !clean_rel.is_empty() {
+                        let abs = root_path.join(&clean_rel);
+                        if !excluded.contains(&abs) {
+                            excluded.push(abs.clone());
+                        }
+                        if let Ok(canon) = abs.canonicalize()
+                            && !excluded.contains(&canon)
+                        {
+                            excluded.push(canon);
+                        }
+                        export_rel_prefixes.push(clean_rel);
+                    }
+                }
+            }
+            let root_canon = root_path.canonicalize().ok();
+            for exp_path in &export_folder_paths {
+                if exp_path.starts_with(&root_path) && *exp_path != root_path {
+                    if !excluded.contains(exp_path) {
+                        excluded.push(exp_path.clone());
+                    }
+                    if let Ok(rel) = exp_path.strip_prefix(&root_path) {
+                        let clean = rel.to_string_lossy().replace('\\', "/").trim_matches('/').to_owned();
+                        if !clean.is_empty() && !export_rel_prefixes.contains(&clean) {
+                            export_rel_prefixes.push(clean);
+                        }
+                    }
+                } else if let (Some(rc), Ok(ec)) = (root_canon.as_ref(), exp_path.canonicalize())
+                    && ec.starts_with(rc)
+                    && ec != *rc
+                    && let Ok(rel) = ec.strip_prefix(rc)
+                {
+                    let adj = root_path.join(rel);
+                    if !excluded.contains(&adj) {
+                        excluded.push(adj);
+                    }
+                    let clean = rel.to_string_lossy().replace('\\', "/").trim_matches('/').to_owned();
+                    if !clean.is_empty() && !export_rel_prefixes.contains(&clean) {
+                        export_rel_prefixes.push(clean);
+                    }
+                }
+            }
+
+            let options = ListOptions {
+                threads: if volume.is_local { 8 } else { 16 },
+                excluded,
+                batch: BATCH,
+                selection: self.library.root_selection(root.key).unwrap_or_default(),
+            };
+            let mut seen: HashSet<String> = HashSet::with_capacity(known.len());
+            let mut jobs: Vec<Job> = Vec::new();
+            let mut xmp_candidates: Vec<(i64, PathBuf)> = Vec::new();
+            let mut write_error = None;
+            let listed = mirume_ingest::list_root_cancellable(
+                Arc::clone(&self.fs),
+                &root_path,
+                &options,
+                Some(&token),
+                |batch| {
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    let mut inserts: Vec<ObservedFile> = Vec::new();
+                    let mut updates = Vec::new();
+                    for f in batch {
+                        if is_inside_export_prefix(&f.rel, &export_rel_prefixes) {
+                            continue;
+                        }
+                        match known.get(&f.rel) {
+                            None => inserts.push(f),
+                            Some(k) => {
+                                let changed = k.size != f.size || !mirume_db::dates_equal(k.modified, f.modified);
+                                if changed || k.missing {
+                                    stats.changed += usize::from(changed);
+                                    updates.push((k.key, f.clone()));
+                                }
+                                let full_path = root_path.join(&f.rel);
+                                if changed || !k.metadata_current {
+                                    jobs.push(Job { key: k.key, path: full_path.clone(), kind: f.kind });
+                                }
+                                xmp_candidates.push((k.key, full_path));
+                                seen.insert(f.rel);
+                            }
+                        }
+                    }
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    match self.library.apply_listing(root.key, &effective_volume_id, &inserts, &updates) {
+                        Ok(keys) => {
+                            stats.new += keys.len();
+                            for (key, f) in keys.into_iter().zip(inserts) {
+                                let full_path = root_path.join(&f.rel);
+                                jobs.push(Job { key, path: full_path.clone(), kind: f.kind });
+                                xmp_candidates.push((key, full_path));
+                                seen.insert(f.rel);
+                            }
+                        }
+                        Err(e) => write_error = Some(e),
+                    }
+                },
+            );
+            let (listing, was_cancelled) = match listed {
+                Ok(l) => l,
+                Err(_) => {
+                    if token.is_cancelled() {
+                        break;
+                    }
+                    stats.unreadable_dirs += 1;
+                    continue;
+                }
+            };
+            stats.files_seen += listing.files_seen as usize;
+            stats.sidecars += listing.sidecars as usize;
+            stats.unreadable_dirs += listing.unreadable_dirs as usize;
+            if was_cancelled || token.is_cancelled() {
+                stats.list_seconds += t_list.elapsed().as_secs_f64();
+                break;
+            }
+            if write_error.is_some() {
+                continue;
+            }
+            let still_same_volume = mirume_fsio::probe(&root_path)
+                .is_ok_and(|re_probed| re_probed.id == effective_volume_id);
+            if listing.unreadable_dirs == 0 && still_same_volume && !token.is_cancelled() {
+                let gone: Vec<i64> = known
+                    .iter()
+                    .filter(|(rel, k)| {
+                        !k.missing && !seen.contains(*rel) && !is_inside_export_prefix(rel, &export_rel_prefixes)
+                    })
+                    .map(|(_, k)| k.key)
+                    .collect();
+                stats.missing += gone.len();
+                let _ = self.library.mark_missing(&gone);
+            }
+            stats.list_seconds += t_list.elapsed().as_secs_f64();
+            if token.is_cancelled() {
+                break;
+            }
+
+            let t_meta = Instant::now();
+            let queue = self.scheduler.queue(&volume);
+            let library = &self.library;
+            let b = pass_b::run(
+                Arc::clone(&self.fs),
+                &queue,
+                jobs,
+                priority::SCAN,
+                Some(token.clone()),
+                BATCH,
+                |done| {
+                    let rows: Vec<_> = done.into_iter().filter_map(|d| Some((d.key, d.meta?))).collect();
+                    let _ = library.write_metadata(&rows);
+                },
+            );
+            stats.metadata_read += (b.files - b.unreadable) as usize;
+            stats.unreadable_files += b.unreadable as usize;
+            stats.bytes_read += b.bytes_read;
+            stats.metadata_seconds += t_meta.elapsed().as_secs_f64();
+            if token.is_cancelled() {
+                break;
+            }
+            if !listing.xmp_rel_paths.is_empty() && !xmp_candidates.is_empty() {
+                let xmp_entries = read_xmp_sidecars_for_candidates(
+                    &*self.fs,
+                    &root_path,
+                    &listing.xmp_rel_paths,
+                    &xmp_candidates,
+                    Some(&token),
+                );
+                if token.is_cancelled() {
+                    break;
+                }
+                if !xmp_entries.is_empty() {
+                    let _ = self.library.import_xmp_sidecar_metadata(&xmp_entries);
+                }
+            }
+            if token.is_cancelled() {
+                break;
+            }
+            let _ = self.library.mark_scanned(root.key, mirume_db::now());
+        }
+        stats.items = self.library.counts().map(|c| c.present as usize).unwrap_or(0);
+        stats.seconds = t0.elapsed().as_secs_f64();
+        self.bump_revision();
+        Ok(stats)
+    }
+
+    /// Lock-free thumbnail generation across all present library items.
+    pub fn generate_thumbnails_with_progress(
+        &self,
+        mut on_batch: impl FnMut(u64, u64),
+    ) -> Result<ThumbStats, CommandError> {
+        let token = self.cancel_handle.current();
+        if token.is_cancelled() {
+            return Ok(ThumbStats::default());
+        }
+        let roots = self.library.roots().map_err(db_error)?;
+        let rows = self.library.grid_rows().map_err(db_error)?;
+        let mut by_root: HashMap<i64, Vec<ThumbJob>> = HashMap::new();
+        let root_paths: HashMap<i64, PathBuf> = roots.iter().map(|r| (r.key, PathBuf::from(&r.path))).collect();
+        for row in rows {
+            let Some(root_path) = root_paths.get(&row.root_key) else { continue };
+            by_root.entry(row.root_key).or_default().push(ThumbJob {
+                key: row.key,
+                path: root_path.join(&row.rel),
+                kind: row.kind,
+                size: row.size,
+                modified: row.modified,
+                orientation: row.orientation,
+            });
+        }
+        let mut total = ThumbStats::default();
+        for root in &roots {
+            if token.is_cancelled() {
+                break;
+            }
+            let Some(jobs) = by_root.remove(&root.key) else { continue };
+            let root_path = PathBuf::from(&root.path);
+            let Ok(volume) = mirume_fsio::probe(&root_path) else { continue };
+            let queue = self.scheduler.queue(&volume);
+            let st = mirume_media::generate_into_store_with_progress(
+                Arc::clone(&self.fs),
+                &queue,
+                &self.thumbs,
+                jobs,
+                priority::SCAN,
+                Some(token.clone()),
+                ThumbOptions::default(),
+                |done, pending| {
+                    if !token.is_cancelled() {
+                        on_batch(done, pending);
+                    }
+                },
+            )
+            .map_err(|e| CommandError::Failed(e.to_string()))?;
+            total.requested += st.requested;
+            total.generated += st.generated;
+            total.skipped += st.skipped;
+            total.failed += st.failed;
+            total.bytes_read += st.bytes_read;
+            total.reads += st.reads;
+        }
+        Ok(total)
+    }
+
+    /// Lock-free OS Trash execution via [`mirume_fsio::TrashGate`].
+    /// Callers that maintain [`Session::trash_history`] should pass `outcome.moves`
+    /// to [`Session::record_trash_moves`] under a brief lock.
+    pub fn move_files_to_trash(
+        &self,
+        targets: &[(i64, i64, PathBuf)],
+        backend: Option<&dyn mirume_fsio::TrashBackend>,
+    ) -> Result<mirume_fsio::TrashOutcome, CommandError> {
+        let roots: HashMap<i64, (PathBuf, String)> = self
+            .library
+            .roots()
+            .map_err(db_error)?
+            .into_iter()
+            .map(|r| (r.key, (PathBuf::from(r.path), r.volume_id)))
+            .collect();
+        let immich_roots: HashSet<i64> = self
+            .library
+            .immich_sources()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.root_key)
+            .collect();
+
+        let mut candidates = Vec::with_capacity(targets.len());
+        for (file_key, root_key, path) in targets {
+            let Some((root_path, volume_id)) = roots.get(root_key) else { continue };
+            candidates.push(mirume_fsio::TrashCandidate {
+                file_key: *file_key,
+                path: path.clone(),
+                root_path: root_path.clone(),
+                expected_volume_id: volume_id.clone(),
+                is_local_placement: !immich_roots.contains(root_key),
+            });
+        }
+
+        let card_vols: Vec<String> = self
+            .mounted_camera_cards()
+            .into_iter()
+            .map(|c| c.volume.id)
+            .collect();
+        let mut protected_folders: Vec<PathBuf> = Vec::new();
+        if let Some(lib_dir) = self.library.path().and_then(|p| p.parent()) {
+            protected_folders.push(lib_dir.to_path_buf());
+        }
+        if let Ok(prefixes) = self.library.all_immich_local_prefixes() {
+            for lp in prefixes {
+                protected_folders.push(PathBuf::from(lp));
+            }
+        }
+        let trash_gate = mirume_fsio::TrashGate::new(protected_folders, card_vols);
+        let outcome = match backend {
+            Some(b) => trash_gate.move_to_trash_with(&candidates, b),
+            None => trash_gate.move_to_trash(&candidates),
+        };
+
+        if !outcome.forgotten.is_empty() {
+            let _ = self.library.set_binned_batch(&outcome.forgotten, false);
+            self.library.mark_missing(&outcome.forgotten).map_err(db_error)?;
+        }
+        self.bump_revision();
+        Ok(outcome)
+    }
+
+    /// Lock-free foreign Lightroom/ACR `.xmp` resolution.
+    pub fn resolve_foreign_xmp_with_meta(
+        &self,
+        file_key: i64,
+        media_path: &Path,
+        is_raw: bool,
+        orientation: Option<u16>,
+        import_theirs: bool,
+    ) -> Result<Option<EditRecipe>, CommandError> {
+        use std::io::Read;
+        let sidecar = mirume_media::xmp::sidecar_path_for(media_path);
+        let imported = if import_theirs {
+            let mut f = self
+                .fs
+                .open(&sidecar)
+                .map_err(|e| CommandError::Failed(format!("open {}: {e}", sidecar.display())))?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)
+                .map_err(|e| CommandError::Failed(format!("read {}: {e}", sidecar.display())))?;
+            let crs = mirume_develop::extract_crs_settings(&bytes)
+                .map_err(|e| CommandError::Failed(format!("parse XMP crs: {e}")))?;
+            let recipe = mirume_develop::recipe_from_crs(&crs, is_raw, orientation).normalized();
+            let hash = recipe.content_hash();
+            if recipe.is_identity() {
+                self.library.delete_file_edit(file_key).map_err(db_error)?;
+            } else {
+                let json_bytes = recipe.canonical_json_bytes().map_err(|e| CommandError::Failed(e.to_string()))?;
+                self.library.set_file_edit(file_key, &json_bytes, &hash).map_err(db_error)?;
+            }
+            self.bump_revision();
+            Some(recipe)
+        } else {
+            None
+        };
+
+        if let Some(info) = detect_foreign_xmp_with(&*self.fs, &self.library, None, media_path)? {
+            self.library
+                .set_dismissed_foreign_xmp_hash(file_key, &info.crs_hash)
+                .map_err(db_error)?;
+        }
+        Ok(imported)
+    }
+}
+
 pub struct Session {
     fs: Arc<dyn SourceFs>,
     gate: Arc<WriteGate>,
@@ -159,12 +716,12 @@ pub struct Session {
     trash_history: TrashHistory,
     metadata_reader: MetadataReader,
     film_luts: Option<Arc<FilmLutRegistry>>,
-    look_match_model: Option<Arc<LookMatchModel>>,
-    reference_looks: Option<ReferenceLookStore>,
-    vision: Option<Arc<CachedVisionService>>,
+    look_match_model: Arc<Mutex<Option<Arc<LookMatchModel>>>>,
+    reference_looks: Option<Arc<ReferenceLookStore>>,
+    vision: Arc<Mutex<Option<Arc<CachedVisionService>>>>,
     immich_secrets: Arc<dyn SecretStore>,
-    /// Bumped on every change, so a UI knows when to rebuild.
-    revision: u64,
+    /// Bumped atomically on every change, so a UI knows when to rebuild.
+    revision: Arc<AtomicU64>,
 }
 
 impl Session {
@@ -232,7 +789,7 @@ impl Session {
         )
         .with_fs(Arc::clone(&fs));
         let reference_looks = library.path().and_then(|p| p.parent()).map(|dir| {
-            ReferenceLookStore::with_gate(dir.join("reference_looks"), Arc::clone(&gate))
+            Arc::new(ReferenceLookStore::with_gate(dir.join("reference_looks"), Arc::clone(&gate)))
         });
         let mut s = Self {
             fs,
@@ -254,11 +811,11 @@ impl Session {
             trash_history: TrashHistory::default(),
             metadata_reader: MetadataReader::new(),
             film_luts: FilmLutRegistry::load_bundled().ok().map(Arc::new),
-            look_match_model: None,
+            look_match_model: Arc::new(Mutex::new(None)),
             reference_looks,
-            vision: None,
+            vision: Arc::new(Mutex::new(None)),
             immich_secrets: Arc::new(KeyringSecretStore::new()),
-            revision: 0,
+            revision: Arc::new(AtomicU64::new(0)),
         };
         for r in s.library.roots().unwrap_or_default() {
             let path = PathBuf::from(&r.path);
@@ -312,7 +869,53 @@ impl Session {
         self.last_scan.as_ref()
     }
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.revision.load(Ordering::Acquire)
+    }
+    pub fn revision_arc(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.revision)
+    }
+    pub fn bump_revision(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    pub fn handles(&self) -> SessionHandles {
+        SessionHandles {
+            fs: Arc::clone(&self.fs),
+            gate: Arc::clone(&self.gate),
+            library: Arc::clone(&self.library),
+            thumbs: Arc::clone(&self.thumbs),
+            scheduler: Arc::clone(&self.scheduler),
+            cancel_handle: self.cancel_handle.clone(),
+            revision: Arc::clone(&self.revision),
+            immich_secrets: Arc::clone(&self.immich_secrets),
+            reference_looks: self.reference_looks.as_ref().map(Arc::clone),
+            film_luts: self.film_luts.as_ref().map(Arc::clone),
+            vision: Arc::clone(&self.vision),
+            look_match_model: Arc::clone(&self.look_match_model),
+        }
+    }
+    /// Commits a completed lock-free scan's stats and root list into `Session`
+    /// without running any I/O while holding `Session`'s mutex.
+    pub fn record_scan_result(&mut self, stats: ScanStats) {
+        self.sync_roots_from_library();
+        self.reload_items();
+        self.last_scan = Some(stats);
+    }
+    /// Refreshes `Session::roots` from `library` and reloads items if eager.
+    pub fn sync_roots_and_reload(&mut self) {
+        self.sync_roots_from_library();
+        self.reload_items();
+    }
+    /// Records OS Trash moves from a lock-free [`SessionHandles::move_files_to_trash`]
+    /// run so *Put Back* undo remains functional.
+    pub fn record_trash_moves(&mut self, moves: Vec<mirume_fsio::TrashedMove>) {
+        if !moves.is_empty() {
+            self.trash_history.record(moves);
+        }
+        self.reload_items();
+    }
+    /// Pops the most recent trash batch so *Put Back* can run off `Session`'s mutex.
+    pub fn pop_last_trash_moves(&mut self) -> Option<Vec<mirume_fsio::TrashedMove>> {
+        self.trash_history.pop_last()
     }
     pub fn cancel_handle(&self) -> SessionCancelHandle {
         self.cancel_handle.clone()
@@ -325,7 +928,7 @@ impl Session {
         let index = index.filter(|&i| i < self.items.len());
         if index != self.selected {
             self.selected = index;
-            self.revision += 1;
+            self.bump_revision();
         }
     }
 
@@ -358,7 +961,7 @@ impl Session {
             } else {
                 self.library.add_root_selection(root.key, &[rel]).map_err(db_error)?;
             }
-            self.revision += 1;
+            self.bump_revision();
             return Ok(true);
         }
         let path_text = self.checked_root_path(&preserved, &canon)?;
@@ -377,7 +980,7 @@ impl Session {
             }
         }
         self.roots.push(preserved);
-        self.revision += 1;
+        self.bump_revision();
         Ok(true)
     }
 
@@ -426,18 +1029,14 @@ impl Session {
         }
         let mut seen = HashSet::new();
         touched.retain(|k| seen.insert(*k));
-        self.revision += 1;
+        self.bump_revision();
         Ok(touched)
     }
 
     /// Makes a partial root whole ("Include Whole Folder"); its next scan reads
     /// the entire folder. False when it already was.
     pub fn include_whole_folder(&mut self, root_key: i64) -> Result<bool, CommandError> {
-        let cleared = self.library.clear_root_selection(root_key).map_err(db_error)?;
-        if cleared {
-            self.revision += 1;
-        }
-        Ok(cleared)
+        self.handles().include_whole_folder(root_key)
     }
 
     /// The root that holds `path` (spelled as the user gave it, or canonical),
@@ -529,7 +1128,7 @@ impl Session {
     /// `library.grid_rows()` load and only bumps `self.revision`.
     fn reload_items(&mut self) {
         if !self.eager_items {
-            self.revision += 1;
+            self.bump_revision();
             return;
         }
         let previous = self.selected.and_then(|i| self.items.get(i)).map(|i| i.key);
@@ -569,7 +1168,7 @@ impl Session {
         if self.selected.is_none() {
             self.viewing = false;
         }
-        self.revision += 1;
+        self.bump_revision();
     }
 
     /// Scans every root: Pass A into the library, missing files marked,
@@ -594,266 +1193,10 @@ impl Session {
     }
 
     fn scan_roots_internal(&mut self, only_root_keys: Option<&[i64]>) -> Result<ScanStats, CommandError> {
-        let t0 = Instant::now();
-        let token = self.cancel_handle.current();
-        let mut stats = ScanStats::default();
-        let all_roots = self.library.roots().map_err(db_error)?;
-        self.roots = all_roots.iter().map(|r| PathBuf::from(&r.path)).collect();
-        let roots: Vec<_> = match only_root_keys {
-            Some(wanted) => {
-                let matched: Vec<_> = all_roots.into_iter().filter(|r| wanted.contains(&r.key)).collect();
-                if matched.is_empty() {
-                    return Err(CommandError::BadArguments(format!("unknown root keys {wanted:?}")));
-                }
-                matched
-            }
-            None => all_roots,
-        };
-
-        if token.is_cancelled() {
-            self.reload_items();
-            stats.items = self.present_item_count();
-            stats.seconds = t0.elapsed().as_secs_f64();
-            self.last_scan = Some(stats.clone());
-            return Ok(stats);
-        }
-
-        let export_folder_paths: Vec<PathBuf> = self
-            .library
-            .export_folder_paths()
-            .unwrap_or_default()
-            .into_iter()
-            .map(PathBuf::from)
-            .collect();
-        let export_records = self.library.export_folders().unwrap_or_default();
-
-        for root in &roots {
-            if token.is_cancelled() {
-                break;
-            }
-            let root_path = PathBuf::from(&root.path);
-            let Ok(volume) = mirume_fsio::probe(&root_path) else {
-                // Unreachable (an unmounted NAS): its files are offline, not missing.
-                stats.unreadable_dirs += 1;
-                continue;
-            };
-            // Volume-ID safety guard (mirrors Swift ScanCoordinator.swift:650-656):
-            // Unmounting an external SSD or NAS can leave an empty mountpoint stub
-            // on the boot disk, which probes with the boot volume's UUID. Never scan
-            // or mark files missing when the probed volume ID mismatches!
-            let effective_volume_id = if root.volume_id.trim().is_empty() {
-                let _ = self.library.record_root_volume(root.key, &volume);
-                volume.id.clone()
-            } else if volume.id != root.volume_id {
-                stats.unreadable_dirs += 1;
-                continue;
-            } else {
-                root.volume_id.clone()
-            };
-
-            let t_list = Instant::now();
-            let known = match self.library.known_files(root.key) {
-                Ok(k) => k,
-                Err(_) => continue,
-            };
-
-            let mut excluded: Vec<PathBuf> = self
-                .roots
-                .iter()
-                .filter(|r| **r != root_path && r.starts_with(&root_path))
-                .cloned()
-                .collect();
-            let mut export_rel_prefixes: Vec<String> = Vec::new();
-            for rec in &export_records {
-                if rec.root_key == root.key {
-                    let clean_rel = rec.relative_path.replace('\\', "/").trim_matches('/').to_owned();
-                    if !clean_rel.is_empty() {
-                        let abs = root_path.join(&clean_rel);
-                        if !excluded.contains(&abs) {
-                            excluded.push(abs.clone());
-                        }
-                        if let Ok(canon) = abs.canonicalize()
-                            && !excluded.contains(&canon)
-                        {
-                            excluded.push(canon);
-                        }
-                        export_rel_prefixes.push(clean_rel);
-                    }
-                }
-            }
-            let root_canon = root_path.canonicalize().ok();
-            for exp_path in &export_folder_paths {
-                if exp_path.starts_with(&root_path) && *exp_path != root_path {
-                    if !excluded.contains(exp_path) {
-                        excluded.push(exp_path.clone());
-                    }
-                    if let Ok(rel) = exp_path.strip_prefix(&root_path) {
-                        let clean = rel.to_string_lossy().replace('\\', "/").trim_matches('/').to_owned();
-                        if !clean.is_empty() && !export_rel_prefixes.contains(&clean) {
-                            export_rel_prefixes.push(clean);
-                        }
-                    }
-                } else if let (Some(rc), Ok(ec)) = (root_canon.as_ref(), exp_path.canonicalize())
-                    && ec.starts_with(rc)
-                    && ec != *rc
-                    && let Ok(rel) = ec.strip_prefix(rc)
-                {
-                    let adj = root_path.join(rel);
-                    if !excluded.contains(&adj) {
-                        excluded.push(adj);
-                    }
-                    let clean = rel.to_string_lossy().replace('\\', "/").trim_matches('/').to_owned();
-                    if !clean.is_empty() && !export_rel_prefixes.contains(&clean) {
-                        export_rel_prefixes.push(clean);
-                    }
-                }
-            }
-
-            let options = ListOptions {
-                threads: if volume.is_local { 8 } else { 16 },
-                excluded,
-                batch: BATCH,
-                // A partial root lists only its names (PLAN.md, "Adding single files in place").
-                selection: self.library.root_selection(root.key).unwrap_or_default(),
-            };
-            let mut seen: HashSet<String> = HashSet::with_capacity(known.len());
-            let mut jobs: Vec<Job> = Vec::new();
-            let mut xmp_candidates: Vec<(i64, PathBuf)> = Vec::new();
-            let mut write_error = None;
-            let listed = mirume_ingest::list_root_cancellable(
-                Arc::clone(&self.fs),
-                &root_path,
-                &options,
-                Some(&token),
-                |batch| {
-                    if token.is_cancelled() {
-                        return;
-                    }
-                    let mut inserts: Vec<ObservedFile> = Vec::new();
-                    let mut updates = Vec::new();
-                    for f in batch {
-                        if is_inside_export_prefix(&f.rel, &export_rel_prefixes) {
-                            continue;
-                        }
-                        match known.get(&f.rel) {
-                            None => inserts.push(f),
-                            Some(k) => {
-                                let changed = k.size != f.size || !mirume_db::dates_equal(k.modified, f.modified);
-                                if changed || k.missing {
-                                    stats.changed += usize::from(changed);
-                                    updates.push((k.key, f.clone()));
-                                }
-                                let full_path = root_path.join(&f.rel);
-                                if changed || !k.metadata_current {
-                                    jobs.push(Job { key: k.key, path: full_path.clone(), kind: f.kind });
-                                }
-                                xmp_candidates.push((k.key, full_path));
-                                seen.insert(f.rel);
-                            }
-                        }
-                    }
-                    if token.is_cancelled() {
-                        return;
-                    }
-                    match self.library.apply_listing(root.key, &effective_volume_id, &inserts, &updates) {
-                        Ok(keys) => {
-                            stats.new += keys.len();
-                            for (key, f) in keys.into_iter().zip(inserts) {
-                                let full_path = root_path.join(&f.rel);
-                                jobs.push(Job { key, path: full_path.clone(), kind: f.kind });
-                                xmp_candidates.push((key, full_path));
-                                seen.insert(f.rel);
-                            }
-                        }
-                        Err(e) => write_error = Some(e),
-                    }
-                },
-            );
-            let (listing, was_cancelled) = match listed {
-                Ok(l) => l,
-                Err(_) => {
-                    if token.is_cancelled() {
-                        break;
-                    }
-                    stats.unreadable_dirs += 1;
-                    continue;
-                }
-            };
-            stats.files_seen += listing.files_seen as usize;
-            stats.sidecars += listing.sidecars as usize;
-            stats.unreadable_dirs += listing.unreadable_dirs as usize;
-            // CRITICAL DATA-SAFETY GUARD: never mark unscanned files missing or mark root scanned on a cancelled walk.
-            if was_cancelled || token.is_cancelled() {
-                stats.list_seconds += t_list.elapsed().as_secs_f64();
-                break;
-            }
-            if write_error.is_some() {
-                continue;
-            }
-            // Only a complete listing on a still-mounted matching volume may mark files missing.
-            let still_same_volume = mirume_fsio::probe(&root_path)
-                .is_ok_and(|re_probed| re_probed.id == effective_volume_id);
-            if listing.unreadable_dirs == 0 && still_same_volume && !token.is_cancelled() {
-                let gone: Vec<i64> = known
-                    .iter()
-                    .filter(|(rel, k)| {
-                        !k.missing && !seen.contains(*rel) && !is_inside_export_prefix(rel, &export_rel_prefixes)
-                    })
-                    .map(|(_, k)| k.key)
-                    .collect();
-                stats.missing += gone.len();
-                let _ = self.library.mark_missing(&gone);
-            }
-            stats.list_seconds += t_list.elapsed().as_secs_f64();
-            if token.is_cancelled() {
-                break;
-            }
-
-            let t_meta = Instant::now();
-            let queue = self.scheduler.queue(&volume);
-            let library = &self.library;
-            let b = pass_b::run(
-                Arc::clone(&self.fs),
-                &queue,
-                jobs,
-                priority::SCAN,
-                Some(token.clone()),
-                BATCH,
-                |done| {
-                    let rows: Vec<_> = done.into_iter().filter_map(|d| Some((d.key, d.meta?))).collect();
-                    let _ = library.write_metadata(&rows);
-                },
-            );
-            stats.metadata_read += (b.files - b.unreadable) as usize;
-            stats.unreadable_files += b.unreadable as usize;
-            stats.bytes_read += b.bytes_read;
-            stats.metadata_seconds += t_meta.elapsed().as_secs_f64();
-            if token.is_cancelled() {
-                break;
-            }
-            if !listing.xmp_rel_paths.is_empty() && !xmp_candidates.is_empty() {
-                let xmp_entries = read_xmp_sidecars_for_candidates(
-                    &*self.fs,
-                    &root_path,
-                    &listing.xmp_rel_paths,
-                    &xmp_candidates,
-                    Some(&token),
-                );
-                if token.is_cancelled() {
-                    break;
-                }
-                if !xmp_entries.is_empty() {
-                    let _ = self.library.import_xmp_sidecar_metadata(&xmp_entries);
-                }
-            }
-            if token.is_cancelled() {
-                break;
-            }
-            let _ = self.library.mark_scanned(root.key, mirume_db::now());
-        }
+        let mut stats = self.handles().scan_roots(only_root_keys)?;
+        self.sync_roots_from_library();
         self.reload_items();
         stats.items = self.present_item_count();
-        stats.seconds = t0.elapsed().as_secs_f64();
         self.last_scan = Some(stats.clone());
         Ok(stats)
     }
@@ -874,61 +1217,8 @@ impl Session {
         targets: &[(i64, i64, PathBuf)],
         backend: Option<&dyn mirume_fsio::TrashBackend>,
     ) -> Result<mirume_fsio::TrashOutcome, CommandError> {
-        let roots: HashMap<i64, (PathBuf, String)> = self
-            .library
-            .roots()
-            .map_err(db_error)?
-            .into_iter()
-            .map(|r| (r.key, (PathBuf::from(r.path), r.volume_id)))
-            .collect();
-        let immich_roots: HashSet<i64> = self
-            .library
-            .immich_sources()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| s.root_key)
-            .collect();
-
-        let mut candidates = Vec::with_capacity(targets.len());
-        for (file_key, root_key, path) in targets {
-            let Some((root_path, volume_id)) = roots.get(root_key) else { continue };
-            candidates.push(mirume_fsio::TrashCandidate {
-                file_key: *file_key,
-                path: path.clone(),
-                root_path: root_path.clone(),
-                expected_volume_id: volume_id.clone(),
-                is_local_placement: !immich_roots.contains(root_key),
-            });
-        }
-
-        let card_vols: Vec<String> = self
-            .mounted_camera_cards()
-            .into_iter()
-            .map(|c| c.volume.id)
-            .collect();
-        let mut protected_folders: Vec<PathBuf> = Vec::new();
-        if let Some(lib_dir) = self.library.path().and_then(|p| p.parent()) {
-            protected_folders.push(lib_dir.to_path_buf());
-        }
-        if let Ok(prefixes) = self.library.all_immich_local_prefixes() {
-            for lp in prefixes {
-                protected_folders.push(PathBuf::from(lp));
-            }
-        }
-        let trash_gate = mirume_fsio::TrashGate::new(protected_folders, card_vols);
-        let outcome = match backend {
-            Some(b) => trash_gate.move_to_trash_with(&candidates, b),
-            None => trash_gate.move_to_trash(&candidates),
-        };
-
-        if !outcome.forgotten.is_empty() {
-            let _ = self.library.set_binned_batch(&outcome.forgotten, false);
-            self.library.mark_missing(&outcome.forgotten).map_err(db_error)?;
-        }
-        if !outcome.moves.is_empty() {
-            self.trash_history.record(outcome.moves.clone());
-        }
-        self.reload_items();
+        let outcome = self.handles().move_files_to_trash(targets, backend)?;
+        self.record_trash_moves(outcome.moves.clone());
         Ok(outcome)
     }
 
@@ -942,27 +1232,14 @@ impl Session {
         orientation: Option<u16>,
         import_theirs: bool,
     ) -> Result<Option<EditRecipe>, CommandError> {
-        use std::io::Read;
-        let sidecar = mirume_media::xmp::sidecar_path_for(media_path);
-        let imported = if import_theirs {
-            let mut f = self
-                .fs
-                .open(&sidecar)
-                .map_err(|e| CommandError::Failed(format!("open {}: {e}", sidecar.display())))?;
-            let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes)
-                .map_err(|e| CommandError::Failed(format!("read {}: {e}", sidecar.display())))?;
-            let crs = mirume_develop::extract_crs_settings(&bytes)
-                .map_err(|e| CommandError::Failed(format!("parse XMP crs: {e}")))?;
-            let recipe = mirume_develop::recipe_from_crs(&crs, is_raw, orientation);
-            self.set_recipe(file_key, recipe.clone())?;
-            Some(recipe)
-        } else {
-            None
-        };
-
-        if let Some(info) = detect_foreign_xmp_with(&*self.fs, &self.library, None, media_path)? {
-            self.acknowledge_foreign_xmp(file_key, &info.crs_hash)?;
+        let imported = self
+            .handles()
+            .resolve_foreign_xmp_with_meta(file_key, media_path, is_raw, orientation, import_theirs)?;
+        if let Some(ref recipe) = imported {
+            self.history_for_mut(file_key).push(recipe.clone());
+            if let Some(slot) = self.items.iter_mut().find(|it| it.key == file_key) {
+                slot.has_edit = !recipe.is_identity();
+            }
         }
         Ok(imported)
     }
@@ -977,59 +1254,9 @@ impl Session {
     /// right after each batch commits to `thumbs.sqlite`.
     pub fn generate_thumbnails_with_progress(
         &mut self,
-        mut on_batch: impl FnMut(u64, u64),
+        on_batch: impl FnMut(u64, u64),
     ) -> Result<ThumbStats, CommandError> {
-        let token = self.cancel_handle.current();
-        if token.is_cancelled() {
-            return Ok(ThumbStats::default());
-        }
-        let roots = self.library.roots().map_err(db_error)?;
-        let rows = self.library.grid_rows().map_err(db_error)?;
-        let mut by_root: HashMap<i64, Vec<ThumbJob>> = HashMap::new();
-        let root_paths: HashMap<i64, PathBuf> = roots.iter().map(|r| (r.key, PathBuf::from(&r.path))).collect();
-        for row in rows {
-            let Some(root_path) = root_paths.get(&row.root_key) else { continue };
-            by_root.entry(row.root_key).or_default().push(ThumbJob {
-                key: row.key,
-                path: root_path.join(&row.rel),
-                kind: row.kind,
-                size: row.size,
-                modified: row.modified,
-                orientation: row.orientation,
-            });
-        }
-        let mut total = ThumbStats::default();
-        for root in &roots {
-            if token.is_cancelled() {
-                break;
-            }
-            let Some(jobs) = by_root.remove(&root.key) else { continue };
-            let root_path = PathBuf::from(&root.path);
-            let Ok(volume) = mirume_fsio::probe(&root_path) else { continue };
-            let queue = self.scheduler.queue(&volume);
-            let st = mirume_media::generate_into_store_with_progress(
-                Arc::clone(&self.fs),
-                &queue,
-                &self.thumbs,
-                jobs,
-                priority::SCAN,
-                Some(token.clone()),
-                ThumbOptions::default(),
-                |done, pending| {
-                    if !token.is_cancelled() {
-                        on_batch(done, pending);
-                    }
-                },
-            )
-            .map_err(|e| CommandError::Failed(e.to_string()))?;
-            total.requested += st.requested;
-            total.generated += st.generated;
-            total.skipped += st.skipped;
-            total.failed += st.failed;
-            total.bytes_read += st.bytes_read;
-            total.reads += st.reads;
-        }
-        Ok(total)
+        self.handles().generate_thumbnails_with_progress(on_batch)
     }
 
     /// Sets the star rating (`0` clears, `1..=5` sets stars) on `index`,
@@ -1070,7 +1297,7 @@ impl Session {
         if let Some(slot) = self.items.get_mut(index) {
             slot.rating = db_rating;
         }
-        self.revision += 1;
+        self.bump_revision();
         Ok(sidecar)
     }
 
@@ -1114,7 +1341,7 @@ impl Session {
         if let Some(slot) = self.items.iter_mut().find(|it| it.key == file_key) {
             slot.has_edit = has_edit;
         }
-        self.revision += 1;
+        self.bump_revision();
         Ok(hash)
     }
 
@@ -1656,7 +1883,7 @@ pub fn registry() -> Registry<Session> {
         if let Some(slot) = s.items.get_mut(idx) {
             slot.is_rejected = rejected;
         }
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "index": idx,
             "file_key": item.key,
@@ -1673,7 +1900,7 @@ pub fn registry() -> Registry<Session> {
         if let Some(slot) = s.items.get_mut(idx) {
             slot.label = label.map(str::to_owned);
         }
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "index": idx,
             "file_key": item.key,
@@ -1690,7 +1917,7 @@ pub fn registry() -> Registry<Session> {
         if let Some(slot) = s.items.get_mut(idx) {
             slot.is_binned = binned;
         }
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "index": idx,
             "file_key": item.key,
@@ -1712,7 +1939,7 @@ pub fn registry() -> Registry<Session> {
         if let Some(slot) = s.items.get_mut(idx) {
             slot.has_note = body.is_some();
         }
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "index": idx,
             "file_key": item.key,
@@ -1727,7 +1954,7 @@ pub fn registry() -> Registry<Session> {
         };
         let item = s.selected_item_cloned()?;
         s.library.set_user_tag(item.key, tag, true).map_err(db_error)?;
-        s.revision += 1;
+        s.bump_revision();
         let tags = s.library.user_tags(item.key).map_err(db_error)?;
         Ok(Outcome::data(json!({
             "index": idx,
@@ -1743,7 +1970,7 @@ pub fn registry() -> Registry<Session> {
         };
         let item = s.selected_item_cloned()?;
         s.library.set_user_tag(item.key, tag, false).map_err(db_error)?;
-        s.revision += 1;
+        s.bump_revision();
         let tags = s.library.user_tags(item.key).map_err(db_error)?;
         Ok(Outcome::data(json!({
             "index": idx,
@@ -1755,7 +1982,7 @@ pub fn registry() -> Registry<Session> {
     r.on(catalog::ALBUM_CREATE, |s, a| {
         let name = one_non_empty(a, "<name>")?;
         let album = s.library.create_album(name, None).map_err(db_error)?;
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "key": album.key,
             "id": album.id,
@@ -1766,7 +1993,7 @@ pub fn registry() -> Registry<Session> {
         let album_key = parse_album_key(a)?;
         let item = s.selected_item_cloned()?;
         s.library.add_to_album(album_key, item.key).map_err(db_error)?;
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "album_key": album_key,
             "file_key": item.key,
@@ -1776,7 +2003,7 @@ pub fn registry() -> Registry<Session> {
         let album_key = parse_album_key(a)?;
         let item = s.selected_item_cloned()?;
         s.library.remove_from_album(album_key, item.key).map_err(db_error)?;
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "album_key": album_key,
             "file_key": item.key,
@@ -1785,7 +2012,7 @@ pub fn registry() -> Registry<Session> {
     r.on(catalog::ALBUM_DELETE, |s, a| {
         let album_key = parse_album_key(a)?;
         s.library.delete_album(album_key).map_err(db_error)?;
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "album_key": album_key,
         })))
@@ -1918,7 +2145,7 @@ pub fn registry() -> Registry<Session> {
             Some(recipe.canonical_json_bytes().map_err(|e| CommandError::Failed(e.to_string()))?)
         };
         let snap = s.library.create_edit_snapshot(item.key, None, name, bytes.as_deref()).map_err(db_error)?;
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "id": snap.id,
             "file_key": snap.file_key,
@@ -1931,7 +2158,7 @@ pub fn registry() -> Registry<Session> {
         let recipe = s.current_recipe(item.key).normalized();
         let bytes = recipe.canonical_json_bytes().map_err(|e| CommandError::Failed(e.to_string()))?;
         let style = s.library.create_edit_style(name, "style", &bytes).map_err(db_error)?;
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "id": style.id,
             "name": style.name,
@@ -1950,7 +2177,7 @@ pub fn registry() -> Registry<Session> {
             (Some(bytes), Some(hash))
         };
         let copy = s.library.create_virtual_copy(item.key, bytes.as_deref(), hash.as_deref()).map_err(db_error)?;
-        s.revision += 1;
+        s.bump_revision();
         Ok(Outcome::data(json!({
             "id": copy.id,
             "file_key": copy.file_key,
@@ -1961,7 +2188,7 @@ pub fn registry() -> Registry<Session> {
         no_args(a)?;
         if s.selected.is_some() {
             s.viewing = !s.viewing;
-            s.revision += 1;
+            s.bump_revision();
         }
         Ok(Outcome::data(s.selection_json()))
     });

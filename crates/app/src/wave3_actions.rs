@@ -36,7 +36,7 @@ use mirume_gpu::GpuContext;
 use mirume_media::log_color::LogProfile;
 use mirume_media::{DecoderScratch, PreviewPurpose};
 use mirume_ml::{AiMaskCache, MaskKind, build_cache_key, hash_selection_prompt};
-use mirume_session::{Item as SessionItem, Session, convert_detected_faces, sample_linear_patch};
+use mirume_session::{Item as SessionItem, Session, SessionHandles, convert_detected_faces, sample_linear_patch};
 use mirume_ui::chrome::{
     AiMaskRequestKind, CameraCardUi, DuplicateGroupUi, DuplicateMemberUi, FilmLutNotesUi, FilmLutUi, ReferenceLookUi,
 };
@@ -987,16 +987,16 @@ pub fn rehydrate_cached_masks_for_recipe(
     (provider, face_count)
 }
 
-pub fn build_reference_look_ui_list(session: &Session) -> Vec<ReferenceLookUi> {
-    session
+pub fn build_reference_look_ui_list_from_handles(handles: &SessionHandles) -> Vec<ReferenceLookUi> {
+    handles
         .saved_reference_looks()
         .into_iter()
         .map(|s| ReferenceLookUi { id: s.id, name: s.name })
         .collect()
 }
 
-pub fn build_camera_cards_ui(session: &Session) -> Vec<CameraCardUi> {
-    session
+pub fn build_camera_cards_ui_from_handles(handles: &SessionHandles) -> Vec<CameraCardUi> {
+    handles
         .mounted_camera_cards()
         .into_iter()
         .map(|c| CameraCardUi {
