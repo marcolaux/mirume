@@ -675,7 +675,7 @@ All 5 sub-milestones in [`docs/RUST-REWRITE-PLAN.md`](RUST-REWRITE-PLAN.md#m75-p
 ### Waiting on the owner
 1. **Desktop hands-on trial** (`open "build/Mirume Rust Preview.app"` on a test folder — never client work without a backup) & real-photo B&W preset visual check.
 2. **NAS folder name** for the M1 NAS listing check (read-only, sandboxed, numbers-only; pass bar ≤2× the 0.45 s spike for 8,072 files cold).
-3. **Push approval** for the first GitHub Actions CI run across macOS, Windows and Linux.
+3. ~~Push approval for the first GitHub Actions CI run~~ — done 2026-12-16: the Rust code is on GitHub `main` and released as v0.2.0 and v0.2.1 (macOS). The Windows/Linux release CI stops on a Linux path bug; see [`DEVELOP-QUALITY-HANDOVER.md`](DEVELOP-QUALITY-HANDOVER.md), which also covers that day's develop-quality round.
 
 ### Next milestone — M8: Windows and Linux beta & optional hardware checks
 4. **Optional hardware / debug-library checks:**

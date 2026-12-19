@@ -23,6 +23,10 @@ git commit -m "Release v$(./scripts/bump-version.sh --current | awk '{print $1}'
 
 ## 2. Build & publish a release
 
+> **Notarization credentials:** `package-dmg.sh` reads `APPLE_API_KEY`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER` (or `NOTARY_PROFILE`) from the environment or a git-ignored `.env` at the repo root, and **silently skips notarization** when none is set. The DMG is then signed but not notarized. Check the log for `"status":"Accepted"` before publishing. v0.2.0 and v0.2.1 took them from the Swift checkout's `.env` (2026-12-16).
+>
+> **Windows/Linux CI:** as of v0.2.1, `release.yml` stops in **Verify** because `crates/cli/tests/read_only.rs` fails on Linux (a file name with a combining accent; see `docs/DEVELOP-QUALITY-HANDOVER.md`). Until that is fixed, releases are macOS-only.
+
 ```sh
 # Local build, sign, notarize, DMG, and Sparkle appcast.xml only:
 ./scripts/release-mac.sh

@@ -111,6 +111,8 @@ Building the app: read `docs/APP-BRIEF.md` — current state, verified API signa
 
 Shell, grid scrolling or DB speed: read `docs/SHELL-PERF-HANDOVER.md` — the sidebar crash and its rule, the 300k-file benchmark recipe, how the grid keeps its place, and the ranked open work (filmstrip rebuild first).
 
+RAW quality, default rendering, lens correction or the `tools/quality` harness: read `docs/DEVELOP-QUALITY-HANDOVER.md` — the 2026-12-16 round (base curve, noise reduction, Sony/Panasonic lens correction, bicubic warps, Sony baseline exposure), measurements against the cameras' own JPEGs, releases v0.2.0/v0.2.1, and the ranked open items (the Linux NFD path bug blocks Windows/Linux release CI).
+
 Black-and-white tools, Silver Efex parity or the sliders on a layer's selection: read `docs/MONOCHROME-HANDOVER.md` — what is built and unjudged, the build order with measured targets, and how the user wants the round run (build everything, then they try it).
 
 Easy/Advanced edit modes, the E/F/P/W keys or Auto Light: read `docs/EDIT-MODES-HANDOVER.md` — built 2026-11-30 and committed in `0bb02ef` (2026-12-02); the handover keeps the user's trial checklist.
