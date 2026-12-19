@@ -557,6 +557,9 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
     let pane_id = st.rendering_pane_id.unwrap_or(st.extra.workspace_tree.focused_pane_id);
     let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
     crate::theme::set_liquid_glass_active(ui.ctx(), glass_active);
+    crate::theme::set_reduce_motion(ui.ctx(), st.extra.reduce_motion);
+    crate::theme::set_reduce_transparency(ui.ctx(), st.extra.reduce_transparency);
+    crate::theme::set_ui_language(ui.ctx(), f.tr.language());
 
     // Multi-image locked full-view items for this pane (empty in single-image mode).
     let multi_items: Vec<SessionItem> = if st.rendering_pane_focused {
@@ -1055,7 +1058,9 @@ fn paint_filmstrip(
         }
 
         let surface = if is_overlay {
-            if p.dark {
+            if st.extra.reduce_transparency {
+                p.panel
+            } else if p.dark {
                 Color32::from_rgba_unmultiplied(0x1c, 0x1c, 0x20, (228.0 * slide_t.clamp(0.2, 1.0)) as u8)
             } else {
                 Color32::from_rgba_unmultiplied(0xf0, 0xf0, 0xf4, (232.0 * slide_t.clamp(0.2, 1.0)) as u8)
@@ -3612,14 +3617,25 @@ fn handle_viewer_shortcuts(
         }
 
         // Backspace / Delete never removes images in the Viewer (only Grid focus removes images).
-        // When a layer/mask is selected in Edit Advanced mode (e.g. while Inspector is collapsed),
-        // Backspace / Delete deletes the selected layer or mask component.
+        // Guard against silent deletion when the Inspector is closed and no mask canvas tool is active:
+        // only allow deleting the selected layer or mask component when the Inspector (or its Focus
+        // Mode peek) is open or a mask-editing canvas tool is actively engaged.
+        let inspector_visible = st.inspector || st.inspector_peeked;
+        let mask_tool_active = matches!(
+            st.overlay_tool,
+            OverlayTool::MaskLinear
+                | OverlayTool::MaskRadial
+                | OverlayTool::MaskControlPoint
+                | OverlayTool::MaskBrush
+                | OverlayTool::MaskAiSelect
+        );
         if !is_multi_view
             && !st.extra.edit_mode_disabled
             && st.edit_mode == EditMode::Advanced
             && st.inspector_face == InspectorFace::Edit
             && st.active_layer_idx.is_some()
             && st.renaming_layer_idx.is_none()
+            && (inspector_visible || mask_tool_active)
             && matches!(st.focus_area, KeyboardFocusArea::Viewer | KeyboardFocusArea::Inspector)
             && f.recipe.is_some()
             && (input.consume_key(Modifiers::NONE, Key::Backspace) || input.consume_key(Modifiers::NONE, Key::Delete))

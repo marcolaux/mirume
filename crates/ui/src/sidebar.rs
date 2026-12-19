@@ -47,6 +47,8 @@ pub fn show(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
 /// to the animated width while keeping the inner layout at full `st.sidebar_width` (zero reflow).
 pub fn show_animated(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, open_t: f32) {
     let p = f.palette;
+    theme::set_reduce_motion(ui.ctx(), st.extra.reduce_motion);
+    theme::set_reduce_transparency(ui.ctx(), st.extra.reduce_transparency);
     let fill = theme::sidebar_surface_fill(p, &f.settings, st.extra.reduce_transparency);
     let target_w = st.sidebar_width.clamp(180.0, 340.0);
     let t = open_t.clamp(0.0, 1.0);
@@ -385,8 +387,13 @@ fn handle_sidebar_keys(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut 
         return;
     }
     let mut pressed = None;
+    let mut enter_pressed = false;
     ui.ctx().input_mut(|i| {
         if !i.modifiers.is_none() {
+            return;
+        }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+            enter_pressed = true;
             return;
         }
         for (k, nk) in [
@@ -400,8 +407,24 @@ fn handle_sidebar_keys(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut 
             }
         }
     });
-    let Some(key) = pressed else { return };
     let current = entries.iter().position(|e| e.scope.as_ref() == Some(f.scope));
+    if enter_pressed {
+        if let Some(i) = current
+            && let Some(scope) = entries[i].scope.clone()
+        {
+            match scope {
+                SidebarScope::CameraCard(mount_path) => {
+                    out.actions.push(Action::OpenImportSheet(Some(mount_path)));
+                }
+                other => {
+                    out.actions.push(Action::SetScope(other));
+                    st.focus_area = KeyboardFocusArea::Grid;
+                }
+            }
+        }
+        return;
+    }
+    let Some(key) = pressed else { return };
     match nav_move(&entries, current, key) {
         NavMove::None => {}
         NavMove::Select(i) => {
@@ -926,6 +949,7 @@ fn render_camera_card_row(
     let w = ui.available_width().max(60.0);
     let h = 26.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    nav_push(Some(scope.clone()), 0.0, None, false, rect);
 
     let eject_rect = card.removable.then(|| {
         Rect::from_center_size(Pos2::new(rect.right() - 12.0, rect.center().y), Vec2::splat(18.0))
@@ -1016,7 +1040,8 @@ fn render_camera_card_row(
     });
 }
 
-/// Missing files row with amber warning badge + click/context *Locate Missing Files…*.
+/// Missing files row with amber warning badge; clicking selects the Missing Files view so the
+/// user can inspect missing files before relinking via the view banner or right-click menu.
 fn render_missing_files_row(
     ui: &mut Ui,
     p: &Palette,
@@ -1030,14 +1055,10 @@ fn render_missing_files_row(
     let w = ui.available_width().max(60.0);
     let h = 26.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    nav_push(Some(scope.clone()), 0.0, None, false, rect);
 
     if resp.clicked() {
-        if ui.input(|i| i.modifiers.command || i.modifiers.shift) {
-            emit_scope_activation(ui, scope.clone(), out);
-        } else {
-            out.actions.push(Action::SetScope(scope.clone()));
-            out.actions.push(Action::OpenRelinkSheet);
-        }
+        emit_scope_activation(ui, scope.clone(), out);
     }
     if resp.middle_clicked() {
         out.actions.push(Action::OpenInNewTab(scope.clone()));
@@ -1085,7 +1106,7 @@ fn render_missing_files_row(
         );
     }
 
-    let resp = resp.on_hover_text("Click to locate missing files");
+    let resp = resp.on_hover_text(label);
     ctx_menu::context_menu(&resp, f.palette, |ui| {
         if ctx_menu::item(ui, Lucide::Search, f.tr.t("ctx-locate-missing")).clicked() {
             out.actions.push(Action::OpenRelinkSheet);
@@ -1194,6 +1215,7 @@ fn render_immich_section(
             0.0,
             None,
         );
+        nav_push(Some(scope.clone()), 0.0, None, false, row.response.rect);
         if row.clicked {
             emit_scope_activation(ui, scope.clone(), out);
         }
@@ -1226,6 +1248,7 @@ fn render_immich_section(
             0.0,
             None,
         );
+        nav_push(Some(scope.clone()), 0.0, None, false, row.response.rect);
         if row.clicked {
             emit_scope_activation(ui, scope.clone(), out);
         }
@@ -1251,6 +1274,7 @@ fn render_immich_album_row(
     let w = ui.available_width().max(60.0);
     let h = 26.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    nav_push(Some(scope.clone()), 0.0, None, false, rect);
 
     if resp.clicked() {
         emit_scope_activation(ui, scope.clone(), out);
@@ -1333,6 +1357,7 @@ fn render_bin_row(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, ou
         0.0,
         None,
     );
+    nav_push(Some(SidebarScope::Bin), 0.0, None, false, bin_row.response.rect);
     if bin_row.clicked {
         emit_scope_activation(ui, SidebarScope::Bin, out);
     }

@@ -60,8 +60,9 @@ pub fn chrome_icon_button(ui: &mut Ui, p: &Palette, icon: Icon, active: bool, to
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
-        let hov_t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), hovered, 0.10);
-        let act_t = ui.ctx().animate_bool_with_time(resp.id.with("act"), active, 0.14);
+        let reduce_motion = crate::theme::is_reduce_motion(ui.ctx());
+        let hov_t = crate::theme::anim_bool(ui.ctx(), resp.id.with("hov"), hovered, 0.10, reduce_motion);
+        let act_t = crate::theme::anim_bool(ui.ctx(), resp.id.with("act"), active, 0.14, reduce_motion);
 
         let inactive_bg = if pressed {
             if p.dark { Color32::from_white_alpha(24) } else { Color32::from_black_alpha(20) }
@@ -115,8 +116,9 @@ pub fn toolbar_pill_button(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: 
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
-        let hov_t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), hovered, 0.10);
-        let act_t = ui.ctx().animate_bool_with_time(resp.id.with("act"), active, 0.14);
+        let reduce_motion = crate::theme::is_reduce_motion(ui.ctx());
+        let hov_t = crate::theme::anim_bool(ui.ctx(), resp.id.with("hov"), hovered, 0.10, reduce_motion);
+        let act_t = crate::theme::anim_bool(ui.ctx(), resp.id.with("act"), active, 0.14, reduce_motion);
         let radius = CornerRadius::same(12);
 
         let rest_fill = if p.dark { Color32::from_white_alpha(14) } else { Color32::from_black_alpha(10) };
@@ -236,7 +238,12 @@ pub fn mode_pill<T: Copy + PartialEq>(
     }
 
     let selected_idx = items.iter().position(|&(val, _, _)| *current == val).unwrap_or(0);
-    let slide_pos = ui.ctx().animate_value_with_time(pill_id.with("slide"), selected_idx as f32, 0.16);
+    let reduce_motion = crate::theme::is_reduce_motion(ui.ctx());
+    let slide_pos = if reduce_motion {
+        selected_idx as f32
+    } else {
+        ui.ctx().animate_value_with_time(pill_id.with("slide"), selected_idx as f32, 0.16)
+    };
 
     if ui.is_rect_visible(outer_rect) {
         // 1. Translucent outer capsule
@@ -247,9 +254,13 @@ pub fn mode_pill<T: Copy + PartialEq>(
         // 2. Smooth hover highlights behind inactive segments
         for (idx, &seg_rect) in seg_rects.iter().enumerate() {
             let is_selected = idx == selected_idx;
-            let hov_t = ui
-                .ctx()
-                .animate_bool_with_time(pill_id.with(("mode_pill_hov", idx)), hovered_flags[idx] && !is_selected, 0.10);
+            let hov_t = crate::theme::anim_bool(
+                ui.ctx(),
+                pill_id.with(("mode_pill_hov", idx)),
+                hovered_flags[idx] && !is_selected,
+                0.10,
+                reduce_motion,
+            );
             if hov_t > 0.01 {
                 let hov_bg = lerp_color(Color32::TRANSPARENT, p.hover, hov_t);
                 ui.painter().rect_filled(seg_rect, seg_radius, hov_bg);
@@ -353,7 +364,8 @@ pub fn sidebar_row_with_sense(
 
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
-        let hov_t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), hovered && !selected, 0.10);
+        let reduce_motion = crate::theme::is_reduce_motion(ui.ctx());
+        let hov_t = crate::theme::anim_bool(ui.ctx(), resp.id.with("hov"), hovered && !selected, 0.10, reduce_motion);
         // Selection highlights instantly, as in a native sidebar; only hover eases.
         let sel_t = if selected { 1.0 } else { 0.0 };
         let radius = CornerRadius::same(6);
@@ -469,27 +481,53 @@ pub fn slider_columns(width: f32, label_need: f32) -> (f32, f32) {
 /// rows inside it form one group with one label column.
 const SLIDER_GROUP_TAG: &str = "mirume-slider-group";
 
-/// The widest slider label drawn in one group so far. A group is a collapsible
-/// section, or failing that the whole layer: its rows share one label column,
-/// so their tracks line up, and a section of short labels ("Exposure") keeps a
-/// short column even when another section holds "Dynamic Brightness". It only
-/// grows, so a row that appears later never makes the tracks jump back.
+/// Tracks the widest slider label drawn in one group (`collapsible_section` or layer)
+/// so sibling tracks align, while resetting cleanly on UI locale switch (`DE → EN`),
+/// inspector width bucket change, or when longer labels are no longer rendered.
 #[derive(Clone, Copy, Debug, Default)]
 struct SliderLabelColumn {
-    widest: f32,
+    language: Option<crate::i18n::Language>,
+    width_bucket: i32,
+    prev_frame_widest: f32,
+    cur_frame_widest: f32,
+    last_pass: u64,
 }
 
 /// Records this row's label width and returns the width its group's label column needs.
-fn slider_label_need(ui: &Ui, label_width: f32) -> f32 {
+fn slider_label_need(ui: &Ui, label_width: f32, row_width: f32) -> f32 {
     let group = ui
         .stack()
         .iter()
         .find_map(|frame| frame.info.tags.get_downcast::<egui::Id>(SLIDER_GROUP_TAG).copied());
     let key = egui::Id::unique("mirume-slider-label-column").with(group.unwrap_or_else(|| ui.layer_id().id));
+    let lang = crate::theme::ui_language(ui.ctx());
+    let width_bucket = (row_width / 16.0).round() as i32;
+    let pass = ui.ctx().cumulative_pass_nr();
     ui.ctx().data_mut(|d| {
         let col = d.get_temp_mut_or_default::<SliderLabelColumn>(key);
-        col.widest = col.widest.max(label_width);
-        col.widest
+        if col.language != Some(lang) {
+            *col = SliderLabelColumn {
+                language: Some(lang),
+                width_bucket,
+                prev_frame_widest: 0.0,
+                cur_frame_widest: label_width,
+                last_pass: pass,
+            };
+            return label_width;
+        }
+        if pass != col.last_pass {
+            if col.width_bucket != width_bucket {
+                col.prev_frame_widest = 0.0;
+                col.width_bucket = width_bucket;
+            } else {
+                col.prev_frame_widest = col.cur_frame_widest;
+            }
+            col.cur_frame_widest = label_width;
+            col.last_pass = pass;
+        } else {
+            col.cur_frame_widest = col.cur_frame_widest.max(label_width);
+        }
+        col.prev_frame_widest.max(col.cur_frame_widest)
     })
 }
 
@@ -774,7 +812,7 @@ pub fn edit_slider_v2(
     let label_font = FontId::new(12.0, FontFamily::Proportional);
     let label_natural_w = ui.painter().layout_no_wrap(label.to_owned(), label_font.clone(), p.text).size().x;
     // A little air between the label and the track's knob travel.
-    let (label_w_cols, readout_w) = slider_columns(width, slider_label_need(ui, label_natural_w) + 4.0);
+    let (label_w_cols, readout_w) = slider_columns(width, slider_label_need(ui, label_natural_w, width) + 4.0);
     let label_truncated = label_natural_w + 4.0 > label_w_cols;
     let readout_rect = Rect::from_min_max(Pos2::new(full_rect.right() - readout_w, full_rect.top()), full_rect.max);
     let label_rect = Rect::from_min_size(full_rect.min, Vec2::new(label_w_cols, total_h));
@@ -1035,11 +1073,11 @@ pub fn edit_slider_v2(
         let dim = if enabled { 1.0 } else { 0.45 };
         let hovered = enabled && track_resp.hovered();
         let dragging = enabled && track_resp.dragged();
-        let hover_t = ui.ctx().animate_bool_with_time(base_id.with("thumb"), hovered || dragging, 0.10);
-        let drag_t = ui.ctx().animate_bool_with_time(base_id.with("drag"), dragging, 0.10);
-        let readout_hov_t = ui
-            .ctx()
-            .animate_bool_with_time(base_id.with("readout_hov"), readout_hovered, 0.10);
+        let reduce_motion = crate::theme::is_reduce_motion(ui.ctx());
+        let hover_t = crate::theme::anim_bool(ui.ctx(), base_id.with("thumb"), hovered || dragging, 0.10, reduce_motion);
+        let drag_t = crate::theme::anim_bool(ui.ctx(), base_id.with("drag"), dragging, 0.10, reduce_motion);
+        let readout_hov_t =
+            crate::theme::anim_bool(ui.ctx(), base_id.with("readout_hov"), readout_hovered, 0.10, reduce_motion);
         let painter = ui.painter();
 
         // Label on left (soft serene contrast, smoothly brightening on interaction)
@@ -1356,8 +1394,13 @@ pub fn glass_card_frame<R>(
 pub const COLLAPSE_ANIM_S: f32 = 0.18;
 
 /// Open fraction (0..=1, eased out) of a collapsible region keyed by `id`.
+/// Snaps immediately (`0.0` or `1.0`) when *Reduce Motion* is enabled.
 pub fn collapse_t(ctx: &egui::Context, id: egui::Id, open: bool) -> f32 {
-    ctx.animate_bool_with_time_and_easing(id, open, COLLAPSE_ANIM_S, egui::emath::easing::cubic_out)
+    if crate::theme::is_reduce_motion(ctx) {
+        if open { 1.0 } else { 0.0 }
+    } else {
+        ctx.animate_bool_with_time_and_easing(id, open, COLLAPSE_ANIM_S, egui::emath::easing::cubic_out)
+    }
 }
 
 /// Runs `add_body` while `open_t > 0`, clipping the body to `open_t ×` its
@@ -1421,8 +1464,9 @@ pub fn collapsible_section<R>(
         ui.ctx().data_mut(|d| d.insert_persisted(section_id, is_open));
     }
 
+    let reduce_motion = crate::theme::is_reduce_motion(ui.ctx());
     let open_t = collapse_t(ui.ctx(), section_id.with("rot"), is_open);
-    let hov_t = ui.ctx().animate_bool_with_time(section_id.with("hov"), resp.hovered(), 0.10);
+    let hov_t = crate::theme::anim_bool(ui.ctx(), section_id.with("hov"), resp.hovered(), 0.10, reduce_motion);
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -1535,11 +1579,16 @@ pub fn collapsible_section_reset(
         }
     }
 
+    let reduce_motion = crate::theme::is_reduce_motion(ui.ctx());
     let open_t = collapse_t(ui.ctx(), section_id.with("rot"), is_open);
-    let hov_t = ui.ctx().animate_bool_with_time(section_id.with("hov"), toggle_resp.hovered(), 0.10);
-    let reset_hov_t = ui
-        .ctx()
-        .animate_bool_with_time(section_id.with("reset_hov"), modified && reset_hovered, 0.10);
+    let hov_t = crate::theme::anim_bool(ui.ctx(), section_id.with("hov"), toggle_resp.hovered(), 0.10, reduce_motion);
+    let reset_hov_t = crate::theme::anim_bool(
+        ui.ctx(),
+        section_id.with("reset_hov"),
+        modified && reset_hovered,
+        0.10,
+        reduce_motion,
+    );
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -2140,5 +2189,152 @@ mod slider_layout_tests {
         assert!(!heights[0].0);
         assert!(heights[1].0 && heights[1].1 > 40.0 && heights[1].1 < 70.0, "{heights:?}");
         assert!(heights[2].0 && heights[2].1 >= 100.0 && heights[2].1 < 108.0, "{heights:?}");
+    }
+
+    #[test]
+    fn slider_label_column_resets_on_locale_switch_and_inspector_narrowing() {
+        use crate::i18n::Language;
+        use crate::theme::SystemLook;
+
+        let ctx = egui::Context::default();
+        let p = Palette::new(SystemLook { dark: true, accent: None });
+
+        // Frame 1 (German, wide 320 pt inspector): wide German label grows column.
+        crate::theme::set_ui_language(&ctx, Language::German);
+        let mut de_need = 0.0_f32;
+        let mut full = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                de_need = slider_label_need(ui, 92.0, 300.0);
+                let mut v = 0.0_f32;
+                let _ = precision_slider(ui, &p, "s1", "Dynamische Helligkeit", &mut v, -1.0..=1.0, 0.0, 2, "");
+            },
+        );
+        full.textures_delta.clear();
+        assert!(de_need >= 92.0);
+
+        // Frame 2 (switch DE -> EN at same width): cached width must immediately reset to short English label.
+        crate::theme::set_ui_language(&ctx, Language::English);
+        let mut en_need = 0.0_f32;
+        let mut full2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                en_need = slider_label_need(ui, 44.0, 300.0);
+            },
+        );
+        full2.textures_delta.clear();
+        assert!(
+            (en_need - 44.0).abs() < 0.01,
+            "SliderLabelColumn must reset immediately on DE -> EN locale switch, got {en_need}"
+        );
+
+        // Frame 3 (same EN locale, wide width with a 90 pt label, then Frame 4 narrowed to 210 pt):
+        // narrowing the inspector must reset the bucket so column doesn't stay stuck at 90 pt.
+        let mut full3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = slider_label_need(ui, 90.0, 300.0);
+            },
+        );
+        full3.textures_delta.clear();
+
+        let mut narrow_need = 0.0_f32;
+        let mut full4 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(210.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                narrow_need = slider_label_need(ui, 46.0, 200.0);
+            },
+        );
+        full4.textures_delta.clear();
+        assert!(
+            (narrow_need - 46.0).abs() < 0.01,
+            "SliderLabelColumn must reset when inspector width bucket shrinks, got {narrow_need}"
+        );
+    }
+
+    #[test]
+    fn collapsible_section_snaps_immediately_when_reduce_motion_is_enabled() {
+        use crate::theme::SystemLook;
+
+        let ctx = egui::Context::default();
+        let p = Palette::new(SystemLook { dark: true, accent: None });
+        crate::theme::set_reduce_motion(&ctx, true);
+
+        let id = egui::Id::unique("reduce-motion-snap-test");
+        assert_eq!(collapse_t(&ctx, id, false), 0.0);
+        assert_eq!(collapse_t(&ctx, id, true), 1.0);
+        assert_eq!(collapse_t(&ctx, id, false), 0.0);
+
+        // Toggle a `collapsible_section` open by clicking its header: body must reach full height
+        // on the very same frame without intermediate animation frames.
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 400.0));
+        let mut header_center = Pos2::ZERO;
+        let mut ran_closed = false;
+        let mut full1 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                let before = ui.cursor().min;
+                let res = collapsible_section(ui, &p, "rm_sec", "Tone", false, None, |ui| {
+                    ui.allocate_space(Vec2::new(100.0, 80.0));
+                    true
+                });
+                ran_closed = res.is_some();
+                header_center = Pos2::new(before.x + 40.0, before.y + 13.0);
+            },
+        );
+        full1.textures_delta.clear();
+        assert!(!ran_closed);
+
+        // Click header to open
+        let mut body_h = 0.0_f32;
+        let mut ran_open = false;
+        let mut full2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(header_center),
+                    egui::Event::PointerButton {
+                        pos: header_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: header_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let start_y = ui.cursor().min.y;
+                let res = collapsible_section(ui, &p, "rm_sec", "Tone", false, None, |ui| {
+                    ui.allocate_space(Vec2::new(100.0, 80.0));
+                    true
+                });
+                ran_open = res.is_some();
+                body_h = ui.cursor().min.y - start_y;
+            },
+        );
+        full2.textures_delta.clear();
+        assert!(ran_open, "collapsible_section must open immediately on click with reduce_motion");
+        assert!(
+            body_h >= 26.0 + 80.0,
+            "collapsible_section must snap to full height with zero animation under reduce_motion, got {body_h}"
+        );
     }
 }

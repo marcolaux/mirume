@@ -52,6 +52,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     let window_rect = ui.max_rect();
     let glass_active = f.settings.liquid_glass_transparency && !st.extra.reduce_transparency;
     crate::theme::set_liquid_glass_active(ui.ctx(), glass_active);
+    crate::theme::set_reduce_motion(ui.ctx(), st.extra.reduce_motion);
+    crate::theme::set_reduce_transparency(ui.ctx(), st.extra.reduce_transparency);
+    crate::theme::set_ui_language(ui.ctx(), f.tr.language());
     // Reset per-frame inspector straighten-drag flag before Inspector widgets run.
     st.straighten_dragging = false;
 
@@ -91,12 +94,25 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
         ui.ctx().memory_mut(|mem| mem.move_focus(egui::FocusDirection::None));
     }
 
-    // Borderless Swift-exact layout with silky 120 Hz slide animations (0% idle CPU):
+    // Borderless Swift-exact layout with silky 120 Hz slide animations (0% idle CPU);
+    // snaps immediately when *Reduce Motion* is active:
     // - Sidebar glides edge-to-edge on the left (owning top-left traffic lights + `+` + toggle).
     // - Inspector glides edge-to-edge on the right (works even in Focus Mode!).
     let want_sidebar = !st.focus_mode && st.sidebar;
-    let sidebar_t = ui.ctx().animate_bool_with_time(egui::Id::unique("sidebar-panel-slide"), want_sidebar, 0.20);
-    let inspector_t = ui.ctx().animate_bool_with_time(egui::Id::unique("inspector-panel-slide"), st.inspector, 0.20);
+    let sidebar_t = crate::theme::anim_bool(
+        ui.ctx(),
+        egui::Id::unique("sidebar-panel-slide"),
+        want_sidebar,
+        0.20,
+        st.extra.reduce_motion,
+    );
+    let inspector_t = crate::theme::anim_bool(
+        ui.ctx(),
+        egui::Id::unique("inspector-panel-slide"),
+        st.inspector,
+        0.20,
+        st.extra.reduce_motion,
+    );
 
     if sidebar_t > 0.001 {
         sidebar::show_animated(ui, st, &f, &mut out, sidebar_t);
@@ -322,7 +338,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
         }
 
         if st.hovered_files > 0 {
-            drop_overlay(ui, full_rect, st.hovered_files, &f);
+            drop_overlay(ui, full_rect, st.hovered_files, st.extra.reduce_transparency, &f);
         }
     });
 
@@ -531,10 +547,12 @@ fn update_focus_inspector_peek(
     }
     ctx.data_mut(|d| d.insert_temp(timer_id, timer));
 
-    let peek_t = ctx.animate_bool_with_time(
+    let peek_t = crate::theme::anim_bool(
+        ctx,
         egui::Id::unique("focus-inspector-peek-slide"),
         st.focus_mode && !st.inspector && st.inspector_peeked,
         0.18,
+        st.extra.reduce_motion,
     );
     if peek_t > 0.01 {
         let peek_w = st.inspector_width.clamp(inspector::MIN_WIDTH, inspector::MAX_WIDTH);
@@ -565,7 +583,13 @@ fn paint_floating_leading_chrome(
     let x = hit_rect.min.x;
     let y = hit_rect.min.y;
     let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| hit_rect.expand(4.0).contains(pos));
-    let hover_t = ctx.animate_bool_with_time(egui::Id::unique("floating-leading-hover"), hovered, 0.14);
+    let hover_t = crate::theme::anim_bool(
+        ctx,
+        egui::Id::unique("floating-leading-hover"),
+        hovered,
+        0.14,
+        crate::theme::is_reduce_motion(ctx),
+    );
 
     let area_resp = egui::Area::new(egui::Id::unique("floating-leading-chrome"))
         .order(Order::Foreground)
@@ -635,7 +659,8 @@ fn paint_floating_trailing_chrome(
     let x = hit_rect.min.x;
     let y = hit_rect.min.y;
     let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| hit_rect.expand(4.0).contains(pos));
-    let hover_t = ctx.animate_bool_with_time(egui::Id::unique("floating-trailing-hover"), hovered, 0.14);
+    let reduce_motion = crate::theme::is_reduce_motion(ctx);
+    let hover_t = crate::theme::anim_bool(ctx, egui::Id::unique("floating-trailing-hover"), hovered, 0.14, reduce_motion);
 
     egui::Area::new(egui::Id::unique("floating-trailing-chrome"))
         .order(Order::Foreground)
@@ -656,7 +681,8 @@ fn paint_floating_trailing_chrome(
                 }
             });
             // Single-button pill -> interactive_press animates smoothly on press!
-            let press_t = ctx.animate_bool_with_time(egui::Id::unique("floating-trailing-press"), pressed, 0.08);
+            let press_t =
+                crate::theme::anim_bool(ctx, egui::Id::unique("floating-trailing-press"), pressed, 0.08, reduce_motion);
             if glass && glass_active && opacity >= 0.01 {
                 widgets::emit_glass_pill(
                     out,
@@ -896,10 +922,16 @@ fn moving_panel(ui: &mut egui::Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>)
 /// Two-zone Finder drop target (`FinderDropOverlay.swift` parity):
 /// left half `"Copy & Import…"` (`Icon::FolderOpen`) vs right half `"Add in Place"` (`Icon::Plus`),
 /// highlighting whichever half the pointer hovers.
-fn drop_overlay(ui: &mut egui::Ui, rect: Rect, count: usize, f: &Frame<'_>) {
+/// Renders strictly opaque surfaces when *Reduce Transparency* is enabled.
+fn drop_overlay(ui: &mut egui::Ui, rect: Rect, count: usize, reduce_transparency: bool, f: &Frame<'_>) {
     let p = f.palette;
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(if p.dark { 116 } else { 44 }));
+    let scrim = if reduce_transparency {
+        crate::design::blend_over_opaque(p.content, Color32::BLACK, if p.dark { 0.35 } else { 0.10 })
+    } else {
+        Color32::from_black_alpha(if p.dark { 116 } else { 44 })
+    };
+    painter.rect_filled(rect, 0.0, scrim);
 
     let pad = 24.0;
     let avail = rect.shrink(pad);
@@ -940,7 +972,13 @@ fn drop_overlay(ui: &mut egui::Ui, rect: Rect, count: usize, f: &Frame<'_>) {
         ),
     ] {
         let radius = 20.0;
-        let base_fill = if is_active {
+        let base_fill = if reduce_transparency {
+            if is_active {
+                crate::design::blend_over_opaque(p.surface_elevated, p.accent, if p.dark { 0.18 } else { 0.12 })
+            } else {
+                p.surface_elevated
+            }
+        } else if is_active {
             if p.dark {
                 Color32::from_rgba_unmultiplied(0x28, 0x2c, 0x36, 236)
             } else {
@@ -951,7 +989,9 @@ fn drop_overlay(ui: &mut egui::Ui, rect: Rect, count: usize, f: &Frame<'_>) {
         };
         painter.rect_filled(zone_rect, radius, base_fill);
         if is_active {
-            painter.rect_filled(zone_rect, radius, p.accent.gamma_multiply(0.16));
+            if !reduce_transparency {
+                painter.rect_filled(zone_rect, radius, p.accent.gamma_multiply(0.16));
+            }
             painter.rect_stroke(zone_rect, radius, Stroke::new(2.5, p.accent), StrokeKind::Inside);
         } else {
             dashed_round_rect(painter, zone_rect, radius, Stroke::new(1.5, p.tertiary));

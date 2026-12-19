@@ -94,6 +94,42 @@ pub fn is_liquid_glass_active(ctx: &egui::Context) -> bool {
         .unwrap_or(true)
 }
 
+/// Records whether macOS *Reduce Motion* is active for the current frame.
+pub fn set_reduce_motion(ctx: &egui::Context, reduce: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mirume-reduce-motion"), reduce));
+}
+
+/// Returns `true` when *Reduce Motion* is active for the current frame
+/// (defaults to `false` when unset in standalone tests).
+pub fn is_reduce_motion(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("mirume-reduce-motion")))
+        .unwrap_or(false)
+}
+
+/// Records whether *Reduce Transparency* is active for the current frame.
+pub fn set_reduce_transparency(ctx: &egui::Context, reduce: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mirume-reduce-transparency"), reduce));
+}
+
+/// Returns `true` when *Reduce Transparency* is active for the current frame
+/// (defaults to `false` when unset in standalone tests).
+pub fn is_reduce_transparency(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("mirume-reduce-transparency")))
+        .unwrap_or(false)
+}
+
+/// Records the active UI locale for the current frame so cached label-width
+/// metrics (e.g. `SliderLabelColumn`) reset cleanly on language switch.
+pub fn set_ui_language(ctx: &egui::Context, lang: crate::i18n::Language) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mirume-ui-language"), lang));
+}
+
+/// Returns the active UI locale recorded for the current frame (defaults to English).
+pub fn ui_language(ctx: &egui::Context) -> crate::i18n::Language {
+    ctx.data(|d| d.get_temp::<crate::i18n::Language>(egui::Id::unique("mirume-ui-language")))
+        .unwrap_or(crate::i18n::Language::English)
+}
+
 /// Solid high-contrast fallback fill + 1 px hairline rim used ONLY when
 /// `!settings.liquid_glass_transparency || reduce_transparency`.
 pub fn solid_glass_fallback_colors(is_light_surround: bool, hover: f32, opacity: f32) -> (Color32, Color32) {
@@ -321,7 +357,7 @@ impl Palette {
         } else {
             Self {
                 dark: false,
-                window: Color32::from_rgb(0xff, 0xff, 0xff),
+                window: Color32::from_rgb(0xf5, 0xf5, 0xf7),
                 bar: Color32::from_rgb(0xf3, 0xf3, 0xf5),
                 toolbar: Color32::from_rgb(0xf5, 0xf5, 0xf7),
                 panel: Color32::from_rgb(0xee, 0xee, 0xf0),
@@ -341,7 +377,7 @@ impl Palette {
                 pill_bg: Color32::from_rgba_unmultiplied(0xeb, 0xeb, 0xee, 236),
                 pill_active: Color32::from_rgb(0xff, 0xff, 0xff),
                 pill_stroke: Color32::from_black_alpha(24),
-                surface_elevated: Color32::from_rgb(0xf4, 0xf4, 0xf6),
+                surface_elevated: Color32::from_rgb(0xff, 0xff, 0xff),
                 hairline: Color32::from_black_alpha(20),
                 badge_bg: Color32::from_black_alpha(168),
                 star_gold: Color32::from_rgb(0xe0, 0x9b, 0x0f),
@@ -508,5 +544,22 @@ mod tests {
         assert_ne!(dark.pill_bg, light.pill_bg);
         assert_ne!(dark.sidebar_selected, light.sidebar_selected);
         assert_ne!(dark.surface_elevated, light.surface_elevated);
+    }
+
+    #[test]
+    fn light_mode_surface_elevated_is_brighter_than_window() {
+        let light = Palette::new(SystemLook { dark: false, accent: None });
+        assert_eq!(light.window, Color32::from_rgb(0xf5, 0xf5, 0xf7));
+        assert_eq!(light.surface_elevated, Color32::from_rgb(0xff, 0xff, 0xff));
+        let luma = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
+        assert!(
+            luma(light.surface_elevated) > luma(light.window),
+            "Light-mode elevated cards must sit brighter than window canvas"
+        );
+        let dark = Palette::new(SystemLook { dark: true, accent: None });
+        assert!(
+            luma(dark.surface_elevated) > luma(dark.window),
+            "Dark-mode elevated cards must sit brighter than window canvas"
+        );
     }
 }

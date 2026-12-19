@@ -211,6 +211,9 @@ pub fn show_grid_pane_with_insets(
 
     let p = f.palette;
     let reduce_motion = st.extra.reduce_motion;
+    theme::set_reduce_motion(ui.ctx(), reduce_motion);
+    theme::set_reduce_transparency(ui.ctx(), st.extra.reduce_transparency);
+    theme::set_ui_language(ui.ctx(), f.tr.language());
     let mut top = area.min.y;
 
     // 1. Flat `.bar` GridHeaderBar (34 pt) spanning full `area.min.x .. area.max.x`
@@ -289,6 +292,15 @@ pub fn show_grid_pane_with_insets(
             ui.set_clip_rect(r.intersect(ui.clip_rect()));
             ui.multiply_opacity(claim_t);
             team_claim_bar(ui, st, f, out);
+        });
+        top = r.max.y;
+    }
+
+    if *f.scope == SidebarScope::MissingFiles && f.sidebar_data.missing_count > 0 && top < area.max.y {
+        let h = NOTICE_BAR_HEIGHT.min(area.max.y - top);
+        let r = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + h));
+        ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+            missing_files_relink_banner(ui, f, out);
         });
         top = r.max.y;
     }
@@ -1163,6 +1175,36 @@ pub fn team_claim_bar(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &mut Outpu
 // 5. Flat Left-Edge `52 pt` `DateTimelineScroller` (`DateTimelineScroller.swift`)
 // ============================================================================
 
+/// Inline flat `.bar` notice shown in the Missing Files view so Relink stays 1 click away
+/// without auto-popping the modal when selecting Missing Files in the sidebar.
+fn missing_files_relink_banner(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
+    let p = f.palette;
+    let title = format!("{} ({})", f.tr.t("sidebar-missing"), f.sidebar_data.missing_count);
+    let locate_label = f.tr.t("ctx-locate-missing");
+    crate::design::notice_bar(
+        ui,
+        p,
+        NOTICE_BAR_HEIGHT,
+        crate::design::SemanticTone::Warning,
+        Icon::Warning,
+        &title,
+        None,
+        |ui| {
+            if crate::design::button(
+                ui,
+                p,
+                &locate_label,
+                crate::design::ButtonVariant::Primary,
+                crate::design::ButtonSize::Small,
+            )
+            .clicked()
+            {
+                out.actions.push(Action::OpenRelinkSheet);
+            }
+        },
+    );
+}
+
 /// Inline flat `.bar` confirmation banner for `"Empty Bin…"` (`st.confirm_empty_bin`).
 fn empty_bin_confirm_banner(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
@@ -1642,9 +1684,9 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
         if let Some(cur_pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().input(|i| i.pointer.latest_pos())) {
             let scroll_dy = st.extra.grid_scroll_pts - st.grid_marquee_origin_scroll;
             let visual_origin = Pos2::new(origin.x, origin.y - scroll_dy);
-            let vis_min_pt = Pos2::new(visual_origin.x.min(cur_pos.x), visual_origin.y.min(cur_pos.y));
-            let vis_max_pt = Pos2::new(visual_origin.x.max(cur_pos.x), visual_origin.y.max(cur_pos.y));
-            let marquee_rect = Rect::from_min_max(vis_min_pt, vis_max_pt).intersect(rect);
+            let min_pt = Pos2::new(visual_origin.x.min(cur_pos.x), visual_origin.y.min(cur_pos.y));
+            let max_pt = Pos2::new(visual_origin.x.max(cur_pos.x), visual_origin.y.max(cur_pos.y));
+            let marquee_rect = Rect::from_min_max(min_pt, max_pt).intersect(rect);
 
             if marquee_rect.is_positive() {
                 let painter = ui.painter().with_clip_rect(rect);
@@ -1652,8 +1694,6 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
                 painter.rect_stroke(marquee_rect, CornerRadius::same(2), Stroke::new(1.0, p.accent), StrokeKind::Inside);
             }
 
-            let min_pt = Pos2::new(origin.x.min(cur_pos.x), origin.y.min(cur_pos.y));
-            let max_pt = Pos2::new(origin.x.max(cur_pos.x), origin.y.max(cur_pos.y));
             let local_min = to_local(min_pt);
             let local_max = to_local(max_pt);
             out.actions.push(Action::GridMarqueeSelect {

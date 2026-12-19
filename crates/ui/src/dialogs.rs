@@ -29,17 +29,19 @@ use crate::design::{
 use crate::i18n::Language;
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, Appearance, Frame, Output, Settings, SettingsTab, SurroundBg, UpdateChannelUi, UpdatePhaseUi, WindowUi,
+    Action, Appearance, Frame, Output, PaneContentKind, Settings, SettingsTab, SurroundBg, UpdateChannelUi,
+    UpdatePhaseUi, WindowUi,
 };
 use crate::theme::{self, Palette, color_label_rgb, semibold};
+use crate::widgets;
 
 static PRESET_UID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Renders every open modal sheet and floating progress pill for the window.
 pub fn show_all_dialogs(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let ctx = ui.ctx();
-    let reduce_motion = st.extra.reduce_motion;
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mirume-reduce-motion"), reduce_motion));
+    theme::set_reduce_motion(ctx, st.extra.reduce_motion);
+    theme::set_reduce_transparency(ctx, st.extra.reduce_transparency);
     smart_album_editor_sheet(ctx, st, f, out);
     multi_recipe_export_sheet(ctx, st, f, out);
     export_progress_pill(ctx, st, f, out);
@@ -1194,6 +1196,15 @@ pub fn export_progress_pill(ctx: &egui::Context, st: &WindowUi, f: &Frame<'_>, o
     }
 
     let p = f.palette;
+    let in_viewer = f.viewing
+        || st.force_viewer
+        || st.extra.workspace_tree.focused_pane_kind() == Some(PaneContentKind::Viewer);
+    let is_light = if in_viewer {
+        theme::surround_is_light(f.surround_bg)
+    } else {
+        !p.dark
+    };
+    let ink = widgets::glass_ink_palette(p, is_light);
     let content_rect = ctx.content_rect();
     let anchor = Pos2::new(content_rect.min.x + 14.0, (content_rect.max.y - 16.0).max(content_rect.min.y + 44.0));
 
@@ -1207,18 +1218,18 @@ pub fn export_progress_pill(ctx: &egui::Context, st: &WindowUi, f: &Frame<'_>, o
             let frac = done as f32 / total as f32;
             let pill_size = Vec2::new(224.0, 32.0);
             let (rect, _) = ui.allocate_exact_size(pill_size, Sense::hover());
-            theme::emit_glass_pill(ui, out, rect, !p.dark, 0.0, 0.0, 1.0);
+            theme::emit_glass_pill(ui, out, rect, is_light, 0.0, 0.0, 1.0);
 
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(rect.shrink2(Vec2::new(10.0, 4.0)))
                     .layout(Layout::left_to_right(Align::Center)),
                 |ui| {
-                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                    ui.add(egui::Spinner::new().size(12.0).color(ink.accent));
                     ui.label(
                         RichText::new(format!("Exporting {done} / {total}"))
                             .size(11.5)
-                            .color(p.text),
+                            .color(ink.text),
                     );
                     ui.add(egui::ProgressBar::new(frac).desired_width(64.0).desired_height(6.0));
                 },
