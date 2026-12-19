@@ -718,11 +718,19 @@ pub struct ImportSheetState {
     pub destination: Option<PathBuf>,
     pub subfolder_template: String,
     pub copy_companions: bool,
+    pub date_prefix_names: bool,
+    pub skip_duplicates: bool,
     pub eject_after: bool,
+    /// Total files discovered in the source (or to import).
     pub discovered_count: usize,
+    pub discovered_groups: usize,
+    pub already_imported_count: usize,
     pub running: bool,
+    pub activity_id: Option<u64>,
     pub completed: usize,
+    pub total_files: usize,
     pub status: Option<String>,
+    pub status_is_error: bool,
 }
 
 impl Default for ImportSheetState {
@@ -733,11 +741,18 @@ impl Default for ImportSheetState {
             destination: None,
             subfolder_template: "{YYYY}/{YYYY}-{MM}-{DD}".to_owned(),
             copy_companions: true,
+            date_prefix_names: false,
+            skip_duplicates: true,
             eject_after: false,
             discovered_count: 0,
+            discovered_groups: 0,
+            already_imported_count: 0,
             running: false,
+            activity_id: None,
             completed: 0,
+            total_files: 0,
             status: None,
+            status_is_error: false,
         }
     }
 }
@@ -2065,6 +2080,8 @@ pub enum Action {
         destination: PathBuf,
         subfolder_template: String,
         copy_companions: bool,
+        date_prefix_names: bool,
+        skip_duplicates: bool,
         eject_after: bool,
     },
     EjectVolume(PathBuf),

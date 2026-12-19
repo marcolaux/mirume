@@ -103,6 +103,15 @@ impl CardImportRequest {
     }
 }
 
+/// Summary of a discovered import source before copying starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportDiscoverySummary {
+    pub groups: usize,
+    pub total_files: usize,
+    pub outstanding_files: usize,
+    pub already_imported_files: usize,
+}
+
 /// Summary of a completed verified import run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CardImportReport {
@@ -111,6 +120,7 @@ pub struct CardImportReport {
     pub files_skipped: usize,
     pub bytes_copied: u64,
     pub destinations: Vec<PathBuf>,
+    pub cancelled: bool,
     pub ejected: bool,
     pub eject_error: Option<String>,
 }
@@ -674,6 +684,36 @@ impl Session {
         Ok(ImportGroup::group_by_stem(files))
     }
 
+    /// Discovers import groups under `source` and summarizes group, total,
+    /// outstanding, and already-imported file counts.
+    pub fn summarize_import_source(
+        &self,
+        source: &Path,
+        copy_companions: bool,
+    ) -> Result<ImportDiscoverySummary, CommandError> {
+        let groups = self.discover_import_groups(source)?;
+        let mut total_files = 0usize;
+        let mut outstanding_files = 0usize;
+        for g in &groups {
+            total_files += g
+                .members
+                .iter()
+                .filter(|m| copy_companions || m.is_displayable)
+                .count();
+            outstanding_files += g
+                .outstanding()
+                .into_iter()
+                .filter(|m| copy_companions || m.is_displayable)
+                .count();
+        }
+        Ok(ImportDiscoverySummary {
+            groups: groups.len(),
+            total_files,
+            outstanding_files,
+            already_imported_files: total_files.saturating_sub(outstanding_files),
+        })
+    }
+
     /// Executes a streaming SHA-256 verified import with `RAW+JPG+XMP` stem grouping,
     /// automatic duplicate skipping (`is_already_imported`), strict [`WriteGate`] protection
     /// on the source card, optional library auto-add/scan, and optional volume ejection.
@@ -690,6 +730,20 @@ impl Session {
         &mut self,
         req: &CardImportRequest,
         skip_duplicates: bool,
+        on_progress: impl FnMut(usize, usize),
+    ) -> Result<CardImportReport, CommandError> {
+        let never_cancel = std::sync::atomic::AtomicBool::new(false);
+        self.run_verified_import_cancellable(req, skip_duplicates, &never_cancel, on_progress)
+    }
+
+    /// Like [`Self::run_verified_import_with_options`], supporting cooperative cancellation
+    /// via `cancel`. Already-verified files remain intact; cancellation skips remaining
+    /// files and suppresses automatic volume ejection.
+    pub fn run_verified_import_cancellable(
+        &mut self,
+        req: &CardImportRequest,
+        skip_duplicates: bool,
+        cancel: &std::sync::atomic::AtomicBool,
         mut on_progress: impl FnMut(usize, usize),
     ) -> Result<CardImportReport, CommandError> {
         if crate::is_under_immich_marker(&req.destination) {
@@ -758,8 +812,13 @@ impl Session {
 
         let mut report = CardImportReport { groups_discovered: groups.len(), ..CardImportReport::default() };
         let mut done = 0usize;
+        on_progress(0, total_files);
 
-        for group in &groups {
+        'groups: for group in &groups {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                report.cancelled = true;
+                break;
+            }
             let all_wanted_count = group
                 .members
                 .iter()
@@ -789,6 +848,10 @@ impl Session {
             let base = group.free_base_name(&desired_base, &folder);
 
             for member in members {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    report.cancelled = true;
+                    break 'groups;
+                }
                 let src_path = source_canon.join(&member.relative_path);
                 let suffix = member.filename.get(group.stem.len()..).unwrap_or("");
                 let target_path = folder.join(format!("{base}{suffix}"));
@@ -831,7 +894,7 @@ impl Session {
             }
         }
 
-        if req.eject_after {
+        if req.eject_after && !report.cancelled {
             match eject_volume(&source_canon) {
                 Ok(()) => report.ejected = true,
                 Err(e) => report.eject_error = Some(e.to_string()),

@@ -25,8 +25,8 @@ pub use immich_service::{ImmichConfigInput, is_under_immich_marker};
 pub use team_folder::{SegmentContents, TeamFolder, TeamFolderError};
 pub use team_sync::{ClaimOutcome, TeamPhase, TeamStatus, TeamSync};
 pub use workflow::{
-    CardImportReport, CardImportRequest, ForeignXmpInfo, ProjectInfo, QueryScope, TrashHistory,
-    detect_foreign_xmp_with, detect_log_profile_with, file_modified_secs, smart_album_matching_keys,
+    CardImportReport, CardImportRequest, ForeignXmpInfo, ImportDiscoverySummary, ProjectInfo, QueryScope,
+    TrashHistory, detect_foreign_xmp_with, detect_log_profile_with, file_modified_secs, smart_album_matching_keys,
 };
 
 use std::collections::{HashMap, HashSet};

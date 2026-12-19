@@ -1318,7 +1318,8 @@ fn metadata_label(m: ExportMetadataPolicy) -> &'static str {
 // ============================================================================
 
 /// Card / Folder Import sheet with `{YYYY}/{YYYY}-{MM}-{DD}` subfolder preview,
-/// companion grouping, auto-eject, and verified SHA-256 progress bar.
+/// companion grouping, date-prefix naming, duplicate skipping, auto-eject,
+/// live verified SHA-256 progress bar, and cancellation.
 pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     if !st.import_sheet.open {
         return;
@@ -1328,22 +1329,22 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
     let mut open = st.import_sheet.open;
     let mut cancel_clicked = false;
     let mut run_import = false;
-    if consume_escape(ctx) {
+    if !st.import_sheet.running && consume_escape(ctx) {
         open = false;
     }
 
     let s = &mut st.import_sheet;
-    let sheet_title = ("Import Media").to_string();
+    let sheet_title = f.tr.t("import-title");
     let fx = SheetFx::begin(ctx, "mirume-import-sheet");
     fx
         .window(ctx, p, &sheet_title)
         .open(&mut open)
         .resizable(false)
-        .fixed_size([480.0, 0.0])
+        .fixed_size([500.0, 0.0])
         .show(ctx, |ui| {
             fx.enter(ui, p, Some(&sheet_title));
             egui::Grid::new("import-sheet-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-                ui.label(RichText::new("Source").color(p.secondary));
+                ui.label(RichText::new(f.tr.t("import-source")).color(p.secondary));
                 ui.horizontal(|ui| {
                     let src_text = s
                         .source
@@ -1351,13 +1352,13 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "No card or folder selected".to_owned());
                     ui.label(RichText::new(src_text).size(12.0).color(p.text));
-                    if ui.button("Choose…").clicked() {
+                    if ui.add_enabled(!s.running, egui::Button::new("Choose…")).clicked() {
                         out.actions.push(Action::PickImportSource);
                     }
                 });
                 ui.end_row();
 
-                ui.label(RichText::new("Destination").color(p.secondary));
+                ui.label(RichText::new(f.tr.t("import-destination")).color(p.secondary));
                 ui.horizontal(|ui| {
                     let dst_text = s
                         .destination
@@ -1365,22 +1366,35 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "Choose destination folder…".to_owned());
                     ui.label(RichText::new(dst_text).size(12.0).color(p.text));
-                    if ui.button("Choose…").clicked() {
+                    if ui.add_enabled(!s.running, egui::Button::new("Choose…")).clicked() {
                         out.actions.push(Action::PickImportDestination);
                     }
                 });
                 ui.end_row();
 
-                ui.label(RichText::new("Subfolder").color(p.secondary));
+                ui.label(RichText::new(f.tr.t("import-subfolder")).color(p.secondary));
                 ui.vertical(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut s.subfolder_template).desired_width(260.0));
-                    let preview = s
+                    ui.add_enabled(
+                        !s.running,
+                        egui::TextEdit::singleline(&mut s.subfolder_template).desired_width(280.0),
+                    );
+                    let preview_sub = s
                         .subfolder_template
+                        .trim()
                         .replace("{YYYY}", "2026")
                         .replace("{MM}", "12")
-                        .replace("{DD}", "13");
+                        .replace("{DD}", "13")
+                        .replace("{year}", "2026")
+                        .replace("{month}", "12")
+                        .replace("{day}", "2026-12-13");
+                    let sample_name = if s.date_prefix_names { "20261213_DSC00042.ARW" } else { "DSC00042.ARW" };
+                    let preview_path = if preview_sub.is_empty() {
+                        sample_name.to_owned()
+                    } else {
+                        format!("{preview_sub}/{sample_name}")
+                    };
                     ui.label(
-                        RichText::new(format!("Preview: {preview}/DSC00042.ARW"))
+                        RichText::new(format!("Preview: {preview_path}"))
                             .font(FontId::new(11.0, FontFamily::Monospace))
                             .color(p.accent),
                     );
@@ -1388,19 +1402,32 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                 ui.end_row();
 
                 ui.label("");
-                ui.vertical(|ui| {
-                    ui.checkbox(&mut s.copy_companions, "Group RAW+JPEG+XMP companions");
-                    ui.checkbox(&mut s.eject_after, "Eject card when finished");
+                ui.add_enabled_ui(!s.running, |ui| {
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut s.copy_companions, f.tr.t("import-companions"));
+                        ui.checkbox(&mut s.date_prefix_names, f.tr.t("import-date-prefix"));
+                        ui.checkbox(&mut s.skip_duplicates, f.tr.t("import-skip-duplicates"));
+                        ui.checkbox(&mut s.eject_after, f.tr.t("import-eject-after"));
+                    });
                 });
                 ui.end_row();
             });
 
             if s.discovered_count > 0 || s.running {
                 ui.add_space(8.0);
-                let total = s.discovered_count.max(1);
-                let frac = (s.completed as f32 / total as f32).clamp(0.0, 1.0);
+                let total = if s.total_files > 0 { s.total_files } else { s.discovered_count }.max(1);
+                let frac = if s.running {
+                    (s.completed as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let bar_text = if s.running {
-                    format!("Verifying SHA-256: {} / {}", s.completed, s.discovered_count)
+                    format!("Verifying SHA-256: {} / {}", s.completed, total)
+                } else if s.already_imported_count > 0 {
+                    format!(
+                        "{} files discovered ({} already in library)",
+                        s.discovered_count, s.already_imported_count
+                    )
                 } else {
                     format!("{} files discovered", s.discovered_count)
                 };
@@ -1409,14 +1436,15 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
 
             if let Some(status) = &s.status {
                 ui.add_space(6.0);
-                ui.label(RichText::new(status).size(11.5).color(p.secondary));
+                let color = if s.status_is_error { p.danger } else { p.secondary };
+                ui.label(RichText::new(status).size(11.5).color(color));
             }
 
             ui.add_space(12.0);
             let can_run = s.source.is_some() && s.destination.is_some() && !s.running;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let btn = egui::Button::new(
-                    RichText::new("Import")
+                    RichText::new(f.tr.t("import-run"))
                         .font(FontId::new(12.5, semibold()))
                         .color(p.on_accent),
                 )
@@ -1424,16 +1452,34 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                 if ui.add_enabled(can_run, btn).clicked() {
                     run_import = true;
                 }
-                if ui.button(f.tr.t("export-cancel")).clicked() {
+                let cancel_label = if s.running {
+                    f.tr.t("import-cancel-running")
+                } else {
+                    f.tr.t("export-cancel")
+                };
+                if ui.button(cancel_label).clicked() {
                     cancel_clicked = true;
                 }
             });
         });
 
     if cancel_clicked {
-        open = false;
+        if st.import_sheet.running {
+            if let Some(act_id) = st.import_sheet.activity_id {
+                out.actions.push(Action::CancelActivity(act_id));
+            }
+            st.import_sheet.status = Some("Cancelling…".to_owned());
+            st.import_sheet.status_is_error = false;
+        } else {
+            open = false;
+        }
     }
-    if open && st.import_sheet.source.is_some() && st.import_sheet.destination.is_some() && !st.import_sheet.running && enter_pressed_outside_multiline(ctx) {
+    if open
+        && st.import_sheet.source.is_some()
+        && st.import_sheet.destination.is_some()
+        && !st.import_sheet.running
+        && enter_pressed_outside_multiline(ctx)
+    {
         run_import = true;
     }
 
@@ -1445,6 +1491,8 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
             destination,
             subfolder_template: st.import_sheet.subfolder_template.clone(),
             copy_companions: st.import_sheet.copy_companions,
+            date_prefix_names: st.import_sheet.date_prefix_names,
+            skip_duplicates: st.import_sheet.skip_duplicates,
             eject_after: st.import_sheet.eject_after,
         });
     }

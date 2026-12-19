@@ -49,7 +49,7 @@ use mirume_develop::{
     MomentsQuality, SwiftMask, compute_histogram_cpu,
 };
 use mirume_fsio::copier::ImportNameScheme;
-use mirume_fsio::volume::VolumeWatcher;
+use mirume_fsio::volume::{VolumeEvent, VolumeWatcher};
 use mirume_fsio::write::WriteGate;
 use mirume_fsio::{LocalFs, SourceFs};
 use mirume_gpu::liquid_glass::LiquidGlassConfig;
@@ -72,9 +72,9 @@ use mirume_media::{
 };
 use mirume_ml::{AiMaskCache, Rgba8ImageView};
 use mirume_session::{
-    CardImportRequest, ImmichConfigInput, Item as SessionItem, ScanStats, Session, SessionAiMaskKind,
-    SessionCancelHandle, detect_foreign_xmp_with, detect_log_profile_with, estimate_auto_wb_relative,
-    pick_white_balance_at_relative, sample_color_range_at,
+    CardImportRequest, ImmichConfigInput, ImportDiscoverySummary, Item as SessionItem, ScanStats, Session,
+    SessionAiMaskKind, SessionCancelHandle, detect_foreign_xmp_with, detect_log_profile_with,
+    estimate_auto_wb_relative, pick_white_balance_at_relative, sample_color_range_at,
 };
 use mirume_ui::chrome::{
     self, Action, ActiveMagnifierUi, ActivityEntryUi, AiMaskRequestKind, AlbumEntry, AlbumGroupEntry, Appearance,
@@ -258,8 +258,14 @@ enum UserEvent {
     ExportFinished { window: WindowId, result: Result<String, String> },
     /// Background multi-recipe export finished.
     MultiExportFinished { window: WindowId, activity_id: u64, result: Result<String, String> },
+    /// Live per-file progress from a running verified import.
+    ImportProgress { window: WindowId, activity_id: u64, completed: usize, total: usize },
     /// Background verified import finished.
-    ImportFinished { window: WindowId, activity_id: u64, result: Result<String, String> },
+    ImportFinished { window: WindowId, activity_id: u64, result: Result<String, String>, eject_error: Option<String> },
+    /// OS volume mounted or unmounted (sent immediately by `VolumeWatcher` wakeup).
+    VolumeChanged(VolumeEvent),
+    /// Background volume eject finished.
+    VolumeEjectFinished { mount_path: PathBuf, activity_id: u64, result: Result<(), String> },
     /// Background duplicates scan finished.
     DuplicatesFinished { window: WindowId, activity_id: u64, result: Result<Vec<DuplicateGroupUi>, String> },
     /// Background activity progress update.
@@ -302,7 +308,7 @@ enum UserEvent {
     ImportDiscoveryReady {
         window: WindowId,
         source: PathBuf,
-        count: usize,
+        summary: ImportDiscoverySummary,
     },
     /// Background relink finished.
     RelinkFinished {
@@ -3318,6 +3324,8 @@ struct App {
     film_lut_notes: HashMap<String, FilmLutNotesUi>,
     reference_looks_ui: Vec<ReferenceLookUi>,
     camera_cards_ui: Vec<CameraCardUi>,
+    card_media_counts: HashMap<PathBuf, usize>,
+    active_import_sources: HashMap<u64, PathBuf>,
     recent_projects: Vec<PathBuf>,
     project_name: Option<String>,
     project_path: Option<PathBuf>,
@@ -3429,6 +3437,11 @@ impl App {
             }
             self.reference_looks_ui = build_reference_look_ui_list(&s);
             self.camera_cards_ui = build_camera_cards_ui(&s);
+            for card in &mut self.camera_cards_ui {
+                if let Some(&cnt) = self.card_media_counts.get(&card.mount_path) {
+                    card.media_count = cnt;
+                }
+            }
             self.can_put_back_trash = s.can_put_back_trash();
             if let Some(info) = s.project_info() {
                 self.project_name = Some(info.name);
@@ -6622,23 +6635,39 @@ impl App {
                         win.dirty = true;
                     }
                 }
-                Action::RunImport { source, destination, subfolder_template, copy_companions, eject_after } => {
-                    let (act_id, _cancel) = self.begin_activity(
+                Action::RunImport {
+                    source,
+                    destination,
+                    subfolder_template,
+                    copy_companions,
+                    date_prefix_names,
+                    skip_duplicates,
+                    eject_after,
+                } => {
+                    let (act_id, cancel) = self.begin_activity(
                         self.tr.t("cmd-library-import-media"),
                         format!("{} -> {}", source.display(), destination.display()),
-                        false,
+                        true,
                     );
+                    self.active_import_sources.insert(act_id, source.clone());
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.ui.import_sheet.running = true;
+                        win.ui.import_sheet.activity_id = Some(act_id);
                         win.ui.import_sheet.completed = 0;
+                        win.ui.import_sheet.total_files = 0;
                         win.ui.import_sheet.status = Some("Importing…".to_owned());
+                        win.ui.import_sheet.status_is_error = false;
                         win.dirty = true;
                     }
                     let req = CardImportRequest {
                         source,
                         destination,
                         subfolder_template,
-                        name_scheme: ImportNameScheme::Original,
+                        name_scheme: if date_prefix_names {
+                            ImportNameScheme::DatePrefix
+                        } else {
+                            ImportNameScheme::Original
+                        },
                         copy_companions,
                         eject_after,
                         auto_add_and_scan: true,
@@ -6648,7 +6677,7 @@ impl App {
                     let _ = std::thread::Builder::new().name("mirume-import".into()).spawn(move || {
                         let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
                         let p2 = proxy.clone();
-                        let res = s.run_verified_import(&req, move |done, total| {
+                        let res = s.run_verified_import_cancellable(&req, skip_duplicates, &cancel, move |done, total| {
                             let frac = (total > 0).then_some(done as f32 / total as f32);
                             let _ = p2.send_event(UserEvent::ActivityUpdate {
                                 id: act_id,
@@ -6657,28 +6686,65 @@ impl App {
                                 fraction: frac,
                                 finished: false,
                             });
+                            let _ = p2.send_event(UserEvent::ImportProgress {
+                                window: id,
+                                activity_id: act_id,
+                                completed: done,
+                                total,
+                            });
                         });
-                        let msg = res
-                            .map(|rep| {
-                                format!(
-                                    "Imported {} files ({} skipped, {:.1} MB){}",
-                                    rep.files_copied,
-                                    rep.files_skipped,
-                                    rep.bytes_copied as f64 / (1024.0 * 1024.0),
-                                    if rep.ejected { " · Ejected" } else { "" }
-                                )
-                            })
-                            .map_err(|e| e.to_string());
-                        let _ = proxy.send_event(UserEvent::ImportFinished { window: id, activity_id: act_id, result: msg });
+                        let (msg, eject_error) = match res {
+                            Ok(rep) => {
+                                let mb = rep.bytes_copied as f64 / (1024.0 * 1024.0);
+                                let mut line = if rep.cancelled {
+                                    format!(
+                                        "Stopped after importing {} files ({} skipped, {mb:.1} MB)",
+                                        rep.files_copied, rep.files_skipped
+                                    )
+                                } else {
+                                    format!(
+                                        "Imported {} files ({} skipped, {mb:.1} MB)",
+                                        rep.files_copied, rep.files_skipped
+                                    )
+                                };
+                                if rep.ejected {
+                                    line.push_str(" · Ejected");
+                                } else if let Some(ref err) = rep.eject_error {
+                                    line.push_str(&format!(" · Eject failed: {err}"));
+                                }
+                                (Ok(line), rep.eject_error)
+                            }
+                            Err(e) => (Err(e.to_string()), None),
+                        };
+                        let _ = proxy.send_event(UserEvent::ImportFinished {
+                            window: id,
+                            activity_id: act_id,
+                            result: msg,
+                            eject_error,
+                        });
                     });
                 }
                 Action::EjectVolume(mount_path) => {
+                    let label = mount_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| mount_path.display().to_string());
+                    let (act_id, _) = self.begin_activity(
+                        self.tr.t("sidebar-eject-card"),
+                        format!("Ejecting {label}…"),
+                        false,
+                    );
                     let proxy = self.proxy.clone();
                     let _ = std::thread::Builder::new().name("mirume-eject".into()).spawn(move || {
-                        if let Err(e) = mirume_fsio::volume::eject_volume(&mount_path) {
+                        let result = mirume_fsio::volume::eject_volume(&mount_path).map_err(|e| e.to_string());
+                        if let Err(ref e) = result {
                             eprintln!("mirume: eject {}: {e}", mount_path.display());
                         }
-                        let _ = proxy.send_event(UserEvent::TeamActionFinished);
+                        let _ = proxy.send_event(UserEvent::VolumeEjectFinished {
+                            mount_path,
+                            activity_id: act_id,
+                            result,
+                        });
                     });
                 }
                 Action::OpenRelinkSheet => {
@@ -10881,11 +10947,17 @@ impl App {
     }
 
     fn open_import_sheet_for(&mut self, id: WindowId, source: Option<PathBuf>) {
+        let mut copy_companions = true;
         if let Some(win) = self.windows.get_mut(&id) {
             win.ui.import_sheet.open = true;
+            win.ui.import_sheet.status_is_error = false;
+            copy_companions = win.ui.import_sheet.copy_companions;
             if let Some(src) = &source {
                 win.ui.import_sheet.source = Some(src.clone());
                 win.ui.import_sheet.discovered_count = 0;
+                win.ui.import_sheet.discovered_groups = 0;
+                win.ui.import_sheet.already_imported_count = 0;
+                win.ui.import_sheet.total_files = 0;
                 win.ui.import_sheet.status = Some("Scanning source folder…".to_owned());
             } else {
                 win.ui.import_sheet.status = None;
@@ -10893,24 +10965,85 @@ impl App {
             win.dirty = true;
         }
         if let Some(src) = source {
-            self.spawn_import_discovery(id, src);
+            self.spawn_import_discovery(id, src, copy_companions);
         }
     }
 
-    fn spawn_import_discovery(&self, id: WindowId, source: PathBuf) {
+    fn spawn_import_discovery(&self, id: WindowId, source: PathBuf, copy_companions: bool) {
         let session = Arc::clone(&self.session);
         let proxy = self.proxy.clone();
         let _ = std::thread::Builder::new().name("mirume-import-discover".into()).spawn(move || {
-            let count = {
+            let summary = {
                 let s = session.lock().unwrap_or_else(|e| e.into_inner());
-                s.discover_import_groups(&source).map_or(0, |g| g.len())
+                s.summarize_import_source(&source, copy_companions).unwrap_or_default()
             };
             let _ = proxy.send_event(UserEvent::ImportDiscoveryReady {
                 window: id,
                 source,
-                count,
+                summary,
             });
         });
+    }
+
+    fn handle_volume_events(&mut self, events: &[VolumeEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            if let VolumeEvent::Unmounted(unmounted_path) = ev {
+                self.card_media_counts.retain(|p, _| !p.starts_with(unmounted_path));
+
+                // Cancel any active import reading from the unmounted volume.
+                let affected_imports: Vec<u64> = self
+                    .active_import_sources
+                    .iter()
+                    .filter(|(_, src)| src.starts_with(unmounted_path))
+                    .map(|(&act_id, _)| act_id)
+                    .collect();
+                for act_id in affected_imports {
+                    if let Some(token) = self.activity_cancellers.get(&act_id) {
+                        token.store(true, Ordering::Release);
+                    }
+                    self.update_activity(act_id, None, "Volume unmounted — stopping import…".to_owned(), None, false);
+                }
+
+                for win in self.windows.values_mut() {
+                    let mut scope_changed = false;
+                    win.workspace.for_each_tab_mut(|tab| {
+                        if let SidebarScope::CameraCard(p) = &tab.scope
+                            && p.starts_with(unmounted_path)
+                        {
+                            tab.scope = SidebarScope::AllMedia;
+                            scope_changed = true;
+                        }
+                        let before = tab.multi_scopes.len();
+                        tab.multi_scopes.retain(|s| !matches!(s, SidebarScope::CameraCard(p) if p.starts_with(unmounted_path)));
+                        if tab.multi_scopes.len() != before {
+                            scope_changed = true;
+                        }
+                    });
+                    if scope_changed {
+                        win.activate_current_tab(&self.snapshot, false);
+                    }
+                    if win.ui.import_sheet.open
+                        && !win.ui.import_sheet.running
+                        && win.ui.import_sheet.source.as_ref().is_some_and(|s| s.starts_with(unmounted_path))
+                    {
+                        win.ui.import_sheet.source = None;
+                        win.ui.import_sheet.discovered_count = 0;
+                        win.ui.import_sheet.discovered_groups = 0;
+                        win.ui.import_sheet.already_imported_count = 0;
+                        win.ui.import_sheet.total_files = 0;
+                        win.ui.import_sheet.status = Some("Selected volume was unmounted.".to_owned());
+                        win.ui.import_sheet.status_is_error = true;
+                    }
+                    win.dirty = true;
+                }
+            }
+        }
+        self.refresh_session_views();
+        self.refresh_snapshot(None);
+        self.mark_all_dirty();
     }
 
     /// Individual media files never add their parent (e.g. `~/Downloads`) as a library root:
@@ -12814,18 +12947,71 @@ impl ApplicationHandler<UserEvent> for App {
                     win.dirty = true;
                 }
             }
-            UserEvent::ImportFinished { window, activity_id, result } => {
+            UserEvent::ImportProgress { window, activity_id, completed, total } => {
+                if let Some(win) = self.windows.get_mut(&window)
+                    && win.ui.import_sheet.activity_id == Some(activity_id)
+                {
+                    win.ui.import_sheet.completed = completed;
+                    win.ui.import_sheet.total_files = total;
+                    win.ui.import_sheet.status = Some(format!("Verifying SHA-256: {completed} / {total}"));
+                    win.ui.import_sheet.status_is_error = false;
+                    win.dirty = true;
+                }
+            }
+            UserEvent::ImportFinished { window, activity_id, result, eject_error } => {
+                self.active_import_sources.remove(&activity_id);
+                let is_error = result.is_err() || eject_error.is_some();
                 let detail = match &result {
                     Ok(msg) => msg.clone(),
                     Err(err) => format!("Import error: {err}"),
                 };
                 self.update_activity(activity_id, None, detail.clone(), Some(1.0), true);
+                self.refresh_session_views();
                 self.refresh_snapshot(None);
                 if let Some(win) = self.windows.get_mut(&window) {
                     win.ui.import_sheet.running = false;
+                    win.ui.import_sheet.activity_id = None;
                     win.ui.import_sheet.status = Some(detail);
+                    win.ui.import_sheet.status_is_error = is_error;
                     win.dirty = true;
                 }
+            }
+            UserEvent::VolumeChanged(ev) => {
+                let mut batch = vec![ev];
+                for extra in self.volume_watcher.poll_events() {
+                    if !batch.contains(&extra) {
+                        batch.push(extra);
+                    }
+                }
+                self.handle_volume_events(&batch);
+            }
+            UserEvent::VolumeEjectFinished { mount_path, activity_id, result } => {
+                let label = mount_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| mount_path.display().to_string());
+                match &result {
+                    Ok(()) => {
+                        self.update_activity(activity_id, None, format!("Ejected {label}"), Some(1.0), true);
+                    }
+                    Err(err) => {
+                        let msg = format!("Eject {label} failed: {err}");
+                        logging::error("volume", &msg);
+                        self.update_activity(activity_id, None, msg.clone(), Some(1.0), true);
+                        for win in self.windows.values_mut() {
+                            if win.ui.import_sheet.open
+                                && win.ui.import_sheet.source.as_ref().is_some_and(|s| s.starts_with(&mount_path))
+                            {
+                                win.ui.import_sheet.status = Some(msg.clone());
+                                win.ui.import_sheet.status_is_error = true;
+                                win.dirty = true;
+                            }
+                        }
+                    }
+                }
+                self.refresh_session_views();
+                self.refresh_snapshot(None);
+                self.mark_all_dirty();
             }
             UserEvent::DuplicatesFinished { window, activity_id, result } => {
                 let (groups_opt, detail) = match result {
@@ -12969,12 +13155,29 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            UserEvent::ImportDiscoveryReady { window, source, count } => {
+            UserEvent::ImportDiscoveryReady { window, source, summary } => {
+                if self.camera_cards_ui.iter().any(|c| c.mount_path == source) {
+                    self.card_media_counts.insert(source.clone(), summary.total_files);
+                    for card in &mut self.camera_cards_ui {
+                        if card.mount_path == source {
+                            card.media_count = summary.total_files;
+                        }
+                    }
+                    self.mark_all_dirty();
+                }
                 if let Some(win) = self.windows.get_mut(&window)
                     && win.ui.import_sheet.source.as_ref() == Some(&source)
                 {
-                    win.ui.import_sheet.discovered_count = count;
+                    win.ui.import_sheet.discovered_count = summary.total_files;
+                    win.ui.import_sheet.discovered_groups = summary.groups;
+                    win.ui.import_sheet.already_imported_count = summary.already_imported_files;
+                    win.ui.import_sheet.total_files = if win.ui.import_sheet.skip_duplicates {
+                        summary.outstanding_files
+                    } else {
+                        summary.total_files
+                    };
                     win.ui.import_sheet.status = None;
+                    win.ui.import_sheet.status_is_error = false;
                     win.dirty = true;
                 }
             }
@@ -13371,12 +13574,13 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let now = Instant::now();
 
-        // Poll OS mount/unmount notifications to keep Camera Cards live in the sidebar.
+        // Drain any buffered OS mount/unmount notifications (primary path is immediate
+        // `UserEvent::VolumeChanged` pushed from `VolumeWatcher::start_with_wakeup`).
         if now.duration_since(self.last_volume_poll) >= Duration::from_secs(2) {
             self.last_volume_poll = now;
-            if !self.volume_watcher.poll_events().is_empty() {
-                self.refresh_session_views();
-                self.mark_all_dirty();
+            let events = self.volume_watcher.poll_events();
+            if !events.is_empty() {
+                self.handle_volume_events(&events);
             }
         }
 
@@ -13953,6 +14157,8 @@ fn main() {
         film_lut_notes,
         reference_looks_ui,
         camera_cards_ui,
+        card_media_counts: HashMap::new(),
+        active_import_sources: HashMap::new(),
         recent_projects,
         project_name: None,
         project_path: None,
@@ -13978,7 +14184,12 @@ fn main() {
         immich_secrets,
         immich_remote_assets,
         immich_client_cache,
-        volume_watcher: VolumeWatcher::start(),
+        volume_watcher: {
+            let vol_proxy = event_loop.create_proxy();
+            VolumeWatcher::start_with_wakeup(move |ev| {
+                let _ = vol_proxy.send_event(UserEvent::VolumeChanged(ev));
+            })
+        },
         last_volume_poll: now,
         custom_luts,
         lut_resolver,

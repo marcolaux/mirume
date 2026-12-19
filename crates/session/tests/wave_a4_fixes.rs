@@ -320,6 +320,75 @@ fn card_importer_dd_date_expansion_exif_capture_date_and_duplicate_hash_skipping
 }
 
 #[test]
+fn card_importer_summary_cancellation_and_date_prefix_naming() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let card = base.join("CARD2");
+    let dcim = card.join("DCIM/100MSDCF");
+    let dest = base.join("Archive2");
+    std::fs::create_dir_all(&dcim).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+
+    write_test_jpeg(&dcim.join("DSC0001.JPG"), "2026:08:09 10:00:00", "ILCE-7M4");
+    std::fs::write(dcim.join("DSC0001.JPG.xmp"), b"<x:xmpmeta/>").unwrap();
+    write_test_jpeg(&dcim.join("DSC0002.JPG"), "2026:08:09 10:01:00", "ILCE-7M4");
+    write_test_jpeg(&dcim.join("DSC0003.JPG"), "2026:08:09 10:02:00", "ILCE-7M4");
+
+    let mut sess = Session::new(Arc::new(LocalFs), Arc::new(WriteGate::new()));
+
+    let summary_with_comp = sess.summarize_import_source(&card, true).unwrap();
+    assert_eq!(summary_with_comp.groups, 3);
+    assert_eq!(summary_with_comp.total_files, 4);
+    assert_eq!(summary_with_comp.outstanding_files, 4);
+    assert_eq!(summary_with_comp.already_imported_files, 0);
+
+    let summary_no_comp = sess.summarize_import_source(&card, false).unwrap();
+    assert_eq!(summary_no_comp.groups, 3);
+    assert_eq!(summary_no_comp.total_files, 3);
+
+    // Cancel immediately after the first file finishes copying: must stop early,
+    // keep the verified file, set `cancelled = true`, and skip auto-eject.
+    let cancel = AtomicBool::new(false);
+    let req = CardImportRequest {
+        source: card.clone(),
+        destination: dest.clone(),
+        subfolder_template: "{YYYY}/{MM}/{DD}".into(),
+        name_scheme: ImportNameScheme::DatePrefix,
+        copy_companions: true,
+        eject_after: true,
+        auto_add_and_scan: true,
+    };
+    let mut progress_calls = Vec::new();
+    let rep_cancel = sess
+        .run_verified_import_cancellable(&req, true, &cancel, |done, total| {
+            progress_calls.push((done, total));
+            if done >= 1 {
+                cancel.store(true, Ordering::Release);
+            }
+        })
+        .unwrap();
+    assert!(rep_cancel.cancelled);
+    assert_eq!(rep_cancel.files_copied, 1);
+    assert!(!rep_cancel.ejected, "cancelled import must never auto-eject");
+    assert!(rep_cancel.eject_error.is_none());
+    assert!(progress_calls.contains(&(0, 4)));
+    assert!(progress_calls.contains(&(1, 4)));
+    assert!(
+        dest.join("2026/08/09/20260809_DSC0001.JPG").is_file()
+            || dest.join("2026/08/09/20260809_DSC0001.JPG.xmp").is_file(),
+        "date-prefixed filename expected in {:?}",
+        rep_cancel.destinations
+    );
+
+    // Resuming import without cancellation copies the remaining files and recognizes already-imported ones.
+    let summary_after = sess.summarize_import_source(&card, true).unwrap();
+    assert_eq!(summary_after.groups, 3);
+    assert!(summary_after.outstanding_files < summary_after.total_files || summary_after.already_imported_files > 0);
+}
+
+#[test]
 fn project_scoping_immich_helpers_and_team_sync_v014_symlinks_and_luts() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();

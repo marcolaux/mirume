@@ -492,7 +492,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                             .collect();
                         if !cards.is_empty() {
                             ui.add_space(12.0);
-                            section_header(ui, p, "Import");
+                            section_header(ui, p, &f.tr.t("sidebar-camera-cards"));
                             ui.add_space(2.0);
                             for card in &cards {
                                 render_camera_card_row(ui, p, st, f, out, card);
@@ -975,14 +975,16 @@ fn render_camera_card_row(
             right_limit = er.left() - 5.0;
         }
 
-        let count_galley = ui.painter().layout_no_wrap(
-            card.media_count.to_string(),
-            FontId::new(11.0, FontFamily::Monospace),
-            p.tertiary,
-        );
-        let count_pos = Pos2::new(right_limit - count_galley.size().x, rect.center().y - count_galley.size().y * 0.5);
-        ui.painter().galley(count_pos, count_galley, p.tertiary);
-        right_limit = count_pos.x - 6.0;
+        if card.media_count > 0 {
+            let count_galley = ui.painter().layout_no_wrap(
+                card.media_count.to_string(),
+                FontId::new(11.0, FontFamily::Monospace),
+                p.tertiary,
+            );
+            let count_pos = Pos2::new(right_limit - count_galley.size().x, rect.center().y - count_galley.size().y * 0.5);
+            ui.painter().galley(count_pos, count_galley, p.tertiary);
+            right_limit = count_pos.x - 6.0;
+        }
 
         let text_clip = Rect::from_min_max(
             Pos2::new(rect.left() + 28.0, rect.top()),
