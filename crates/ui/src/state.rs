@@ -1596,6 +1596,37 @@ pub enum UpdatePhaseUi {
     Error(String),
 }
 
+/// Default display duration for a non-blocking `ToastHud` notification (~2.2 s).
+pub const TOAST_DEFAULT_DURATION: std::time::Duration = std::time::Duration::from_millis(2200);
+/// Slightly longer display duration for error toasts (~3.4 s).
+pub const TOAST_ERROR_DURATION: std::time::Duration = std::time::Duration::from_millis(3400);
+/// Maximum number of concurrent non-blocking toasts retained on [`WindowUi`].
+pub const TOAST_MAX_QUEUE: usize = 3;
+
+/// One transient, non-blocking HUD notification displayed at bottom-center (`ToastHud`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToastMessage {
+    pub text: String,
+    pub is_error: bool,
+    pub created_at: std::time::Instant,
+    pub duration: std::time::Duration,
+}
+
+impl ToastMessage {
+    pub fn new(text: impl Into<String>, is_error: bool) -> Self {
+        Self {
+            text: text.into(),
+            is_error,
+            created_at: std::time::Instant::now(),
+            duration: if is_error { TOAST_ERROR_DURATION } else { TOAST_DEFAULT_DURATION },
+        }
+    }
+
+    pub fn is_expired_at(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.created_at) >= self.duration
+    }
+}
+
 /// UI-facing snapshot of the platform updater, synced from `mirume-app`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UpdateUiState {
@@ -1763,6 +1794,8 @@ pub struct WindowUi {
     pub app_icon: Option<egui::TextureId>,
     /// Live cross-platform updater UI snapshot synced by `mirume-app`.
     pub update_ui: UpdateUiState,
+    /// Non-blocking bottom-center `ToastHud` message queue (auto-expiring).
+    pub toasts: Vec<ToastMessage>,
     /// Wave-3 extended read/write snapshot state.
     pub extra: WindowSnapshotExtra,
 }
@@ -1895,12 +1928,56 @@ impl Default for WindowUi {
             epoch: None,
             app_icon: None,
             update_ui: UpdateUiState::default(),
+            toasts: Vec::new(),
             extra: WindowSnapshotExtra::default(),
         }
     }
 }
 
 impl WindowUi {
+    /// Enqueues a subtle non-blocking informational toast (`~2.2 s`).
+    pub fn push_toast(&mut self, text: impl Into<String>) {
+        self.push_toast_with_duration(text, false, TOAST_DEFAULT_DURATION);
+    }
+
+    /// Enqueues a subtle non-blocking error toast (`~3.4 s`).
+    pub fn push_error_toast(&mut self, text: impl Into<String>) {
+        self.push_toast_with_duration(text, true, TOAST_ERROR_DURATION);
+    }
+
+    /// Enqueues a toast with an explicit duration, deduplicating identical consecutive
+    /// messages (refreshing their timer) and capping the queue at [`TOAST_MAX_QUEUE`].
+    pub fn push_toast_with_duration(
+        &mut self,
+        text: impl Into<String>,
+        is_error: bool,
+        duration: std::time::Duration,
+    ) {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        self.prune_expired_toasts(now);
+        if let Some(last) = self.toasts.last_mut()
+            && last.text == text
+            && last.is_error == is_error
+        {
+            last.created_at = now;
+            last.duration = duration;
+            return;
+        }
+        self.toasts.push(ToastMessage { text, is_error, created_at: now, duration });
+        while self.toasts.len() > TOAST_MAX_QUEUE {
+            self.toasts.remove(0);
+        }
+    }
+
+    /// Drops all toasts whose display duration has elapsed by `now`.
+    pub fn prune_expired_toasts(&mut self, now: std::time::Instant) {
+        self.toasts.retain(|t| !t.is_expired_at(now));
+    }
+
     /// Returns true when any modal sheet, dialog, confirmation prompt, or floating
     /// popover is open and should own `Escape` ahead of global shortcuts.
     pub fn has_open_modal(&self) -> bool {

@@ -24,7 +24,7 @@ use mirume_develop::export_plan::{
 };
 
 use crate::design::{
-    self, ButtonSize, ButtonVariant, SemanticTone, Space, Type,
+    self, ButtonSize, ButtonVariant, ConfirmOutcome, ModalSheetConfig, SemanticTone, Space, TextFieldConfig, Type,
 };
 use crate::i18n::Language;
 use crate::icons::{self, Icon};
@@ -51,6 +51,7 @@ pub fn show_all_dialogs(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>, out
     capture_one_import_sheet(ctx, st, f, out);
     export_lut_sheet(ctx, st, f, out);
     settings_sheet(ctx, st, f, out);
+    confirm_leave_team_dialog(ctx, st, f, out);
     update_sheet(ctx, st, f, out);
     activity_sheet(ctx, st, f, out);
     confirm_bin_selected_dialog(ctx, st, f, out);
@@ -68,115 +69,6 @@ fn enter_pressed_outside_multiline(ctx: &egui::Context) -> bool {
         return false;
     }
     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
-}
-
-/// Return never confirms a destructive action (macOS HIG: Cancel is the default
-/// button of a destructive confirmation); the explicit shortcut is ⌘⌫.
-fn consume_destructive_confirm(ctx: &egui::Context) -> bool {
-    if egui::Popup::is_any_open(ctx) {
-        return false;
-    }
-    ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Backspace))
-}
-
-// ============================================================================
-// macOS-style sheet presentation: dimming scrim, top-center attachment,
-// ~180 ms ease-out fade + slide, 20 pt padding, shared radius/shadow tokens.
-// ============================================================================
-
-/// Duration of the sheet fade/slide-in, seconds.
-const SHEET_ANIM_SECS: f64 = 0.18;
-/// Distance below the top edge of the window where a sheet attaches.
-const SHEET_TOP_INSET: f32 = 40.0;
-/// Vertical slide distance during the entrance animation.
-const SHEET_SLIDE: f32 = 14.0;
-
-/// Per-frame presentation state of one sheet.
-#[derive(Clone, Copy)]
-struct SheetFx {
-    key: &'static str,
-    /// Eased entrance progress, `0.0..=1.0`.
-    t: f32,
-    /// True on the first frame a sheet is shown (used for initial focus).
-    first: bool,
-}
-
-impl SheetFx {
-    /// Advances the entrance animation, paints the scrim over the owning
-    /// window and returns the state to build the sheet window with.
-    fn begin(ctx: &egui::Context, key: &'static str) -> Self {
-        let id = egui::Id::unique(("mirume-sheet-fx", key));
-        let now = ctx.input(|i| i.time);
-        let pass = ctx.cumulative_pass_nr();
-        let (start, last) = ctx.data(|d| d.get_temp::<(f64, u64)>(id)).unwrap_or((now, 0));
-        let first = last == 0 || last.saturating_add(1) < pass;
-        let start = if first { now } else { start };
-        ctx.data_mut(|d| d.insert_temp(id, (start, pass)));
-        let reduce = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("mirume-reduce-motion"))).unwrap_or(false);
-        let raw = if reduce { 1.0 } else { ((now - start) / SHEET_ANIM_SECS).clamp(0.0, 1.0) as f32 };
-        if raw < 1.0 {
-            ctx.request_repaint();
-        }
-        let t = egui::emath::easing::cubic_out(raw);
-        let dark = ctx.global_style().visuals.dark_mode;
-        let alpha = (if dark { 120.0 } else { 70.0 } * t) as u8;
-        let screen = ctx.content_rect();
-        egui::Area::new(egui::Id::unique((key, "scrim")))
-            .order(Order::Middle)
-            .fixed_pos(screen.min)
-            .interactable(false)
-            .show(ctx, |ui| {
-                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(alpha));
-            });
-        if first {
-            // A field focused behind the sheet (e.g. the grid search) must not
-            // keep receiving typing while the sheet owns the window.
-            ctx.memory_mut(|m| {
-                if let Some(focused) = m.focused() {
-                    m.surrender_focus(focused);
-                }
-            });
-        }
-        Self { key, t, first }
-    }
-
-    /// Builds the sheet window: attached top-centre, no title bar, opaque
-    /// elevated surface with hairline border and soft shadow.
-    fn window<'a>(self, ctx: &egui::Context, p: &Palette, title: &str) -> egui::Window<'a> {
-        let id = egui::Id::unique(("mirume-sheet", self.key));
-        // Block interaction (mouse + Tab focus) with everything underneath.
-        ctx.memory_mut(|m| m.set_modal_layer(egui::LayerId::new(Order::Foreground, id)));
-        let style = ctx.global_style();
-        let frame = egui::Frame::window(&style)
-            .fill(p.surface_elevated)
-            .stroke(Stroke::new(1.0, p.pill_stroke))
-            .corner_radius(CornerRadius::same(design::Radius::SHEET + 2))
-            .inner_margin(Margin::same(20))
-            .multiply_with_opacity(self.t);
-        egui::Window::new(title.to_owned())
-            .id(id)
-            .order(Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .anchor(Align2::CENTER_TOP, [0.0, SHEET_TOP_INSET - (1.0 - self.t) * SHEET_SLIDE])
-            .frame(frame)
-    }
-
-    /// First thing inside the sheet body: applies the fade and draws the heading.
-    fn enter(self, ui: &mut Ui, p: &Palette, title: Option<&str>) {
-        ui.set_opacity(self.t);
-        if let Some(title) = title {
-            ui.label(RichText::new(title).font(FontId::new(15.0, semibold())).color(p.text));
-            ui.add_space(12.0);
-        }
-    }
-
-    /// Requests keyboard focus for `id` on the first frame of the sheet.
-    fn focus_first(self, ui: &Ui, id: egui::Id) {
-        if self.first {
-            ui.memory_mut(|m| m.request_focus(id));
-        }
-    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -210,9 +102,6 @@ pub fn smart_album_editor_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
     let mut open = st.smart_album_sheet.open;
     let mut cancel_clicked = false;
     let mut save_requested = false;
-    if consume_escape(ctx) {
-        open = false;
-    }
 
     // Ensure root is always a Group with at least 1 editable rule.
     if !matches!(st.smart_album_sheet.predicate, SmartAlbumPredicate::Group { .. }) {
@@ -229,25 +118,22 @@ pub fn smart_album_editor_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
         "New Smart Album"
     };
 
-    let sheet_title = (title).to_string();
-    let fx = SheetFx::begin(ctx, "mirume-smart-album-editor");
-    fx
-        .window(ctx, p, &sheet_title)
-        .open(&mut open)
-        .resizable(true)
-        .default_size([560.0, 360.0])
-        .show(ctx, |ui| {
-            fx.enter(ui, p, Some(&sheet_title));
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::resizable("mirume-smart-album-editor", Some(title), 560.0, 360.0),
+        |ui, handle| {
             // Album name + All/Any match selector
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Name").color(p.secondary));
                 let name_id = egui::Id::unique("smart-album-name");
-                fx.focus_first(ui, name_id);
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.smart_album_sheet.name)
-                        .id(name_id)
-                        .hint_text("e.g. 5-Star RAW Selects")
-                        .desired_width(240.0),
+                handle.focus_first(ui, name_id);
+                design::text_field_with_config(
+                    ui,
+                    p,
+                    "smart-album-name-field",
+                    &mut st.smart_album_sheet.name,
+                    TextFieldConfig::new("e.g. 5-Star RAW Selects", 240.0).id(name_id),
                 );
                 ui.add_space(12.0);
                 if let SmartAlbumPredicate::Group { match_kind, .. } = &mut st.smart_album_sheet.predicate {
@@ -335,13 +221,21 @@ pub fn smart_album_editor_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
 
                                         // Trailing `-` / `+` row buttons
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.small_button("+").on_hover_text("Add rule").clicked() {
+                                            if design::button_small(ui, p, "+", ButtonVariant::Secondary)
+                                                .on_hover_text("Add rule")
+                                                .clicked()
+                                            {
                                                 add_after = Some(idx);
                                             }
-                                            if ui
-                                                .add_enabled(count > 1, egui::Button::new("-").small())
-                                                .on_hover_text("Remove rule")
-                                                .clicked()
+                                            if design::button_small_enabled(
+                                                ui,
+                                                p,
+                                                "-",
+                                                ButtonVariant::Secondary,
+                                                count > 1,
+                                            )
+                                            .on_hover_text("Remove rule")
+                                            .clicked()
                                             {
                                                 remove_idx = Some(idx);
                                             }
@@ -384,23 +278,19 @@ pub fn smart_album_editor_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
                     );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let save_btn = egui::Button::new(
-                        RichText::new("Save Smart Album")
-                            .font(FontId::new(12.5, semibold()))
-                            .color(p.on_accent),
-                    )
-                    .fill(p.accent);
-                    if ui.add_enabled(can_save, save_btn).clicked() {
+                    ui.spacing_mut().item_spacing.x = Space::SM;
+                    if design::button_primary_enabled(ui, p, "Save Smart Album", can_save).clicked() {
                         save_requested = true;
                     }
-                    if ui.button(f.tr.t("export-cancel")).clicked() {
+                    if design::button_secondary(ui, p, &f.tr.t("export-cancel")).clicked() {
                         cancel_clicked = true;
                     }
                 });
             });
-        });
+        },
+    );
 
-    if cancel_clicked {
+    if outcome.dismissed || cancel_clicked {
         open = false;
     }
     if open && !st.smart_album_sheet.name.trim().is_empty() && enter_pressed_outside_multiline(ctx) {
@@ -637,10 +527,7 @@ fn render_smart_value_editor(ui: &mut Ui, p: &Palette, f: &Frame<'_>, idx: usize
                     .ctx()
                     .data(|d| d.get_temp::<String>(draft_id))
                     .unwrap_or_else(|| format_iso8601_utc(ts).chars().take(10).collect());
-                if ui
-                    .add(egui::TextEdit::singleline(&mut text).hint_text("YYYY-MM-DD").desired_width(110.0))
-                    .changed()
-                {
+                if design::text_field(ui, p, ("sa-date-field", idx), &mut text, "YYYY-MM-DD", 110.0).changed {
                     if let Some(parsed) = parse_iso8601_utc(&text) {
                         rule.value = SmartAlbumValue::Date(parsed);
                     }
@@ -667,7 +554,7 @@ fn render_smart_value_editor(ui: &mut Ui, p: &Palette, f: &Frame<'_>, idx: usize
                 SmartAlbumValue::Text(s) => s.clone(),
                 other => other.text_value(),
             };
-            ui.add(egui::TextEdit::singleline(&mut text).desired_width(150.0));
+            design::text_field(ui, p, ("sa-text-field", idx), &mut text, "", 150.0);
             rule.value = SmartAlbumValue::Text(text);
         }
     }
@@ -687,9 +574,6 @@ pub fn multi_recipe_export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fra
     let mut open = st.multi_export_sheet.open;
     let mut cancel_clicked = false;
     let mut run_export = false;
-    if consume_escape(ctx) {
-        open = false;
-    }
 
     let sheet = &mut st.multi_export_sheet;
     if sheet.library.presets.is_empty() {
@@ -702,15 +586,11 @@ pub fn multi_recipe_export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fra
     let checked_count = sheet.library.checked_presets().len();
     let total_outputs = checked_count * sheet.batch_count.max(1);
 
-    let sheet_title = ("Export Recipes").to_string();
-    let fx = SheetFx::begin(ctx, "mirume-multi-recipe-export-sheet");
-    fx
-        .window(ctx, p, &sheet_title)
-        .open(&mut open)
-        .resizable(true)
-        .default_size([720.0, 500.0])
-        .show(ctx, |ui| {
-            fx.enter(ui, p, Some(&sheet_title));
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::resizable("mirume-multi-recipe-export-sheet", Some("Export Recipes"), 720.0, 500.0),
+        |ui, _handle| {
             ui.columns(2, |cols| {
                 // ── Left column: Preset Groups (tri-state) & Presets checklist ──
                 let left = &mut cols[0];
@@ -767,19 +647,16 @@ pub fn multi_recipe_export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fra
 
                 left.add_space(6.0);
                 left.horizontal(|ui| {
-                    if ui.small_button("+ Preset").clicked()
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if design::button_small(ui, p, "+ Preset", ButtonVariant::Secondary).clicked()
                         && let Some(new_preset) = build_custom_preset(sheet.library.presets.len() + 1)
                     {
                         let id = sheet.library.add_preset(new_preset);
                         sheet.library.set_checked(id, true);
                         sheet.selected_preset_idx = sheet.library.presets.len().saturating_sub(1);
                     }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut sheet.new_group_name)
-                            .hint_text("Group name")
-                            .desired_width(110.0),
-                    );
-                    if ui.small_button("+ Group").clicked() {
+                    design::text_field(ui, p, "multi-export-group-name", &mut sheet.new_group_name, "Group name", 104.0);
+                    if design::button_small(ui, p, "+ Group", ButtonVariant::Secondary).clicked() {
                         let name = if sheet.new_group_name.trim().is_empty() {
                             format!("Group {}", sheet.library.groups.len() + 1)
                         } else {
@@ -789,7 +666,10 @@ pub fn multi_recipe_export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fra
                         sheet.library.add_group(name, members);
                         sheet.new_group_name.clear();
                     }
-                    if ui.small_button("Restore").on_hover_text("Restore built-in presets").clicked() {
+                    if design::button_small(ui, p, "Restore", ButtonVariant::Secondary)
+                        .on_hover_text("Restore built-in presets")
+                        .clicked()
+                    {
                         sheet.library.restore_built_ins();
                     }
                 });
@@ -820,32 +700,28 @@ pub fn multi_recipe_export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fra
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                if ui.button("Save Presets").clicked() {
+                if design::button_secondary(ui, p, "Save Presets").clicked() {
                     out.actions.push(Action::SaveExportPresetLibrary(sheet.library.clone()));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = Space::SM;
                     let btn_label = if total_outputs == 1 {
                         "Export 1 File".to_owned()
                     } else {
                         format!("Export {total_outputs} Files")
                     };
-                    let export_btn = egui::Button::new(
-                        RichText::new(btn_label)
-                            .font(FontId::new(12.5, semibold()))
-                            .color(p.on_accent),
-                    )
-                    .fill(p.accent);
-                    if ui.add_enabled(total_outputs > 0 && !sheet.running, export_btn).clicked() {
+                    if design::button_primary_enabled(ui, p, &btn_label, total_outputs > 0 && !sheet.running).clicked() {
                         run_export = true;
                     }
-                    if ui.button(f.tr.t("export-cancel")).clicked() {
+                    if design::button_secondary(ui, p, &f.tr.t("export-cancel")).clicked() {
                         cancel_clicked = true;
                     }
                 });
             });
-        });
+        },
+    );
 
-    if cancel_clicked {
+    if outcome.dismissed || cancel_clicked {
         open = false;
     }
     if run_export {
@@ -911,11 +787,11 @@ fn render_export_preset_inspector(ui: &mut Ui, p: &Palette, preset: &mut ExportP
         .show(ui, |ui| {
             // Name & file tag
             ui.label(RichText::new("Name").color(p.secondary));
-            ui.add(egui::TextEdit::singleline(&mut preset.name).desired_width(210.0));
+            design::text_field(ui, p, "exp-preset-name", &mut preset.name, "Recipe name", 210.0);
             ui.end_row();
 
             ui.label(RichText::new("File Tag").color(p.secondary));
-            ui.add(egui::TextEdit::singleline(&mut preset.file_tag).desired_width(140.0));
+            design::text_field(ui, p, "exp-preset-tag", &mut preset.file_tag, "tag", 140.0);
             ui.end_row();
 
             // Format (all 8 variants incl. Heic8/Heic10/Heic10Hdr)
@@ -1078,10 +954,10 @@ fn render_export_preset_inspector(ui: &mut Ui, p: &Palette, preset: &mut ExportP
                         ui.add(egui::DragValue::new(&mut preset.border.thickness_percent_or_px).range(range).speed(0.5));
                         ui.radio_value(&mut preset.border.unit, BorderUnit::PercentLongEdge, "%");
                         ui.radio_value(&mut preset.border.unit, BorderUnit::Pixels, "px");
-                        if ui.small_button("White").clicked() {
+                        if design::button_small(ui, p, "White", ButtonVariant::Secondary).clicked() {
                             preset.border.color_srgb = [255, 255, 255];
                         }
-                        if ui.small_button("Black").clicked() {
+                        if design::button_small(ui, p, "Black", ButtonVariant::Secondary).clicked() {
                             preset.border.color_srgb = [0, 0, 0];
                         }
                     });
@@ -1110,7 +986,7 @@ fn render_export_preset_inspector(ui: &mut Ui, p: &Palette, preset: &mut ExportP
             // Token naming_template + live sample preview
             ui.label(RichText::new("Naming").color(p.secondary));
             ui.vertical(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut preset.naming_template).desired_width(210.0));
+                design::text_field(ui, p, "exp-naming-tpl", &mut preset.naming_template, "{filename}", 210.0);
                 let stem = std::path::Path::new(sample_filename)
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -1168,12 +1044,15 @@ fn render_export_preset_inspector(ui: &mut Ui, p: &Palette, preset: &mut ExportP
                     };
                 }
                 if let ExportLocationBase::Folder { path } = &mut preset.location.base {
-                    ui.add(egui::TextEdit::singleline(path).hint_text("/path/to/export").desired_width(210.0));
+                    design::text_field(ui, p, "exp-loc-folder", path, "/path/to/export", 210.0);
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut preset.location.subfolder)
-                        .hint_text("Subfolder template (e.g. {preset})")
-                        .desired_width(210.0),
+                design::text_field(
+                    ui,
+                    p,
+                    "exp-loc-subfolder",
+                    &mut preset.location.subfolder,
+                    "Subfolder template (e.g. {preset})",
+                    210.0,
                 );
                 if let Some(prob) = ExportTemplate::validate_folder_template(&preset.location.subfolder) {
                     let msg = match prob {
@@ -1340,20 +1219,14 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
     let mut open = st.import_sheet.open;
     let mut cancel_clicked = false;
     let mut run_import = false;
-    if !st.import_sheet.running && consume_escape(ctx) {
-        open = false;
-    }
 
     let s = &mut st.import_sheet;
     let sheet_title = f.tr.t("import-title");
-    let fx = SheetFx::begin(ctx, "mirume-import-sheet");
-    fx
-        .window(ctx, p, &sheet_title)
-        .open(&mut open)
-        .resizable(false)
-        .fixed_size([500.0, 0.0])
-        .show(ctx, |ui| {
-            fx.enter(ui, p, Some(&sheet_title));
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::fixed("mirume-import-sheet", Some(&sheet_title), 500.0).with_allow_escape(!s.running),
+        |ui, _handle| {
             egui::Grid::new("import-sheet-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
                 ui.label(RichText::new(f.tr.t("import-source")).color(p.secondary));
                 ui.horizontal(|ui| {
@@ -1363,7 +1236,7 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "No card or folder selected".to_owned());
                     ui.label(RichText::new(src_text).size(12.0).color(p.text));
-                    if ui.add_enabled(!s.running, egui::Button::new("Choose…")).clicked() {
+                    if design::button_small_enabled(ui, p, "Choose…", ButtonVariant::Secondary, !s.running).clicked() {
                         out.actions.push(Action::PickImportSource);
                     }
                 });
@@ -1377,7 +1250,7 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "Choose destination folder…".to_owned());
                     ui.label(RichText::new(dst_text).size(12.0).color(p.text));
-                    if ui.add_enabled(!s.running, egui::Button::new("Choose…")).clicked() {
+                    if design::button_small_enabled(ui, p, "Choose…", ButtonVariant::Secondary, !s.running).clicked() {
                         out.actions.push(Action::PickImportDestination);
                     }
                 });
@@ -1385,9 +1258,12 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
 
                 ui.label(RichText::new(f.tr.t("import-subfolder")).color(p.secondary));
                 ui.vertical(|ui| {
-                    ui.add_enabled(
-                        !s.running,
-                        egui::TextEdit::singleline(&mut s.subfolder_template).desired_width(280.0),
+                    design::text_field_with_config(
+                        ui,
+                        p,
+                        "import-subfolder-tpl",
+                        &mut s.subfolder_template,
+                        TextFieldConfig::new("{YYYY}/{YYYY}-{MM}-{DD}", 280.0).enabled(!s.running),
                     );
                     let preview_sub = s
                         .subfolder_template
@@ -1454,13 +1330,8 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
             ui.add_space(12.0);
             let can_run = s.source.is_some() && s.destination.is_some() && !s.running;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn = egui::Button::new(
-                    RichText::new(f.tr.t("import-run"))
-                        .font(FontId::new(12.5, semibold()))
-                        .color(p.on_accent),
-                )
-                .fill(p.accent);
-                if ui.add_enabled(can_run, btn).clicked() {
+                ui.spacing_mut().item_spacing.x = Space::SM;
+                if design::button_primary_enabled(ui, p, &f.tr.t("import-run"), can_run).clicked() {
                     run_import = true;
                 }
                 let cancel_label = if s.running {
@@ -1468,11 +1339,16 @@ pub fn import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                 } else {
                     f.tr.t("export-cancel")
                 };
-                if ui.button(cancel_label).clicked() {
+                if design::button_secondary(ui, p, &cancel_label).clicked() {
                     cancel_clicked = true;
                 }
             });
-        });
+        },
+    );
+
+    if outcome.dismissed {
+        open = false;
+    }
 
     if cancel_clicked {
         if st.import_sheet.running {
@@ -1524,20 +1400,13 @@ pub fn relink_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
     let mut open = st.relink_sheet.open;
     let mut cancel_clicked = false;
     let mut run_relink = false;
-    if consume_escape(ctx) {
-        open = false;
-    }
 
     let s = &mut st.relink_sheet;
-    let sheet_title = ("Locate Missing Files").to_string();
-    let fx = SheetFx::begin(ctx, "mirume-relink-sheet");
-    fx
-        .window(ctx, p, &sheet_title)
-        .open(&mut open)
-        .resizable(false)
-        .fixed_size([440.0, 0.0])
-        .show(ctx, |ui| {
-            fx.enter(ui, p, Some(&sheet_title));
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::fixed("mirume-relink-sheet", Some("Locate Missing Files"), 440.0),
+        |ui, _handle| {
             ui.horizontal(|ui| {
                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 icons::paint(ui.painter(), ic_r, Icon::Warning, p.warning);
@@ -1557,7 +1426,7 @@ pub fn relink_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                     .unwrap_or_else(|| "No search folder chosen".to_owned());
                 ui.label(RichText::new(folder_lbl).size(12.0).color(p.secondary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Choose Search Folder…").clicked() {
+                    if design::button_secondary(ui, p, "Choose Search Folder…").clicked() {
                         out.actions.push(Action::PickRelinkFolder);
                     }
                 });
@@ -1583,22 +1452,18 @@ pub fn relink_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
             ui.add_space(12.0);
             let can_run = s.search_folder.is_some();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn = egui::Button::new(
-                    RichText::new("Relink Files")
-                        .font(FontId::new(12.5, semibold()))
-                        .color(p.on_accent),
-                )
-                .fill(p.accent);
-                if ui.add_enabled(can_run, btn).clicked() {
+                ui.spacing_mut().item_spacing.x = Space::SM;
+                if design::button_primary_enabled(ui, p, "Relink Files", can_run).clicked() {
                     run_relink = true;
                 }
-                if ui.button(f.tr.t("export-cancel")).clicked() {
+                if design::button_secondary(ui, p, &f.tr.t("export-cancel")).clicked() {
                     cancel_clicked = true;
                 }
             });
-        });
+        },
+    );
 
-    if cancel_clicked {
+    if outcome.dismissed || cancel_clicked {
         open = false;
     }
     if open && st.relink_sheet.search_folder.is_some() && enter_pressed_outside_multiline(ctx) {
@@ -1626,20 +1491,13 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
     let p = f.palette;
     let mut open = st.duplicates_sheet.open;
     let mut cancel_clicked = false;
-    if consume_escape(ctx) {
-        open = false;
-    }
 
     let s = &mut st.duplicates_sheet;
-    let sheet_title = ("Duplicate Files").to_string();
-    let fx = SheetFx::begin(ctx, "mirume-duplicates-sheet");
-    fx
-        .window(ctx, p, &sheet_title)
-        .open(&mut open)
-        .resizable(true)
-        .default_size([540.0, 380.0])
-        .show(ctx, |ui| {
-            fx.enter(ui, p, Some(&sheet_title));
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::resizable("mirume-duplicates-sheet", Some("Duplicate Files"), 540.0, 380.0),
+        |ui, _handle| {
             ui.horizontal(|ui| {
                 if s.scanning {
                     ui.add(egui::Spinner::new().size(13.0).color(p.accent));
@@ -1652,7 +1510,7 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
                     );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add_enabled(!s.scanning, egui::Button::new("Scan Library")).clicked() {
+                    if design::button_secondary_enabled(ui, p, "Scan Library", !s.scanning).clicked() {
                         out.actions.push(Action::ScanDuplicates);
                     }
                 });
@@ -1695,7 +1553,14 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
                                                 s.selected_trash_keys.remove(&member.key);
                                             }
                                         }
-                                        if ui.small_button(f.tr.t("duplicates-keep")).clicked() {
+                                        if design::button_small(
+                                            ui,
+                                            p,
+                                            &f.tr.t("duplicates-keep"),
+                                            ButtonVariant::Secondary,
+                                        )
+                                        .clicked()
+                                        {
                                             set_keeper_req = Some((group_idx, member.key));
                                         }
                                     }
@@ -1746,28 +1611,25 @@ pub fn duplicates_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
                         .color(p.secondary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = Space::SM;
                     let count = s.selected_trash_keys.len();
                     let mut sorted_keys: Vec<i64> = s.selected_trash_keys.iter().copied().collect();
                     sorted_keys.sort_unstable();
 
-                    let rm_btn = egui::Button::new(
-                        RichText::new(format!("{} ({count})", f.tr.t("duplicates-remove-library")))
-                            .font(FontId::new(12.0, semibold()))
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.accent);
-                    if ui.add_enabled(count > 0, rm_btn).clicked() {
+                    let rm_label = format!("{} ({count})", f.tr.t("duplicates-remove-library"));
+                    if design::button_primary_enabled(ui, p, &rm_label, count > 0).clicked() {
                         out.actions.push(Action::RemoveDuplicatesFromLibrary(sorted_keys));
                     }
 
-                    if ui.button(f.tr.t("export-cancel")).clicked() {
+                    if design::button_secondary(ui, p, &f.tr.t("export-cancel")).clicked() {
                         cancel_clicked = true;
                     }
                 });
             });
-        });
+        },
+    );
 
-    if cancel_clicked {
+    if outcome.dismissed || cancel_clicked {
         open = false;
     }
     st.duplicates_sheet.open = open;
@@ -1787,20 +1649,14 @@ pub fn capture_one_import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
     let mut open = st.capture_one_sheet.open;
     let mut cancel_clicked = false;
     let mut run_c1 = false;
-    if consume_escape(ctx) {
-        open = false;
-    }
 
     let s = &mut st.capture_one_sheet;
-    let sheet_title = (f.tr.t("capture-one-title")).to_string();
-    let fx = SheetFx::begin(ctx, "mirume-capture-one-sheet");
-    fx
-        .window(ctx, p, &sheet_title)
-        .open(&mut open)
-        .resizable(false)
-        .fixed_size([496.0, 0.0])
-        .show(ctx, |ui| {
-            fx.enter(ui, p, Some(&sheet_title));
+    let sheet_title = f.tr.t("capture-one-title");
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::fixed("mirume-capture-one-sheet", Some(&sheet_title), 496.0),
+        |ui, _handle| {
             ui.label(
                 RichText::new(f.tr.t("capture-one-desc"))
                     .size(12.0)
@@ -1816,7 +1672,7 @@ pub fn capture_one_import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
                     .unwrap_or_else(|| "No .cocatalogdb selected".to_owned());
                 ui.label(RichText::new(path_lbl).size(12.0).color(p.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(f.tr.t("capture-one-choose")).clicked() {
+                    if design::button_secondary(ui, p, &f.tr.t("capture-one-choose")).clicked() {
                         out.actions.push(Action::PickCaptureOneCatalog);
                     }
                 });
@@ -1874,7 +1730,14 @@ pub fn capture_one_import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
                                         }
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button(f.tr.t("team-locate-root")).clicked() {
+                                        if design::button_small(
+                                            ui,
+                                            p,
+                                            &f.tr.t("team-locate-root"),
+                                            ButtonVariant::Secondary,
+                                        )
+                                        .clicked()
+                                        {
                                             out.actions.push(Action::PickCaptureOneFolderMapping { index });
                                         }
                                     });
@@ -1907,22 +1770,18 @@ pub fn capture_one_import_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Fram
             let any_opt = s.import_ratings || s.import_labels || s.import_albums || s.import_keywords;
             let can_run = s.catalog_path.is_some() && any_opt;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn = egui::Button::new(
-                    RichText::new(f.tr.t("capture-one-run"))
-                        .font(FontId::new(12.5, semibold()))
-                        .color(p.on_accent),
-                )
-                .fill(p.accent);
-                if ui.add_enabled(can_run, btn).clicked() {
+                ui.spacing_mut().item_spacing.x = Space::SM;
+                if design::button_primary_enabled(ui, p, &f.tr.t("capture-one-run"), can_run).clicked() {
                     run_c1 = true;
                 }
-                if ui.button(f.tr.t("export-cancel")).clicked() {
+                if design::button_secondary(ui, p, &f.tr.t("export-cancel")).clicked() {
                     cancel_clicked = true;
                 }
             });
-        });
+        },
+    );
 
-    if cancel_clicked {
+    if outcome.dismissed || cancel_clicked {
         open = false;
     }
     let any_c1_opt = st.capture_one_sheet.import_ratings
@@ -1994,25 +1853,25 @@ pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
     let mut open = st.export_lut_sheet.open;
     let mut cancel_clicked = false;
     let mut run_lut = false;
-    if consume_escape(ctx) {
-        open = false;
-    }
 
     let s = &mut st.export_lut_sheet;
-    let sheet_title = (f.tr.t("export-lut-title")).to_string();
-    let fx = SheetFx::begin(ctx, "mirume-export-lut-sheet");
-    fx
-        .window(ctx, p, &sheet_title)
-        .open(&mut open)
-        .resizable(false)
-        .fixed_size([464.0, 0.0])
-        .show(ctx, |ui| {
-            fx.enter(ui, p, Some(&sheet_title));
+    let sheet_title = f.tr.t("export-lut-title");
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::fixed("mirume-export-lut-sheet", Some(&sheet_title), 464.0),
+        |ui, handle| {
             egui::Grid::new("export-lut-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
                 ui.label(RichText::new("Title").color(p.secondary));
                 let title_id = egui::Id::unique("export-lut-title");
-                fx.focus_first(ui, title_id);
-                ui.add(egui::TextEdit::singleline(&mut s.title).id(title_id).desired_width(250.0));
+                handle.focus_first(ui, title_id);
+                design::text_field_with_config(
+                    ui,
+                    p,
+                    "export-lut-title-field",
+                    &mut s.title,
+                    TextFieldConfig::new("Mirume Look", 250.0).id(title_id),
+                );
                 ui.end_row();
 
                 ui.label(RichText::new(f.tr.t("export-lut-domain")).color(p.secondary));
@@ -2056,7 +1915,7 @@ pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "Choose .cube path…".to_owned());
                     ui.label(RichText::new(dst).size(12.0).color(p.text));
-                    if ui.button("Choose…").clicked() {
+                    if design::button_small(ui, p, "Choose…", ButtonVariant::Secondary).clicked() {
                         out.actions.push(Action::PickExportLutDestination);
                     }
                 });
@@ -2071,22 +1930,18 @@ pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
             ui.add_space(12.0);
             let can_run = s.destination.is_some() && !s.title.trim().is_empty();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn = egui::Button::new(
-                    RichText::new(f.tr.t("export-lut-run"))
-                        .font(FontId::new(12.5, semibold()))
-                        .color(p.on_accent),
-                )
-                .fill(p.accent);
-                if ui.add_enabled(can_run, btn).clicked() {
+                ui.spacing_mut().item_spacing.x = Space::SM;
+                if design::button_primary_enabled(ui, p, &f.tr.t("export-lut-run"), can_run).clicked() {
                     run_lut = true;
                 }
-                if ui.button(f.tr.t("export-cancel")).clicked() {
+                if design::button_secondary(ui, p, &f.tr.t("export-cancel")).clicked() {
                     cancel_clicked = true;
                 }
             });
-        });
+        },
+    );
 
-    if cancel_clicked {
+    if outcome.dismissed || cancel_clicked {
         open = false;
     }
     if open
@@ -2124,7 +1979,8 @@ pub fn export_lut_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, o
 pub fn settings_window_ui(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>) -> Output {
     let mut out = Output::default();
     let p = f.palette;
-    if consume_escape(ui.ctx()) {
+    let leave_was_open = st.confirm_leave_team;
+    if !leave_was_open && consume_escape(ui.ctx()) {
         st.settings_open = false;
         st.confirm_clear_cache = false;
         return out;
@@ -2166,6 +2022,10 @@ pub fn settings_window_ui(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>) -> Outp
                 });
         });
 
+    if st.confirm_leave_team {
+        confirm_leave_team_dialog(ui.ctx(), st, f, &mut out);
+    }
+
     if s != f.settings {
         out.actions.push(Action::Settings(s));
     }
@@ -2181,27 +2041,16 @@ pub fn settings_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
 
     let p = f.palette;
     let mut open = st.settings_open;
-    if consume_escape(ctx) {
-        open = false;
-    }
     let mut s = f.settings;
 
-    let sheet_title = f.tr.t("settings-title");
-    let fx = SheetFx::begin(ctx, "mirume-settings-sheet");
-    fx
-        .window(ctx, p, &sheet_title)
-        .open(&mut open)
-        .resizable(false)
-        .fixed_size([560.0, 520.0])
-        .frame(
-            egui::Frame::window(&ctx.style_of(ctx.theme()))
-                .fill(design::preferences_canvas(p))
-                .corner_radius(CornerRadius::same(design::Radius::SHEET + 2))
-                .inner_margin(Margin::ZERO)
-                .multiply_with_opacity(fx.t),
-        )
-        .show(ctx, |ui| {
-            fx.enter(ui, p, None);
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::fixed_size("mirume-settings-sheet", None, 560.0, 520.0)
+            .with_fill(design::preferences_canvas(p))
+            .with_inner_margin(Margin::ZERO)
+            .with_allow_escape(!st.confirm_leave_team),
+        |ui, _handle| {
             let general_lbl = f.tr.t("settings-tab-general");
             let team_lbl = f.tr.t("settings-tab-team");
             design::preferences_tab_bar(
@@ -2224,8 +2073,12 @@ pub fn settings_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
                             render_settings_tab_body(ui, p, st, &mut s, f, out);
                         });
                 });
-        });
+        },
+    );
 
+    if outcome.dismissed {
+        open = false;
+    }
     if !open {
         st.confirm_clear_cache = false;
     }
@@ -2605,17 +2458,13 @@ pub fn update_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
         return;
     }
     let p = f.palette;
-    let mut open = st.update_ui.dialog_open;
-    let mut close = consume_escape(ctx);
-    let sheet_title = (f.tr.t("settings-updates")).to_string();
-    let fx = SheetFx::begin(ctx, "mirume-update-sheet");
-    fx
-        .window(ctx, p, &sheet_title)
-        .open(&mut open)
-        .resizable(false)
-        .fixed_size([380.0, 0.0])
-        .show(ctx, |ui| {
-            fx.enter(ui, p, Some(&sheet_title));
+    let mut close = false;
+    let sheet_title = f.tr.t("settings-updates");
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::fixed("mirume-update-sheet", Some(&sheet_title), 380.0),
+        |ui, _handle| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     if let Some(icon_tex) = st.app_icon {
@@ -2639,13 +2488,16 @@ pub fn update_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                 }
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(f.tr.t("about-close")).clicked() {
+                    if design::button_secondary(ui, p, &f.tr.t("about-close")).clicked() {
                         close = true;
                     }
                 });
             });
-        });
-    st.update_ui.dialog_open = open && !close;
+        },
+    );
+    if outcome.dismissed || close {
+        st.update_ui.dialog_open = false;
+    }
 }
 
 fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
@@ -2670,10 +2522,13 @@ fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &F
     design::settings_card(ui, p, Some("Server Connection"), Some(&mut conn_badge), |ui| {
         let url_lbl = f.tr.t("immich-server-url");
         design::settings_row(ui, p, &url_lbl, None, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut im.server_url)
-                    .hint_text("https://photos.example.com")
-                    .desired_width(280.0),
+            design::text_field(
+                ui,
+                p,
+                "immich-server-url-field",
+                &mut im.server_url,
+                "https://photos.example.com",
+                280.0,
             );
         });
 
@@ -2684,11 +2539,16 @@ fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &F
             if im.has_saved_key {
                 design::status_badge(ui, p, "Keychain", SemanticTone::Success, false);
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut im.api_key_draft)
-                    .password(true)
-                    .hint_text(if im.has_saved_key { "Stored in Keychain" } else { "Paste Immich API key" })
-                    .desired_width(if im.has_saved_key { 205.0 } else { 280.0 }),
+            design::text_field_with_config(
+                ui,
+                p,
+                "immich-api-key-field",
+                &mut im.api_key_draft,
+                TextFieldConfig::new(
+                    if im.has_saved_key { "Stored in Keychain" } else { "Paste Immich API key" },
+                    if im.has_saved_key { 205.0 } else { 280.0 },
+                )
+                .password(true),
             );
         });
 
@@ -2808,10 +2668,12 @@ fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &F
                     for (idx, (remote, local)) in im.path_mappings.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.add(egui::TextEdit::singleline(remote).desired_width(180.0));
+                            design::text_field(ui, p, ("immich-map-remote", idx), remote, "/mnt/photos", 180.0);
                             ui.label(RichText::new("→").color(p.tertiary));
                             let mut local_str = local.display().to_string();
-                            if ui.add(egui::TextEdit::singleline(&mut local_str).desired_width(210.0)).changed() {
+                            if design::text_field(ui, p, ("immich-map-local", idx), &mut local_str, "/Volumes/Photos", 210.0)
+                                .changed
+                            {
                                 *local = PathBuf::from(local_str);
                             }
                             if design::button_with_icon(
@@ -2839,10 +2701,13 @@ fn render_settings_immich_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &F
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = Space::SM;
-            ui.add(
-                egui::TextEdit::singleline(&mut im.new_remote_prefix)
-                    .hint_text("/mnt/nas/photos")
-                    .desired_width(240.0),
+            design::text_field(
+                ui,
+                p,
+                "immich-new-remote-prefix",
+                &mut im.new_remote_prefix,
+                "/mnt/nas/photos",
+                240.0,
             );
             let can_add = !im.new_remote_prefix.trim().is_empty();
             if design::button_with_icon(
@@ -2901,13 +2766,15 @@ fn render_settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fra
                     author_dirty,
                 )
                 .clicked();
-                let author_resp = ui.add(
-                    egui::TextEdit::singleline(&mut st.team_author_draft)
-                        .id_salt("team-connected-author-edit")
-                        .desired_width(175.0),
+                let author_out = design::text_field(
+                    ui,
+                    p,
+                    "team-connected-author-edit",
+                    &mut st.team_author_draft,
+                    "Your display name",
+                    175.0,
                 );
-                let commit_author = clicked_save
-                    || (author_dirty && author_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                let commit_author = clicked_save || (author_dirty && author_out.submitted);
                 if commit_author {
                     out.actions.push(Action::TeamSetAuthor(trimmed));
                 }
@@ -3043,23 +2910,9 @@ fn render_settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fra
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = Space::SM;
-                    if st.confirm_leave_team {
-                        let leave_lbl = f.tr.t("team-leave");
-                        if design::button(ui, p, &leave_lbl, ButtonVariant::Destructive, ButtonSize::Small).clicked() {
-                            st.confirm_leave_team = false;
-                            out.actions.push(Action::TeamLeave);
-                        }
-                        let cancel_lbl = f.tr.t("export-cancel");
-                        if design::button(ui, p, &cancel_lbl, ButtonVariant::Secondary, ButtonSize::Small).clicked() {
-                            st.confirm_leave_team = false;
-                        }
-                        ui.label(RichText::new("Leave this team?").font(Type::caption()).color(p.danger));
-                    } else {
-                        let leave_lbl = f.tr.t("team-leave");
-                        if design::button(ui, p, &leave_lbl, ButtonVariant::Destructive, ButtonSize::Regular).clicked()
-                        {
-                            st.confirm_leave_team = true;
-                        }
+                    let leave_lbl = f.tr.t("team-leave");
+                    if design::button_destructive(ui, p, &leave_lbl).clicked() {
+                        st.confirm_leave_team = true;
                     }
                 });
             });
@@ -3078,22 +2931,14 @@ fn render_settings_team_tab(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Fra
         design::settings_card(ui, p, Some("Create or Join a Team"), None, |ui| {
             let name_lbl = f.tr.t("team-name");
             design::settings_row(ui, p, &name_lbl, None, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.team_name_draft)
-                        .hint_text("Studio")
-                        .desired_width(240.0),
-                );
+                design::text_field(ui, p, "team-name-field", &mut st.team_name_draft, "Studio", 240.0);
             });
 
             design::settings_row_divider(ui, p);
 
             let author_lbl = f.tr.t("team-author");
             design::settings_row(ui, p, &author_lbl, None, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.team_author_draft)
-                        .hint_text("Your display name")
-                        .desired_width(240.0),
-                );
+                design::text_field(ui, p, "team-author-field", &mut st.team_author_draft, "Your display name", 240.0);
             });
 
             design::settings_row_divider(ui, p);
@@ -3207,7 +3052,11 @@ pub fn activity_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
                                             .color(p.text),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if entry.cancellable && !entry.finished && ui.small_button("Cancel").clicked() {
+                                        if entry.cancellable
+                                            && !entry.finished
+                                            && design::button_small(ui, p, &f.tr.t("export-cancel"), ButtonVariant::Secondary)
+                                                .clicked()
+                                        {
                                             out.actions.push(Action::CancelActivity(entry.id));
                                         }
                                     });
@@ -3233,22 +3082,43 @@ pub fn activity_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out
 }
 
 // ============================================================================
-// 10. Grid Move-to-Bin Confirmation Dialog
+// 10. Destructive Confirmation Sheets (HIG-Safe)
 // ============================================================================
+
+/// HIG-safe confirmation sheet before disconnecting from a shared `.mirume-team`.
+pub fn confirm_leave_team_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    if !st.confirm_leave_team {
+        return;
+    }
+    let title = f.tr.t("confirm-leave-team");
+    let body = f.tr.t("confirm-leave-team-body");
+    let leave_lbl = f.tr.t("team-leave");
+    let cancel_lbl = f.tr.t("export-cancel");
+    match design::confirm_destructive_sheet(
+        ctx,
+        f.palette,
+        "confirm-leave-team-dialog",
+        &title,
+        &body,
+        &leave_lbl,
+        &cancel_lbl,
+    ) {
+        ConfirmOutcome::Confirmed => {
+            st.confirm_leave_team = false;
+            out.actions.push(Action::TeamLeave);
+        }
+        ConfirmOutcome::Cancelled => {
+            st.confirm_leave_team = false;
+        }
+        ConfirmOutcome::Pending => {}
+    }
+}
 
 /// Confirmation modal before moving selected Grid item(s) to the Bin via keyboard shortcut.
 pub fn confirm_bin_selected_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let Some(pending) = st.confirm_bin_selected.clone() else {
         return;
     };
-    let p = f.palette;
-    // HIG: the default (Return) button of a destructive confirmation is Cancel.
-    // Confirming takes an explicit click or ⌘⌫; Escape and Return both cancel.
-    // A Tab-focused button keeps Return for itself (egui activates it).
-    let enter_cancels = ctx.memory(|m| m.focused().is_none()) && enter_pressed_outside_multiline(ctx);
-    let mut close = consume_escape(ctx) || enter_cancels;
-    let mut confirm = !close && consume_destructive_confirm(ctx);
-
     let title = if pending.count == 1
         && let Some(name) = pending.single_name.as_deref()
     {
@@ -3256,41 +3126,27 @@ pub fn confirm_bin_selected_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &F
     } else {
         f.tr.count("confirm-bin-title-count", pending.count.max(1))
     };
+    let body = f.tr.t("confirm-bin-body");
+    let bin_lbl = f.tr.t("ctx-move-to-bin");
+    let cancel_lbl = f.tr.t("export-cancel");
 
-    let fx = SheetFx::begin(ctx, "confirm-bin-selected-dialog");
-    fx.window(ctx, p, &title)
-        .resizable(false)
-        .fixed_size([344.0, 0.0])
-        .show(ctx, |ui| {
-            fx.enter(ui, p, None);
-            ui.label(RichText::new(&title).font(FontId::new(14.0, semibold())).color(p.text));
-            ui.add_space(6.0);
-            ui.label(RichText::new(f.tr.t("confirm-bin-body")).size(12.5).color(p.secondary));
-            ui.add_space(16.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                // Cancel is the default button (rightmost, accent-filled).
-                let cancel_btn = egui::Button::new(
-                    RichText::new(f.tr.t("export-cancel")).font(FontId::new(12.5, semibold())).color(p.on_accent),
-                )
-                .fill(p.accent);
-                if ui.add(cancel_btn).clicked() {
-                    close = true;
-                }
-                let bin_btn = egui::Button::new(
-                    RichText::new(f.tr.t("ctx-move-to-bin")).font(FontId::new(12.5, semibold())).color(p.danger),
-                );
-                if ui.add(bin_btn).clicked() {
-                    confirm = true;
-                }
-            });
-        });
-
-    if confirm {
-        out.actions.push(Action::ToggleBin);
-        st.confirm_bin_selected = None;
-    } else if close {
-        st.confirm_bin_selected = None;
+    match design::confirm_destructive_sheet(
+        ctx,
+        f.palette,
+        "confirm-bin-selected-dialog",
+        &title,
+        &body,
+        &bin_lbl,
+        &cancel_lbl,
+    ) {
+        ConfirmOutcome::Confirmed => {
+            out.actions.push(Action::ToggleBin);
+            st.confirm_bin_selected = None;
+        }
+        ConfirmOutcome::Cancelled => {
+            st.confirm_bin_selected = None;
+        }
+        ConfirmOutcome::Pending => {}
     }
 }
 

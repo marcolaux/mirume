@@ -15,6 +15,7 @@ use egui::{
 };
 use mirume_core::{CommandId, catalog};
 
+use crate::design::{self, ButtonVariant, ModalSheetConfig};
 use crate::dialogs;
 use crate::grid_ui;
 use crate::i18n::Language;
@@ -390,6 +391,39 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     shortcuts_window(ui.ctx(), st, &f);
     about_window(ui.ctx(), st, &f, &mut out);
 
+    // Global non-blocking click-through `ToastHud` at bottom-center, clearing
+    // filmstrip, viewer HUD, and scan progress bar.
+    if !st.toasts.is_empty() {
+        let toast_bottom_offset = if focused_is_viewer && f.selected_item.is_some() {
+            let filmstrip_h = if st.filmstrip_edge == FilmstripEdge::Bottom
+                && (st.filmstrip_pinned || st.filmstrip_peeked)
+            {
+                st.filmstrip_bottom_height.clamp(68.0, 180.0) + 10.0
+            } else {
+                0.0
+            };
+            viewer_ui::VIEWER_HUD_HEIGHT + filmstrip_h + 18.0
+        } else if f.progress.is_some() && !f.roots.is_empty() {
+            STATUS_HEIGHT + 22.0
+        } else {
+            18.0
+        };
+        let toast_is_light = if focused_is_viewer {
+            f.surround_bg.is_light()
+        } else {
+            !p.dark
+        };
+        design::toast_hud(
+            ui.ctx(),
+            p,
+            progress_anchor_rect,
+            toast_bottom_offset,
+            toast_is_light,
+            &mut st.toasts,
+            &mut out,
+        );
+    }
+
     // Fallback `⌘1`–`⌘9` tab switching (`⌘9` = last tab) for empty Grid tabs / empty states
     // where neither `grid_ui` nor `viewer_ui` consumed the key.
     if !st.has_open_modal() && !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
@@ -614,6 +648,7 @@ fn paint_floating_leading_chrome(
                         widgets::chrome_icon_button(ui, &p, Icon::Plus, false, &f.tr.t("cmd-library-add-folder"));
                     egui::Popup::menu(&plus_btn)
                         .id(ui.make_persistent_id("floating-leading-add-menu"))
+                        .style(design::macos_menu_style(f.palette))
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
                             ui.set_min_width(196.0);
@@ -754,10 +789,10 @@ fn paint_floating_progress_pill(
                         ui.label(RichText::new(progress).size(11.5).color(p.text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if ui.small_button("Stop").clicked() {
+                            if design::button_small(ui, p, "Stop", ButtonVariant::Secondary).clicked() {
                                 out.actions.push(Action::CancelScan);
                             }
-                            if ui.small_button("Activity").clicked() {
+                            if design::button_small(ui, p, "Activity", ButtonVariant::Secondary).clicked() {
                                 st.activity_sheet.open = true;
                             }
                         });
@@ -774,10 +809,10 @@ fn paint_floating_progress_pill(
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.add(egui::Spinner::new().size(11.0).color(p.accent));
                             ui.label(RichText::new(progress).size(11.5).color(p.text));
-                            if ui.small_button("Activity").clicked() {
+                            if design::button_small(ui, p, "Activity", ButtonVariant::Secondary).clicked() {
                                 st.activity_sheet.open = true;
                             }
-                            if ui.small_button("Stop").clicked() {
+                            if design::button_small(ui, p, "Stop", ButtonVariant::Secondary).clicked() {
                                 out.actions.push(Action::CancelScan);
                             }
                         });
@@ -858,7 +893,7 @@ fn empty_state(
             ui.add_space(4.0);
             ui.label(RichText::new(f.tr.t("empty-body")).color(p.secondary));
             ui.add_space(14.0);
-            if ui.button(f.tr.t("empty-add")).clicked() {
+            if design::button_primary(ui, p, &f.tr.t("empty-add")).clicked() {
                 out.actions.push(cmd(catalog::LIBRARY_ADD_FOLDER));
             }
         },
@@ -1033,23 +1068,27 @@ fn shortcuts_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
     }
 
     let p = f.palette;
-    let mut open = st.shortcuts_open;
-    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        open = false;
-    }
-
+    let mut close_clicked = false;
     let de = f.tr.language() == Language::German;
     let l = |en: &str, ger: &str| -> String { if de { ger.to_owned() } else { en.to_owned() } };
 
-    let win_h = (ctx.content_rect().height() - 48.0).clamp(360.0, 690.0);
-    egui::Window::new(f.tr.t("shortcuts-title"))
-        .id(egui::Id::unique("mirume-shortcuts-window"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -4.0])
-        .fixed_size([760.0, win_h])
-        .show(ctx, |ui| {
+    let win_h = (ctx.content_rect().height() - 56.0).clamp(360.0, 710.0);
+    let title = f.tr.t("shortcuts-title");
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::fixed_size("mirume-shortcuts-window", None, 760.0, win_h)
+            .with_inner_margin(Margin::symmetric(18, 14)),
+        |ui, _handle| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&title).font(FontId::new(15.0, semibold())).color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if design::button_small(ui, p, &f.tr.t("about-close"), ButtonVariant::Secondary).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.columns(2, |cols| {
                     // Left column: Navigation & Views + Rating & Culling
@@ -1141,9 +1180,12 @@ fn shortcuts_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>) {
                     shortcut_section_card(&mut cols[1], p, Icon::Split, &f.tr.t("shortcuts-tabs"), &tabs_rows);
                 });
             });
-        });
+        },
+    );
 
-    st.shortcuts_open = open;
+    if outcome.dismissed || close_clicked {
+        st.shortcuts_open = false;
+    }
 }
 
 fn shortcut_section_card(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, rows: &[(String, &[&str])]) {
@@ -1204,37 +1246,34 @@ fn about_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut
     if !st.about_open {
         return;
     }
-    let mut open = st.about_open;
-    let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-    egui::Window::new(f.tr.t("about-title"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .title_bar(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
-        .fixed_size([320.0, 0.0])
-        .show(ctx, |ui| {
+    let p = f.palette;
+    let mut close = false;
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::fixed("mirume-about-window", None, 320.0),
+        |ui, _handle| {
             ui.vertical_centered(|ui| {
-                ui.add_space(12.0);
+                ui.add_space(6.0);
                 if let Some(icon_tex) = st.app_icon {
                     ui.add(egui::Image::new((icon_tex, Vec2::splat(64.0))).corner_radius(CornerRadius::same(14)));
                     ui.add_space(8.0);
                 }
                 ui.label(RichText::new(f.tr.t("app-name")).font(FontId::new(20.0, semibold())));
-                ui.label(RichText::new(f.app_version).size(12.0).color(f.palette.secondary));
+                ui.label(RichText::new(f.app_version).size(12.0).color(p.secondary));
                 ui.add_space(8.0);
                 ui.label(RichText::new(f.tr.t("about-body")).size(12.0));
                 ui.add_space(6.0);
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("mirume.miniml.net").size(11.5).color(f.palette.accent))
+                        egui::Button::new(RichText::new("mirume.miniml.net").size(11.5).color(p.accent))
                             .frame(false),
                     )
                     .clicked()
                 {
                     out.actions.push(Action::OpenUrl("https://mirume.miniml.net/".to_owned()));
                 }
-                ui.label(RichText::new(f.tr.t("about-copyright")).size(10.5).color(f.palette.tertiary));
+                ui.label(RichText::new(f.tr.t("about-copyright")).size(10.5).color(p.tertiary));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let show_check = f.updates_available
@@ -1242,18 +1281,21 @@ fn about_window(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut
                     let total_w = if show_check { 200.0 } else { 88.0 };
                     let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
                     ui.add_space(pad);
-                    if show_check && ui.button(f.tr.t("settings-check-now")).clicked() {
+                    if show_check && design::button_secondary(ui, p, &f.tr.t("settings-check-now")).clicked() {
                         close = true;
                         out.actions.push(Action::Command(catalog::APP_CHECK_UPDATES, Vec::new()));
                     }
-                    if ui.button(f.tr.t("about-close")).clicked() {
+                    if design::button_primary(ui, p, &f.tr.t("about-close")).clicked() {
                         close = true;
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(2.0);
             });
-        });
-    st.about_open = open && !close;
+        },
+    );
+    if outcome.dismissed || close {
+        st.about_open = false;
+    }
 }
 
 // ---- formatting --------------------------------------------------------------------

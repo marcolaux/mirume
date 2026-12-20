@@ -16,23 +16,15 @@ use egui::{
     Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use mirume_develop::Histogram;
-use mirume_gpu::liquid_glass::GlassPrimitive;
 
 use crate::icons::{self, Icon};
 use crate::state::Output;
-use crate::theme::{Palette, color_label_rgb, semibold};
+use crate::theme::{Palette, color_label_rgb, lerp_color, semibold};
 
 fn hash_salt(id: impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
     id.hash(&mut h);
     h.finish()
-}
-
-/// Linearly blends two premultiplied egui colours with `t` clamped to `0.0..=1.0`.
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |u: u8, v: u8| -> u8 { (f32::from(u) + (f32::from(v) - f32::from(u)) * t).round().clamp(0.0, 255.0) as u8 };
-    Color32::from_rgba_premultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
 }
 
 /// Paints a crisp 2-segment disclosure chevron rotated by `angle` radians
@@ -354,8 +346,18 @@ pub fn sidebar_row_with_sense(
 
     // Rows act as the button goes down, like `NSOutlineView`: no wait for the release, and a
     // little pointer drift during the click can no longer turn it into a drag that selects nothing.
-    let (primary_pressed, press_origin) = ui.ctx().input(|i| (i.pointer.primary_pressed(), i.pointer.press_origin()));
-    let press = (primary_pressed && resp.hovered()).then_some(press_origin).flatten().filter(|pt| rect.contains(*pt));
+    // Fallback to `interact_pos` handles single-frame trackpad tap-to-click where press+release coalesce.
+    let (primary_pressed, press_origin, interact_pos) = ui.ctx().input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+        )
+    });
+    let press = (primary_pressed && resp.hovered())
+        .then_some(press_origin.or(interact_pos))
+        .flatten()
+        .filter(|pt| rect.contains(*pt));
     let pointer_in_chevron = chevron_rect.is_some_and(|cr| press.is_some_and(|pos| cr.contains(pos)));
 
     let toggle_expanded = press.is_some() && pointer_in_chevron;
@@ -1215,8 +1217,9 @@ pub fn glass_ink_palette(p: &Palette, is_light_surround: bool) -> Palette {
     }
 }
 
-/// Emits a [`GlassPrimitive`] capsule (`GlassShape::Capsule`) into `out.glass_primitives`
-/// when `opacity >= 0.01`. `interactive_press` MUST be non-zero ONLY for single-button pills.
+/// Emits a [`mirume_gpu::liquid_glass::GlassPrimitive`] capsule (`GlassShape::Capsule`)
+/// into `out.glass_primitives`. Delegates to [`crate::theme::push_glass_pill_primitive`].
+/// `interactive_press` MUST be non-zero ONLY for single-button pills.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_glass_pill(
     out: &mut Output,
@@ -1227,22 +1230,19 @@ pub fn emit_glass_pill(
     hover: f32,
     opacity: f32,
 ) {
-    if opacity < 0.01 || rect.width() <= 1.0 || rect.height() <= 1.0 {
-        return;
-    }
-    let mut prim = GlassPrimitive::pill_pts(
-        [rect.min.x, rect.min.y, rect.width(), rect.height()],
+    crate::theme::push_glass_pill_primitive(
+        out,
+        rect,
         scale_factor,
         is_light_surround,
+        interactive_press,
+        hover,
+        opacity,
     );
-    prim.interactive_press = interactive_press.clamp(0.0, 1.0);
-    prim.hover = hover.clamp(0.0, 1.0);
-    prim.opacity = opacity.clamp(0.0, 1.0);
-    out.glass_primitives.push(prim);
 }
 
-/// Emits a [`GlassPrimitive`] squircle card (`12.0 pt` default radius) into `out.glass_primitives`
-/// when `opacity >= 0.01`.
+/// Emits a [`mirume_gpu::liquid_glass::GlassPrimitive`] squircle card (`12.0 pt` default radius)
+/// into `out.glass_primitives`. Delegates to [`crate::theme::push_glass_card_primitive`].
 #[allow(clippy::too_many_arguments)]
 pub fn emit_glass_card(
     out: &mut Output,
@@ -1253,21 +1253,18 @@ pub fn emit_glass_card(
     hover: f32,
     opacity: f32,
 ) {
-    if opacity < 0.01 || rect.width() <= 1.0 || rect.height() <= 1.0 {
-        return;
-    }
-    let mut prim = GlassPrimitive::card_pts(
-        [rect.min.x, rect.min.y, rect.width(), rect.height()],
+    crate::theme::push_glass_card_primitive(
+        out,
+        rect,
         radius_pt,
         scale_factor,
         is_light_surround,
+        hover,
+        opacity,
     );
-    prim.hover = hover.clamp(0.0, 1.0);
-    prim.opacity = opacity.clamp(0.0, 1.0);
-    out.glass_primitives.push(prim);
 }
 
-/// Emits a [`GlassPrimitive::pill_pts`] onto `out.glass_primitives`.
+/// Emits a [`mirume_gpu::liquid_glass::GlassPrimitive::pill_pts`] onto `out.glass_primitives`.
 /// When Liquid Glass is active (`theme::is_liquid_glass_active`), leaves egui's
 /// background completely transparent (`Color32::TRANSPARENT`, `Stroke::NONE`) so
 /// `LiquidGlassPass` renders the single clean frosted capsule without
@@ -1285,16 +1282,22 @@ pub fn paint_glass_pill_shell(
     opacity: f32,
 ) {
     let alpha = opacity.clamp(0.0, 1.0);
-    if alpha < 0.01 {
+    if alpha < 0.005 {
         return;
     }
     if crate::theme::is_liquid_glass_active(painter.ctx()) {
-        emit_glass_pill(out, rect, scale_factor, is_light_surround, interactive_press, hover, alpha);
+        crate::theme::push_glass_pill_primitive(
+            out,
+            rect,
+            scale_factor,
+            is_light_surround,
+            interactive_press,
+            hover,
+            alpha,
+        );
     } else {
-        let r = CornerRadius::same(((rect.height() * 0.5).round()).clamp(4.0, 255.0) as u8);
-        let (fill, rim) = crate::theme::solid_glass_fallback_colors(is_light_surround, hover, alpha);
-        painter.rect_filled(rect, r, fill);
-        painter.rect_stroke(rect, r, Stroke::new(1.0, rim), StrokeKind::Inside);
+        let radius_pt = (rect.height() * 0.5).max(4.0);
+        crate::theme::paint_solid_glass_fallback(painter, rect, radius_pt, is_light_surround, hover, alpha);
     }
 }
 

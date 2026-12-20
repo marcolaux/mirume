@@ -34,6 +34,26 @@ pub fn anim_bool(ctx: &egui::Context, id: egui::Id, value: bool, duration: f32, 
     }
 }
 
+/// Linearly blends two premultiplied egui colours with `t` clamped to `0.0..=1.0`.
+///
+/// Single canonical colour-interpolation helper shared across `theme`, `design`,
+/// `widgets`, `dialogs`, `sidebar`, `chrome`, and other UI modules.
+#[inline]
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |u: u8, v: u8| -> u8 {
+        (f32::from(u) + (f32::from(v) - f32::from(u)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_premultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
 /// Returns `true` on `MidGrey`, `LightGrey`, and `White` viewer surrounds so
 /// floating Liquid Glass pills switch to dark-on-light frost and ink.
 #[inline]
@@ -148,11 +168,89 @@ pub fn solid_glass_fallback_colors(is_light_surround: bool, hover: f32, opacity:
     }
 }
 
+/// Pushes a raw [`GlassPrimitive`] capsule (`GlassShape::Capsule`) into
+/// `out.glass_primitives`. Canonical single source of truth used by
+/// [`emit_glass_pill`] and [`crate::widgets::emit_glass_pill`].
+///
+/// `interactive_press` MUST be non-zero ONLY for single-button pills.
+#[allow(clippy::too_many_arguments)]
+pub fn push_glass_pill_primitive(
+    out: &mut Output,
+    rect: egui::Rect,
+    scale_factor: f32,
+    is_light_surround: bool,
+    interactive_press: f32,
+    hover: f32,
+    opacity: f32,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if !rect.is_positive() || rect.width() <= 1.0 || rect.height() <= 1.0 || op < 0.005 {
+        return;
+    }
+    let mut prim = GlassPrimitive::pill_pts(
+        [rect.min.x, rect.min.y, rect.width(), rect.height()],
+        scale_factor,
+        is_light_surround,
+    );
+    prim.interactive_press = interactive_press.clamp(0.0, 1.0);
+    prim.hover = hover.clamp(0.0, 1.0);
+    prim.opacity = op;
+    out.glass_primitives.push(prim);
+}
+
+/// Pushes a raw [`GlassPrimitive`] squircle card (`12.0 pt` default radius)
+/// into `out.glass_primitives`. Canonical single source of truth used by
+/// [`emit_glass_card`] and [`crate::widgets::emit_glass_card`].
+#[allow(clippy::too_many_arguments)]
+pub fn push_glass_card_primitive(
+    out: &mut Output,
+    rect: egui::Rect,
+    radius_pt: f32,
+    scale_factor: f32,
+    is_light_surround: bool,
+    hover: f32,
+    opacity: f32,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if !rect.is_positive() || rect.width() <= 1.0 || rect.height() <= 1.0 || op < 0.005 {
+        return;
+    }
+    let mut prim = GlassPrimitive::card_pts(
+        [rect.min.x, rect.min.y, rect.width(), rect.height()],
+        radius_pt,
+        scale_factor,
+        is_light_surround,
+    );
+    prim.hover = hover.clamp(0.0, 1.0);
+    prim.opacity = op;
+    out.glass_primitives.push(prim);
+}
+
+/// Paints the solid high-contrast fallback fill + 1 px hairline rim used when
+/// Liquid Glass transparency is disabled or *Reduce Transparency* is active.
+pub fn paint_solid_glass_fallback(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius_pt: f32,
+    is_light_surround: bool,
+    hover: f32,
+    opacity: f32,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if !rect.is_positive() || op < 0.005 {
+        return;
+    }
+    let radius = CornerRadius::same(radius_pt.round().clamp(0.0, 255.0) as u8);
+    let (fill, rim) = solid_glass_fallback_colors(is_light_surround, hover, op);
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, rim), StrokeKind::Inside);
+}
+
 /// Emits a floating Liquid Glass capsule (`GlassPill`) for `LiquidGlassPass`.
 /// When Liquid Glass is active, egui paints `Color32::TRANSPARENT` fill and
 /// `Stroke::NONE` so the GPU superellipse shader is never double-painted;
-/// when disabled or *Reduce Transparency* is active, paints a solid fallback
-/// fill + subtle 1 px hairline.
+/// when disabled or *Reduce Transparency* is active, emits zero GPU primitives
+/// and paints a solid fallback fill + subtle 1 px hairline instead.
 pub fn emit_glass_pill(
     ui: &egui::Ui,
     out: &mut Output,
@@ -163,32 +261,30 @@ pub fn emit_glass_pill(
     opacity: f32,
 ) {
     let op = opacity.clamp(0.0, 1.0);
-    if !rect.is_positive() || op <= 0.004 {
+    if !rect.is_positive() || rect.width() <= 1.0 || rect.height() <= 1.0 || op < 0.005 {
         return;
     }
-    let scale = ui.ctx().pixels_per_point();
-    let mut prim = GlassPrimitive::pill_pts(
-        [rect.min.x, rect.min.y, rect.width(), rect.height()],
-        scale,
-        is_light_surround,
-    );
-    prim.interactive_press = interactive_press.clamp(0.0, 1.0);
-    prim.hover = hover.clamp(0.0, 1.0);
-    prim.opacity = op;
-    out.glass_primitives.push(prim);
-
-    if !is_liquid_glass_active(ui.ctx()) && ui.is_rect_visible(rect) {
-        let radius = CornerRadius::same((rect.width().min(rect.height()) * 0.5).round().clamp(1.0, 255.0) as u8);
-        let (fill, rim) = solid_glass_fallback_colors(is_light_surround, hover, op);
-        ui.painter().rect_filled(rect, radius, fill);
-        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, rim), StrokeKind::Inside);
+    if is_liquid_glass_active(ui.ctx()) {
+        push_glass_pill_primitive(
+            out,
+            rect,
+            ui.ctx().pixels_per_point(),
+            is_light_surround,
+            interactive_press,
+            hover,
+            op,
+        );
+    } else if ui.is_rect_visible(rect) {
+        let radius_pt = (rect.width().min(rect.height()) * 0.5).max(1.0);
+        paint_solid_glass_fallback(ui.painter(), rect, radius_pt, is_light_surround, hover, op);
     }
 }
 
 /// Emits a floating Liquid Glass squircle card (`GlassCard`: `12.0 pt` default)
 /// for `LiquidGlassPass`. Uses `Color32::TRANSPARENT` fill and `Stroke::NONE` in
 /// egui while Liquid Glass is active so the GPU superellipse shader provides the
-/// single clean frosted backdrop.
+/// single clean frosted backdrop; when disabled or *Reduce Transparency* is
+/// active, emits zero GPU primitives and paints the solid fallback instead.
 pub fn emit_glass_card(
     ui: &egui::Ui,
     out: &mut Output,
@@ -199,25 +295,21 @@ pub fn emit_glass_card(
     opacity: f32,
 ) {
     let op = opacity.clamp(0.0, 1.0);
-    if !rect.is_positive() || op <= 0.004 {
+    if !rect.is_positive() || rect.width() <= 1.0 || rect.height() <= 1.0 || op < 0.005 {
         return;
     }
-    let scale = ui.ctx().pixels_per_point();
-    let mut prim = GlassPrimitive::card_pts(
-        [rect.min.x, rect.min.y, rect.width(), rect.height()],
-        radius_pt,
-        scale,
-        is_light_surround,
-    );
-    prim.hover = hover.clamp(0.0, 1.0);
-    prim.opacity = op;
-    out.glass_primitives.push(prim);
-
-    if !is_liquid_glass_active(ui.ctx()) && ui.is_rect_visible(rect) {
-        let radius = CornerRadius::same(radius_pt.round().clamp(0.0, 255.0) as u8);
-        let (fill, rim) = solid_glass_fallback_colors(is_light_surround, hover, op);
-        ui.painter().rect_filled(rect, radius, fill);
-        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, rim), StrokeKind::Inside);
+    if is_liquid_glass_active(ui.ctx()) {
+        push_glass_card_primitive(
+            out,
+            rect,
+            radius_pt,
+            ui.ctx().pixels_per_point(),
+            is_light_surround,
+            hover,
+            op,
+        );
+    } else if ui.is_rect_visible(rect) {
+        paint_solid_glass_fallback(ui.painter(), rect, radius_pt, is_light_surround, hover, op);
     }
 }
 

@@ -14,19 +14,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Popup, PopupCloseBehavior, Pos2,
-    Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Popup, PopupCloseBehavior, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use mirume_core::catalog;
 
 use crate::ctx_menu;
+use crate::design::{self, ButtonVariant, ConfirmOutcome, InlineSubmitOutcome};
 use crate::icons::{self, Icon};
 use crate::lucide::Lucide;
 use crate::state::{
     Action, AlbumEntry, AlbumGroupEntry, CameraCardUi, FolderNode, Frame, ImmichAlbumUi, KeyboardFocusArea, Output,
     RootEntry, SidebarScope, SmartAlbumEntry, WindowUi,
 };
-use crate::theme::{self, Palette, semibold};
+use crate::theme::{self, Palette, lerp_color, semibold};
 use crate::widgets;
 
 const HEADER_BAND_HEIGHT: f32 = 34.0;
@@ -211,6 +212,23 @@ fn emit_scope_activation(ui: &Ui, scope: SidebarScope, out: &mut Output) {
     } else {
         out.actions.push(Action::SetScope(scope));
     }
+}
+
+/// Press-to-select hit test matching `widgets::sidebar_row_with_sense` (`NSOutlineView` parity):
+/// acts immediately on primary button press inside `rect`, eliminating release-drift misses
+/// while also supporting single-frame tap-to-click (`press_origin.or(interact_pos)`).
+fn sidebar_row_press_pos(ui: &Ui, rect: Rect, resp: &egui::Response) -> Option<Pos2> {
+    let (primary_pressed, press_origin, interact_pos) = ui.ctx().input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+        )
+    });
+    (primary_pressed && resp.hovered())
+        .then_some(press_origin.or(interact_pos))
+        .flatten()
+        .filter(|pt| rect.contains(*pt))
 }
 
 // ── Keyboard navigation (Finder-style source list) ────────────────────────────
@@ -470,8 +488,20 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
             project_switcher_row(ui, p, st, out);
             ui.add_space(4.0);
 
-            // Compact rounded filter field
-            sidebar_search_field(ui, p, &mut st.sidebar_search, &f.tr.t("sidebar-filter-hint"));
+            // Compact rounded filter field (Esc clears first, second Esc / ↓ hands focus to sidebar list)
+            let search_w = ui.available_width().max(60.0);
+            let search_out = design::search_field(
+                ui,
+                p,
+                "sidebar-search",
+                &mut st.sidebar_search,
+                &f.tr.t("sidebar-filter-hint"),
+                search_w,
+                false,
+            );
+            if search_out.handoff_focus {
+                st.focus_area = KeyboardFocusArea::Sidebar;
+            }
             ui.add_space(6.0);
 
             let query = st.sidebar_search.trim().to_ascii_lowercase();
@@ -730,7 +760,7 @@ fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mu
                         ui.add_space(2.0);
                     }
                     if st.new_album_group_open {
-                        inline_new_album_group_row(ui, st, out, just_opened_group);
+                        inline_new_album_group_row(ui, p, st, out, just_opened_group);
                         ui.add_space(2.0);
                     }
 
@@ -895,6 +925,7 @@ fn project_switcher_row(ui: &mut Ui, p: &Palette, st: &WindowUi, out: &mut Outpu
 
     Popup::menu(&resp)
         .id(ui.make_persistent_id("sidebar-project-switcher-menu"))
+        .style(design::macos_menu_style(p))
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_min_width(188.0);
@@ -922,7 +953,7 @@ fn project_switcher_row(ui: &mut Ui, p: &Palette, st: &WindowUi, out: &mut Outpu
                     }
                 }
             });
-            ui.separator();
+            design::menu_separator(ui, p);
             if ui.button("Save Project As…").clicked() {
                 out.actions.push(Action::SaveProjectAs);
                 ui.close();
@@ -934,7 +965,7 @@ fn project_switcher_row(ui: &mut Ui, p: &Palette, st: &WindowUi, out: &mut Outpu
         });
 }
 
-/// Camera Card row with `Icon::Camera`, media count, click -> Import Sheet,
+/// Camera Card row with `Icon::Camera`, media count, press-to-select -> Import Sheet,
 /// and trailing `Icon::Eject` button when removable.
 fn render_camera_card_row(
     ui: &mut Ui,
@@ -954,9 +985,10 @@ fn render_camera_card_row(
     let eject_rect = card.removable.then(|| {
         Rect::from_center_size(Pos2::new(rect.right() - 12.0, rect.center().y), Vec2::splat(18.0))
     });
-    let eject_hit = eject_rect.is_some_and(|er| resp.interact_pointer_pos().is_some_and(|pos| er.contains(pos)));
+    let press = sidebar_row_press_pos(ui, rect, &resp);
+    let eject_hit = eject_rect.is_some_and(|er| press.is_some_and(|pos| er.contains(pos)));
 
-    if resp.clicked() {
+    if let Some(_pos) = press {
         if eject_hit {
             out.actions.push(Action::EjectVolume(card.mount_path.clone()));
         } else if ui.input(|i| i.modifiers.command || i.modifiers.shift) {
@@ -970,19 +1002,17 @@ fn render_camera_card_row(
     }
 
     if ui.is_rect_visible(rect) {
-        let bg = if selected {
-            p.sidebar_selected
-        } else if resp.hovered() {
-            p.hover
-        } else {
-            Color32::TRANSPARENT
-        };
+        let reduce_motion = theme::is_reduce_motion(ui.ctx());
+        let hov_t = theme::anim_bool(ui.ctx(), resp.id.with("hov"), resp.hovered() && !selected, 0.10, reduce_motion);
+        let sel_t = if selected { 1.0 } else { 0.0 };
+        let bg = lerp_color(lerp_color(Color32::TRANSPARENT, p.hover, hov_t), p.sidebar_selected, sel_t);
         if bg.a() > 0 {
             ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
         }
 
         let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(14.0));
-        icons::paint(ui.painter(), icon_rect, Icon::Camera, p.accent);
+        let icon_color = lerp_color(p.accent.gamma_multiply(0.88), p.accent, sel_t.max(hov_t * 0.6));
+        icons::paint(ui.painter(), icon_rect, Icon::Camera, icon_color);
 
         let mut right_limit = rect.right() - 8.0;
         if let Some(er) = eject_rect {
@@ -1000,13 +1030,14 @@ fn render_camera_card_row(
         }
 
         if card.media_count > 0 {
+            let count_color = lerp_color(p.tertiary, p.secondary, sel_t);
             let count_galley = ui.painter().layout_no_wrap(
                 card.media_count.to_string(),
                 FontId::new(11.0, FontFamily::Monospace),
-                p.tertiary,
+                count_color,
             );
             let count_pos = Pos2::new(right_limit - count_galley.size().x, rect.center().y - count_galley.size().y * 0.5);
-            ui.painter().galley(count_pos, count_galley, p.tertiary);
+            ui.painter().galley(count_pos, count_galley, count_color);
             right_limit = count_pos.x - 6.0;
         }
 
@@ -1014,12 +1045,13 @@ fn render_camera_card_row(
             Pos2::new(rect.left() + 28.0, rect.top()),
             Pos2::new(right_limit.max(rect.left() + 32.0), rect.bottom()),
         );
+        let text_color = lerp_color(p.text.gamma_multiply(0.88), p.text, sel_t.max(hov_t * 0.6));
         ui.painter().with_clip_rect(text_clip).text(
             Pos2::new(text_clip.left(), rect.center().y),
             Align2::LEFT_CENTER,
             &card.name,
-            FontId::new(12.5, if selected { semibold() } else { FontFamily::Proportional }),
-            p.text,
+            FontId::new(12.5, FontFamily::Proportional),
+            text_color,
         );
     }
 
@@ -1040,7 +1072,7 @@ fn render_camera_card_row(
     });
 }
 
-/// Missing files row with amber warning badge; clicking selects the Missing Files view so the
+/// Missing files row with amber warning badge; press-to-select selects the Missing Files view so the
 /// user can inspect missing files before relinking via the view banner or right-click menu.
 fn render_missing_files_row(
     ui: &mut Ui,
@@ -1057,7 +1089,7 @@ fn render_missing_files_row(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     nav_push(Some(scope.clone()), 0.0, None, false, rect);
 
-    if resp.clicked() {
+    if sidebar_row_press_pos(ui, rect, &resp).is_some() {
         emit_scope_activation(ui, scope.clone(), out);
     }
     if resp.middle_clicked() {
@@ -1065,13 +1097,10 @@ fn render_missing_files_row(
     }
 
     if ui.is_rect_visible(rect) {
-        let bg = if selected {
-            p.sidebar_selected
-        } else if resp.hovered() {
-            p.hover
-        } else {
-            Color32::TRANSPARENT
-        };
+        let reduce_motion = theme::is_reduce_motion(ui.ctx());
+        let hov_t = theme::anim_bool(ui.ctx(), resp.id.with("hov"), resp.hovered() && !selected, 0.10, reduce_motion);
+        let sel_t = if selected { 1.0 } else { 0.0 };
+        let bg = lerp_color(lerp_color(Color32::TRANSPARENT, p.hover, hov_t), p.sidebar_selected, sel_t);
         if bg.a() > 0 {
             ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
         }
@@ -1097,12 +1126,13 @@ fn render_missing_files_row(
             p.warning,
         );
 
+        let text_color = lerp_color(p.text.gamma_multiply(0.88), p.text, sel_t.max(hov_t * 0.6));
         ui.painter().text(
             Pos2::new(rect.left() + 28.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            FontId::new(12.5, if selected { semibold() } else { FontFamily::Proportional }),
-            p.text,
+            FontId::new(12.5, FontFamily::Proportional),
+            text_color,
         );
     }
 
@@ -1154,6 +1184,7 @@ fn albums_section_header(
 
     Popup::menu(&plus_resp)
         .id(ui.make_persistent_id("sidebar-albums-add-menu"))
+        .style(design::macos_menu_style(p))
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_min_width(164.0);
@@ -1276,7 +1307,7 @@ fn render_immich_album_row(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     nav_push(Some(scope.clone()), 0.0, None, false, rect);
 
-    if resp.clicked() {
+    if sidebar_row_press_pos(ui, rect, &resp).is_some() {
         emit_scope_activation(ui, scope.clone(), out);
     }
     if resp.middle_clicked() {
@@ -1284,29 +1315,28 @@ fn render_immich_album_row(
     }
 
     if ui.is_rect_visible(rect) {
-        let bg = if selected {
-            p.sidebar_selected
-        } else if resp.hovered() {
-            p.hover
-        } else {
-            Color32::TRANSPARENT
-        };
+        let reduce_motion = theme::is_reduce_motion(ui.ctx());
+        let hov_t = theme::anim_bool(ui.ctx(), resp.id.with("hov"), resp.hovered() && !selected, 0.10, reduce_motion);
+        let sel_t = if selected { 1.0 } else { 0.0 };
+        let bg = lerp_color(lerp_color(Color32::TRANSPARENT, p.hover, hov_t), p.sidebar_selected, sel_t);
         if bg.a() > 0 {
             ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
         }
 
         let icon = if album.shared { Icon::Person } else { Icon::Album };
         let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(13.5));
-        icons::paint(ui.painter(), icon_rect, icon, p.accent);
+        let icon_color = lerp_color(p.accent.gamma_multiply(0.88), p.accent, sel_t.max(hov_t * 0.6));
+        icons::paint(ui.painter(), icon_rect, icon, icon_color);
 
         let mut right_limit = rect.right() - 8.0;
+        let count_color = lerp_color(p.tertiary, p.secondary, sel_t);
         let count_galley = ui.painter().layout_no_wrap(
             album.count.to_string(),
             FontId::new(11.0, FontFamily::Monospace),
-            p.tertiary,
+            count_color,
         );
         let count_pos = Pos2::new(right_limit - count_galley.size().x, rect.center().y - count_galley.size().y * 0.5);
-        ui.painter().galley(count_pos, count_galley, p.tertiary);
+        ui.painter().galley(count_pos, count_galley, count_color);
         right_limit = count_pos.x - 5.0;
 
         // Read-only `viewer` pill badge when shared album is view-only
@@ -1331,12 +1361,13 @@ fn render_immich_album_row(
             Pos2::new(rect.left() + 28.0, rect.top()),
             Pos2::new(right_limit.max(rect.left() + 30.0), rect.bottom()),
         );
+        let text_color = lerp_color(p.text.gamma_multiply(0.88), p.text, sel_t.max(hov_t * 0.6));
         ui.painter().with_clip_rect(text_clip).text(
             Pos2::new(text_clip.left(), rect.center().y),
             Align2::LEFT_CENTER,
             &album.name,
-            FontId::new(12.5, if selected { semibold() } else { FontFamily::Proportional }),
-            p.text,
+            FontId::new(12.5, FontFamily::Proportional),
+            text_color,
         );
     }
 
@@ -1386,7 +1417,7 @@ fn render_bin_row(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, ou
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            if ui.small_button(f.tr.t("ctx-put-back")).clicked() {
+            if design::button_small(ui, p, &f.tr.t("ctx-put-back"), ButtonVariant::Secondary).clicked() {
                 out.actions.push(Action::PutBackFromTrash);
             }
         });
@@ -1434,6 +1465,7 @@ fn sidebar_top_header_band(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Ou
             any_btn_active |= plus_btn.clicked() || plus_btn.is_pointer_button_down_on();
             Popup::menu(&plus_btn)
                 .id(menu_id)
+                .style(design::macos_menu_style(p))
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.set_min_width(196.0);
@@ -1869,249 +1901,122 @@ fn inline_rename_album_row(
     album_key: i64,
     indent: f32,
 ) {
-    let p = f.palette;
     let Some((_, ref mut draft)) = st.renaming_album else {
         return;
     };
-
-    let w = ui.available_width().max(80.0);
-    let h = 26.0;
-    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    let rect = Rect::from_min_max(
-        Pos2::new((full_rect.left() + indent).min(full_rect.right() - 40.0), full_rect.top()),
-        full_rect.max,
-    );
-    let radius = CornerRadius::same(6);
-    let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
-
-    ui.painter().rect_filled(rect, radius, fill);
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0, p.accent.gamma_multiply(0.75)),
-        StrokeKind::Inside,
-    );
-
-    let confirm_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, rect.top() + 2.0), Vec2::new(22.0, 22.0));
-    let input_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 8.0, rect.top() + 2.0),
-        Pos2::new((confirm_rect.left() - 2.0).max(rect.left() + 24.0), rect.bottom() - 2.0),
-    );
-
-    let edit_resp = ui
-        .scope_builder(
-            UiBuilder::new()
-                .max_rect(input_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(draft)
-                        .id_salt(("sidebar-rename-album-input", album_key))
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .desired_width(input_rect.width()),
-                )
-            },
-        )
-        .inner;
-
     let focus_id = ui.make_persistent_id(("sidebar-rename-focus", album_key));
     let should_focus = ui.ctx().data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(false);
     if should_focus {
-        edit_resp.request_focus();
         ui.ctx().data_mut(|d| d.insert_temp(focus_id, false));
     }
 
-    let trimmed = draft.trim().to_owned();
-    let can_save = !trimmed.is_empty();
-    let confirm_resp = ui.interact(
-        confirm_rect,
-        ui.make_persistent_id(("sidebar-rename-album-ok", album_key)),
-        Sense::click(),
-    );
-    if confirm_resp.hovered() && can_save {
-        ui.painter()
-            .rect_filled(confirm_rect, CornerRadius::same(4), p.accent.gamma_multiply(0.22));
-    }
-    let check_color = if can_save { p.accent } else { p.tertiary };
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(confirm_rect.center(), Vec2::splat(11.0)),
-        Icon::Check,
-        check_color,
-    );
-
-    let enter_pressed = (edit_resp.lost_focus() || edit_resp.has_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
-    let escape_pressed = ui.input(|i| i.key_pressed(Key::Escape));
-
-    if (enter_pressed || confirm_resp.clicked()) && can_save {
-        out.actions.push(Action::RenameAlbum { key: album_key, name: trimmed });
-        st.renaming_album = None;
-    } else if escape_pressed {
-        st.renaming_album = None;
+    match design::inline_text_submit_row(
+        ui,
+        f.palette,
+        ("sidebar-rename-album", album_key),
+        draft,
+        &f.tr.t("sidebar-rename-album"),
+        indent,
+        should_focus,
+    ) {
+        InlineSubmitOutcome::Submitted => {
+            let trimmed = draft.trim().to_owned();
+            if !trimmed.is_empty() {
+                out.actions.push(Action::RenameAlbum { key: album_key, name: trimmed });
+            }
+            st.renaming_album = None;
+        }
+        InlineSubmitOutcome::Cancelled => {
+            st.renaming_album = None;
+        }
+        InlineSubmitOutcome::Pending => {}
     }
 }
 
-/// Safe confirmation modal before deleting a local album, reassuring the user
+/// HIG-safe confirmation sheet before deleting a local album, reassuring the user
 /// that photos are untouched and only the album entry is removed.
 fn delete_album_confirmation_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let Some((album_key, album_name)) = st.confirm_delete_album.clone() else {
         return;
     };
-    let p = f.palette;
-    let mut close = false;
-    let mut confirm = false;
+    let title = format!("{} “{}”", f.tr.t("sidebar-delete-album-title"), album_name);
+    let body = f.tr.t("sidebar-delete-album-body");
+    let delete_lbl = f.tr.t("sidebar-delete-album");
+    let cancel_lbl = f.tr.t("export-cancel");
 
-    egui::Window::new(f.tr.t("sidebar-delete-album-title"))
-        .id(egui::Id::unique("confirm-delete-album-dialog"))
-        .collapsible(false)
-        .resizable(false)
-        .title_bar(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
-        .fixed_size([320.0, 0.0])
-        .show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!("{} “{}”", f.tr.t("sidebar-delete-album-title"), album_name))
-                    .font(FontId::new(14.0, semibold()))
-                    .color(p.text),
-            );
-            ui.add_space(6.0);
-            ui.label(RichText::new(f.tr.t("sidebar-delete-album-body")).size(12.5).color(p.secondary));
-            ui.add_space(14.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let delete_btn = egui::Button::new(
-                    RichText::new(f.tr.t("sidebar-delete-album"))
-                        .font(FontId::new(12.5, semibold()))
-                        .color(Color32::WHITE),
-                )
-                .fill(p.danger);
-                if ui.add(delete_btn).clicked() {
-                    confirm = true;
-                }
-                if ui.button(f.tr.t("export-cancel")).clicked() {
-                    close = true;
-                }
-            });
-            ui.add_space(2.0);
-        });
-
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        close = true;
-    }
-
-    if confirm {
-        out.actions.push(Action::DeleteAlbum(album_key));
-        st.confirm_delete_album = None;
-    } else if close {
-        st.confirm_delete_album = None;
+    match design::confirm_destructive_sheet(
+        ctx,
+        f.palette,
+        "confirm-delete-album-dialog",
+        &title,
+        &body,
+        &delete_lbl,
+        &cancel_lbl,
+    ) {
+        ConfirmOutcome::Confirmed => {
+            out.actions.push(Action::DeleteAlbum(album_key));
+            st.confirm_delete_album = None;
+        }
+        ConfirmOutcome::Cancelled => {
+            st.confirm_delete_album = None;
+        }
+        ConfirmOutcome::Pending => {}
     }
 }
 
 fn delete_smart_or_group_confirmation_dialogs(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
-    let p = f.palette;
+    let cancel_lbl = f.tr.t("export-cancel");
+    let delete_lbl = f.tr.t("confirm-delete-action");
+
     if let Some((key, name)) = st.confirm_delete_smart_album.clone() {
-        let mut close = false;
-        let mut confirm = false;
-        egui::Window::new("Delete Smart Album")
-            .id(egui::Id::unique("confirm-delete-smart-album-dialog"))
-            .collapsible(false)
-            .resizable(false)
-            .title_bar(false)
-            .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
-            .fixed_size([320.0, 0.0])
-            .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("Delete Smart Album “{name}”?"))
-                        .font(FontId::new(14.0, semibold()))
-                        .color(p.text),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Only the smart album definition is removed. Your photos are untouched.")
-                        .size(12.5)
-                        .color(p.secondary),
-                );
-                ui.add_space(14.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let btn = egui::Button::new(
-                        RichText::new("Delete")
-                            .font(FontId::new(12.5, semibold()))
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.danger);
-                    if ui.add(btn).clicked() {
-                        confirm = true;
-                    }
-                    if ui.button(f.tr.t("export-cancel")).clicked() {
-                        close = true;
-                    }
-                });
-                ui.add_space(2.0);
-            });
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            close = true;
-        }
-        if confirm {
-            out.actions.push(Action::DeleteSmartAlbum(key));
-            st.confirm_delete_smart_album = None;
-        } else if close {
-            st.confirm_delete_smart_album = None;
+        let title = f.tr.t_args(
+            "confirm-delete-smart-album-title",
+            &[("name", fluent_bundle::FluentValue::from(name.as_str()))],
+        );
+        let body = f.tr.t("confirm-delete-smart-album-body");
+        match design::confirm_destructive_sheet(
+            ctx,
+            f.palette,
+            "confirm-delete-smart-album-dialog",
+            &title,
+            &body,
+            &delete_lbl,
+            &cancel_lbl,
+        ) {
+            ConfirmOutcome::Confirmed => {
+                out.actions.push(Action::DeleteSmartAlbum(key));
+                st.confirm_delete_smart_album = None;
+            }
+            ConfirmOutcome::Cancelled => {
+                st.confirm_delete_smart_album = None;
+            }
+            ConfirmOutcome::Pending => {}
         }
     }
 
     if let Some((key, name)) = st.confirm_delete_album_group.clone() {
-        let mut close = false;
-        let mut confirm = false;
-        egui::Window::new("Delete Group")
-            .id(egui::Id::unique("confirm-delete-album-group-dialog"))
-            .collapsible(false)
-            .resizable(false)
-            .title_bar(false)
-            .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
-            .fixed_size([320.0, 0.0])
-            .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("Delete Group “{name}”?"))
-                        .font(FontId::new(14.0, semibold()))
-                        .color(p.text),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Albums inside the group will be moved to the top level. Your photos are untouched.")
-                        .size(12.5)
-                        .color(p.secondary),
-                );
-                ui.add_space(14.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let btn = egui::Button::new(
-                        RichText::new("Delete")
-                            .font(FontId::new(12.5, semibold()))
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.danger);
-                    if ui.add(btn).clicked() {
-                        confirm = true;
-                    }
-                    if ui.button(f.tr.t("export-cancel")).clicked() {
-                        close = true;
-                    }
-                });
-                ui.add_space(2.0);
-            });
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            close = true;
-        }
-        if confirm {
-            out.actions.push(Action::DeleteAlbumGroup(key));
-            st.confirm_delete_album_group = None;
-        } else if close {
-            st.confirm_delete_album_group = None;
+        let title = f.tr.t_args(
+            "confirm-delete-album-group-title",
+            &[("name", fluent_bundle::FluentValue::from(name.as_str()))],
+        );
+        let body = f.tr.t("confirm-delete-album-group-body");
+        match design::confirm_destructive_sheet(
+            ctx,
+            f.palette,
+            "confirm-delete-album-group-dialog",
+            &title,
+            &body,
+            &delete_lbl,
+            &cancel_lbl,
+        ) {
+            ConfirmOutcome::Confirmed => {
+                out.actions.push(Action::DeleteAlbumGroup(key));
+                st.confirm_delete_album_group = None;
+            }
+            ConfirmOutcome::Cancelled => {
+                st.confirm_delete_album_group = None;
+            }
+            ConfirmOutcome::Pending => {}
         }
     }
 }
@@ -2124,149 +2029,69 @@ fn inline_rename_album_group_row(
     group_key: i64,
     indent: f32,
 ) {
-    let p = f.palette;
     let Some((_, ref mut draft)) = st.renaming_album_group else {
         return;
     };
-
-    let w = ui.available_width().max(80.0);
-    let h = 26.0;
-    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    let rect = Rect::from_min_max(
-        Pos2::new((full_rect.left() + indent).min(full_rect.right() - 40.0), full_rect.top()),
-        full_rect.max,
-    );
-    let radius = CornerRadius::same(6);
-    let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
-
-    ui.painter().rect_filled(rect, radius, fill);
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0, p.accent.gamma_multiply(0.75)),
-        StrokeKind::Inside,
-    );
-
-    let confirm_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, rect.top() + 2.0), Vec2::new(22.0, 22.0));
-    let input_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 8.0, rect.top() + 2.0),
-        Pos2::new((confirm_rect.left() - 2.0).max(rect.left() + 24.0), rect.bottom() - 2.0),
-    );
-
-    let edit_resp = ui
-        .scope_builder(
-            UiBuilder::new()
-                .max_rect(input_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(draft)
-                        .id_salt(("sidebar-rename-group-input", group_key))
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .desired_width(input_rect.width()),
-                )
-            },
-        )
-        .inner;
-
     let focus_id = ui.make_persistent_id(("sidebar-rename-group-focus", group_key));
     let should_focus = ui.ctx().data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(false);
     if should_focus {
-        edit_resp.request_focus();
         ui.ctx().data_mut(|d| d.insert_temp(focus_id, false));
     }
 
-    let trimmed = draft.trim().to_owned();
-    let can_save = !trimmed.is_empty();
-    let confirm_resp = ui.interact(
-        confirm_rect,
-        ui.make_persistent_id(("sidebar-rename-group-ok", group_key)),
-        Sense::click(),
-    );
-    if confirm_resp.hovered() && can_save {
-        ui.painter()
-            .rect_filled(confirm_rect, CornerRadius::same(4), p.accent.gamma_multiply(0.22));
-    }
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(confirm_rect.center(), Vec2::splat(11.0)),
-        Icon::Check,
-        if can_save { p.accent } else { p.tertiary },
-    );
-
-    let enter_pressed = (edit_resp.lost_focus() || edit_resp.has_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
-    let escape_pressed = ui.input(|i| i.key_pressed(Key::Escape));
-
-    if (enter_pressed || confirm_resp.clicked()) && can_save {
-        out.actions.push(Action::RenameAlbumGroup {
-            key: group_key,
-            name: trimmed,
-        });
-        st.renaming_album_group = None;
-    } else if escape_pressed {
-        st.renaming_album_group = None;
+    match design::inline_text_submit_row(
+        ui,
+        f.palette,
+        ("sidebar-rename-group", group_key),
+        draft,
+        &f.tr.t("ctx-rename-group"),
+        indent,
+        should_focus,
+    ) {
+        InlineSubmitOutcome::Submitted => {
+            let trimmed = draft.trim().to_owned();
+            if !trimmed.is_empty() {
+                out.actions.push(Action::RenameAlbumGroup { key: group_key, name: trimmed });
+            }
+            st.renaming_album_group = None;
+        }
+        InlineSubmitOutcome::Cancelled => {
+            st.renaming_album_group = None;
+        }
+        InlineSubmitOutcome::Pending => {}
     }
 }
 
-/// Safe confirmation modal before removing a source folder from the library
+/// HIG-safe confirmation sheet before removing a source folder from the library
 /// (`st.confirm_remove_root` -> `Action::RemoveRoot(root_key)`).
 fn remove_root_confirmation_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let Some((root_key, root_name)) = st.confirm_remove_root.clone() else {
         return;
     };
-    let p = f.palette;
-    let mut close = false;
-    let mut confirm = false;
+    let title = f.tr.t_args(
+        "confirm-remove-root-title",
+        &[("name", fluent_bundle::FluentValue::from(root_name.as_str()))],
+    );
+    let body = f.tr.t("confirm-remove-root-body");
+    let remove_lbl = f.tr.t("confirm-remove-root-action");
+    let cancel_lbl = f.tr.t("export-cancel");
 
-    egui::Window::new("Remove Folder from Library")
-        .id(egui::Id::unique("confirm-remove-root-dialog"))
-        .collapsible(false)
-        .resizable(false)
-        .title_bar(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
-        .fixed_size([336.0, 0.0])
-        .show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!("Remove “{root_name}” from Library?"))
-                    .font(FontId::new(14.0, semibold()))
-                    .color(p.text),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("No files on disk are modified or deleted. You can add the folder back at any time.")
-                    .size(12.5)
-                    .color(p.secondary),
-            );
-            ui.add_space(14.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let remove_btn = egui::Button::new(
-                    RichText::new("Remove Folder")
-                        .font(FontId::new(12.5, semibold()))
-                        .color(Color32::WHITE),
-                )
-                .fill(p.danger);
-                if ui.add(remove_btn).clicked() {
-                    confirm = true;
-                }
-                if ui.button(f.tr.t("export-cancel")).clicked() {
-                    close = true;
-                }
-            });
-            ui.add_space(2.0);
-        });
-
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        close = true;
-    }
-
-    if confirm {
-        out.actions.push(Action::RemoveRoot(root_key));
-        st.confirm_remove_root = None;
-    } else if close {
-        st.confirm_remove_root = None;
+    match design::confirm_destructive_sheet(
+        ctx,
+        f.palette,
+        "confirm-remove-root-dialog",
+        &title,
+        &body,
+        &remove_lbl,
+        &cancel_lbl,
+    ) {
+        ConfirmOutcome::Confirmed => {
+            out.actions.push(Action::RemoveRoot(root_key));
+            st.confirm_remove_root = None;
+        }
+        ConfirmOutcome::Cancelled => {
+            st.confirm_remove_root = None;
+        }
+        ConfirmOutcome::Pending => {}
     }
 }
 
@@ -2299,219 +2124,57 @@ fn section_header(ui: &mut Ui, p: &Palette, title: &str) {
     }
 }
 
-/// Sleek rounded macOS search input with leading magnifying glass and trailing clear `×`.
-fn sidebar_search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) {
-    let w = ui.available_width().max(60.0);
-    let h = 25.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    let radius = CornerRadius::same(11);
-    let fill = if p.dark { Color32::from_white_alpha(15) } else { Color32::from_black_alpha(11) };
-
-    let has_text = !text.is_empty();
-    let clear_w = if has_text { 20.0 } else { 6.0 };
-    let input_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 24.0, rect.top() + 2.0),
-        Pos2::new((rect.right() - clear_w).max(rect.left() + 30.0), rect.bottom() - 2.0),
-    );
-
-    let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let stroke_idx = ui.painter().add(egui::Shape::Noop);
-
-    let edit_resp = ui
-        .scope_builder(
-            UiBuilder::new()
-                .max_rect(input_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(text)
-                        .id_salt("sidebar-search-input")
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .hint_text(RichText::new(hint).size(12.0).color(p.tertiary))
-                        .desired_width(input_rect.width()),
-                )
-            },
-        )
-        .inner;
-
-    let focused = edit_resp.has_focus();
-    let focus_t = ui
-        .ctx()
-        .animate_bool_with_time(ui.make_persistent_id("sidebar-search-focus"), focused, 0.12);
-    ui.painter().set(bg_idx, egui::Shape::rect_filled(rect, radius, fill));
-    if focus_t > 0.01 {
-        let stroke = Stroke::new(1.2, p.accent.gamma_multiply(0.80 * focus_t));
-        ui.painter()
-            .set(stroke_idx, egui::Shape::rect_stroke(rect, radius, stroke, StrokeKind::Inside));
-    }
-
-    let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 13.0, rect.center().y), Vec2::splat(12.0));
-    let icon_color = if focused { p.accent } else { p.secondary.gamma_multiply(0.90) };
-    icons::paint(ui.painter(), icon_rect, Icon::Search, icon_color);
-
-    if has_text {
-        let clear_rect = Rect::from_center_size(Pos2::new(rect.right() - 11.0, rect.center().y), Vec2::splat(16.0));
-        let clear_resp = ui.interact(clear_rect, ui.make_persistent_id("sidebar-search-clear"), Sense::click());
-        let clear_hov = ui
-            .ctx()
-            .animate_bool_with_time(clear_resp.id.with("hov"), clear_resp.hovered(), 0.10);
-        if clear_hov > 0.01 {
-            ui.painter()
-                .circle_filled(clear_rect.center(), 7.0, p.hover.gamma_multiply(clear_hov));
-        }
-        let fg = if clear_resp.hovered() { p.text } else { p.secondary };
-        icons::paint(
-            ui.painter(),
-            Rect::from_center_size(clear_rect.center(), Vec2::splat(9.0)),
-            Icon::Close,
-            fg,
-        );
-        if clear_resp.clicked() {
-            text.clear();
-        }
-    }
-}
-
 /// Compact inline album creator shown directly below the Albums header when `+` is active.
 fn inline_new_album_row(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, just_opened: bool) {
-    let p = f.palette;
-    let w = ui.available_width().max(80.0);
-    let h = 26.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    let radius = CornerRadius::same(6);
-    let fill = if p.dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
-
-    ui.painter().rect_filled(rect, radius, fill);
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0, p.accent.gamma_multiply(0.65)),
-        StrokeKind::Inside,
-    );
-
-    let confirm_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, rect.top() + 2.0), Vec2::new(22.0, 22.0));
-    let input_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 8.0, rect.top() + 2.0),
-        Pos2::new((confirm_rect.left() - 2.0).max(rect.left() + 24.0), rect.bottom() - 2.0),
-    );
-
-    let edit_resp = ui
-        .scope_builder(
-            UiBuilder::new()
-                .max_rect(input_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.new_album_name)
-                        .id_salt("sidebar-new-album-input")
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .hint_text(RichText::new(f.tr.t("sidebar-new-album")).size(12.0).color(p.tertiary))
-                        .desired_width(input_rect.width()),
-                )
-            },
-        )
-        .inner;
-
-    if just_opened {
-        edit_resp.request_focus();
-    }
-
-    let can_create = !st.new_album_name.trim().is_empty();
-    let confirm_resp = ui.interact(confirm_rect, ui.make_persistent_id("sidebar-new-album-ok"), Sense::click());
-    if confirm_resp.hovered() && can_create {
-        ui.painter()
-            .rect_filled(confirm_rect, CornerRadius::same(4), p.accent.gamma_multiply(0.22));
-    }
-    let check_color = if can_create { p.accent } else { p.tertiary };
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(confirm_rect.center(), Vec2::splat(11.0)),
-        Icon::Check,
-        check_color,
-    );
-
-    let enter_pressed = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-    let escape_pressed = ui.input(|i| i.key_pressed(Key::Escape));
-
-    if (enter_pressed || confirm_resp.clicked()) && can_create {
-        let name = st.new_album_name.trim().to_owned();
-        out.actions.push(Action::CreateAlbum(name));
-        st.new_album_name.clear();
-        st.new_album_open = false;
-    } else if escape_pressed {
-        st.new_album_name.clear();
-        st.new_album_open = false;
+    match design::inline_text_submit_row(
+        ui,
+        f.palette,
+        "sidebar-new-album",
+        &mut st.new_album_name,
+        &f.tr.t("sidebar-new-album"),
+        0.0,
+        just_opened,
+    ) {
+        InlineSubmitOutcome::Submitted => {
+            let name = st.new_album_name.trim().to_owned();
+            if !name.is_empty() {
+                out.actions.push(Action::CreateAlbum(name));
+            }
+            st.new_album_name.clear();
+            st.new_album_open = false;
+        }
+        InlineSubmitOutcome::Cancelled => {
+            st.new_album_name.clear();
+            st.new_album_open = false;
+        }
+        InlineSubmitOutcome::Pending => {}
     }
 }
 
 /// Compact inline album group creator.
-fn inline_new_album_group_row(ui: &mut Ui, st: &mut WindowUi, out: &mut Output, just_opened: bool) {
-    let w = ui.available_width().max(80.0);
-    let h = 26.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    let radius = CornerRadius::same(6);
-    let dark = ui.visuals().dark_mode;
-    let fill = if dark { Color32::from_rgb(0x1b, 0x1b, 0x1e) } else { Color32::WHITE };
-    let accent = ui.visuals().selection.stroke.color;
-
-    ui.painter().rect_filled(rect, radius, fill);
-    ui.painter()
-        .rect_stroke(rect, radius, Stroke::new(1.0, accent.gamma_multiply(0.65)), StrokeKind::Inside);
-
-    let confirm_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, rect.top() + 2.0), Vec2::new(22.0, 22.0));
-    let input_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 8.0, rect.top() + 2.0),
-        Pos2::new((confirm_rect.left() - 2.0).max(rect.left() + 24.0), rect.bottom() - 2.0),
-    );
-
-    let edit_resp = ui
-        .scope_builder(
-            UiBuilder::new()
-                .max_rect(input_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.new_album_group_name)
-                        .id_salt("sidebar-new-album-group-input")
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .hint_text("Group name…")
-                        .desired_width(input_rect.width()),
-                )
-            },
-        )
-        .inner;
-
-    if just_opened {
-        edit_resp.request_focus();
-    }
-
-    let can_create = !st.new_album_group_name.trim().is_empty();
-    let confirm_resp = ui.interact(
-        confirm_rect,
-        ui.make_persistent_id("sidebar-new-album-group-ok"),
-        Sense::click(),
-    );
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(confirm_rect.center(), Vec2::splat(11.0)),
-        Icon::Check,
-        if can_create { accent } else { Color32::GRAY },
-    );
-
-    let enter_pressed = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-    let escape_pressed = ui.input(|i| i.key_pressed(Key::Escape));
-
-    if (enter_pressed || confirm_resp.clicked()) && can_create {
-        let name = st.new_album_group_name.trim().to_owned();
-        out.actions.push(Action::CreateAlbumGroup { name, parent_key: None });
-        st.new_album_group_name.clear();
-        st.new_album_group_open = false;
-    } else if escape_pressed {
-        st.new_album_group_name.clear();
-        st.new_album_group_open = false;
+fn inline_new_album_group_row(ui: &mut Ui, p: &Palette, st: &mut WindowUi, out: &mut Output, just_opened: bool) {
+    match design::inline_text_submit_row(
+        ui,
+        p,
+        "sidebar-new-album-group",
+        &mut st.new_album_group_name,
+        "Group name…",
+        0.0,
+        just_opened,
+    ) {
+        InlineSubmitOutcome::Submitted => {
+            let name = st.new_album_group_name.trim().to_owned();
+            if !name.is_empty() {
+                out.actions.push(Action::CreateAlbumGroup { name, parent_key: None });
+            }
+            st.new_album_group_name.clear();
+            st.new_album_group_open = false;
+        }
+        InlineSubmitOutcome::Cancelled => {
+            st.new_album_group_name.clear();
+            st.new_album_group_open = false;
+        }
+        InlineSubmitOutcome::Pending => {}
     }
 }
 
