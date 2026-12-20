@@ -332,6 +332,11 @@ impl App {
                                 if seen_masters.insert(mk) {
                                     master_keys.push(mk);
                                 }
+                                if let Some(comp) = self.snapshot.collapsed_raw_to_jpeg.get(&mk)
+                                    && seen_masters.insert(comp.key)
+                                {
+                                    master_keys.push(comp.key);
+                                }
                             }
                         }
                     }
@@ -447,15 +452,31 @@ impl App {
         }
     }
 
-    /// `Empty Bin…`: moves binned masters to the macOS Trash (recoverable via Finder / Put Back)
-    /// and deletes binned virtual copies (database rows only), off the main thread.
+    /// `Empty Bin…`: moves binned masters (including hidden collapsed RAW+JPEG companion JPEGs)
+    /// to the macOS Trash (recoverable via Finder / Put Back) and deletes binned virtual copies
+    /// (database rows only), off the main thread.
     pub(crate) fn empty_bin(&mut self) {
         let mut master_keys = Vec::new();
+        let mut seen_masters = HashSet::new();
         let mut copy_ids = Vec::new();
         for it in self.snapshot.items.iter().filter(|it| it.is_binned) {
             match self.snapshot.resolve_item_target(it.key) {
                 (_, Some(cid), _) => copy_ids.push(cid.to_owned()),
-                (mk, None, _) => master_keys.push(mk),
+                (mk, None, _) => {
+                    if seen_masters.insert(mk) {
+                        master_keys.push(mk);
+                    }
+                    if let Some(comp) = self.snapshot.collapsed_raw_to_jpeg.get(&mk)
+                        && seen_masters.insert(comp.key)
+                    {
+                        master_keys.push(comp.key);
+                    }
+                }
+            }
+        }
+        for comp in self.snapshot.collapsed_raw_to_jpeg.values().filter(|c| c.is_binned) {
+            if seen_masters.insert(comp.key) {
+                master_keys.push(comp.key);
             }
         }
         if master_keys.is_empty() && copy_ids.is_empty() {
@@ -481,8 +502,12 @@ impl App {
         let trash_targets: Vec<(i64, i64, PathBuf)> = master_keys
             .iter()
             .filter_map(|&k| {
-                let it = self.snapshot.item_by_key(k)?;
-                Some((it.key, it.root_key, it.path.clone()))
+                if let Some(it) = self.snapshot.item_by_key(k) {
+                    Some((it.key, it.root_key, it.path.clone()))
+                } else {
+                    let comp = self.snapshot.collapsed_jpeg_by_key(k)?;
+                    Some((comp.key, comp.root_key, comp.path.clone()))
+                }
             })
             .collect();
         let library = Arc::clone(&self.library);
@@ -760,9 +785,13 @@ impl App {
             }
             masters.push((master_key, st.rating, st.is_rejected, st.label.clone(), st.is_binned));
             if self.settings.write_xmp_ratings
-                && let Some(it) = self.snapshot.item_by_key(master_key)
+                && let Some(path) = self
+                    .snapshot
+                    .item_by_key(master_key)
+                    .map(|it| it.path.clone())
+                    .or_else(|| self.snapshot.collapsed_jpeg_by_key(master_key).map(|c| c.path.clone()))
             {
-                xmp_targets.push((master_key, it.path.clone()));
+                xmp_targets.push((master_key, path));
             }
         }
 
@@ -911,8 +940,31 @@ impl App {
 
 
     pub(crate) fn toggle_bin_selected(&mut self, id: WindowId) {
-        let before: Vec<TriageItemState> = self.selected_triage_states(id).into_iter().map(|(s, _)| s).collect();
-        let any_unbinned = before.iter().any(|s| !s.is_binned);
+        let visible_before: Vec<TriageItemState> =
+            self.selected_triage_states(id).into_iter().map(|(s, _)| s).collect();
+        if visible_before.is_empty() {
+            return;
+        }
+        let any_unbinned = visible_before.iter().any(|s| !s.is_binned);
+        // Include hidden collapsed RAW+JPEG companion JPEGs for any selected master RAW
+        // (never for virtual copies) so Move to Bin, Restore from Bin, and Undo/Redo keep
+        // both halves in sync and never leave orphaned JPEGs behind in All Media or Bin.
+        let mut seen: HashSet<i64> = visible_before.iter().map(|s| s.item_key).collect();
+        let mut before = visible_before;
+        let companion_states: Vec<TriageItemState> = before
+            .iter()
+            .filter_map(|s| {
+                let comp = self.snapshot.collapsed_raw_to_jpeg.get(&s.item_key)?;
+                seen.insert(comp.key).then(|| TriageItemState {
+                    item_key: comp.key,
+                    rating: comp.rating,
+                    is_rejected: comp.is_rejected,
+                    label: comp.label.clone(),
+                    is_binned: comp.is_binned,
+                })
+            })
+            .collect();
+        before.extend(companion_states);
         let after = before.iter().map(|s| TriageItemState { is_binned: any_unbinned, ..s.clone() }).collect();
         self.commit_triage(before, after);
     }

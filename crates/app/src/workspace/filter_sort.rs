@@ -83,10 +83,25 @@ fn norm_dir_key(dir: &str) -> String {
     out
 }
 
+/// Companion JPEG omitted from `LibrarySnapshot::items` while collapsed under its
+/// paired master RAW tile. Retained so Bin, Restore, Undo/Redo, Empty Bin, and
+/// Move to OS Trash operate atomically on both halves of a collapsed RAW+JPEG pair.
+#[derive(Clone, Debug)]
+pub struct CollapsedJpegCompanion {
+    pub key: i64,
+    pub root_key: i64,
+    pub path: PathBuf,
+    pub rating: Option<u8>,
+    pub is_rejected: bool,
+    pub label: Option<String>,
+    pub is_binned: bool,
+}
+
 pub(super) struct RawJpgCollapseResult {
     pub(super) paired_raws: HashSet<i64>,
     pub(super) raw_to_jpg: HashMap<i64, PathBuf>,
     pub(super) collapsed_jpegs: HashSet<i64>,
+    pub(super) collapsed_raw_to_jpeg: HashMap<i64, CollapsedJpegCompanion>,
     pub(super) expanded_jpeg_to_raw: HashMap<i64, i64>,
 }
 
@@ -128,6 +143,7 @@ pub(super) fn compute_raw_jpg_collapse(
     let mut paired_raws = HashSet::new();
     let mut raw_to_jpg = HashMap::new();
     let mut collapsed_jpegs = HashSet::new();
+    let mut collapsed_raw_to_jpeg = HashMap::new();
     let mut expanded_jpeg_to_raw = HashMap::new();
 
     if jpegs_by_stem.is_empty() {
@@ -135,6 +151,7 @@ pub(super) fn compute_raw_jpg_collapse(
             paired_raws,
             raw_to_jpg,
             collapsed_jpegs,
+            collapsed_raw_to_jpeg,
             expanded_jpeg_to_raw,
         };
     }
@@ -150,13 +167,27 @@ pub(super) fn compute_raw_jpg_collapse(
                 && let Some(&(jpg_key, jpg_row_idx, jpeg_edited_or_vc)) =
                     jpegs_by_stem.get(&(r.root_key, norm_dir_key(dir), stem.to_lowercase(), r.is_binned))
             {
+                let jpg_row = &rows[jpg_row_idx];
+                let jpg_path = root.join(&jpg_row.rel);
                 paired_raws.insert(r.key);
-                raw_to_jpg.insert(r.key, root.join(&rows[jpg_row_idx].rel));
+                raw_to_jpg.insert(r.key, jpg_path.clone());
                 let raw_edited = r.has_edit || raw_edited_vc_masters.contains(&r.key);
                 if raw_edited || jpeg_edited_or_vc {
                     expanded_jpeg_to_raw.insert(jpg_key, r.key);
                 } else {
                     collapsed_jpegs.insert(jpg_key);
+                    collapsed_raw_to_jpeg.insert(
+                        r.key,
+                        CollapsedJpegCompanion {
+                            key: jpg_key,
+                            root_key: jpg_row.root_key,
+                            path: jpg_path,
+                            rating: jpg_row.rating,
+                            is_rejected: jpg_row.is_rejected,
+                            label: jpg_row.label.clone(),
+                            is_binned: jpg_row.is_binned,
+                        },
+                    );
                 }
             }
         }
@@ -166,6 +197,7 @@ pub(super) fn compute_raw_jpg_collapse(
         paired_raws,
         raw_to_jpg,
         collapsed_jpegs,
+        collapsed_raw_to_jpeg,
         expanded_jpeg_to_raw,
     }
 }

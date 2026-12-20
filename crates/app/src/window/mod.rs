@@ -420,7 +420,12 @@ impl Win {
         };
         let mut updates: Vec<(usize, &SessionItem)> = Vec::with_capacity(patches.len());
         for p in patches {
-            let Some(it) = snap.item_by_key(p.item_key) else { return false };
+            let Some(it) = snap.item_by_key(p.item_key) else {
+                if snap.collapsed_jpeg_by_key(p.item_key).is_some() {
+                    continue;
+                }
+                return false;
+            };
             let idx = position(p.item_key);
             if pred.passes(snap, it) != idx.is_some() {
                 return false;

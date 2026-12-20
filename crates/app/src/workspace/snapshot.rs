@@ -9,7 +9,7 @@ use mirume_media::ThumbnailStore;
 use mirume_session::{Item as SessionItem, ScanStats, smart_album_matching_keys};
 use mirume_ui::chrome::{CopyRailRole, ImmichAlbumUi, SidebarData, StyleEntry, TeamStatusUi};
 
-use super::filter_sort::{assign_copy_rail_roles_for_run, compute_raw_jpg_collapse};
+use super::filter_sort::{CollapsedJpegCompanion, assign_copy_rail_roles_for_run, compute_raw_jpg_collapse};
 use super::sidebar::build_sidebar_data;
 
 /// In-memory triage state patch for `LibrarySnapshot::patch_triage_in_memory`.
@@ -39,6 +39,11 @@ pub struct LibrarySnapshot {
     /// Pre-shared `Arc` copy of `raw_jpg_paired_keys` for O(1) pointer-checked handoff to `GridModel`.
     pub raw_jpg_paired_arc: Arc<HashSet<i64>>,
     pub raw_to_jpeg_companion: HashMap<i64, PathBuf>,
+    /// Master RAW `file.key` -> hidden collapsed companion JPEG metadata so Bin, Restore,
+    /// Undo/Redo, Empty Bin, and Move to OS Trash operate atomically on both halves.
+    pub collapsed_raw_to_jpeg: HashMap<i64, CollapsedJpegCompanion>,
+    /// Reverse O(1) index: hidden collapsed companion JPEG `file.key` -> paired master RAW `file.key`.
+    pub collapsed_jpeg_to_raw: HashMap<i64, i64>,
     /// Companion JPEG master key -> paired RAW master key for expanded RAW+JPEG pairs
     /// (`ad9b104`: pairs expand whenever either the RAW or JPEG half is edited, staying
     /// anchored contiguously in display order and linked by `CopyRailRole` rails).
@@ -126,6 +131,12 @@ impl LibrarySnapshot {
         (half, copy_num)
     }
 
+    /// O(1) lookup of a collapsed companion JPEG omitted from `self.items`.
+    pub fn collapsed_jpeg_by_key(&self, jpg_key: i64) -> Option<&CollapsedJpegCompanion> {
+        let raw_key = self.collapsed_jpeg_to_raw.get(&jpg_key)?;
+        self.collapsed_raw_to_jpeg.get(raw_key)
+    }
+
     /// O(1) lookup of an item in `self.items` by `item.key`.
     pub fn item_by_key(&self, item_key: i64) -> Option<&SessionItem> {
         self.key_to_index.get(&item_key).and_then(|&idx| self.items.get(idx))
@@ -190,6 +201,10 @@ impl LibrarySnapshot {
             self.raw_jpg_paired_keys.retain(|k| !removed_keys.contains(k));
             self.raw_jpg_paired_arc = Arc::new(self.raw_jpg_paired_keys.clone());
             self.raw_to_jpeg_companion.retain(|k, _| !removed_keys.contains(k));
+            self.collapsed_raw_to_jpeg
+                .retain(|rk, c| !removed_keys.contains(rk) && c.root_key != root_key);
+            self.collapsed_jpeg_to_raw
+                .retain(|_, rk| self.collapsed_raw_to_jpeg.contains_key(rk));
             self.expanded_pair_anchor
                 .retain(|k, v| !removed_keys.contains(k) && !removed_keys.contains(v));
             self.edit_recipe_hashes.retain(|k, _| !removed_keys.contains(k));
@@ -218,6 +233,13 @@ impl LibrarySnapshot {
                 it.is_rejected = patch.is_rejected;
                 it.label = patch.label.clone();
                 it.is_binned = patch.is_binned;
+            } else if let Some(&raw_key) = self.collapsed_jpeg_to_raw.get(&patch.item_key)
+                && let Some(comp) = self.collapsed_raw_to_jpeg.get_mut(&raw_key)
+            {
+                comp.rating = patch.rating;
+                comp.is_rejected = patch.is_rejected;
+                comp.label = patch.label.clone();
+                comp.is_binned = patch.is_binned;
             }
         }
         if bin_changed {
@@ -642,6 +664,11 @@ pub fn read_snapshot_with_exclusions(
     let paired_raw_masters = collapse.paired_raws;
     let raw_master_to_jpg_path = collapse.raw_to_jpg;
     let collapsed_jpeg_master_keys = collapse.collapsed_jpegs;
+    let collapsed_raw_to_jpeg = collapse.collapsed_raw_to_jpeg;
+    let collapsed_jpeg_to_raw: HashMap<i64, i64> = collapsed_raw_to_jpeg
+        .iter()
+        .map(|(&raw_key, comp)| (comp.key, raw_key))
+        .collect();
     let expanded_pair_anchor = collapse.expanded_jpeg_to_raw;
 
     let mut virtual_copy_map: HashMap<i64, (i64, String, i64)> = HashMap::new();
@@ -932,6 +959,8 @@ pub fn read_snapshot_with_exclusions(
         raw_jpg_paired_keys,
         raw_jpg_paired_arc,
         raw_to_jpeg_companion,
+        collapsed_raw_to_jpeg,
+        collapsed_jpeg_to_raw,
         expanded_pair_anchor,
         edit_recipe_hashes,
         copy_group_positions,

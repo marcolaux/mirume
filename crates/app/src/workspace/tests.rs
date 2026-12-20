@@ -1258,6 +1258,125 @@ mod refilter_bench {
     }
 
     #[test]
+    fn select_all_bin_restore_and_empty_bin_include_collapsed_raw_jpeg_companions_and_vcs() {
+        use mirume_core::ObservedFile;
+        use mirume_db::Library;
+        use mirume_media::ThumbnailStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let thumbs = ThumbnailStore::open_in_memory().unwrap();
+        let vol = mirume_fsio::Volume {
+            id: "vol-bin-pairs".into(),
+            mount_point: dir.path().to_path_buf(),
+            is_local: true,
+            fs_type: "apfs".into(),
+        };
+        let root = lib.add_root(&dir.path().to_string_lossy(), &vol).unwrap();
+
+        // Mix of all variations:
+        // - 2 collapsed RAW+JPEG pairs (unedited)
+        // - 1 edited/expanded RAW+JPEG pair
+        // - 1 standalone RAW with a virtual copy
+        // - 1 standalone TIFF
+        let keys = lib
+            .apply_listing(
+                root.key,
+                &vol.id,
+                &[
+                    ObservedFile { rel: "P1.DNG".into(), kind: MediaKind::Raw, size: 40_000_000, modified: Some(100.0) },
+                    ObservedFile { rel: "P1.JPG".into(), kind: MediaKind::Image, size: 12_000_000, modified: Some(100.0) },
+                    ObservedFile { rel: "P2.RW2".into(), kind: MediaKind::Raw, size: 25_000_000, modified: Some(200.0) },
+                    ObservedFile { rel: "P2.JPG".into(), kind: MediaKind::Image, size: 8_000_000, modified: Some(200.0) },
+                    ObservedFile { rel: "E1.CR2".into(), kind: MediaKind::Raw, size: 30_000_000, modified: Some(300.0) },
+                    ObservedFile { rel: "E1.JPG".into(), kind: MediaKind::Image, size: 9_000_000, modified: Some(300.0) },
+                    ObservedFile { rel: "SOLO.ARW".into(), kind: MediaKind::Raw, size: 50_000_000, modified: Some(400.0) },
+                    ObservedFile { rel: "STILL.tif".into(), kind: MediaKind::Image, size: 60_000_000, modified: Some(500.0) },
+                ],
+                &[],
+            )
+            .unwrap();
+        let (p1_raw, p1_jpg, p2_raw, p2_jpg, e1_raw, e1_jpg, solo_raw, tif_key) =
+            (keys[0], keys[1], keys[2], keys[3], keys[4], keys[5], keys[6], keys[7]);
+
+        // Edit E1.CR2 so E1 expands into 2 visible tiles; add a VC on SOLO.ARW.
+        let edit_recipe = mirume_develop::EditRecipe {
+            exposure: Some(mirume_develop::Exposure { exposure: 1.0, ..Default::default() }),
+            ..Default::default()
+        };
+        lib.set_file_edit(e1_raw, &edit_recipe.canonical_json_bytes().unwrap(), &edit_recipe.content_hash())
+            .unwrap();
+        let vc = lib.create_virtual_copy(solo_raw, None, None).unwrap();
+
+        let snap0 = read_snapshot(&lib, &thumbs, None);
+        // Visible in All Media: P1(collapsed), P2(collapsed), E1.CR2, E1.JPG, SOLO, SOLO VC, STILL = 7 tiles.
+        assert_eq!(snap0.sidebar_data.all_count, 7);
+        assert_eq!(snap0.sidebar_data.binned_count, 0);
+        assert_eq!(snap0.collapsed_raw_to_jpeg.len(), 2);
+        assert_eq!(snap0.collapsed_raw_to_jpeg.get(&p1_raw).map(|c| c.key), Some(p1_jpg));
+        assert_eq!(snap0.collapsed_raw_to_jpeg.get(&p2_raw).map(|c| c.key), Some(p2_jpg));
+        assert!(!snap0.collapsed_raw_to_jpeg.contains_key(&e1_raw), "edited/expanded pair must not be in collapsed map");
+        assert_eq!(snap0.collapsed_jpeg_by_key(p1_jpg).map(|c| c.key), Some(p1_jpg));
+
+        // Simulate Cmd+A -> Cmd+Backspace (expand collapsed companions on all visible All Media items).
+        let (all_visible, _) = filter_and_sort_items(&snap0, &SidebarScope::AllMedia, &GridFilter::default());
+        assert_eq!(all_visible.len(), 7);
+        let mut masters_to_bin = Vec::new();
+        let mut copies_to_bin = Vec::new();
+        for it in &all_visible {
+            match snap0.resolve_item_target(it.key) {
+                (_, Some(cid), _) => copies_to_bin.push((cid.to_owned(), None, false, None, true)),
+                (mk, None, _) => {
+                    masters_to_bin.push((mk, None, false, None, true));
+                    if let Some(comp) = snap0.collapsed_raw_to_jpeg.get(&mk) {
+                        masters_to_bin.push((comp.key, None, false, None, true));
+                    }
+                }
+            }
+        }
+        let m_refs: Vec<mirume_db::MasterTriageBatchEntry<'_>> =
+            masters_to_bin.iter().map(|(k, r, rej, l, b)| (*k, *r, *rej, *l, *b)).collect();
+        let c_refs: Vec<mirume_db::CopyTriageBatchEntry<'_>> =
+            copies_to_bin.iter().map(|(c, r, rej, l, b)| (c.as_str(), *r, *rej, *l, *b)).collect();
+        lib.set_triage_batch(&m_refs, &c_refs).unwrap();
+
+        // Reload snapshot: All Media MUST have 0 items (no orphaned JPEGs popping out!), Bin MUST have 7.
+        let snap_binned = read_snapshot(&lib, &thumbs, None);
+        assert_eq!(snap_binned.sidebar_data.all_count, 0, "no companion JPEGs may remain in All Media");
+        assert_eq!(snap_binned.sidebar_data.binned_count, 7);
+        let (all_after, _) = filter_and_sort_items(&snap_binned, &SidebarScope::AllMedia, &GridFilter::default());
+        assert!(all_after.is_empty());
+        let (bin_after, _) = filter_and_sort_items(&snap_binned, &SidebarScope::Bin, &GridFilter::default());
+        assert_eq!(bin_after.len(), 7);
+        // Collapsed companions are STILL tracked in Bin so Empty Bin & Restore cover all 8 master files + 1 VC!
+        assert_eq!(snap_binned.collapsed_raw_to_jpeg.len(), 2);
+        assert!(snap_binned.collapsed_raw_to_jpeg[&p1_raw].is_binned);
+        assert!(snap_binned.collapsed_raw_to_jpeg[&p2_raw].is_binned);
+
+        // Verify Empty Bin target resolution collects ALL 8 master files + 1 virtual copy.
+        let mut empty_masters: HashSet<i64> = HashSet::new();
+        let mut empty_copies: HashSet<String> = HashSet::new();
+        for it in snap_binned.items.iter().filter(|it| it.is_binned) {
+            match snap_binned.resolve_item_target(it.key) {
+                (_, Some(cid), _) => {
+                    empty_copies.insert(cid.to_owned());
+                }
+                (mk, None, _) => {
+                    empty_masters.insert(mk);
+                    if let Some(comp) = snap_binned.collapsed_raw_to_jpeg.get(&mk) {
+                        empty_masters.insert(comp.key);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            empty_masters,
+            HashSet::from([p1_raw, p1_jpg, p2_raw, p2_jpg, e1_raw, e1_jpg, solo_raw, tif_key])
+        );
+        assert_eq!(empty_copies, HashSet::from([vc.id]));
+    }
+
+    #[test]
     #[ignore = "timing harness, run explicitly in release"]
     fn refilter_bench() {
         let snap = big_snapshot(300_000);
