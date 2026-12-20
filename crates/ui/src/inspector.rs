@@ -2993,16 +2993,39 @@ fn show_pinned_layers_panel(
     let hdr_id = ui.make_persistent_id("pinned-layers-header");
     let override_key = hdr_id.with("user-override");
     let prev_count_key = hdr_id.with("prev-count");
+    let prev_open_key = hdr_id.with("prev-open");
 
     let prev_count: Option<usize> = ui.ctx().data(|d| d.get_temp(prev_count_key));
+    let prev_open: Option<bool> = ui.ctx().data(|d| d.get_temp(prev_open_key));
     let mut user_override: Option<bool> = ui.ctx().data(|d| d.get_temp(override_key));
 
-    // When emptiness flips (0 <-> >0), clear manual override so empty recipes reclaim
-    // laptop vertical space (~28 pt summary bar) and populated recipes show their layers.
-    if let Some(prev) = prev_count
-        && (prev == 0) != (layer_count == 0)
-    {
-        user_override = None;
+    match prev_open {
+        None => {
+            // Respect initial persisted `prefs.layers_open == true` even on an empty recipe.
+            if st.layers_open && layer_count == 0 {
+                user_override = Some(true);
+            }
+        }
+        Some(prev) if st.layers_open != prev => {
+            // External open/close (e.g. Easy-mode "Show in Advanced" -> Layers) clears any
+            // manual collapse override so programmatic opening is never permanently blocked.
+            user_override = if st.layers_open {
+                if layer_count == 0 { Some(true) } else { None }
+            } else if layer_count > 0 {
+                Some(false)
+            } else {
+                None
+            };
+        }
+        Some(_) => {
+            // When emptiness flips (0 <-> >0), clear manual override so empty recipes reclaim
+            // laptop vertical space (~28 pt summary bar) and populated recipes show their layers.
+            if let Some(prev) = prev_count
+                && (prev == 0) != (layer_count == 0)
+            {
+                user_override = None;
+            }
+        }
     }
 
     let mut effective_open = match user_override {
@@ -3133,6 +3156,7 @@ fn show_pinned_layers_panel(
     let final_count = recipe.effective_mask_layers().len();
     ui.ctx().data_mut(|d| {
         d.insert_temp(prev_count_key, final_count);
+        d.insert_temp(prev_open_key, st.layers_open);
         if let Some(ov) = user_override {
             d.insert_temp(override_key, ov);
         } else {
@@ -7600,6 +7624,100 @@ mod tests {
         assert!(st.layers_open, "populated layers must expand automatically");
         assert!(pop_layers_h > empty_layers_h + 60.0);
 
+        // 1b. Manual collapse on populated layers does NOT block subsequent external `st.layers_open = true`,
+        // and initial `prefs.layers_open = true` is respected on an empty recipe.
+        {
+            let ctx_ext = egui::Context::default();
+            crate::theme::apply(&ctx_ext, &palette);
+            let mut st_pref = WindowUi {
+                inspector: true,
+                inspector_width: 300.0,
+                inspector_face: InspectorFace::Edit,
+                edit_mode: EditMode::Advanced,
+                layers_open: true,
+                ..WindowUi::default()
+            };
+            st_pref.extra.reduce_motion = true;
+            let mut out_ext = Output::default();
+            let mut full_pref = ctx_ext.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 760.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut r = empty_recipe.clone();
+                    let mut d = EditDelta::default();
+                    show_pinned_layers_panel(ui, &palette, &mut st_pref, &f_empty, &mut r, &mut d, &mut out_ext);
+                },
+            );
+            full_pref.textures_delta.clear();
+            assert!(st_pref.layers_open, "initial prefs.layers_open = true must stay open on frame 0");
+
+            // Simulate user manually collapsing on a populated recipe via header toggle, then external open.
+            let ctx_man = egui::Context::default();
+            crate::theme::apply(&ctx_man, &palette);
+            let mut st_man = WindowUi {
+                inspector: true,
+                inspector_width: 300.0,
+                inspector_face: InspectorFace::Edit,
+                edit_mode: EditMode::Advanced,
+                ..WindowUi::default()
+            };
+            st_man.extra.reduce_motion = true;
+            // Frame 0: populated auto-opens.
+            let mut full0 = ctx_man.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 760.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut r = populated_recipe.clone();
+                    let mut d = EditDelta::default();
+                    show_pinned_layers_panel(ui, &palette, &mut st_man, &f_pop, &mut r, &mut d, &mut out_ext);
+                },
+            );
+            full0.textures_delta.clear();
+            assert!(st_man.layers_open);
+
+            // Click header at (60, 14) to collapse manually.
+            for pressed in [true, false] {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 760.0))),
+                    ..Default::default()
+                };
+                raw.events.push(egui::Event::PointerMoved(Pos2::new(60.0, 14.0)));
+                raw.events.push(egui::Event::PointerButton {
+                    pos: Pos2::new(60.0, 14.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                let mut f_click = ctx_man.run_ui(raw, |ui| {
+                    let mut r = populated_recipe.clone();
+                    let mut d = EditDelta::default();
+                    show_pinned_layers_panel(ui, &palette, &mut st_man, &f_pop, &mut r, &mut d, &mut out_ext);
+                });
+                f_click.textures_delta.clear();
+            }
+            assert!(!st_man.layers_open, "manual header click must collapse layers");
+
+            // External open (e.g. Easy-mode "Show in Advanced" sets `st.layers_open = true`) must clear user_override!
+            st_man.layers_open = true;
+            let mut f_ext = ctx_man.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 760.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut r = populated_recipe.clone();
+                    let mut d = EditDelta::default();
+                    show_pinned_layers_panel(ui, &palette, &mut st_man, &f_pop, &mut r, &mut d, &mut out_ext);
+                },
+            );
+            f_ext.textures_delta.clear();
+            assert!(st_man.layers_open, "external open must override manual collapse");
+        }
+
         // 2. Segmented pills show crisp labels at width >= 280 pt and fall back to icons on narrow width (< 280 pt).
         let run_pills = |width: f32| -> Vec<String> {
             let pctx = egui::Context::default();
@@ -7733,15 +7851,50 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let y0 = ui.cursor().top();
                 let mut d = EditDelta::default();
                 inspector_tabs::show_5ch_curve_editor(ui, &p_dark, &mut st, &frame, &mut recipe, &mut d);
-                canvas_rect = Rect::from_min_max(Pos2::new(0.0, y0 + 28.0), Pos2::new(220.0, ui.cursor().top()));
             },
         );
         full0.textures_delta.clear();
+        for cs in &full0.shapes {
+            if let Shape::Rect(r) = &cs.shape
+                && r.rect.width() >= 140.0
+                && (r.rect.width() - r.rect.height()).abs() <= 2.0
+            {
+                canvas_rect = r.rect;
+                break;
+            }
+        }
+        assert!(canvas_rect.width() >= 140.0, "must locate square tone curve canvas rect");
 
-        let click_pos = Pos2::new(canvas_rect.center().x, canvas_rect.center().y - 24.0);
+        // Clicking >8 px off the spline must NOT insert a point or bend the curve.
+        let off_spline_pos = Pos2::new(canvas_rect.center().x, canvas_rect.center().y - 24.0);
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 320.0))),
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::PointerMoved(off_spline_pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos: off_spline_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut d_off = EditDelta::default();
+            let mut full = ctx.run_ui(raw, |ui| {
+                inspector_tabs::show_5ch_curve_editor(ui, &p_dark, &mut st, &frame, &mut recipe, &mut d_off);
+            });
+            full.textures_delta.clear();
+            assert!(!d_off.commit, "clicking >8 px off the spline must not bend/commit the curve");
+        }
+        assert!(
+            recipe.curves_all().is_none(),
+            "clicking >8 px off the spline must leave the identity curve untouched"
+        );
+
+        // Single-click ON the spline (within 8 px band) inserts and commits a clean anchor point.
+        let click_pos = canvas_rect.center();
         let mut press_raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 320.0))),
             ..Default::default()
@@ -7776,8 +7929,8 @@ mod tests {
         });
         full2.textures_delta.clear();
 
-        assert!(d_rel.commit, "single-click on empty tone curve canvas must commit inserted point");
-        let pts = recipe.curves_all().expect("curve must be populated after single-click").rgb;
+        assert!(d_rel.commit, "single-click on tone curve spline must commit inserted point");
+        let pts = recipe.curves_all().expect("curve must be populated after spline click").rgb;
         assert_eq!(pts.len(), 3, "expected 2 endpoints + 1 inserted point, got {pts:?}");
 
         // 2. Light-mode Color Balance wheel zero-ticks use dark legible ink (`p_light.secondary`) instead of white-on-light.

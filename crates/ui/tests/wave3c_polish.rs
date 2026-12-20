@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use mirume_core::MediaKind;
 use mirume_gpu::liquid_glass::GlassShape;
 use mirume_session::Item as SessionItem;
+use mirume_ui::dialogs;
 use mirume_ui::egui::{self, Color32, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, Vec2};
 use mirume_ui::grid_ui;
 use mirume_ui::i18n::{Language, Tr};
@@ -522,7 +523,8 @@ fn empty_bin_confirmation_enforces_hig_ordering_and_safe_keyboard_defaults() {
     );
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
 
-    // 1. Visual HIG layout: Destructive "Empty Bin" button strictly to the LEFT of default "Cancel".
+    // 1. Visual HIG layout: Destructive "Empty Bin" button strictly to the LEFT of default "Cancel",
+    // rendered at window level in `dialogs::show_all_dialogs` (works even when Viewer mode is active!).
     let ctx = egui::Context::default();
     theme::apply(&ctx, &palette);
     let mut st = WindowUi {
@@ -536,7 +538,7 @@ fn empty_bin_confirmation_enforces_hig_ordering_and_safe_keyboard_defaults() {
         let mut out = Output::default();
         let mut full = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             egui::CentralPanel::no_frame().show(ui, |ui| {
-                let _ = grid_ui::show_grid_pane(ui, screen, &mut st, &f, &mut out);
+                dialogs::show_all_dialogs(ui, &mut st, &f, &mut out);
             });
         });
         full.textures_delta.clear();
@@ -559,7 +561,7 @@ fn empty_bin_confirmation_enforces_hig_ordering_and_safe_keyboard_defaults() {
         "HIG violation: Empty Bin ({empty_pos:?}) must be strictly LEFT of Cancel ({cancel_pos:?})"
     );
 
-    // 2. Return cancels safely; ⌘⌫ confirms `Action::EmptyBin`.
+    // 2. Return cancels safely; armed ⌘⌫ confirms `Action::EmptyBin`.
     for (key, mods, expect_empty_action) in [
         (Key::Enter, Modifiers::NONE, false),
         (Key::Escape, Modifiers::NONE, false),
@@ -573,12 +575,24 @@ fn empty_bin_confirmation_enforces_hig_ordering_and_safe_keyboard_defaults() {
             ..WindowUi::default()
         };
         st_k.extra.reduce_motion = true;
-        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out0 = Output::default();
+        let mut full0 = ctx_k.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.0), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    dialogs::show_all_dialogs(ui, &mut st_k, &f, &mut out0);
+                });
+            },
+        );
+        full0.textures_delta.clear();
+        assert!(st_k.confirm_empty_bin);
+
+        let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(0.35), ..Default::default() };
         raw.events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods });
         let mut out_k = Output::default();
         let mut full_k = ctx_k.run_ui(raw, |ui| {
             egui::CentralPanel::no_frame().show(ui, |ui| {
-                let _ = grid_ui::show_grid_pane(ui, screen, &mut st_k, &f, &mut out_k);
+                dialogs::show_all_dialogs(ui, &mut st_k, &f, &mut out_k);
             });
         });
         full_k.textures_delta.clear();
@@ -956,5 +970,252 @@ fn viewer_bottom_pill_narrow_overflow_menu_and_surround_divider_crop_halo_timeli
         });
         full_esc.textures_delta.clear();
         assert!(!st.paste_sheet.open, "Escape must dismiss migrated paste_edits_sheet");
+    }
+}
+
+#[test]
+fn review3_track_c_filmstrip_peek_suppression_single_opacity_survey_cooldown_and_german_i18n() {
+    let tr_en = Tr::new(Language::English);
+    let tr_de = Tr::new(Language::German);
+    let palette = Palette::new(SystemLook { dark: true, accent: None });
+    let roots = vec![PathBuf::from("/Photos")];
+    let sd = SidebarData { binned_count: 2, ..SidebarData::default() };
+    let scope = SidebarScope::AllMedia;
+    let filter = GridFilter::default();
+    let tabs = [TabHeader { id: 1, title: "Viewer".into(), kind: TabKind::Viewer, active: true, filtered: false }];
+    let items = [
+        sample_item(1, "A.RAF", false),
+        sample_item(2, "B.RAF", false),
+        sample_item(3, "C.RAF", false),
+    ];
+    let thumbs = HashMap::new();
+    let sizes = HashMap::new();
+    let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+
+    // 1. Bottom filmstrip edge-peek is suppressed while an overlay tool is active (so Active Tool HUD Done button is never overlapped).
+    {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &palette);
+        let f = make_frame(
+            &tr_en,
+            &palette,
+            &roots,
+            &sd,
+            &scope,
+            &filter,
+            &tabs,
+            &items,
+            &[],
+            &thumbs,
+            &sizes,
+            true,
+            SurroundBg::Dark,
+            CompareChoice::Off,
+            Settings::default(),
+        );
+        let mut st = WindowUi {
+            filmstrip_edge: mirume_ui::state::FilmstripEdge::Bottom,
+            filmstrip_pinned: false,
+            overlay_tool: OverlayTool::MaskBrush,
+            rendering_pane_focused: true,
+            ..WindowUi::default()
+        };
+        st.extra.reduce_motion = true;
+
+        let bottom_hover = Pos2::new(viewport.center().x, viewport.max.y - 12.0);
+        for t in [0.0, 0.25, 0.50] {
+            let mut out = Output::default();
+            let mut full = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    time: Some(t),
+                    events: vec![Event::PointerMoved(bottom_hover)],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        let _ = viewer_ui::viewer_area(ui, viewport, &mut st, &f, &mut out);
+                    });
+                },
+            );
+            full.textures_delta.clear();
+            assert!(
+                !st.filmstrip_peeked,
+                "bottom filmstrip edge-peek must stay suppressed while overlay tool is active (t={t})"
+            );
+        }
+    }
+
+    // 2. Active Tool HUD bare-photo judging solid-fallback opacity is applied ONCE (~0.25), never squared (~0.06).
+    {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &palette);
+        let f = make_frame(
+            &tr_en,
+            &palette,
+            &roots,
+            &sd,
+            &scope,
+            &filter,
+            &tabs,
+            &items,
+            &[],
+            &thumbs,
+            &sizes,
+            true,
+            SurroundBg::Dark,
+            CompareChoice::Off,
+            Settings { liquid_glass_transparency: false, ..Settings::default() },
+        );
+        let mut st = WindowUi {
+            overlay_tool: OverlayTool::MaskBrush,
+            bare_photo_judging: true,
+            rendering_pane_focused: true,
+            ..WindowUi::default()
+        };
+        st.extra.reduce_transparency = true;
+        let mut out = Output::default();
+        let mut full = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = overlays::show_canvas_overlays(ui, viewport, &mut st, &f, &mut out);
+            });
+        });
+        full.textures_delta.clear();
+        assert!(out.glass_primitives.is_empty(), "reduce_transparency must emit zero GPU glass primitives");
+        let mut pill_alpha = None;
+        fn find_pill_alpha(shapes: &[egui::epaint::ClippedShape], min_y: f32, out_a: &mut Option<u8>) {
+            for cs in shapes {
+                match &cs.shape {
+                    Shape::Rect(r) if r.rect.height() >= 30.0 && r.rect.height() <= 38.0 && r.rect.min.y >= min_y && r.fill.a() > 0 => {
+                        *out_a = Some(r.fill.a());
+                    }
+                    Shape::Vec(v) => {
+                        for s in v {
+                            if let Shape::Rect(r) = s
+                                && r.rect.height() >= 30.0
+                                && r.rect.height() <= 38.0
+                                && r.rect.min.y >= min_y
+                                && r.fill.a() > 0
+                            {
+                                *out_a = Some(r.fill.a());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        find_pill_alpha(&full.shapes, viewport.max.y - 80.0, &mut pill_alpha);
+        let alpha = pill_alpha.expect("solid fallback HUD pill rect must be painted");
+        assert!(
+            alpha >= 45,
+            "HUD pill alpha during bare-photo judging must be ~25% (>= 45/255), not double-multiplied 6% (got {alpha})"
+        );
+    }
+
+    // 3. Survey View suppresses `double_clicked()` for 300 ms right after clicking hover `×`.
+    {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &palette);
+        let multi = vec![items[0].clone(), items[1].clone()];
+        let f = make_frame(
+            &tr_en,
+            &palette,
+            &roots,
+            &sd,
+            &scope,
+            &filter,
+            &tabs,
+            &items,
+            &[],
+            &thumbs,
+            &sizes,
+            true,
+            SurroundBg::Dark,
+            CompareChoice::Off,
+            Settings::default(),
+        );
+        let mut st = WindowUi { rendering_pane_focused: true, ..WindowUi::default() };
+        st.extra.reduce_motion = true;
+        st.extra.focused_multi_viewer_items = multi;
+
+        // First layout pass to compute cell 0's `×` center.
+        let layout = viewer_ui::multi_grid_rects(
+            2,
+            [viewport.min.x, viewport.min.y, viewport.width(), viewport.height()],
+            viewer_ui::MULTI_PAD_TOP_PTS,
+            viewer_ui::MULTI_PAD_BOTTOM_PTS,
+            viewer_ui::MULTI_PAD_SIDE_PTS,
+            viewer_ui::MULTI_GAP_PTS,
+            viewer_ui::MULTI_MIN_CELL_PTS,
+            0.0,
+        );
+        let cell0 = layout.cells[0];
+        let x_btn_pos = Pos2::new(cell0[0] + cell0[2] - 16.0, cell0[1] + 16.0);
+
+        // Warm-up frame at t=0.0.
+        let mut out = Output::default();
+        let mut full = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), time: Some(0.0), ..Default::default() }, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = viewer_ui::viewer_area(ui, viewport, &mut st, &f, &mut out);
+            });
+        });
+        full.textures_delta.clear();
+
+        // Click 1 at t=0.10 on `×` removes tile 1 (emits toggle=true, double=false).
+        let click_at = |t: f64, pos: Pos2, f_cur: &Frame<'_>, st_cur: &mut WindowUi| -> Vec<Action> {
+            let mut actions = Vec::new();
+            for pressed in [true, false] {
+                let mut o = Output::default();
+                let mut res = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        time: Some(t + if pressed { 0.0 } else { 0.01 }),
+                        events: vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::no_frame().show(ui, |ui| {
+                            let _ = viewer_ui::viewer_area(ui, viewport, st_cur, f_cur, &mut o);
+                        });
+                    },
+                );
+                res.textures_delta.clear();
+                actions.extend(o.actions);
+            }
+            actions
+        };
+
+        let acts1 = click_at(0.10, x_btn_pos, &f, &mut st);
+        assert!(
+            acts1.iter().any(|a| matches!(a, Action::ViewerMultiClick { file_key: 1, double: false, toggle: true, .. })),
+            "first click on × must remove tile 1, got {acts1:?}"
+        );
+
+        // Fast 2nd click 80 ms later at the same point (now hitting reflowed tile body) must NOT emit `double: true`.
+        let cell0_body = Pos2::new(cell0[0] + cell0[2] * 0.5, cell0[1] + cell0[3] * 0.5);
+        let acts2 = click_at(0.18, cell0_body, &f, &mut st);
+        assert!(
+            !acts2.iter().any(|a| matches!(a, Action::ViewerMultiClick { double: true, .. })),
+            "Survey View must suppress double_clicked within 300 ms of clicking ×, got {acts2:?}"
+        );
+    }
+
+    // 4. German localization parity: inspector-pill-edit == "Bearb.", HUD & Empty Bin localized cleanly.
+    {
+        assert_eq!(tr_de.t("inspector-pill-edit"), "Bearb.");
+        assert_eq!(tr_de.t("hud-done"), "Fertig");
+        assert_eq!(tr_de.t("hud-tool-brush"), "Pinsel");
+        assert!(tr_de.t("hud-hint-brush").contains('E'));
+        assert_eq!(tr_de.t("confirm-empty-bin-title"), "Aussortierte leeren?");
+        assert_eq!(tr_de.t("toast-copied-edits"), "Bearbeitungen kopiert");
     }
 }

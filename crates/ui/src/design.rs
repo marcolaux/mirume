@@ -1160,17 +1160,30 @@ pub enum ConfirmOutcome {
     Cancelled,
 }
 
+/// Minimum time (seconds) a destructive confirmation sheet must remain open
+/// before `⌘⌫` is armed, preventing key-hold / double-tap auto-confirmation.
+const CONFIRM_CMD_BACKSPACE_ARM_SECS: f64 = 0.25;
+
+/// True iff ONLY the primary Command modifier is pressed (no Shift, Alt, or
+/// macOS Control), accepting both synthetic `Modifiers::COMMAND` and platform
+/// `mac_cmd` / `ctrl` event flags.
+fn is_exact_command_only(m: Modifiers) -> bool {
+    let has_cmd = m.command || m.mac_cmd;
+    let extra_ctrl = if cfg!(target_os = "macos") { m.ctrl } else { false };
+    has_cmd && !m.shift && !m.alt && !extra_ctrl
+}
+
 /// Apple HIG–safe destructive confirmation modal sheet.
 ///
 /// Enforces macOS destructive confirmation invariants everywhere:
 /// - **Destructive button** (`ButtonVariant::Destructive`) is placed on the **LEFT**,
 ///   physically separated from the safe default button.
 /// - **Cancel button** (`ButtonVariant::Primary`, accent-filled default) is placed in
-///   the **RIGHTMOST** slot — the red destructive action is NEVER in the rightmost or
-///   Return/Enter default slot.
+///   the **RIGHTMOST** slot and **FIRST** in keyboard Tab focus order — the red
+///   destructive action is NEVER in the rightmost, first-Tab, or Return/Enter slot.
 /// - `Escape` cancels immediately.
 /// - `Return` (`Enter`) cancels when no other widget has Tab focus (never destroys data).
-/// - `⌘⌫` explicitly confirms the destructive action.
+/// - Non-repeat exact `⌘⌫` confirms only after the sheet has been open for ≥ 250 ms.
 #[allow(clippy::too_many_arguments)]
 pub fn confirm_destructive_sheet(
     ctx: &egui::Context,
@@ -1181,13 +1194,46 @@ pub fn confirm_destructive_sheet(
     destructive_label: &str,
     cancel_label: &str,
 ) -> ConfirmOutcome {
+    let now = ctx.input(|i| i.time);
+    let frame_nr = ctx.cumulative_frame_nr();
+    let arm_key = egui::Id::unique(("mirume-confirm-sheet-arm", key));
+    let opened_at = ctx.data_mut(|d| {
+        let prev = d.get_temp::<(f64, u64)>(arm_key);
+        let opened = match prev {
+            Some((t0, last_frame)) if frame_nr <= last_frame.saturating_add(1) && now >= t0 => t0,
+            _ => now,
+        };
+        d.insert_temp(arm_key, (opened, frame_nr));
+        opened
+    });
+    let cmd_backspace_armed = (now - opened_at) >= CONFIRM_CMD_BACKSPACE_ARM_SECS;
+
     let popup_open = egui::Popup::is_any_open(ctx);
     let enter_cancels = !popup_open
         && ctx.memory(|m| m.focused().is_none())
         && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
     let cmd_backspace_confirms = !popup_open
         && !enter_cancels
-        && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Backspace));
+        && cmd_backspace_armed
+        && ctx.input_mut(|i| {
+            if let Some(pos) = i.events.iter().position(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::Backspace,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if is_exact_command_only(*modifiers)
+                )
+            }) {
+                i.events.remove(pos);
+                true
+            } else {
+                false
+            }
+        });
 
     let mut clicked_confirm = false;
     let mut clicked_cancel = false;
@@ -1203,28 +1249,37 @@ pub fn confirm_destructive_sheet(
                 ui.label(RichText::new(body).font(Type::body()).color(p.secondary));
             }
             ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                // Apple HIG: Destructive action on the LEFT, separated from the safe default Cancel button.
-                if button_destructive(ui, p, destructive_label).clicked() {
-                    clicked_confirm = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // Safe Cancel button in the RIGHTMOST default slot.
+            let row_w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(row_w, 26.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    // Safe Cancel button FIRST in Tab focus order and in the RIGHTMOST default HIG slot.
                     if button_primary(ui, p, cancel_label).clicked() {
                         clicked_cancel = true;
                     }
-                });
-            });
+                    // Destructive action SECOND in Tab focus order and pushed to the LEFT edge per Apple HIG.
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if button_destructive(ui, p, destructive_label).clicked() {
+                            clicked_confirm = true;
+                        }
+                    });
+                },
+            );
         },
     );
 
-    if outcome.dismissed || enter_cancels || clicked_cancel {
+    let result = if outcome.dismissed || enter_cancels || clicked_cancel {
         ConfirmOutcome::Cancelled
     } else if clicked_confirm || cmd_backspace_confirms {
         ConfirmOutcome::Confirmed
     } else {
         ConfirmOutcome::Pending
+    };
+    if result != ConfirmOutcome::Pending {
+        ctx.data_mut(|d| d.remove_temp::<(f64, u64)>(arm_key));
     }
+    result
 }
 
 // ============================================================================
@@ -1724,7 +1779,7 @@ pub fn inline_text_submit_row(
 
     let had_focus = edit_resp.has_focus() || edit_resp.lost_focus();
     let enter_pressed = had_focus && ui.ctx().input(|i| i.key_pressed(Key::Enter));
-    let escape_pressed = ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    let escape_pressed = had_focus && ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
 
     if (enter_pressed || confirm_resp.clicked()) && can_submit {
         InlineSubmitOutcome::Submitted
@@ -1927,5 +1982,217 @@ mod tests {
             assert_eq!(card_fill(p).a(), 255);
             assert_eq!(preferences_canvas(p).a(), 255);
         }
+    }
+
+    #[test]
+    fn confirm_destructive_sheet_blocks_repeat_and_premature_cmd_backspace_and_focuses_cancel_first() {
+        let p = Palette::new(SystemLook { dark: true, accent: None });
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &p);
+        theme::set_reduce_motion(&ctx, true);
+
+        let run_step = |time: f64, events: Vec<egui::Event>| -> ConfirmOutcome {
+            let mut outcome = ConfirmOutcome::Pending;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| {
+                outcome = confirm_destructive_sheet(
+                    ui.ctx(),
+                    &p,
+                    "test-arm-repeat-sheet",
+                    "Move to Bin?",
+                    "Original files are not deleted.",
+                    "Move to Bin",
+                    "Cancel",
+                );
+            });
+            full.textures_delta.clear();
+            outcome
+        };
+
+        // Frame 0 (t=0.00): sheet opens; immediate ⌘⌫ on same frame must NOT confirm.
+        assert_eq!(
+            run_step(
+                0.0,
+                vec![egui::Event::Key {
+                    key: Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }]
+            ),
+            ConfirmOutcome::Pending,
+            "same-frame ⌘⌫ must not confirm immediately upon opening"
+        );
+
+        // Frame 1 (t=0.15 < 0.25): premature ⌘⌫ must NOT confirm.
+        assert_eq!(
+            run_step(
+                0.15,
+                vec![egui::Event::Key {
+                    key: Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }]
+            ),
+            ConfirmOutcome::Pending,
+            "<250 ms ⌘⌫ must not confirm"
+        );
+
+        // Frame 2 (t=0.40 >= 0.25): auto-repeat `repeat: true` ⌘⌫ must NOT confirm.
+        assert_eq!(
+            run_step(
+                0.40,
+                vec![egui::Event::Key {
+                    key: Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: Modifiers::COMMAND,
+                }]
+            ),
+            ConfirmOutcome::Pending,
+            "auto-repeat ⌘⌫ must never confirm destructive sheet"
+        );
+
+        // Frame 3 (t=0.45): extra modifier (⌘⇧⌫) must NOT confirm.
+        assert_eq!(
+            run_step(
+                0.45,
+                vec![egui::Event::Key {
+                    key: Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+                }]
+            ),
+            ConfirmOutcome::Pending,
+            "⌘⇧⌫ must not confirm destructive sheet"
+        );
+
+        // Release Backspace before sending a fresh non-repeat ⌘⌫ press.
+        assert_eq!(
+            run_step(
+                0.48,
+                vec![egui::Event::Key {
+                    key: Key::Backspace,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }]
+            ),
+            ConfirmOutcome::Pending
+        );
+
+        // Frame 4 (t=0.50 >= 0.25): fresh non-repeat exact ⌘⌫ confirms!
+        assert_eq!(
+            run_step(
+                0.50,
+                vec![egui::Event::Key {
+                    key: Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }]
+            ),
+            ConfirmOutcome::Confirmed,
+            "armed non-repeat exact ⌘⌫ must confirm"
+        );
+
+        // Focus order: Tab once focuses safe Cancel first, then Enter activates Cancel (never Destructive!).
+        let ctx_tab = egui::Context::default();
+        theme::apply(&ctx_tab, &p);
+        theme::set_reduce_motion(&ctx_tab, true);
+        let run_tab = |time: f64, events: Vec<egui::Event>| -> ConfirmOutcome {
+            let mut outcome = ConfirmOutcome::Pending;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut full = ctx_tab.run_ui(raw, |ui| {
+                outcome = confirm_destructive_sheet(
+                    ui.ctx(),
+                    &p,
+                    "test-tab-order-sheet",
+                    "Empty Bin?",
+                    "Cannot be undone.",
+                    "Empty Bin",
+                    "Cancel",
+                );
+            });
+            full.textures_delta.clear();
+            outcome
+        };
+        assert_eq!(run_tab(0.0, vec![]), ConfirmOutcome::Pending);
+        assert_eq!(
+            run_tab(
+                0.10,
+                vec![egui::Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]
+            ),
+            ConfirmOutcome::Pending
+        );
+        assert!(ctx_tab.memory(|m| m.focused().is_some()), "Tab must focus first button");
+        assert_eq!(
+            run_tab(
+                0.20,
+                vec![egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]
+            ),
+            ConfirmOutcome::Cancelled,
+            "First Tab stop must be safe Cancel, never Destructive"
+        );
+    }
+
+    #[test]
+    fn inline_text_submit_row_unfocused_does_not_swallow_escape() {
+        let p = Palette::new(SystemLook { dark: true, accent: None });
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &p);
+
+        let mut draft = String::new();
+        let mut outcome = InlineSubmitOutcome::Pending;
+        let mut esc_still_available = false;
+        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        raw.events.push(egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut full = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                outcome = inline_text_submit_row(ui, &p, "unfocused-inline-row", &mut draft, "Name", 0.0, false);
+                esc_still_available = ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            });
+        });
+        full.textures_delta.clear();
+        assert_eq!(outcome, InlineSubmitOutcome::Pending, "unfocused inline row must not cancel on Esc");
+        assert!(esc_still_available, "unfocused inline row must not swallow global Esc");
     }
 }

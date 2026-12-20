@@ -218,7 +218,10 @@ fn date_timeline_scroller_uses_true_document_fraction_math_and_tile_overlay_drop
     let spans = vec![(20_370, 0.0, 0.5), (20_400, 0.5, 1.0)];
     let click_pos = Pos2::new(26.0, 140.0);
 
-    // Warm-up layout pass + press + release.
+    // Warm-up layout pass + initial press (eased jump) + drag (direct 1:1) + release.
+    let drag_pos = Pos2::new(26.0, 260.0); // 40% down the 400 px scrubber (100..500)
+    let mut saw_eased_press = false;
+    let mut saw_direct_drag = false;
     for (t, events) in [
         (0.0, vec![]),
         (
@@ -233,10 +236,11 @@ fn date_timeline_scroller_uses_true_document_fraction_math_and_tile_overlay_drop
                 },
             ],
         ),
+        (0.08, vec![Event::PointerMoved(drag_pos)]),
         (
             0.10,
             vec![Event::PointerButton {
-                pos: click_pos,
+                pos: drag_pos,
                 button: PointerButton::Primary,
                 pressed: false,
                 modifiers: Modifiers::NONE,
@@ -258,20 +262,43 @@ fn date_timeline_scroller_uses_true_document_fraction_math_and_tile_overlay_drop
             },
         );
         full.textures_delta.clear();
-        if t >= 0.05 {
-            let scrubbed = out.actions.iter().find_map(|a| match a {
-                Action::GridScrollFraction(v) => Some(*v),
-                _ => None,
-            });
-            if let Some(next) = scrubbed {
-                let expected = (0.10_f32 - 0.01 * 0.5) / (1.0 - 0.01);
-                assert!(
-                    (next - expected).abs() < 1e-4,
-                    "expected true document-fraction scrub {expected:.6}, got {next:.6}"
-                );
-            }
+        if (t - 0.05).abs() < 1e-4 {
+            let next = out
+                .actions
+                .iter()
+                .find_map(|a| match a {
+                    Action::GridScrollFractionEased(v) => Some(*v),
+                    _ => None,
+                })
+                .expect("initial press on date timeline must emit GridScrollFractionEased");
+            let expected = (0.10_f32 - 0.01 * 0.5) / (1.0 - 0.01);
+            assert!(
+                (next - expected).abs() < 1e-4,
+                "expected true document-fraction eased press {expected:.6}, got {next:.6}"
+            );
+            assert!(
+                !out.actions.iter().any(|a| matches!(a, Action::GridScrollFraction(_))),
+                "initial press must not emit un-eased GridScrollFraction"
+            );
+            saw_eased_press = true;
+        } else if (t - 0.08).abs() < 1e-4 {
+            let next = out
+                .actions
+                .iter()
+                .find_map(|a| match a {
+                    Action::GridScrollFraction(v) => Some(*v),
+                    _ => None,
+                })
+                .expect("continuous drag on date timeline must emit direct GridScrollFraction");
+            let expected = (0.40_f32 - 0.01 * 0.5) / (1.0 - 0.01);
+            assert!(
+                (next - expected).abs() < 1e-4,
+                "expected true document-fraction drag {expected:.6}, got {next:.6}"
+            );
+            saw_direct_drag = true;
         }
     }
+    assert!(saw_eased_press && saw_direct_drag);
 
     // 2. Virtual-copy top accent rail must NOT be double-painted in `grid_overlay_with_state` at `cell.top() + 1.5`.
     let mut st = WindowUi::default();

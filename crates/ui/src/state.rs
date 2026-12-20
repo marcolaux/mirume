@@ -2183,7 +2183,10 @@ pub enum Action {
     GridDragStart { pos: [f32; 2] },
     GridContextReveal { pos: [f32; 2] },
     GridScroll { delta_y: f32, zoom: bool },
+    /// Direct 1:1 scroll to document fraction (`0.0..=1.0`) while dragging scrollbar or date scrubber.
     GridScrollFraction(f32),
+    /// Smoothly eased (~140 ms) scroll jump to document fraction (`0.0..=1.0`) on initial press-to-jump.
+    GridScrollFractionEased(f32),
     GridTileSize(f32),
     /// Multiplies the grid tile size (pinch, ⌘-scroll, ⌘+/⌘−), eased. `pos` is the
     /// pane-local pointer the zoom keeps still, if any.

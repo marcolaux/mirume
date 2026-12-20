@@ -278,7 +278,7 @@ inspector-tab-edit = Bearbeiten
 inspector-mode-easy = Einfach
 inspector-mode-advanced = Erweitert
 inspector-pill-info = Info
-inspector-pill-edit = Edit
+inspector-pill-edit = Bearb.
 inspector-pill-easy = Basis
 inspector-pill-pro = Pro
 inspector-histogram = Histogramm
@@ -679,3 +679,69 @@ confirm-remove-root-title = „{ $name }“ aus der Mediathek entfernen?
 confirm-remove-root-body = Auf dem Datenträger werden keine Dateien verändert oder gelöscht. Du kannst den Ordner jederzeit wieder hinzufügen.
 confirm-remove-root-action = Ordner entfernen
 confirm-leave-team-body = Die Verbindung zu diesem geteilten Team-Ordner wird getrennt. Deine lokale Mediathek und deine Fotos bleiben unverändert.
+
+## Werkzeug-HUD, Aussortierte leeren, Betrachter-Menü & Hinweise
+hud-done = Fertig
+hud-tool-brush = Pinsel
+hud-hint-brush = E / ⌥ Radieren · [ ] Größe · M Maske · Esc
+hud-tool-eraser = Radiergummi
+hud-hint-eraser = E Pinsel · ⌥ Malen · [ ] Größe · M Maske · Esc
+hud-tool-heal = Reparieren
+hud-tool-clone = Kopierstempel
+hud-hint-retouch = ⌥ Quelle · [ ] Größe · Esc
+hud-tool-linear = Linearer Verlauf
+hud-tool-radial = Radialer Verlauf
+hud-tool-control-point = Kontrollpunkt
+hud-hint-mask-drag = Ziehen zum Platzieren · M Maske · Esc
+hud-tool-ai-select = KI-Auswahl
+hud-hint-ai-select = Motiv anklicken · ⌥ Ausschließen · Esc
+hud-tool-ai-select-exclude = KI-Auswahl (−)
+hud-hint-ai-select-exclude = Klicken zum Ausschließen · Esc
+hud-tool-wb-eyedropper = WA-Pipette
+hud-hint-wb-eyedropper = Neutrale Fläche anklicken · Esc
+hud-tool-color-range = Farbbereich
+hud-hint-color-range = Farbe aufnehmen · Esc
+hud-tool-luma-range = Luminanzbereich
+hud-hint-luma-range = Tonwert aufnehmen · Esc
+hud-tool-skin-tone = Hautton
+hud-hint-skin-tone = Hautton anklicken · Esc
+confirm-empty-bin-title = Aussortierte leeren?
+confirm-empty-bin-body = Dadurch werden alle Objekte unter „Aussortiert“ dauerhaft gelöscht. Dieser Vorgang kann nicht widerrufen werden.
+confirm-empty-bin-body-count = { $count ->
+    [one] Dadurch wird 1 Objekt unter „Aussortiert“ dauerhaft gelöscht. Dieser Vorgang kann nicht widerrufen werden.
+   *[other] Dadurch werden { $count } Objekte unter „Aussortiert“ dauerhaft gelöscht. Dieser Vorgang kann nicht widerrufen werden.
+}
+confirm-empty-bin-action = Aussortierte leeren
+viewer-survey-remove = Aus Auswahl entfernen
+viewer-more-controls = Weitere Betrachter-Steuerelemente
+viewer-compare-side-by-side = Nebeneinander
+viewer-compare-split-wipe = Geteilter Übergang
+viewer-focus-peaking-shortcut = Fokus-Peaking (P)
+viewer-clipping-warnings-shortcut = Beschneidungswarnungen (W)
+viewer-inspection-loupe = 100-%-Prüflupe
+viewer-prev-frame-shortcut = Vorheriges Bild (<)
+viewer-next-frame-shortcut = Nächstes Bild (>)
+paste-toggle-category = Alle Werkzeuge in dieser Kategorie umschalten
+toast-copied-path = Pfad kopiert
+toast-copied-filename = Dateiname kopiert
+toast-copied-paths = { $count ->
+    [one] 1 Pfad kopiert
+   *[other] { $count } Pfade kopiert
+}
+toast-added-to-album = Zum Album hinzugefügt
+toast-added-to-album-named = Zu „{ $name }“ hinzugefügt
+toast-deleted-layer = Ebene gelöscht
+toast-removed-mask = Maske entfernt
+toast-reset-edits = Bearbeitungen zurückgesetzt
+toast-synced-edits = Bearbeitungen synchronisiert
+toast-synced-edits-many = { $count ->
+    [one] Bearbeitungen auf 1 Foto übertragen
+   *[other] Bearbeitungen auf { $count } Fotos übertragen
+}
+toast-pasted-edits = Bearbeitungen eingesetzt
+toast-pasted-edits-many = { $count ->
+    [one] Bearbeitungen auf 1 Foto eingesetzt
+   *[other] Bearbeitungen auf { $count } Fotos eingesetzt
+}
+toast-copied-edits = Bearbeitungen kopiert
+toast-created-virtual-copy = Virtuelle Kopie erstellt

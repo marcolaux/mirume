@@ -334,28 +334,32 @@ fn pointer_in_overlay_chrome(ctx: &egui::Context, pos: Pos2) -> bool {
 
 /// Returns `(tool_name, shortcut_hints)` for the Liquid Glass floating bottom
 /// Active Canvas Tool HUD (for tools without their own dedicated bottom pill).
-fn active_tool_hud_spec(st: &WindowUi) -> Option<(&'static str, &'static str)> {
+fn active_tool_hud_spec(st: &WindowUi, tr: &crate::i18n::Tr) -> Option<(String, String)> {
     match st.overlay_tool {
         OverlayTool::None | OverlayTool::Crop | OverlayTool::Keystone => None,
         OverlayTool::MaskBrush => Some(if st.brush_erase {
-            ("Eraser", "⌥ Paint · [ ] Size · M Mask · Esc")
+            (tr.t("hud-tool-eraser"), tr.t("hud-hint-eraser"))
         } else {
-            ("Brush", "⌥ Erase · [ ] Size · M Mask · Esc")
+            (tr.t("hud-tool-brush"), tr.t("hud-hint-brush"))
         }),
-        OverlayTool::Heal => Some(("Heal", "⌥ Source · [ ] Size · Esc")),
-        OverlayTool::Clone => Some(("Clone", "⌥ Source · [ ] Size · Esc")),
-        OverlayTool::MaskLinear => Some(("Linear Gradient", "Drag to place · M Mask · Esc")),
-        OverlayTool::MaskRadial => Some(("Radial Gradient", "Drag to place · M Mask · Esc")),
-        OverlayTool::MaskControlPoint => Some(("Control Point", "Drag to place · M Mask · Esc")),
+        OverlayTool::Heal => Some((tr.t("hud-tool-heal"), tr.t("hud-hint-retouch"))),
+        OverlayTool::Clone => Some((tr.t("hud-tool-clone"), tr.t("hud-hint-retouch"))),
+        OverlayTool::MaskLinear => Some((tr.t("hud-tool-linear"), tr.t("hud-hint-mask-drag"))),
+        OverlayTool::MaskRadial => Some((tr.t("hud-tool-radial"), tr.t("hud-hint-mask-drag"))),
+        OverlayTool::MaskControlPoint => Some((tr.t("hud-tool-control-point"), tr.t("hud-hint-mask-drag"))),
         OverlayTool::MaskAiSelect => Some(if st.ai_select_exclude {
-            ("AI Select (−)", "Click to exclude · Esc")
+            (tr.t("hud-tool-ai-select-exclude"), tr.t("hud-hint-ai-select-exclude"))
         } else {
-            ("AI Select", "Click subject · ⌥ Exclude · Esc")
+            (tr.t("hud-tool-ai-select"), tr.t("hud-hint-ai-select"))
         }),
-        OverlayTool::EyedropperWb => Some(("WB Eyedropper", "Click neutral area · Esc")),
-        OverlayTool::EyedropperColorRange => Some(("Color Range", "Click color to sample · Esc")),
-        OverlayTool::EyedropperLuminanceRange => Some(("Luma Range", "Click tone to sample · Esc")),
-        OverlayTool::EyedropperSkinTone => Some(("Skin Tone", "Click skin tone · Esc")),
+        OverlayTool::EyedropperWb => Some((tr.t("hud-tool-wb-eyedropper"), tr.t("hud-hint-wb-eyedropper"))),
+        OverlayTool::EyedropperColorRange => {
+            Some((tr.t("hud-tool-color-range"), tr.t("hud-hint-color-range")))
+        }
+        OverlayTool::EyedropperLuminanceRange => {
+            Some((tr.t("hud-tool-luma-range"), tr.t("hud-hint-luma-range")))
+        }
+        OverlayTool::EyedropperSkinTone => Some((tr.t("hud-tool-skin-tone"), tr.t("hud-hint-skin-tone"))),
     }
 }
 
@@ -371,6 +375,7 @@ fn layout_active_tool_hud(
     photo_rect: Rect,
     tool_name: &str,
     hint: &str,
+    done_label: &str,
 ) -> Option<ActiveToolHudLayout> {
     let max_pill_w = (photo_rect.width() - 28.0).max(0.0);
     if max_pill_w < 110.0 {
@@ -392,7 +397,7 @@ fn layout_active_tool_hud(
         .x;
     let done_w = ui
         .painter()
-        .layout_no_wrap("Done".to_owned(), done_font, Color32::WHITE)
+        .layout_no_wrap(done_label.to_owned(), done_font, Color32::WHITE)
         .size()
         .x
         + 14.0;
@@ -418,6 +423,7 @@ fn show_active_tool_hud(
     layout: &ActiveToolHudLayout,
     tool_name: &str,
     hint: &str,
+    done_label: &str,
     st: &mut WindowUi,
     f: &Frame<'_>,
     out: &mut Output,
@@ -430,7 +436,6 @@ fn show_active_tool_hud(
     let mut done_clicked = false;
     ui.scope_builder(UiBuilder::new().max_rect(pill_rect), |ui| {
         ui.set_clip_rect(photo_rect);
-        ui.multiply_opacity(hud_opacity);
 
         // Absorb pointer clicks on the pill background so canvas tools underneath never fire.
         let _bg = ui.interact(
@@ -439,7 +444,12 @@ fn show_active_tool_hud(
             Sense::click(),
         );
 
+        // Apply `hud_opacity` once to the glass/solid-fallback pill BEFORE `ui.multiply_opacity`,
+        // otherwise solid fallback (Liquid Glass off / Reduce Transparency on) multiplies twice
+        // (`0.25 * 0.25 = 6.25%` alpha).
         paint_overlay_glass_pill(ui, out, pill_rect, is_light, hud_opacity);
+
+        ui.multiply_opacity(hud_opacity);
 
         let inner = pill_rect.shrink2(Vec2::new(11.0, 2.0));
         ui.scope_builder(
@@ -461,7 +471,7 @@ fn show_active_tool_hud(
                     ui.label(RichText::new(hint).font(layout.hint_font.clone()).color(glass_p.secondary));
                 }
 
-                if overlay_pill_button(ui, &glass_p, "Done", true).clicked() {
+                if overlay_pill_button(ui, &glass_p, done_label, true).clicked() {
                     done_clicked = true;
                 }
             },
@@ -627,8 +637,11 @@ pub fn show_canvas_overlays(
     // Pre-compute the Active Canvas Tool HUD rect before dispatching the active
     // tool handler so hovering/clicking the HUD pill never fires a canvas dab/pick
     // even on frame 0.
-    let hud_spec = active_tool_hud_spec(st);
-    let hud_layout = hud_spec.and_then(|(name, hint)| layout_active_tool_hud(ui, photo_rect, name, hint));
+    let hud_done = f.tr.t("hud-done");
+    let hud_spec = active_tool_hud_spec(st, f.tr);
+    let hud_layout = hud_spec
+        .as_ref()
+        .and_then(|(name, hint)| layout_active_tool_hud(ui, photo_rect, name, hint, &hud_done));
     ui.ctx().data_mut(|d| {
         d.insert_temp(
             active_tool_hud_rect_id(),
@@ -686,10 +699,10 @@ pub fn show_canvas_overlays(
     // Floating Liquid Glass Active Canvas Tool HUD (`Brush`, `Heal`/`Clone`,
     // `Linear`/`Radial`/`Control Point`, `AI Select`, `Eyedropper`) painted ON TOP
     // of canvas handles with a prominent 1-click `Done` button.
-    if let Some((tool_name, hint)) = active_tool_hud_spec(st)
+    if let Some((tool_name, hint)) = active_tool_hud_spec(st, f.tr)
         && let Some(layout) = hud_layout.as_ref()
     {
-        show_active_tool_hud(ui, photo_rect, layout, tool_name, hint, st, f, out);
+        show_active_tool_hud(ui, photo_rect, layout, &tool_name, &hint, &hud_done, st, f, out);
     }
 
     // Universal Swift-parity floating on-canvas quick settings (`LayerSliderStack`) for ANY active layer.

@@ -55,6 +55,7 @@ pub fn show_all_dialogs(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>, out
     update_sheet(ctx, st, f, out);
     activity_sheet(ctx, st, f, out);
     confirm_bin_selected_dialog(ctx, st, f, out);
+    confirm_empty_bin_dialog(ctx, st, f, out);
 }
 
 fn consume_escape(ctx: &egui::Context) -> bool {
@@ -3150,6 +3151,41 @@ pub fn confirm_bin_selected_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &F
     }
 }
 
+/// Window-level HIG-safe confirmation modal before permanently emptying the Bin.
+pub fn confirm_empty_bin_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    if !st.confirm_empty_bin {
+        return;
+    }
+    let bin_count = f.sidebar_data.binned_count;
+    let title = f.tr.t("confirm-empty-bin-title");
+    let body = if bin_count > 0 {
+        f.tr.count("confirm-empty-bin-body-count", bin_count)
+    } else {
+        f.tr.t("confirm-empty-bin-body")
+    };
+    let confirm_lbl = f.tr.t("confirm-empty-bin-action");
+    let cancel_lbl = f.tr.t("export-cancel");
+
+    match design::confirm_destructive_sheet(
+        ctx,
+        f.palette,
+        "confirm-empty-bin",
+        &title,
+        &body,
+        &confirm_lbl,
+        &cancel_lbl,
+    ) {
+        ConfirmOutcome::Confirmed => {
+            st.confirm_empty_bin = false;
+            out.actions.push(Action::EmptyBin);
+        }
+        ConfirmOutcome::Cancelled => {
+            st.confirm_empty_bin = false;
+        }
+        ConfirmOutcome::Pending => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -3510,7 +3546,18 @@ mod tests {
                 confirm_bin_selected: Some(crate::state::ConfirmBinState { count: 3, single_name: None }),
                 ..WindowUi::default()
             };
-            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            // Frame 0: open the sheet at t=0.0 so ⌘⌫ arming timer starts cleanly.
+            let mut out0 = Output::default();
+            let mut full0 = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(0.0), ..Default::default() },
+                |ui| {
+                    show_all_dialogs(ui, &mut st, &f, &mut out0);
+                },
+            );
+            full0.textures_delta.clear();
+
+            // Frame 1: send key at t=0.35 (>= 250 ms arming window).
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(0.35), ..Default::default() };
             raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
             let mut out = Output::default();
             let mut full = ctx.run_ui(raw, |ui| {
@@ -3521,11 +3568,80 @@ mod tests {
         };
         assert_eq!(run(Key::Enter, Modifiers::NONE), (true, false), "Return cancels, never bins");
 
-        // 3. ⌘⌫ is the explicit keyboard confirmation.
+        // 3. Armed ⌘⌫ is the explicit keyboard confirmation.
         assert_eq!(run(Key::Backspace, Modifiers::COMMAND), (true, true));
 
         // 4. Plain Backspace/Delete does nothing.
         assert_eq!(run(Key::Backspace, Modifiers::NONE), (false, false));
+    }
+
+    #[test]
+    fn confirm_empty_bin_renders_at_window_level_in_viewer_mode() {
+        let tr = Tr::new(Language::English);
+        let palette = Palette::new(SystemLook { dark: true, accent: None });
+        let data = SidebarData { binned_count: 4, ..SidebarData::default() };
+        let scope = SidebarScope::Bin;
+        let filter = GridFilter::default();
+        let thumbs = HashMap::new();
+        let thumb_sizes = HashMap::new();
+        let mut f = make_test_frame(&tr, &palette, &data, &scope, &filter, &thumbs, &thumb_sizes, None);
+        f.viewing = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+
+        let ctx = egui::Context::default();
+        let mut st = WindowUi { confirm_empty_bin: true, ..WindowUi::default() };
+        st.extra.reduce_motion = true;
+        let mut last_shapes = Vec::new();
+        for t in [0.0, 0.05] {
+            let mut out0 = Output::default();
+            let mut full0 = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), ..Default::default() },
+                |ui| {
+                    show_all_dialogs(ui, &mut st, &f, &mut out0);
+                },
+            );
+            full0.textures_delta.clear();
+            last_shapes = full0.shapes;
+        }
+        assert!(st.confirm_empty_bin, "dialog stays pending until confirmed or cancelled");
+
+        // Verify Empty Bin title/button text rendered even though `f.viewing == true` (no Grid rendered!).
+        fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_shape_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &last_shapes {
+            collect_shape_texts(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t == "Empty Bin?"),
+            "Empty Bin confirmation must render in show_all_dialogs during Viewer mode, got: {texts:?}"
+        );
+
+        // Armed ⌘⌫ confirms and emits Action::EmptyBin.
+        let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(0.35), ..Default::default() };
+        raw.events.push(egui::Event::Key {
+            key: Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        let mut out1 = Output::default();
+        let mut full1 = ctx.run_ui(raw, |ui| {
+            show_all_dialogs(ui, &mut st, &f, &mut out1);
+        });
+        full1.textures_delta.clear();
+        assert!(!st.confirm_empty_bin);
+        assert!(out1.actions.contains(&Action::EmptyBin));
     }
 
     #[test]

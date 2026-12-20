@@ -668,7 +668,9 @@ impl GridModel {
     }
 
     fn relayout(&mut self, params: Params, items: Option<(Vec<Item>, SortOrder)>) {
-        self.scroll_anim = None;
+        if let Some(tw) = self.scroll_anim.take() {
+            self.scroll = tw.to.clamp(0.0, self.layout.max_scroll());
+        }
         let anchor = self.sticky.or_else(|| self.capture_anchor());
         self.sticky = anchor;
         let mut removed_fallback: Option<u32> = None;
@@ -722,7 +724,7 @@ impl GridModel {
         if (next - self.top_inset).abs() <= 0.5 && !(next == 0.0 && self.top_inset != 0.0) {
             return;
         }
-        let at_top = self.scroll <= 1.0 && matches!(self.sticky, None | Some(PlaceAnchor::Top));
+        let at_top = self.scroll_target() <= 1.0 && matches!(self.sticky, None | Some(PlaceAnchor::Top));
         self.top_inset = next;
         if at_top {
             self.scroll_anim = None;
@@ -1849,6 +1851,44 @@ mod tests {
         assert!(!m.tick(t3 + Duration::from_millis(300)));
         assert!(!m.is_animating());
         assert_eq!(m.params().tile, 220.0);
+    }
+
+    #[test]
+    fn relayout_mid_eased_scroll_snaps_to_target_before_anchoring() {
+        use std::time::Duration;
+        let mut m = model(&[400]);
+        let t0 = Instant::now();
+
+        // Jump smoothly to item 350 (far off-screen from top).
+        let target_idx = 350u32;
+        let target_id = m.items()[target_idx as usize].id;
+        m.center_on_eased(target_idx, false, t0);
+        assert!(m.is_scroll_animating());
+        let expected_target = m.scroll_target();
+        assert!(expected_target > 1000.0);
+
+        // Advance only 16 ms so scroll is still near the top, far from item 350.
+        assert!(m.tick(t0 + Duration::from_millis(16)));
+        assert!(m.scroll() < expected_target * 0.6);
+
+        // Trigger a relayout (snapshot refresh with the same items) mid-jump.
+        let refreshed = (**m.items()).clone();
+        m.set_items(refreshed, SortOrder::NewestFirst);
+        assert!(!m.is_scroll_animating());
+
+        // The target item MUST remain cleanly visible on screen (not stranded off-screen).
+        let mut target_visible = false;
+        m.visible_tiles(|idx, _| {
+            if m.items()[idx as usize].id == target_id {
+                target_visible = true;
+            }
+        });
+        assert!(
+            target_visible,
+            "relayout mid-scroll_anim must snap to tw.to before anchoring so target item stays visible (scroll={:.1}, expected={:.1})",
+            m.scroll(),
+            expected_target,
+        );
     }
 
     impl GridModel {

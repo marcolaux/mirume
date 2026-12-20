@@ -478,7 +478,11 @@ pub fn viewer_area(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>, ou
 
     // Edge-peek hover detection with 180 ms dwell (`PEEK_DWELL_SECS`) & 180 ms grace (`PEEK_GRACE_SECS`),
     // scoped per `pane_id` so two Viewer panes in Split View operate independently.
-    if !eligible {
+    // Suppress bottom filmstrip edge-peek whenever an interactive canvas overlay tool is active
+    // so hovering the Active Tool HUD's "Done" button never slides the filmstrip over it.
+    let suppress_bottom_peek =
+        !effective_pinned && st.filmstrip_edge == FilmstripEdge::Bottom && st.overlay_tool != OverlayTool::None;
+    if !eligible || suppress_bottom_peek {
         pane_state.peeked = false;
         pane_state.resizing = false;
         pane_state.peek_timer = FilmstripPeekTimer::default();
@@ -2110,7 +2114,7 @@ fn paint_floating_bottom_pill(
                     || st.diagnostics.loupe_100
                     || (is_video && f.log_label.is_some());
                 let overflow_btn = paint_glass_micro_pill(ui, &glass_p, "•••", any_overflow_active)
-                    .on_hover_text("More viewer controls");
+                    .on_hover_text(f.tr.t("viewer-more-controls"));
                 egui::Popup::menu(&overflow_btn)
                     .id(ui.make_persistent_id(("viewer-bottom-overflow-menu", pane_id)))
                     .style(design::macos_menu_style(p))
@@ -2122,8 +2126,8 @@ fn paint_floating_bottom_pill(
                         if !is_multi_view && (has_edit || f.compare != CompareChoice::Off) {
                             let cmp_items = [
                                 (f.tr.t("viewer-compare-off"), matches!(f.compare, CompareChoice::Off), CompareChoice::Off),
-                                ("Side-by-Side".to_owned(), matches!(f.compare, CompareChoice::SideBySide), CompareChoice::SideBySide),
-                                ("Split Wipe".to_owned(), matches!(f.compare, CompareChoice::Split(_)), CompareChoice::Split(0.5)),
+                                (f.tr.t("viewer-compare-side-by-side"), matches!(f.compare, CompareChoice::SideBySide), CompareChoice::SideBySide),
+                                (f.tr.t("viewer-compare-split-wipe"), matches!(f.compare, CompareChoice::Split(_)), CompareChoice::Split(0.5)),
                                 (f.tr.t("viewer-before"), matches!(f.compare, CompareChoice::Before), CompareChoice::Before),
                             ];
                             for (lbl, active, choice) in cmp_items {
@@ -2141,15 +2145,15 @@ fn paint_floating_bottom_pill(
                             }
                             let mut next_diag = st.diagnostics;
                             let mut diag_changed = false;
-                            if ctx_menu::check(ui, "Focus Peaking (P)", st.diagnostics.focus_peaking).clicked() {
+                            if ctx_menu::check(ui, f.tr.t("viewer-focus-peaking-shortcut"), st.diagnostics.focus_peaking).clicked() {
                                 next_diag.focus_peaking = !next_diag.focus_peaking;
                                 diag_changed = true;
                             }
-                            if ctx_menu::check(ui, "Clipping Warnings (W)", st.diagnostics.clipping_warnings).clicked() {
+                            if ctx_menu::check(ui, f.tr.t("viewer-clipping-warnings-shortcut"), st.diagnostics.clipping_warnings).clicked() {
                                 next_diag.clipping_warnings = !next_diag.clipping_warnings;
                                 diag_changed = true;
                             }
-                            if ctx_menu::check(ui, "100% Inspection Loupe", st.diagnostics.loupe_100).clicked() {
+                            if ctx_menu::check(ui, f.tr.t("viewer-inspection-loupe"), st.diagnostics.loupe_100).clicked() {
                                 next_diag.loupe_100 = !next_diag.loupe_100;
                                 diag_changed = true;
                             }
@@ -2163,11 +2167,11 @@ fn paint_floating_bottom_pill(
                             if needs_sep {
                                 design::menu_separator(ui, p);
                             }
-                            if ctx_menu::plain(ui, "Previous Frame (<)").clicked() {
+                            if ctx_menu::plain(ui, f.tr.t("viewer-prev-frame-shortcut")).clicked() {
                                 out.actions.push(Action::VideoStepFrames(-1));
                                 ui.close();
                             }
-                            if ctx_menu::plain(ui, "Next Frame (>)").clicked() {
+                            if ctx_menu::plain(ui, f.tr.t("viewer-next-frame-shortcut")).clicked() {
                                 out.actions.push(Action::VideoStepFrames(1));
                                 ui.close();
                             }
@@ -2596,6 +2600,15 @@ fn paint_multi_viewer_overlay(
     let radius = CornerRadius::same(6);
     let mut pending_click: Option<Action> = None;
 
+    // Suppress Survey View tile `double_clicked()` for ~300 ms right after clicking
+    // a hover `×` remove button so fast double-clicking `×` never accidentally opens
+    // whichever tile reflows under the cursor.
+    let remove_cooldown_key = ui.make_persistent_id(("viewer-multi-remove-cooldown", pane_id));
+    let now_s = ui.ctx().input(|i| i.time);
+    let last_remove_s: Option<f64> = ui.ctx().data(|d| d.get_temp(remove_cooldown_key));
+    let suppress_double_click = last_remove_s.is_some_and(|t| now_s >= t && (now_s - t) < 0.30);
+    let remove_tip = f.tr.t("viewer-survey-remove");
+
     for (idx, (item, cell)) in multi_items.iter().zip(layout.cells.iter()).enumerate() {
         let cell_rect = Rect::from_min_size(Pos2::new(cell[0], cell[1]), Vec2::new(cell[2], cell[3]));
         if !cell_rect.intersects(photo) {
@@ -2618,25 +2631,36 @@ fn paint_multi_viewer_overlay(
         };
         let remove_resp = remove_rect.map(|rr| {
             ui.interact(rr, id.with("survey-remove"), Sense::click())
-                .on_hover_text("Remove from selection")
+                .on_hover_text(remove_tip.as_str())
         });
         let remove_hovered = remove_resp.as_ref().is_some_and(Response::hovered);
         let remove_clicked = remove_resp.as_ref().is_some_and(Response::clicked);
         let hovered = resp.hovered() || remove_hovered || ui.rect_contains_pointer(hit_rect);
 
         if remove_clicked {
+            ui.ctx().data_mut(|d| d.insert_temp(remove_cooldown_key, now_s));
             pending_click = Some(Action::ViewerMultiClick {
                 pane_id,
                 file_key: item.key,
                 double: false,
                 toggle: true,
             });
-        } else if resp.double_clicked() || resp.clicked() {
+        } else if resp.double_clicked() {
+            if !suppress_double_click {
+                let toggle = ui.ctx().input(|i| i.modifiers.command || i.modifiers.mac_cmd || i.modifiers.ctrl);
+                pending_click = Some(Action::ViewerMultiClick {
+                    pane_id,
+                    file_key: item.key,
+                    double: true,
+                    toggle,
+                });
+            }
+        } else if resp.clicked() {
             let toggle = ui.ctx().input(|i| i.modifiers.command || i.modifiers.mac_cmd || i.modifiers.ctrl);
             pending_click = Some(Action::ViewerMultiClick {
                 pane_id,
                 file_key: item.key,
-                double: resp.double_clicked(),
+                double: false,
                 toggle,
             });
         }
@@ -4274,11 +4298,12 @@ pub fn paste_edits_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, 
                             PasteCatCheckState::None
                         };
                         let mut toggled_cat = false;
+                        let toggle_cat_tip = f.tr.t("paste-toggle-category");
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
                             if paste_tri_state_checkbox(ui, p, check_state)
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Toggle all tools in this category")
+                                .on_hover_text(toggle_cat_tip.as_str())
                                 .clicked()
                             {
                                 toggled_cat = true;
@@ -4293,7 +4318,7 @@ pub fn paste_edits_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, 
                                     .sense(Sense::click()),
                                 )
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Toggle all tools in this category");
+                                .on_hover_text(toggle_cat_tip.as_str());
                             if lbl_resp.clicked() {
                                 toggled_cat = true;
                             }

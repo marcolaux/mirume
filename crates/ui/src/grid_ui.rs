@@ -305,36 +305,6 @@ pub fn show_grid_pane_with_insets(
         top = r.max.y;
     }
 
-    if st.confirm_empty_bin && (st.rendering_pane_focused || st.rendering_pane_id.is_none()) {
-        let bin_count = f.sidebar_data.binned_count;
-        let body = if bin_count > 0 {
-            format!(
-                "This will permanently delete {bin_count} item{} in the Bin and cannot be undone.",
-                if bin_count == 1 { "" } else { "s" }
-            )
-        } else {
-            "This will permanently delete all items in the Bin and cannot be undone.".to_owned()
-        };
-        match crate::design::confirm_destructive_sheet(
-            ui.ctx(),
-            p,
-            "confirm-empty-bin",
-            "Empty Bin?",
-            &body,
-            "Empty Bin",
-            &f.tr.t("export-cancel"),
-        ) {
-            crate::design::ConfirmOutcome::Confirmed => {
-                st.confirm_empty_bin = false;
-                out.actions.push(Action::EmptyBin);
-            }
-            crate::design::ConfirmOutcome::Cancelled => {
-                st.confirm_empty_bin = false;
-            }
-            crate::design::ConfirmOutcome::Pending => {}
-        }
-    }
-
     if ui.is_rect_visible(area) {
         ui.painter().hline(area.x_range(), top - 0.5, Stroke::new(1.0, p.hairline));
     }
@@ -1281,7 +1251,11 @@ pub fn paint_date_timeline_with_spans(
 
     let mut frac = f.grid_scroll_fraction.clamp(0.0, 1.0);
     // Scrub from the moment the button goes down (Swift `DragGesture(minimumDistance: 0)`),
-    // not after egui's 6 pt drag threshold or on release.
+    // not after egui's 6 pt drag threshold or on release:
+    // - Initial press-to-jump emits `GridScrollFractionEased` (~140 ms cubic ease-out).
+    // - Once the pointer drags (> 1 pt), continuous scrubbing emits 1:1 `GridScrollFraction`
+    //   with zero rubber-band lag.
+    let scrub_state_key = ui.make_persistent_id("date-timeline-scrubber-drag-state");
     if resp.is_pointer_button_down_on()
         && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().input(|i| i.pointer.latest_pos()))
     {
@@ -1291,8 +1265,26 @@ pub fn paint_date_timeline_with_spans(
         } else {
             0.0
         };
-        frac = next;
-        out.actions.push(Action::GridScrollFraction(next));
+        let just_pressed = ui.ctx().input(|i| i.pointer.primary_pressed());
+        if just_pressed {
+            ui.ctx().data_mut(|d| d.insert_temp(scrub_state_key, (pos.y, false)));
+            frac = next;
+            out.actions.push(Action::GridScrollFractionEased(next));
+        } else if let Some((start_y, mut dragging)) = ui.ctx().data(|d| d.get_temp::<(f32, bool)>(scrub_state_key)) {
+            if !dragging && (pos.y - start_y).abs() > 1.0 {
+                dragging = true;
+                ui.ctx().data_mut(|d| d.insert_temp(scrub_state_key, (start_y, true)));
+            }
+            if dragging {
+                frac = next;
+                out.actions.push(Action::GridScrollFraction(next));
+            }
+        } else {
+            frac = next;
+            out.actions.push(Action::GridScrollFraction(next));
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove_temp::<(f32, bool)>(scrub_state_key));
     }
 
     let painter = ui.painter().with_clip_rect(scrubber_rect);

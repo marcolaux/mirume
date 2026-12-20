@@ -164,13 +164,32 @@ fn confirm_destructive_sheet_enforces_hig_button_layout_and_escape_return_cancel
         "HIG violation: Destructive button ({del_pos:?}) must sit to the LEFT of safe Cancel button ({cancel_pos:?})"
     );
 
-    // 2. Escape cancels, Return cancels (never confirms destruction!), ⌘⌫ confirms, plain Backspace stays pending.
+    // 2. Escape cancels, Return cancels (never confirms destruction!), armed ⌘⌫ confirms, plain Backspace stays pending.
     let run_key = |key: Key, modifiers: Modifiers| -> ConfirmOutcome {
         let ctx = egui::Context::default();
         theme::apply(&ctx, &p);
         theme::set_reduce_motion(&ctx, true);
         let mut out = ConfirmOutcome::Pending;
-        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        // Frame 0 (t=0.0): open sheet to start ⌘⌫ arming window.
+        let mut full0 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.0), ..Default::default() },
+            |ui| {
+                out = design::confirm_destructive_sheet(
+                    ui.ctx(),
+                    &p,
+                    "test-hig-keys",
+                    "Delete Item?",
+                    "Body",
+                    "Delete",
+                    "Cancel",
+                );
+            },
+        );
+        full0.textures_delta.clear();
+        assert_eq!(out, ConfirmOutcome::Pending);
+
+        // Frame 1 (t=0.35 >= 250 ms): send key event.
+        let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(0.35), ..Default::default() };
         raw.events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
         let mut full = ctx.run_ui(raw, |ui| {
             out = design::confirm_destructive_sheet(
@@ -240,7 +259,7 @@ fn confirm_leave_team_and_sidebar_destructive_modals_cancel_on_escape_and_confir
         assert!(!out.actions.contains(&Action::TeamLeave));
     }
 
-    // Sidebar Delete Album modal: Return cancels, ⌘⌫ confirms DeleteAlbum.
+    // Sidebar Delete Album modal: Return cancels, armed ⌘⌫ confirms DeleteAlbum.
     for (key, mods, expect_delete) in [
         (Key::Enter, Modifiers::NONE, false),
         (Key::Escape, Modifiers::NONE, false),
@@ -251,7 +270,17 @@ fn confirm_leave_team_and_sidebar_destructive_modals_cancel_on_escape_and_confir
             confirm_delete_album: Some((77, "Selects".into())),
             ..WindowUi::default()
         };
-        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out0 = Output::default();
+        let mut full0 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.0), ..Default::default() },
+            |ui| {
+                sidebar::show(ui, &mut st, &f, &mut out0);
+            },
+        );
+        full0.textures_delta.clear();
+        assert!(st.confirm_delete_album.is_some());
+
+        let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(0.35), ..Default::default() };
         raw.events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods });
         let mut out = Output::default();
         let mut full = ctx.run_ui(raw, |ui| {

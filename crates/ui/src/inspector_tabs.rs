@@ -2037,19 +2037,23 @@ pub(crate) fn show_5ch_curve_editor(
             ui.ctx().data_mut(|d| d.insert_temp(sel_key, i));
         } else if plot.expand(4.0).contains(pos) && pts.len() < 16 {
             let click_p = from_screen(pos);
-            if !pts.iter().any(|pt| (pt.x - click_p.x).abs() < 0.015) {
-                let existing_lut = bake_curve_lut(pts);
-                let lut_idx = ((click_p.x * 255.0).round() as usize).clamp(0, 255);
-                let spline_y = f64::from(existing_lut[lut_idx].clamp(0.0, 1.0));
-                let spline_screen_y = plot.bottom() - (spline_y as f32) * plot.height();
-                let y = if (pos.y - spline_screen_y).abs() <= 8.0 { spline_y } else { click_p.y };
-                let np = CurvePoint::new(click_p.x, y);
+            let existing_lut = bake_curve_lut(pts);
+            let lut_idx = ((click_p.x * 255.0).round() as usize).clamp(0, 255);
+            let spline_y = f64::from(existing_lut[lut_idx].clamp(0.0, 1.0));
+            let spline_screen_y = plot.bottom() - (spline_y as f32) * plot.height();
+            if (pos.y - spline_screen_y).abs() <= 8.0
+                && !pts.iter().any(|pt| (pt.x - click_p.x).abs() < 0.015)
+            {
+                let np = CurvePoint::new(click_p.x, spline_y);
                 let insert_at = pts.partition_point(|pt| pt.x < np.x).clamp(1, pts.len() - 1);
                 pts.insert(insert_at, np);
                 selected_pt = Some(insert_at);
                 ui.ctx().data_mut(|d| d.insert_temp(sel_key, insert_at));
                 curve_modified = true;
                 curve_committed = true;
+            } else {
+                selected_pt = None;
+                ui.ctx().data_mut(|d| d.remove_temp::<usize>(sel_key));
             }
         }
     }

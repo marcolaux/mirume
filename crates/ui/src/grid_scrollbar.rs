@@ -75,6 +75,17 @@ pub fn drag_fraction(g: &Geometry, y: f32, grab: f32) -> f32 {
     ((y - grab - g.track.top()) / travel).clamp(0.0, 1.0)
 }
 
+/// Target scroll fraction for a single track-click page jump (`dir = -1.0` for
+/// PageUp, `+1.0` for PageDown).
+pub fn page_fraction(scroll: f32, visible: f32, dir: f32) -> f32 {
+    if !(scroll.is_finite() && visible.is_finite()) || visible >= 0.999 {
+        return scroll.clamp(0.0, 1.0);
+    }
+    let vis = visible.clamp(0.0, 0.999);
+    let page = 0.9 * vis / (1.0 - vis);
+    (scroll + dir * page).clamp(0.0, 1.0)
+}
+
 /// Draws and drives the scrollbar over `area` (the tile viewport).
 pub fn show(ui: &mut Ui, area: Rect, p: &Palette, scroll: f32, visible: f32, reduce_motion: bool, out: &mut Output) {
     let id = ui.make_persistent_id("grid-overlay-scrollbar");
@@ -105,8 +116,8 @@ pub fn show(ui: &mut Ui, area: Rect, p: &Palette, scroll: f32, visible: f32, red
             Press::Thumb { grab } => {
                 ctx.data_mut(|d| d.insert_temp(drag_key, grab));
             }
-            Press::PageUp => out.actions.push(Action::GridScroll { delta_y: area.height() * 0.9, zoom: false }),
-            Press::PageDown => out.actions.push(Action::GridScroll { delta_y: -area.height() * 0.9, zoom: false }),
+            Press::PageUp => out.actions.push(Action::GridScrollFractionEased(page_fraction(scroll, visible, -1.0))),
+            Press::PageDown => out.actions.push(Action::GridScrollFractionEased(page_fraction(scroll, visible, 1.0))),
         }
     }
     if resp.dragged_by(egui::PointerButton::Primary)
@@ -195,5 +206,14 @@ mod tests {
         // Half the travel is half the fraction.
         let mid = g.track.top() + (g.track.height() - g.thumb.height()) * 0.5 + 40.0;
         assert!((drag_fraction(&g, mid, 40.0) - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn page_fraction_steps_by_ninety_percent_viewport_and_clamps() {
+        // When visible = 0.25, max_scroll = 3 * viewport, so 0.9 * viewport = 0.3 of max_scroll.
+        assert!((page_fraction(0.5, 0.25, 1.0) - 0.8).abs() < 1e-4);
+        assert!((page_fraction(0.5, 0.25, -1.0) - 0.2).abs() < 1e-4);
+        assert_eq!(page_fraction(0.1, 0.25, -1.0), 0.0);
+        assert_eq!(page_fraction(0.9, 0.25, 1.0), 1.0);
     }
 }

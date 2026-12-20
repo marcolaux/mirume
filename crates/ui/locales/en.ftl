@@ -679,3 +679,69 @@ confirm-remove-root-title = Remove “{ $name }” from Library?
 confirm-remove-root-body = No files on disk are modified or deleted. You can add the folder back at any time.
 confirm-remove-root-action = Remove Folder
 confirm-leave-team-body = You will disconnect from this shared team folder. Your local library and photos remain untouched.
+
+## Active Tool HUD, Empty Bin, Viewer Overflow & Toasts
+hud-done = Done
+hud-tool-brush = Brush
+hud-hint-brush = E / ⌥ Erase · [ ] Size · M Mask · Esc
+hud-tool-eraser = Eraser
+hud-hint-eraser = E Brush · ⌥ Paint · [ ] Size · M Mask · Esc
+hud-tool-heal = Heal
+hud-tool-clone = Clone
+hud-hint-retouch = ⌥ Source · [ ] Size · Esc
+hud-tool-linear = Linear Gradient
+hud-tool-radial = Radial Gradient
+hud-tool-control-point = Control Point
+hud-hint-mask-drag = Drag to place · M Mask · Esc
+hud-tool-ai-select = AI Select
+hud-hint-ai-select = Click subject · ⌥ Exclude · Esc
+hud-tool-ai-select-exclude = AI Select (−)
+hud-hint-ai-select-exclude = Click to exclude · Esc
+hud-tool-wb-eyedropper = WB Eyedropper
+hud-hint-wb-eyedropper = Click neutral area · Esc
+hud-tool-color-range = Color Range
+hud-hint-color-range = Click color to sample · Esc
+hud-tool-luma-range = Luma Range
+hud-hint-luma-range = Click tone to sample · Esc
+hud-tool-skin-tone = Skin Tone
+hud-hint-skin-tone = Click skin tone · Esc
+confirm-empty-bin-title = Empty Bin?
+confirm-empty-bin-body = This will permanently delete all items in the Bin and cannot be undone.
+confirm-empty-bin-body-count = { $count ->
+    [one] This will permanently delete 1 item in the Bin and cannot be undone.
+   *[other] This will permanently delete { $count } items in the Bin and cannot be undone.
+}
+confirm-empty-bin-action = Empty Bin
+viewer-survey-remove = Remove from selection
+viewer-more-controls = More viewer controls
+viewer-compare-side-by-side = Side-by-Side
+viewer-compare-split-wipe = Split Wipe
+viewer-focus-peaking-shortcut = Focus Peaking (P)
+viewer-clipping-warnings-shortcut = Clipping Warnings (W)
+viewer-inspection-loupe = 100% Inspection Loupe
+viewer-prev-frame-shortcut = Previous Frame (<)
+viewer-next-frame-shortcut = Next Frame (>)
+paste-toggle-category = Toggle all tools in this category
+toast-copied-path = Copied path
+toast-copied-filename = Copied filename
+toast-copied-paths = { $count ->
+    [one] Copied 1 path
+   *[other] Copied { $count } paths
+}
+toast-added-to-album = Added to album
+toast-added-to-album-named = Added to { $name }
+toast-deleted-layer = Deleted layer
+toast-removed-mask = Removed mask
+toast-reset-edits = Reset edits
+toast-synced-edits = Synced edits
+toast-synced-edits-many = { $count ->
+    [one] Synced edits to 1 photo
+   *[other] Synced edits to { $count } photos
+}
+toast-pasted-edits = Pasted edits
+toast-pasted-edits-many = { $count ->
+    [one] Pasted edits to 1 photo
+   *[other] Pasted edits to { $count } photos
+}
+toast-copied-edits = Copied edits
+toast-created-virtual-copy = Created virtual copy

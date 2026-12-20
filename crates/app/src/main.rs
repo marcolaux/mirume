@@ -862,6 +862,16 @@ const OWN_WRITE_RELOAD_DELAY: Duration = Duration::from_millis(1_200);
 
 type DbJob = Box<dyn FnOnce(&Library) + Send>;
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "unknown panic payload"
+    }
+}
+
 /// One background thread that runs library writes in submission order, so the UI thread never
 /// waits on SQLite and later writes (and reload barriers) never overtake earlier ones.
 #[derive(Clone)]
@@ -874,7 +884,14 @@ impl DbWriter {
         let (tx, rx) = std::sync::mpsc::channel::<DbJob>();
         let _ = std::thread::Builder::new().name("mirume-db-writer".into()).spawn(move || {
             while let Ok(job) = rx.recv() {
-                job(&library);
+                let lib_ref = &*library;
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    job(lib_ref);
+                })) {
+                    let msg = panic_payload_message(&payload);
+                    eprintln!("mirume: db writer job panicked: {msg}");
+                    logging::error("db-writer", format!("job panicked: {msg}"));
+                }
             }
         });
         Self { tx }
@@ -895,7 +912,15 @@ impl DbWriter {
     /// Queues `job`; if the writer thread is gone, runs it here so no write is lost.
     fn submit(&self, library: &Library, job: impl FnOnce(&Library) + Send + 'static) {
         if let Err(std::sync::mpsc::SendError(job)) = self.tx.send(Box::new(job)) {
-            job(library);
+            eprintln!("mirume: db writer channel closed; running write synchronously");
+            logging::error("db-writer", "writer channel closed; running write synchronously");
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                job(library);
+            })) {
+                let msg = panic_payload_message(&payload);
+                eprintln!("mirume: synchronous db write panicked: {msg}");
+                logging::error("db-writer", format!("synchronous write panicked: {msg}"));
+            }
         }
     }
 }
@@ -954,14 +979,38 @@ impl XmpWriterWorker {
                 }
 
                 for path in develop_order {
-                    if let Some(recipe) = develop_latest.remove(&path)
-                        && let Err(e) = handles.write_develop_xmp_sidecar(&path, &recipe)
-                    {
-                        eprintln!("mirume: develop xmp sidecar: {e}");
+                    if let Some(recipe) = develop_latest.remove(&path) {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handles.write_develop_xmp_sidecar(&path, &recipe)
+                        })) {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => eprintln!("mirume: develop xmp sidecar: {e}"),
+                            Err(payload) => {
+                                let msg = panic_payload_message(&payload);
+                                eprintln!("mirume: develop xmp writer panicked for {}: {msg}", path.display());
+                                logging::error(
+                                    "xmp-writer",
+                                    format!("develop xmp write panicked for {}: {msg}", path.display()),
+                                );
+                            }
+                        }
                     }
                 }
                 for (file_key, path) in triage_order {
-                    let _ = handles.sync_item_xmp(file_key, &path, true);
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handles.sync_item_xmp(file_key, &path, true)
+                    })) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => eprintln!("mirume: triage xmp sidecar {}: {e}", path.display()),
+                        Err(payload) => {
+                            let msg = panic_payload_message(&payload);
+                            eprintln!("mirume: triage xmp writer panicked for {}: {msg}", path.display());
+                            logging::error(
+                                "xmp-writer",
+                                format!("triage xmp write panicked for {}: {msg}", path.display()),
+                            );
+                        }
+                    }
                 }
                 for done in flushes {
                     let _ = done.send(());
@@ -972,11 +1021,17 @@ impl XmpWriterWorker {
     }
 
     fn write_develop(&self, path: PathBuf, recipe: EditRecipe) {
-        let _ = self.tx.send(XmpJob::WriteDevelop { path, recipe: Box::new(recipe) });
+        if let Err(e) = self.tx.send(XmpJob::WriteDevelop { path: path.clone(), recipe: Box::new(recipe) }) {
+            eprintln!("mirume: xmp writer channel closed for {}: {e}", path.display());
+            logging::error("xmp-writer", format!("failed to queue develop xmp for {}: {e}", path.display()));
+        }
     }
 
     fn sync_triage(&self, file_key: i64, path: PathBuf) {
-        let _ = self.tx.send(XmpJob::SyncTriage { file_key, path });
+        if let Err(e) = self.tx.send(XmpJob::SyncTriage { file_key, path: path.clone() }) {
+            eprintln!("mirume: xmp writer channel closed for {}: {e}", path.display());
+            logging::error("xmp-writer", format!("failed to queue triage xmp for {}: {e}", path.display()));
+        }
     }
 
     fn flush(&self, timeout: Duration) -> bool {
@@ -1002,6 +1057,16 @@ struct PrefsWriter {
 impl PrefsWriter {
     const DEBOUNCE: Duration = Duration::from_millis(250);
 
+    fn save_catching(prefs: UiPrefs, path: Option<&Path>, gate: &WriteGate) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prefs.save(path, gate);
+        })) {
+            let msg = panic_payload_message(&payload);
+            eprintln!("mirume: prefs writer panicked: {msg}");
+            logging::error("prefs-writer", format!("save panicked: {msg}"));
+        }
+    }
+
     fn spawn(path: Option<PathBuf>, gate: Arc<WriteGate>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<PrefsJob>();
         let _ = std::thread::Builder::new().name("mirume-prefs-writer".into()).spawn(move || {
@@ -1017,7 +1082,7 @@ impl PrefsWriter {
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                             if let Some(p) = pending.take() {
-                                p.save(path.as_deref(), &gate);
+                                Self::save_catching(p, path.as_deref(), &gate);
                             }
                             break;
                         }
@@ -1029,13 +1094,13 @@ impl PrefsWriter {
                     }
                     Some(PrefsJob::Flush(done)) => {
                         if let Some(p) = pending.take() {
-                            p.save(path.as_deref(), &gate);
+                            Self::save_catching(p, path.as_deref(), &gate);
                         }
                         let _ = done.send(());
                     }
                     None => {
                         if let Some(p) = pending.take() {
-                            p.save(path.as_deref(), &gate);
+                            Self::save_catching(p, path.as_deref(), &gate);
                         }
                     }
                 }
@@ -1045,7 +1110,10 @@ impl PrefsWriter {
     }
 
     fn submit(&self, prefs: UiPrefs) {
-        let _ = self.tx.send(PrefsJob::Save(Box::new(prefs)));
+        if let Err(e) = self.tx.send(PrefsJob::Save(Box::new(prefs))) {
+            eprintln!("mirume: prefs writer channel closed: {e}");
+            logging::error("prefs-writer", format!("failed to queue prefs save: {e}"));
+        }
     }
 
     fn flush(&self, timeout: Duration) -> bool {
@@ -1138,37 +1206,48 @@ struct VideoOpenRequest {
     path: PathBuf,
 }
 
-/// Coalescing 1-slot background worker with generation cancellation that probes
-/// reachability and pre-warms MP4/MOV container headers (`ftyp`/`moov` at head
-/// and tail) via `Scheduler` (`priority::VIEWER`) off the main UI thread so
-/// clicking a sleeping NAS video or scrubbing across clips never freezes UI frames.
+#[derive(Default)]
+struct VideoOpenState {
+    pending: HashMap<WindowId, VideoOpenRequest>,
+    order: VecDeque<WindowId>,
+    latest_gen: HashMap<WindowId, u64>,
+}
+
+/// Coalescing per-window background worker with per-window generation cancellation
+/// that probes reachability and pre-warms MP4/MOV container headers (`ftyp`/`moov`
+/// at head and tail) via `Scheduler` (`priority::VIEWER`) off the main UI thread so
+/// clicking a sleeping NAS video or scrubbing across clips never freezes UI frames,
+/// and multiple windows never cancel each other's pending video opens.
 #[derive(Clone)]
 struct VideoOpenWorker {
-    slot: Arc<(Mutex<Option<VideoOpenRequest>>, Condvar)>,
-    latest_gen: Arc<AtomicU64>,
+    state: Arc<(Mutex<VideoOpenState>, Condvar)>,
 }
 
 impl VideoOpenWorker {
     fn spawn(fs: Arc<dyn SourceFs>, scheduler: Arc<Scheduler>, proxy: EventLoopProxy<UserEvent>) -> Self {
-        let slot: Arc<(Mutex<Option<VideoOpenRequest>>, Condvar)> =
-            Arc::new((Mutex::new(None), Condvar::new()));
-        let latest_gen = Arc::new(AtomicU64::new(0));
-        let slot_bg = Arc::clone(&slot);
-        let gen_bg = Arc::clone(&latest_gen);
+        let state: Arc<(Mutex<VideoOpenState>, Condvar)> =
+            Arc::new((Mutex::new(VideoOpenState::default()), Condvar::new()));
+        let state_bg = Arc::clone(&state);
         let _ = std::thread::Builder::new().name("mirume-video-open".into()).spawn(move || {
-            let (lock, cvar) = &*slot_bg;
+            let (lock, cvar) = &*state_bg;
             loop {
                 let req = {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while guard.is_none() {
-                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        while guard.pending.is_empty() {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let next_win = guard
+                            .order
+                            .pop_front()
+                            .or_else(|| guard.pending.keys().next().copied());
+                        let Some(win_id) = next_win else { continue };
+                        let Some(req) = guard.pending.remove(&win_id) else { continue };
+                        if guard.latest_gen.get(&req.window).copied() == Some(req.generation) {
+                            break req;
+                        }
                     }
-                    guard.take()
                 };
-                let Some(req) = req else { continue };
-                if req.generation != gen_bg.load(Ordering::Acquire) {
-                    continue;
-                }
                 let fs_io = Arc::clone(&fs);
                 let path_io = req.path.clone();
                 let prewarm = move || -> bool {
@@ -1202,7 +1281,11 @@ impl VideoOpenWorker {
                 } else {
                     prewarm()
                 };
-                if req.generation != gen_bg.load(Ordering::Acquire) {
+                let still_current = {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.latest_gen.get(&req.window).copied() == Some(req.generation)
+                };
+                if !still_current {
                     continue;
                 }
                 let _ = proxy.send_event(UserEvent::VideoOpenReady {
@@ -1214,20 +1297,32 @@ impl VideoOpenWorker {
                 });
             }
         });
-        Self { slot, latest_gen }
+        Self { state }
     }
 
-    fn cancel_window(&self, next_gen: u64) {
-        self.latest_gen.store(next_gen, Ordering::Release);
+    fn cancel_window(&self, window: WindowId, next_gen: u64) {
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.latest_gen.insert(window, next_gen);
+        guard.pending.remove(&window);
+    }
+
+    fn remove_window(&self, window: WindowId) {
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.latest_gen.remove(&window);
+        guard.pending.remove(&window);
     }
 
     fn submit(&self, req: VideoOpenRequest) {
-        self.latest_gen.store(req.generation, Ordering::Release);
-        let (lock, cvar) = &*self.slot;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = Some(req);
-            cvar.notify_one();
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.latest_gen.insert(req.window, req.generation);
+        if !guard.pending.contains_key(&req.window) {
+            guard.order.push_back(req.window);
         }
+        guard.pending.insert(req.window, req);
+        cvar.notify_one();
     }
 }
 
@@ -1317,6 +1412,24 @@ fn linear_to_srgb_u8(v: f32) -> u8 {
     (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
+fn recipe_uses_external_masks(recipe: &EditRecipe) -> bool {
+    recipe.mask_layers.as_ref().is_some_and(|layers| {
+        layers.iter().any(|l| {
+            l.is_enabled
+                && l.opacity > 0.0
+                && l.mask.components.iter().any(|c| {
+                    matches!(
+                        c.shape,
+                        mirume_develop::MaskShape::Subject
+                            | mirume_develop::MaskShape::People
+                            | mirume_develop::MaskShape::Select(_)
+                            | mirume_develop::MaskShape::Face(_)
+                    )
+                })
+        })
+    })
+}
+
 fn render_and_send_edited_thumb(
     thumbs: &ThumbnailStore,
     proxy: &EventLoopProxy<UserEvent>,
@@ -1324,7 +1437,15 @@ fn render_and_send_edited_thumb(
 ) {
     let recipe_hash = job.recipe.content_hash();
     let file_key_str = job.item_key.to_string();
-    let engine_version = job.recipe.process_version as u32;
+    let cache_recipe_key = match job.as_shot_wb {
+        Some((temp, tint)) if temp.is_finite() && tint.is_finite() => {
+            format!("{recipe_hash}|wb:{}:{}", temp.round() as i64, (tint * 10.0).round() as i64)
+        }
+        _ => recipe_hash.clone(),
+    };
+    let engine_version = (mirume_media::store::EDITED_THUMB_RENDERER_VERSION << 8)
+        | ((job.recipe.process_version as u32) & 0xFF);
+    let bypass_disk_cache = job.external_masks.is_some() || recipe_uses_external_masks(&job.recipe);
     let neutral = job.recipe.is_visually_neutral();
     if neutral && !job.compute_histogram {
         let _ = thumbs.delete_edited_thumbs_for_file(&file_key_str);
@@ -1339,12 +1460,14 @@ fn render_and_send_edited_thumb(
     }
 
     // Fast path: reuse persisted edited thumbnail from `thumbs.sqlite` when
-    // no live scene-linear histogram computation is required.
+    // no live scene-linear histogram computation is required and no external/AI
+    // masks are involved (so maskless background grid renders never poison the cache).
     let mut scratch = DecoderScratch::new();
     if !neutral
         && !job.compute_histogram
+        && !bypass_disk_cache
         && let Ok(Some((_w, _h, cached_jpeg))) =
-            thumbs.get_edited_thumb(&file_key_str, &recipe_hash, engine_version)
+            thumbs.get_edited_thumb(&file_key_str, &cache_recipe_key, engine_version)
         && let Ok(decoded_cached) = scratch.decode_jpeg_bytes(&cached_jpeg, EDITED_THUMB_MAX_EDGE)
     {
         let rgba = Some((
@@ -1425,14 +1548,17 @@ fn render_and_send_edited_thumb(
             let out_img = DecodedImage { width: out_w, height: out_h, rgba: rgba_out };
             jpeg = scratch.encode_jpeg(&out_img, EDITED_THUMB_JPEG_QUALITY).ok();
             if let Some(ref jpeg_bytes) = jpeg {
-                let _ = thumbs.put_edited_thumb(
-                    &file_key_str,
-                    &recipe_hash,
-                    engine_version,
-                    out_img.width,
-                    out_img.height,
-                    jpeg_bytes,
-                );
+                if !bypass_disk_cache {
+                    let _ = thumbs.put_edited_thumb(
+                        &file_key_str,
+                        job.master_key,
+                        &cache_recipe_key,
+                        engine_version,
+                        out_img.width,
+                        out_img.height,
+                        jpeg_bytes,
+                    );
+                }
                 rgba = Some((out_img.width, out_img.height, Arc::from(out_img.rgba)));
             }
         }
@@ -2578,7 +2704,7 @@ impl Win {
             }
             None => {
                 self.video_open_gen = self.video_open_gen.wrapping_add(1);
-                self.video_open_worker.cancel_window(self.video_open_gen);
+                self.video_open_worker.cancel_window(self.window.id(), self.video_open_gen);
                 self.video_pending_key = None;
                 if self.video_player.take().is_some() {
                     self.viewer.set_video_source(None);
@@ -3902,6 +4028,9 @@ struct App {
     /// `item_key -> seeded recipe_hash`; invalidated whenever a photo's recipe hash changes
     /// (e.g. via Team Sync or DB refresh) so edited grid thumbnails stay fresh.
     seeded_edited_thumbs: HashMap<i64, String>,
+    /// `item_key -> latest requested recipe_hash` across both `LiveThumbPreviewWorker` and
+    /// `EditedThumbPool`, so a late stale `EditedThumbReady` never overwrites a newer render.
+    latest_requested_edited_hash: HashMap<i64, String>,
     triage_undo: VecDeque<TriageBatchOp>,
     triage_redo: VecDeque<TriageBatchOp>,
 }
@@ -4330,8 +4459,13 @@ impl App {
         }
         for k in stale_seeded {
             self.seeded_edited_thumbs.remove(&k);
+            self.latest_requested_edited_hash.remove(&k);
         }
         if !cleared_edits.is_empty() {
+            let neutral_hash = EditRecipe::default().content_hash();
+            for &k in &cleared_edits {
+                self.latest_requested_edited_hash.insert(k, neutral_hash.clone());
+            }
             for win in self.windows.values_mut() {
                 let store = win.layer.edited_thumbs();
                 for &k in &cleared_edits {
@@ -5084,6 +5218,8 @@ impl App {
 
     fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         self.save_prefs_from_focused(true);
+        self.flush_pending_xmp_edits();
+        self.video_open_worker.remove_window(id);
         if let Some(mut win) = self.windows.remove(&id) {
             #[cfg(target_os = "macos")]
             mac::remove_window_vibrancy(&win.window);
@@ -5742,6 +5878,7 @@ impl App {
                 let item_key = edit.item_key;
                 let master_key = edit.file_key;
                 let recipe = edit.recipe.clone();
+                let recipe_hash = sig.1.clone();
                 win.pending_grid_hist_sig = Some(sig);
                 let is_raw = win
                     .selected
@@ -5753,6 +5890,7 @@ impl App {
                     || win.external_masks.people.is_some()
                     || !win.external_masks.selections.is_empty())
                 .then(|| Arc::new(win.external_masks.clone()));
+                self.latest_requested_edited_hash.insert(item_key, recipe_hash);
                 self.live_thumb_worker.submit(LiveThumbJob {
                     item_key,
                     master_key,
@@ -6763,9 +6901,11 @@ impl App {
         let item_key = edit.item_key;
         let master_key = edit.file_key;
         let recipe = edit.recipe.clone();
+        let recipe_hash = recipe.content_hash();
         if compute_histogram {
-            win.pending_grid_hist_sig = Some((item_key, recipe.content_hash()));
+            win.pending_grid_hist_sig = Some((item_key, recipe_hash.clone()));
         }
+        self.latest_requested_edited_hash.insert(item_key, recipe_hash);
         self.live_thumb_worker.submit(LiveThumbJob {
             item_key,
             master_key,
@@ -6845,12 +6985,12 @@ impl App {
                 }
                 Action::CopyText(text) => {
                     self.copy_text_for_window(id, &text);
+                    let msg = if text.contains('/') || text.contains('\\') {
+                        self.tr.t("toast-copied-path")
+                    } else {
+                        self.tr.t("toast-copied-filename")
+                    };
                     if let Some(win) = self.windows.get_mut(&id) {
-                        let msg = if text.contains('/') || text.contains('\\') {
-                            "Copied path"
-                        } else {
-                            "Copied filename"
-                        };
                         win.ui.push_toast(msg);
                         win.dirty = true;
                     }
@@ -7170,15 +7310,15 @@ impl App {
                     self.db_writer.submit(&self.library, move |lib| {
                         let _ = lib.add_to_album_batch(album_key, &masters);
                     });
-                    if added_count > 0
-                        && let Some(win) = self.windows.get_mut(&id)
-                    {
+                    if added_count > 0 {
                         let msg = match album_name {
-                            Some(name) => format!("Added to {name}"),
-                            None => "Added to album".to_owned(),
+                            Some(name) => self.tr.t_args("toast-added-to-album-named", &[("name", name.into())]),
+                            None => self.tr.t("toast-added-to-album"),
                         };
-                        win.ui.push_toast(msg);
-                        win.dirty = true;
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.ui.push_toast(msg);
+                            win.dirty = true;
+                        }
                     }
                     self.sync_windows_from_current_snapshot();
                     self.refresh_snapshot(None);
@@ -7348,6 +7488,7 @@ impl App {
                         });
                         if res.as_ref().is_ok_and(|rep| req.auto_add_and_scan && rep.files_copied > 0) {
                             let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                            s.record_roots_in_project(std::slice::from_ref(&req.destination));
                             s.sync_roots_and_reload();
                         }
                         let (msg, eject_error) = match res {
@@ -7771,6 +7912,22 @@ impl App {
                 }
                 Action::GridScrollFraction(frac) => {
                     if let Some(win) = self.windows.get_mut(&id) {
+                        let unfocused_grid_pid = win
+                            .pane_at_pointer(Some(PaneContentKind::Grid))
+                            .filter(|&pid| pid != win.workspace.focused_pane_id);
+                        if let Some(pid) = unfocused_grid_pid
+                            && let Some(sec) = win.extra_grids.get_mut(&pid)
+                        {
+                            sec.grid.set_scroll_fraction(f64::from(frac));
+                        } else {
+                            win.grid.set_scroll_fraction(f64::from(frac));
+                        }
+                        win.dirty = true;
+                    }
+                    self.sync_viewport_thumbnails(false);
+                }
+                Action::GridScrollFractionEased(frac) => {
+                    if let Some(win) = self.windows.get_mut(&id) {
                         let rm = win.ui.extra.reduce_motion;
                         let now = Instant::now();
                         let unfocused_grid_pid = win
@@ -8191,9 +8348,9 @@ impl App {
                         if win.commit_recipe(&lib, recipe).is_some() {
                             if let Some((prev_l, prev_c)) = prev_layer_counts {
                                 if prev_l > next_layer_count {
-                                    win.ui.push_toast("Deleted layer");
+                                    win.ui.push_toast(self.tr.t("toast-deleted-layer"));
                                 } else if prev_l == next_layer_count && prev_c > next_comp_count {
-                                    win.ui.push_toast("Removed mask");
+                                    win.ui.push_toast(self.tr.t("toast-removed-mask"));
                                 }
                             }
                             edited = win.active_edit.as_ref().map(|e| (e.item_key, !e.recipe.normalized().is_identity()));
@@ -8235,7 +8392,7 @@ impl App {
                     if let Some(win) = self.windows.get_mut(&id)
                         && win.commit_recipe(&lib, EditRecipe::default()).is_some()
                     {
-                        win.ui.push_toast("Reset edits");
+                        win.ui.push_toast(self.tr.t("toast-reset-edits"));
                     }
                 }
                 Action::DevelopSyncToSelected => {
@@ -8251,12 +8408,12 @@ impl App {
                         .unwrap_or((None, 0));
                     if let Some(src) = src_opt {
                         self.apply_recipe_to_window_selection(id, |_, _| src.clone());
+                        let msg = if sel_count > 1 {
+                            self.tr.count("toast-synced-edits-many", sel_count)
+                        } else {
+                            self.tr.t("toast-synced-edits")
+                        };
                         if let Some(win) = self.windows.get_mut(&id) {
-                            let msg = if sel_count > 1 {
-                                format!("Synced edits to {sel_count} photos")
-                            } else {
-                                "Synced edits".to_owned()
-                            };
                             win.ui.push_toast(msg);
                             win.dirty = true;
                         }
@@ -8522,8 +8679,9 @@ impl App {
                         .and_then(|w| w.active_edit.as_ref().map(|e| e.recipe.normalized()))
                     {
                         self.copied_recipe = Some(recipe);
+                        let msg = self.tr.t("toast-copied-edits");
                         if let Some(win) = self.windows.get_mut(&id) {
-                            win.ui.push_toast("Copied edits");
+                            win.ui.push_toast(msg);
                         }
                         self.mark_all_dirty();
                     }
@@ -8548,16 +8706,16 @@ impl App {
                         self.apply_recipe_to_window_selection(id, |_, current| {
                             apply_selective_paste(current, &src, &safe_opts)
                         });
-                        if sel_count > 0
-                            && let Some(win) = self.windows.get_mut(&id)
-                        {
+                        if sel_count > 0 {
                             let msg = if sel_count > 1 {
-                                format!("Pasted edits to {sel_count} photos")
+                                self.tr.count("toast-pasted-edits-many", sel_count)
                             } else {
-                                "Pasted edits".to_owned()
+                                self.tr.t("toast-pasted-edits")
                             };
-                            win.ui.push_toast(msg);
-                            win.dirty = true;
+                            if let Some(win) = self.windows.get_mut(&id) {
+                                win.ui.push_toast(msg);
+                                win.dirty = true;
+                            }
                         }
                     }
                 }
@@ -8570,16 +8728,16 @@ impl App {
                         self.apply_recipe_to_window_selection(id, |_, current| {
                             apply_selective_paste(current, &src, &opts)
                         });
-                        if sel_count > 0
-                            && let Some(win) = self.windows.get_mut(&id)
-                        {
+                        if sel_count > 0 {
                             let msg = if sel_count > 1 {
-                                format!("Pasted edits to {sel_count} photos")
+                                self.tr.count("toast-pasted-edits-many", sel_count)
                             } else {
-                                "Pasted edits".to_owned()
+                                self.tr.t("toast-pasted-edits")
                             };
-                            win.ui.push_toast(msg);
-                            win.dirty = true;
+                            if let Some(win) = self.windows.get_mut(&id) {
+                                win.ui.push_toast(msg);
+                                win.dirty = true;
+                            }
                         }
                     }
                 }
@@ -9660,15 +9818,15 @@ impl App {
                     self.db_writer.submit(&self.library, move |lib| {
                         let _ = lib.add_to_album_batch(album_key, &masters);
                     });
-                    if added_count > 0
-                        && let Some(win) = self.windows.get_mut(&id)
-                    {
+                    if added_count > 0 {
                         let msg = match album_name {
-                            Some(name) => format!("Added to {name}"),
-                            None => "Added to album".to_owned(),
+                            Some(name) => self.tr.t_args("toast-added-to-album-named", &[("name", name.into())]),
+                            None => self.tr.t("toast-added-to-album"),
                         };
-                        win.ui.push_toast(msg);
-                        win.dirty = true;
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.ui.push_toast(msg);
+                            win.dirty = true;
+                        }
                     }
                     self.sync_windows_from_current_snapshot();
                     self.refresh_snapshot(None);
@@ -10906,12 +11064,12 @@ impl App {
         if !paths.is_empty() {
             let count = paths.len();
             self.copy_text_for_window(id, &paths.join("\n"));
+            let msg = if count > 1 {
+                self.tr.count("toast-copied-paths", count)
+            } else {
+                self.tr.t("toast-copied-path")
+            };
             if let Some(win) = self.windows.get_mut(&id) {
-                let msg = if count > 1 {
-                    format!("Copied {count} paths")
-                } else {
-                    "Copied path".to_owned()
-                };
                 win.ui.push_toast(msg);
                 win.dirty = true;
             }
@@ -11369,7 +11527,7 @@ impl App {
         }
     }
 
-    fn schedule_edited_thumb_for_window(&self, id: WindowId) {
+    fn schedule_edited_thumb_for_window(&mut self, id: WindowId) {
         let Some(job) = self.windows.get(&id).and_then(|w| {
             let e = w.active_edit.as_ref()?;
             let is_raw = w.selected.and_then(|i| w.items.get(i)).is_some_and(|it| it.kind == MediaKind::Raw);
@@ -11398,7 +11556,7 @@ impl App {
         self.schedule_edited_thumb_with_context(item_key, master_key, recipe, ext, is_raw, as_shot_wb, compute_hist);
     }
 
-    fn schedule_edited_thumb_for_item(&self, item_key: i64, recipe: EditRecipe) {
+    fn schedule_edited_thumb_for_item(&mut self, item_key: i64, recipe: EditRecipe) {
         let master_key = self.snapshot.master_file_key(item_key);
         let is_raw = self
             .snapshot
@@ -11629,7 +11787,7 @@ impl App {
     /// interactive slider worker.
     #[allow(clippy::too_many_arguments)]
     fn schedule_edited_thumb_with_context(
-        &self,
+        &mut self,
         item_key: i64,
         master_key: i64,
         recipe: EditRecipe,
@@ -11638,6 +11796,7 @@ impl App {
         as_shot_wb: Option<(f64, f64)>,
         compute_histogram: bool,
     ) {
+        self.latest_requested_edited_hash.insert(item_key, recipe.content_hash());
         let job = LiveThumbJob {
             item_key,
             master_key,
@@ -13656,6 +13815,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let w = f64::from(win.window.inner_size().width.max(1));
                 win.last_cursor_x_frac = (position.x / w).clamp(0.0, 1.0) as f32;
             }
+            WindowEvent::CursorLeft { .. } => {
+                win.viewer_pointer_down = false;
+            }
             WindowEvent::RedrawRequested => {
                 if let Some((_, actions, keys)) = self.render_chrome(id) {
                     if !self.first_present {
@@ -13999,6 +14161,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.viewport_thumbs.clear_cache();
                     self.last_viewport_demand_sig.clear();
                     self.seeded_edited_thumbs.clear();
+                    self.latest_requested_edited_hash.clear();
                     for win in self.windows.values_mut() {
                         win.filmstrip_thumbs.clear();
                         win.layer.refresh_thumbnails();
@@ -14350,6 +14513,13 @@ impl ApplicationHandler<UserEvent> for App {
                 self.mark_all_dirty();
             }
             UserEvent::EditedThumbReady { file_key, recipe_hash, jpeg, rgba, histogram } => {
+                if self
+                    .latest_requested_edited_hash
+                    .get(&file_key)
+                    .is_some_and(|latest| latest != &recipe_hash)
+                {
+                    return;
+                }
                 if jpeg.is_some() {
                     self.seeded_edited_thumbs.insert(file_key, recipe_hash.clone());
                 } else {
@@ -14459,7 +14629,7 @@ impl ApplicationHandler<UserEvent> for App {
                     win.tab_mut().selected_key = Some(vc_key);
                     win.active_copy_id = Some(copy_id);
                     win.selected_meta = None;
-                    win.ui.push_toast("Created virtual copy");
+                    win.ui.push_toast(self.tr.t("toast-created-virtual-copy"));
                     win.dirty = true;
                 }
                 self.refresh_snapshot(None);
@@ -14525,6 +14695,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Enqueue any last committed XMP develop edit before draining the workers.
+        self.flush_pending_xmp_edits();
         // Queued SQLite, XMP, and prefs writes must land before exit.
         if !self.db_writer.flush(Duration::from_secs(5)) {
             logging::info("app", "db writer did not drain within 5 s at exit");
@@ -15204,6 +15376,7 @@ fn main() {
         live_thumb_worker,
         edited_thumb_pool,
         seeded_edited_thumbs: HashMap::new(),
+        latest_requested_edited_hash: HashMap::new(),
         triage_undo: VecDeque::new(),
         triage_redo: VecDeque::new(),
         args,
