@@ -98,12 +98,11 @@ struct Shared {
     ready: Condvar,
     stop: AtomicBool,
     settled: AtomicU64,
-    generation: AtomicU64,
     debounce: Duration,
 }
 
 /// Background single-thread RAW unpacker with a 2-frame RAM cache, settle
-/// debounce for rapid scrubbing, stale-generation skipping, and background
+/// debounce for rapid scrubbing, stale-request skipping, and background
 /// [`HighlightGuide::analyse`] computation.
 pub struct RawLoader {
     shared: Arc<Shared>,
@@ -129,7 +128,6 @@ impl RawLoader {
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
             settled: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
             debounce,
         });
         let s = Arc::clone(&shared);
@@ -161,7 +159,6 @@ impl RawLoader {
                         .is_some_and(|t| now.saturating_duration_since(t) < self.shared.debounce);
                 st.last_requested_key = Some(rkey);
                 st.last_change_at = Some(now);
-                self.shared.generation.fetch_add(1, Ordering::AcqRel);
 
                 if st.cache.contains_key(&rkey)
                     || st.in_flight == Some(rkey)
@@ -182,7 +179,6 @@ impl RawLoader {
                     st.last_change_at = Some(Instant::now());
                     st.wanted = None;
                     st.debounce_until = None;
-                    self.shared.generation.fetch_add(1, Ordering::AcqRel);
                     drop(st);
                     self.shared.ready.notify_one();
                 }
@@ -237,10 +233,11 @@ impl Drop for RawLoader {
 
 fn run_worker(shared: Arc<Shared>, provider: Arc<dyn RawProvider>) {
     loop {
-        let (item, rkey, epoch) = {
+        let (item, rkey) = {
             let mut st = lock(&shared.state);
             loop {
                 if shared.stop.load(Ordering::Acquire) {
+                    st.in_flight = None;
                     return;
                 }
                 if st.wanted.is_some() {
@@ -258,31 +255,30 @@ fn run_worker(shared: Arc<Shared>, provider: Arc<dyn RawProvider>) {
                     let next = st.wanted.take().expect("wanted checked");
                     st.debounce_until = None;
                     let rkey = next.rendition_key();
-                    if st.cache.contains_key(&rkey) || st.failed.contains(&rkey) {
+                    if st.last_requested_key != Some(rkey)
+                        || st.cache.contains_key(&rkey)
+                        || st.failed.contains(&rkey)
+                    {
                         continue;
                     }
-                    let epoch = shared.generation.load(Ordering::Acquire);
                     st.in_flight = Some(rkey);
-                    break (next, rkey, epoch);
+                    break (next, rkey);
                 }
                 st = shared.ready.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
 
-        // Stale-generation guard before running expensive RAW unpack.
-        if shared.generation.load(Ordering::Acquire) != epoch {
-            let mut st = lock(&shared.state);
-            st.in_flight = None;
-            continue;
-        }
-
         let unpacked = provider.unpack(&item);
 
-        // Stale-generation guard before running 24–100 MP HighlightGuide::analyse.
-        if shared.generation.load(Ordering::Acquire) != epoch {
+        // Stale-request guard before running 24–100 MP HighlightGuide::analyse:
+        // only discard if the user no longer wants `rkey` (so A -> B -> A while A
+        // is decoding still finishes and delivers A).
+        {
             let mut st = lock(&shared.state);
-            st.in_flight = None;
-            continue;
+            if shared.stop.load(Ordering::Acquire) || st.last_requested_key != Some(rkey) {
+                st.in_flight = None;
+                continue;
+            }
         }
 
         let loaded = unpacked.map(|frame| {
@@ -292,7 +288,7 @@ fn run_worker(shared: Arc<Shared>, provider: Arc<dyn RawProvider>) {
 
         let mut st = lock(&shared.state);
         st.in_flight = None;
-        if shared.generation.load(Ordering::Acquire) != epoch {
+        if shared.stop.load(Ordering::Acquire) || st.last_requested_key != Some(rkey) {
             continue;
         }
         match loaded {
@@ -414,5 +410,107 @@ mod tests {
             !ids.contains(&2) && !ids.contains(&3) && !ids.contains(&4),
             "rapidly scrubbed items 2/3/4 must be skipped by debounce: {ids:?}"
         );
+    }
+
+    #[test]
+    fn raw_loader_aba_while_decoding_still_delivers_frame_a() {
+        struct GatedRawProvider {
+            started_a: (Mutex<bool>, Condvar),
+            release_a: (Mutex<bool>, Condvar),
+            unpacked_ids: Mutex<Vec<i64>>,
+        }
+
+        impl RawProvider for GatedRawProvider {
+            fn unpack(&self, item: &ViewerItem) -> Option<RawFrame> {
+                self.unpacked_ids.lock().unwrap().push(item.id);
+                if item.id == 1 {
+                    {
+                        let mut s = self.started_a.0.lock().unwrap();
+                        *s = true;
+                        self.started_a.1.notify_all();
+                    }
+                    let mut rel = self.release_a.0.lock().unwrap();
+                    while !*rel {
+                        rel = self.release_a.1.wait(rel).unwrap();
+                    }
+                }
+                Some(RawFrame {
+                    meta: RawMeta {
+                        width: 16,
+                        height: 16,
+                        active_rect: [0, 0, 16, 16],
+                        cfa: CfaPattern::RGGB,
+                        black_level: [0.0; 4],
+                        white_level: [16384.0; 4],
+                        as_shot_wb: [1.0, 1.0, 1.0],
+                        cam_to_srgb: Mat3::IDENTITY.to_f32(),
+                        baseline_exposure_ev: 0.0,
+                        orientation: 1,
+                        make: "Test".into(),
+                        model: "ABA".into(),
+                        as_shot_kelvin: None,
+                        as_shot_tint: None,
+                        dng_warp: None,
+                        dng_vignette: None,
+                        profile_tone_curve: None,
+                    },
+                    pixels: vec![8192u16; 16 * 16],
+                })
+            }
+        }
+
+        let provider = Arc::new(GatedRawProvider {
+            started_a: (Mutex::new(false), Condvar::new()),
+            release_a: (Mutex::new(false), Condvar::new()),
+            unpacked_ids: Mutex::new(Vec::new()),
+        });
+        let loader = RawLoader::with_debounce(Arc::clone(&provider) as Arc<dyn RawProvider>, Duration::ZERO);
+        let item_a = ViewerItem {
+            id: 1,
+            path: PathBuf::from("a.dng"),
+            kind: MediaKind::Raw,
+            orientation: Some(1),
+        };
+        let item_b = ViewerItem {
+            id: 2,
+            path: PathBuf::from("b.dng"),
+            kind: MediaKind::Raw,
+            orientation: Some(1),
+        };
+
+        // 1. Start decoding A and wait until the worker is actively inside provider.unpack(A).
+        loader.set_active(Some(&item_a));
+        {
+            let mut s = provider.started_a.0.lock().unwrap();
+            while !*s {
+                s = provider.started_a.1.wait(s).unwrap();
+            }
+        }
+        assert!(loader.is_pending_rendition(item_a.rendition_key()));
+
+        // 2. While A is decoding, step A -> B -> A (and repeat set_active(A) like the render loop).
+        loader.set_active(Some(&item_b));
+        loader.set_active(Some(&item_a));
+        loader.set_active(Some(&item_a));
+
+        // 3. Unblock A's unpack and verify A's full RAW frame is delivered (never stuck on preview).
+        {
+            let mut rel = provider.release_a.0.lock().unwrap();
+            *rel = true;
+            provider.release_a.1.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while loader.take_or_get_loaded_rendition(item_a.rendition_key()).is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            loader.take_or_get_loaded_rendition(item_a.rendition_key()).is_some(),
+            "A -> B -> A while decoding must still deliver frame A"
+        );
+        assert!(!loader.is_pending_rendition(item_a.rendition_key()));
+        assert_eq!(loader.settled_count(), 1);
+        assert_eq!(*provider.unpacked_ids.lock().unwrap(), vec![1]);
     }
 }

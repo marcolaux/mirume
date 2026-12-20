@@ -535,6 +535,9 @@ pub fn develop_pixel(
 
 /// Downsamples a linear RGBA buffer by 2×2 box (matches `shaders/mip.wgsl`).
 pub fn downsample_rgba_2x(src: &[[f32; 4]], sw: u32, sh: u32) -> (Vec<[f32; 4]>, u32, u32) {
+    if sw == 0 || sh == 0 {
+        return (Vec::new(), 0, 0);
+    }
     let (dw, dh) = mip_size(sw, sh, 1);
     let mut dst = vec![[0.0f32; 4]; dw as usize * dh as usize];
     dst.par_chunks_mut(dw as usize).enumerate().for_each(|(y_us, row)| {
@@ -563,6 +566,9 @@ pub fn downsample_rgba_2x(src: &[[f32; 4]], sw: u32, sh: u32) -> (Vec<[f32; 4]>,
 /// Computes `(mean I, mean I²)` at `(dw, dh)` from a source image `(sw, sh)`
 /// (matches `prep` / `prep_full` in `shaders/guided.wgsl`).
 pub fn compute_moments(src: &[[f32; 4]], sw: u32, sh: u32, dw: u32, dh: u32, wb: [f32; 3]) -> Vec<[f32; 2]> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Vec::new();
+    }
     let bx = (sw / dw).max(1);
     let by = (sh / dh).max(1);
     let inv_n = 1.0 / (bx * by) as f32;
@@ -839,6 +845,9 @@ fn run_core_develop_cpu(
     u_override: DevelopUniforms,
     quality: MomentsQuality,
 ) -> Vec<[f32; 4]> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
     let proxy_level = choose_proxy_level(width, height);
     let (pw, ph) = mip_size(width, height, proxy_level);
 

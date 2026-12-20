@@ -198,6 +198,14 @@ fn readback_rgba16f_with_buffer(
         .map_err(|_| "GPU staging readback channel closed".to_string())?
         .map_err(|e| format!("GPU staging readback map failed: {e:?}"))?;
 
+    struct UnmapGuard<'a>(&'a wgpu::Buffer);
+    impl Drop for UnmapGuard<'_> {
+        fn drop(&mut self) {
+            self.0.unmap();
+        }
+    }
+    let _unmap_guard = UnmapGuard(staging);
+
     let mapped = slice
         .get_mapped_range()
         .map_err(|e| format!("GPU staging readback range failed: {e:?}"))?;
@@ -232,7 +240,6 @@ fn readback_rgba16f_with_buffer(
         }
     }
     drop(mapped);
-    staging.unmap();
     Ok(out)
 }
 

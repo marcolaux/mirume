@@ -1778,11 +1778,19 @@ struct NrModelCacheKey {
     height: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct NrModelCacheEntry {
-    key: NrModelCacheKey,
-    luma: Option<NoiseModel>,
-    chroma: Option<ChromaNoiseModel>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CnrModelCacheKey {
+    input_key: [u8; 32],
+    width: u32,
+    height: u32,
+    lum_bits: u32,
+    detail_bits: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct NrModelCache {
+    luma: Option<(NrModelCacheKey, NoiseModel)>,
+    chroma: Option<(CnrModelCacheKey, ChromaNoiseModel)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1922,8 +1930,10 @@ pub struct SpatialGpuPass {
     /// so heavy spatial passes (NR, Moiré, Clarity, Structure) avoid allocating gigabytes
     /// of transient textures every drag frame.
     scratch_pool: std::sync::Mutex<ScratchPoolMap>,
-    /// Cached host-readable `(NoiseModel, ChromaNoiseModel)` keyed by pre-NR input identity + dims.
-    nr_model_cache: std::sync::Mutex<Option<NrModelCacheEntry>>,
+    /// Cached host-readable `(NoiseModel, ChromaNoiseModel)` keyed independently so
+    /// `NoiseModel` is keyed by `(input_key, w, h)` while `ChromaNoiseModel` (measured
+    /// on the luma-denoised result) is keyed by `(input_key, w, h, lum_bits, detail_bits)`.
+    nr_model_cache: std::sync::Mutex<NrModelCache>,
     /// Cached Dehaze atmospheric airlight + eroded proxy dark channel keyed by pre-dehaze input + gain.
     dehaze_cache: std::sync::Mutex<Option<DehazeAirlightEntry>>,
     cache_stats: std::sync::Mutex<SpatialCacheStats>,
@@ -1999,7 +2009,7 @@ impl SpatialGpuPass {
             purple_fringe_apply: p("purple_fringe_apply"),
             clarity_apply: p("clarity_apply"),
             scratch_pool: std::sync::Mutex::new(std::collections::HashMap::new()),
-            nr_model_cache: std::sync::Mutex::new(None),
+            nr_model_cache: std::sync::Mutex::new(NrModelCache::default()),
             dehaze_cache: std::sync::Mutex::new(None),
             cache_stats: std::sync::Mutex::new(SpatialCacheStats::default()),
         }
@@ -2014,7 +2024,7 @@ impl SpatialGpuPass {
         self.nr_model_cache
             .lock()
             .ok()
-            .and_then(|g| g.map(|e| (e.luma, e.chroma)))
+            .map(|g| (g.luma.map(|(_, m)| m), g.chroma.map(|(_, m)| m)))
             .unwrap_or((None, None))
     }
 
@@ -2022,7 +2032,7 @@ impl SpatialGpuPass {
     /// (called when unloading or switching images).
     pub fn clear_caches(&self) {
         if let Ok(mut g) = self.nr_model_cache.lock() {
-            *g = None;
+            *g = NrModelCache::default();
         }
         if let Ok(mut g) = self.dehaze_cache.lock() {
             *g = None;
@@ -2705,15 +2715,16 @@ impl SpatialGpuPass {
         self.encode_noise_reduction_cached(device, queue, enc, src_view, w, h, nr, None)
     }
 
-    /// GPU noise reduction with optional `(NoiseModel, ChromaNoiseModel)` host caching keyed by
-    /// `(input_key, w, h)`.
+    /// GPU noise reduction with optional host caching:
+    /// - `NoiseModel` (luma) is keyed by `(input_key, w, h)`.
+    /// - `ChromaNoiseModel` (measured on the luma-denoised result) is keyed by
+    ///   `(input_key, w, h, lum_bits, detail_bits)` (using `(0, 0)` when `lum_amt <= 0.0`).
     ///
     /// - Uses `R32Float` for the 5-band luminance pyramid (4× less VRAM/bandwidth, exact f32 precision)
     ///   and `Rgba16Float` for the 5-band chroma pyramid & outputs (2× less VRAM/bandwidth), while
     ///   keeping the tiny `cw × ch` stats textures in `Rgba32Float`.
     /// - Batches all 5 stats copies per pass into a single staging buffer + single `device.poll(Wait)`
-    ///   on cache miss, and performs 0 stats passes and 0 readbacks on cache hit (e.g. dragging
-    ///   Luminance NR, Color NR, or NR Detail).
+    ///   on cache miss, and performs 0 stats passes and 0 readbacks on cache hit.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_noise_reduction_cached(
         &self,
@@ -2735,13 +2746,27 @@ impl SpatialGpuPass {
         let u_dim = SpatialUniforms { dims: [w as f32, h as f32, w as f32, h as f32], ..Default::default() };
         let (cw, ch) = (w / NOISE_CELL, h / NOISE_CELL);
 
-        let want_key = cache_key.map(|input_key| NrModelCacheKey { input_key, width: w, height: h });
-        let (cached_luma, cached_chroma) = want_key
-            .and_then(|k| {
-                self.nr_model_cache
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.filter(|e| e.key == k).map(|e| (e.luma, e.chroma)))
+        let want_luma_key = cache_key.map(|input_key| NrModelCacheKey { input_key, width: w, height: h });
+        let (lum_bits, detail_bits) = if lum_amt > 0.0 {
+            (lum_amt.to_bits(), detail_keep.to_bits())
+        } else {
+            (0, 0)
+        };
+        let want_chroma_key = cache_key.map(|input_key| CnrModelCacheKey {
+            input_key,
+            width: w,
+            height: h,
+            lum_bits,
+            detail_bits,
+        });
+        let (cached_luma, cached_chroma) = self
+            .nr_model_cache
+            .lock()
+            .ok()
+            .map(|g| {
+                let l = want_luma_key.and_then(|k| g.luma.filter(|(ck, _)| *ck == k).map(|(_, m)| m));
+                let c = want_chroma_key.and_then(|k| g.chroma.filter(|(ck, _)| *ck == k).map(|(_, m)| m));
+                (l, c)
             })
             .unwrap_or((None, None));
 
@@ -2777,7 +2802,7 @@ impl SpatialGpuPass {
                 }
                 m
             } else if cw > 0 && ch > 0 {
-                if want_key.is_some()
+                if want_luma_key.is_some()
                     && let Ok(mut st) = self.cache_stats.lock()
                 {
                     st.nr_luma_model_misses += 1;
@@ -2806,13 +2831,10 @@ impl SpatialGpuPass {
                 // Single batched submission + single `device.poll(Wait)` for all 5 luminance bands.
                 let stats = read_rgba32f_batch(device, queue, pre, &stats_tex, cw, ch);
                 let fitted = fit_noise_model(&stats, cw, ch).unwrap_or(NoiseModel::ASSUMED);
-                if let Some(k) = want_key
+                if let Some(k) = want_luma_key
                     && let Ok(mut guard) = self.nr_model_cache.lock()
                 {
-                    match guard.as_mut() {
-                        Some(entry) if entry.key == k => entry.luma = Some(fitted),
-                        _ => *guard = Some(NrModelCacheEntry { key: k, luma: Some(fitted), chroma: None }),
-                    }
+                    guard.luma = Some((k, fitted));
                 }
                 fitted
             } else {
@@ -2947,7 +2969,7 @@ impl SpatialGpuPass {
                 }
                 m
             } else if cw > 0 && ch > 0 {
-                if want_key.is_some()
+                if want_chroma_key.is_some()
                     && let Ok(mut st) = self.cache_stats.lock()
                 {
                     st.nr_chroma_model_misses += 1;
@@ -2979,13 +3001,10 @@ impl SpatialGpuPass {
                 // (also flushes the preceding luma reconstruct in the same command buffer!).
                 let stats = read_rgba32f_batch(device, queue, pre, &stats_tex, cw, ch);
                 let fitted = fit_chroma_noise_model(&stats, cw, ch);
-                if let Some(k) = want_key
+                if let Some(k) = want_chroma_key
                     && let Ok(mut guard) = self.nr_model_cache.lock()
                 {
-                    match guard.as_mut() {
-                        Some(entry) if entry.key == k => entry.chroma = Some(fitted),
-                        _ => *guard = Some(NrModelCacheEntry { key: k, luma: None, chroma: Some(fitted) }),
-                    }
+                    guard.chroma = Some((k, fitted));
                 }
                 fitted
             } else {

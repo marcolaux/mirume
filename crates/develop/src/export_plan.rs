@@ -920,7 +920,7 @@ pub fn apply_output_sharpening(pixels: &mut [[f32; 4]], w: u32, h: u32, mode: Ou
         OutputSharpening::GlossyPrint => 0.40f32,
     };
     let (wu, hu) = (w as usize, h as usize);
-    if wu < 3 || hu < 3 {
+    if w == 0 || h == 0 || wu < 3 || hu < 3 || pixels.len() < wu * hu {
         return;
     }
     let orig = pixels.to_vec();
@@ -982,6 +982,9 @@ pub fn transform_linear_srgb_to_space(
     target: ExportColorSpace,
     preserve_hdr: bool,
 ) -> Result<Vec<[f32; 3]>, ExportError> {
+    if linear_rgba.is_empty() {
+        return Ok(Vec::new());
+    }
     let src_profile = ColorProfile::new_from_cicp(CicpProfile {
         color_primaries: CicpColorPrimaries::Bt709,
         transfer_characteristics: TransferCharacteristics::Linear,

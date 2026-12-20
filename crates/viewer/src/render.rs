@@ -761,6 +761,21 @@ impl ViewerRenderer {
         is_primary: bool,
         transition: Option<TransitionSpec>,
     ) -> ViewerFrameStats {
+        // Before harvesting any completed histogram readback, invalidate stale in-flight
+        // histograms if the primary pane has switched to a different active photo.
+        if is_primary {
+            let next_rkey = if view.multi_items.len() >= 2 {
+                None
+            } else {
+                view.current
+                    .and_then(|i| view.items.get(i))
+                    .map(ViewerItem::rendition_key)
+            };
+            if self.active_rkey.is_some() && next_rkey != self.active_rkey {
+                self.invalidate_in_flight_histogram();
+            }
+        }
+
         // Non-blocking harvest of any completed 3×3 pointer or double-buffered histogram readback.
         let _ = self.device.poll(wgpu::PollType::Poll);
         self.harvest_pointer_readbacks();
@@ -1735,6 +1750,12 @@ impl ViewerRenderer {
         });
     }
 
+    fn invalidate_in_flight_histogram(&mut self) {
+        self.hist_min_valid_tag = self.hist_next_tag.wrapping_add(1).max(1);
+        self.hist_in_flight.clear();
+        self.histogram_key = None;
+    }
+
     fn harvest_histogram_readback(&mut self) {
         let Some(eng) = self.develop.as_mut() else { return };
         if let Some((tag, hist)) = eng.poll_histogram_readback() {
@@ -1801,7 +1822,14 @@ impl ViewerRenderer {
         if self.develop_loaded != Some(source_key) {
             eng.load_from_rgba16f_texture(&vcache.texture, tw, th, 1);
             eng.set_dng_opcodes(None, None);
-            self.develop_loaded = Some(source_key);
+            update_develop_loaded(
+                &mut self.develop_loaded,
+                &mut self.hist_min_valid_tag,
+                self.hist_next_tag,
+                &mut self.hist_in_flight,
+                &mut self.histogram_key,
+                source_key,
+            );
         }
         if !eng.has_image() {
             return false;
@@ -1870,25 +1898,36 @@ impl ViewerRenderer {
         eng.set_as_shot_wb(if source_key.full_raw { as_shot_wb } else { None });
         eng.set_base_curve(if source_key.full_raw { base_curve } else { None });
         if self.develop_loaded != Some(source_key) {
+            let mut loaded_now = false;
             if source_key.full_raw {
                 if let Some(entry) = self.gpu_cache.get(&rkey) {
                     eng.load_from_rgba16f_texture(&entry.texture, ew, eh, orient);
                     eng.set_dng_opcodes(dng_warp, dng_vig);
-                    self.develop_loaded = Some(source_key);
+                    loaded_now = true;
                 }
             } else if let Some(entry) = self.gpu_cache.get(&rkey) {
                 // Zero-CPU-copy GPU sRGB -> linear Rgba16Float load directly from the resident preview texture!
                 eng.load_from_rgba8_srgb_texture(&entry.texture, ew, eh, orient);
                 eng.set_dng_opcodes(dng_warp, dng_vig);
-                self.develop_loaded = Some(source_key);
+                loaded_now = true;
             } else if let Some(loaded) = self.loader.get_rendition(rkey) {
                 eng.load_rgba8_srgb(loaded.image.width, loaded.image.height, &loaded.image.rgba, orient);
                 eng.set_dng_opcodes(dng_warp, dng_vig);
-                self.develop_loaded = Some(source_key);
+                loaded_now = true;
             } else {
                 self.loader.request_priority(active_item.clone());
                 let waiting = !self.loader.is_failed_rendition(rkey);
                 return (false, waiting);
+            }
+            if loaded_now {
+                update_develop_loaded(
+                    &mut self.develop_loaded,
+                    &mut self.hist_min_valid_tag,
+                    self.hist_next_tag,
+                    &mut self.hist_in_flight,
+                    &mut self.histogram_key,
+                    source_key,
+                );
             }
         }
         sync_engine_view_context(eng, view, &mut self.last_lut_serial, &mut self.last_masks_serial);
@@ -1994,7 +2033,14 @@ impl ViewerRenderer {
         {
             eng.load_from_rgba16f_texture(&entry.texture, ew, eh, orient);
             eng.set_dng_opcodes(dng_warp, dng_vig);
-            self.develop_loaded = Some(source_key);
+            update_develop_loaded(
+                &mut self.develop_loaded,
+                &mut self.hist_min_valid_tag,
+                self.hist_next_tag,
+                &mut self.hist_in_flight,
+                &mut self.histogram_key,
+                source_key,
+            );
         }
         if !eng.has_image() || self.develop_loaded != Some(source_key) {
             return false;
@@ -2682,11 +2728,25 @@ impl ViewerRenderer {
             return;
         }
         let Some(vf) = self.active_video_frame.as_ref() else { return };
-        let vw = video_dims.0.max(1) as f32;
-        let vh = video_dims.1.max(1) as f32;
+        let vw_u = video_dims.0.max(1);
+        let vh_u = video_dims.1.max(1);
+        let vw = vw_u as f32;
+        let vh = vh_u as f32;
         let u = uv[0].clamp(0.0, 1.0);
         let v = uv[1].clamp(0.0, 1.0);
-        let probe_rect = [1.5 - u * vw, 1.5 - v * vh, vw, vh];
+        // Clamp the 3×3 probe center pixel to [1, vw-2] / [1, vh-2] (when >= 3) so
+        // hovering near image edges never blends out-of-bounds background pixels.
+        let cx = if vw_u >= 3 {
+            ((u * vw).floor() as u32).clamp(1, vw_u.saturating_sub(2)) as f32 + 0.5
+        } else {
+            vw * 0.5
+        };
+        let cy = if vh_u >= 3 {
+            ((v * vh).floor() as u32).clamp(1, vh_u.saturating_sub(2)) as f32 + 0.5
+        } else {
+            vh * 0.5
+        };
+        let probe_rect = [1.5 - cx, 1.5 - cy, vw, vh];
         let probe_bind = self.video.prepare_bind_group(vf, hook, (3, 3), Some(probe_rect));
 
         let fmt = self.surface_format;
@@ -2842,45 +2902,45 @@ impl ViewerRenderer {
     fn harvest_pointer_readbacks(&mut self) {
         for rb in &mut self.pointer_readbacks {
             if rb.state == ReadbackState::Mapping && rb.ready.load(Ordering::Acquire) {
-                if rb.ok.load(Ordering::Acquire)
-                    && let Ok(view) = rb.buffer.slice(..).get_mapped_range()
-                {
-                    let mut sum = [0.0f64; 3];
-                    let mut count = 0u32;
-                    for y in 0..rb.height {
-                        let row = (y * READBACK_ROW_BYTES) as usize;
-                        for x in 0..rb.width {
-                            match rb.tex_format {
-                                PointerTexFormat::Rgba16Float => {
-                                    let i = row + (x * 8) as usize;
-                                    sum[0] += f64::from(f16_to_f32(u16::from_le_bytes([view[i], view[i + 1]])));
-                                    sum[1] += f64::from(f16_to_f32(u16::from_le_bytes([view[i + 2], view[i + 3]])));
-                                    sum[2] += f64::from(f16_to_f32(u16::from_le_bytes([view[i + 4], view[i + 5]])));
+                if rb.ok.load(Ordering::Acquire) {
+                    if let Ok(view) = rb.buffer.slice(..).get_mapped_range() {
+                        let mut sum = [0.0f64; 3];
+                        let mut count = 0u32;
+                        for y in 0..rb.height {
+                            let row = (y * READBACK_ROW_BYTES) as usize;
+                            for x in 0..rb.width {
+                                match rb.tex_format {
+                                    PointerTexFormat::Rgba16Float => {
+                                        let i = row + (x * 8) as usize;
+                                        sum[0] += f64::from(f16_to_f32(u16::from_le_bytes([view[i], view[i + 1]])));
+                                        sum[1] += f64::from(f16_to_f32(u16::from_le_bytes([view[i + 2], view[i + 3]])));
+                                        sum[2] += f64::from(f16_to_f32(u16::from_le_bytes([view[i + 4], view[i + 5]])));
+                                    }
+                                    PointerTexFormat::Rgba8Srgb => {
+                                        let i = row + (x * 4) as usize;
+                                        sum[0] += f64::from(srgb_u8_to_linear(view[i]));
+                                        sum[1] += f64::from(srgb_u8_to_linear(view[i + 1]));
+                                        sum[2] += f64::from(srgb_u8_to_linear(view[i + 2]));
+                                    }
+                                    PointerTexFormat::Bgra8Srgb => {
+                                        let i = row + (x * 4) as usize;
+                                        sum[0] += f64::from(srgb_u8_to_linear(view[i + 2]));
+                                        sum[1] += f64::from(srgb_u8_to_linear(view[i + 1]));
+                                        sum[2] += f64::from(srgb_u8_to_linear(view[i]));
+                                    }
                                 }
-                                PointerTexFormat::Rgba8Srgb => {
-                                    let i = row + (x * 4) as usize;
-                                    sum[0] += f64::from(srgb_u8_to_linear(view[i]));
-                                    sum[1] += f64::from(srgb_u8_to_linear(view[i + 1]));
-                                    sum[2] += f64::from(srgb_u8_to_linear(view[i + 2]));
-                                }
-                                PointerTexFormat::Bgra8Srgb => {
-                                    let i = row + (x * 4) as usize;
-                                    sum[0] += f64::from(srgb_u8_to_linear(view[i + 2]));
-                                    sum[1] += f64::from(srgb_u8_to_linear(view[i + 1]));
-                                    sum[2] += f64::from(srgb_u8_to_linear(view[i]));
-                                }
+                                count += 1;
                             }
-                            count += 1;
+                        }
+                        drop(view);
+                        if count > 0 {
+                            let inv = 1.0 / f64::from(count);
+                            let avg = [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32];
+                            self.pointer_sample_slot.set(Some(PointerSample::from_linear_rgb(avg)));
                         }
                     }
-                    drop(view);
-                    if count > 0 {
-                        let inv = 1.0 / f64::from(count);
-                        let avg = [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32];
-                        self.pointer_sample_slot.set(Some(PointerSample::from_linear_rgb(avg)));
-                    }
+                    rb.buffer.unmap();
                 }
-                rb.buffer.unmap();
                 rb.state = ReadbackState::Idle;
                 rb.ready.store(false, Ordering::Release);
             }
@@ -3132,6 +3192,29 @@ fn raw_as_shot_kelvin_tint(meta: &RawMeta) -> Option<(f64, f64)> {
     }
     mirume_raw::color::cct_tint_from_matrix(meta.as_shot_wb, mirume_raw::color::XYZ_D65_TO_SRGB.0)
         .map(|(k, t)| (f64::from(k), f64::from(t)))
+}
+
+fn update_develop_loaded(
+    develop_loaded: &mut Option<DevelopSourceKey>,
+    hist_min_valid_tag: &mut u64,
+    hist_next_tag: u64,
+    hist_in_flight: &mut Vec<(u64, (DevelopSourceKey, u64))>,
+    histogram_key: &mut Option<(DevelopSourceKey, u64)>,
+    source_key: DevelopSourceKey,
+) {
+    let photo_changed = develop_loaded.is_some_and(|prev| {
+        prev.item_id != source_key.item_id
+            || prev.rendition_hash != source_key.rendition_hash
+            || prev.is_raw != source_key.is_raw
+            || prev.full_raw != source_key.full_raw
+            || prev.log_profile != source_key.log_profile
+    });
+    if photo_changed {
+        *hist_min_valid_tag = hist_next_tag.wrapping_add(1).max(1);
+        hist_in_flight.clear();
+        *histogram_key = None;
+    }
+    *develop_loaded = Some(source_key);
 }
 
 fn view_histogram_hash(view: &ViewerView, eff_recipe: &EditRecipe) -> u64 {

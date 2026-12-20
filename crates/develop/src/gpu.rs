@@ -2033,43 +2033,70 @@ impl DevelopEngine {
             })
             .collect();
 
-        let submit_strip = |slot: usize, sy: u32, sh: u32| -> (wgpu::SubmissionIndex, u64) {
-            let copy_bytes = u64::from(row_bytes) * u64::from(sh);
-            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("develop readback strip"),
-            });
-            enc.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x: 0, y: sy, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &staging[slot],
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(row_bytes),
-                        rows_per_image: Some(sh),
+        let submit_strip =
+            |slot: usize, sy: u32, sh: u32| -> (usize, wgpu::SubmissionIndex, u64, std::sync::mpsc::Receiver<bool>) {
+                let copy_bytes = u64::from(row_bytes) * u64::from(sh);
+                let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("develop readback strip"),
+                });
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: sy, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
                     },
-                },
-                wgpu::Extent3d { width: w, height: sh, depth_or_array_layers: 1 },
-            );
-            let sub = self.queue.submit([enc.finish()]);
-            staging[slot]
-                .slice(0..copy_bytes)
-                .map_async(wgpu::MapMode::Read, |r| r.expect("map texture readback"));
-            (sub, copy_bytes)
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging[slot],
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row_bytes),
+                            rows_per_image: Some(sh),
+                        },
+                    },
+                    wgpu::Extent3d { width: w, height: sh, depth_or_array_layers: 1 },
+                );
+                let sub = self.queue.submit([enc.finish()]);
+                let (tx, rx) = std::sync::mpsc::channel();
+                staging[slot].slice(0..copy_bytes).map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res.is_ok());
+                });
+                (slot, sub, copy_bytes, rx)
+            };
+
+        let wait_mapped_ok = |sub: wgpu::SubmissionIndex, rx: &std::sync::mpsc::Receiver<bool>| -> bool {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(sub),
+                timeout: None,
+            });
+            match rx.try_recv() {
+                Ok(ok) => ok,
+                Err(_) => {
+                    let _ = self.device.poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    });
+                    rx.try_recv().unwrap_or(false)
+                }
+            }
         };
+
+        let cleanup_pending =
+            |pending: Option<(usize, wgpu::SubmissionIndex, u64, std::sync::mpsc::Receiver<bool>)>| {
+                if let Some((slot, sub, _, rx)) = pending
+                    && wait_mapped_ok(sub, &rx)
+                {
+                    staging[slot].unmap();
+                }
+            };
 
         let mut pixels = vec![[0.0f32; 4]; w as usize * h as usize];
         let w_us = w as usize;
 
         let mut pending = Some(submit_strip(0, strips[0].0, strips[0].1));
         for i in 0..strips.len() {
-            let cur_slot = i % slot_count;
             let (cur_y, cur_sh) = strips[i];
-            let (cur_sub, cur_bytes) = pending.take().expect("strip submitted");
+            let (cur_slot, cur_sub, cur_bytes, cur_rx) = pending.take().expect("strip submitted");
 
             // Submit the next strip BEFORE waiting for the current strip so GPU stays busy.
             if i + 1 < strips.len() {
@@ -2078,12 +2105,16 @@ impl DevelopEngine {
                 pending = Some(submit_strip(next_slot, ny, nsh));
             }
 
-            let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(cur_sub),
-                timeout: None,
-            });
+            if !wait_mapped_ok(cur_sub, &cur_rx) {
+                cleanup_pending(pending);
+                return None;
+            }
             let slice = staging[cur_slot].slice(0..cur_bytes);
-            let mapped = slice.get_mapped_range().ok()?;
+            let Ok(mapped) = slice.get_mapped_range() else {
+                staging[cur_slot].unmap();
+                cleanup_pending(pending);
+                return None;
+            };
             let dst_strip = &mut pixels[cur_y as usize * w_us..(cur_y + cur_sh) as usize * w_us];
             if bpp == 8 {
                 let row_stride_u16 = (row_bytes / 2) as usize;
@@ -4150,9 +4181,18 @@ impl DevelopEngine {
             return None;
         }
         let slice = self.hist_read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map hist"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res.is_ok());
+        });
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-        let data = slice.get_mapped_range().ok()?;
+        if !rx.try_recv().unwrap_or(false) {
+            return None;
+        }
+        let Ok(data) = slice.get_mapped_range() else {
+            self.hist_read.unmap();
+            return None;
+        };
         let raw: &[u32] = bytemuck::cast_slice(&data);
         let mut h = Histogram::default();
         h.r.copy_from_slice(&raw[0..256]);
@@ -4204,21 +4244,21 @@ impl DevelopEngine {
         let mut newest: Option<(u64, Histogram)> = None;
         for slot in &mut self.hist_async_slots {
             if slot.mapping && slot.ready.load(Ordering::Acquire) {
-                if slot.ok.load(Ordering::Acquire)
-                    && let Ok(data) = slot.buffer.slice(..).get_mapped_range()
-                {
-                    let raw: &[u32] = bytemuck::cast_slice(&data);
-                    let mut h = Histogram::default();
-                    h.r.copy_from_slice(&raw[0..256]);
-                    h.g.copy_from_slice(&raw[256..512]);
-                    h.b.copy_from_slice(&raw[512..768]);
-                    h.luma.copy_from_slice(&raw[768..1024]);
-                    drop(data);
-                    if newest.as_ref().is_none_or(|(t, _)| slot.tag >= *t) {
-                        newest = Some((slot.tag, h));
+                if slot.ok.load(Ordering::Acquire) {
+                    if let Ok(data) = slot.buffer.slice(..).get_mapped_range() {
+                        let raw: &[u32] = bytemuck::cast_slice(&data);
+                        let mut h = Histogram::default();
+                        h.r.copy_from_slice(&raw[0..256]);
+                        h.g.copy_from_slice(&raw[256..512]);
+                        h.b.copy_from_slice(&raw[512..768]);
+                        h.luma.copy_from_slice(&raw[768..1024]);
+                        drop(data);
+                        if newest.as_ref().is_none_or(|(t, _)| slot.tag >= *t) {
+                            newest = Some((slot.tag, h));
+                        }
                     }
+                    slot.buffer.unmap();
                 }
-                slot.buffer.unmap();
                 slot.mapping = false;
                 slot.ready.store(false, Ordering::Release);
             }
@@ -4338,7 +4378,9 @@ impl DevelopEngine {
             })
             .collect();
 
-        let submit_chunk = |slot_idx: usize, chunk: ExportChunk| -> (wgpu::SubmissionIndex, u64) {
+        let submit_chunk = |slot_idx: usize,
+                            chunk: ExportChunk|
+         -> (usize, wgpu::SubmissionIndex, u64, std::sync::mpsc::Receiver<bool>) {
             let slot = &slots[slot_idx];
             let mut u = plan.uniforms;
             u.sizes = [
@@ -4383,11 +4425,38 @@ impl DevelopEngine {
                 wgpu::Extent3d { width: chunk.w, height: chunk.h, depth_or_array_layers: 1 },
             );
             let sub = self.queue.submit([enc.finish()]);
-            slot.readback
-                .slice(0..copy_bytes)
-                .map_async(wgpu::MapMode::Read, |res| res.expect("map chunk"));
-            (sub, copy_bytes)
+            let (tx, rx) = std::sync::mpsc::channel();
+            slot.readback.slice(0..copy_bytes).map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res.is_ok());
+            });
+            (slot_idx, sub, copy_bytes, rx)
         };
+
+        let wait_mapped_ok = |sub: wgpu::SubmissionIndex, rx: &std::sync::mpsc::Receiver<bool>| -> bool {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(sub),
+                timeout: None,
+            });
+            match rx.try_recv() {
+                Ok(ok) => ok,
+                Err(_) => {
+                    let _ = self.device.poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    });
+                    rx.try_recv().unwrap_or(false)
+                }
+            }
+        };
+
+        let cleanup_pending =
+            |pending: Option<(usize, wgpu::SubmissionIndex, u64, std::sync::mpsc::Receiver<bool>)>| {
+                if let Some((slot_idx, sub, _, rx)) = pending
+                    && wait_mapped_ok(sub, &rx)
+                {
+                    slots[slot_idx].readback.unmap();
+                }
+            };
 
         let mut out = TileImage::new(out_w, out_h);
         let row_stride_px = (row_bytes / 16) as usize;
@@ -4396,9 +4465,8 @@ impl DevelopEngine {
         if !chunks.is_empty() {
             let mut pending = Some(submit_chunk(0, chunks[0]));
             for i in 0..chunks.len() {
-                let cur_slot = i % slot_count;
                 let chunk = chunks[i];
-                let (cur_sub, cur_bytes) = pending.take().expect("chunk submitted");
+                let (cur_slot, cur_sub, cur_bytes, cur_rx) = pending.take().expect("chunk submitted");
 
                 // Queue next chunk onto the alternate staging slot before blocking on the current chunk.
                 if i + 1 < chunks.len() {
@@ -4406,12 +4474,16 @@ impl DevelopEngine {
                     pending = Some(submit_chunk(next_slot, chunks[i + 1]));
                 }
 
-                let _ = self.device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(cur_sub),
-                    timeout: None,
-                });
+                if !wait_mapped_ok(cur_sub, &cur_rx) {
+                    cleanup_pending(pending);
+                    return None;
+                }
                 let slice = slots[cur_slot].readback.slice(0..cur_bytes);
-                let mapped = slice.get_mapped_range().ok()?;
+                let Ok(mapped) = slice.get_mapped_range() else {
+                    slots[cur_slot].readback.unmap();
+                    cleanup_pending(pending);
+                    return None;
+                };
                 let floats: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
 
                 let tx0 = chunk.x0 / TILE_SIZE;
@@ -5056,8 +5128,25 @@ mod tests {
         let (luma_m, chroma_m) = engine.cached_nr_models();
         assert!(luma_m.is_some() && chroma_m.is_some(), "both NR models must be host-readable");
 
-        // Dragging Luminance NR, Color NR, and NR Detail must hit both caches with 0 extra readbacks!
-        for (l, c, d) in [(45.0, 50.0, 50.0), (65.0, 50.0, 50.0), (65.0, 75.0, 50.0), (65.0, 75.0, 20.0)] {
+        // Dragging Color NR alone hits BOTH cached NoiseModel and cached ChromaNoiseModel (0 re-measures).
+        for c in [75.0, 25.0] {
+            recipe.noise_reduction = Some(crate::recipe::NoiseReduction {
+                luminance: Some(30.0),
+                color: Some(c),
+                detail: Some(50.0),
+            });
+            engine.prepare_view(fmt, (256, 192), DevelopView::Fit, &recipe, MomentsQuality::Drag);
+        }
+        let st_color = engine.spatial_cache_stats();
+        assert_eq!(st_color.nr_luma_model_misses, 1, "dragging Color NR must never re-measure luma model");
+        assert_eq!(st_color.nr_chroma_model_misses, 1, "dragging Color NR must never re-measure chroma model");
+        assert_eq!(st_color.nr_luma_model_hits, 2);
+        assert_eq!(st_color.nr_chroma_model_hits, 2);
+        assert_eq!(engine.cached_nr_models(), (luma_m, chroma_m));
+
+        // Dragging Luminance NR or NR Detail hits the cached NoiseModel (luma), while re-measuring
+        // ChromaNoiseModel on the new luma-denoised result so preview matches full-res export identically!
+        for (l, c, d) in [(55.0, 25.0, 50.0), (55.0, 25.0, 20.0)] {
             recipe.noise_reduction = Some(crate::recipe::NoiseReduction {
                 luminance: Some(l),
                 color: Some(c),
@@ -5066,20 +5155,48 @@ mod tests {
             engine.prepare_view(fmt, (256, 192), DevelopView::Fit, &recipe, MomentsQuality::Drag);
         }
         let st_drag = engine.spatial_cache_stats();
-        assert_eq!(st_drag.nr_luma_model_misses, 1, "dragging NR sliders must never re-measure luma model");
-        assert_eq!(st_drag.nr_chroma_model_misses, 1, "dragging NR sliders must never re-measure chroma model");
+        assert_eq!(st_drag.nr_luma_model_misses, 1, "dragging Luminance NR / Detail must hit cached luma model");
         assert_eq!(st_drag.nr_luma_model_hits, 4);
-        assert_eq!(st_drag.nr_chroma_model_hits, 4);
+        assert_eq!(
+            st_drag.nr_chroma_model_misses, 3,
+            "dragging Luminance NR / Detail must re-measure ChromaNoiseModel"
+        );
+        assert_eq!(st_drag.nr_chroma_model_hits, 2);
+
+        // Verify the cached preview matches a completely fresh full-res export bit-for-bit.
+        let (preview_tiles, _) = engine.export_tiled(&recipe).expect("cached export");
+        let mut fresh_engine = DevelopEngine::new(gpu.device.clone(), gpu.queue.clone());
+        fresh_engine.load_rgba_f32(w, h, &src, 1);
+        let (fresh_tiles, _) = fresh_engine.export_tiled(&recipe).expect("fresh export");
+        assert_eq!(
+            engine.cached_nr_models(),
+            fresh_engine.cached_nr_models(),
+            "re-measured ChromaNoiseModel must match fresh export identically"
+        );
+        assert_eq!(
+            preview_tiles.to_rgba_f32(),
+            fresh_tiles.to_rgba_f32(),
+            "preview after Lum/Detail drag must match fresh full-res export identically"
+        );
 
         // Upstream Stage 1 Lens edit changes s1_key -> cleanly invalidates and re-measures!
+        let st_before_lens = engine.spatial_cache_stats();
         recipe.lens = Some(crate::recipe::LensCorrection {
             distortion: 6.0,
             ..Default::default()
         });
         engine.prepare_view(fmt, (256, 192), DevelopView::Fit, &recipe, MomentsQuality::Drag);
         let st_lens = engine.spatial_cache_stats();
-        assert_eq!(st_lens.nr_luma_model_misses, 2, "upstream Lens edit must invalidate luma NR model");
-        assert_eq!(st_lens.nr_chroma_model_misses, 2, "upstream Lens edit must invalidate chroma NR model");
+        assert_eq!(
+            st_lens.nr_luma_model_misses,
+            st_before_lens.nr_luma_model_misses + 1,
+            "upstream Lens edit must invalidate luma NR model"
+        );
+        assert_eq!(
+            st_lens.nr_chroma_model_misses,
+            st_before_lens.nr_chroma_model_misses + 1,
+            "upstream Lens edit must invalidate chroma NR model"
+        );
     }
 
     #[test]

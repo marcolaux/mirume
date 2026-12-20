@@ -212,6 +212,9 @@ impl TileImage {
     pub fn to_rgba_f32(&self) -> Vec<[f32; 4]> {
         let w = self.width as usize;
         let h = self.height as usize;
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
         let mut out = vec![[0.0f32; 4]; w * h];
         out.par_chunks_mut(w).enumerate().for_each(|(y, dst_row)| {
             let ty = (y as u32) / TILE_SIZE;
@@ -231,6 +234,9 @@ impl TileImage {
     pub fn to_rgba8_srgb(&self) -> Vec<u8> {
         let w = self.width as usize;
         let h = self.height as usize;
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
         let mut out = vec![0u8; w * h * 4];
         out.par_chunks_mut(w * 4).enumerate().for_each(|(y, dst_row)| {
             let ty = (y as u32) / TILE_SIZE;
@@ -257,6 +263,9 @@ impl TileImage {
     pub fn to_rgb16_srgb(&self) -> Vec<u16> {
         let w = self.width as usize;
         let h = self.height as usize;
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
         let mut out = vec![0u16; w * h * 3];
         out.par_chunks_mut(w * 3).enumerate().for_each(|(y, dst_row)| {
             let ty = (y as u32) / TILE_SIZE;
