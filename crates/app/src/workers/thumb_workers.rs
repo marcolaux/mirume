@@ -211,10 +211,37 @@ impl LiveThumbPreviewWorker {
     }
 }
 
-/// Bounded worker pool for batch/seeded edited grid thumbnails (replaces unbounded per-item
-/// OS thread spawning when pasting edits onto thousands of selected photos).
+/// Already-developed sRGB RGBA8 pixels captured asynchronously from the Viewer's
+/// GPU `DevelopEngine` (exact RAW demosaic, tone curve, lens correction, masks, LUTs)
+/// to be JPEG-encoded and persisted into `thumbs.sqlite` off the UI thread.
+pub(crate) struct CapturedThumbJob {
+    pub(crate) item_key: i64,
+    pub(crate) master_key: i64,
+    pub(crate) recipe_hash: String,
+    pub(crate) process_version: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Arc<[u8]>,
+}
+
+enum EditedThumbPoolJob {
+    Render(Box<LiveThumbJob>),
+    PersistCaptured(CapturedThumbJob),
+}
+
+impl EditedThumbPoolJob {
+    fn item_key(&self) -> i64 {
+        match self {
+            Self::Render(j) => j.item_key,
+            Self::PersistCaptured(j) => j.item_key,
+        }
+    }
+}
+
+/// Bounded worker pool for batch/seeded edited grid thumbnails and GPU-captured
+/// Viewer thumbnail encoding/persistence.
 pub(crate) struct EditedThumbPool {
-    pub(crate) queue: Arc<(Mutex<VecDeque<LiveThumbJob>>, Condvar)>,
+    queue: Arc<(Mutex<VecDeque<EditedThumbPoolJob>>, Condvar)>,
 }
 
 impl EditedThumbPool {
@@ -224,7 +251,7 @@ impl EditedThumbPool {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 4))
             .unwrap_or(2);
-        let queue: Arc<(Mutex<VecDeque<LiveThumbJob>>, Condvar)> =
+        let queue: Arc<(Mutex<VecDeque<EditedThumbPoolJob>>, Condvar)> =
             Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         for idx in 0..workers {
             let q = Arc::clone(&queue);
@@ -242,8 +269,12 @@ impl EditedThumbPool {
                             }
                             guard.pop_front()
                         };
-                        if let Some(job) = job {
-                            render_and_send_edited_thumb(&t, &p, job);
+                        match job {
+                            Some(EditedThumbPoolJob::Render(j)) => render_and_send_edited_thumb(&t, &p, *j),
+                            Some(EditedThumbPoolJob::PersistCaptured(j)) => {
+                                persist_captured_edited_thumb(&t, &p, j);
+                            }
+                            None => {}
                         }
                     }
                 });
@@ -251,12 +282,18 @@ impl EditedThumbPool {
         Self { queue }
     }
 
-    pub(crate) fn submit(&self, job: LiveThumbJob) {
+    fn enqueue(&self, job: EditedThumbPoolJob) {
         let (lock, cvar) = &*self.queue;
         if let Ok(mut guard) = lock.lock() {
-            // Coalesce duplicate pending renders for the same item.
-            if let Some(existing) = guard.iter_mut().find(|j| j.item_key == job.item_key) {
-                *existing = job;
+            // Coalesce duplicate pending jobs for the same item, preferring GPU captures
+            // over background CPU fallback renders when both target the same item.
+            let key = job.item_key();
+            if let Some(existing) = guard.iter_mut().find(|j| j.item_key() == key) {
+                let keep_existing_capture = matches!(existing, EditedThumbPoolJob::PersistCaptured(_))
+                    && matches!(job, EditedThumbPoolJob::Render(_));
+                if !keep_existing_capture {
+                    *existing = job;
+                }
             } else {
                 if guard.len() >= Self::MAX_QUEUED {
                     guard.pop_front();
@@ -266,6 +303,56 @@ impl EditedThumbPool {
             cvar.notify_one();
         }
     }
+
+    pub(crate) fn submit(&self, job: LiveThumbJob) {
+        self.enqueue(EditedThumbPoolJob::Render(Box::new(job)));
+    }
+
+    pub(crate) fn submit_captured(&self, job: CapturedThumbJob) {
+        self.enqueue(EditedThumbPoolJob::PersistCaptured(job));
+    }
+}
+
+fn edited_thumb_engine_version(process_version: u32) -> u32 {
+    (mirume_media::store::EDITED_THUMB_RENDERER_VERSION << 8) | (process_version & 0xFF)
+}
+
+fn persist_captured_edited_thumb(
+    thumbs: &ThumbnailStore,
+    proxy: &EventLoopProxy<UserEvent>,
+    job: CapturedThumbJob,
+) {
+    if job.width == 0 || job.height == 0 || job.rgba.len() != (job.width as usize) * (job.height as usize) * 4 {
+        return;
+    }
+    let mut scratch = DecoderScratch::new();
+    let img = DecodedImage {
+        width: job.width,
+        height: job.height,
+        rgba: job.rgba.to_vec(),
+    };
+    let Ok(jpeg) = scratch.encode_jpeg(&img, EDITED_THUMB_JPEG_QUALITY) else {
+        return;
+    };
+    let file_key_str = job.item_key.to_string();
+    let engine_version = edited_thumb_engine_version(job.process_version);
+    let _ = thumbs.put_edited_thumb(
+        &file_key_str,
+        job.master_key,
+        &job.recipe_hash,
+        engine_version,
+        job.width,
+        job.height,
+        &jpeg,
+    );
+    let _ = proxy.send_event(UserEvent::EditedThumbReady {
+        file_key: job.item_key,
+        recipe_hash: job.recipe_hash,
+        jpeg: Some(jpeg),
+        rgba: Some((job.width, job.height, job.rgba)),
+        histogram: None,
+        from_gpu_viewer: true,
+    });
 }
 
 pub(crate) fn linear_to_srgb_u8(v: f32) -> u8 {
@@ -299,15 +386,12 @@ pub(crate) fn render_and_send_edited_thumb(
 ) {
     let recipe_hash = job.recipe.content_hash();
     let file_key_str = job.item_key.to_string();
-    let cache_recipe_key = match job.as_shot_wb {
-        Some((temp, tint)) if temp.is_finite() && tint.is_finite() => {
-            format!("{recipe_hash}|wb:{}:{}", temp.round() as i64, (tint * 10.0).round() as i64)
-        }
-        _ => recipe_hash.clone(),
-    };
-    let engine_version = (mirume_media::store::EDITED_THUMB_RENDERER_VERSION << 8)
-        | ((job.recipe.process_version as u32) & 0xFF);
-    let bypass_disk_cache = job.external_masks.is_some() || recipe_uses_external_masks(&job.recipe);
+    let engine_version = edited_thumb_engine_version(job.recipe.process_version as u32);
+    // Maskless background renders for AI-mask recipes must neither read nor write the
+    // disk cache with maskless output; Viewer GPU captures and mask-complete renders
+    // persist under canonical `recipe_hash` so Grid seeding & restarts hit the exact render.
+    let uses_ai_masks = recipe_uses_external_masks(&job.recipe);
+    let maskless_ai_fallback = uses_ai_masks && job.external_masks.is_none();
     let neutral = job.recipe.is_visually_neutral();
     if neutral && !job.compute_histogram {
         let _ = thumbs.delete_edited_thumbs_for_file(&file_key_str);
@@ -317,19 +401,19 @@ pub(crate) fn render_and_send_edited_thumb(
             jpeg: None,
             rgba: None,
             histogram: None,
+            from_gpu_viewer: false,
         });
         return;
     }
 
-    // Fast path: reuse persisted edited thumbnail from `thumbs.sqlite` when
-    // no live scene-linear histogram computation is required and no external/AI
-    // masks are involved (so maskless background grid renders never poison the cache).
+    // Fast path: reuse persisted edited thumbnail from `thumbs.sqlite` (including exact
+    // GPU-captured RAW/AI-mask renders persisted under `recipe_hash`) when no live
+    // scene-linear histogram is required.
     let mut scratch = DecoderScratch::new();
     if !neutral
         && !job.compute_histogram
-        && !bypass_disk_cache
         && let Ok(Some((_w, _h, cached_jpeg))) =
-            thumbs.get_edited_thumb(&file_key_str, &cache_recipe_key, engine_version)
+            thumbs.get_edited_thumb(&file_key_str, &recipe_hash, engine_version)
         && let Ok(decoded_cached) = scratch.decode_jpeg_bytes(&cached_jpeg, EDITED_THUMB_MAX_EDGE)
     {
         let rgba = Some((
@@ -343,6 +427,7 @@ pub(crate) fn render_and_send_edited_thumb(
             jpeg: Some(cached_jpeg),
             rgba,
             histogram: None,
+            from_gpu_viewer: false,
         });
         return;
     }
@@ -355,6 +440,7 @@ pub(crate) fn render_and_send_edited_thumb(
                 jpeg: None,
                 rgba: None,
                 histogram: None,
+                from_gpu_viewer: false,
             });
         }
         return;
@@ -410,11 +496,13 @@ pub(crate) fn render_and_send_edited_thumb(
             let out_img = DecodedImage { width: out_w, height: out_h, rgba: rgba_out };
             jpeg = scratch.encode_jpeg(&out_img, EDITED_THUMB_JPEG_QUALITY).ok();
             if let Some(ref jpeg_bytes) = jpeg {
-                if !bypass_disk_cache {
+                // Never persist a camera-JPEG fallback for RAW files (Viewer GPU capture
+                // persists the true RAW-developed thumbnail) or maskless AI-mask fallbacks.
+                if !maskless_ai_fallback && !job.is_raw {
                     let _ = thumbs.put_edited_thumb(
                         &file_key_str,
                         job.master_key,
-                        &cache_recipe_key,
+                        &recipe_hash,
                         engine_version,
                         out_img.width,
                         out_img.height,
@@ -450,6 +538,7 @@ pub(crate) fn render_and_send_edited_thumb(
         jpeg,
         rgba,
         histogram,
+        from_gpu_viewer: false,
     });
 }
 

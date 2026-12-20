@@ -201,6 +201,7 @@ pub(crate) enum UserEvent {
         jpeg: Option<Vec<u8>>,
         rgba: Option<(u32, u32, Arc<[u8]>)>,
         histogram: Option<Arc<Histogram>>,
+        from_gpu_viewer: bool,
     },
     /// Strictly-lazy Develop look / B&W / LUT preview tiles finished rendering on the background worker.
     LookPreviewsReady,

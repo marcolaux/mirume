@@ -77,9 +77,9 @@ const THUMB_READERS: usize = 4;
 /// Default byte budget for persisted edited thumbnails (`edited_thumb` table) in `thumbs.sqlite` (256 MiB).
 pub const DEFAULT_EDITED_THUMB_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Bumped whenever edited-thumbnail CPU rendering or cache-key semantics change so old
+/// Bumped whenever edited-thumbnail rendering or cache-key semantics change so old
 /// persisted `edited_thumb` rows are automatically invalidated on upgrade.
-pub const EDITED_THUMB_RENDERER_VERSION: u32 = 2;
+pub const EDITED_THUMB_RENDERER_VERSION: u32 = 3;
 
 /// Minimum interval (ms) before a hot `get_edited_thumb` refreshes `updated_at` in SQLite.
 const EDITED_THUMB_TOUCH_THROTTLE_MS: i64 = 60_000;

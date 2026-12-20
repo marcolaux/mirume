@@ -45,11 +45,14 @@ pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &st
 #[derive(Clone)]
 pub(crate) struct DbWriter {
     pub(crate) tx: std::sync::mpsc::Sender<DbJob>,
+    pending: Arc<AtomicUsize>,
 }
 
 impl DbWriter {
     pub(crate) fn spawn(library: Arc<Library>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<DbJob>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let pending_bg = Arc::clone(&pending);
         let _ = std::thread::Builder::new().name("mirume-db-writer".into()).spawn(move || {
             while let Ok(job) = rx.recv() {
                 let lib_ref = &*library;
@@ -60,18 +63,25 @@ impl DbWriter {
                     eprintln!("mirume: db writer job panicked: {msg}");
                     logging::error("db-writer", format!("job panicked: {msg}"));
                 }
+                pending_bg.fetch_sub(1, Ordering::AcqRel);
             }
         });
-        Self { tx }
+        Self { tx, pending }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0
     }
 
     /// Blocks until every job queued so far has run, or `timeout` passes. Used at quit.
     pub(crate) fn flush(&self, timeout: Duration) -> bool {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        self.pending.fetch_add(1, Ordering::AcqRel);
         if self.tx.send(Box::new(move |_| {
             let _ = done_tx.send(());
         })).is_err()
         {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
             return true;
         }
         done_rx.recv_timeout(timeout).is_ok()
@@ -79,7 +89,9 @@ impl DbWriter {
 
     /// Queues `job`; if the writer thread is gone, runs it here so no write is lost.
     pub(crate) fn submit(&self, library: &Library, job: impl FnOnce(&Library) + Send + 'static) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
         if let Err(std::sync::mpsc::SendError(job)) = self.tx.send(Box::new(job)) {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
             eprintln!("mirume: db writer channel closed; running write synchronously");
             logging::error("db-writer", "writer channel closed; running write synchronously");
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

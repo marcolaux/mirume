@@ -282,6 +282,9 @@ pub(crate) struct App {
     /// `item_key -> latest requested recipe_hash` across both `LiveThumbPreviewWorker` and
     /// `EditedThumbPool`, so a late stale `EditedThumbReady` never overwrites a newer render.
     pub(crate) latest_requested_edited_hash: HashMap<i64, String>,
+    /// `item_key -> recipe_hash` captured directly from the Viewer's GPU `DevelopEngine`
+    /// so slower camera-JPEG CPU fallback renders can never overwrite a pixel-exact RAW capture.
+    pub(crate) gpu_captured_edited_hash: HashMap<i64, String>,
     pub(crate) triage_undo: VecDeque<TriageBatchOp>,
     pub(crate) triage_redo: VecDeque<TriageBatchOp>,
 }
@@ -492,6 +495,18 @@ impl ApplicationHandler<UserEvent> for App {
             .collect();
         for wid in dirty_thumb_wins {
             self.schedule_edited_thumb_for_window(wid);
+        }
+        // Harvest any settled GPU-developed thumbnails captured asynchronously by ViewerRenderer
+        // (pixel-exact RAW demosaic, tone curve, lens correction, masks, LUTs) and hand them to
+        // `EditedThumbPool` for off-thread JPEG encoding + `thumbs.sqlite` persistence.
+        let mut captured_thumbs: Vec<(WindowId, mirume_viewer::DevelopedThumbCapture)> = Vec::new();
+        for (&wid, win) in &self.windows {
+            if let Some(cap) = win.layer.developed_thumb_slot().take() {
+                captured_thumbs.push((wid, cap));
+            }
+        }
+        for (wid, cap) in captured_thumbs {
+            self.handle_viewer_developed_thumb_capture(wid, cap);
         }
         let now = Instant::now();
 
@@ -1092,6 +1107,7 @@ fn main() {
         edited_thumb_pool,
         seeded_edited_thumbs: HashMap::new(),
         latest_requested_edited_hash: HashMap::new(),
+        gpu_captured_edited_hash: HashMap::new(),
         triage_undo: VecDeque::new(),
         triage_redo: VecDeque::new(),
         args,

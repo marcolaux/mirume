@@ -375,6 +375,24 @@ impl App {
         }
         let prev_connected = self.snapshot.team_status.connected;
         self.snapshot = snapshot;
+        // If a local edit write is still settling through `DbWriter` / `OWN_WRITE_RELOAD_DELAY`,
+        // preserve each window's committed active edit on the incoming snapshot so an older
+        // in-flight snapshot can never wipe the freshly rendered edited thumbnail back to neutral.
+        if self.own_write_reload_due.is_some() || self.db_writer.has_pending() {
+            let active_edits: Vec<(i64, bool, Option<String>)> = self
+                .windows
+                .values()
+                .filter_map(|w| {
+                    let e = w.active_edit.as_ref()?;
+                    let norm = e.recipe.normalized();
+                    let has_edit = !norm.is_identity();
+                    Some((e.item_key, has_edit, has_edit.then(|| norm.content_hash())))
+                })
+                .collect();
+            if !active_edits.is_empty() {
+                self.snapshot.patch_edit_in_memory(&active_edits);
+            }
+        }
         // Invalidate `seeded_edited_thumbs` whenever a photo's recipe hash changed or was
         // cleared (e.g. by Team Sync or DB refresh) so stale edited thumbnails re-render.
         let mut stale_seeded: Vec<i64> = Vec::new();
@@ -392,6 +410,7 @@ impl App {
         for k in stale_seeded {
             self.seeded_edited_thumbs.remove(&k);
             self.latest_requested_edited_hash.remove(&k);
+            self.gpu_captured_edited_hash.remove(&k);
         }
         if !cleared_edits.is_empty() {
             let neutral_hash = EditRecipe::default().content_hash();
@@ -493,6 +512,7 @@ impl App {
         let mut demands: Vec<ViewportThumbRequest> = Vec::new();
         let mut demand_pos: HashMap<i64, usize> = HashMap::new();
         let mut edited_to_seed: Vec<(i64, i64, bool)> = Vec::new();
+        let latest_requested = &self.latest_requested_edited_hash;
 
         let push_item = |it: &SessionItem,
                          prio: u8,
@@ -513,7 +533,11 @@ impl App {
                 let current_hash = snap.edit_recipe_hashes.get(&it.key).map(String::as_str).unwrap_or("");
                 if seeded.get(&it.key).map(String::as_str) != Some(current_hash) {
                     seeded.insert(it.key, current_hash.to_owned());
-                    edited_to_seed.push((it.key, master_key, it.kind == MediaKind::Raw));
+                    let already_in_flight = !current_hash.is_empty()
+                        && latest_requested.get(&it.key).map(String::as_str) == Some(current_hash);
+                    if !already_in_flight {
+                        edited_to_seed.push((it.key, master_key, it.kind == MediaKind::Raw));
+                    }
                 }
             }
             if let Some(&pos) = demand_pos.get(&master_key) {

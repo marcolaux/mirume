@@ -34,13 +34,15 @@ use mirume_video::{GpuVideoFrame, VideoRenderer};
 
 use crate::loader::{LoaderOptions, LoaderStats, PreviewLoader, PreviewProvider};
 use crate::model::{
-    AsShotWbSlot, HistogramSlot, ImageSizeSlot, MagnifierRequest, MonochromeSlot,
-    PointerSampleSlot, RenditionKey, ViewSlot, ViewerItem, ViewerView,
+    AsShotWbSlot, DevelopedThumbSlot, HistogramSlot, ImageSizeSlot, MagnifierRequest,
+    MonochromeSlot, PointerSampleSlot, RenditionKey, ViewSlot, ViewerItem, ViewerView,
 };
 use crate::raw_loader::{RawLoader, RawProvider};
 
-use develop_bridge::{DevelopSourceKey, DevelopedOutput, GpuEntry, StandInEntry, VideoLinearCache};
-use readback::{PointerReadbackSlot, make_readback_slot};
+use develop_bridge::{
+    DevelopSourceKey, DevelopedKey, DevelopedOutput, GpuEntry, StandInEntry, VideoLinearCache,
+};
+use readback::{PointerReadbackSlot, ReadbackState, ThumbReadbackSlot, make_readback_slot};
 use uniforms::{
     PaneSlot, create_viewer_pipeline, create_viewer_sampler, make_pane_slot, upload_texture,
 };
@@ -141,6 +143,9 @@ pub struct ViewerOptions {
     pub as_shot_wb_slot: Option<AsShotWbSlot>,
     /// Told whether the picture on screen carries colour ([`MonochromeSlot`]).
     pub monochrome_slot: Option<MonochromeSlot>,
+    /// Optional slot receiving asynchronously captured GPU-developed thumbnails
+    /// (`<= 512 px` sRGB RGBA8) so Grid/Filmstrip match the Viewer's exact RAW develop.
+    pub developed_thumb_slot: Option<DevelopedThumbSlot>,
     /// Optional fast stand-in thumbnail provider to eliminate blank grey
     /// frame-0 placeholders before `PreviewLoader` finishes decoding.
     pub standin_provider: Option<Arc<dyn ThumbStandInProvider>>,
@@ -157,6 +162,7 @@ impl std::fmt::Debug for ViewerOptions {
             .field("pointer_sample_slot", &self.pointer_sample_slot)
             .field("as_shot_wb_slot", &self.as_shot_wb_slot)
             .field("monochrome_slot", &self.monochrome_slot)
+            .field("developed_thumb_slot", &self.developed_thumb_slot)
             .field("has_standin_provider", &self.standin_provider.is_some())
             .finish()
     }
@@ -173,6 +179,7 @@ impl Default for ViewerOptions {
             pointer_sample_slot: None,
             as_shot_wb_slot: None,
             monochrome_slot: None,
+            developed_thumb_slot: None,
             standin_provider: None,
         }
     }
@@ -221,6 +228,9 @@ pub struct ViewerRenderer {
     pointer_sample_slot: PointerSampleSlot,
     as_shot_wb_slot: AsShotWbSlot,
     monochrome_slot: MonochromeSlot,
+    developed_thumb_slot: Option<DevelopedThumbSlot>,
+    thumb_readback: ThumbReadbackSlot,
+    thumb_captured_dev_key: Option<DevelopedKey>,
     pointer_readbacks: [PointerReadbackSlot; 2],
     pointer_next_slot: usize,
     histogram_key: Option<(DevelopSourceKey, u64)>,
@@ -296,6 +306,7 @@ impl ViewerRenderer {
         let pointer_sample_slot = options.pointer_sample_slot.clone().unwrap_or_default();
         let as_shot_wb_slot = options.as_shot_wb_slot.clone().unwrap_or_default();
         let monochrome_slot = options.monochrome_slot.clone().unwrap_or_default();
+        let developed_thumb_slot = options.developed_thumb_slot.clone();
         let pointer_readbacks = [make_readback_slot(device), make_readback_slot(device)];
 
         let standin_provider = options.standin_provider.clone();
@@ -320,6 +331,9 @@ impl ViewerRenderer {
             pointer_sample_slot,
             as_shot_wb_slot,
             monochrome_slot,
+            developed_thumb_slot,
+            thumb_readback: ThumbReadbackSlot::new(),
+            thumb_captured_dev_key: None,
             pointer_readbacks,
             pointer_next_slot: 0,
             histogram_key: None,
@@ -435,7 +449,21 @@ impl ViewerRenderer {
         self.hist_min_valid_tag = self.hist_next_tag.wrapping_add(1);
         self.hist_in_flight.clear();
         self.histogram_key = None;
+        self.thumb_captured_dev_key = None;
         self.pending = true;
+    }
+
+    /// Polls any in-flight non-blocking GPU thumbnail capture even when the viewer
+    /// is no longer the active layer (e.g. immediately after returning to Grid).
+    pub fn poll_thumb_readback(&mut self) {
+        if self.thumb_readback.state == ReadbackState::Mapping {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            self.harvest_thumb_readback();
+        }
+    }
+
+    pub fn has_pending_thumb_readback(&self) -> bool {
+        self.thumb_readback.state == ReadbackState::Mapping
     }
 
     /// Injects a decoded GPU video frame for `item_id` (useful for custom video
@@ -462,6 +490,7 @@ impl ViewerRenderer {
         self.pending
             || self.video_playing
             || hist_pending
+            || self.has_pending_thumb_readback()
             || self.loader.settled_count() != self.settled_seen
             || raw_changed
     }
@@ -535,6 +564,14 @@ impl ViewerLayer {
 
     pub fn clear_caches(&mut self) {
         self.renderer.clear_caches();
+    }
+
+    pub fn poll_thumb_readback(&mut self) {
+        self.renderer.poll_thumb_readback();
+    }
+
+    pub fn has_pending_thumb_readback(&self) -> bool {
+        self.renderer.has_pending_thumb_readback()
     }
 
     pub fn histogram_slot(&self) -> HistogramSlot {

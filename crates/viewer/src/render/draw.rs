@@ -50,10 +50,11 @@ impl ViewerRenderer {
             }
         }
 
-        // Non-blocking harvest of any completed 3×3 pointer or double-buffered histogram readback.
+        // Non-blocking harvest of any completed 3×3 pointer, histogram, or thumbnail readback.
         let _ = self.device.poll(wgpu::PollType::Poll);
         self.harvest_pointer_readbacks();
         self.harvest_histogram_readback();
+        self.harvest_thumb_readback();
 
         if is_primary {
             self.settled_seen = self.loader.settled_count();

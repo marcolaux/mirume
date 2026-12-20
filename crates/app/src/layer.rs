@@ -19,9 +19,9 @@ use mirume_grid::{
 use mirume_media::{DecodedImage, DecoderScratch, ThumbnailStore};
 use mirume_session::{Scheduler, priority};
 use mirume_viewer::{
-    AsShotWbSlot, FsPreviewProvider, HeroTransitionParams, HistogramSlot, ImageSizeSlot, MonochromeSlot,
-    MagnifierRequest, PointerSampleSlot, PreviewProvider, RawProvider, SandboxedRawProvider, ThumbStandInProvider,
-    ViewSlot as ViewerViewSlot, ViewerItem, ViewerLayer, ViewerOptions, ViewerRenderer,
+    AsShotWbSlot, DevelopedThumbSlot, FsPreviewProvider, HeroTransitionParams, HistogramSlot, ImageSizeSlot,
+    MagnifierRequest, MonochromeSlot, PointerSampleSlot, PreviewProvider, RawProvider, SandboxedRawProvider,
+    ThumbStandInProvider, ViewSlot as ViewerViewSlot, ViewerItem, ViewerLayer, ViewerOptions, ViewerRenderer,
     ViewerView,
 };
 
@@ -182,6 +182,7 @@ pub struct LayerHandle {
     pointer_sample_slot: PointerSampleSlot,
     as_shot_wb_slot: AsShotWbSlot,
     monochrome_slot: MonochromeSlot,
+    developed_thumb_slot: DevelopedThumbSlot,
 }
 
 impl LayerHandle {
@@ -215,6 +216,7 @@ impl LayerHandle {
             pointer_sample_slot: PointerSampleSlot::new(),
             as_shot_wb_slot: AsShotWbSlot::new(),
             monochrome_slot: MonochromeSlot::new(),
+            developed_thumb_slot: DevelopedThumbSlot::new(),
         }
     }
 
@@ -472,6 +474,11 @@ impl LayerHandle {
     /// Non-blocking 3×3 pointer RGB/zone readback slot populated by `ViewerRenderer`.
     pub fn pointer_sample_slot(&self) -> PointerSampleSlot {
         self.pointer_sample_slot.clone()
+    }
+
+    /// Asynchronously captured GPU-developed thumbnail slot populated by `ViewerRenderer`.
+    pub fn developed_thumb_slot(&self) -> DevelopedThumbSlot {
+        self.developed_thumb_slot.clone()
     }
 
     /// Camera As-Shot `(kelvin, tint)` slot populated by `ViewerRenderer` on RAW decode.
@@ -853,6 +860,7 @@ impl ContentLayer {
             pointer_sample_slot: Some(self.handle.pointer_sample_slot.clone()),
             as_shot_wb_slot: Some(self.handle.as_shot_wb_slot()),
             monochrome_slot: Some(self.handle.monochrome_slot()),
+            developed_thumb_slot: Some(self.handle.developed_thumb_slot()),
             standin_provider,
             ..ViewerOptions::default()
         };
@@ -993,6 +1001,11 @@ fn set_sub_viewport(pass: &mut wgpu::RenderPass<'_>, rect: PxRect) -> bool {
 
 impl Layer for ContentLayer {
     fn prepare(&mut self, frame: &FrameInfo<'_>) {
+        // Drain any in-flight non-blocking GPU thumbnail capture even if the user
+        // already returned to Grid mode before the 1-frame readback completed.
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.poll_thumb_readback();
+        }
         if self.handle.clear_media_caches.swap(false, Ordering::AcqRel) {
             self.handle.refresh_thumbs.store(false, Ordering::Release);
             if let Some(grid) = self.grid.as_mut() {
@@ -1264,6 +1277,7 @@ impl Layer for ContentLayer {
     fn animating(&self) -> bool {
         if self.handle.refresh_thumbs.load(Ordering::Acquire)
             || self.handle.clear_media_caches.load(Ordering::Acquire)
+            || self.viewer.as_ref().is_some_and(ViewerLayer::has_pending_thumb_readback)
         {
             return true;
         }

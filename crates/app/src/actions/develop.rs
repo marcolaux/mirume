@@ -21,7 +21,7 @@ use crate::wave3_actions::{
     set_color_range_on_recipe, set_luminance_range_on_recipe,
 };
 use crate::window::Win;
-use crate::workers::{LiveThumbJob, mark_own_write};
+use crate::workers::{CapturedThumbJob, LiveThumbJob, mark_own_write};
 use crate::workspace::apply_selective_paste;
 
 impl App {
@@ -46,7 +46,7 @@ impl App {
 
             Action::DevelopCommit(recipe) => {
                 let lib = Arc::clone(&self.library);
-                let mut edited: Option<(i64, bool)> = None;
+                let mut edited: Option<(i64, EditRecipe)> = None;
                 if let Some(win) = self.windows.get_mut(&id) {
                     let prev_layer_counts = win.active_edit.as_ref().map(|e| {
                         let layers = e.recipe.effective_mask_layers();
@@ -64,20 +64,13 @@ impl App {
                                 win.ui.push_toast(self.tr.t("toast-removed-mask"));
                             }
                         }
-                        edited = win.active_edit.as_ref().map(|e| (e.item_key, !e.recipe.normalized().is_identity()));
+                        edited = win.active_edit.as_ref().map(|e| (e.item_key, e.recipe.clone()));
                     }
                 }
-                // The edit badge follows at once; the library reload waits for the burst to settle.
-                if let Some((item_key, has_edit)) = edited {
-                    self.snapshot.patch_has_edit_in_memory(&[(item_key, has_edit)]);
-                    for win in self.windows.values_mut() {
-                        if let Some(it) = win.items.iter_mut().find(|it| it.key == item_key)
-                            && it.has_edit != has_edit
-                        {
-                            it.has_edit = has_edit;
-                            win.dirty = true;
-                        }
-                    }
+                // Keep both the edit badge and `edit_recipe_hashes` in sync immediately so
+                // returning to Grid never triggers a stale re-seed before DbWriter settles.
+                if let Some((item_key, committed_recipe)) = edited {
+                    self.sync_committed_edit_to_snapshot(item_key, &committed_recipe);
                 }
             }
 
@@ -1324,6 +1317,81 @@ impl App {
     }
 
 
+    /// Keeps `self.snapshot` (`has_edit` + `edit_recipe_hashes`) and all open windows'
+    /// `items` immediately synchronized with a locally committed recipe so returning to Grid
+    /// never sees a stale/empty recipe hash while `DbWriter` is still flushing to SQLite.
+    pub(crate) fn sync_committed_edit_to_snapshot(&mut self, item_key: i64, recipe: &EditRecipe) {
+        let norm = recipe.normalized();
+        let has_edit = !norm.is_identity();
+        let hash = has_edit.then(|| norm.content_hash());
+        if !has_edit {
+            self.gpu_captured_edited_hash.remove(&item_key);
+        }
+        self.snapshot.patch_edit_in_memory(&[(item_key, has_edit, hash)]);
+        for win in self.windows.values_mut() {
+            if let Some(it) = win.items.iter_mut().find(|it| it.key == item_key)
+                && it.has_edit != has_edit
+            {
+                it.has_edit = has_edit;
+                win.dirty = true;
+            }
+        }
+    }
+
+    /// Validates a settled GPU-developed thumbnail captured asynchronously by `ViewerRenderer`
+    /// (ignoring transient hover-preview recipes) and dispatches it to `EditedThumbPool` for
+    /// off-thread JPEG encoding and `thumbs.sqlite` persistence.
+    pub(crate) fn handle_viewer_developed_thumb_capture(
+        &mut self,
+        wid: WindowId,
+        cap: mirume_viewer::DevelopedThumbCapture,
+    ) {
+        let active_match = self.windows.get(&wid).and_then(|w| {
+            if w.hover_preview_active
+                && w.active_edit.as_ref().is_some_and(|e| e.item_key == cap.item_id)
+            {
+                return Some(Err(()));
+            }
+            w.active_edit.as_ref().and_then(|e| {
+                (e.item_key == cap.item_id && e.recipe.content_hash() == cap.recipe_hash)
+                    .then_some(Ok((e.file_key, e.recipe.process_version)))
+            })
+        });
+        let (master_key, process_version) = match active_match {
+            Some(Err(())) => return,
+            Some(Ok(v)) => v,
+            None => {
+                let matches_snapshot = self
+                    .snapshot
+                    .edit_recipe_hashes
+                    .get(&cap.item_id)
+                    .is_some_and(|h| h == &cap.recipe_hash);
+                let matches_requested = self
+                    .latest_requested_edited_hash
+                    .get(&cap.item_id)
+                    .is_some_and(|h| h == &cap.recipe_hash);
+                if !matches_snapshot && !matches_requested {
+                    return;
+                }
+                (
+                    self.snapshot.master_file_key(cap.item_id),
+                    EditRecipe::default().process_version,
+                )
+            }
+        };
+        self.latest_requested_edited_hash.insert(cap.item_id, cap.recipe_hash.clone());
+        self.gpu_captured_edited_hash.insert(cap.item_id, cap.recipe_hash.clone());
+        self.edited_thumb_pool.submit_captured(CapturedThumbJob {
+            item_key: cap.item_id,
+            master_key,
+            recipe_hash: cap.recipe_hash,
+            process_version: process_version as u32,
+            width: cap.width,
+            height: cap.height,
+            rgba: cap.rgba,
+        });
+    }
+
     pub(crate) fn schedule_edited_thumb_for_window(&mut self, id: WindowId) {
         let Some(job) = self.windows.get(&id).and_then(|w| {
             let e = w.active_edit.as_ref()?;
@@ -1350,6 +1418,14 @@ impl App {
             return;
         };
         let (item_key, master_key, recipe, ext, is_raw, as_shot_wb, compute_hist) = job;
+        self.sync_committed_edit_to_snapshot(item_key, &recipe);
+        let rhash = recipe.content_hash();
+        if !compute_hist
+            && !recipe.is_visually_neutral()
+            && self.gpu_captured_edited_hash.get(&item_key).is_some_and(|h| h == &rhash)
+        {
+            return;
+        }
         self.schedule_edited_thumb_with_context(item_key, master_key, recipe, ext, is_raw, as_shot_wb, compute_hist);
     }
 
@@ -1401,8 +1477,9 @@ impl App {
                     self.xmp_writer.write_develop(item.path.clone(), next.clone());
                 }
                 let has_edit = !next.is_identity();
+                let next_hash = has_edit.then(|| next.content_hash());
                 self.schedule_edited_thumb_for_item(target_key, next);
-                self.snapshot.patch_has_edit_in_memory(&[(target_key, has_edit)]);
+                self.snapshot.patch_edit_in_memory(&[(target_key, has_edit, next_hash)]);
                 self.sync_windows_from_current_snapshot();
                 self.refresh_snapshot(None);
             }
@@ -1415,7 +1492,7 @@ impl App {
         let mut active_updated: Option<(i64, EditRecipe)> = None;
         let mut master_payloads: Vec<(i64, OwnedEditPayload)> = Vec::new();
         let mut copy_payloads: Vec<(String, OwnedEditPayload)> = Vec::new();
-        let mut edit_patches: Vec<(i64, bool)> = Vec::with_capacity(selected_keys.len());
+        let mut edit_patches: Vec<(i64, bool, Option<String>)> = Vec::with_capacity(selected_keys.len());
         let mut thumb_jobs: Vec<(i64, EditRecipe)> = Vec::new();
 
         for item_key in selected_keys {
@@ -1436,7 +1513,9 @@ impl App {
             } else {
                 master_payloads.push((master_key, payload));
             }
-            edit_patches.push((item_key, !merged.is_identity()));
+            let has_edit = !merged.is_identity();
+            let merged_hash = has_edit.then(|| merged.content_hash());
+            edit_patches.push((item_key, has_edit, merged_hash));
             if self.settings.write_xmp_edits
                 && copy_id_owned.is_none()
                 && let Some(item) = self.snapshot.item_by_key(master_key)
@@ -1488,7 +1567,7 @@ impl App {
             win.dirty = true;
         }
 
-        self.snapshot.patch_has_edit_in_memory(&edit_patches);
+        self.snapshot.patch_edit_in_memory(&edit_patches);
         self.sync_windows_from_current_snapshot();
         self.refresh_snapshot(None);
     }

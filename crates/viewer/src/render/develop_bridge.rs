@@ -18,6 +18,7 @@ use mirume_video::ColorHookParams;
 use crate::model::{RenditionKey, ViewerItem, ViewerView};
 
 use super::ViewerRenderer;
+use super::readback::ReadbackState;
 use super::uniforms::upload_texture;
 
 /// Minimum interval between GPU histogram dispatches while a video is actively playing (~12.5 Hz).
@@ -285,7 +286,17 @@ impl ViewerRenderer {
             && (hist_key != self.histogram_key || self.histogram.latest().is_none());
         let dev_key = DevelopedKey { source: source_key, recipe_hash: rhash, wb_dragging: view.wb_dragging };
         let cache_hit = self.developed_cache.as_ref().is_some_and(|d| d.key == dev_key);
-        if (!need_develop || cache_hit) && !need_histogram {
+        let want_thumb_capture = self.developed_thumb_slot.is_some()
+            && need_develop
+            && !view.wb_dragging
+            && !view.crop_editing
+            && !eff_recipe.is_visually_neutral()
+            && self.thumb_readback.state == ReadbackState::Idle
+            && self.thumb_captured_dev_key != Some(dev_key)
+            && (!source_key.is_raw
+                || source_key.full_raw
+                || self.raw_loader.as_ref().is_none_or(|rl| rl.is_failed_rendition(rkey)));
+        if (!need_develop || cache_hit) && !need_histogram && !want_thumb_capture {
             return (cache_hit, false);
         }
 
@@ -351,12 +362,26 @@ impl ViewerRenderer {
                 self.hist_in_flight.push((tag, key));
             }
         }
+        let (dw, dh) = if matches!(orient, 5..=8) { (eh, ew) } else { (ew, eh) };
+        let (out_dw, out_dh) = GeometryMath::output_size(eff_recipe.geometry.as_ref(), (dw, dh));
         if need_develop && !cache_hit {
-            let (dw, dh) = if matches!(orient, 5..=8) { (eh, ew) } else { (ew, eh) };
-            let (out_dw, out_dh) = GeometryMath::output_size(eff_recipe.geometry.as_ref(), (dw, dh));
             self.render_develop_cache(dev_key, out_dw, out_dh, eff_recipe, view.wb_dragging);
         }
-        (self.developed_cache.as_ref().is_some_and(|d| d.key == dev_key), false)
+        let ready = self.developed_cache.as_ref().is_some_and(|d| d.key == dev_key);
+        if ready && want_thumb_capture {
+            let cap_hash = eff_recipe.content_hash();
+            self.enqueue_developed_thumb_capture(
+                active_item.id,
+                cap_hash,
+                source_key.full_raw,
+                out_dw,
+                out_dh,
+                eff_recipe,
+                view,
+            );
+            self.thumb_captured_dev_key = Some(dev_key);
+        }
+        (ready, false)
     }
 
     fn render_develop_cache(
@@ -703,7 +728,7 @@ fn view_develop_hash(view: &ViewerView, eff_recipe: &EditRecipe) -> u64 {
     h.finish()
 }
 
-fn mask_overlay_config_for_view(view: &ViewerView) -> mirume_develop::compositor::MaskOverlayConfig {
+pub(super) fn mask_overlay_config_for_view(view: &ViewerView) -> mirume_develop::compositor::MaskOverlayConfig {
     let alpha = (f32::from(view.mask_overlay_alpha_pct) / 100.0).clamp(0.0, 1.0);
     let (color, display) = match view.mask_overlay_style {
         crate::model::ViewerMaskOverlayStyle::Red => (

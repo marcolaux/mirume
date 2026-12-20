@@ -12,7 +12,8 @@ pub use loader::{
     PreviewProvider,
 };
 pub use model::{
-    AsShotWbSlot, CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MAX_ZOOM,
+    AsShotWbSlot, CompareMode, DevelopedThumbCapture, DevelopedThumbSlot, HistogramSlot,
+    ImageSizeSlot, MAX_COMPARE_SPLIT, MAX_ZOOM,
     MIN_COMPARE_SPLIT, MIN_ZOOM, MULTI_GAP_PTS, MULTI_MIN_CELL_PTS, MULTI_PAD_BOTTOM_PTS,
     MULTI_PAD_SIDE_PTS, MULTI_PAD_TOP_PTS, MagnifierRequest, MonochromeSlot, MultiGridLayout,
     PAN_DRAG_STALE_SECS, PAN_INERTIA_DECAY_RATE, PAN_INERTIA_MAX_SPEED,

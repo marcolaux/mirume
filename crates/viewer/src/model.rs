@@ -264,6 +264,45 @@ impl HistogramSlot {
     }
 }
 
+/// Settled GPU-developed sRGB RGBA8 thumbnail captured asynchronously from the
+/// viewer's active `DevelopEngine` output so grid/filmstrip thumbnails match the
+/// exact RAW demosaic, tone curve, lens correction, LUTs, and masks shown on screen.
+#[derive(Clone, Debug)]
+pub struct DevelopedThumbCapture {
+    pub item_id: i64,
+    pub recipe_hash: String,
+    pub full_raw: bool,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+/// Shared single-slot handoff of the latest asynchronously captured GPU-developed
+/// thumbnail from the render thread to the UI/app thread.
+#[derive(Clone, Default)]
+pub struct DevelopedThumbSlot(Arc<Mutex<Option<DevelopedThumbCapture>>>);
+
+impl std::fmt::Debug for DevelopedThumbSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let populated = self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        f.debug_struct("DevelopedThumbSlot").field("populated", &populated).finish()
+    }
+}
+
+impl DevelopedThumbSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, capture: DevelopedThumbCapture) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture);
+    }
+
+    pub fn take(&self) -> Option<DevelopedThumbCapture> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 

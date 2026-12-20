@@ -708,7 +708,7 @@ impl App {
                 }
                 self.mark_all_dirty();
             }
-            UserEvent::EditedThumbReady { file_key, recipe_hash, jpeg, rgba, histogram } => {
+            UserEvent::EditedThumbReady { file_key, recipe_hash, jpeg, rgba, histogram, from_gpu_viewer } => {
                 if self
                     .latest_requested_edited_hash
                     .get(&file_key)
@@ -716,9 +716,22 @@ impl App {
                 {
                     return;
                 }
+                if !from_gpu_viewer
+                    && jpeg.is_some()
+                    && self
+                        .gpu_captured_edited_hash
+                        .get(&file_key)
+                        .is_some_and(|captured| captured == &recipe_hash)
+                {
+                    return;
+                }
                 if jpeg.is_some() {
+                    if from_gpu_viewer {
+                        self.gpu_captured_edited_hash.insert(file_key, recipe_hash.clone());
+                    }
                     self.seeded_edited_thumbs.insert(file_key, recipe_hash.clone());
                 } else {
+                    self.gpu_captured_edited_hash.remove(&file_key);
                     self.seeded_edited_thumbs.remove(&file_key);
                 }
                 for win in self.windows.values_mut() {

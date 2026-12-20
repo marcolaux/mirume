@@ -212,6 +212,10 @@ impl RawLoader {
         st.in_flight.is_some_and(|k| k.id == id) || st.wanted.as_ref().is_some_and(|w| w.id == id)
     }
 
+    pub fn is_failed_rendition(&self, key: RenditionKey) -> bool {
+        lock(&self.shared.state).failed.contains(&key)
+    }
+
     pub fn clear_failed(&self) {
         lock(&self.shared.state).failed.clear();
     }

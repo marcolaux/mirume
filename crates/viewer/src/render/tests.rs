@@ -801,3 +801,92 @@ fn multi_image_grid_renders_distinct_tiles_preserves_edited_standin_and_scrolls(
     let p_lower = px_f32(&scrolled_px, tgt.row_bytes, 120, 200);
     assert!(p_lower[0] > 0.4 && p_lower[2] > 0.4, "scrolled lower tile must render magenta: {p_lower:?}");
 }
+
+#[test]
+fn developed_thumb_capture_delivers_edited_pixels_and_drains_via_poll_thumb_readback() {
+    use mirume_develop::{EditRecipe, Exposure};
+
+    let Ok(gpu) = GpuContext::new_headless() else {
+        return;
+    };
+    let thumb_slot = crate::model::DevelopedThumbSlot::new();
+
+    // Base preview is dark mid-grey ([60, 60, 60]); +2.0 EV edit lifts it well above 140.
+    let mut map = HashMap::new();
+    let mut base_rgba = Vec::with_capacity(64 * 48 * 4);
+    for _ in 0..(64 * 48) {
+        base_rgba.extend_from_slice(&[60, 60, 60, 255]);
+    }
+    map.insert(1i64, DecodedImage { width: 64, height: 48, rgba: base_rgba });
+    let provider = Arc::new(crate::loader::MemoryPreviews(Arc::new(map)));
+
+    let mut renderer = ViewerRenderer::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba16Float,
+        provider,
+        ViewerOptions {
+            developed_thumb_slot: Some(thumb_slot.clone()),
+            ..ViewerOptions::default()
+        },
+    );
+
+    let recipe = EditRecipe {
+        exposure: Some(Exposure { exposure: 2.0, ..Exposure::default() }),
+        ..Default::default()
+    };
+    let expected_hash = recipe.content_hash();
+
+    let mut model = ViewerModel::new();
+    model.set_items(Arc::new(vec![ViewerItem {
+        id: 1,
+        path: PathBuf::from("/p/test.jpg"),
+        kind: MediaKind::Image,
+        orientation: Some(1),
+    }]));
+    model.set_current(Some(0));
+    model.set_recipe(recipe, false);
+    model.publish();
+
+    // Prepare until the GPU develop renders and enqueues the async thumbnail capture,
+    // then drain via `poll_thumb_readback()` alone (simulating immediate return to Grid).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut cap = None;
+    loop {
+        let v = model.view_slot().latest().unwrap();
+        let st = renderer.prepare(&v, (200.0, 200.0));
+        if let Some(c) = thumb_slot.take() {
+            cap = Some(c);
+            break;
+        }
+        if st.ready && renderer.has_pending_thumb_readback() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "viewer never started developed thumb capture");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let cap = cap.unwrap_or_else(|| loop {
+        renderer.poll_thumb_readback();
+        if let Some(c) = thumb_slot.take() {
+            break c;
+        }
+        assert!(Instant::now() < deadline, "poll_thumb_readback never completed");
+        std::thread::sleep(Duration::from_millis(2));
+    });
+
+    assert_eq!(cap.item_id, 1);
+    assert_eq!(cap.recipe_hash, expected_hash);
+    assert_eq!((cap.width, cap.height), (64, 48));
+    assert_eq!(cap.rgba.len(), 64 * 48 * 4);
+    // sRGB 60 -> linear 0.0452; +2.0 EV (x4) -> linear 0.1808 -> sRGB ~118.
+    let mid = ((24 * 64 + 32) * 4) as usize;
+    assert!(
+        (110..=126).contains(&cap.rgba[mid])
+            && (110..=126).contains(&cap.rgba[mid + 1])
+            && (110..=126).contains(&cap.rgba[mid + 2]),
+        "captured developed thumbnail must reflect +2 EV edit (~118, not base 60), got {:?}",
+        &cap.rgba[mid..mid + 4]
+    );
+    assert!(!renderer.has_pending_thumb_readback());
+}

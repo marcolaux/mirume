@@ -7,22 +7,56 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mirume_video::{ColorHookParams, f16_to_f32};
 
 use crate::model::{
-    PointerSample, ViewerDiagnostics, ViewerView, image_rect, loupe_rect, loupe_zoom,
+    DevelopedThumbCapture, PointerSample, ViewerDiagnostics, ViewerView, image_rect, loupe_rect,
+    loupe_zoom,
 };
 
 use super::ViewerRenderer;
-use super::develop_bridge::TextureOrigin;
+use super::develop_bridge::{TextureOrigin, mask_overlay_config_for_view};
 use super::uniforms::{
     PreparedLoupe, Uniforms, make_bind_group, orient_uv_cpu, srgb_u8_to_linear, viewport_scissor,
 };
 
 pub(super) const READBACK_ROW_BYTES: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256 bytes >= 3 * 8 bytes
 pub(super) const READBACK_BUF_SIZE: u64 = (READBACK_ROW_BYTES * 3) as u64;
+pub(super) const DEVELOPED_THUMB_MAX_EDGE: u32 = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadbackState {
     Idle,
     Mapping,
+}
+
+pub(super) struct ThumbReadbackSlot {
+    pub(super) texture: Option<(u32, u32, wgpu::Texture)>,
+    pub(super) buffer: Option<(u64, wgpu::Buffer)>,
+    pub(super) state: ReadbackState,
+    pub(super) ready: Arc<AtomicBool>,
+    pub(super) ok: Arc<AtomicBool>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) bytes_per_row: u32,
+    pub(super) item_id: i64,
+    pub(super) recipe_hash: String,
+    pub(super) full_raw: bool,
+}
+
+impl ThumbReadbackSlot {
+    pub(super) fn new() -> Self {
+        Self {
+            texture: None,
+            buffer: None,
+            state: ReadbackState::Idle,
+            ready: Arc::new(AtomicBool::new(false)),
+            ok: Arc::new(AtomicBool::new(false)),
+            width: 0,
+            height: 0,
+            bytes_per_row: 0,
+            item_id: 0,
+            recipe_hash: String::new(),
+            full_raw: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,5 +480,166 @@ impl ViewerRenderer {
                 rb.ready.store(false, Ordering::Release);
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_developed_thumb_capture(
+        &mut self,
+        item_id: i64,
+        recipe_hash: String,
+        full_raw: bool,
+        out_w: u32,
+        out_h: u32,
+        eff_recipe: &mirume_develop::EditRecipe,
+        view: &ViewerView,
+    ) {
+        if self.thumb_readback.state != ReadbackState::Idle {
+            return;
+        }
+        let Some(eng) = self.develop.as_mut() else { return };
+        let long = out_w.max(out_h).max(1);
+        let (tw, th) = if long > DEVELOPED_THUMB_MAX_EDGE {
+            let s = f64::from(DEVELOPED_THUMB_MAX_EDGE) / f64::from(long);
+            (
+                ((f64::from(out_w) * s).round() as u32).clamp(1, DEVELOPED_THUMB_MAX_EDGE),
+                ((f64::from(out_h) * s).round() as u32).clamp(1, DEVELOPED_THUMB_MAX_EDGE),
+            )
+        } else {
+            (out_w.max(1), out_h.max(1))
+        };
+
+        let reuse_tex = self
+            .thumb_readback
+            .texture
+            .as_ref()
+            .is_some_and(|(w, h, _)| *w == tw && *h == th);
+        if !reuse_tex {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewer developed thumb srgb"),
+                size: wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            self.thumb_readback.texture = Some((tw, th, tex));
+        }
+
+        let Some((_, _, ref tex)) = self.thumb_readback.texture else { return };
+        let tv = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Render without mask-overlay tint so Grid/Filmstrip thumbnails show the clean edit.
+        eng.set_mask_overlay(mirume_develop::compositor::MaskOverlayConfig::default());
+        eng.render_into_view(
+            &tv,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            (tw, th),
+            mirume_develop::DevelopView::Fit,
+            eff_recipe,
+            mirume_develop::MomentsQuality::Full,
+        );
+        eng.set_mask_overlay(mask_overlay_config_for_view(view));
+
+        let unpadded_row = tw * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let bytes_per_row = unpadded_row.div_ceil(align) * align;
+        let required_bytes = u64::from(bytes_per_row) * u64::from(th);
+
+        let reuse_buf = self
+            .thumb_readback
+            .buffer
+            .as_ref()
+            .is_some_and(|(cap, _)| *cap >= required_bytes);
+        if !reuse_buf {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("viewer developed thumb readback"),
+                size: required_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.thumb_readback.buffer = Some((required_bytes, buf));
+        }
+        let Some((_, ref buf)) = self.thumb_readback.buffer else { return };
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("viewer developed thumb copy"),
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(th),
+                },
+            },
+            wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+
+        self.thumb_readback.width = tw;
+        self.thumb_readback.height = th;
+        self.thumb_readback.bytes_per_row = bytes_per_row;
+        self.thumb_readback.item_id = item_id;
+        self.thumb_readback.recipe_hash = recipe_hash;
+        self.thumb_readback.full_raw = full_raw;
+        self.thumb_readback.ready.store(false, Ordering::Release);
+        self.thumb_readback.ok.store(false, Ordering::Release);
+
+        let ready = Arc::clone(&self.thumb_readback.ready);
+        let ok = Arc::clone(&self.thumb_readback.ok);
+        buf.slice(0..required_bytes).map_async(wgpu::MapMode::Read, move |res| {
+            ok.store(res.is_ok(), Ordering::Release);
+            ready.store(true, Ordering::Release);
+        });
+        self.thumb_readback.state = ReadbackState::Mapping;
+    }
+
+    pub(super) fn harvest_thumb_readback(&mut self) {
+        if self.thumb_readback.state != ReadbackState::Mapping {
+            return;
+        }
+        if !self.thumb_readback.ready.load(Ordering::Acquire) {
+            return;
+        }
+        let ok = self.thumb_readback.ok.load(Ordering::Acquire);
+        if ok
+            && let Some((_, ref buf)) = self.thumb_readback.buffer
+        {
+            let w = self.thumb_readback.width as usize;
+            let h = self.thumb_readback.height as usize;
+            let stride = self.thumb_readback.bytes_per_row as usize;
+            let required = (stride * h) as u64;
+            if let Ok(mapped) = buf.slice(0..required).get_mapped_range() {
+                let row_bytes = w * 4;
+                let mut rgba = Vec::with_capacity(row_bytes * h);
+                for y in 0..h {
+                    let start = y * stride;
+                    rgba.extend_from_slice(&mapped[start..start + row_bytes]);
+                }
+                drop(mapped);
+                if let Some(slot) = &self.developed_thumb_slot {
+                    slot.set(DevelopedThumbCapture {
+                        item_id: self.thumb_readback.item_id,
+                        recipe_hash: std::mem::take(&mut self.thumb_readback.recipe_hash),
+                        full_raw: self.thumb_readback.full_raw,
+                        width: self.thumb_readback.width,
+                        height: self.thumb_readback.height,
+                        rgba: Arc::from(rgba),
+                    });
+                }
+            }
+            buf.unmap();
+        }
+        self.thumb_readback.state = ReadbackState::Idle;
+        self.thumb_readback.ready.store(false, Ordering::Release);
     }
 }

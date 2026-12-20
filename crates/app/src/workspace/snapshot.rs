@@ -226,10 +226,20 @@ impl LibrarySnapshot {
     }
 
     /// Updates `has_edit` flags in place on `self.items`.
-    pub fn patch_has_edit_in_memory(&mut self, updates: &[(i64, bool)]) {
-        for &(item_key, has_edit) in updates {
-            if let Some(it) = self.item_by_key_mut(item_key) {
-                it.has_edit = has_edit;
+    /// Updates both `has_edit` on `self.items` and `self.edit_recipe_hashes` in place so
+    /// immediate Grid returns never see a stale/missing recipe hash before `DbWriter` +
+    /// `SnapshotWorker` finish reloading from SQLite.
+    pub fn patch_edit_in_memory(&mut self, updates: &[(i64, bool, Option<String>)]) {
+        for (item_key, has_edit, recipe_hash) in updates {
+            if let Some(it) = self.item_by_key_mut(*item_key) {
+                it.has_edit = *has_edit;
+            }
+            if *has_edit {
+                if let Some(hash) = recipe_hash {
+                    self.edit_recipe_hashes.insert(*item_key, hash.clone());
+                }
+            } else {
+                self.edit_recipe_hashes.remove(item_key);
             }
         }
     }
