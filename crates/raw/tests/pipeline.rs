@@ -240,7 +240,7 @@ fn bayer_xtrans_gpu_cpu_parity() {
         [-0.4287, 1.2460, 0.2028],
         [-0.0908, 0.2162, 0.5668],
     ];
-    let cam_to_srgb = cam_to_srgb_from_dng(dng_cm, None);
+    let cam_to_srgb = cam_to_srgb_from_dng(dng_cm, None, None);
 
     let bayer = synth_mosaic(64, 48, CfaPattern::RGGB, [2.15, 1.0, 1.55], cam_to_srgb, false);
     let params = RawRenderParams::from_meta(&bayer.meta);
@@ -459,7 +459,7 @@ fn linear_rgb_dng_roundtrip_and_gpu_cpu_parity() {
         [-0.4287, 1.2460, 0.2028],
         [-0.0908, 0.2162, 0.5668],
     ];
-    let cam_to_srgb = cam_to_srgb_from_dng(dng_cm, None);
+    let cam_to_srgb = cam_to_srgb_from_dng(dng_cm, None, None);
 
     let mut pixels = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h {
@@ -652,7 +652,7 @@ fn tiled_gpu_demosaic_exceeding_2048_matches_untiled_cpu_seam_free() {
         [-0.4287, 1.2460, 0.2028],
         [-0.0908, 0.2162, 0.5668],
     ];
-    let cam_to_srgb = cam_to_srgb_from_dng(dng_cm, None);
+    let cam_to_srgb = cam_to_srgb_from_dng(dng_cm, None, None);
 
     // 1. Wide Bayer (>2048 width) crossing horizontal tile seam at x = 2048 with non-zero active origin.
     let bayer_wide = synth_mosaic(2144, 64, CfaPattern::RGGB, [2.1, 1.0, 1.5], cam_to_srgb, true);

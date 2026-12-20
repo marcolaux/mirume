@@ -773,7 +773,7 @@ mod libraw_ffi {
                     fm2,
                 );
                 return (
-                    cam_to_srgb_from_dng(interp.color_matrix, interp.forward_matrix),
+                    cam_to_srgb_from_dng(interp.color_matrix, interp.forward_matrix, Some(as_shot_wb)),
                     interp.kelvin,
                     interp.tint,
                 );
@@ -782,7 +782,7 @@ mod libraw_ffi {
                 Some((k, t)) => (Some(k), Some(t)),
                 None => (None, None),
             };
-            return (cam_to_srgb_from_dng(cm1, fm1), k, t);
+            return (cam_to_srgb_from_dng(cm1, fm1, Some(as_shot_wb)), k, t);
         }
         let cam_xyz_nonzero = r.cam_xyz.iter().flatten().any(|&v| v.abs() > 1e-6);
         let (k, t) = if cam_xyz_nonzero {
@@ -1435,7 +1435,7 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
             let interp =
                 interpolate_dual_illuminant(as_shot_wb, m1, illum1, m2, illum2, fm1, fm2);
             (
-                cam_to_srgb_from_dng(interp.color_matrix, interp.forward_matrix),
+                cam_to_srgb_from_dng(interp.color_matrix, interp.forward_matrix, Some(as_shot_wb)),
                 interp.kelvin,
                 interp.tint,
             )
@@ -1444,7 +1444,7 @@ pub fn unpack_basic_dng(bytes: &[u8]) -> Result<RawFrame, RawError> {
                 Some((k, t)) => (Some(k), Some(t)),
                 None => (None, None),
             };
-            (cam_to_srgb_from_dng(m1, fm1), k, t)
+            (cam_to_srgb_from_dng(m1, fm1, Some(as_shot_wb)), k, t)
         }
     } else {
         (Mat3::IDENTITY.to_f32(), None, None)

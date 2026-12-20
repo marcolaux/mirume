@@ -71,6 +71,14 @@ pub const XYZ_D65_TO_SRGB: Mat3 = Mat3([
     [0.0556434, -0.2040259, 1.0572252],
 ]);
 
+/// Bradford cone-response matrix (`M_BFD`: CIE XYZ -> LMS cone responses),
+/// matching the DNG SDK (`MapWhiteMatrix`).
+pub const BRADFORD_CONE: Mat3 = Mat3([
+    [0.8951, 0.2664, -0.1614],
+    [-0.7502, 1.7135, 0.0367],
+    [0.0389, -0.0685, 1.0296],
+]);
+
 /// Bradford chromatic adaptation matrix from D50 (DNG PCS) to D65 (sRGB / Rec.709).
 pub const BRADFORD_D50_TO_D65: Mat3 = Mat3([
     [0.9555766, -0.0230393, 0.0631636],
@@ -87,6 +95,22 @@ pub const D65_WHITE: [f64; 3] = [0.95047, 1.0, 1.08883];
 /// CIE XYZ (D50) -> linear sRGB (D65), with Bradford adaptation folded in.
 pub fn xyz_d50_to_srgb() -> Mat3 {
     XYZ_D65_TO_SRGB.mul_mat(BRADFORD_D50_TO_D65)
+}
+
+/// Computes the Bradford chromatic adaptation matrix mapping CIE XYZ under
+/// `src_white` to CIE XYZ under `dst_white`. Returns `None` if either white
+/// point has non-finite or non-positive cone responses.
+pub fn bradford_adapt(src_white: [f64; 3], dst_white: [f64; 3]) -> Option<Mat3> {
+    let src_cone = BRADFORD_CONE.mul_vec(src_white);
+    let dst_cone = BRADFORD_CONE.mul_vec(dst_white);
+    if src_cone.iter().any(|&v| !v.is_finite() || v <= 1e-6)
+        || dst_cone.iter().any(|&v| !v.is_finite() || v <= 1e-6)
+    {
+        return None;
+    }
+    let inv = BRADFORD_CONE.inverse()?;
+    let scale = [dst_cone[0] / src_cone[0], dst_cone[1] / src_cone[1], dst_cone[2] / src_cone[2]];
+    Some(inv.mul_mat(diag(scale)).mul_mat(BRADFORD_CONE))
 }
 
 fn diag(v: [f64; 3]) -> Mat3 {
@@ -108,33 +132,54 @@ pub fn normalise_white_balance(m: Mat3) -> Mat3 {
 }
 
 /// Derives a normalised WB-balanced `cam_to_srgb` (D65) matrix from a DNG
-/// `ColorMatrix` (`XYZ_D50 -> Camera_raw`) and optional `ForwardMatrix`
-/// (`Camera_WB -> XYZ_D50`).
+/// `ColorMatrix` (`XYZ -> Camera_raw`), optional `ForwardMatrix`
+/// (`Camera_WB -> XYZ_D50`), and optional `as_shot_wb` multipliers (`[R, G, B]`).
 ///
-/// When `forward_matrix` is present (modern DNG profiles / Adobe DCP), it maps
-/// white-balanced camera RGB directly to CIE XYZ D50, which is then adapted to
-/// linear sRGB D65. Otherwise `ColorMatrix` maps `XYZ_D50` to **un-balanced**
-/// camera RGB, so the native camera neutral `n = ColorMatrix * D50_WHITE` must
-/// be folded in (`ColorMatrix^-1 * diag(n)`) before multiplying by
-/// `xyz_d50_to_srgb()` — otherwise white-balanced camera RGB gets distorted by
-/// the un-balanced green gain ratio.
+/// Per the DNG specification (Chapter 6):
+/// - When `forward_matrix` is present, it already maps white-balanced camera RGB
+///   directly to CIE XYZ D50 (PCS), which is then Bradford-adapted to sRGB D65.
+/// - Otherwise `ColorMatrix` maps scene-illuminant CIE XYZ to **un-balanced**
+///   camera RGB. Given `as_shot_wb`, `CameraNeutral = [1/wb_r, 1/wb_g, 1/wb_b]`
+///   gives the scene white point `XYZ_scene_white = ColorMatrix^-1 * CameraNeutral`,
+///   so `cam_to_srgb = XYZ_D65_TO_SRGB * Bradford(XYZ_scene_white -> D65) * ColorMatrix^-1 * diag(CameraNeutral)`.
+///   (Adapting `XYZ_scene_white -> D50 -> D65` collapses algebraically to a single
+///   Bradford adaptation `XYZ_scene_white -> D65`.)
+/// - When `as_shot_wb` is absent or yields a degenerate white point, falls back
+///   to assuming a D50 neutral (`ColorMatrix * D50_WHITE`).
 pub fn cam_to_srgb_from_dng(
     color_matrix_xyz_to_cam: [[f64; 3]; 3],
     forward_matrix_cam_to_xyz_d50: Option<[[f64; 3]; 3]>,
+    as_shot_wb: Option<[f32; 3]>,
 ) -> [[f32; 3]; 3] {
-    let cam_to_xyz_d50 = match forward_matrix_cam_to_xyz_d50 {
-        Some(fm) => Mat3(fm),
-        None => {
-            let cm = Mat3(color_matrix_xyz_to_cam);
-            match cm.inverse() {
-                Some(inv) => {
-                    let neutral = cm.mul_vec(D50_WHITE);
-                    inv.mul_mat(diag(neutral))
-                }
-                None => Mat3::IDENTITY,
-            }
-        }
+    if let Some(fm) = forward_matrix_cam_to_xyz_d50 {
+        let cam_to_srgb = xyz_d50_to_srgb().mul_mat(Mat3(fm));
+        return normalise_white_balance(cam_to_srgb).to_f32();
+    }
+
+    let cm = Mat3(color_matrix_xyz_to_cam);
+    let Some(inv) = cm.inverse() else {
+        return Mat3::IDENTITY.to_f32();
     };
+
+    if let Some(wb) = as_shot_wb
+        && wb.iter().all(|&v| v.is_finite() && v > 1e-6)
+    {
+        let neutral = [
+            1.0 / f64::from(wb[0]),
+            1.0 / f64::from(wb[1]),
+            1.0 / f64::from(wb[2]),
+        ];
+        let scene_white_xyz = inv.mul_vec(neutral);
+        if let Some(adapt) = bradford_adapt(scene_white_xyz, D65_WHITE) {
+            let cam_to_xyz_d65 = adapt.mul_mat(inv.mul_mat(diag(neutral)));
+            let cam_to_srgb = XYZ_D65_TO_SRGB.mul_mat(cam_to_xyz_d65);
+            return normalise_white_balance(cam_to_srgb).to_f32();
+        }
+    }
+
+    // Fallback when no usable as-shot WB is available: assume D50 neutral.
+    let neutral_d50 = cm.mul_vec(D50_WHITE);
+    let cam_to_xyz_d50 = inv.mul_mat(diag(neutral_d50));
     let cam_to_srgb = xyz_d50_to_srgb().mul_mat(cam_to_xyz_d50);
     normalise_white_balance(cam_to_srgb).to_f32()
 }
@@ -538,7 +583,7 @@ mod tests {
     fn dng_matrix_preserves_neutral_white() {
         // Representative Ricoh GR III DNG ColorMatrix2 (D65).
         let cm = [[0.6003, -0.1387, -0.0760], [-0.4614, 1.2728, 0.2065], [-0.0655, 0.1463, 0.5823]];
-        let m = cam_to_srgb_from_dng(cm, None);
+        let m = cam_to_srgb_from_dng(cm, None, None);
         for row in m {
             let sum = row[0] + row[1] + row[2];
             assert!((sum - 1.0).abs() < 1e-5, "neutral white drifted: {row:?}");
@@ -548,6 +593,115 @@ mod tests {
         assert!((m[0][0] - 1.75).abs() < 0.1, "red diag off: {m:?}");
         assert!((m[1][1] - 1.51).abs() < 0.1, "green diag off: {m:?}");
         assert!((m[2][2] - 1.46).abs() < 0.1, "blue diag off: {m:?}");
+    }
+
+    #[test]
+    fn bradford_adapt_matches_d50_to_d65_constant() {
+        let adapted = bradford_adapt(D50_WHITE, D65_WHITE).expect("valid D50->D65");
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!(
+                    (adapted.0[r][c] - BRADFORD_D50_TO_D65.0[r][c]).abs() < 1e-6,
+                    "mismatch at [{r}][{c}]: {} vs {}",
+                    adapted.0[r][c],
+                    BRADFORD_D50_TO_D65.0[r][c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dng_matrix_uses_scene_white_bradford_adaptation() {
+        // Sigma fp ColorMatrix2 (D65) with no ForwardMatrix.
+        let cm_d65 = [
+            [0.8252, -0.2044, -0.1744],
+            [-0.4961, 1.1648, 0.0631],
+            [-0.1156, 0.1607, 0.3607],
+        ];
+
+        // 1. At exact D50 WB, scene-white adaptation matches the D50 fallback.
+        let n_d50 = Mat3(cm_d65).mul_vec(D50_WHITE);
+        let wb_d50 = [(n_d50[1] / n_d50[0]) as f32, 1.0, (n_d50[1] / n_d50[2]) as f32];
+        let m_d50 = cam_to_srgb_from_dng(cm_d65, None, Some(wb_d50));
+        let m_fallback = cam_to_srgb_from_dng(cm_d65, None, None);
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!(
+                    (m_d50[r][c] - m_fallback[r][c]).abs() < 1e-5,
+                    "D50 WB drifted from fallback at [{r}][{c}]: {} vs {}",
+                    m_d50[r][c],
+                    m_fallback[r][c]
+                );
+            }
+        }
+
+        // 2. At exact D65 WB, Bradford(D65->D65) is identity, matching cam_to_srgb_from_xyz_d65.
+        let n_d65 = Mat3(cm_d65).mul_vec(D65_WHITE);
+        let wb_d65 = [(n_d65[1] / n_d65[0]) as f32, 1.0, (n_d65[1] / n_d65[2]) as f32];
+        let m_d65 = cam_to_srgb_from_dng(cm_d65, None, Some(wb_d65));
+        let m_xyz_d65 = cam_to_srgb_from_xyz_d65(cm_d65);
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!(
+                    (m_d65[r][c] - m_xyz_d65[r][c]).abs() < 1e-5,
+                    "D65 WB drifted from xyz_d65 at [{r}][{c}]: {} vs {}",
+                    m_d65[r][c],
+                    m_xyz_d65[r][c]
+                );
+            }
+        }
+
+        // 3. On the Sigma fp D65 as-shot WB, red->blue crosstalk drops from ~0.103 to ~0.058.
+        let wb_sigma = [1.0 / 0.50693_f32, 1.0, 1.0 / 0.59813_f32];
+        let m_sigma = cam_to_srgb_from_dng(cm_d65, None, Some(wb_sigma));
+        for row in m_sigma {
+            assert!((row[0] + row[1] + row[2] - 1.0).abs() < 1e-5);
+        }
+        assert!(
+            (m_sigma[2][0] - 0.0576).abs() < 0.005,
+            "expected DNG-spec red->blue ~0.058, got {}",
+            m_sigma[2][0]
+        );
+
+        // 4. At Std A (2856 K), a chromatic sample adapted to D65 recovers exact linear sRGB.
+        let cm_a = [
+            [1.4643, -0.7511, -0.5102],
+            [-0.3330, 1.1711, -0.0604],
+            [-0.0760, 0.1661, 0.5962],
+        ];
+        let xyz_a = [0.44757 / 0.40745, 1.0, (1.0 - 0.44757 - 0.40745) / 0.40745];
+        let n_a = Mat3(cm_a).mul_vec(xyz_a);
+        let wb_a = [(n_a[1] / n_a[0]) as f32, 1.0, (n_a[1] / n_a[2]) as f32];
+        let m_a = cam_to_srgb_from_dng(cm_a, None, Some(wb_a));
+        // Synthesise a camera pixel from a known scene XYZ under Std A.
+        let sample_xyz_a = [0.40, 0.25, 0.08];
+        let cam_raw = Mat3(cm_a).mul_vec(sample_xyz_a);
+        let cam_wb = [
+            cam_raw[0] * f64::from(wb_a[0]),
+            cam_raw[1] * f64::from(wb_a[1]),
+            cam_raw[2] * f64::from(wb_a[2]),
+        ];
+        let got_srgb = [
+            m_a[0][0] as f64 * cam_wb[0] + m_a[0][1] as f64 * cam_wb[1] + m_a[0][2] as f64 * cam_wb[2],
+            m_a[1][0] as f64 * cam_wb[0] + m_a[1][1] as f64 * cam_wb[1] + m_a[1][2] as f64 * cam_wb[2],
+            m_a[2][0] as f64 * cam_wb[0] + m_a[2][1] as f64 * cam_wb[1] + m_a[2][2] as f64 * cam_wb[2],
+        ];
+        let expected_xyz_d65 = bradford_adapt(xyz_a, D65_WHITE).unwrap().mul_vec(sample_xyz_a);
+        let expected_srgb = XYZ_D65_TO_SRGB.mul_vec(expected_xyz_d65);
+        // White-balanced scaling divides by n_a[1] (green channel of Std A white), so ratios match.
+        let scale = n_a[1];
+        for c in 0..3 {
+            assert!(
+                (got_srgb[c] / scale - expected_srgb[c]).abs() < 1e-4,
+                "Std A channel {c} mismatch: got {} vs expected {}",
+                got_srgb[c] / scale,
+                expected_srgb[c]
+            );
+        }
+
+        // 5. Invalid/degenerate WB falls back safely without NaN/Inf.
+        let m_bad = cam_to_srgb_from_dng(cm_d65, None, Some([0.0, 1.0, f32::NAN]));
+        assert_eq!(m_bad, m_fallback);
     }
 
     #[test]
