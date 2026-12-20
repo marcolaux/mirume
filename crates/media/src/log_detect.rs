@@ -19,7 +19,8 @@ use mirume_fsio::SourceFs;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::full_meta::{cicp_primaries_name, cicp_transfer_name, iter_boxes, parse_meta_box, read_moov_box};
+use crate::container::{iter_boxes, read_moov_box};
+use crate::full_meta::{cicp_primaries_name, cicp_transfer_name, parse_meta_box};
 use crate::log_color::LogProfile;
 
 /// How strongly we trust a LOG detection result.

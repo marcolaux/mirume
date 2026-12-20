@@ -87,49 +87,7 @@ pub fn decode_display3(c: [f32; 3]) -> [f32; 3] {
     [decode_display_scalar(c[0]), decode_display_scalar(c[1]), decode_display_scalar(c[2])]
 }
 
-#[inline]
-fn signed_cbrt(v: f32) -> f32 {
-    let a = v.abs();
-    if a < 1e-12 {
-        return 0.0;
-    }
-    let s = if v >= 0.0 { 1.0 } else { -1.0 };
-    s * a.powf(1.0 / 3.0)
-}
-
-#[inline]
-#[allow(clippy::excessive_precision)]
-pub fn to_oklab(c: [f32; 3]) -> [f32; 3] {
-    let l = signed_cbrt(0.4122214708 * c[0] + 0.5363325363 * c[1] + 0.0514459929 * c[2]);
-    let m = signed_cbrt(0.2119034982 * c[0] + 0.6806995451 * c[1] + 0.1073969566 * c[2]);
-    let s = signed_cbrt(0.0883024619 * c[0] + 0.2817188376 * c[1] + 0.6299787005 * c[2]);
-    [
-        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
-    ]
-}
-
-#[inline]
-pub fn ok_hue(lab: [f32; 3]) -> f32 {
-    if lab[1].hypot(lab[2]) > 1e-6 { lab[2].atan2(lab[1]) } else { 0.0 }
-}
-
-#[inline]
-#[allow(clippy::excessive_precision)]
-pub fn from_oklab(lab: [f32; 3]) -> [f32; 3] {
-    let l = lab[0] + 0.3963377774 * lab[1] + 0.2158037573 * lab[2];
-    let m = lab[0] - 0.1055613458 * lab[1] - 0.0638541728 * lab[2];
-    let s = lab[0] - 0.0894841775 * lab[1] - 1.2914855480 * lab[2];
-    let l3 = l * l * l;
-    let m3 = m * m * m;
-    let s3 = s * s * s;
-    [
-        4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
-        -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
-        -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3,
-    ]
-}
+pub use crate::color_math::{from_oklab, ok_hue, to_oklab};
 
 #[inline]
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {

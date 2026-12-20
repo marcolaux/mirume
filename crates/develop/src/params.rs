@@ -21,7 +21,7 @@ pub const LLAP_MAX_LOG: f32 = 4.0;
 /// `log2(0.18)` mid-grey pivot.
 pub const PIVOT: f32 = -2.473931;
 /// Rec.709 / linear sRGB luminance weights.
-pub const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+pub use crate::color_math::LUMA;
 
 /// Packed local adjustment layer shared identically by WGSL and CPU.
 #[repr(C)]

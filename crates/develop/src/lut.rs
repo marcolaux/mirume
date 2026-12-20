@@ -695,26 +695,22 @@ impl LutAdapter {
 
 #[inline]
 fn srgb_to_lin_f32(v: f32) -> f32 {
-    let x = v.max(0.0);
-    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    crate::color_math::srgb_to_linear_nonneg(v)
 }
 
 #[inline]
 fn lin_to_srgb_f32(v: f32) -> f32 {
-    let x = v.max(0.0);
-    if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+    crate::color_math::linear_to_srgb(v)
 }
 
 #[inline]
 fn bt709_to_lin_f32(v: f32) -> f32 {
-    let x = v.max(0.0);
-    if x < 0.081 { x / 4.5 } else { ((x + 0.099) / 1.099).powf(1.0 / 0.45) }
+    crate::color_math::bt709_to_linear(v)
 }
 
 #[inline]
 fn lin_to_bt709_f32(v: f32) -> f32 {
-    let x = v.max(0.0);
-    if x < 0.018 { 4.5 * x } else { 1.099 * x.powf(0.45) - 0.099 }
+    crate::color_math::linear_to_bt709(v)
 }
 
 // ---- LUT Resolution & Bundled spektrafilm Registry --------------------------------

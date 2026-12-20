@@ -11,16 +11,20 @@
 //!   `HH:MM:SS:FF`, `colr`, `udta`/`ilst`) metadata groups.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 
 use mirume_core::MediaKind;
 use mirume_fsio::{SourceFile, SourceFs, read_prefix};
 
+use crate::container::{
+    CANON_CR3_MOOV_UUID, be16, be32, be64, iter_boxes, iter_jpeg_segments, normalize_tiff_header_in_place, read_full,
+    read_moov_box,
+};
+
 const CACHE_CAPACITY: usize = 48;
 const STILL_PREFIX_BYTES: usize = 1024 * 1024;
-const MAX_MOOV_BYTES: u64 = 8 * 1024 * 1024;
 const MAC_EPOCH_OFFSET: f64 = 2_082_844_800.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,47 +333,24 @@ fn parse_jpeg_segments(
     parsed_exif: &mut Option<exif::Exif>,
     iptc_entries: &mut BTreeMap<String, String>,
 ) {
-    let mut at = 2usize;
-    while at + 4 <= data.len() {
-        if data[at] != 0xFF {
-            break;
-        }
-        let marker = data[at + 1];
-        if marker == 0xFF {
-            at += 1;
-            continue;
-        }
-        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            at += 2;
-            continue;
-        }
-        let len = be16(&data[at + 2..at + 4]) as usize;
-        let body = at + 4;
-        let end = at + 2 + len;
-        if end > data.len() {
-            break;
-        }
+    for (marker, body) in iter_jpeg_segments(data) {
         // APP1: EXIF
-        if marker == 0xE1 && parsed_exif.is_none() && data.get(body..body + 6) == Some(b"Exif\0\0") {
-            *parsed_exif = exif::Reader::new().read_raw(data[body + 6..end].to_vec()).ok();
+        if marker == 0xE1 && parsed_exif.is_none() && body.starts_with(b"Exif\0\0") {
+            *parsed_exif = exif::Reader::new().read_raw(body[6..].to_vec()).ok();
         }
         // APP13: Photoshop 3.0 -> 8BIM resource 0x0404 (IPTC-NAA)
-        if marker == 0xED && data.get(body..body + 14) == Some(b"Photoshop 3.0\0") {
-            parse_photoshop_8bim(&data[body + 14..end], iptc_entries);
+        if marker == 0xED && body.starts_with(b"Photoshop 3.0\0") {
+            parse_photoshop_8bim(&body[14..], iptc_entries);
         }
         // SOF markers for dimensions
-        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && body + 5 <= end {
-            let h = be16(&data[body + 1..body + 3]);
-            let w = be16(&data[body + 3..body + 5]);
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && body.len() >= 5 {
+            let h = be16(&body[1..3]);
+            let w = be16(&body[3..5]);
             if w > 0 && h > 0 {
                 image_entries.entry("PixelWidth".into()).or_insert_with(|| w.to_string());
                 image_entries.entry("PixelHeight".into()).or_insert_with(|| h.to_string());
             }
         }
-        if marker == 0xDA {
-            break;
-        }
-        at = end;
     }
 }
 
@@ -569,27 +550,9 @@ fn identify_maker_note_vendor(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn normalize_tiff_header_in_place(head: &mut [u8]) -> bool {
-    let Some(magic) = head.get(0..4) else {
-        return false;
-    };
-    match magic {
-        b"II*\0" | b"MM\0*" => true,
-        b"IIU\0" | b"IIRO" | b"IIRS" => {
-            head[2] = 0x2A;
-            head[3] = 0;
-            true
-        }
-        _ => false,
-    }
-}
-
-const CANON_CR3_UUID: [u8; 16] =
-    [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
-
 fn extract_cr3_exif(moov: &[u8], out: &mut Option<exif::Exif>) {
     for (kind, body) in iter_boxes(moov) {
-        if kind == b"uuid" && body.len() >= 16 && body[..16] == CANON_CR3_UUID {
+        if kind == b"uuid" && body.len() >= 16 && body[..16] == CANON_CR3_MOOV_UUID {
             for (k, b) in iter_boxes(&body[16..]) {
                 if matches!(k, b"CMT1" | b"CMT2")
                     && out.is_none()
@@ -648,46 +611,6 @@ fn read_video_metadata(file: &mut SourceFile, file_size: u64) -> FullMetadata {
     } else {
         FullMetadata { groups, failure: None }
     }
-}
-
-pub(crate) fn read_moov_box(file: &mut SourceFile) -> io::Result<Vec<u8>> {
-    let len = file.len()?;
-    let mut at = 0u64;
-    for _ in 0..64 {
-        if at + 8 > len {
-            break;
-        }
-        let mut h = [0u8; 16];
-        file.seek(SeekFrom::Start(at))?;
-        let n = read_full(file, &mut h)?;
-        if n < 8 {
-            break;
-        }
-        let mut size = u64::from(be32(&h[0..4]));
-        let mut header = 8u64;
-        if size == 1 && n == 16 {
-            size = be64(&h[8..16]);
-            header = 16;
-        } else if size == 0 {
-            size = len - at;
-        }
-        if size < header || at + size > len {
-            break;
-        }
-        if &h[4..8] == b"moov" {
-            let body = size - header;
-            if body > MAX_MOOV_BYTES {
-                return Err(io::Error::other("moov box exceeds 8 MiB limit"));
-            }
-            let mut buf = vec![0u8; body as usize];
-            file.seek(SeekFrom::Start(at + header))?;
-            let got = read_full(file, &mut buf)?;
-            buf.truncate(got);
-            return Ok(buf);
-        }
-        at += size;
-    }
-    Err(io::Error::new(io::ErrorKind::NotFound, "moov box not found"))
 }
 
 fn parse_mvhd_entries(b: &[u8], out: &mut BTreeMap<String, String>) {
@@ -1142,56 +1065,6 @@ fn truncate_value(s: &str) -> String {
         out.push('…');
         out
     }
-}
-
-pub(crate) fn iter_boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-    let mut at = 0usize;
-    std::iter::from_fn(move || {
-        if at + 8 > data.len() {
-            return None;
-        }
-        let mut size = be32(&data[at..at + 4]) as usize;
-        let kind = &data[at + 4..at + 8];
-        let mut header = 8usize;
-        if size == 1 {
-            if at + 16 > data.len() {
-                return None;
-            }
-            size = usize::try_from(be64(&data[at + 8..at + 16])).ok()?;
-            header = 16;
-        } else if size == 0 {
-            size = data.len() - at;
-        }
-        if size < header || at + size > data.len() {
-            return None;
-        }
-        let body = &data[at + header..at + size];
-        at += size;
-        Some((kind, body))
-    })
-}
-
-fn read_full(file: &mut SourceFile, buf: &mut [u8]) -> io::Result<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(total)
-}
-
-fn be16(b: &[u8]) -> u16 {
-    u16::from_be_bytes([b[0], b[1]])
-}
-fn be32(b: &[u8]) -> u32 {
-    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-}
-fn be64(b: &[u8]) -> u64 {
-    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 #[cfg(test)]

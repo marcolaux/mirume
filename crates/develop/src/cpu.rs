@@ -170,14 +170,12 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 #[inline]
 fn linear_to_srgb_scalar(v: f32) -> f32 {
-    let x = v.max(0.0);
-    if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+    crate::color_math::linear_to_srgb(v)
 }
 
 #[inline]
 fn srgb_to_linear_scalar(v: f32) -> f32 {
-    let x = v.max(0.0);
-    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    crate::color_math::srgb_to_linear_nonneg(v)
 }
 
 /// Bilinear lookup of a 2D field at source pixel position `src_px` (matches `coefficients` in WGSL).

@@ -6,6 +6,7 @@
 //! [`mirume_fsio::SourceFs`]. The only bytes written are `thumbs.sqlite` (and
 //! its WAL siblings) inside a folder allowed by [`mirume_fsio::write::WriteGate`].
 
+pub(crate) mod container;
 pub mod decode;
 pub mod full_meta;
 pub mod log_color;

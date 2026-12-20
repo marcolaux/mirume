@@ -22,7 +22,7 @@ pub const MASK_BOUNDS_THRESHOLD: f32 = 1.0 / 512.0;
 /// Maximum 1D FIR Gaussian feather kernel radius in pixels.
 pub const MAX_FEATHER_RADIUS: usize = 64;
 
-const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+use crate::color_math::LUMA;
 
 /// Tight exclusive pixel bounding rectangle `[x0, y0, x1, y1)` where `mask > 1/512`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,53 +172,7 @@ pub fn decode_display_rgb(c: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-#[inline]
-fn cbrt_signed(x: f32) -> f32 {
-    let mag = x.abs().powf(1.0 / 3.0);
-    if x >= 0.0 { mag } else { -mag }
-}
-
-/// Converts scene-linear sRGB to OKLab (Björn Ottosson), matching `KernelLibrary.toOKLab`.
-#[inline]
-pub fn linear_rgb_to_oklab(c: [f32; 3]) -> [f32; 3] {
-    let l = cbrt_signed(0.412_221_47 * c[0] + 0.536_332_55 * c[1] + 0.051_445_99 * c[2]);
-    let m = cbrt_signed(0.211_903_5 * c[0] + 0.680_699_5 * c[1] + 0.107_396_96 * c[2]);
-    let s = cbrt_signed(0.088_302_46 * c[0] + 0.281_718_84 * c[1] + 0.629_978_7 * c[2]);
-    [
-        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
-        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
-        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
-    ]
-}
-
-/// Converts OKLab back to scene-linear sRGB, matching `KernelLibrary.fromOKLab`.
-#[inline]
-pub fn oklab_to_linear_rgb(lab: [f32; 3]) -> [f32; 3] {
-    let l_ = lab[0] + 0.396_337_78 * lab[1] + 0.215_803_76 * lab[2];
-    let m_ = lab[0] - 0.105_561_35 * lab[1] - 0.063_854_17 * lab[2];
-    let s_ = lab[0] - 0.089_484_18 * lab[1] - 1.291_485_5 * lab[2];
-    let l = l_ * l_ * l_;
-    let m = m_ * m_ * m_;
-    let s = s_ * s_ * s_;
-    [
-        4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_93 * s,
-        -1.268_438 * l + 2.609_757_4 * m - 0.341_319_4 * s,
-        -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s,
-    ]
-}
-
-#[inline]
-pub fn oklab_hue_deg(lab: [f32; 3]) -> f32 {
-    let c = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
-    if c <= 1e-6 {
-        return 0.0;
-    }
-    let mut deg = lab[2].atan2(lab[1]) * 57.295_78;
-    if deg < 0.0 {
-        deg += 360.0;
-    }
-    deg
-}
+pub use crate::color_math::{linear_rgb_to_oklab, oklab_hue_deg, oklab_to_linear_rgb};
 
 /// Eyedropper constructor: samples an OKLab pixel patch and returns a [`ColorRange`]
 /// centred on the chroma-weighted mean OKLCh hue with adaptive angular width.
@@ -1105,7 +1059,7 @@ pub fn joint_guided_upsample_cpu(
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct ShapeUniforms {
+pub(crate) struct ShapeUniforms {
     meta: [f32; 4],
     p0: [f32; 4],
     p1: [f32; 4],
@@ -1116,14 +1070,14 @@ struct ShapeUniforms {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct ComposeUniforms {
+pub(crate) struct ComposeUniforms {
     cfg: [u32; 4],
     extra: [u32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct GaussUniforms {
+pub(crate) struct GaussUniforms {
     meta: [u32; 4],
     weights: [[f32; 4]; 17],
 }
@@ -1136,14 +1090,14 @@ impl Default for GaussUniforms {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct GuidedUpsampleUniforms {
+pub(crate) struct GuidedUpsampleUniforms {
     sizes: [u32; 4],
     params: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct RefPatchUniforms {
+pub(crate) struct RefPatchUniforms {
     rect: [u32; 4],
 }
 

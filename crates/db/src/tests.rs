@@ -1,3 +1,8 @@
+use std::collections::HashMap;
+
+use mirume_core::{FileMetadata, ObservedFile};
+use rusqlite::OptionalExtension;
+
 use super::*;
 
 fn volume() -> mirume_fsio::Volume {

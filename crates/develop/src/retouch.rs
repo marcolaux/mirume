@@ -17,14 +17,14 @@ const PROXY_SIGMA_CAP: f64 = 6.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct RetouchUniforms {
+pub(crate) struct RetouchUniforms {
     geom: [f32; 4],
     params: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct BlurUniforms {
+pub(crate) struct BlurUniforms {
     meta: [u32; 4],
     weights: [[f32; 4]; 17],
 }
@@ -37,7 +37,7 @@ impl Default for BlurUniforms {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct ResampleUniforms {
+pub(crate) struct ResampleUniforms {
     sizes: [u32; 4],
 }
 

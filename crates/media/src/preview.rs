@@ -7,10 +7,15 @@
 //! A 50 MB RAW on a NAS is never read whole.
 
 use std::collections::HashSet;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Seek, SeekFrom};
 
 use mirume_core::MediaKind;
 use mirume_fsio::{SourceFile, read_prefix};
+
+use crate::container::{
+    CANON_CR3_MOOV_UUID, MAX_MOOV_BYTES, MAX_TOP_LEVEL_BOXES, TiffIfd, be16, be32, be64, is_tiff_magic, iter_boxes,
+    iter_jpeg_segments, read_full, read_top_level_box_header, tiff_header, tiff_ifd0_orientation,
+};
 
 /// Initial bounded prefix read for container headers and IFDs.
 pub const PREFIX_BYTES: usize = 256 * 1024;
@@ -18,8 +23,6 @@ pub const PREFIX_BYTES: usize = 256 * 1024;
 pub const LARGE_PREFIX_BYTES: usize = 1024 * 1024;
 /// Safety cap on a single embedded preview read (32 MiB).
 const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
-/// Safety cap on a `moov` box read (8 MiB).
-const MAX_MOOV_BYTES: u64 = 8 * 1024 * 1024;
 /// Safety cap on a single IFD read when seeking past the prefix (64 KiB).
 const MAX_IFD_BYTES: usize = 64 * 1024;
 /// Maximum number of IFDs visited per file (prevents loops in hostile files).
@@ -125,10 +128,6 @@ pub fn detect_container(head: &[u8], kind: MediaKind) -> Container {
     Container::Unknown
 }
 
-fn is_tiff_magic(head: &[u8]) -> bool {
-    matches!(head.get(0..4), Some(b"II*\0" | b"MM\0*" | b"IIU\0" | b"IIRO" | b"IIRS"))
-}
-
 /// Locates and reads the best embedded JPEG preview from a RAW file using
 /// bounded reads. Returns `Ok(None)` when the file has no embedded JPEG preview.
 pub fn extract_raw_preview(
@@ -161,39 +160,13 @@ pub fn extract_raw_preview(
 
 /// Reads EXIF orientation (`1..=8`) from the APP1 Exif segment of a JPEG slice.
 pub fn jpeg_orientation(jpeg: &[u8]) -> Option<u16> {
-    if !jpeg.starts_with(&[0xFF, 0xD8]) {
-        return None;
-    }
-    let mut at = 2usize;
-    while at + 4 <= jpeg.len() {
-        if jpeg[at] != 0xFF {
-            break;
+    for (marker, body) in iter_jpeg_segments(jpeg) {
+        if marker == 0xE1
+            && body.starts_with(b"Exif\0\0")
+            && let Some(o) = tiff_ifd0_orientation(&body[6..])
+        {
+            return Some(o);
         }
-        let marker = jpeg[at + 1];
-        if marker == 0xFF {
-            at += 1;
-            continue;
-        }
-        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            at += 2;
-            continue;
-        }
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        let len = be16(&jpeg[at + 2..at + 4]) as usize;
-        if len < 2 {
-            break;
-        }
-        let body = at + 4;
-        let end = at + 2 + len;
-        if marker == 0xE1 && end <= jpeg.len() && jpeg.get(body..body + 6) == Some(b"Exif\0\0") {
-            let tiff = &jpeg[body + 6..end];
-            if let Some(o) = tiff_ifd0_orientation(tiff) {
-                return Some(o);
-            }
-        }
-        at = end;
     }
     None
 }
@@ -299,9 +272,6 @@ fn extract_raf(
 
 // ---- Canon CR3 ----
 
-const CANON_MOOV_UUID: [u8; 16] = [
-    0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48,
-];
 const CANON_PRVW_UUID: [u8; 16] = [
     0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16,
 ];
@@ -316,56 +286,37 @@ fn extract_cr3(
     let mut orientation = None;
     let mut candidates: Vec<PreviewSpan> = Vec::new();
 
-    for _ in 0..64 {
-        if at + 8 > file_len {
+    for _ in 0..MAX_TOP_LEVEL_BOXES {
+        let (box_opt, bytes_read, reads) = read_top_level_box_header(file, at, file_len)?;
+        cost.bytes += bytes_read;
+        cost.reads += reads;
+        let Some(bx) = box_opt else {
             break;
-        }
-        let mut h = [0u8; 16];
-        file.seek(SeekFrom::Start(at))?;
-        let n = read_full(file, &mut h)?;
-        cost.bytes += n as u64;
-        cost.reads += 1;
-        if n < 8 {
-            break;
-        }
-        let mut size = u64::from(be32(&h[0..4]));
-        let mut header = 8u64;
-        if size == 1 && n == 16 {
-            size = be64(&h[8..16]);
-            header = 16;
-        } else if size == 0 {
-            size = file_len - at;
-        }
-        if size < header || at.checked_add(size).is_none_or(|e| e > file_len) {
-            break;
-        }
-        let kind = &h[4..8];
-        let body_start = at + header;
-        let body_len = size - header;
+        };
 
-        if kind == b"moov" && body_len <= MAX_MOOV_BYTES {
-            let mut moov = vec![0u8; body_len as usize];
-            file.seek(SeekFrom::Start(body_start))?;
+        if &bx.kind == b"moov" && bx.body_len <= MAX_MOOV_BYTES {
+            let mut moov = vec![0u8; bx.body_len as usize];
+            file.seek(SeekFrom::Start(bx.body_offset))?;
             let n = read_full(file, &mut moov)?;
             cost.bytes += n as u64;
             cost.reads += 1;
             moov.truncate(n);
             parse_cr3_moov(&moov, &mut orientation, &mut candidates);
-        } else if kind == b"uuid" && body_len >= 40 {
+        } else if &bx.kind == b"uuid" && bx.body_len >= 40 {
             // Check only the 16-byte UUID + PRVW box header without reading mdat.
-            let probe_len = body_len.min(64) as usize;
+            let probe_len = bx.body_len.min(64) as usize;
             let mut probe = vec![0u8; probe_len];
-            file.seek(SeekFrom::Start(body_start))?;
+            file.seek(SeekFrom::Start(bx.body_offset))?;
             let n = read_full(file, &mut probe)?;
             cost.bytes += n as u64;
             cost.reads += 1;
             probe.truncate(n);
             if probe.len() >= 16 && probe[..16] == CANON_PRVW_UUID {
                 // Inside this uuid box: 8-byte padding or direct child boxes (`PRVW`).
-                parse_cr3_prvw_uuid(&probe[16..], body_start + 16, &mut candidates);
+                parse_cr3_prvw_uuid(&probe[16..], bx.body_offset + 16, &mut candidates);
             }
         }
-        at += size;
+        at = bx.next_offset;
     }
 
     // Try candidates in preference order; skip non-JPEG tracks (e.g. HDR PQ HEVC).
@@ -408,10 +359,10 @@ fn parse_cr3_prvw_uuid(after_uuid: &[u8], base_offset: u64, out: &mut Vec<Previe
 }
 
 fn parse_cr3_moov(moov: &[u8], orientation: &mut Option<u16>, out: &mut Vec<PreviewSpan>) {
-    for (kind, body) in isobmff_boxes(moov) {
+    for (kind, body) in iter_boxes(moov) {
         match kind {
-            b"uuid" if body.len() >= 16 && body[..16] == CANON_MOOV_UUID => {
-                for (k, b) in isobmff_boxes(&body[16..]) {
+            b"uuid" if body.len() >= 16 && body[..16] == CANON_CR3_MOOV_UUID => {
+                for (k, b) in iter_boxes(&body[16..]) {
                     if k == b"CMT1" && orientation.is_none() {
                         *orientation = tiff_ifd0_orientation(b);
                     }
@@ -436,19 +387,19 @@ fn parse_cr3_jpeg_trak(trak: &[u8]) -> Option<PreviewSpan> {
     let mut offset = None;
     let mut length = None;
 
-    for (kind, body) in isobmff_boxes(trak) {
+    for (kind, body) in iter_boxes(trak) {
         if kind != b"mdia" {
             continue;
         }
-        for (k, mb) in isobmff_boxes(body) {
+        for (k, mb) in iter_boxes(body) {
             if k != b"minf" {
                 continue;
             }
-            for (k2, b2) in isobmff_boxes(mb) {
+            for (k2, b2) in iter_boxes(mb) {
                 if k2 != b"stbl" {
                     continue;
                 }
-                for (k3, b3) in isobmff_boxes(b2) {
+                for (k3, b3) in iter_boxes(b2) {
                     match k3 {
                         b"stsd" if b3.len() >= 16 => {
                             let fourcc = &b3[12..16];
@@ -500,93 +451,7 @@ fn parse_cr3_jpeg_trak(trak: &[u8]) -> Option<PreviewSpan> {
     }
 }
 
-fn isobmff_boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-    let mut at = 0usize;
-    std::iter::from_fn(move || {
-        if at + 8 > data.len() {
-            return None;
-        }
-        let mut size = be32(&data[at..at + 4]) as usize;
-        let kind = &data[at + 4..at + 8];
-        let mut header = 8;
-        if size == 1 {
-            if at + 16 > data.len() {
-                return None;
-            }
-            size = usize::try_from(be64(&data[at + 8..at + 16])).ok()?;
-            header = 16;
-        } else if size == 0 {
-            size = data.len() - at;
-        }
-        if size < header || at + size > data.len() {
-            return None;
-        }
-        let body = &data[at + header..at + size];
-        at += size;
-        Some((kind, body))
-    })
-}
-
 // ---- TIFF-based RAWs (DNG, ARW, CR2, NEF, ORF, PEF, RW2, SRW, RWL...) ----
-
-#[derive(Clone, Copy, Debug)]
-enum Endian {
-    Little,
-    Big,
-}
-
-impl Endian {
-    fn u16(self, b: &[u8]) -> u16 {
-        match self {
-            Self::Little => u16::from_le_bytes([b[0], b[1]]),
-            Self::Big => u16::from_be_bytes([b[0], b[1]]),
-        }
-    }
-    fn u32(self, b: &[u8]) -> u32 {
-        match self {
-            Self::Little => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            Self::Big => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
-        }
-    }
-}
-
-fn tiff_header(buf: &[u8]) -> Option<(Endian, u64)> {
-    if buf.len() < 8 {
-        return None;
-    }
-    let endian = match &buf[0..4] {
-        b"II*\0" | b"IIU\0" | b"IIRO" | b"IIRS" => Endian::Little,
-        b"MM\0*" => Endian::Big,
-        _ => return None,
-    };
-    // Panasonic RW2 (`IIU\0`) stores the first IFD offset at bytes 4..8, same as TIFF.
-    let first_ifd = u64::from(endian.u32(&buf[4..8]));
-    Some((endian, first_ifd))
-}
-
-fn tiff_ifd0_orientation(tiff: &[u8]) -> Option<u16> {
-    let (endian, first_ifd) = tiff_header(tiff)?;
-    let at = usize::try_from(first_ifd).ok()?;
-    if at + 2 > tiff.len() {
-        return None;
-    }
-    let count = usize::from(endian.u16(&tiff[at..at + 2])).min(512);
-    for i in 0..count {
-        let e = at + 2 + i * 12;
-        if e + 12 > tiff.len() {
-            break;
-        }
-        let tag = endian.u16(&tiff[e..e + 2]);
-        if tag == 0x0112 {
-            let ty = endian.u16(&tiff[e + 2..e + 4]);
-            let val = if ty == 3 { endian.u16(&tiff[e + 8..e + 10]) } else { endian.u32(&tiff[e + 8..e + 12]) as u16 };
-            if (1..=8).contains(&val) {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
 
 fn extract_tiff_raw(
     file: &mut SourceFile,
@@ -638,12 +503,10 @@ fn extract_tiff_raw(
         };
 
         let local = (ifd_offset - base_in_buf) as usize;
-        if local + 2 > buf.len() {
+        let Some(ifd) = TiffIfd::parse(buf, local, endian) else {
             continue;
-        }
-        let count = usize::from(endian.u16(&buf[local..local + 2])).min(512);
-        let entries_end = local + 2 + count * 12;
-        if entries_end > buf.len() {
+        };
+        if !ifd.has_all_entries() {
             continue;
         }
 
@@ -656,47 +519,35 @@ fn extract_tiff_raw(
         let mut strip_len: Option<u64> = None;
         let mut strip_count: u32 = 0;
 
-        for i in 0..count {
-            let e = local + 2 + i * 12;
-            let tag = endian.u16(&buf[e..e + 2]);
-            let ty = endian.u16(&buf[e + 2..e + 4]);
-            let cnt = endian.u32(&buf[e + 4..e + 8]);
-            let val_bytes = &buf[e + 8..e + 12];
+        for entry in ifd.entries() {
+            let cnt = entry.count;
+            let val_bytes = entry.val_bytes;
 
-            let single_u32 = || -> Option<u32> {
-                match ty {
-                    3 => Some(u32::from(endian.u16(&val_bytes[0..2]))),
-                    4 | 13 => Some(endian.u32(val_bytes)),
-                    1 => Some(u32::from(val_bytes[0])),
-                    _ => None,
-                }
-            };
-
-            match tag {
+            match entry.tag {
                 // Orientation (IFD0 wins)
                 0x0112 if orientation.is_none() => {
-                    if let Some(v) = single_u32().filter(|&v| (1..=8).contains(&v)) {
+                    if let Some(v) = entry.single_u32(endian).filter(|&v| (1..=8).contains(&v)) {
                         orientation = Some(v as u16);
                     }
                 }
-                0x0100 => width = single_u32().filter(|&v| v > 0),
-                0x0101 => height = single_u32().filter(|&v| v > 0),
-                0x0103 => compression = single_u32(),
+                0x0100 => width = entry.single_u32(endian).filter(|&v| v > 0),
+                0x0101 => height = entry.single_u32(endian).filter(|&v| v > 0),
+                0x0103 => compression = entry.single_u32(endian),
                 // JPEGInterchangeFormat / Length
-                0x0201 => jpeg_off = single_u32().map(u64::from),
-                0x0202 => jpeg_len = single_u32().map(u64::from),
+                0x0201 => jpeg_off = entry.single_u32(endian).map(u64::from),
+                0x0202 => jpeg_len = entry.single_u32(endian).map(u64::from),
                 // StripOffsets / StripByteCounts (single-strip JPEG previews, e.g. CR2/DNG/NEF)
                 0x0111 if cnt == 1 => {
-                    strip_off = single_u32().map(u64::from);
+                    strip_off = entry.single_u32(endian).map(u64::from);
                     strip_count = cnt;
                 }
                 0x0117 if cnt == 1 => {
-                    strip_len = single_u32().map(u64::from);
+                    strip_len = entry.single_u32(endian).map(u64::from);
                 }
                 // SubIFDs: array of IFD offsets
                 0x014A => {
                     if cnt == 1 {
-                        if let Some(off) = single_u32() {
+                        if let Some(off) = entry.single_u32(endian) {
                             queue.push(u64::from(off));
                         }
                     } else if cnt <= 16 {
@@ -713,13 +564,13 @@ fn extract_tiff_raw(
                 }
                 // ExifIFD pointer (some RAWs store orientation or preview tags here)
                 0x8769 if cnt == 1 => {
-                    if let Some(off) = single_u32() {
+                    if let Some(off) = entry.single_u32(endian) {
                         queue.push(u64::from(off));
                     }
                 }
                 // Panasonic RW2 / Leica RWL JpgFromRaw (tag 0x002E: blob of JPEG bytes)
                 0x002E if cnt >= 64 => {
-                    let elem_size: u64 = match ty {
+                    let elem_size: u64 = match entry.ty {
                         3 => 2,
                         4 => 4,
                         _ => 1,
@@ -744,11 +595,8 @@ fn extract_tiff_raw(
         }
 
         // Follow next-IFD pointer (IFD1, IFD2, ...).
-        if entries_end + 4 <= buf.len() {
-            let next_ifd = u64::from(endian.u32(&buf[entries_end..entries_end + 4]));
-            if next_ifd != 0 {
-                queue.push(next_ifd);
-            }
+        if let Some(next_ifd) = ifd.next_ifd_offset() {
+            queue.push(next_ifd);
         }
     }
 
@@ -898,31 +746,6 @@ fn is_lossless_jpeg(bytes: &[u8]) -> bool {
         at += 2 + len;
     }
     false
-}
-
-fn read_full(file: &mut SourceFile, buf: &mut [u8]) -> io::Result<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(total)
-}
-
-fn be16(b: &[u8]) -> u16 {
-    u16::from_be_bytes([b[0], b[1]])
-}
-fn be32(b: &[u8]) -> u32 {
-    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-}
-fn be64(b: &[u8]) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&b[..8]);
-    u64::from_be_bytes(a)
 }
 
 #[cfg(test)]

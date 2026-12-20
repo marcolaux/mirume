@@ -16,6 +16,7 @@
 
 pub mod base_curve;
 pub mod brush;
+pub mod color_math;
 pub mod compositor;
 pub mod cpu;
 pub mod crs_import;

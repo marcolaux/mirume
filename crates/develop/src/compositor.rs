@@ -87,7 +87,7 @@ fn make_rgba16f_tex(device: &wgpu::Device, label: &str, w: u32, h: u32) -> wgpu:
     })
 }
 
-const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+use crate::color_math::LUMA;
 
 /// Display style for the on-GPU / CPU Mask Overlay (`M` shortcut).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -392,7 +392,7 @@ impl GpuLayerAdjust {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct LayerDispatchUniforms {
+pub(crate) struct LayerDispatchUniforms {
     scissor: [u32; 4],
     meta: [u32; 4],
     overlay_color: [f32; 4],

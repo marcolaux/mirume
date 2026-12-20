@@ -116,7 +116,7 @@ impl GpuBrushDab {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct BrushUniforms {
+pub(crate) struct BrushUniforms {
     dirty_rect: [u32; 4],
     size_count: [u32; 4],
 }
