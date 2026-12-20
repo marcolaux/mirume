@@ -135,9 +135,81 @@ impl SourceFs for LocalFs {
     }
 
     fn open(&self, path: &Path) -> io::Result<SourceFile> {
-        let file = std::fs::OpenOptions::new().read(true).open(path)?;
-        Ok(SourceFile { file })
+        match std::fs::OpenOptions::new().read(true).open(path) {
+            Ok(file) => Ok(SourceFile { file }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(resolved) = resolve_unicode_normalized_path(path) {
+                    let file = std::fs::OpenOptions::new().read(true).open(&resolved)?;
+                    return Ok(SourceFile { file });
+                }
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
+}
+
+/// Resolves a path stored in NFC form when the on-disk file system is
+/// byte-exact (e.g. Linux ext4) and the actual file or an ancestor directory
+/// uses a canonically equivalent Unicode spelling such as NFD (`A\u{0308}`).
+///
+/// Zero overhead on pure-ASCII paths or whenever direct `open()` succeeds.
+pub fn resolve_unicode_normalized_path(path: &Path) -> Option<PathBuf> {
+    use unicode_normalization::UnicodeNormalization;
+
+    let raw = path.to_str()?;
+    if raw.is_ascii() {
+        return None;
+    }
+
+    // Fast path: try NFD-normalizing just the filename when the parent exists.
+    if let (Some(parent), Some(fname)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        && parent.exists()
+    {
+        let nfd_name: String = fname.nfd().collect();
+        if nfd_name != fname {
+            let candidate = parent.join(&nfd_name);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // General path: walk from the deepest existing ancestor down component by
+    // component, matching any component whose NFC spelling equals the target.
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let name = cur.file_name()?;
+        missing_tail.push(name.to_os_string());
+        cur = cur.parent()?;
+        if cur.as_os_str().is_empty() {
+            return None;
+        }
+    }
+    let mut resolved = cur.to_path_buf();
+    for seg in missing_tail.into_iter().rev() {
+        let direct = resolved.join(&seg);
+        if direct.exists() {
+            resolved = direct;
+            continue;
+        }
+        let seg_str = seg.to_str()?;
+        let seg_nfc: String = seg_str.nfc().collect();
+        let mut found = None;
+        for entry in std::fs::read_dir(&resolved).ok()? {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && s.nfc().eq(seg_nfc.chars())
+            {
+                found = Some(entry.path());
+                break;
+            }
+        }
+        resolved = found?;
+    }
+    Some(resolved)
 }
 
 /// The portable listing: one `lstat` per entry. Used where no fast path exists
