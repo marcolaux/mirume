@@ -77,6 +77,10 @@ const THUMB_READERS: usize = 4;
 /// Default byte budget for persisted edited thumbnails (`edited_thumb` table) in `thumbs.sqlite` (256 MiB).
 pub const DEFAULT_EDITED_THUMB_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Bumped whenever edited-thumbnail CPU rendering or cache-key semantics change so old
+/// persisted `edited_thumb` rows are automatically invalidated on upgrade.
+pub const EDITED_THUMB_RENDERER_VERSION: u32 = 2;
+
 /// Minimum interval (ms) before a hot `get_edited_thumb` refreshes `updated_at` in SQLite.
 const EDITED_THUMB_TOUCH_THROTTLE_MS: i64 = 60_000;
 
@@ -130,6 +134,7 @@ CREATE TABLE IF NOT EXISTS thumbnail (
 CREATE INDEX IF NOT EXISTS thumbnail_on_dims ON thumbnail(file_id, width, height);
 CREATE TABLE IF NOT EXISTS edited_thumb (
     file_key TEXT NOT NULL,
+    master_key INTEGER NOT NULL DEFAULT 0,
     recipe_hash TEXT NOT NULL,
     engine_version INTEGER NOT NULL,
     width INTEGER NOT NULL,
@@ -139,6 +144,7 @@ CREATE TABLE IF NOT EXISTS edited_thumb (
     PRIMARY KEY (file_key, recipe_hash, engine_version)
 );
 CREATE INDEX IF NOT EXISTS idx_edited_thumb_updated_at ON edited_thumb(updated_at);
+CREATE INDEX IF NOT EXISTS idx_edited_thumb_master_key ON edited_thumb(master_key);
 ";
 
 impl ThumbnailStore {
@@ -236,7 +242,9 @@ impl ThumbnailStore {
         self.path.as_deref()
     }
 
-    /// Writes a batch of thumbnails in one transaction.
+    /// Writes a batch of thumbnails in one transaction, invalidating any persisted
+    /// `edited_thumb` rows whose `master_key` (or `file_key`) matches an updated base
+    /// thumbnail so regenerated or re-saved sources never serve stale edited thumbnails.
     pub fn put_batch(&self, rows: &[ThumbnailRecord]) -> StoreResult<()> {
         if rows.is_empty() {
             return Ok(());
@@ -268,7 +276,16 @@ impl ThumbnailStore {
                 ])?;
             }
         }
+        let removed_edited_bytes =
+            delete_edited_thumbs_for_masters_tx(&tx, rows.iter().map(|r| r.file_id))?;
         tx.commit()?;
+        if removed_edited_bytes > 0 {
+            let _ = self.edited_thumb_bytes.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(removed_edited_bytes)),
+            );
+        }
         Ok(())
     }
 
@@ -319,10 +336,13 @@ impl ThumbnailStore {
     }
 
     /// Persists an edited-thumbnail JPEG keyed by `(file_key, recipe_hash, engine_version)`
+    /// (recording `master_key` for base-thumbnail invalidation, including virtual copies)
     /// and prunes oldest rows when total `edited_thumb` bytes exceed the configured LRU cap.
+    #[allow(clippy::too_many_arguments)]
     pub fn put_edited_thumb(
         &self,
         file_key: &str,
+        master_key: i64,
         recipe_hash: &str,
         engine_version: u32,
         width: u32,
@@ -346,9 +366,10 @@ impl ThumbnailStore {
 
         {
             let mut st = tx.prepare_cached(
-                "INSERT INTO edited_thumb (file_key, recipe_hash, engine_version, width, height, jpeg, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO edited_thumb (file_key, master_key, recipe_hash, engine_version, width, height, jpeg, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(file_key, recipe_hash, engine_version) DO UPDATE SET
+                    master_key = excluded.master_key,
                     width = excluded.width,
                     height = excluded.height,
                     jpeg = excluded.jpeg,
@@ -356,6 +377,7 @@ impl ThumbnailStore {
             )?;
             st.execute(params![
                 file_key,
+                master_key,
                 recipe_hash,
                 ev,
                 i64::from(width),
@@ -487,8 +509,17 @@ impl ThumbnailStore {
                     deleted += st.execute([id])?;
                 }
             }
+            let removed_edited_bytes =
+                delete_edited_thumbs_for_masters_tx(&tx, batch.iter().copied())?;
             tx.commit()?;
             drop(conn);
+            if removed_edited_bytes > 0 {
+                let _ = self.edited_thumb_bytes.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(removed_edited_bytes)),
+                );
+            }
             if file_ids.len() > batch_size {
                 std::thread::yield_now();
             }
@@ -537,6 +568,27 @@ impl ThumbnailStore {
     }
 }
 
+fn delete_edited_thumbs_for_masters_tx(
+    tx: &rusqlite::Transaction<'_>,
+    file_ids: impl IntoIterator<Item = i64>,
+) -> StoreResult<u64> {
+    let mut sum_st = tx.prepare_cached(
+        "SELECT COALESCE(SUM(length(jpeg)), 0) FROM edited_thumb WHERE master_key = ?1 OR file_key = ?2",
+    )?;
+    let mut del_st =
+        tx.prepare_cached("DELETE FROM edited_thumb WHERE master_key = ?1 OR file_key = ?2")?;
+    let mut removed_bytes = 0u64;
+    for id in file_ids {
+        let id_str = id.to_string();
+        let bytes: i64 = sum_st.query_row(params![id, &id_str], |r| r.get(0))?;
+        if bytes > 0 {
+            removed_bytes = removed_bytes.saturating_add(bytes as u64);
+        }
+        del_st.execute(params![id, &id_str])?;
+    }
+    Ok(removed_bytes)
+}
+
 fn load_edited_thumb_stats(conn: &Connection) -> StoreResult<(u64, i64)> {
     let (bytes, max_ts): (i64, i64) = conn.query_row(
         "SELECT COALESCE(SUM(length(jpeg)), 0), COALESCE(MAX(updated_at), 0) FROM edited_thumb",
@@ -578,6 +630,22 @@ fn ensure_rust_schema(conn: &Connection) -> StoreResult<()> {
             conn.execute_batch("DROP TABLE IF EXISTS thumbnail;")?;
         }
     }
+
+    // Upgrade pre-master_key `edited_thumb` tables in place before creating the master_key index.
+    let mut edited_st = conn.prepare("PRAGMA table_info(edited_thumb)")?;
+    let edited_cols: Vec<String> = edited_st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(edited_st);
+    if !edited_cols.is_empty() && !edited_cols.iter().any(|c| c == "master_key") {
+        conn.execute_batch(
+            "ALTER TABLE edited_thumb ADD COLUMN master_key INTEGER NOT NULL DEFAULT 0;
+             UPDATE edited_thumb
+             SET master_key = CAST(file_key AS INTEGER)
+             WHERE master_key = 0 AND CAST(CAST(file_key AS INTEGER) AS TEXT) = file_key;",
+        )?;
+    }
+
     conn.execute_batch(SCHEMA)?;
     Ok(())
 }
@@ -796,8 +864,8 @@ mod tests {
         let jpeg_c = vec![0xC3; 1000];
 
         assert!(store.get_edited_thumb("file-1", "hash-a", 1).unwrap().is_none());
-        store.put_edited_thumb("file-1", "hash-a", 1, 512, 341, &jpeg_a).unwrap();
-        store.put_edited_thumb("file-1", "hash-b", 1, 512, 341, &jpeg_b).unwrap();
+        store.put_edited_thumb("file-1", 1, "hash-a", 1, 512, 341, &jpeg_a).unwrap();
+        store.put_edited_thumb("file-1", 1, "hash-b", 1, 512, 341, &jpeg_b).unwrap();
         assert_eq!(store.edited_thumb_bytes(), 2000);
 
         // Engine version isolates cache keys cleanly.
@@ -806,7 +874,7 @@ mod tests {
         assert_eq!((w, h, data), (512, 341, jpeg_a));
 
         // Third 1000-byte entry exceeds 2500 bytes -> evicts oldest (`file-1`, `hash-a`, 1).
-        store.put_edited_thumb("file-2", "hash-c", 1, 400, 300, &jpeg_c).unwrap();
+        store.put_edited_thumb("file-2", 2, "hash-c", 1, 400, 300, &jpeg_c).unwrap();
         assert!(store.edited_thumb_bytes() <= 2500);
         assert!(store.get_edited_thumb("file-1", "hash-a", 1).unwrap().is_none(), "oldest row must be pruned");
         assert!(store.get_edited_thumb("file-1", "hash-b", 1).unwrap().is_some());
@@ -833,5 +901,89 @@ mod tests {
         reopened.clear().unwrap();
         assert_eq!(reopened.edited_thumb_bytes(), 0);
         assert!(reopened.get_edited_thumb("file-2", "hash-c", 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn put_batch_and_remove_invalidate_master_and_virtual_copy_edited_thumbs_and_migrate_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let path = own.join("thumbs.sqlite");
+
+        // Seed an older `edited_thumb` table without `master_key`.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE edited_thumb (
+                    file_key TEXT NOT NULL,
+                    recipe_hash TEXT NOT NULL,
+                    engine_version INTEGER NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    jpeg BLOB NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (file_key, recipe_hash, engine_version)
+                );
+                INSERT INTO edited_thumb VALUES ('42', 'old-hash', 1, 100, 100, x'AABBCCDD', 1);
+                ",
+            )
+            .unwrap();
+        }
+
+        let gate = WriteGate::new();
+        gate.allow(&own).unwrap();
+        let store = ThumbnailStore::open(&path, &gate).unwrap();
+        assert_eq!(store.edited_thumb_bytes(), 4);
+
+        // Add current master + virtual-copy edited thumbs for master 42, plus unrelated master 99.
+        let jpeg_m42 = vec![0x11; 500];
+        let jpeg_vc42 = vec![0x22; 600];
+        let jpeg_m99 = vec![0x33; 700];
+        let jpeg_vc99 = vec![0x44; 800];
+        store.put_edited_thumb("42", 42, "h1", EDITED_THUMB_RENDERER_VERSION, 512, 341, &jpeg_m42).unwrap();
+        store.put_edited_thumb("-9001", 42, "h2", EDITED_THUMB_RENDERER_VERSION, 512, 341, &jpeg_vc42).unwrap();
+        store.put_edited_thumb("99", 99, "h3", EDITED_THUMB_RENDERER_VERSION, 512, 341, &jpeg_m99).unwrap();
+        store.put_edited_thumb("-9002", 99, "h4", EDITED_THUMB_RENDERER_VERSION, 512, 341, &jpeg_vc99).unwrap();
+        assert_eq!(store.edited_thumb_bytes(), 4 + 500 + 600 + 700 + 800);
+
+        // Regenerating base thumbnail 42 via `put_batch` invalidates legacy row, master 42, and VC -9001.
+        store
+            .put_batch(&[ThumbnailRecord {
+                file_id: 42,
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                width: 512,
+                height: 341,
+                source_size: 2048,
+                source_modified: Some(1_700_000_001.0),
+            }])
+            .unwrap();
+        assert!(store.get_edited_thumb("42", "old-hash", 1).unwrap().is_none());
+        assert!(store.get_edited_thumb("42", "h1", EDITED_THUMB_RENDERER_VERSION).unwrap().is_none());
+        assert!(store.get_edited_thumb("-9001", "h2", EDITED_THUMB_RENDERER_VERSION).unwrap().is_none());
+        assert!(store.get_edited_thumb("99", "h3", EDITED_THUMB_RENDERER_VERSION).unwrap().is_some());
+        assert!(store.get_edited_thumb("-9002", "h4", EDITED_THUMB_RENDERER_VERSION).unwrap().is_some());
+        assert_eq!(store.edited_thumb_bytes(), 700 + 800);
+
+        // Removing base thumbnail 99 invalidates both master 99 and VC -9002 and drops bytes to 0.
+        store
+            .put_batch(&[ThumbnailRecord {
+                file_id: 99,
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                width: 256,
+                height: 256,
+                source_size: 1024,
+                source_modified: None,
+            }])
+            .unwrap();
+        // Re-populate edited thumbs for 99 after put_batch, then test remove(&[99]).
+        store.put_edited_thumb("99", 99, "h3", EDITED_THUMB_RENDERER_VERSION, 512, 341, &jpeg_m99).unwrap();
+        store.put_edited_thumb("-9002", 99, "h4", EDITED_THUMB_RENDERER_VERSION, 512, 341, &jpeg_vc99).unwrap();
+        assert_eq!(store.edited_thumb_bytes(), 700 + 800);
+
+        assert_eq!(store.remove(&[99]).unwrap(), 1);
+        assert!(store.get_edited_thumb("99", "h3", EDITED_THUMB_RENDERER_VERSION).unwrap().is_none());
+        assert!(store.get_edited_thumb("-9002", "h4", EDITED_THUMB_RENDERER_VERSION).unwrap().is_none());
+        assert_eq!(store.edited_thumb_bytes(), 0);
     }
 }

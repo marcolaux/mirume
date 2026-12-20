@@ -153,6 +153,10 @@ pub struct SessionHandles {
     pub film_luts: Option<Arc<FilmLutRegistry>>,
     pub(crate) vision: Arc<Mutex<Option<Arc<CachedVisionService>>>>,
     pub(crate) look_match_model: Arc<Mutex<Option<Arc<LookMatchModel>>>>,
+    /// Serializes Pass A/B library scans (`scan_roots`) so Put Back, single-folder
+    /// rescans, card-import scans, and full-library scans never overlap and `mark_missing`
+    /// cannot race a concurrent restore.
+    pub(crate) scan_lock: Arc<Mutex<()>>,
 }
 
 impl SessionHandles {
@@ -273,6 +277,7 @@ impl SessionHandles {
         {
             return Ok(ScanStats::default());
         }
+        let _scan_guard = self.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
         let t0 = Instant::now();
         let token = self.cancel_handle.current();
         let mut stats = ScanStats::default();
@@ -722,6 +727,8 @@ pub struct Session {
     immich_secrets: Arc<dyn SecretStore>,
     /// Bumped atomically on every change, so a UI knows when to rebuild.
     revision: Arc<AtomicU64>,
+    /// Shared with [`SessionHandles::scan_lock`] to serialize `scan_roots`.
+    scan_lock: Arc<Mutex<()>>,
 }
 
 impl Session {
@@ -816,6 +823,7 @@ impl Session {
             vision: Arc::new(Mutex::new(None)),
             immich_secrets: Arc::new(KeyringSecretStore::new()),
             revision: Arc::new(AtomicU64::new(0)),
+            scan_lock: Arc::new(Mutex::new(())),
         };
         for r in s.library.roots().unwrap_or_default() {
             let path = PathBuf::from(&r.path);
@@ -891,6 +899,7 @@ impl Session {
             film_luts: self.film_luts.as_ref().map(Arc::clone),
             vision: Arc::clone(&self.vision),
             look_match_model: Arc::clone(&self.look_match_model),
+            scan_lock: Arc::clone(&self.scan_lock),
         }
     }
     /// Commits a completed lock-free scan's stats and root list into `Session`
@@ -1084,6 +1093,27 @@ impl Session {
             .to_str()
             .ok_or_else(|| CommandError::BadArguments(format!("{} is not a Unicode path", preserved.display())))?
             .to_owned())
+    }
+
+    /// Records one or more root folders in the currently open writable `.mirume`
+    /// project (if any), using the same path normalization and `project_root`
+    /// upsert logic as [`Self::add_folder`].
+    pub fn record_roots_in_project(&mut self, roots: &[PathBuf]) {
+        if self.project.as_ref().is_none_or(ProjectDocument::is_read_only) {
+            return;
+        }
+        let mut recorded_any = false;
+        for folder in roots {
+            let canon = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+            let preserved = normalize_lexical_absolute(folder).unwrap_or(canon);
+            if let Some(path_text) = preserved.to_str() {
+                self.record_root_in_project(path_text, &preserved);
+                recorded_any = true;
+            }
+        }
+        if recorded_any {
+            self.bump_revision();
+        }
     }
 
     fn record_root_in_project(&self, path_text: &str, folder: &Path) {
@@ -2655,5 +2685,63 @@ mod tests {
             estimate_auto_straighten_for_pixels(&pixels, 32, 32),
             sess.estimate_auto_straighten_for_pixels(&pixels, 32, 32)
         );
+    }
+
+    #[test]
+    fn session_handles_share_scan_lock_and_serialize_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::write(
+            photos.join("a.jpg"),
+            mirume_ingest::fixtures::jpeg_with_exif("2025:02:01 10:00:00", None, "Sony", "A7", 400, 300, 1),
+        )
+        .unwrap();
+
+        let sess = Session::new(Arc::new(LocalFs), Arc::new(WriteGate::new()));
+        let h1 = sess.handles();
+        let h2 = sess.handles();
+        assert!(Arc::ptr_eq(&h1.scan_lock, &h2.scan_lock));
+        assert!(Arc::ptr_eq(&sess.scan_lock, &h1.scan_lock));
+
+        h1.add_folder_to_library(&photos).unwrap();
+
+        // Hold `scan_lock` via `h1`; a concurrent `h2.scan_roots(None)` must block until released.
+        let guard = h1.scan_lock.lock().unwrap();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let h2_bg = h2.clone();
+        let thread = std::thread::spawn(move || {
+            let st = h2_bg.scan_roots(None).unwrap();
+            finished_bg.store(true, Ordering::Release);
+            st
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!finished.load(Ordering::Acquire), "scan_roots must wait while scan_lock is held");
+        drop(guard);
+        let stats = thread.join().unwrap();
+        assert!(finished.load(Ordering::Acquire));
+        assert_eq!(stats.items, 1);
+    }
+
+    #[test]
+    fn record_roots_in_project_records_import_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_path = dir.path().join("shoot.mirume");
+        let dest = dir.path().join("imported_shoot");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let mut sess = Session::new(Arc::new(LocalFs), Arc::new(WriteGate::new()));
+        sess.create_project(&proj_path).unwrap();
+        assert!(sess.active_project_roots().unwrap().is_empty());
+
+        sess.record_roots_in_project(std::slice::from_ref(&dest));
+        let roots = sess.active_project_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0], dest.canonicalize().unwrap());
+
+        // Calling again is idempotent (upsert, no duplicates).
+        sess.record_roots_in_project(std::slice::from_ref(&dest));
+        assert_eq!(sess.active_project_roots().unwrap().len(), 1);
     }
 }

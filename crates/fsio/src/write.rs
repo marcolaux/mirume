@@ -13,12 +13,17 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Fallback TTL for cached mounted camera-card roots and `.immich` ancestor probes.
-/// Volume mount/unmount events also invalidate both caches immediately via
+/// Fallback TTL for cached mounted camera-card roots.
+/// Volume mount/unmount events also invalidate the cache immediately via
 /// [`WriteGate::invalidate_card_roots_cache`].
 const CARD_ROOTS_TTL: Duration = Duration::from_secs(30);
+
+/// Short TTL for cached `.immich` ancestor directory probes strictly above `start_dir`.
+/// `start_dir/.immich` itself is always checked directly with `exists()` and never negative-cached.
+const IMMICH_ANCESTOR_TTL: Duration = Duration::from_secs(3);
 
 /// Upper bound on cached `.immich` ancestor probe directory entries.
 const IMMICH_PROBE_CACHE_MAX_ENTRIES: usize = 4096;
@@ -97,8 +102,12 @@ pub struct WriteGate {
     /// volume changes via [`WriteGate::invalidate_card_roots_cache`] or after [`CARD_ROOTS_TTL`].
     mounted_card_roots: RwLock<CardRootsCache>,
     /// Bounded cache for `.immich` ancestor directory probes so high-frequency writes
-    /// do not re-stat up to 36 ancestors per file on network volumes.
+    /// do not re-stat up to 35 ancestors per file on network volumes.
     immich_ancestor_cache: RwLock<ImmichAncestorCache>,
+    /// Monotonic epoch bumped on every cache invalidation (`invalidate_card_roots_cache`,
+    /// `allow`, `protect`, `forbid_immich_root`) so an in-flight probe cannot commit stale
+    /// entries after an invalidation.
+    cache_epoch: AtomicU64,
 }
 
 impl WriteGate {
@@ -111,18 +120,16 @@ impl WriteGate {
     pub fn invalidate_card_roots_cache(&self) {
         {
             let mut cache = write_lock(&self.mounted_card_roots);
+            self.cache_epoch.fetch_add(1, Ordering::AcqRel);
             cache.roots.clear();
             cache.populated_at = None;
         }
-        {
-            let mut cache = write_lock(&self.immich_ancestor_cache);
-            cache.entries.clear();
-            cache.populated_at = None;
-        }
+        self.clear_immich_ancestor_cache();
     }
 
     fn clear_immich_ancestor_cache(&self) {
         let mut cache = write_lock(&self.immich_ancestor_cache);
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         cache.entries.clear();
         cache.populated_at = None;
     }
@@ -664,6 +671,7 @@ impl WriteGate {
     }
 
     fn is_under_mounted_camera_card(&self, resolved: &Path) -> bool {
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
         {
             let cache = self.mounted_card_roots.read().unwrap_or_else(|e| e.into_inner());
             if cache.populated_at.is_some_and(|t| t.elapsed() < CARD_ROOTS_TTL) {
@@ -682,6 +690,9 @@ impl WriteGate {
             }
         }
         let mut cache = write_lock(&self.mounted_card_roots);
+        if self.cache_epoch.load(Ordering::Acquire) != epoch {
+            return fresh_roots.iter().any(|mp| resolved.starts_with(mp));
+        }
         if cache.populated_at.is_none_or(|t| t.elapsed() >= CARD_ROOTS_TTL) {
             cache.roots = fresh_roots;
             cache.populated_at = Some(Instant::now());
@@ -697,17 +708,23 @@ impl WriteGate {
             resolved
         };
 
-        // Fast read-lock probe: stop as soon as we hit any cached ancestor.
+        // Always stat `start_dir/.immich` directly (1 fast `exists()` syscall, never
+        // negative-cached) so creating `.immich` in a previously-checked target directory
+        // is caught immediately with zero delay.
+        if start_dir.join(".immich").exists() {
+            return true;
+        }
+
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+
+        // Fast read-lock probe over strict ancestor directories above `start_dir`.
         let mut uncached: Vec<PathBuf> = Vec::new();
         let mut cached_hit: Option<bool> = None;
         {
             let cache = self.immich_ancestor_cache.read().unwrap_or_else(|e| e.into_inner());
-            let fresh = cache.populated_at.is_some_and(|t| t.elapsed() < CARD_ROOTS_TTL);
+            let fresh = cache.populated_at.is_some_and(|t| t.elapsed() < IMMICH_ANCESTOR_TTL);
             if fresh {
-                if let Some(&hit) = cache.entries.get(start_dir) {
-                    return hit;
-                }
-                for anc in start_dir.ancestors().take(36) {
+                for anc in start_dir.ancestors().skip(1).take(35) {
                     if let Some(&hit) = cache.entries.get(anc) {
                         cached_hit = Some(hit);
                         break;
@@ -715,38 +732,41 @@ impl WriteGate {
                     uncached.push(anc.to_path_buf());
                 }
             } else {
-                for anc in start_dir.ancestors().take(36) {
+                for anc in start_dir.ancestors().skip(1).take(35) {
                     uncached.push(anc.to_path_buf());
                 }
             }
         }
 
         if cached_hit == Some(true) {
-            // An ancestor already had `.immich`; record visited descendants as `true` too.
-            self.record_immich_cache_entries(&uncached, true);
+            // An ancestor already had `.immich`; record visited intermediate ancestors as `true` too.
+            self.record_immich_cache_entries(epoch, &uncached, true);
             return true;
         }
 
-        // Probe only uncached ancestors below the first cached-false ancestor (if any).
+        // Probe only uncached ancestors strictly above `start_dir` below the first cached-false ancestor.
         let mut probed_below = Vec::with_capacity(uncached.len());
         for anc in uncached {
-            if anc.join(".immich").is_file() {
+            if anc.join(".immich").exists() {
                 probed_below.push(anc);
-                self.record_immich_cache_entries(&probed_below, true);
+                self.record_immich_cache_entries(epoch, &probed_below, true);
                 return true;
             }
             probed_below.push(anc);
         }
-        self.record_immich_cache_entries(&probed_below, false);
+        self.record_immich_cache_entries(epoch, &probed_below, false);
         false
     }
 
-    fn record_immich_cache_entries(&self, dirs: &[PathBuf], has_marker: bool) {
+    fn record_immich_cache_entries(&self, expected_epoch: u64, dirs: &[PathBuf], has_marker: bool) {
         if dirs.is_empty() {
             return;
         }
         let mut cache = write_lock(&self.immich_ancestor_cache);
-        let expired = cache.populated_at.is_none_or(|t| t.elapsed() >= CARD_ROOTS_TTL);
+        if self.cache_epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        let expired = cache.populated_at.is_none_or(|t| t.elapsed() >= IMMICH_ANCESTOR_TTL);
         if expired || cache.entries.len().saturating_add(dirs.len()) > IMMICH_PROBE_CACHE_MAX_ENTRIES {
             cache.entries.clear();
             cache.populated_at = Some(Instant::now());
@@ -1124,5 +1144,27 @@ mod tests {
         gate.invalidate_card_roots_cache();
         gate.create_new(&sub.join("d.txt")).expect("create_new after invalidate");
         assert_eq!(gate.card_roots_refresh_count(), 2);
+    }
+
+    #[test]
+    fn immich_marker_created_in_checked_start_dir_is_caught_immediately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let own = dir.path().join("own");
+        let active = own.join("nested/active");
+        std::fs::create_dir_all(&active).expect("mkdir active");
+
+        let gate = WriteGate::new();
+        gate.allow(&own).expect("allow own");
+
+        // Warm the ancestor cache with a successful write inside `active`.
+        gate.create_new(&active.join("first.txt")).expect("initial write succeeds");
+        assert!(gate.immich_cache_len() > 0);
+
+        // Create `.immich` directly inside the previously-checked `start_dir` WITHOUT invalidating.
+        std::fs::write(active.join(".immich"), b"").expect("write .immich");
+
+        // WriteGate must catch `.immich` immediately with 0 delay (both file writes and dir checks).
+        assert!(matches!(gate.create_new(&active.join("second.txt")), Err(WriteError::NotAllowed(_))));
+        assert!(matches!(gate.check(&active), Err(WriteError::NotAllowed(_))));
     }
 }

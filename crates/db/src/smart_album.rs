@@ -28,10 +28,13 @@ pub const EFFECTIVE_LABEL_EXPR: &str = "(CASE WHEN r.file_key IS NOT NULL THEN r
 
 /// Shared base `WHERE` filter applied to every smart album query:
 /// present displayable media (`photo`/`raw`/`video`), not binned, not locked in
-/// Immich, and not residing on a camera card volume. Expects alias `f` (`file`).
+/// Immich, and not residing on a camera card volume (checked on both `f.volume_id`
+/// via alias `fv` and `f.root_key`'s volume). Expects aliases `f` (`file`) and
+/// `fv` (`volume`).
 pub const SMART_ALBUM_BASE_WHERE: &str =
     "f.missing_since IS NULL \
      AND f.kind IN ('photo', 'raw', 'video') \
+     AND COALESCE(fv.is_card, 0) = 0 \
      AND NOT EXISTS (SELECT 1 FROM file_bin fb WHERE fb.file_key = f.key) \
      AND NOT EXISTS (SELECT 1 FROM immich_asset ia WHERE ia.file_key = f.key AND ia.visibility = 'locked') \
      AND NOT EXISTS (SELECT 1 FROM root rt JOIN volume v ON v.id = rt.volume_id WHERE rt.key = f.root_key AND v.is_card = 1)";
@@ -460,6 +463,7 @@ fn compile_any_text(op: SmartAlbumOperator, value: &SmartAlbumValue) -> Compiled
 }
 
 const SMART_ALBUM_FROM: &str = "file f \
+    LEFT JOIN volume fv ON fv.id = f.volume_id \
     LEFT JOIN file_metadata m ON m.file_key = f.key \
     LEFT JOIN rating r ON r.file_key = f.key";
 
@@ -872,5 +876,59 @@ impl Library {
             flush(&mut batch_keys, &mut batch_exprs, &mut batch_params, &mut counts)?;
             Ok(counts)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mirume_core::{MediaKind, ObservedFile};
+
+    #[test]
+    fn excludes_files_whose_own_volume_is_camera_card() {
+        let lib = Library::open_in_memory().expect("open library");
+        let local_vol = mirume_fsio::Volume {
+            id: "vol-local".into(),
+            mount_point: "/".into(),
+            is_local: true,
+            fs_type: "apfs".into(),
+        };
+        let root = lib.add_root("/photos", &local_vol).expect("add root");
+        // Register card volume with `is_card = 1` in the `volume` table.
+        lib.write(|tx| {
+            tx.execute(
+                "INSERT INTO volume (id, mount_point, name, is_local, is_card, first_seen_at, last_seen_at)
+                 VALUES (?1, '/Volumes/EOS_DIGITAL', 'EOS_DIGITAL', 1, 1, 1.0, 1.0)",
+                params!["vol-card"],
+            )?;
+            Ok(())
+        })
+        .expect("insert card volume");
+
+        let make_file = |rel: &str| ObservedFile {
+            rel: rel.into(),
+            kind: MediaKind::Image,
+            size: 1024,
+            modified: Some(1_700_000_000.0),
+        };
+        let local_keys = lib
+            .apply_listing(root.key, &local_vol.id, &[make_file("local.jpg")], &[])
+            .expect("insert local file");
+        let card_keys = lib
+            .apply_listing(root.key, "vol-card", &[make_file("card.jpg")], &[])
+            .expect("insert card-volume file under non-card root");
+        assert_eq!(local_keys.len(), 1);
+        assert_eq!(card_keys.len(), 1);
+
+        let pred = SmartAlbumPredicate::all([SmartAlbumRule::new(
+            SmartAlbumField::MediaKind,
+            SmartAlbumOperator::Equals,
+            SmartAlbumValue::Text("photo".into()),
+        )]);
+        let sa = lib.create_smart_album("All Photos", &pred, None).expect("create smart album");
+
+        assert_eq!(lib.smart_album_file_keys(&pred).expect("file keys"), local_keys);
+        assert_eq!(lib.smart_album_match_count(&pred).expect("match count"), 1);
+        assert_eq!(lib.smart_album_counts().expect("counts").get(&sa.key), Some(&1));
     }
 }

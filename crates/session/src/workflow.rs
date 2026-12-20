@@ -597,6 +597,7 @@ impl Session {
     ) -> Result<CardImportReport, CommandError> {
         let report = self.handles().run_verified_import_cancellable(req, skip_duplicates, cancel, on_progress)?;
         if req.auto_add_and_scan && report.files_copied > 0 {
+            self.record_roots_in_project(std::slice::from_ref(&req.destination));
             self.sync_roots_and_reload();
         }
         Ok(report)
