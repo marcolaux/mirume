@@ -68,7 +68,10 @@ pub enum Action {
     OpenCaptureOneSheet,
     PickCaptureOneCatalog,
     RunCaptureOneImport(PathBuf),
-    PutBackFromTrash,
+    /// Restores entries from OS Trash back to their original paths (`empty` = all online entries).
+    PutBackFromTrash(Vec<i64>),
+    /// Opens the macOS system Trash folder in Finder so the user can permanently empty it.
+    OpenOsTrashInFinder,
     // Foreign XMP (Lightroom crs:)
     ResolveForeignXmp { item_key: i64, import_theirs: bool },
     // Grid interactions
@@ -95,7 +98,21 @@ pub enum Action {
     ToggleReject,
     SetColorLabel(Option<String>),
     ToggleBin,
+    /// Restores every item currently in Culled (`SidebarScope::Bin`) back to the library.
+    RestoreAllCulled,
+    /// Moves explicit item keys into Culled (`SidebarScope::Bin`) — e.g. drag-and-drop onto Culled.
+    CullKeys(Vec<i64>),
+    /// Asks the app to compute exact file/VC/byte counts and open the OS Trash confirmation sheet
+    /// for the current selection.
+    RequestConfirmTrashSelected,
+    /// Asks the app to compute exact file/VC/byte counts and open the OS Trash confirmation sheet
+    /// for all culled items.
+    RequestConfirmTrashAllCulled,
+    /// Asks the app to compute exact file/VC/byte counts and open the OS Trash confirmation sheet
+    /// for explicit item keys (e.g. drag-and-drop onto Trash in sidebar).
+    RequestConfirmTrashKeys(Vec<i64>),
     MoveSelectedToOsTrash,
+    MoveKeysToOsTrash(Vec<i64>),
     SaveNote(String),
     AddTag(String),
     RemoveTag(String),

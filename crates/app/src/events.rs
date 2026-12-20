@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -129,9 +130,18 @@ pub(crate) enum UserEvent {
     },
     /// Background Put Back from Trash finished.
     PutBackFinished {
+        window: Option<WindowId>,
         activity_id: u64,
         restored: usize,
+        conflicts: usize,
         error: Option<String>,
+    },
+    /// Background OS Trash reconciliation against Finder completed.
+    TrashReconciled {
+        entries: Vec<mirume_ui::state::TrashedItemUi>,
+        total_bytes: u64,
+        thumbs_rgba: HashMap<i64, (u32, u32, Vec<u8>)>,
+        thumbs_loaded: bool,
     },
     /// Background Immich "Find Mine" local mapping discovery finished.
     ImmichMappingsDiscovered {

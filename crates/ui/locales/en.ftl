@@ -54,7 +54,7 @@ cmd-select-index = Select Item
 cmd-item-rate = Set Rating
 cmd-item-reject = Toggle Reject
 cmd-item-label = Set Color Label
-cmd-item-bin = Move to Bin
+cmd-item-bin = Move to Culled
 cmd-item-note = Set Note
 cmd-item-tag-add = Add Tag
 cmd-item-tag-remove = Remove Tag
@@ -243,7 +243,8 @@ sidebar-sources = Sources
 sidebar-missing = Missing
 sidebar-albums = Albums
 sidebar-cameras = Cameras
-sidebar-bin = Bin
+sidebar-bin = Culled
+sidebar-os-trash = Trash
 sidebar-filter-hint = Filter library…
 sidebar-new-album = New Album…
 sidebar-delete-album = Delete Album
@@ -352,8 +353,8 @@ tab-viewer = Viewer
 tab-split = Split View
 tab-new = New Tab
 ctx-add-to-album = Add to Album
-ctx-move-to-bin = Move to Bin
-ctx-restore-from-bin = Restore from Bin
+ctx-move-to-bin = Move to Culled
+ctx-restore-from-bin = Restore to Library
 ctx-create-copy = Create Virtual Copy
 ctx-export = Export…
 ctx-reject = Toggle Reject
@@ -371,8 +372,12 @@ sidebar-partial-root-tip = Only the files you added from this folder.
 ctx-rate = Rate
 ctx-label = Label
 ctx-copy-media = Copy Media
-ctx-move-to-trash = Move Selected to Trash…
-ctx-empty-bin = Empty Bin…
+ctx-move-to-trash = Move to Trash…
+ctx-empty-bin = Move All to Trash…
+ctx-restore-all-culled = Restore All
+ctx-put-back-all = Put Back All
+ctx-open-trash-finder = Open Trash in Finder
+ctx-show-original-folder = Show Original Folder
 ctx-keep-on-picture = Keep on the Picture
 ctx-rename = Rename
 ctx-duplicate = Duplicate
@@ -413,8 +418,10 @@ sidebar-open-new-tab = Open in New Tab
 sidebar-open-split = Open in Split View
 
 ## Empty collection states
-empty-bin-title = Bin is Empty
-empty-bin-body = Items you move to the Bin appear here before permanent removal.
+empty-bin-title = Nothing Culled
+empty-bin-body = Press ⌘⌫ in the library to stage photos here for review. Original files stay untouched on disk.
+empty-trash-title = Trash is Empty
+empty-trash-body = Files you move to the system Trash from Mirume appear here so you can put them back anytime before emptying Trash in Finder.
 empty-matches-title = Nothing Matches
 empty-matches-body = Adjust or clear your active filters to see more media.
 empty-show-all = Show All Media
@@ -705,13 +712,13 @@ hud-tool-luma-range = Luma Range
 hud-hint-luma-range = Click tone to sample · Esc
 hud-tool-skin-tone = Skin Tone
 hud-hint-skin-tone = Click skin tone · Esc
-confirm-empty-bin-title = Empty Bin?
-confirm-empty-bin-body = This will permanently delete all items in the Bin and cannot be undone.
+confirm-empty-bin-title = Move to Trash?
+confirm-empty-bin-body = Original files will be moved to the macOS Trash. You can put them back until you empty the Trash in Finder.
 confirm-empty-bin-body-count = { $count ->
-    [one] This will permanently delete 1 item in the Bin and cannot be undone.
-   *[other] This will permanently delete { $count } items in the Bin and cannot be undone.
+    [one] 1 file will be moved to the macOS Trash. You can put it back until you empty the Trash in Finder.
+   *[other] { $count } files will be moved to the macOS Trash. You can put them back until you empty the Trash in Finder.
 }
-confirm-empty-bin-action = Empty Bin
+confirm-empty-bin-action = Move to Trash
 viewer-survey-remove = Remove from selection
 viewer-more-controls = More viewer controls
 viewer-compare-side-by-side = Side-by-Side
@@ -745,3 +752,90 @@ toast-pasted-edits-many = { $count ->
 }
 toast-copied-edits = Copied edits
 toast-created-virtual-copy = Created virtual copy
+
+## Two-Stage Culled & OS Trash Workflow
+culled-bar-summary = { $count ->
+    [one] 1 culled · { $size }
+   *[other] { $count } culled · { $size }
+}
+culled-bar-selected = { $count ->
+    [one] 1 selected · { $size }
+   *[other] { $count } selected · { $size }
+}
+culled-bar-restore-selected = Restore Selected ({ $count })
+culled-bar-restore-all = Restore All
+culled-bar-trash-selected = Move Selected to Trash…
+culled-bar-trash-all = Move All to Trash…
+trash-bar-summary = { $count ->
+    [one] In macOS Trash · 1 item · { $size } · Empty Trash in Finder to delete permanently
+   *[other] In macOS Trash · { $count } items · { $size } · Empty Trash in Finder to delete permanently
+}
+trash-bar-selected = { $count ->
+    [one] 1 selected · { $size }
+   *[other] { $count } selected · { $size }
+}
+trash-bar-put-back-selected = Put Back Selected ({ $count })
+trash-bar-put-back-all = Put Back All
+trash-bar-open-finder = Open Trash in Finder
+trash-offline-badge = Offline
+trash-offline-tip = Connect “{ $volume }” to put this file back.
+trash-sort-trashed = Trashed Date
+trash-inspector-original = Original Folder
+trash-inspector-trashed-at = Moved to Trash
+trash-inspector-offline = Volume offline — reconnect to put back
+confirm-trash-title-named = Move “{ $name }” to Trash?
+confirm-trash-title-files = { $count ->
+    [one] Move 1 File to Trash?
+   *[other] Move { $count } Files to Trash?
+}
+confirm-trash-title-mixed = { $files ->
+    [one] Move 1 File to Trash & Remove { $copies } Virtual { $copies ->
+        [one] Copy
+       *[other] Copies
+    }?
+   *[other] Move { $files } Files to Trash & Remove { $copies } Virtual { $copies ->
+        [one] Copy
+       *[other] Copies
+    }?
+}
+confirm-trash-title-copies = { $count ->
+    [one] Remove 1 Virtual Copy?
+   *[other] Remove { $count } Virtual Copies?
+}
+confirm-trash-body-files = { $count ->
+    [one] This file ({ $size }) will be moved to the macOS Trash. You can put it back from Trash until you empty it in Finder.
+   *[other] { $count } files ({ $size }) will be moved to the macOS Trash. You can put them back from Trash until you empty it in Finder.
+}
+confirm-trash-body-mixed = { $files ->
+    [one] 1 file ({ $size }) will be moved to the macOS Trash (recoverable until emptied in Finder). { $copies } virtual { $copies ->
+        [one] copy will be
+       *[other] copies will be
+    } permanently removed from your library; original masters stay untouched.
+   *[other] { $files } files ({ $size }) will be moved to the macOS Trash (recoverable until emptied in Finder). { $copies } virtual { $copies ->
+        [one] copy will be
+       *[other] copies will be
+    } permanently removed from your library; original masters stay untouched.
+}
+confirm-trash-body-copies = Virtual copies are removed from your library. Original master files on disk remain untouched.
+confirm-trash-action-files = Move to Trash
+confirm-trash-action-copies = Remove Virtual Copies
+toast-culled = { $count ->
+    [one] Moved 1 item to Culled — ⌘Z to undo
+   *[other] Moved { $count } items to Culled — ⌘Z to undo
+}
+toast-restored-culled = { $count ->
+    [one] Restored 1 item to Library
+   *[other] Restored { $count } items to Library
+}
+toast-moved-to-trash = { $count ->
+    [one] Moved 1 file to Trash
+   *[other] Moved { $count } files to Trash
+}
+toast-put-back = { $count ->
+    [one] Put back 1 file from Trash
+   *[other] Put back { $count } files from Trash
+}
+toast-put-back-conflict = { $count ->
+    [one] Could not put back 1 file — another file already exists at the original path
+   *[other] Could not put back { $count } files — files already exist at their original paths
+}

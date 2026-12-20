@@ -6,7 +6,7 @@ use egui::{
 };
 
 use crate::ctx_menu;
-use crate::design::{self, ButtonVariant, ConfirmOutcome};
+use crate::design::{self, ConfirmOutcome};
 use crate::icons::{self, Icon};
 use crate::lucide::Lucide;
 use crate::state::{
@@ -52,9 +52,13 @@ pub(super) fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_
             ui.add_space(6.0);
 
             let query = st.sidebar_search.trim().to_ascii_lowercase();
+            // Reserve space at the bottom for the pinned 2-row footer (`Culled` + `Trash`).
+            const PINNED_FOOTER_H: f32 = 72.0;
+            let scroll_max_h = (ui.available_height() - PINNED_FOOTER_H).max(40.0);
 
             egui::ScrollArea::vertical()
                 .id_salt("sidebar-scroll")
+                .max_height(scroll_max_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -415,20 +419,19 @@ pub(super) fn show_sidebar_contents(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_
                         }
                     }
 
-                    // ── Bin (calm airy foot spacing + Put Back support) ────────
-                    ui.add_space(14.0);
-                    render_bin_row(ui, p, st, f, out);
-
                     // ── BlankSpaceGuard: absorbs clicks in empty sidebar space ─
                     // Clicking below the last row never clears the active scope.
-                    let remaining_h = ui.available_height().max(24.0);
+                    let remaining_h = ui.available_height().max(12.0);
                     let remaining_w = ui.available_width().max(40.0);
                     let (blank_rect, _blank_resp) =
                         ui.allocate_exact_size(Vec2::new(remaining_w, remaining_h), Sense::click());
                     let _ = blank_rect;
-
-                    handle_sidebar_keys(ui, st, f, out);
                 });
+
+            // ── Pinned Bottom Footer: Stage 1 (Culled) & Stage 2 (OS Trash) ────
+            render_pinned_trash_footer(ui, p, st, f, out);
+
+            handle_sidebar_keys(ui, st, f, out);
         });
 }
 
@@ -862,50 +865,145 @@ fn render_immich_album_row(
     });
 }
 
-fn render_bin_row(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
-    let bin_row = widgets::sidebar_row(
+/// Pinned bottom sidebar footer showing the two distinct deletion stages:
+/// - **Culled / Aussortiert** (`SidebarScope::Bin`, `Icon::StagingTray`, amber badge pill):
+///   non-destructive in-app staging; files stay untouched on disk.
+/// - **Trash / Papierkorb** (`SidebarScope::OsTrash`, `Icon::Trash`, crimson badge pill):
+///   visual mirror of files moved to macOS Trash with Put Back & Open in Finder.
+fn render_pinned_trash_footer(ui: &mut Ui, p: &Palette, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    ui.add_space(4.0);
+    let sep_w = ui.available_width().max(20.0);
+    let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(sep_w, 1.0), Sense::hover());
+    if ui.is_rect_visible(sep_rect) {
+        ui.painter().hline(
+            (sep_rect.left() + 4.0)..=(sep_rect.right() - 4.0),
+            sep_rect.center().y,
+            Stroke::new(1.0, p.hairline.gamma_multiply(0.9)),
+        );
+    }
+    ui.add_space(5.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+
+    // ── Row 1: Culled (Stage 1 — Staging Tray) ─────────────────────────────────
+    let culled_count = f.sidebar_data.binned_count;
+    let culled_icon_tint = if culled_count > 0 { Some(p.warning) } else { Some(p.secondary) };
+    let culled_row = widgets::sidebar_row_tinted(
         ui,
         p,
-        Icon::Trash,
+        Icon::StagingTray,
         &f.tr.t("sidebar-bin"),
-        Some(f.sidebar_data.binned_count),
+        Some(culled_count),
         is_scope_selected(f, st, &SidebarScope::Bin),
         0.0,
         None,
+        Sense::click(),
+        culled_icon_tint,
+        Some(p.warning),
     );
-    nav_push(Some(SidebarScope::Bin), 0.0, None, false, bin_row.response.rect);
-    if bin_row.clicked {
+    let culled_rect = culled_row.response.rect;
+    nav_push(Some(SidebarScope::Bin), 0.0, None, false, culled_rect);
+    if culled_row.clicked {
         emit_scope_activation(ui, SidebarScope::Bin, out);
     }
-    if bin_row.middle_clicked {
+    if culled_row.middle_clicked {
         out.actions.push(Action::OpenInNewTab(SidebarScope::Bin));
     }
-    ctx_menu::context_menu(&bin_row.response, f.palette, |ui| {
+    // Drag-and-drop tiles onto Culled -> instant non-destructive cull
+    if let Some(keys) = accept_tile_drop_on_footer_row(ui, p.warning, culled_rect, st) {
+        out.actions.push(Action::CullKeys(keys));
+    }
+    ctx_menu::context_menu(&culled_row.response, f.palette, |ui| {
         open_elsewhere_menu(ui, f, SidebarScope::Bin, out);
-        if st.extra.can_put_back_trash {
+        if culled_count > 0 {
             ctx_menu::separator(ui);
-            if ctx_menu::item(ui, Lucide::Undo2, f.tr.t("ctx-put-back")).clicked() {
-                out.actions.push(Action::PutBackFromTrash);
+            if ctx_menu::item(ui, Lucide::Undo2, f.tr.t("ctx-restore-all-culled")).clicked() {
+                out.actions.push(Action::RestoreAllCulled);
                 ui.close();
             }
-        }
-        if f.sidebar_data.binned_count > 0 {
-            ctx_menu::separator(ui);
             if ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-empty-bin")).clicked() {
-                st.confirm_empty_bin = true;
+                out.actions.push(Action::RequestConfirmTrashAllCulled);
                 ui.close();
             }
         }
     });
 
-    if st.extra.can_put_back_trash && *f.scope == SidebarScope::Bin {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            if design::button_small(ui, p, &f.tr.t("ctx-put-back"), ButtonVariant::Secondary).clicked() {
-                out.actions.push(Action::PutBackFromTrash);
+    // ── Row 2: Trash (Stage 2 — System OS Trash) ───────────────────────────────
+    let trash_count = f.sidebar_data.os_trash_count;
+    let trash_icon_tint = if trash_count > 0 { Some(p.danger) } else { Some(p.secondary) };
+    let trash_row = widgets::sidebar_row_tinted(
+        ui,
+        p,
+        Icon::Trash,
+        &f.tr.t("sidebar-os-trash"),
+        Some(trash_count),
+        is_scope_selected(f, st, &SidebarScope::OsTrash),
+        0.0,
+        None,
+        Sense::click(),
+        trash_icon_tint,
+        Some(p.danger),
+    );
+    let trash_rect = trash_row.response.rect;
+    nav_push(Some(SidebarScope::OsTrash), 0.0, None, false, trash_rect);
+    if trash_row.clicked {
+        // OS Trash is a standalone visual view (never combined into a multi-scope union).
+        out.actions.push(Action::SetScope(SidebarScope::OsTrash));
+    }
+    if trash_row.middle_clicked {
+        out.actions.push(Action::OpenInNewTab(SidebarScope::OsTrash));
+    }
+    // Drag-and-drop tiles onto Trash -> opens unified OS Trash confirmation sheet
+    if let Some(keys) = accept_tile_drop_on_footer_row(ui, p.danger, trash_rect, st) {
+        out.actions.push(Action::RequestConfirmTrashKeys(keys));
+    }
+    ctx_menu::context_menu(&trash_row.response, f.palette, |ui| {
+        open_elsewhere_menu(ui, f, SidebarScope::OsTrash, out);
+        if trash_count > 0 {
+            ctx_menu::separator(ui);
+            if ctx_menu::item(ui, Lucide::Undo2, f.tr.t("ctx-put-back-all")).clicked() {
+                out.actions.push(Action::PutBackFromTrash(Vec::new()));
+                ui.close();
             }
-        });
+        }
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Lucide::FolderSearch, f.tr.t("ctx-open-trash-finder")).clicked() {
+            out.actions.push(Action::OpenOsTrashInFinder);
+            ui.close();
+        }
+    });
+}
+
+fn accept_tile_drop_on_footer_row(
+    ui: &Ui,
+    highlight: Color32,
+    row_rect: Rect,
+    st: &mut WindowUi,
+) -> Option<Vec<i64>> {
+    if st.grid_drag_keys.is_empty() && st.filmstrip_drag_keys.is_empty() {
+        return None;
+    }
+    let ptr = ui
+        .ctx()
+        .input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()));
+    if !ptr.is_some_and(|pos| row_rect.contains(pos)) {
+        return None;
+    }
+    let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
+    if pointer_down {
+        ui.painter()
+            .rect_filled(row_rect, CornerRadius::same(6), highlight.gamma_multiply(0.16));
+        ui.painter().rect_stroke(
+            row_rect,
+            CornerRadius::same(6),
+            Stroke::new(1.5, highlight),
+            egui::StrokeKind::Inside,
+        );
+        None
+    } else if !st.grid_drag_keys.is_empty() {
+        st.grid_drag_paths.clear();
+        Some(std::mem::take(&mut st.grid_drag_keys))
+    } else {
+        Some(std::mem::take(&mut st.filmstrip_drag_keys))
     }
 }
 

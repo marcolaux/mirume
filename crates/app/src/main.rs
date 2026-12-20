@@ -256,6 +256,11 @@ pub(crate) struct App {
     pub(crate) local_scope_claims: HashMap<String, String>,
     pub(crate) scanning_roots: HashSet<i64>,
     pub(crate) can_put_back_trash: bool,
+    pub(crate) trashed_items: Vec<mirume_ui::state::TrashedItemUi>,
+    pub(crate) trashed_total_bytes: u64,
+    pub(crate) trashed_thumbs_rgba: HashMap<i64, (u32, u32, Vec<u8>)>,
+    pub(crate) trashed_thumbs_loaded: bool,
+    pub(crate) trash_reconcile_in_flight: Arc<AtomicBool>,
     pub(crate) next_activity_id: u64,
     pub(crate) activities: Vec<ActivityEntryUi>,
     pub(crate) activity_cancellers: HashMap<u64, Arc<AtomicBool>>,
@@ -407,6 +412,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         trace(self.started, "menu");
         self.refresh_session_views();
+        self.reconcile_trash_entries(false);
         self.open_window(event_loop);
         let initial_open = self.args.open.clone();
         let has_initial_scan = !initial_open.is_empty();
@@ -1090,6 +1096,11 @@ fn main() {
         local_scope_claims: HashMap::new(),
         scanning_roots: HashSet::new(),
         can_put_back_trash: false,
+        trashed_items: Vec::new(),
+        trashed_total_bytes: 0,
+        trashed_thumbs_rgba: HashMap::new(),
+        trashed_thumbs_loaded: false,
+        trash_reconcile_in_flight: Arc::new(AtomicBool::new(false)),
         next_activity_id: 1,
         activities: Vec::new(),
         activity_cancellers: HashMap::new(),

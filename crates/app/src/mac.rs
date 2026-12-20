@@ -147,6 +147,31 @@ pub fn reveal(path: &Path) {
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
 }
 
+/// Opens the user's macOS Trash folder (`~/.Trash`) in Finder so the user can
+/// inspect or permanently empty it using macOS's own Empty Trash flow.
+pub fn open_trash_in_finder() {
+    use objc2_foundation::{NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask};
+    let fm = NSFileManager::defaultManager();
+    let url = fm
+        .URLForDirectory_inDomain_appropriateForURL_create_error(
+            NSSearchPathDirectory::TrashDirectory,
+            NSSearchPathDomainMask::UserDomainMask,
+            None,
+            false,
+        )
+        .ok()
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                let mut p = PathBuf::from(home);
+                p.push(".Trash");
+                NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))
+            })
+        });
+    if let Some(url) = url {
+        NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}
+
 /// The window's screen: current and potential EDR headroom.
 pub fn edr_headroom(window: &Window) -> Option<(f64, f64)> {
     let screen = ns_window(window)?.screen()?;

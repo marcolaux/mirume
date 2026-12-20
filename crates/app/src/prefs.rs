@@ -228,6 +228,7 @@ impl UiPrefs {
         let (scope_kind, scope_val) = match scope {
             SidebarScope::AllMedia => ("all", String::new()),
             SidebarScope::Bin => ("bin", String::new()),
+            SidebarScope::OsTrash => ("os_trash", String::new()),
             SidebarScope::MissingFiles => ("missing", String::new()),
             SidebarScope::UnknownCamera => ("unknown_camera", String::new()),
             SidebarScope::Camera(c) => ("camera", c.clone()),
@@ -369,6 +370,7 @@ impl UiPrefs {
     pub fn sidebar_scope(&self) -> SidebarScope {
         match self.grid_scope_kind.as_str() {
             "bin" => SidebarScope::Bin,
+            "os_trash" => SidebarScope::OsTrash,
             "missing" => SidebarScope::MissingFiles,
             "unknown_camera" => SidebarScope::UnknownCamera,
             "camera" if !self.grid_scope_value.is_empty() => SidebarScope::Camera(self.grid_scope_value.clone()),

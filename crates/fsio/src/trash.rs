@@ -31,6 +31,14 @@ pub struct TrashCandidate {
     pub is_local_placement: bool,
 }
 
+/// One trashed primary media file plus any `.xmp` sidecars moved alongside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashedGroup {
+    pub file_key: i64,
+    pub primary: TrashedMove,
+    pub sidecars: Vec<TrashedMove>,
+}
+
 /// Result of a [`TrashGate::move_to_trash`] batch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrashOutcome {
@@ -38,6 +46,8 @@ pub struct TrashOutcome {
     pub forgotten: Vec<i64>,
     /// Originals and sidecars moved to Trash, with their destinations for `put_back`.
     pub moves: Vec<TrashedMove>,
+    /// Per-file grouped moves (primary media file + its companion `.xmp` sidecars).
+    pub groups: Vec<TrashedGroup>,
     /// Offline roots or volumes without a Trash (file left untouched).
     pub failed: usize,
     /// Refused safety checks: card mount, protected folder, Immich root, or wrong volume.
@@ -133,6 +143,9 @@ impl TrashGate {
             id
         };
 
+        // Remember `(folder, stem) -> group index` so lone `<stem>.xmp` sidecars
+        // attach to their owning `TrashedGroup`.
+        let mut group_idx_by_folder_stem: HashMap<(PathBuf, String), usize> = HashMap::new();
         for item in candidates {
             if !item.is_local_placement || is_inside_any(&item.path, &self.protected_folders) {
                 outcome.refused += 1;
@@ -159,16 +172,24 @@ impl TrashGate {
                 outcome.forgotten.push(item.file_key);
                 continue;
             }
-            match backend.trash_item(&item.path) {
+            let group_idx = match backend.trash_item(&item.path) {
                 Ok(trashed) => {
-                    outcome.moves.push(TrashedMove { original: item.path.clone(), trashed });
+                    let mv = TrashedMove { original: item.path.clone(), trashed };
+                    outcome.moves.push(mv.clone());
+                    let idx = outcome.groups.len();
+                    outcome.groups.push(TrashedGroup {
+                        file_key: item.file_key,
+                        primary: mv,
+                        sidecars: Vec::new(),
+                    });
                     outcome.forgotten.push(item.file_key);
+                    idx
                 }
                 Err(_) => {
                     outcome.failed += 1;
                     continue;
                 }
-            }
+            };
 
             // `<filename>.xmp` (e.g. `IMG_0001.ARW.xmp`) belongs strictly to this file.
             let mut full_xmp_os = item.path.as_os_str().to_os_string();
@@ -177,11 +198,16 @@ impl TrashGate {
             if full_xmp.exists()
                 && let Ok(trashed) = backend.trash_item(&full_xmp)
             {
-                outcome.moves.push(TrashedMove { original: full_xmp, trashed });
+                let mv = TrashedMove { original: full_xmp, trashed };
+                outcome.moves.push(mv.clone());
+                outcome.groups[group_idx].sidecars.push(mv);
             }
 
             if let Some(stem) = item.path.file_stem().and_then(|s| s.to_str()) {
                 stems_by_folder.entry(folder.to_path_buf()).or_default().insert(stem.to_owned());
+                group_idx_by_folder_stem
+                    .entry((folder.to_path_buf(), stem.to_lowercase()))
+                    .or_insert(group_idx);
             }
         }
 
@@ -214,7 +240,11 @@ impl TrashGate {
                     if name.to_lowercase() == wanted_lower {
                         let sidecar = folder.join(name);
                         if let Ok(trashed) = backend.trash_item(&sidecar) {
-                            outcome.moves.push(TrashedMove { original: sidecar, trashed });
+                            let mv = TrashedMove { original: sidecar, trashed };
+                            outcome.moves.push(mv.clone());
+                            if let Some(&gidx) = group_idx_by_folder_stem.get(&(folder.clone(), stem_lower.clone())) {
+                                outcome.groups[gidx].sidecars.push(mv);
+                            }
                         }
                     }
                 }

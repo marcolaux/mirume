@@ -105,6 +105,9 @@ fn sample_sidebar_data() -> SidebarData {
     SidebarData {
         all_count: 420,
         binned_count: 5,
+        binned_bytes: 120_000_000,
+        os_trash_count: 2,
+        os_trash_bytes: 50_000_000,
         missing_count: 3,
         roots: vec![
             RootEntry {

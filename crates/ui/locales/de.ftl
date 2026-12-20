@@ -244,6 +244,7 @@ sidebar-missing = Fehlend
 sidebar-albums = Alben
 sidebar-cameras = Kameras
 sidebar-bin = Aussortiert
+sidebar-os-trash = Papierkorb
 sidebar-filter-hint = Mediathek filtern …
 sidebar-new-album = Neues Album …
 sidebar-delete-album = Album löschen
@@ -353,7 +354,7 @@ tab-split = Geteilte Ansicht
 tab-new = Neuer Tab
 ctx-add-to-album = Zum Album hinzufügen
 ctx-move-to-bin = Aussortieren
-ctx-restore-from-bin = Aus „Aussortiert“ wiederherstellen
+ctx-restore-from-bin = In Mediathek wiederherstellen
 ctx-create-copy = Virtuelle Kopie erstellen
 ctx-export = Exportieren …
 ctx-reject = Ablehnung umschalten
@@ -371,8 +372,12 @@ sidebar-partial-root-tip = Nur die Dateien, die du aus diesem Ordner hinzugefüg
 ctx-rate = Bewerten
 ctx-label = Etikett
 ctx-copy-media = Medien kopieren
-ctx-move-to-trash = Auswahl in den Papierkorb legen …
-ctx-empty-bin = Aussortierte leeren …
+ctx-move-to-trash = In den Papierkorb legen …
+ctx-empty-bin = Alle in den Papierkorb legen …
+ctx-restore-all-culled = Alle wiederherstellen
+ctx-put-back-all = Alle zurücklegen
+ctx-open-trash-finder = Papierkorb im Finder öffnen
+ctx-show-original-folder = Ursprungsordner zeigen
 ctx-keep-on-picture = Auf dem Bild behalten
 ctx-rename = Umbenennen
 ctx-duplicate = Duplizieren
@@ -413,8 +418,10 @@ sidebar-open-new-tab = In neuem Tab öffnen
 sidebar-open-split = In geteilter Ansicht öffnen
 
 ## Leere Sammlungszustände
-empty-bin-title = Aussortiert ist leer
-empty-bin-body = Aussortierte Objekte erscheinen hier vor dem endgültigen Entfernen.
+empty-bin-title = Nichts aussortiert
+empty-bin-body = Drücke ⌘⌫ in der Mediathek, um Fotos hier zur Prüfung abzulegen. Originaldateien auf dem Datenträger bleiben unverändert.
+empty-trash-title = Papierkorb ist leer
+empty-trash-body = Dateien, die du aus Mirume in den System-Papierkorb legst, erscheinen hier und können bis zum Leeren im Finder zurückgelegt werden.
 empty-matches-title = Keine Treffer
 empty-matches-body = Passe deine aktiven Filter an oder lösche sie, um mehr Medien zu sehen.
 empty-show-all = Alle Medien anzeigen
@@ -705,13 +712,13 @@ hud-tool-luma-range = Luminanzbereich
 hud-hint-luma-range = Tonwert aufnehmen · Esc
 hud-tool-skin-tone = Hautton
 hud-hint-skin-tone = Hautton anklicken · Esc
-confirm-empty-bin-title = Aussortierte leeren?
-confirm-empty-bin-body = Dadurch werden alle Objekte unter „Aussortiert“ dauerhaft gelöscht. Dieser Vorgang kann nicht widerrufen werden.
+confirm-empty-bin-title = In den Papierkorb legen?
+confirm-empty-bin-body = Originaldateien werden in den macOS-Papierkorb verschoben. Du kannst sie zurücklegen, bis du den Papierkorb im Finder leerst.
 confirm-empty-bin-body-count = { $count ->
-    [one] Dadurch wird 1 Objekt unter „Aussortiert“ dauerhaft gelöscht. Dieser Vorgang kann nicht widerrufen werden.
-   *[other] Dadurch werden { $count } Objekte unter „Aussortiert“ dauerhaft gelöscht. Dieser Vorgang kann nicht widerrufen werden.
+    [one] 1 Datei wird in den macOS-Papierkorb verschoben. Du kannst sie zurücklegen, bis du den Papierkorb im Finder leerst.
+   *[other] { $count } Dateien werden in den macOS-Papierkorb verschoben. Du kannst sie zurücklegen, bis du den Papierkorb im Finder leerst.
 }
-confirm-empty-bin-action = Aussortierte leeren
+confirm-empty-bin-action = In den Papierkorb legen
 viewer-survey-remove = Aus Auswahl entfernen
 viewer-more-controls = Weitere Betrachter-Steuerelemente
 viewer-compare-side-by-side = Nebeneinander
@@ -745,3 +752,90 @@ toast-pasted-edits-many = { $count ->
 }
 toast-copied-edits = Bearbeitungen kopiert
 toast-created-virtual-copy = Virtuelle Kopie erstellt
+
+## Zweistufiges Aussortiert- & Papierkorb-Konzept
+culled-bar-summary = { $count ->
+    [one] 1 aussortiert · { $size }
+   *[other] { $count } aussortiert · { $size }
+}
+culled-bar-selected = { $count ->
+    [one] 1 ausgewählt · { $size }
+   *[other] { $count } ausgewählt · { $size }
+}
+culled-bar-restore-selected = Auswahl wiederherstellen ({ $count })
+culled-bar-restore-all = Alle wiederherstellen
+culled-bar-trash-selected = Auswahl in Papierkorb …
+culled-bar-trash-all = Alle in Papierkorb …
+trash-bar-summary = { $count ->
+    [one] Im macOS-Papierkorb · 1 Objekt · { $size } · Zum endgültigen Löschen Papierkorb im Finder leeren
+   *[other] Im macOS-Papierkorb · { $count } Objekte · { $size } · Zum endgültigen Löschen Papierkorb im Finder leeren
+}
+trash-bar-selected = { $count ->
+    [one] 1 ausgewählt · { $size }
+   *[other] { $count } ausgewählt · { $size }
+}
+trash-bar-put-back-selected = Auswahl zurücklegen ({ $count })
+trash-bar-put-back-all = Alle zurücklegen
+trash-bar-open-finder = Papierkorb im Finder öffnen
+trash-offline-badge = Offline
+trash-offline-tip = Verbinde „{ $volume }“, um diese Datei zurückzulegen.
+trash-sort-trashed = Gelöscht am
+trash-inspector-original = Ursprungsordner
+trash-inspector-trashed-at = In Papierkorb gelegt
+trash-inspector-offline = Volume offline – zum Zurücklegen verbinden
+confirm-trash-title-named = „{ $name }“ in den Papierkorb legen?
+confirm-trash-title-files = { $count ->
+    [one] 1 Datei in den Papierkorb legen?
+   *[other] { $count } Dateien in den Papierkorb legen?
+}
+confirm-trash-title-mixed = { $files ->
+    [one] 1 Datei in den Papierkorb legen & { $copies } virtuelle { $copies ->
+        [one] Kopie
+       *[other] Kopien
+    } entfernen?
+   *[other] { $files } Dateien in den Papierkorb legen & { $copies } virtuelle { $copies ->
+        [one] Kopie
+       *[other] Kopien
+    } entfernen?
+}
+confirm-trash-title-copies = { $count ->
+    [one] 1 virtuelle Kopie entfernen?
+   *[other] { $count } virtuelle Kopien entfernen?
+}
+confirm-trash-body-files = { $count ->
+    [one] Diese Datei ({ $size }) wird in den macOS-Papierkorb verschoben. Du kannst sie im Papierkorb zurücklegen, bis du ihn im Finder leerst.
+   *[other] { $count } Dateien ({ $size }) werden in den macOS-Papierkorb verschoben. Du kannst sie im Papierkorb zurücklegen, bis du ihn im Finder leerst.
+}
+confirm-trash-body-mixed = { $files ->
+    [one] 1 Datei ({ $size }) wird in den macOS-Papierkorb verschoben (wiederherstellbar bis zum Leeren im Finder). { $copies } virtuelle { $copies ->
+        [one] Kopie wird
+       *[other] Kopien werden
+    } dauerhaft aus der Mediathek entfernt; Originaldateien bleiben unverändert.
+   *[other] { $files } Dateien ({ $size }) werden in den macOS-Papierkorb verschoben (wiederherstellbar bis zum Leeren im Finder). { $copies } virtuelle { $copies ->
+        [one] Kopie wird
+       *[other] Kopien werden
+    } dauerhaft aus der Mediathek entfernt; Originaldateien bleiben unverändert.
+}
+confirm-trash-body-copies = Virtuelle Kopien werden aus deiner Mediathek entfernt. Originaldateien auf dem Datenträger bleiben unverändert.
+confirm-trash-action-files = In den Papierkorb legen
+confirm-trash-action-copies = Virtuelle Kopien entfernen
+toast-culled = { $count ->
+    [one] 1 Objekt aussortiert – ⌘Z zum Widerrufen
+   *[other] { $count } Objekte aussortiert – ⌘Z zum Widerrufen
+}
+toast-restored-culled = { $count ->
+    [one] 1 Objekt in Mediathek wiederhergestellt
+   *[other] { $count } Objekte in Mediathek wiederhergestellt
+}
+toast-moved-to-trash = { $count ->
+    [one] 1 Datei in den Papierkorb gelegt
+   *[other] { $count } Dateien in den Papierkorb gelegt
+}
+toast-put-back = { $count ->
+    [one] 1 Datei aus dem Papierkorb zurückgelegt
+   *[other] { $count } Dateien aus dem Papierkorb zurückgelegt
+}
+toast-put-back-conflict = { $count ->
+    [one] 1 Datei konnte nicht zurückgelegt werden – am Ursprungspfad existiert bereits eine Datei
+   *[other] { $count } Dateien konnten nicht zurückgelegt werden – am Ursprungspfad existieren bereits Dateien
+}

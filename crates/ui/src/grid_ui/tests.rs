@@ -78,6 +78,9 @@ fn grid_header_chips_timeline_overlay_and_empty_states_render_cleanly() {
     let data = SidebarData {
         all_count: 120,
         binned_count: 2,
+        binned_bytes: 50_000_000,
+        os_trash_count: 1,
+        os_trash_bytes: 25_000_000,
         missing_count: 1,
         roots: vec![RootEntry {
             key: 1,
@@ -665,49 +668,49 @@ fn grid_bin_requires_grid_focus_cmd_backspace_on_mac_and_opens_confirmation_dial
 
     let none = egui::Modifiers::NONE;
     let cmd = egui::Modifiers { command: true, ..Default::default() };
+    let opt_cmd = egui::Modifiers { command: true, alt: true, ..Default::default() };
 
-    // 1. macOS in Grid: bare Backspace and Delete do NOT remove images or open dialog.
+    // 1. macOS in Grid: bare Backspace and Delete do NOT cull or trash images.
     for key in [Key::Backspace, Key::Delete] {
         let (st, out) = run_key(true, KeyboardFocusArea::Grid, key, none, false);
-        assert!(st.confirm_bin_selected.is_none(), "macOS bare {key:?} must not prompt to bin");
-        assert!(!out.actions.contains(&Action::ToggleBin), "macOS bare {key:?} must not bin");
+        assert!(st.confirm_trash.is_none(), "macOS bare {key:?} must not prompt to trash");
+        assert!(!out.actions.contains(&Action::ToggleBin), "macOS bare {key:?} must not cull");
     }
 
-    // 2. macOS in Grid: Cmd+Backspace opens confirmation dialog (does not silently bin).
+    // 2. macOS in Library Grid: Cmd+Backspace performs instant non-destructive Move to Culled (zero modal friction).
     let (st_mac, out_mac) = run_key(true, KeyboardFocusArea::Grid, Key::Backspace, cmd, false);
-    assert_eq!(
-        st_mac.confirm_bin_selected,
-        Some(ConfirmBinState { count: 1, single_name: Some("DSC_0042_Kyoto_Night.RAF".to_owned()) })
-    );
-    assert!(st_mac.has_open_modal());
-    assert!(!out_mac.actions.contains(&Action::ToggleBin));
+    assert!(st_mac.confirm_trash.is_none());
+    assert!(!st_mac.has_open_modal());
+    assert!(out_mac.actions.contains(&Action::ToggleBin));
 
-    // 3. Non-macOS in Grid: bare Backspace and Delete both open confirmation dialog.
+    // 3. Non-macOS in Library Grid: bare Backspace and Delete perform instant Move to Culled.
     for key in [Key::Backspace, Key::Delete] {
         let (st_win, out_win) = run_key(false, KeyboardFocusArea::Grid, key, none, false);
-        assert_eq!(
-            st_win.confirm_bin_selected,
-            Some(ConfirmBinState { count: 1, single_name: Some("DSC_0042_Kyoto_Night.RAF".to_owned()) }),
-            "non-macOS {key:?} in Grid must open confirmation dialog"
+        assert!(st_win.confirm_trash.is_none());
+        assert!(
+            out_win.actions.contains(&Action::ToggleBin),
+            "non-macOS {key:?} in Grid must cull immediately"
         );
-        assert!(!out_win.actions.contains(&Action::ToggleBin));
     }
 
-    // 4. Focus outside Grid (Sidebar, Inspector, Viewer): neither Backspace/Delete nor Cmd+Backspace removes images.
+    // 4. Focus outside Grid (Sidebar, Inspector, Viewer): neither Backspace/Delete nor Cmd+Backspace acts.
     for area in [KeyboardFocusArea::Sidebar, KeyboardFocusArea::Inspector, KeyboardFocusArea::Viewer] {
         let (st_m, out_m) = run_key(true, area, Key::Backspace, cmd, false);
-        assert!(st_m.confirm_bin_selected.is_none(), "macOS Cmd+Backspace must be ignored in {area:?}");
+        assert!(st_m.confirm_trash.is_none(), "macOS Cmd+Backspace must be ignored in {area:?}");
         assert!(!out_m.actions.contains(&Action::ToggleBin));
 
         let (st_w, out_w) = run_key(false, area, Key::Backspace, none, false);
-        assert!(st_w.confirm_bin_selected.is_none(), "non-macOS Backspace must be ignored in {area:?}");
+        assert!(st_w.confirm_trash.is_none(), "non-macOS Backspace must be ignored in {area:?}");
         assert!(!out_w.actions.contains(&Action::ToggleBin));
     }
 
-    // 5. Already-binned item restores directly without destructive confirmation.
-    let (st_restore, out_restore) = run_key(true, KeyboardFocusArea::Grid, Key::Backspace, cmd, true);
-    assert!(st_restore.confirm_bin_selected.is_none());
-    assert!(out_restore.actions.contains(&Action::ToggleBin));
+    // 5. Already-culled item + Cmd+Backspace escalates to OS Trash confirmation (RequestConfirmTrashSelected).
+    let (_st_esc, out_esc) = run_key(true, KeyboardFocusArea::Grid, Key::Backspace, cmd, true);
+    assert!(out_esc.actions.contains(&Action::RequestConfirmTrashSelected));
+
+    // 6. Option+Cmd+Backspace in Library Grid directly requests OS Trash confirmation.
+    let (_st_direct, out_direct) = run_key(true, KeyboardFocusArea::Grid, Key::Backspace, opt_cmd, false);
+    assert!(out_direct.actions.contains(&Action::RequestConfirmTrashSelected));
 }
 
 /// Grid selection acts on the button going down (AppKit collection-view behaviour): a press on

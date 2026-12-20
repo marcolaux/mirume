@@ -67,6 +67,25 @@ pub fn sidebar_row_with_sense(
     disclosure: Option<bool>,
     sense: Sense,
 ) -> SidebarRowOut {
+    sidebar_row_tinted(ui, p, icon, label, count, selected, indent, disclosure, sense, None, None)
+}
+
+/// Sidebar row with optional semantic icon tint and right-aligned tinted count pill
+/// (used for the pinned `Culled` amber and `Trash` crimson footer rows).
+#[allow(clippy::too_many_arguments)]
+pub fn sidebar_row_tinted(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    label: &str,
+    count: Option<usize>,
+    selected: bool,
+    indent: f32,
+    disclosure: Option<bool>,
+    sense: Sense,
+    icon_tint: Option<Color32>,
+    badge_pill_tint: Option<Color32>,
+) -> SidebarRowOut {
     let height = 26.0;
     let width = ui.available_width().max(40.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
@@ -118,22 +137,40 @@ pub fn sidebar_row_with_sense(
         }
 
         let icon_size = 14.0;
-        let icon_color = lerp_color(p.accent.gamma_multiply(0.88), p.accent, sel_t.max(hov_t * 0.6));
+        let base_icon_tint = icon_tint.unwrap_or(p.accent);
+        let icon_color = lerp_color(base_icon_tint.gamma_multiply(0.88), base_icon_tint, sel_t.max(hov_t * 0.6));
         let icon_rect = Rect::from_center_size(Pos2::new(x + icon_size * 0.5, rect.center().y), Vec2::splat(icon_size));
         icons::paint(ui.painter(), icon_rect, icon, icon_color);
         x += icon_size + 7.0;
 
-        // Right-aligned tabular count badge
+        // Right-aligned tabular count badge (optionally painted as a semantic pill when > 0)
         let mut right_limit = rect.right() - 8.0;
         if let Some(n) = count {
             let count_text = n.to_string();
-            let count_font = FontId::new(11.0, FontFamily::Monospace);
-            let count_color = lerp_color(p.tertiary, p.secondary, sel_t);
-            let count_galley = ui.painter().layout_no_wrap(count_text, count_font, count_color);
-            let count_w = count_galley.size().x;
-            let count_pos = Pos2::new(right_limit - count_w, rect.center().y - count_galley.size().y * 0.5);
-            ui.painter().galley(count_pos, count_galley, count_color);
-            right_limit = count_pos.x - 6.0;
+            if n > 0 && let Some(pill_tint) = badge_pill_tint {
+                let count_font = FontId::new(10.5, FontFamily::Monospace);
+                let count_galley = ui.painter().layout_no_wrap(count_text, count_font, pill_tint);
+                let pill_w = (count_galley.size().x + 11.0).max(20.0);
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(right_limit - pill_w, rect.center().y - 8.0),
+                    Vec2::new(pill_w, 16.0),
+                );
+                ui.painter().rect_filled(pill_rect, CornerRadius::same(8), pill_tint.gamma_multiply(0.18));
+                let text_pos = Pos2::new(
+                    pill_rect.center().x - count_galley.size().x * 0.5,
+                    pill_rect.center().y - count_galley.size().y * 0.5,
+                );
+                ui.painter().galley(text_pos, count_galley, pill_tint);
+                right_limit = pill_rect.left() - 6.0;
+            } else {
+                let count_font = FontId::new(11.0, FontFamily::Monospace);
+                let count_color = lerp_color(p.tertiary, p.secondary, sel_t);
+                let count_galley = ui.painter().layout_no_wrap(count_text, count_font, count_color);
+                let count_w = count_galley.size().x;
+                let count_pos = Pos2::new(right_limit - count_w, rect.center().y - count_galley.size().y * 0.5);
+                ui.painter().galley(count_pos, count_galley, count_color);
+                right_limit = count_pos.x - 6.0;
+            }
         }
 
         // Single-line truncated label

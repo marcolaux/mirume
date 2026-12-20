@@ -23,6 +23,7 @@ pub enum Icon {
     Album,
     SmartAlbum,
     Camera,
+    StagingTray,
     Trash,
     StarFilled,
     StarOutline,
@@ -94,6 +95,7 @@ impl Icon {
         Icon::Album,
         Icon::SmartAlbum,
         Icon::Camera,
+        Icon::StagingTray,
         Icon::Trash,
         Icon::StarFilled,
         Icon::StarOutline,
@@ -174,6 +176,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Album => paint_album(&c),
         Icon::SmartAlbum => paint_smart_album(&c),
         Icon::Camera => paint_camera(&c),
+        Icon::StagingTray => paint_staging_tray(&c),
         Icon::Trash => paint_trash(&c),
         Icon::StarFilled => paint_star_filled(&c),
         Icon::StarOutline => paint_star_outline(&c),
@@ -410,6 +413,31 @@ fn paint_camera(c: &Canvas<'_>) {
     c.rounded_rect_stroke(0.11, 0.29, 0.89, 0.81, 0.11);
     c.circle_stroke(0.50, 0.55, 0.16);
     c.circle_fill(0.75, 0.41, 0.04);
+}
+
+fn paint_staging_tray(c: &Canvas<'_>) {
+    // Open-top darkroom staging tray in subtle perspective: wide horizontal
+    // footprint (distinct from vertical Trash can) with centered finger scoop
+    // and inner shelf/print line.
+    c.closed_poly(&[
+        (0.24, 0.22),
+        (0.76, 0.22),
+        (0.87, 0.56),
+        (0.87, 0.78),
+        (0.13, 0.78),
+        (0.13, 0.56),
+    ]);
+    // Front rim with centered thumb notch.
+    c.polyline(&[
+        (0.13, 0.56),
+        (0.36, 0.56),
+        (0.41, 0.65),
+        (0.59, 0.65),
+        (0.64, 0.56),
+        (0.87, 0.56),
+    ]);
+    // Subtle resting print edge inside the tray.
+    c.thin_line(0.30, 0.40, 0.70, 0.40);
 }
 
 fn paint_trash(c: &Canvas<'_>) {
@@ -812,6 +840,6 @@ mod tests {
             }
         });
         out.textures_delta.clear();
-        assert_eq!(Icon::ALL.len(), 66);
+        assert_eq!(Icon::ALL.len(), 67);
     }
 }

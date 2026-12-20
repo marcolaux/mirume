@@ -1401,7 +1401,8 @@ pub(super) fn scope_icon(scope: &SidebarScope) -> Icon {
         SidebarScope::SmartAlbum(_) => Icon::SmartAlbum,
         SidebarScope::Camera(_) | SidebarScope::UnknownCamera | SidebarScope::CameraCard(_) => Icon::Camera,
         SidebarScope::MissingFiles => Icon::Warning,
-        SidebarScope::Bin | SidebarScope::ImmichBin => Icon::Trash,
+        SidebarScope::Bin => Icon::StagingTray,
+        SidebarScope::OsTrash | SidebarScope::ImmichBin => Icon::Trash,
         SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) => Icon::Cloud,
     }
 }

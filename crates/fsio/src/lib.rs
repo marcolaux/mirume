@@ -21,7 +21,7 @@ pub mod write;
 
 pub use copier::{CopyError, ImportCopier, ImportFile, ImportFolderScheme, ImportGroup, ImportNameScheme, ImportPreset, VerifiedCopy};
 pub use hash::{content_hash_v2, sample_hash_v2};
-pub use trash::{SystemTrashBackend, TrashBackend, TrashCandidate, TrashGate, TrashOutcome, TrashedMove};
+pub use trash::{SystemTrashBackend, TrashBackend, TrashCandidate, TrashGate, TrashOutcome, TrashedGroup, TrashedMove};
 pub use volume::{Volume, VolumeEntry, VolumeEvent, VolumeRegistry, VolumeWatcher, eject_volume, mounted_volumes, probe};
 
 /// Returns the local machine's hostname for advisory lock attribution.

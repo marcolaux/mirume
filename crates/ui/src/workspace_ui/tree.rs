@@ -445,7 +445,8 @@ fn default_scope_title(scope: &SidebarScope, data: &SidebarData) -> String {
         SidebarScope::Camera(m) => m.clone(),
         SidebarScope::UnknownCamera => "Unknown Camera".to_owned(),
         SidebarScope::MissingFiles => "Missing Files".to_owned(),
-        SidebarScope::Bin => "Bin".to_owned(),
+        SidebarScope::Bin => "Culled".to_owned(),
+        SidebarScope::OsTrash => "Trash".to_owned(),
         SidebarScope::CameraCard(p) => p
             .file_name()
             .map_or_else(|| "Card".to_owned(), |n| n.to_string_lossy().into_owned()),

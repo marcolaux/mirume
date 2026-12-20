@@ -38,10 +38,27 @@ impl App {
                 if needs_remote {
                     self.refresh_snapshot(None);
                 }
+                if self.any_window_in_os_trash() {
+                    self.reconcile_trash_entries(true);
+                }
                 self.sync_viewport_thumbnails(false);
             }
 
             Action::ToggleMultiScope { scope, range } => {
+                if scope == SidebarScope::OsTrash {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.save_current_scroll_anchor();
+                        win.last_scope_anchor = SidebarScope::OsTrash;
+                        let tab = win.tab_mut();
+                        tab.scope = SidebarScope::OsTrash;
+                        tab.multi_scopes.clear();
+                        tab.viewing = false;
+                        win.sync_items(&self.snapshot);
+                        win.dirty = true;
+                    }
+                    self.reconcile_trash_entries(true);
+                    return;
+                }
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.save_current_scroll_anchor();
                     if range {
@@ -113,6 +130,9 @@ impl App {
                 {
                     self.refresh_snapshot(None);
                 }
+                if self.any_window_in_os_trash() {
+                    self.reconcile_trash_entries(true);
+                }
                 self.sync_viewport_thumbnails(false);
             }
 
@@ -124,6 +144,9 @@ impl App {
                     let new_tab = WorkspaceTab::new(0, scope);
                     win.workspace.split_focused_pane_with_tab(WorkspaceSplitAxis::Horizontal, new_tab, false);
                     win.activate_current_tab(&self.snapshot, false);
+                }
+                if self.any_window_in_os_trash() {
+                    self.reconcile_trash_entries(true);
                 }
             }
 
@@ -754,6 +777,9 @@ impl App {
                     if win.workspace.select_tab(tab_id) {
                         win.activate_current_tab(&self.snapshot, false);
                     }
+                }
+                if self.any_window_in_os_trash() && self.trashed_thumbs_rgba.is_empty() {
+                    self.reconcile_trash_entries(true);
                 }
             }
 

@@ -22,7 +22,10 @@ pub enum SidebarScope {
     Camera(String),
     UnknownCamera,
     MissingFiles,
+    /// Stage 1: Non-destructive catalog staging ("Culled" / "Aussortiert"). Files stay on disk.
     Bin,
+    /// Stage 2: Visual mirror of files Mirume moved to the system Trash ("Trash" / "Papierkorb").
+    OsTrash,
     CameraCard(PathBuf),
     ImmichAll,
     ImmichAlbum(String),
@@ -553,11 +556,50 @@ pub enum KeyboardFocusArea {
     Inspector,
 }
 
-/// Pending confirmation prompt before moving selected Grid item(s) to the Bin.
+/// Which items a pending OS Trash confirmation sheet will move/remove.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConfirmBinState {
-    pub count: usize,
+pub enum ConfirmTrashTarget {
+    /// Currently selected Grid/Culled items (including any collapsed RAW+JPEG companions).
+    Selected,
+    /// Every item currently in Culled (`SidebarScope::Bin`).
+    AllCulled,
+    /// Explicit master/copy item keys (e.g., drag-and-drop onto the Trash sidebar item).
+    ExplicitKeys(Vec<i64>),
+}
+
+/// Pending HIG confirmation sheet before escalating items to the system OS Trash
+/// (and/or removing virtual copies from the library).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmTrashState {
+    pub target: ConfirmTrashTarget,
+    /// Total real files on disk that will be moved to macOS Trash (RAW+JPEG pairs count as 2 files).
+    pub file_count: usize,
+    /// Virtual copies that will be permanently removed from the catalog (masters stay untouched).
+    pub virtual_copy_count: usize,
+    /// Combined byte size of real files moving to OS Trash.
+    pub total_bytes: u64,
+    /// Single filename when confirming a single file or virtual copy.
     pub single_name: Option<String>,
+}
+
+/// Read-only view-model for one item in the visual OS Trash view (`SidebarScope::OsTrash`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrashedItemUi {
+    pub id: i64,
+    pub original_path: PathBuf,
+    pub trashed_path: PathBuf,
+    pub filename: String,
+    pub parent_folder: String,
+    pub kind_badge: String,
+    pub size_bytes: u64,
+    /// Oriented aspect ratio (`width / height`), defaults to `1.5` when unknown.
+    pub aspect: f32,
+    pub trashed_at: f64,
+    pub has_jpeg_companion: bool,
+    pub has_xmp_sidecar: bool,
+    /// True when the item's external volume is currently unmounted.
+    pub is_offline: bool,
+    pub volume_label: String,
 }
 
 /// GPU content viewport emitted per leaf pane by `workspace_ui` / `chrome`.

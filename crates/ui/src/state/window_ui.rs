@@ -113,8 +113,11 @@ pub struct WindowUi {
     pub confirm_leave_team: bool,
     pub confirm_remove_root: Option<(i64, String)>,
     pub confirm_clear_cache: bool,
-    pub confirm_empty_bin: bool,
-    pub confirm_bin_selected: Option<ConfirmBinState>,
+    pub confirm_trash: Option<ConfirmTrashState>,
+    /// Selected `trash_history.id`s inside the visual OS Trash view (`SidebarScope::OsTrash`).
+    pub trash_selected_ids: HashSet<i64>,
+    /// Anchor `trash_history.id` for Shift-range selection in the visual OS Trash view.
+    pub trash_last_clicked_id: Option<i64>,
     pub renaming_snapshot: Option<(String, String)>,
     pub new_snapshot_name: String,
     pub new_style_name: String,
@@ -266,8 +269,9 @@ impl Default for WindowUi {
             confirm_leave_team: false,
             confirm_remove_root: None,
             confirm_clear_cache: false,
-            confirm_empty_bin: false,
-            confirm_bin_selected: None,
+            confirm_trash: None,
+            trash_selected_ids: HashSet::new(),
+            trash_last_clicked_id: None,
             renaming_snapshot: None,
             new_snapshot_name: String::new(),
             new_style_name: String::new(),
@@ -400,8 +404,7 @@ impl WindowUi {
             || self.confirm_leave_team
             || self.confirm_remove_root.is_some()
             || self.confirm_clear_cache
-            || self.confirm_empty_bin
-            || self.confirm_bin_selected.is_some()
+            || self.confirm_trash.is_some()
             || self.easy_customize_open
             || self.focus_peaking_popover_open
             || self.new_album_with_selection_open
@@ -437,8 +440,7 @@ impl WindowUi {
             || self.confirm_leave_team
             || self.confirm_remove_root.is_some()
             || self.confirm_clear_cache
-            || self.confirm_empty_bin
-            || self.confirm_bin_selected.is_some()
+            || self.confirm_trash.is_some()
             || self.new_album_with_selection_open
             || self.update_ui.dialog_open
     }

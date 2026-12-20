@@ -523,12 +523,19 @@ fn empty_bin_confirmation_enforces_hig_ordering_and_safe_keyboard_defaults() {
     );
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
 
-    // 1. Visual HIG layout: Destructive "Empty Bin" button strictly to the LEFT of default "Cancel",
+    // 1. Visual HIG layout: Destructive "Move to Trash" button strictly to the LEFT of default "Cancel",
     // rendered at window level in `dialogs::show_all_dialogs` (works even when Viewer mode is active!).
     let ctx = egui::Context::default();
     theme::apply(&ctx, &palette);
+    let confirm_state = mirume_ui::state::ConfirmTrashState {
+        target: mirume_ui::state::ConfirmTrashTarget::AllCulled,
+        file_count: 4,
+        virtual_copy_count: 0,
+        total_bytes: 64_000_000,
+        single_name: None,
+    };
     let mut st = WindowUi {
-        confirm_empty_bin: true,
+        confirm_trash: Some(confirm_state.clone()),
         rendering_pane_focused: true,
         ..WindowUi::default()
     };
@@ -548,9 +555,9 @@ fn empty_bin_confirmation_enforces_hig_ordering_and_safe_keyboard_defaults() {
     let texts = collect_text_boxes(&last_shapes);
     let empty_pos = texts
         .iter()
-        .find(|(t, _)| t == "Empty Bin")
+        .find(|(t, _)| t == "Move to Trash")
         .map(|(_, r)| r.center())
-        .expect("Empty Bin destructive button must render");
+        .expect("Move to Trash destructive button must render");
     let cancel_pos = texts
         .iter()
         .find(|(t, _)| t == "Cancel")
@@ -558,7 +565,7 @@ fn empty_bin_confirmation_enforces_hig_ordering_and_safe_keyboard_defaults() {
         .expect("Cancel button must render");
     assert!(
         empty_pos.x + 20.0 < cancel_pos.x,
-        "HIG violation: Empty Bin ({empty_pos:?}) must be strictly LEFT of Cancel ({cancel_pos:?})"
+        "HIG violation: Move to Trash ({empty_pos:?}) must be strictly LEFT of Cancel ({cancel_pos:?})"
     );
 
     // 2. Return cancels safely; armed ⌘⌫ confirms `Action::EmptyBin`.
@@ -570,7 +577,7 @@ fn empty_bin_confirmation_enforces_hig_ordering_and_safe_keyboard_defaults() {
         let ctx_k = egui::Context::default();
         theme::apply(&ctx_k, &palette);
         let mut st_k = WindowUi {
-            confirm_empty_bin: true,
+            confirm_trash: Some(confirm_state.clone()),
             rendering_pane_focused: true,
             ..WindowUi::default()
         };
@@ -585,7 +592,7 @@ fn empty_bin_confirmation_enforces_hig_ordering_and_safe_keyboard_defaults() {
             },
         );
         full0.textures_delta.clear();
-        assert!(st_k.confirm_empty_bin);
+        assert!(st_k.confirm_trash.is_some());
 
         let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(0.35), ..Default::default() };
         raw.events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods });
@@ -596,7 +603,7 @@ fn empty_bin_confirmation_enforces_hig_ordering_and_safe_keyboard_defaults() {
             });
         });
         full_k.textures_delta.clear();
-        assert!(!st_k.confirm_empty_bin, "{key:?} must dismiss confirm_empty_bin sheet");
+        assert!(st_k.confirm_trash.is_none(), "{key:?} must dismiss confirm_trash sheet");
         assert_eq!(
             out_k.actions.contains(&Action::EmptyBin),
             expect_empty_action,
@@ -1215,7 +1222,9 @@ fn review3_track_c_filmstrip_peek_suppression_single_opacity_survey_cooldown_and
         assert_eq!(tr_de.t("hud-done"), "Fertig");
         assert_eq!(tr_de.t("hud-tool-brush"), "Pinsel");
         assert!(tr_de.t("hud-hint-brush").contains('E'));
-        assert_eq!(tr_de.t("confirm-empty-bin-title"), "Aussortierte leeren?");
+        assert_eq!(tr_de.t("confirm-empty-bin-title"), "In den Papierkorb legen?");
+        assert_eq!(tr_de.t("sidebar-bin"), "Aussortiert");
+        assert_eq!(tr_de.t("sidebar-os-trash"), "Papierkorb");
         assert_eq!(tr_de.t("toast-copied-edits"), "Bearbeitungen kopiert");
     }
 }

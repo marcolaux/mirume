@@ -451,6 +451,7 @@ pub(crate) fn flatten_visible_sidebar_scopes(
     }
 
     out.push(SidebarScope::Bin);
+    out.push(SidebarScope::OsTrash);
     out
 }
 

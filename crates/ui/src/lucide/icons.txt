@@ -20,6 +20,7 @@ folder-search
 folder-symlink
 image-minus
 images
+inbox
 link
 maximize-2
 palette

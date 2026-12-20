@@ -389,6 +389,7 @@ impl App {
             extra_viewers: HashMap::new(),
             marquee_base_selection: None,
             edited_preview_tex: None,
+            trashed_thumb_textures: HashMap::new(),
             workspace,
             items: initial_items,
             visible_rail_roles: HashMap::new(),
@@ -833,6 +834,8 @@ impl App {
                 self.refresh_look();
                 self.refresh_power_state();
                 self.update_headroom(id);
+                let load_thumbs = self.any_window_in_os_trash();
+                self.reconcile_trash_entries(load_thumbs);
                 #[cfg(target_os = "macos")]
                 self.sync_menu_state();
             }

@@ -125,8 +125,15 @@ impl App {
                     | Action::OpenSmartAlbumEditor(..)
                     | Action::SaveSmartAlbum { .. }
                     | Action::DeleteSmartAlbum(..)
-                    | Action::PutBackFromTrash
+                    | Action::PutBackFromTrash(..)
+                    | Action::OpenOsTrashInFinder
+                    | Action::RestoreAllCulled
+                    | Action::CullKeys(..)
+                    | Action::RequestConfirmTrashSelected
+                    | Action::RequestConfirmTrashAllCulled
+                    | Action::RequestConfirmTrashKeys(..)
                     | Action::MoveSelectedToOsTrash
+                    | Action::MoveKeysToOsTrash(..)
                     | Action::SetRating(..)
                     | Action::RaiseRating
                     | Action::ToggleReject

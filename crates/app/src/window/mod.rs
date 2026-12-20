@@ -124,6 +124,7 @@ pub(crate) struct Win {
     pub(crate) extra_viewers: HashMap<u64, SecondaryViewerPane>,
     pub(crate) marquee_base_selection: Option<(egui::Pos2, f64, GridSelection)>,
     pub(crate) edited_preview_tex: Option<(i64, egui::TextureHandle, [u32; 2])>,
+    pub(crate) trashed_thumb_textures: HashMap<i64, (egui::TextureHandle, [u32; 2])>,
     pub(crate) workspace: WorkspaceManager,
     /// Filtered & sorted view of `App::snapshot.items` shown in the active tab.
     pub(crate) items: Vec<SessionItem>,
@@ -303,9 +304,12 @@ impl Win {
     }
 
 
-    /// Returns `true` whenever ANY Viewer pane in this window is in locked multi-image mode
-    /// (linked to a Grid pane with `>= 2` selected items).
+    /// Returns `true` whenever Edit mode must be disabled (locked multi-image viewer
+    /// OR browsing the system OS Trash view).
     pub(crate) fn is_edit_mode_disabled(&self) -> bool {
+        if self.tab().scope == SidebarScope::OsTrash {
+            return true;
+        }
         self.workspace.leaf_ids().into_iter().any(|pid| {
             let Some(grid_pid) = self.workspace.linked_grid_for_viewer(pid) else {
                 return false;

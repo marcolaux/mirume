@@ -91,6 +91,7 @@ pub struct CollapsedJpegCompanion {
     pub key: i64,
     pub root_key: i64,
     pub path: PathBuf,
+    pub size: u64,
     pub rating: Option<u8>,
     pub is_rejected: bool,
     pub label: Option<String>,
@@ -182,6 +183,7 @@ pub(super) fn compute_raw_jpg_collapse(
                             key: jpg_key,
                             root_key: jpg_row.root_key,
                             path: jpg_path,
+                            size: jpg_row.size,
                             rating: jpg_row.rating,
                             is_rejected: jpg_row.is_rejected,
                             label: jpg_row.label.clone(),
@@ -288,7 +290,7 @@ fn item_matches_scope(snap: &LibrarySnapshot, it: &SessionItem, scope: &SidebarS
     let master_key = || snap.master_file_key(it.key);
     match scope {
         SidebarScope::Bin => it.is_binned,
-        SidebarScope::MissingFiles => false,
+        SidebarScope::OsTrash | SidebarScope::MissingFiles => false,
         SidebarScope::AllMedia => !it.is_binned,
         SidebarScope::Root(rk) => !it.is_binned && it.root_key == *rk,
         SidebarScope::Folder { root_key, rel_prefix } => {
@@ -356,7 +358,7 @@ impl<'a> ItemPredicate<'a> {
                 SidebarScope::AllMedia | SidebarScope::Root(_) | SidebarScope::Folder { .. } | SidebarScope::CameraCard(_) => 0,
                 SidebarScope::Album(_) | SidebarScope::SmartAlbum(_) => 1,
                 SidebarScope::Camera(_) | SidebarScope::UnknownCamera => 2,
-                SidebarScope::Bin | SidebarScope::MissingFiles => 3,
+                SidebarScope::Bin | SidebarScope::OsTrash | SidebarScope::MissingFiles => 3,
                 SidebarScope::ImmichAll | SidebarScope::ImmichAlbum(_) | SidebarScope::ImmichBin => 4,
             }
         };

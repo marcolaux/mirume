@@ -25,7 +25,7 @@ use mirume_ui::grid_ui;
 use mirume_ui::i18n::{Language, Tr};
 use mirume_ui::sidebar;
 use mirume_ui::state::{
-    Action, CameraCardUi, CompareChoice, ConfirmBinState, EditMode, FilmstripEdge, Frame, GridFilter, ImmichAlbumUi,
+    Action, CameraCardUi, CompareChoice, ConfirmTrashState, ConfirmTrashTarget, EditMode, FilmstripEdge, Frame, GridFilter, ImmichAlbumUi,
     InspectorFace, KeyboardFocusArea, Output, OverlayTool, RootEntry, Settings, SidebarData, SidebarScope, SurroundBg,
     TabHeader, TabKind, WindowUi,
 };
@@ -255,8 +255,14 @@ fn blocks_commands_covers_all_modals_including_new_album_with_selection() {
     );
 
     st = WindowUi::default();
-    st.confirm_empty_bin = true;
-    assert!(st.blocks_commands(), "confirm_empty_bin confirmation must block global commands");
+    st.confirm_trash = Some(ConfirmTrashState {
+        target: ConfirmTrashTarget::AllCulled,
+        file_count: 3,
+        virtual_copy_count: 0,
+        total_bytes: 30_000_000,
+        single_name: None,
+    });
+    assert!(st.blocks_commands(), "confirm_trash confirmation must block global commands");
 
     st = WindowUi::default();
     st.confirm_delete_album = Some((1, "Trip".into()));
@@ -275,7 +281,13 @@ fn blocks_commands_covers_all_modals_including_new_album_with_selection() {
     assert!(st.blocks_commands());
 
     st = WindowUi::default();
-    st.confirm_bin_selected = Some(ConfirmBinState { count: 2, single_name: None });
+    st.confirm_trash = Some(ConfirmTrashState {
+        target: ConfirmTrashTarget::Selected,
+        file_count: 2,
+        virtual_copy_count: 0,
+        total_bytes: 20_000_000,
+        single_name: None,
+    });
     assert!(st.blocks_commands());
 }
 

@@ -24,6 +24,10 @@ use crate::widgets;
 
 pub(super) fn show_info_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output, bottom_pad: f32) {
     let p = f.palette;
+    if *f.scope == crate::state::SidebarScope::OsTrash {
+        show_trashed_selection_info(ui, st, f, out, bottom_pad);
+        return;
+    }
     if f.selected_count <= 1 && f.selected_item.is_none() {
         show_empty_state(ui, p, Icon::Info, &f.tr.t("inspector-no-selection"), bottom_pad);
         return;
@@ -38,6 +42,102 @@ pub(super) fn show_info_face(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out:
                 inspector_tabs::show_multi_selection_inspector(ui, st, f, out);
             } else if let Some(item) = f.selected_item {
                 show_single_item_info(ui, st, f, item, out);
+            }
+            ui.add_space(bottom_pad);
+        });
+}
+
+fn show_trashed_selection_info(ui: &mut Ui, st: &WindowUi, f: &Frame<'_>, out: &mut Output, bottom_pad: f32) {
+    let p = f.palette;
+    let selected: Vec<&crate::state::TrashedItemUi> = st
+        .extra
+        .trashed_items
+        .iter()
+        .filter(|it| st.trash_selected_ids.contains(&it.id))
+        .collect();
+    if selected.is_empty() {
+        show_empty_state(ui, p, Icon::Trash, &f.tr.t("inspector-no-selection"), bottom_pad);
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("inspector-trash-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if selected.len() == 1 {
+                let it = selected[0];
+                ui.label(RichText::new(&it.filename).font(FontId::new(14.0, semibold())).color(p.text));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let online = !it.is_offline;
+                    if crate::design::button_with_icon(
+                        ui,
+                        p,
+                        Some(Icon::Undo),
+                        &f.tr.t("ctx-put-back"),
+                        crate::design::ButtonVariant::Primary,
+                        crate::design::ButtonSize::Small,
+                        online,
+                    )
+                    .clicked()
+                    {
+                        out.actions.push(Action::PutBackFromTrash(vec![it.id]));
+                    }
+                    if crate::design::button_small(
+                        ui,
+                        p,
+                        &f.tr.t("inspector-show-in-finder"),
+                        crate::design::ButtonVariant::Secondary,
+                    )
+                    .clicked()
+                    {
+                        out.actions.push(Action::Reveal(it.trashed_path.clone()));
+                    }
+                });
+                ui.add_space(10.0);
+                if it.is_offline {
+                    ui.label(
+                        RichText::new(f.tr.t("trash-inspector-offline"))
+                            .size(11.5)
+                            .color(p.warning),
+                    );
+                    ui.add_space(6.0);
+                }
+                let size_s = crate::trash_ui::format_byte_size(it.size_bytes);
+                let rel_time = crate::trash_ui::format_relative_time(it.trashed_at, f.tr.language());
+                for (k, v) in [
+                    (f.tr.t("trash-inspector-original"), it.original_path.parent().map_or_else(String::new, |p| p.display().to_string())),
+                    (f.tr.t("column-size"), size_s),
+                    (f.tr.t("trash-inspector-trashed-at"), rel_time),
+                ] {
+                    ui.label(RichText::new(k).size(10.5).color(p.secondary));
+                    ui.label(RichText::new(v).size(11.5).color(p.text));
+                    ui.add_space(6.0);
+                }
+            } else {
+                let total_bytes: u64 = selected.iter().map(|it| it.size_bytes).sum();
+                let online_ids: Vec<i64> = selected.iter().filter(|it| !it.is_offline).map(|it| it.id).collect();
+                let header = format!(
+                    "{} · {}",
+                    f.tr.count("viewer-multi-selected", selected.len()),
+                    crate::trash_ui::format_byte_size(total_bytes)
+                );
+                ui.label(RichText::new(header).font(FontId::new(13.5, semibold())).color(p.text));
+                ui.add_space(8.0);
+                if crate::design::button_with_icon(
+                    ui,
+                    p,
+                    Some(Icon::Undo),
+                    &f.tr.count("trash-bar-put-back-selected", online_ids.len().max(selected.len())),
+                    crate::design::ButtonVariant::Primary,
+                    crate::design::ButtonSize::Small,
+                    !online_ids.is_empty(),
+                )
+                .clicked()
+                {
+                    out.actions.push(Action::PutBackFromTrash(online_ids));
+                }
             }
             ui.add_space(bottom_pad);
         });

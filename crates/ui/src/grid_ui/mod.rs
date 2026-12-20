@@ -13,7 +13,7 @@ use egui::{
 use crate::ctx_menu;
 use crate::icons::{self, Icon};
 use crate::state::{
-    Action, ConfirmBinState, Frame, GridKey, KeyboardFocusArea, Output, SidebarScope, WindowUi,
+    Action, Frame, GridKey, KeyboardFocusArea, Output, SidebarScope, WindowUi,
 };
 use crate::theme::{self, ChromeTiming, semibold};
 use crate::widgets;
@@ -126,7 +126,10 @@ pub fn show_grid_pane_with_insets(
 
     // 2. Stacked animated flat `.bar` sub-bars (`ChromeTiming::PANEL_SLIDE = 0.22s`)
     let has_multi_scopes = st.extra.multi_scopes.iter().any(|s| *s != SidebarScope::AllMedia);
-    let want_chips = *f.scope != SidebarScope::AllMedia || has_multi_scopes || f.filter.has_active_filters();
+    let suppress_plain_scope_chip =
+        matches!(*f.scope, SidebarScope::Bin | SidebarScope::OsTrash) && !has_multi_scopes && !f.filter.has_active_filters();
+    let want_chips = !suppress_plain_scope_chip
+        && (*f.scope != SidebarScope::AllMedia || has_multi_scopes || f.filter.has_active_filters());
     let chips_t = theme::anim_bool(
         ui.ctx(),
         ui.make_persistent_id("grid-subbar-chips"),
@@ -203,12 +206,37 @@ pub fn show_grid_pane_with_insets(
         top = r.max.y;
     }
 
+    if *f.scope == SidebarScope::Bin
+        && (f.sidebar_data.binned_count > 0 || !f.items.is_empty())
+        && top < area.max.y
+    {
+        let h = crate::trash_ui::ACTION_BAR_HEIGHT.min(area.max.y - top);
+        let r = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + h));
+        ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+            crate::trash_ui::culled_action_bar(ui, st, f, out);
+        });
+        top = r.max.y;
+    }
+
+    if *f.scope == SidebarScope::OsTrash && !st.extra.trashed_items.is_empty() && top < area.max.y {
+        let h = crate::trash_ui::ACTION_BAR_HEIGHT.min(area.max.y - top);
+        let r = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + h));
+        ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+            crate::trash_ui::trash_action_bar(ui, st, f, out);
+        });
+        top = r.max.y;
+    }
+
     if ui.is_rect_visible(area) {
         ui.painter().hline(area.x_range(), top - 0.5, Stroke::new(1.0, p.hairline));
     }
     st.extra.grid_top_inset = (top - area.min.y).max(0.0);
 
     let below_rect = Rect::from_min_max(Pos2::new(area.min.x, top), area.max);
+    if *f.scope == SidebarScope::OsTrash {
+        crate::trash_ui::show_trash_pane(ui, below_rect, st, f, out);
+        return below_rect;
+    }
     if f.items.is_empty() && !f.roots.is_empty() {
         empty_collection_state(ui, below_rect, f, out);
         return below_rect;
@@ -632,19 +660,42 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
                 }
             }
 
-            // Image removal / Move to Bin ONLY when the Grid itself owns keyboard focus:
-            // - macOS: Cmd+Backspace (Finder convention; also accepts Cmd+Delete)
-            // - Windows / Linux: Backspace or Delete
+            // Two-stage deletion keyboard workflow ONLY when the Grid owns keyboard focus:
+            // - Option+Cmd+Backspace (macOS) / Shift+Delete (Win/Linux): direct escalation to OS Trash confirmation.
+            // - Shift+Cmd+Backspace or Option+Backspace inside Culled: instant Restore to Library.
+            // - Cmd+Backspace (macOS) / Backspace or Delete (Win/Linux):
+            //     * In Library: instant non-destructive Move to Culled (⌘Z undo, no blocking modal).
+            //     * In Culled: escalate selected culled items to OS Trash confirmation sheet.
             if st.focus_area == KeyboardFocusArea::Grid {
-                let remove_pressed = if f.mac {
-                    input.consume_key(cmd_only, Key::Backspace)
-                        || input.consume_key(cmd_only, Key::Delete)
+                let opt_cmd = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+                let shift_cmd = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+                let direct_trash = if f.mac {
+                    input.consume_key(opt_cmd, Key::Backspace) || input.consume_key(opt_cmd, Key::Delete)
                 } else {
-                    input.consume_key(egui::Modifiers::NONE, Key::Backspace)
-                        || input.consume_key(egui::Modifiers::NONE, Key::Delete)
+                    input.consume_key(egui::Modifiers::SHIFT, Key::Delete)
                 };
-                if remove_pressed {
-                    grid_bin_requested = true;
+                let restore_culled = *f.scope == SidebarScope::Bin
+                    && (input.consume_key(shift_cmd, Key::Backspace)
+                        || input.consume_key(egui::Modifiers::ALT, Key::Backspace));
+                if direct_trash {
+                    if f.selected_count > 0 || !f.selected_items.is_empty() || f.selected_item.is_some() {
+                        out.actions.push(Action::RequestConfirmTrashSelected);
+                    }
+                } else if restore_culled {
+                    if f.selected_count > 0 || !f.selected_items.is_empty() || f.selected_item.is_some() {
+                        out.actions.push(Action::ToggleBin);
+                    }
+                } else {
+                    let remove_pressed = if f.mac {
+                        input.consume_key(cmd_only, Key::Backspace)
+                            || input.consume_key(cmd_only, Key::Delete)
+                    } else {
+                        input.consume_key(egui::Modifiers::NONE, Key::Backspace)
+                            || input.consume_key(egui::Modifiers::NONE, Key::Delete)
+                    };
+                    if remove_pressed {
+                        grid_bin_requested = true;
+                    }
                 }
             }
 
@@ -711,7 +762,7 @@ pub fn grid_overlay_with_state(ui: &mut Ui, rect: Rect, st: &mut WindowUi, f: &F
     }
 }
 
-fn request_grid_bin_selected(st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+fn request_grid_bin_selected(_st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
     let selected_count = f
         .selected_count
         .max(f.selected_items.len())
@@ -726,23 +777,17 @@ fn request_grid_bin_selected(st: &mut WindowUi, f: &Frame<'_>, out: &mut Output)
     } else {
         *f.scope != SidebarScope::Bin
     };
-    if !any_unbinned {
-        // Restoring already-binned items is non-destructive.
+    if any_unbinned {
+        // Stage 1: Instant, non-destructive Move to Culled (files stay untouched on disk,
+        // reversible with ⌘Z + non-blocking toast). Zero modal friction.
         out.actions.push(Action::ToggleBin);
-        return;
-    }
-    let single_name = if selected_count == 1 {
-        f.selected_item
-            .or_else(|| f.selected_items.first())
-            .and_then(|it| it.path.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
     } else {
-        None
-    };
-    st.confirm_bin_selected = Some(ConfirmBinState { count: selected_count, single_name });
+        // Stage 2: Inside Culled, ⌘⌫ escalates cleanly to the honest OS Trash confirmation sheet.
+        out.actions.push(Action::RequestConfirmTrashSelected);
+    }
 }
 
-/// Contextual empty collection states for Bin and filtered/scoped views.
+/// Contextual empty collection states for Culled and filtered/scoped views.
 pub fn empty_collection_state(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut Output) {
     let p = f.palette;
     ui.painter().rect_filled(rect, CornerRadius::ZERO, p.content);
@@ -758,7 +803,7 @@ pub fn empty_collection_state(ui: &mut Ui, rect: Rect, f: &Frame<'_>, out: &mut 
         |ui| {
             ui.add_space(16.0);
             let icon = if is_bin {
-                Icon::Trash
+                Icon::StagingTray
             } else if is_filtered_or_scoped {
                 Icon::Filter
             } else {

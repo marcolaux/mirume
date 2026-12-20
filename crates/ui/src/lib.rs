@@ -24,6 +24,7 @@ pub mod sidebar;
 pub mod state;
 pub mod status_strip;
 pub mod theme;
+pub mod trash_ui;
 pub mod viewer_ui;
 pub mod widgets;
 pub mod workspace_ui;

@@ -60,6 +60,7 @@ pub fn build_sidebar_data(
 ) -> SidebarData {
     let mut all_count = 0usize;
     let mut binned_count = 0usize;
+    let mut binned_bytes = 0u64;
     let mut root_counts: HashMap<i64, usize> = HashMap::new();
     let mut root_trees: HashMap<i64, FolderBuilder> = HashMap::new();
     let mut camera_counts: HashMap<String, usize> = HashMap::new();
@@ -68,6 +69,7 @@ pub fn build_sidebar_data(
     for it in items {
         if it.is_binned {
             binned_count += 1;
+            binned_bytes = binned_bytes.saturating_add(it.size);
             continue;
         }
         all_count += 1;
@@ -133,6 +135,9 @@ pub fn build_sidebar_data(
     SidebarData {
         all_count,
         binned_count,
+        binned_bytes,
+        os_trash_count: 0,
+        os_trash_bytes: 0,
         missing_count,
         roots,
         album_groups: album_group_entries,

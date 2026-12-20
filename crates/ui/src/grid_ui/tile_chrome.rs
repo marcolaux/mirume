@@ -483,19 +483,22 @@ pub(super) fn grid_context_menu(
     ctx_menu::separator(ui);
 
     if is_binned {
-        if ctx_menu::item(ui, Lucide::Undo2, f.tr.t("ctx-put-back")).clicked() {
+        if ctx_menu::item(ui, Lucide::Undo2, f.tr.t("ctx-restore-from-bin")).clicked() {
             out.actions.push(Action::ToggleBin);
             ui.close();
         }
         if ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-move-to-trash")).clicked() {
-            out.actions.push(Action::MoveSelectedToOsTrash);
+            out.actions.push(Action::RequestConfirmTrashSelected);
             ui.close();
         }
-        if in_bin_scope && ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-empty-bin")).clicked() {
-            st.confirm_empty_bin = true;
-            ui.close();
+        if in_bin_scope {
+            ctx_menu::separator(ui);
+            if ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-empty-bin")).clicked() {
+                out.actions.push(Action::RequestConfirmTrashAllCulled);
+                ui.close();
+            }
         }
-    } else if ctx_menu::item(ui, Lucide::Trash, f.tr.t("ctx-move-to-bin")).clicked() {
+    } else if ctx_menu::item(ui, Lucide::Inbox, f.tr.t("ctx-move-to-bin")).clicked() {
         out.actions.push(Action::ToggleBin);
         ui.close();
     }

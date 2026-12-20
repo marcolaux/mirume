@@ -78,6 +78,11 @@ pub fn button_small_enabled(ui: &mut Ui, p: &Palette, label: &str, variant: Butt
     button_with_icon(ui, p, None, label, variant, ButtonSize::Small, enabled)
 }
 
+/// Compact 22 pt macOS button (`ButtonSize::Small`) with a leading vector icon.
+pub fn button_small_icon(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, variant: ButtonVariant) -> Response {
+    button_with_icon(ui, p, Some(icon), label, variant, ButtonSize::Small, true)
+}
+
 /// Tactile macOS-styled button with explicit enabled flag and optional leading icon.
 pub fn button_with_icon(
     ui: &mut Ui,

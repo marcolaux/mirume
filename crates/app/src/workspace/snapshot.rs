@@ -318,12 +318,14 @@ impl LibrarySnapshot {
     fn recompute_sidebar_item_counts(&mut self) {
         let mut all_count = 0usize;
         let mut binned_count = 0usize;
+        let mut binned_bytes = 0u64;
         let mut root_counts: HashMap<i64, usize> = HashMap::new();
         let mut camera_counts: HashMap<String, usize> = HashMap::new();
         let mut unknown_camera_count = 0usize;
         for it in self.items.iter() {
             if it.is_binned {
                 binned_count += 1;
+                binned_bytes = binned_bytes.saturating_add(it.size);
                 continue;
             }
             all_count += 1;
@@ -333,8 +335,12 @@ impl LibrarySnapshot {
                 None => unknown_camera_count += 1,
             }
         }
+        for comp in self.collapsed_raw_to_jpeg.values().filter(|c| c.is_binned) {
+            binned_bytes = binned_bytes.saturating_add(comp.size);
+        }
         self.sidebar_data.all_count = all_count;
         self.sidebar_data.binned_count = binned_count;
+        self.sidebar_data.binned_bytes = binned_bytes;
         self.sidebar_data.missing_count = self.missing_items.len();
         self.sidebar_data.unknown_camera_count = unknown_camera_count;
         for r in &mut self.sidebar_data.roots {
@@ -927,6 +933,9 @@ pub fn read_snapshot_with_exclusions(
 
     let mut sidebar_data =
         build_sidebar_data(&db_roots, &items, &album_groups, &albums, &smart_albums, &user_tags, missing_count);
+    for comp in collapsed_raw_to_jpeg.values().filter(|c| c.is_binned) {
+        sidebar_data.binned_bytes = sidebar_data.binned_bytes.saturating_add(comp.size);
+    }
     let partial_roots = library.partial_roots().unwrap_or_default();
     for root in &mut sidebar_data.roots {
         root.partial = partial_roots.contains_key(&root.key);

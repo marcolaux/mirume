@@ -326,7 +326,10 @@ impl App {
             }
             UserEvent::SnapshotReady { generation, snapshot, load_immich_remote, select_path } => {
                 let was_loading_initial = self.loading_initial_snapshot;
-                self.apply_ready_snapshot(generation, *snapshot, load_immich_remote, select_path);
+                let mut snap = *snapshot;
+                snap.sidebar_data.os_trash_count = self.trashed_items.len();
+                snap.sidebar_data.os_trash_bytes = self.trashed_total_bytes;
+                self.apply_ready_snapshot(generation, snap, load_immich_remote, select_path);
                 if was_loading_initial && self.args.open.is_empty() && !self.after_scan_exec.is_empty() {
                     let pending = std::mem::take(&mut self.after_scan_exec);
                     for (cmd, args) in pending {
@@ -485,6 +488,17 @@ impl App {
                 self.invalidate_media_caches_for_next_snapshot();
                 self.refresh_session_views();
                 self.refresh_snapshot(None);
+                self.reconcile_trash_entries(self.any_window_in_os_trash());
+                if trashed > 0 {
+                    let toast = self.tr.count("toast-moved-to-trash", trashed);
+                    let target_win = window.or(self.focused).or_else(|| self.windows.keys().next().copied());
+                    if let Some(wid) = target_win
+                        && let Some(win) = self.windows.get_mut(&wid)
+                    {
+                        win.ui.push_toast(toast);
+                        win.dirty = true;
+                    }
+                }
                 if duplicates_sheet
                     && let Some(wid) = window
                     && let Some(win) = self.windows.get_mut(&wid)
@@ -494,15 +508,46 @@ impl App {
                     win.dirty = true;
                 }
             }
-            UserEvent::PutBackFinished { activity_id, restored, error } => {
+            UserEvent::PutBackFinished { window, activity_id, restored, conflicts, error } => {
                 let detail = match error {
                     Some(e) => format!("Put Back error: {e}"),
+                    None if conflicts > 0 && restored == 0 => {
+                        format!("Could not put back {conflicts} file(s) — path conflict")
+                    }
                     None => format!("Restored {restored} file(s) from Trash"),
                 };
                 self.update_activity(activity_id, None, detail, Some(1.0), true);
                 self.invalidate_media_caches_for_next_snapshot();
                 self.refresh_session_views();
                 self.refresh_snapshot(None);
+                self.reconcile_trash_entries(self.any_window_in_os_trash());
+                let target_win = window.or(self.focused).or_else(|| self.windows.keys().next().copied());
+                if let Some(wid) = target_win
+                    && let Some(win) = self.windows.get_mut(&wid)
+                {
+                    if conflicts > 0 {
+                        win.ui.push_error_toast(self.tr.count("toast-put-back-conflict", conflicts));
+                    } else if restored > 0 {
+                        win.ui.push_toast(self.tr.count("toast-put-back", restored));
+                    }
+                    win.dirty = true;
+                }
+            }
+            UserEvent::TrashReconciled { entries, total_bytes, thumbs_rgba, thumbs_loaded } => {
+                self.trash_reconcile_in_flight.store(false, Ordering::Release);
+                self.trashed_items = entries;
+                self.trashed_total_bytes = total_bytes;
+                if thumbs_loaded {
+                    self.trashed_thumbs_rgba = thumbs_rgba;
+                    self.trashed_thumbs_loaded = true;
+                } else if !self.any_window_in_os_trash() {
+                    self.trashed_thumbs_rgba.clear();
+                    self.trashed_thumbs_loaded = false;
+                }
+                self.snapshot.sidebar_data.os_trash_count = self.trashed_items.len();
+                self.snapshot.sidebar_data.os_trash_bytes = total_bytes;
+                self.can_put_back_trash = !self.trashed_items.is_empty();
+                self.mark_all_dirty();
             }
             UserEvent::ImmichMappingsDiscovered { window, discovered } => {
                 let found = discovered.len();

@@ -170,6 +170,7 @@ impl WorkspaceTab {
         match &self.scope {
             SidebarScope::AllMedia => tr.t("sidebar-all-media"),
             SidebarScope::Bin => tr.t("sidebar-bin"),
+            SidebarScope::OsTrash => tr.t("sidebar-os-trash"),
             SidebarScope::MissingFiles => tr.t("sidebar-missing"),
             SidebarScope::UnknownCamera => tr.t("sidebar-unknown-camera"),
             SidebarScope::Camera(cam) => cam.clone(),

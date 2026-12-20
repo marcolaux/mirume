@@ -304,12 +304,21 @@ pub struct WindowSnapshotExtra {
     pub toning_swatch_textures: HashMap<ToningPreset, egui::TextureId>,
     /// Aspect ratio (`width / height`) of the active photo for lazy preview thumbnail cards (`0.0` → default `1.5`).
     pub lazy_preview_aspect: f32,
+    /// Persisted OS Trash entries rendered in the visual Trash view (`SidebarScope::OsTrash`).
+    pub trashed_items: Vec<TrashedItemUi>,
+    /// Lazily decoded thumbnails for visible OS Trash cards (dropped whenever leaving `OsTrash`).
+    pub trashed_thumbs: HashMap<i64, egui::TextureId>,
+    /// Pixel dimensions `[w, h]` for each decoded entry in `trashed_thumbs`.
+    pub trashed_thumb_sizes: HashMap<i64, [u32; 2]>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct SidebarData {
     pub all_count: usize,
     pub binned_count: usize,
+    pub binned_bytes: u64,
+    pub os_trash_count: usize,
+    pub os_trash_bytes: u64,
     pub missing_count: usize,
     pub roots: Vec<RootEntry>,
     pub album_groups: Vec<AlbumGroupEntry>,

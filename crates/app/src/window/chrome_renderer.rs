@@ -12,7 +12,7 @@ use mirume_gpu::{CHROME_FORMAT, FrameUpdate, PxRect, wgpu};
 use mirume_grid::EDITED_THUMB_MAX_EDGE;
 use mirume_media::DecoderScratch;
 use mirume_session::Item as SessionItem;
-use mirume_ui::chrome::{self, Action, ActiveMagnifierUi, CompareChoice, CopyEntry, InspectorFace, OverlayTool, PaneContentKind, PasteEditsState, SnapshotEntry};
+use mirume_ui::chrome::{self, Action, ActiveMagnifierUi, CompareChoice, CopyEntry, InspectorFace, OverlayTool, PaneContentKind, PasteEditsState, SidebarScope, SnapshotEntry};
 use mirume_viewer::{ViewerDiagnostics, ViewerItem};
 use winit::window::WindowId;
 
@@ -38,6 +38,13 @@ impl App {
     /// Runs the chrome of one window and hands its frame to the render
     /// thread. Returns the update ticket and what the chrome asked for.
     pub(crate) fn render_chrome(&mut self, id: WindowId) -> Option<(u64, Vec<Action>, Vec<CommandId>)> {
+        if self.any_window_in_os_trash()
+            && !self.trashed_items.is_empty()
+            && !self.trashed_thumbs_loaded
+            && !self.trash_reconcile_in_flight.load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.reconcile_trash_entries(true);
+        }
         let gpu = self.gpu.clone()?;
         let progress_owned = self.progress_text();
         let roots = &self.snapshot.roots;
@@ -494,7 +501,46 @@ impl App {
         win.ui.extra.recent_projects = self.recent_projects.clone();
         win.ui.extra.showing_jpeg_companion = win.showing_jpeg_companion;
         win.ui.extra.video_shuttle_rate = video_shuttle_rate;
-        win.ui.extra.can_put_back_trash = self.can_put_back_trash;
+        win.ui.extra.can_put_back_trash = self.can_put_back_trash || !self.trashed_items.is_empty();
+        win.ui.extra.trashed_items = self.trashed_items.clone();
+        let showing_os_trash = win.tab().scope == SidebarScope::OsTrash
+            || win.workspace.leaf_ids().into_iter().any(|pid| {
+                win.workspace
+                    .pane_active_tab(pid)
+                    .is_some_and(|(t, _)| t.scope == SidebarScope::OsTrash)
+            });
+        if showing_os_trash {
+            let live_ids: HashSet<i64> = self.trashed_items.iter().map(|it| it.id).collect();
+            win.trashed_thumb_textures.retain(|id, _| live_ids.contains(id));
+            for (&tid, (w, h, rgba)) in &self.trashed_thumbs_rgba {
+                if live_ids.contains(&tid) && !win.trashed_thumb_textures.contains_key(&tid) {
+                    let color = egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
+                    let handle = win.ctx.load_texture(
+                        format!("trash-thumb-{tid}"),
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    win.trashed_thumb_textures.insert(tid, (handle, [*w, *h]));
+                }
+            }
+            win.ui.extra.trashed_thumbs = win
+                .trashed_thumb_textures
+                .iter()
+                .map(|(&tid, (h, _))| (tid, h.id()))
+                .collect();
+            win.ui.extra.trashed_thumb_sizes = win
+                .trashed_thumb_textures
+                .iter()
+                .map(|(&tid, (_, sz))| (tid, *sz))
+                .collect();
+            if win.tab().scope == SidebarScope::OsTrash {
+                win.ui.inspector_face = InspectorFace::Info;
+            }
+        } else if !win.trashed_thumb_textures.is_empty() || !win.ui.extra.trashed_thumbs.is_empty() {
+            win.trashed_thumb_textures.clear();
+            win.ui.extra.trashed_thumbs.clear();
+            win.ui.extra.trashed_thumb_sizes.clear();
+        }
         win.ui.extra.scanning_roots = self.scanning_roots.clone();
         win.ui.extra.as_shot_wb = as_shot_wb;
         win.ui.extra.is_raw_selected = is_raw_selected;

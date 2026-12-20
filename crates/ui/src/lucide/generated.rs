@@ -58,6 +58,8 @@ pub enum Lucide {
     ImageMinus,
     /// `images`
     Images,
+    /// `inbox`
+    Inbox,
     /// `link`
     Link,
     /// `maximize-2`
@@ -125,6 +127,7 @@ impl Lucide {
         Lucide::FolderSymlink,
         Lucide::ImageMinus,
         Lucide::Images,
+        Lucide::Inbox,
         Lucide::Link,
         Lucide::Maximize2,
         Lucide::Palette,
@@ -174,6 +177,7 @@ impl Lucide {
             Lucide::FolderSymlink => "folder-symlink",
             Lucide::ImageMinus => "image-minus",
             Lucide::Images => "images",
+            Lucide::Inbox => "inbox",
             Lucide::Link => "link",
             Lucide::Maximize2 => "maximize-2",
             Lucide::Palette => "palette",
@@ -320,6 +324,10 @@ impl Lucide {
                 Node::Path("M4 8a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2"),
                 Node::Circle { cx: 13.0, cy: 7.0, r: 1.0, filled: true },
                 Node::Rect { x: 8.0, y: 2.0, w: 14.0, h: 14.0, rx: 2.0, ry: 2.0 },
+            ],
+            Lucide::Inbox => &[
+                Node::Path("M22 12h-6l-2 3h-4l-2-3H2"),
+                Node::Path("M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"),
             ],
             Lucide::Link => &[
                 Node::Path("m11 6 1.5-1.5a5 5 0 0 1 8.415 3.51A5 5 0 0 1 19.5 11.5L18 13"),

@@ -31,6 +31,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { id: "rust.v5.perf_indexes", run: v5_perf_indexes },
     Migration { id: "rust.v6.root_selection", run: v6_root_selection },
     Migration { id: "rust.v7.query_indexes", run: v7_query_indexes },
+    Migration { id: "rust.v8.trash_history", run: v8_trash_history },
 ];
 
 /// Every GRDB migration identifier shipped by the Swift app (`v1` through `v22`).
@@ -594,6 +595,34 @@ pub(crate) fn v7_query_indexes(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_file_size_present ON file(size) WHERE missing_since IS NULL AND size > 0;
         CREATE INDEX IF NOT EXISTS idx_file_tag_source_key ON file_tag(source, tag_key, file_key);
         CREATE INDEX IF NOT EXISTS idx_file_metadata_capture_date ON file_metadata(capture_date);
+        ",
+    )
+}
+
+/// Persisted ledger of files Mirume moved to the OS Trash (`rust.v8.trash_history`),
+/// powering the dedicated Trash (`Papierkorb`) sidebar view with real thumbnails,
+/// per-item Put Back, companion RAW+JPEG / `.xmp` grouping, and Finder reconciliation.
+pub(crate) fn v8_trash_history(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS trash_history (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id           TEXT    NOT NULL,
+            original_path      TEXT    NOT NULL,
+            trashed_path       TEXT    NOT NULL UNIQUE,
+            root_key           INTEGER,
+            volume_mount_point TEXT    NOT NULL,
+            filename           TEXT    NOT NULL,
+            kind               TEXT    NOT NULL,
+            size_bytes         INTEGER NOT NULL,
+            pixel_width        INTEGER,
+            pixel_height       INTEGER,
+            orientation        INTEGER,
+            trashed_at         DOUBLE  NOT NULL,
+            companions_json    TEXT    NOT NULL DEFAULT '[]',
+            thumb_jpeg         BLOB
+        );
+        CREATE INDEX IF NOT EXISTS trash_history_on_trashed_at ON trash_history(trashed_at DESC);
         ",
     )
 }

@@ -390,8 +390,13 @@ pub fn header_bar_with_insets(
                 }
 
                 if layout.shows_item_count {
+                    let count_val = if *f.scope == SidebarScope::OsTrash {
+                        st.extra.trashed_items.len()
+                    } else {
+                        f.total_items
+                    };
                     ui.label(
-                        RichText::new(f.tr.count("status-items", f.total_items))
+                        RichText::new(f.tr.count("status-items", count_val))
                             .size(11.5)
                             .color(p.secondary),
                     );
@@ -1355,6 +1360,7 @@ pub fn scope_label_for(scope: &SidebarScope, st: Option<&WindowUi>, f: &Frame<'_
         SidebarScope::UnknownCamera => f.tr.t("sidebar-unknown-camera"),
         SidebarScope::MissingFiles => f.tr.t("sidebar-missing"),
         SidebarScope::Bin => f.tr.t("sidebar-bin"),
+        SidebarScope::OsTrash => f.tr.t("sidebar-os-trash"),
         SidebarScope::CameraCard(p) => p
             .file_name()
             .map_or_else(|| "Card".to_owned(), |n| n.to_string_lossy().into_owned()),

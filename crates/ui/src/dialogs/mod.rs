@@ -41,8 +41,7 @@ pub fn show_all_dialogs(ui: &mut egui::Ui, st: &mut WindowUi, f: &Frame<'_>, out
     confirm_leave_team_dialog(ctx, st, f, out);
     update_sheet(ctx, st, f, out);
     activity_sheet(ctx, st, f, out);
-    confirm_bin_selected_dialog(ctx, st, f, out);
-    confirm_empty_bin_dialog(ctx, st, f, out);
+    confirm_trash_dialog(ctx, st, f, out);
 }
 
 fn consume_escape(ctx: &egui::Context) -> bool {
@@ -109,72 +108,81 @@ pub fn confirm_leave_team_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Fra
     }
 }
 
-/// Confirmation modal before moving selected Grid item(s) to the Bin via keyboard shortcut.
-pub fn confirm_bin_selected_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
-    let Some(pending) = st.confirm_bin_selected.clone() else {
+/// Unified HIG-safe window-level confirmation sheet before moving real files
+/// to the system OS Trash and/or removing virtual copies from the catalog.
+pub fn confirm_trash_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
+    let Some(pending) = st.confirm_trash.clone() else {
         return;
     };
-    let title = if pending.count == 1
-        && let Some(name) = pending.single_name.as_deref()
-    {
-        f.tr.t_args("confirm-bin-title-named", &[("name", fluent_bundle::FluentValue::from(name))])
+    let size_str = crate::trash_ui::format_byte_size(pending.total_bytes);
+
+    let (title, body, confirm_lbl) = if pending.file_count > 0 && pending.virtual_copy_count > 0 {
+        let title = f.tr.t_args(
+            "confirm-trash-title-mixed",
+            &[
+                ("files", fluent_bundle::FluentValue::from(pending.file_count as i64)),
+                ("copies", fluent_bundle::FluentValue::from(pending.virtual_copy_count as i64)),
+            ],
+        );
+        let body = f.tr.t_args(
+            "confirm-trash-body-mixed",
+            &[
+                ("files", fluent_bundle::FluentValue::from(pending.file_count as i64)),
+                ("copies", fluent_bundle::FluentValue::from(pending.virtual_copy_count as i64)),
+                ("size", fluent_bundle::FluentValue::from(size_str)),
+            ],
+        );
+        (title, body, f.tr.t("confirm-trash-action-files"))
+    } else if pending.file_count == 0 && pending.virtual_copy_count > 0 {
+        let title = f.tr.count("confirm-trash-title-copies", pending.virtual_copy_count);
+        let body = f.tr.t("confirm-trash-body-copies");
+        (title, body, f.tr.t("confirm-trash-action-copies"))
     } else {
-        f.tr.count("confirm-bin-title-count", pending.count.max(1))
+        let count = pending.file_count.max(1);
+        let title = if count == 1
+            && let Some(name) = pending.single_name.as_deref()
+        {
+            f.tr.t_args("confirm-trash-title-named", &[("name", fluent_bundle::FluentValue::from(name))])
+        } else {
+            f.tr.count("confirm-trash-title-files", count)
+        };
+        let body = f.tr.t_args(
+            "confirm-trash-body-files",
+            &[
+                ("count", fluent_bundle::FluentValue::from(count as i64)),
+                ("size", fluent_bundle::FluentValue::from(size_str)),
+            ],
+        );
+        (title, body, f.tr.t("confirm-trash-action-files"))
     };
-    let body = f.tr.t("confirm-bin-body");
-    let bin_lbl = f.tr.t("ctx-move-to-bin");
     let cancel_lbl = f.tr.t("export-cancel");
 
     match design::confirm_destructive_sheet(
         ctx,
         f.palette,
-        "confirm-bin-selected-dialog",
-        &title,
-        &body,
-        &bin_lbl,
-        &cancel_lbl,
-    ) {
-        ConfirmOutcome::Confirmed => {
-            out.actions.push(Action::ToggleBin);
-            st.confirm_bin_selected = None;
-        }
-        ConfirmOutcome::Cancelled => {
-            st.confirm_bin_selected = None;
-        }
-        ConfirmOutcome::Pending => {}
-    }
-}
-
-/// Window-level HIG-safe confirmation modal before permanently emptying the Bin.
-pub fn confirm_empty_bin_dialog(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
-    if !st.confirm_empty_bin {
-        return;
-    }
-    let bin_count = f.sidebar_data.binned_count;
-    let title = f.tr.t("confirm-empty-bin-title");
-    let body = if bin_count > 0 {
-        f.tr.count("confirm-empty-bin-body-count", bin_count)
-    } else {
-        f.tr.t("confirm-empty-bin-body")
-    };
-    let confirm_lbl = f.tr.t("confirm-empty-bin-action");
-    let cancel_lbl = f.tr.t("export-cancel");
-
-    match design::confirm_destructive_sheet(
-        ctx,
-        f.palette,
-        "confirm-empty-bin",
+        "confirm-trash-dialog",
         &title,
         &body,
         &confirm_lbl,
         &cancel_lbl,
     ) {
         ConfirmOutcome::Confirmed => {
-            st.confirm_empty_bin = false;
-            out.actions.push(Action::EmptyBin);
+            let target = pending.target;
+            st.confirm_trash = None;
+            match target {
+                crate::state::ConfirmTrashTarget::Selected => {
+                    out.actions.push(Action::MoveSelectedToOsTrash);
+                }
+                crate::state::ConfirmTrashTarget::AllCulled => {
+                    out.actions.push(Action::EmptyBin);
+                }
+                crate::state::ConfirmTrashTarget::ExplicitKeys(keys) => {
+                    out.actions.push(Action::MoveKeysToOsTrash(keys));
+                }
+            }
         }
         ConfirmOutcome::Cancelled => {
-            st.confirm_empty_bin = false;
+            st.confirm_trash = None;
         }
         ConfirmOutcome::Pending => {}
     }

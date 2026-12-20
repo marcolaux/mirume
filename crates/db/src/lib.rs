@@ -25,6 +25,7 @@ mod roots;
 pub mod schema;
 pub mod smart_album;
 pub mod team;
+pub mod trash;
 mod triage;
 pub mod upgrade;
 
@@ -47,6 +48,7 @@ pub use project::{CanvasItemRecord, ProjectCollectionRecord, ProjectDocument, Pr
 pub use relink::{RelinkAssessment, RelinkEvidence, RelinkMatch, RelinkReport};
 pub use smart_album::{CompiledSql, SmartAlbumSqlCompiler};
 pub use team::{TeamApplyReport, TeamMembership, TeamRootMappedBy, TeamRootState};
+pub use trash::{NewTrashEntry, TrashHistoryRecord, TrashedCompanion};
 pub use upgrade::UpgradeReport;
 
 use std::collections::BTreeSet;

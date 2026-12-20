@@ -1,8 +1,13 @@
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::Ordering;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use mirume_core::MediaKind;
+use mirume_db::{NewTrashEntry, TrashedCompanion};
+use mirume_fsio::TrashedMove;
 use mirume_ui::chrome::{Action, SidebarScope};
+use mirume_ui::state::{ConfirmTrashState, ConfirmTrashTarget, TrashedItemUi};
 use winit::window::WindowId;
 
 use crate::App;
@@ -263,37 +268,68 @@ impl App {
                 self.refresh_snapshot(None);
             }
 
-            Action::PutBackFromTrash => {
+            Action::PutBackFromTrash(ids) => {
                 let (activity_id, _) = self.begin_activity("Put Back from Trash", "Restoring files…", false);
+                let library = Arc::clone(&self.library);
                 let handles = self.session_handles.clone();
                 let session = Arc::clone(&self.session);
                 let proxy = self.proxy.clone();
                 let _ = std::thread::Builder::new().name("mirume-putback".into()).spawn(move || {
-                    let moves = session
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pop_last_trash_moves();
-                    let (restored, error) = match moves {
-                        Some(moves) => {
-                            let total = moves.len();
-                            let failed = mirume_fsio::TrashGate::put_back(&moves);
-                            let restored = total.saturating_sub(failed.len());
-                            if restored > 0 {
-                                // Re-register any restored media whose partial root was pruned
-                                // when emptied from Bin before running a fresh scan.
-                                let restored_media: Vec<PathBuf> = moves
-                                    .iter()
-                                    .filter(|m| {
-                                        !failed.iter().any(|f| f.original == m.original)
-                                            && m.original.is_file()
-                                            && !m
-                                                .original
-                                                .extension()
-                                                .and_then(|e| e.to_str())
-                                                .is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
-                                    })
-                                    .map(|m| m.original.clone())
-                                    .collect();
+                    let id_filter: Option<HashSet<i64>> = if ids.is_empty() {
+                        None
+                    } else {
+                        Some(ids.into_iter().collect())
+                    };
+                    let mut restored_ids: Vec<i64> = Vec::new();
+                    let mut restored_media: Vec<PathBuf> = Vec::new();
+                    let mut conflicts = 0usize;
+                    let mut error: Option<String> = None;
+
+                    match library.list_trash_entries() {
+                        Ok(records) => {
+                            let targets: Vec<_> = records
+                                .into_iter()
+                                .filter(|r| id_filter.as_ref().is_none_or(|set| set.contains(&r.id)))
+                                .filter(|r| {
+                                    r.volume_mount_point.as_os_str().is_empty()
+                                        || r.volume_mount_point.exists()
+                                })
+                                .collect();
+                            for rec in targets {
+                                let mut moves = Vec::with_capacity(1 + rec.companions.len());
+                                moves.push(TrashedMove {
+                                    original: rec.original_path.clone(),
+                                    trashed: rec.trashed_path.clone(),
+                                });
+                                for c in &rec.companions {
+                                    moves.push(TrashedMove {
+                                        original: PathBuf::from(&c.original),
+                                        trashed: PathBuf::from(&c.trashed),
+                                    });
+                                }
+                                let failed = mirume_fsio::TrashGate::put_back(&moves);
+                                let primary_failed = failed.iter().any(|f| f.original == rec.original_path);
+                                if primary_failed {
+                                    conflicts += 1;
+                                } else {
+                                    restored_ids.push(rec.id);
+                                    if rec.original_path.is_file() {
+                                        restored_media.push(rec.original_path.clone());
+                                    }
+                                    for c in &rec.companions {
+                                        if c.kind == "jpeg" {
+                                            let p = PathBuf::from(&c.original);
+                                            if p.is_file() {
+                                                restored_media.push(p);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !restored_ids.is_empty() {
+                                if let Err(e) = library.delete_trash_entries(&restored_ids) {
+                                    error = Some(e.to_string());
+                                }
                                 if !restored_media.is_empty() {
                                     let _ = session
                                         .lock()
@@ -307,39 +343,80 @@ impl App {
                                         .record_scan_result(stats);
                                 }
                             }
-                            (restored, None)
                         }
-                        None => (0, None),
-                    };
+                        Err(e) => error = Some(e.to_string()),
+                    }
+
                     let _ = proxy.send_event(UserEvent::PutBackFinished {
+                        window: Some(id),
                         activity_id,
-                        restored,
+                        restored: restored_ids.len(),
+                        conflicts,
                         error,
                     });
                 });
             }
 
+            Action::OpenOsTrashInFinder => {
+                #[cfg(target_os = "macos")]
+                mac::open_trash_in_finder();
+            }
+
+            Action::RestoreAllCulled => {
+                self.restore_all_culled(id);
+            }
+
+            Action::CullKeys(keys) => {
+                self.cull_explicit_keys(id, &keys);
+            }
+
+            Action::RequestConfirmTrashSelected => {
+                let keys = self.windows.get(&id).map(Win::selected_file_keys).unwrap_or_default();
+                if let Some(state) = self.build_confirm_trash_state(ConfirmTrashTarget::Selected, &keys, false)
+                    && let Some(win) = self.windows.get_mut(&id)
+                {
+                    win.ui.confirm_trash = Some(state);
+                    win.dirty = true;
+                }
+            }
+
+            Action::RequestConfirmTrashAllCulled => {
+                let keys: Vec<i64> = self
+                    .snapshot
+                    .items
+                    .iter()
+                    .filter(|it| it.is_binned)
+                    .map(|it| it.key)
+                    .collect();
+                if let Some(state) = self.build_confirm_trash_state(ConfirmTrashTarget::AllCulled, &keys, true)
+                    && let Some(win) = self.windows.get_mut(&id)
+                {
+                    win.ui.confirm_trash = Some(state);
+                    win.dirty = true;
+                }
+            }
+
+            Action::RequestConfirmTrashKeys(keys) => {
+                if let Some(state) =
+                    self.build_confirm_trash_state(ConfirmTrashTarget::ExplicitKeys(keys.clone()), &keys, false)
+                    && let Some(win) = self.windows.get_mut(&id)
+                {
+                    win.ui.confirm_trash = Some(state);
+                    win.dirty = true;
+                }
+            }
+
             Action::MoveSelectedToOsTrash => {
                 let keys = self.windows.get(&id).map(Win::selected_file_keys).unwrap_or_default();
-                if !keys.is_empty() {
-                    let mut master_keys = Vec::new();
-                    let mut seen_masters = HashSet::new();
-                    let mut copy_ids = Vec::new();
-                    for k in keys {
-                        match self.snapshot.resolve_item_target(k) {
-                            (_, Some(cid), _) => copy_ids.push(cid.to_owned()),
-                            (mk, None, _) => {
-                                if seen_masters.insert(mk) {
-                                    master_keys.push(mk);
-                                }
-                                if let Some(comp) = self.snapshot.collapsed_raw_to_jpeg.get(&mk)
-                                    && seen_masters.insert(comp.key)
-                                {
-                                    master_keys.push(comp.key);
-                                }
-                            }
-                        }
-                    }
+                let (master_keys, copy_ids) = self.resolve_keys_for_trash(&keys);
+                if !master_keys.is_empty() || !copy_ids.is_empty() {
+                    self.spawn_trash_items(Some(id), master_keys, copy_ids, false);
+                }
+            }
+
+            Action::MoveKeysToOsTrash(keys) => {
+                let (master_keys, copy_ids) = self.resolve_keys_for_trash(&keys);
+                if !master_keys.is_empty() || !copy_ids.is_empty() {
                     self.spawn_trash_items(Some(id), master_keys, copy_ids, false);
                 }
             }
@@ -486,6 +563,262 @@ impl App {
     }
 
 
+    pub(crate) fn any_window_in_os_trash(&self) -> bool {
+        self.windows.values().any(|win| {
+            win.tab().scope == SidebarScope::OsTrash
+                || win.workspace.leaf_ids().into_iter().any(|pid| {
+                    win.workspace
+                        .pane_active_tab(pid)
+                        .is_some_and(|(t, _)| t.scope == SidebarScope::OsTrash)
+                })
+        })
+    }
+
+    /// Reconciles persisted `trash_history` rows against the real OS Trash on a
+    /// background thread (pruning rows emptied in Finder while keeping rows on
+    /// temporarily unmounted external volumes marked `is_offline`). When
+    /// `load_thumbs` is true, also decodes cached thumbnail JPEGs off-thread.
+    pub(crate) fn reconcile_trash_entries(&mut self, load_thumbs: bool) {
+        if !load_thumbs
+            && self
+                .trash_reconcile_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        self.trash_reconcile_in_flight.store(true, Ordering::Release);
+        let library = Arc::clone(&self.library);
+        let proxy = self.proxy.clone();
+        let in_flight = Arc::clone(&self.trash_reconcile_in_flight);
+        let _ = std::thread::Builder::new().name("mirume-trash-sync".into()).spawn(move || {
+            let records = match library.list_trash_entries() {
+                Ok(r) => r,
+                Err(_) => {
+                    in_flight.store(false, Ordering::Release);
+                    return;
+                }
+            };
+            let mut stale_ids = Vec::new();
+            let mut live_ids = Vec::new();
+            let mut entries = Vec::with_capacity(records.len());
+            let mut total_bytes = 0u64;
+
+            for rec in records {
+                let vol_mounted = rec.volume_mount_point.as_os_str().is_empty() || rec.volume_mount_point.exists();
+                if vol_mounted && !rec.trashed_path.exists() {
+                    stale_ids.push(rec.id);
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(rec.size_bytes);
+                live_ids.push(rec.id);
+                entries.push(trash_record_to_ui(&rec, !vol_mounted));
+            }
+            if !stale_ids.is_empty() {
+                let _ = library.delete_trash_entries(&stale_ids);
+            }
+
+            let mut thumbs_rgba: HashMap<i64, (u32, u32, Vec<u8>)> = HashMap::new();
+            if load_thumbs && !live_ids.is_empty()
+                && let Ok(blobs) = library.get_trash_thumbs(&live_ids)
+            {
+                for (tid, bytes) in blobs {
+                    if let Ok(img) = image::load_from_memory(&bytes) {
+                        let rgba = img.to_rgba8();
+                        thumbs_rgba.insert(tid, (rgba.width(), rgba.height(), rgba.into_raw()));
+                    }
+                }
+            }
+
+            let _ = proxy.send_event(UserEvent::TrashReconciled {
+                entries,
+                total_bytes,
+                thumbs_rgba,
+                thumbs_loaded: load_thumbs,
+            });
+        });
+    }
+
+    fn resolve_keys_for_trash(&self, keys: &[i64]) -> (Vec<i64>, Vec<String>) {
+        let mut master_keys = Vec::new();
+        let mut seen_masters = HashSet::new();
+        let mut copy_ids = Vec::new();
+        for &k in keys {
+            match self.snapshot.resolve_item_target(k) {
+                (_, Some(cid), _) => copy_ids.push(cid.to_owned()),
+                (mk, None, _) => {
+                    if seen_masters.insert(mk) {
+                        master_keys.push(mk);
+                    }
+                    if let Some(comp) = self.snapshot.collapsed_raw_to_jpeg.get(&mk)
+                        && seen_masters.insert(comp.key)
+                    {
+                        master_keys.push(comp.key);
+                    }
+                }
+            }
+        }
+        (master_keys, copy_ids)
+    }
+
+    fn build_confirm_trash_state(
+        &self,
+        target: ConfirmTrashTarget,
+        keys: &[i64],
+        include_orphan_binned_companions: bool,
+    ) -> Option<ConfirmTrashState> {
+        let mut seen_masters = HashSet::new();
+        let mut file_count = 0usize;
+        let mut virtual_copy_count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut single_name: Option<String> = None;
+
+        for &k in keys {
+            match self.snapshot.resolve_item_target(k) {
+                (_, Some(_cid), _) => {
+                    virtual_copy_count += 1;
+                    if single_name.is_none() {
+                        single_name = self
+                            .snapshot
+                            .item_by_key(k)
+                            .and_then(|it| it.path.file_name())
+                            .map(|n| n.to_string_lossy().into_owned());
+                    }
+                }
+                (mk, None, _) => {
+                    if seen_masters.insert(mk)
+                        && let Some(it) = self.snapshot.item_by_key(mk)
+                    {
+                        file_count += 1;
+                        total_bytes = total_bytes.saturating_add(it.size);
+                        if single_name.is_none() {
+                            single_name = it.path.file_name().map(|n| n.to_string_lossy().into_owned());
+                        }
+                    }
+                    if let Some(comp) = self.snapshot.collapsed_raw_to_jpeg.get(&mk)
+                        && seen_masters.insert(comp.key)
+                    {
+                        file_count += 1;
+                        total_bytes = total_bytes.saturating_add(comp.size);
+                    }
+                }
+            }
+        }
+        if include_orphan_binned_companions {
+            for comp in self.snapshot.collapsed_raw_to_jpeg.values().filter(|c| c.is_binned) {
+                if seen_masters.insert(comp.key) {
+                    file_count += 1;
+                    total_bytes = total_bytes.saturating_add(comp.size);
+                }
+            }
+        }
+        if file_count == 0 && virtual_copy_count == 0 {
+            return None;
+        }
+        Some(ConfirmTrashState {
+            target,
+            file_count,
+            virtual_copy_count,
+            total_bytes,
+            single_name: if file_count + virtual_copy_count == 1 { single_name } else { None },
+        })
+    }
+
+    pub(crate) fn restore_all_culled(&mut self, id: WindowId) {
+        let mut seen = HashSet::new();
+        let mut before = Vec::new();
+        let mut visible_count = 0usize;
+        for it in self.snapshot.items.iter().filter(|it| it.is_binned) {
+            if seen.insert(it.key) {
+                visible_count += 1;
+                before.push(TriageItemState {
+                    item_key: it.key,
+                    rating: it.rating,
+                    is_rejected: it.is_rejected,
+                    label: it.label.clone(),
+                    is_binned: it.is_binned,
+                });
+            }
+            if let Some(comp) = self.snapshot.collapsed_raw_to_jpeg.get(&it.key)
+                && seen.insert(comp.key)
+            {
+                before.push(TriageItemState {
+                    item_key: comp.key,
+                    rating: comp.rating,
+                    is_rejected: comp.is_rejected,
+                    label: comp.label.clone(),
+                    is_binned: comp.is_binned,
+                });
+            }
+        }
+        for comp in self.snapshot.collapsed_raw_to_jpeg.values().filter(|c| c.is_binned) {
+            if seen.insert(comp.key) {
+                before.push(TriageItemState {
+                    item_key: comp.key,
+                    rating: comp.rating,
+                    is_rejected: comp.is_rejected,
+                    label: comp.label.clone(),
+                    is_binned: comp.is_binned,
+                });
+            }
+        }
+        if before.is_empty() {
+            return;
+        }
+        let after = before.iter().map(|s| TriageItemState { is_binned: false, ..s.clone() }).collect();
+        self.commit_triage(before, after);
+        if visible_count > 0 {
+            let msg = self.tr.count("toast-restored-culled", visible_count);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.ui.push_toast(msg);
+                win.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn cull_explicit_keys(&mut self, id: WindowId, keys: &[i64]) {
+        let mut seen = HashSet::new();
+        let mut before = Vec::new();
+        let mut visible_count = 0usize;
+        for &k in keys {
+            if let Some(it) = self.snapshot.item_by_key(k) {
+                if !it.is_binned && seen.insert(it.key) {
+                    visible_count += 1;
+                    before.push(TriageItemState {
+                        item_key: it.key,
+                        rating: it.rating,
+                        is_rejected: it.is_rejected,
+                        label: it.label.clone(),
+                        is_binned: it.is_binned,
+                    });
+                }
+                if let Some(comp) = self.snapshot.collapsed_raw_to_jpeg.get(&it.key)
+                    && seen.insert(comp.key)
+                {
+                    before.push(TriageItemState {
+                        item_key: comp.key,
+                        rating: comp.rating,
+                        is_rejected: comp.is_rejected,
+                        label: comp.label.clone(),
+                        is_binned: comp.is_binned,
+                    });
+                }
+            }
+        }
+        if before.is_empty() {
+            return;
+        }
+        let after = before.iter().map(|s| TriageItemState { is_binned: true, ..s.clone() }).collect();
+        self.commit_triage(before, after);
+        if visible_count > 0 {
+            let msg = self.tr.count("toast-culled", visible_count);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.ui.push_toast(msg);
+                win.dirty = true;
+            }
+        }
+    }
+
     pub(crate) fn spawn_trash_items(
         &mut self,
         window: Option<WindowId>,
@@ -493,19 +826,77 @@ impl App {
         copy_ids: Vec<String>,
         duplicates_sheet: bool,
     ) {
+        #[derive(Clone)]
+        struct TrashItemMeta {
+            root_key: i64,
+            filename: String,
+            kind: MediaKind,
+            size_bytes: u64,
+            pixel_width: Option<u32>,
+            pixel_height: Option<u32>,
+            orientation: Option<u16>,
+            parent_raw_key: Option<i64>,
+        }
+
+        let master_set: HashSet<i64> = master_keys.iter().copied().collect();
+        // Map collapsed companion JPEG key -> parent RAW key when both are in this batch.
+        let mut comp_to_parent: HashMap<i64, i64> = HashMap::new();
+        for (&raw_key, comp) in &self.snapshot.collapsed_raw_to_jpeg {
+            if master_set.contains(&raw_key) && master_set.contains(&comp.key) {
+                comp_to_parent.insert(comp.key, raw_key);
+            }
+        }
+
         let total = master_keys.len() + copy_ids.len();
         let (activity_id, _) = self.begin_activity(
             "Move to Trash",
             format!("Moving {total} item(s) to Trash…"),
             false,
         );
+        let mut meta_by_key: HashMap<i64, TrashItemMeta> = HashMap::with_capacity(master_keys.len());
         let trash_targets: Vec<(i64, i64, PathBuf)> = master_keys
             .iter()
             .filter_map(|&k| {
                 if let Some(it) = self.snapshot.item_by_key(k) {
+                    let filename = it
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| it.rel_path.clone());
+                    meta_by_key.insert(
+                        it.key,
+                        TrashItemMeta {
+                            root_key: it.root_key,
+                            filename,
+                            kind: it.kind,
+                            size_bytes: it.size,
+                            pixel_width: it.pixel_size.map(|s| s.0),
+                            pixel_height: it.pixel_size.map(|s| s.1),
+                            orientation: it.orientation,
+                            parent_raw_key: comp_to_parent.get(&it.key).copied(),
+                        },
+                    );
                     Some((it.key, it.root_key, it.path.clone()))
                 } else {
                     let comp = self.snapshot.collapsed_jpeg_by_key(k)?;
+                    let filename = comp
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| comp.path.display().to_string());
+                    meta_by_key.insert(
+                        comp.key,
+                        TrashItemMeta {
+                            root_key: comp.root_key,
+                            filename,
+                            kind: MediaKind::Image,
+                            size_bytes: comp.size,
+                            pixel_width: None,
+                            pixel_height: None,
+                            orientation: None,
+                            parent_raw_key: comp_to_parent.get(&comp.key).copied(),
+                        },
+                    );
                     Some((comp.key, comp.root_key, comp.path.clone()))
                 }
             })
@@ -527,7 +918,100 @@ impl App {
             if !trash_targets.is_empty() {
                 match handles.move_files_to_trash(&trash_targets, None) {
                     Ok(rep) => {
-                        trashed += rep.moves.len();
+                        trashed += rep.groups.len().max(rep.moves.len());
+                        // Persist visual OS Trash ledger entries BEFORE purging cached thumbnails!
+                        let batch_id = uuid::Uuid::new_v4().to_string();
+                        let trashed_at = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(0.0);
+
+                        let mut comp_groups_by_parent: HashMap<i64, Vec<&mirume_fsio::TrashedGroup>> = HashMap::new();
+                        let mut primary_groups: Vec<&mirume_fsio::TrashedGroup> = Vec::new();
+                        let primary_key_set: HashSet<i64> = rep
+                            .groups
+                            .iter()
+                            .filter(|g| meta_by_key.get(&g.file_key).and_then(|m| m.parent_raw_key).is_none())
+                            .map(|g| g.file_key)
+                            .collect();
+                        for g in &rep.groups {
+                            if let Some(parent_key) = meta_by_key.get(&g.file_key).and_then(|m| m.parent_raw_key)
+                                && primary_key_set.contains(&parent_key)
+                            {
+                                comp_groups_by_parent.entry(parent_key).or_default().push(g);
+                            } else {
+                                primary_groups.push(g);
+                            }
+                        }
+
+                        let mut new_entries: Vec<NewTrashEntry> = Vec::with_capacity(primary_groups.len());
+                        for g in primary_groups {
+                            let meta = meta_by_key.get(&g.file_key);
+                            let mut companions: Vec<TrashedCompanion> = g
+                                .sidecars
+                                .iter()
+                                .map(|s| TrashedCompanion {
+                                    original: s.original.to_string_lossy().into_owned(),
+                                    trashed: s.trashed.to_string_lossy().into_owned(),
+                                    kind: "xmp".into(),
+                                })
+                                .collect();
+                            let mut size_bytes = meta.map_or(0, |m| m.size_bytes);
+                            if let Some(cgs) = comp_groups_by_parent.get(&g.file_key) {
+                                for cg in cgs {
+                                    if let Some(cm) = meta_by_key.get(&cg.file_key) {
+                                        size_bytes = size_bytes.saturating_add(cm.size_bytes);
+                                    }
+                                    companions.push(TrashedCompanion {
+                                        original: cg.primary.original.to_string_lossy().into_owned(),
+                                        trashed: cg.primary.trashed.to_string_lossy().into_owned(),
+                                        kind: "jpeg".into(),
+                                    });
+                                    for cs in &cg.sidecars {
+                                        companions.push(TrashedCompanion {
+                                            original: cs.original.to_string_lossy().into_owned(),
+                                            trashed: cs.trashed.to_string_lossy().into_owned(),
+                                            kind: "xmp".into(),
+                                        });
+                                    }
+                                }
+                            }
+                            let thumb_jpeg = thumbs.get(g.file_key).ok().flatten();
+                            let probe_target = g.primary.original.parent().unwrap_or_else(|| Path::new("/"));
+                            let volume_mount_point = mirume_fsio::volume::probe(probe_target)
+                                .or_else(|_| mirume_fsio::volume::probe(&g.primary.trashed))
+                                .map(|v| v.mount_point)
+                                .unwrap_or_else(|_| PathBuf::from("/"));
+                            let filename = meta
+                                .map(|m| m.filename.clone())
+                                .or_else(|| {
+                                    g.primary
+                                        .original
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                })
+                                .unwrap_or_default();
+                            new_entries.push(NewTrashEntry {
+                                batch_id: batch_id.clone(),
+                                original_path: g.primary.original.clone(),
+                                trashed_path: g.primary.trashed.clone(),
+                                root_key: meta.map(|m| m.root_key),
+                                volume_mount_point,
+                                filename,
+                                kind: meta.map_or(MediaKind::Image, |m| m.kind),
+                                size_bytes,
+                                pixel_width: meta.and_then(|m| m.pixel_width),
+                                pixel_height: meta.and_then(|m| m.pixel_height),
+                                orientation: meta.and_then(|m| m.orientation),
+                                trashed_at,
+                                companions,
+                                thumb_jpeg,
+                            });
+                        }
+                        if let Err(e) = library.insert_trash_entries(&new_entries) {
+                            eprintln!("mirume: insert_trash_entries: {e}");
+                        }
+
                         // Purge emptied-bin catalog rows, partial-root selections, and cached
                         // thumbnails so removed items never linger as ghost Missing Files rows
                         // pointing at their old paths or poison future re-adds.
@@ -945,10 +1429,11 @@ impl App {
         if visible_before.is_empty() {
             return;
         }
+        let visible_count = visible_before.len();
         let any_unbinned = visible_before.iter().any(|s| !s.is_binned);
         // Include hidden collapsed RAW+JPEG companion JPEGs for any selected master RAW
-        // (never for virtual copies) so Move to Bin, Restore from Bin, and Undo/Redo keep
-        // both halves in sync and never leave orphaned JPEGs behind in All Media or Bin.
+        // (never for virtual copies) so Move to Culled, Restore, and Undo/Redo keep
+        // both halves in sync and never leave orphaned JPEGs behind in All Media or Culled.
         let mut seen: HashSet<i64> = visible_before.iter().map(|s| s.item_key).collect();
         let mut before = visible_before;
         let companion_states: Vec<TriageItemState> = before
@@ -967,6 +1452,80 @@ impl App {
         before.extend(companion_states);
         let after = before.iter().map(|s| TriageItemState { is_binned: any_unbinned, ..s.clone() }).collect();
         self.commit_triage(before, after);
+        if visible_count > 0 {
+            let msg = if any_unbinned {
+                self.tr.count("toast-culled", visible_count)
+            } else {
+                self.tr.count("toast-restored-culled", visible_count)
+            };
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.ui.push_toast(msg);
+                win.dirty = true;
+            }
+        }
     }
+}
 
+fn trash_record_to_ui(rec: &mirume_db::TrashHistoryRecord, is_offline: bool) -> TrashedItemUi {
+    let parent_folder = rec
+        .original_path
+        .parent()
+        .map(|p| {
+            let comps: Vec<String> = p
+                .components()
+                .rev()
+                .take(2)
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .filter(|s| s != "/")
+                .collect();
+            if comps.is_empty() {
+                p.display().to_string()
+            } else {
+                comps.into_iter().rev().collect::<Vec<_>>().join("/")
+            }
+        })
+        .unwrap_or_default();
+    let kind_badge = Path::new(&rec.filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_uppercase())
+        .filter(|s| !s.is_empty() && s.len() <= 5)
+        .unwrap_or_else(|| match rec.kind {
+            MediaKind::Raw => "RAW".to_owned(),
+            MediaKind::Video => "VID".to_owned(),
+            MediaKind::Image => "IMG".to_owned(),
+            MediaKind::Sidecar => "XMP".to_owned(),
+        });
+    let aspect = match (rec.pixel_width, rec.pixel_height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => {
+            if matches!(rec.orientation, Some(5..=8)) {
+                h as f32 / w as f32
+            } else {
+                w as f32 / h as f32
+            }
+        }
+        _ => 1.5,
+    };
+    let volume_label = rec
+        .volume_mount_point
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| rec.volume_mount_point.display().to_string());
+
+    TrashedItemUi {
+        id: rec.id,
+        original_path: rec.original_path.clone(),
+        trashed_path: rec.trashed_path.clone(),
+        filename: rec.filename.clone(),
+        parent_folder,
+        kind_badge,
+        size_bytes: rec.size_bytes,
+        aspect,
+        trashed_at: rec.trashed_at,
+        has_jpeg_companion: rec.companions.iter().any(|c| c.kind == "jpeg"),
+        has_xmp_sidecar: rec.companions.iter().any(|c| c.kind == "xmp"),
+        is_offline,
+        volume_label,
+    }
 }

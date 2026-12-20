@@ -319,7 +319,7 @@ fn export_lut_domain_and_capture_one_options_and_team_settings_render_and_dispat
 }
 
 #[test]
-fn confirm_bin_selected_dialog_return_cancels_and_cmd_backspace_confirms() {
+fn confirm_trash_dialog_return_cancels_and_cmd_backspace_confirms() {
     let tr = Tr::new(Language::English);
     let palette = Palette::new(SystemLook { dark: true, accent: None });
     let data = SidebarData::default();
@@ -330,11 +330,14 @@ fn confirm_bin_selected_dialog_return_cancels_and_cmd_backspace_confirms() {
     let f = make_test_frame(&tr, &palette, &data, &scope, &filter, &thumbs, &thumb_sizes, None);
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
 
-    // 1. Escape closes the dialog without emitting ToggleBin.
+    // 1. Escape closes the dialog without emitting MoveSelectedToOsTrash.
     let ctx_esc = egui::Context::default();
     let mut st_esc = WindowUi {
-        confirm_bin_selected: Some(crate::state::ConfirmBinState {
-            count: 1,
+        confirm_trash: Some(crate::state::ConfirmTrashState {
+            target: crate::state::ConfirmTrashTarget::Selected,
+            file_count: 1,
+            virtual_copy_count: 0,
+            total_bytes: 25_000_000,
             single_name: Some("DSCF0001.RAF".to_owned()),
         }),
         ..WindowUi::default()
@@ -353,14 +356,20 @@ fn confirm_bin_selected_dialog_return_cancels_and_cmd_backspace_confirms() {
         show_all_dialogs(ui, &mut st_esc, &f, &mut out_esc);
     });
     full_esc.textures_delta.clear();
-    assert!(st_esc.confirm_bin_selected.is_none());
-    assert!(!out_esc.actions.contains(&Action::ToggleBin));
+    assert!(st_esc.confirm_trash.is_none());
+    assert!(!out_esc.actions.contains(&Action::MoveSelectedToOsTrash));
 
     // 2. Return is the *default* button = Cancel: it must never confirm a destructive action.
     let run = |key: Key, modifiers: Modifiers| {
         let ctx = egui::Context::default();
         let mut st = WindowUi {
-            confirm_bin_selected: Some(crate::state::ConfirmBinState { count: 3, single_name: None }),
+            confirm_trash: Some(crate::state::ConfirmTrashState {
+                target: crate::state::ConfirmTrashTarget::Selected,
+                file_count: 3,
+                virtual_copy_count: 0,
+                total_bytes: 75_000_000,
+                single_name: None,
+            }),
             ..WindowUi::default()
         };
         // Frame 0: open the sheet at t=0.0 so ⌘⌫ arming timer starts cleanly.
@@ -381,9 +390,9 @@ fn confirm_bin_selected_dialog_return_cancels_and_cmd_backspace_confirms() {
             show_all_dialogs(ui, &mut st, &f, &mut out);
         });
         full.textures_delta.clear();
-        (st.confirm_bin_selected.is_none(), out.actions.contains(&Action::ToggleBin))
+        (st.confirm_trash.is_none(), out.actions.contains(&Action::MoveSelectedToOsTrash))
     };
-    assert_eq!(run(Key::Enter, Modifiers::NONE), (true, false), "Return cancels, never bins");
+    assert_eq!(run(Key::Enter, Modifiers::NONE), (true, false), "Return cancels, never trashes");
 
     // 3. Armed ⌘⌫ is the explicit keyboard confirmation.
     assert_eq!(run(Key::Backspace, Modifiers::COMMAND), (true, true));
@@ -406,7 +415,16 @@ fn confirm_empty_bin_renders_at_window_level_in_viewer_mode() {
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
 
     let ctx = egui::Context::default();
-    let mut st = WindowUi { confirm_empty_bin: true, ..WindowUi::default() };
+    let mut st = WindowUi {
+        confirm_trash: Some(crate::state::ConfirmTrashState {
+            target: crate::state::ConfirmTrashTarget::AllCulled,
+            file_count: 4,
+            virtual_copy_count: 0,
+            total_bytes: 100_000_000,
+            single_name: None,
+        }),
+        ..WindowUi::default()
+    };
     st.extra.reduce_motion = true;
     let mut last_shapes = Vec::new();
     for t in [0.0, 0.05] {
@@ -420,9 +438,9 @@ fn confirm_empty_bin_renders_at_window_level_in_viewer_mode() {
         full0.textures_delta.clear();
         last_shapes = full0.shapes;
     }
-    assert!(st.confirm_empty_bin, "dialog stays pending until confirmed or cancelled");
+    assert!(st.confirm_trash.is_some(), "dialog stays pending until confirmed or cancelled");
 
-    // Verify Empty Bin title/button text rendered even though `f.viewing == true` (no Grid rendered!).
+    // Verify Trash confirmation title/button text rendered even though `f.viewing == true` (no Grid rendered!).
     fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
@@ -439,11 +457,11 @@ fn confirm_empty_bin_renders_at_window_level_in_viewer_mode() {
         collect_shape_texts(&cs.shape, &mut texts);
     }
     assert!(
-        texts.iter().any(|t| t == "Empty Bin?"),
-        "Empty Bin confirmation must render in show_all_dialogs during Viewer mode, got: {texts:?}"
+        texts.iter().any(|t| t == "Move to Trash"),
+        "Trash confirmation must render in show_all_dialogs during Viewer mode, got: {texts:?}"
     );
 
-    // Armed ⌘⌫ confirms and emits Action::EmptyBin.
+    // Armed ⌘⌫ confirms and emits Action::EmptyBin for AllCulled target.
     let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(0.35), ..Default::default() };
     raw.events.push(egui::Event::Key {
         key: Key::Backspace,
@@ -457,7 +475,7 @@ fn confirm_empty_bin_renders_at_window_level_in_viewer_mode() {
         show_all_dialogs(ui, &mut st, &f, &mut out1);
     });
     full1.textures_delta.clear();
-    assert!(!st.confirm_empty_bin);
+    assert!(st.confirm_trash.is_none());
     assert!(out1.actions.contains(&Action::EmptyBin));
 }
 
@@ -554,7 +572,13 @@ fn open_sheets_block_menu_commands_but_popovers_and_activity_do_not() {
     st.import_sheet.open = true;
     assert!(st.blocks_commands());
     st.import_sheet.open = false;
-    st.confirm_bin_selected = Some(crate::state::ConfirmBinState { count: 1, single_name: None });
+    st.confirm_trash = Some(crate::state::ConfirmTrashState {
+        target: crate::state::ConfirmTrashTarget::Selected,
+        file_count: 1,
+        virtual_copy_count: 0,
+        total_bytes: 1_000_000,
+        single_name: None,
+    });
     assert!(st.blocks_commands());
 }
 
