@@ -12,7 +12,7 @@ use mirume_develop::{
     DevelopEngine, DevelopPlan, DevelopView, EditRecipe, LogInterpretation, MomentsQuality,
 };
 use mirume_media::log_color::LogProfile;
-use mirume_raw::{CfaPattern, RawMeta};
+use mirume_raw::RawMeta;
 use mirume_video::ColorHookParams;
 
 use crate::model::{RenditionKey, ViewerItem, ViewerView};
@@ -670,15 +670,7 @@ pub(super) fn effective_video_recipe(view: &ViewerView) -> EditRecipe {
 }
 
 pub(super) fn raw_as_shot_kelvin_tint(meta: &RawMeta) -> Option<(f64, f64)> {
-    if let Some(k) = meta.as_shot_kelvin {
-        let t = meta.as_shot_tint.unwrap_or(0.0);
-        return Some((f64::from(k), f64::from(t)));
-    }
-    if matches!(meta.cfa, CfaPattern::Monochrome) {
-        return None;
-    }
-    mirume_raw::color::cct_tint_from_matrix(meta.as_shot_wb, mirume_raw::color::XYZ_D65_TO_SRGB.0)
-        .map(|(k, t)| (f64::from(k), f64::from(t)))
+    meta.as_shot_kelvin_tint()
 }
 
 fn update_develop_loaded(

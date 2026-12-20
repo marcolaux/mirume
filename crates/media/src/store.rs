@@ -79,7 +79,7 @@ pub const DEFAULT_EDITED_THUMB_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Bumped whenever edited-thumbnail rendering or cache-key semantics change so old
 /// persisted `edited_thumb` rows are automatically invalidated on upgrade.
-pub const EDITED_THUMB_RENDERER_VERSION: u32 = 3;
+pub const EDITED_THUMB_RENDERER_VERSION: u32 = 4;
 
 /// Minimum interval (ms) before a hot `get_edited_thumb` refreshes `updated_at` in SQLite.
 const EDITED_THUMB_TOUCH_THROTTLE_MS: i64 = 60_000;

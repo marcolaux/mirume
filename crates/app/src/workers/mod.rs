@@ -10,6 +10,7 @@ pub(crate) use prefs_writer::PrefsWriter;
 pub(crate) use probe_video::{SelectionProbeRequest, SelectionProbeWorker, VideoOpenRequest, VideoOpenWorker};
 pub(crate) use snapshot_worker::{SnapshotRequest, SnapshotWorker};
 pub(crate) use thumb_workers::{
-    CapturedThumbJob, EditedThumbPool, FilmstripThumbCache, LiveThumbJob, LiveThumbPreviewWorker,
+    CapturedThumbJob, EditedThumbPool, FilmstripThumbCache, LinearRawThumbCache, LiveThumbJob,
+    LiveThumbPreviewWorker,
 };
 pub(crate) use xmp_writer::XmpWriterWorker;

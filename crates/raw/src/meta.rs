@@ -151,6 +151,20 @@ impl RawMeta {
             self.active_rect[1].min(self.height.saturating_sub(1)),
         )
     }
+
+    /// Returns the camera's as-shot `(kelvin, tint)` white balance, deriving it from
+    /// `as_shot_wb` when EXIF/DNG did not provide explicit CCT/tint values.
+    pub fn as_shot_kelvin_tint(&self) -> Option<(f64, f64)> {
+        if let Some(k) = self.as_shot_kelvin {
+            let t = self.as_shot_tint.unwrap_or(0.0);
+            return Some((f64::from(k), f64::from(t)));
+        }
+        if matches!(self.cfa, CfaPattern::Monochrome) {
+            return None;
+        }
+        crate::color::cct_tint_from_matrix(self.as_shot_wb, crate::color::XYZ_D65_TO_SRGB.0)
+            .map(|(k, t)| (f64::from(k), f64::from(t)))
+    }
 }
 
 /// Unpacked raw sensor mosaic (`width * height` `u16` ADU samples).

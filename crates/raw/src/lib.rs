@@ -11,7 +11,7 @@ pub mod vendor_lens;
 pub mod worker;
 
 pub use color::estimate_auto_wb;
-pub use cpu::{render_cpu, LinearImage};
+pub use cpu::{render_cpu, render_cpu_thumbnail, LinearImage};
 pub use gpu_pipe::RawGpuPipeline;
 pub use highlights::HighlightGuide;
 pub use meta::{

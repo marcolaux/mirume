@@ -269,16 +269,25 @@ impl App {
                     || win.external_masks.people.is_some()
                     || !win.external_masks.selections.is_empty())
                 .then(|| Arc::new(win.external_masks.clone()));
+                let (source_path, source_size, source_modified) = self
+                    .snapshot
+                    .item_by_key(master_key)
+                    .map(|it| (Some(it.path.clone()), it.size, it.modified_secs))
+                    .unwrap_or((None, 0, None));
                 self.latest_requested_edited_hash.insert(item_key, recipe_hash);
                 self.live_thumb_worker.submit(LiveThumbJob {
                     item_key,
                     master_key,
+                    source_path,
+                    source_size,
+                    source_modified,
                     recipe,
                     lut_resolver: Arc::clone(&lut_resolver),
                     external_masks: ext,
                     is_raw,
                     as_shot_wb,
                     compute_histogram: true,
+                    persist_to_disk: false,
                 });
             }
         }
@@ -1286,16 +1295,25 @@ impl App {
         if compute_histogram {
             win.pending_grid_hist_sig = Some((item_key, recipe_hash.clone()));
         }
+        let (source_path, source_size, source_modified) = self
+            .snapshot
+            .item_by_key(master_key)
+            .map(|it| (Some(it.path.clone()), it.size, it.modified_secs))
+            .unwrap_or((None, 0, None));
         self.latest_requested_edited_hash.insert(item_key, recipe_hash);
         self.live_thumb_worker.submit(LiveThumbJob {
             item_key,
             master_key,
+            source_path,
+            source_size,
+            source_modified,
             recipe,
             lut_resolver: Arc::clone(&self.lut_resolver),
             external_masks: ext,
             is_raw,
             as_shot_wb,
             compute_histogram,
+            persist_to_disk: false,
         });
     }
 

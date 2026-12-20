@@ -17,6 +17,7 @@ impl App {
     /// and schedules a full grid+viewer cache invalidation + forced viewport thumb
     /// sync once the incoming async `SnapshotWorker` result lands.
     fn invalidate_media_caches_for_next_snapshot(&mut self) {
+        self.raw_thumb_cache.clear();
         self.viewport_thumbs.clear_failed();
         self.viewport_thumbs.refresh_known();
         self.last_viewport_demand_sig.clear();
@@ -708,7 +709,7 @@ impl App {
                 }
                 self.mark_all_dirty();
             }
-            UserEvent::EditedThumbReady { file_key, recipe_hash, jpeg, rgba, histogram, from_gpu_viewer } => {
+            UserEvent::EditedThumbReady { file_key, recipe_hash, jpeg, rgba, histogram, as_shot_wb, from_gpu_viewer } => {
                 if self
                     .latest_requested_edited_hash
                     .get(&file_key)
@@ -790,12 +791,18 @@ impl App {
                                 }
                             }
                         }
-                        // When no GPU Viewer owns the selected item, publish the CPU histogram.
-                        if let Some(h) = &histogram
-                            && !win.uses_gpu_viewer_for_selected()
-                        {
-                            win.layer.histogram_slot().set(Some(Arc::clone(h)));
-                            win.last_grid_hist_sig = Some((file_key, recipe_hash.clone()));
+                        // When no GPU Viewer owns the selected item, publish the CPU histogram
+                        // and any resolved RAW as-shot WB so Grid Inspector WB sliders show real Kelvin/Tint.
+                        if !win.uses_gpu_viewer_for_selected() {
+                            if let Some(h) = &histogram {
+                                win.layer.histogram_slot().set(Some(Arc::clone(h)));
+                                win.last_grid_hist_sig = Some((file_key, recipe_hash.clone()));
+                            }
+                            if let Some(wb) = as_shot_wb
+                                && win.layer.as_shot_wb_slot().get().is_none()
+                            {
+                                win.layer.as_shot_wb_slot().set(Some(wb));
+                            }
                         }
                     }
                     win.renderer.request_frame();

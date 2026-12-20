@@ -70,8 +70,8 @@ use crate::wave3_actions::{
 };
 use crate::window::{SettingsWin, TriageBatchOp, Win};
 use crate::workers::{
-    DbWriter, EditedThumbPool, LiveThumbPreviewWorker, PrefsWriter, SelectionProbeWorker, SnapshotRequest, SnapshotWorker,
-    VideoOpenWorker, XmpWriterWorker, spawn_db_watcher,
+    DbWriter, EditedThumbPool, LinearRawThumbCache, LiveThumbPreviewWorker, PrefsWriter, SelectionProbeWorker,
+    SnapshotRequest, SnapshotWorker, VideoOpenWorker, XmpWriterWorker, spawn_db_watcher,
 };
 use crate::workspace::{ActiveProjectScope, LibrarySnapshot, primary_immich_account};
 
@@ -274,6 +274,7 @@ pub(crate) struct App {
     pub(crate) custom_luts: Arc<SharedLutResolver>,
     pub(crate) lut_resolver: Arc<CombinedLutResolver>,
     pub(crate) ai_cache: Arc<AiMaskCache>,
+    pub(crate) raw_thumb_cache: Arc<LinearRawThumbCache>,
     pub(crate) live_thumb_worker: LiveThumbPreviewWorker,
     pub(crate) edited_thumb_pool: EditedThumbPool,
     /// `item_key -> seeded recipe_hash`; invalidated whenever a photo's recipe hash changes
@@ -945,8 +946,17 @@ fn main() {
             .and_then(|p| AiMaskCache::open(p, &gate).ok())
             .unwrap_or_else(|| AiMaskCache::open_in_memory().expect("in-memory AiMaskCache")),
     );
-    let live_thumb_worker = LiveThumbPreviewWorker::spawn(Arc::clone(&thumbs), proxy.clone());
-    let edited_thumb_pool = EditedThumbPool::spawn(Arc::clone(&thumbs), proxy.clone());
+    let raw_thumb_cache = Arc::new(LinearRawThumbCache::new(Arc::clone(&fs)));
+    let live_thumb_worker = LiveThumbPreviewWorker::spawn(
+        Arc::clone(&thumbs),
+        Arc::clone(&raw_thumb_cache),
+        proxy.clone(),
+    );
+    let edited_thumb_pool = EditedThumbPool::spawn(
+        Arc::clone(&thumbs),
+        Arc::clone(&raw_thumb_cache),
+        proxy.clone(),
+    );
     let snapshot_worker = SnapshotWorker::spawn(Arc::clone(&library), Arc::clone(&thumbs), proxy.clone());
     let db_writer = DbWriter::spawn(Arc::clone(&library));
     let xmp_writer = XmpWriterWorker::spawn(session_handles.clone());
@@ -1103,6 +1113,7 @@ fn main() {
         custom_luts,
         lut_resolver,
         ai_cache,
+        raw_thumb_cache,
         live_thumb_worker,
         edited_thumb_pool,
         seeded_edited_thumbs: HashMap::new(),

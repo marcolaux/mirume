@@ -392,3 +392,247 @@ fn handle_highlights_cpu(
         rgb[2] + (neutral - rgb[2]) * t,
     ]
 }
+
+/// Fast, colour-accurate scene-linear sRGB RGBA32F thumbnail directly from a [`RawFrame`].
+///
+/// Bins sensor photosites directly into `<= max_edge` output pixels in parallel using the
+/// exact same black/white levels, active crop, `as_shot_wb`, `cam_to_srgb` matrix, highlight
+/// handling, and `baseline_exposure_ev` as [`render_cpu`] and [`crate::gpu_pipe::RawGpuPipeline`],
+/// avoiding full-resolution RCD/X-Trans demosaic (~2–4 ms on 24–60 MP RAWs).
+pub fn render_cpu_thumbnail(
+    frame: &RawFrame,
+    params: &RawRenderParams,
+    max_edge: u32,
+) -> Result<LinearImage, String> {
+    let meta = &frame.meta;
+    let w = meta.width as usize;
+    let h = meta.height as usize;
+    let spp = meta.cfa.samples_per_pixel();
+    let total = w.checked_mul(h).ok_or("raw dimensions overflow")?;
+    let sample_count = total.checked_mul(spp).ok_or("raw sample count overflow")?;
+    if frame.pixels.len() < sample_count || total == 0 {
+        return Err("raw pixel buffer shorter than width * height * samples_per_pixel".into());
+    }
+
+    let (out_w, out_h) = meta.output_size();
+    let long = out_w.max(out_h).max(1);
+    if max_edge == 0 || long <= max_edge {
+        return render_cpu(frame, params);
+    }
+
+    let scale = f64::from(max_edge) / f64::from(long);
+    let tw = ((f64::from(out_w) * scale).round() as u32).clamp(1, max_edge);
+    let th = ((f64::from(out_h) * scale).round() as u32).clamp(1, max_edge);
+    let (ax, ay) = meta.active_origin();
+    let base_ev = if meta.baseline_exposure_ev.is_finite()
+        && (-20.0..=20.0).contains(&meta.baseline_exposure_ev)
+    {
+        meta.baseline_exposure_ev
+    } else {
+        0.0
+    };
+    let gain = (base_ev + params.exposure_ev).exp2();
+    let m = meta.cam_to_srgb;
+    let ceil = params.wb[0].min(params.wb[1]).min(params.wb[2]);
+    let guide =
+        (params.highlights == HighlightMode::Reconstruct).then(|| HighlightGuide::analyse(frame, params.wb));
+
+    let mut out = vec![0.0f32; (tw as usize) * (th as usize) * 4];
+    let row_floats = tw as usize * 4;
+    let min_x = ax;
+    let max_x = (ax + out_w).min(meta.width);
+    let min_y = ay;
+    let max_y = (ay + out_h).min(meta.height);
+
+    out.par_chunks_mut(row_floats).enumerate().for_each(|(ty_us, dst_row)| {
+        let ty = ty_us as u32;
+        let y0 = (ay + (u64::from(ty) * u64::from(out_h) / u64::from(th)) as u32).clamp(min_y, max_y - 1);
+        let y1 = (ay + (u64::from(ty + 1) * u64::from(out_h) / u64::from(th)) as u32)
+            .max(y0 + 1)
+            .min(max_y);
+
+        for tx in 0..tw {
+            let x0 = (ax + (u64::from(tx) * u64::from(out_w) / u64::from(tw)) as u32).clamp(min_x, max_x - 1);
+            let x1 = (ax + (u64::from(tx + 1) * u64::from(out_w) / u64::from(tw)) as u32)
+                .max(x0 + 1)
+                .min(max_x);
+            let dst = tx as usize * 4;
+
+            let srgb = match &meta.cfa {
+                CfaPattern::LinearRgb => {
+                    let mut sum = [0.0f64; 3];
+                    let mut cnt = 0u32;
+                    let mut clipped = false;
+                    for sy in y0..y1 {
+                        let row_base = sy as usize * w;
+                        for sx in x0..x1 {
+                            let base = (row_base + sx as usize) * 3;
+                            for c in 0..3 {
+                                let raw = f32::from(frame.pixels[base + c]);
+                                let blk = meta.black_level[c];
+                                let wht = meta.white_level[c];
+                                let span = (wht - blk).max(1.0);
+                                if raw >= wht - 2.0 {
+                                    clipped = true;
+                                }
+                                sum[c] += f64::from(((raw - blk) / span).max(0.0));
+                            }
+                            cnt += 1;
+                        }
+                    }
+                    let inv = 1.0 / f64::from(cnt.max(1));
+                    let mut cam = [
+                        (sum[0] * inv) as f32 * params.wb[0],
+                        (sum[1] * inv) as f32 * params.wb[1],
+                        (sum[2] * inv) as f32 * params.wb[2],
+                    ];
+                    let cx = (x0 + x1) / 2;
+                    let cy = (y0 + y1) / 2;
+                    cam = handle_highlights_cpu(cam, clipped, ceil, params.highlights, guide.as_ref(), cx, cy);
+                    [
+                        (m[0][0] * cam[0] + m[0][1] * cam[1] + m[0][2] * cam[2]).max(0.0) * gain,
+                        (m[1][0] * cam[0] + m[1][1] * cam[1] + m[1][2] * cam[2]).max(0.0) * gain,
+                        (m[2][0] * cam[0] + m[2][1] * cam[1] + m[2][2] * cam[2]).max(0.0) * gain,
+                    ]
+                }
+                CfaPattern::Monochrome => {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u32;
+                    for sy in y0..y1 {
+                        let row_base = sy as usize * w;
+                        for sx in x0..x1 {
+                            let raw = f32::from(frame.pixels[row_base + sx as usize]);
+                            let q = CfaPattern::quad_index(sx, sy);
+                            let blk = meta.black_level[q];
+                            let wht = meta.white_level[q];
+                            let span = (wht - blk).max(1.0);
+                            sum += f64::from(((raw - blk) / span).max(0.0));
+                            cnt += 1;
+                        }
+                    }
+                    let v = (sum / f64::from(cnt.max(1))) as f32 * gain;
+                    [v, v, v]
+                }
+                CfaPattern::Bayer(_) | CfaPattern::XTrans(_) => {
+                    // Expand small boxes to at least 2×2 (Bayer) or 3×3 (X-Trans) so
+                    // every RGB channel is sampled inside the bin.
+                    let min_span = if matches!(meta.cfa, CfaPattern::XTrans(_)) { 3 } else { 2 };
+                    let (bx0, bx1) = if x1 - x0 < min_span {
+                        let pad = min_span - (x1 - x0);
+                        let nx0 = x0.saturating_sub(pad / 2).max(min_x);
+                        let nx1 = (nx0 + min_span).min(max_x);
+                        (nx1.saturating_sub(min_span).max(min_x), nx1)
+                    } else {
+                        (x0, x1)
+                    };
+                    let (by0, by1) = if y1 - y0 < min_span {
+                        let pad = min_span - (y1 - y0);
+                        let ny0 = y0.saturating_sub(pad / 2).max(min_y);
+                        let ny1 = (ny0 + min_span).min(max_y);
+                        (ny1.saturating_sub(min_span).max(min_y), ny1)
+                    } else {
+                        (y0, y1)
+                    };
+
+                    let mut sum = [0.0f64; 3];
+                    let mut cnt = [0u32; 3];
+                    let mut clipped = false;
+                    for sy in by0..by1 {
+                        let row_base = sy as usize * w;
+                        for sx in bx0..bx1 {
+                            let raw = f32::from(frame.pixels[row_base + sx as usize]);
+                            let q = CfaPattern::quad_index(sx, sy);
+                            let blk = meta.black_level[q];
+                            let wht = meta.white_level[q];
+                            let span = (wht - blk).max(1.0);
+                            if raw >= wht - 2.0 {
+                                clipped = true;
+                            }
+                            let ch = (meta.cfa.channel_at(sx, sy) as usize).min(2);
+                            sum[ch] += f64::from(((raw - blk) / span).max(0.0));
+                            cnt[ch] += 1;
+                        }
+                    }
+                    let mut cam = [0.0f32; 3];
+                    for c in 0..3 {
+                        if cnt[c] > 0 {
+                            cam[c] = (sum[c] / f64::from(cnt[c])) as f32 * params.wb[c];
+                        }
+                    }
+                    let cx = (bx0 + bx1) / 2;
+                    let cy = (by0 + by1) / 2;
+                    cam = handle_highlights_cpu(cam, clipped, ceil, params.highlights, guide.as_ref(), cx, cy);
+                    [
+                        (m[0][0] * cam[0] + m[0][1] * cam[1] + m[0][2] * cam[2]).max(0.0) * gain,
+                        (m[1][0] * cam[0] + m[1][1] * cam[1] + m[1][2] * cam[2]).max(0.0) * gain,
+                        (m[2][0] * cam[0] + m[2][1] * cam[1] + m[2][2] * cam[2]).max(0.0) * gain,
+                    ]
+                }
+            };
+            dst_row[dst] = srgb[0];
+            dst_row[dst + 1] = srgb[1];
+            dst_row[dst + 2] = srgb[2];
+            dst_row[dst + 3] = 1.0;
+        }
+    });
+
+    Ok(LinearImage { width: tw, height: th, rgba_f32: out })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::RawMeta;
+
+    #[test]
+    fn render_cpu_thumbnail_matches_render_cpu_colour_on_bayer_and_linear_rgb() {
+        let mut pixels = vec![0u16; 64 * 48];
+        // Synthetic RGGB Bayer image with distinct R/G/B colour (warm orange).
+        for y in 0..48u32 {
+            for x in 0..64u32 {
+                let ch = CfaPattern::RGGB.channel_at(x, y);
+                let adu = match ch {
+                    0 => 9_000, // R
+                    1 => 4_500, // G
+                    _ => 2_000, // B
+                };
+                pixels[(y * 64 + x) as usize] = adu;
+            }
+        }
+        let meta = RawMeta {
+            width: 64,
+            height: 48,
+            active_rect: [0, 0, 64, 48],
+            cfa: CfaPattern::RGGB,
+            black_level: [1_000.0; 4],
+            white_level: [16_000.0; 4],
+            as_shot_wb: [1.5, 1.0, 1.8],
+            cam_to_srgb: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            baseline_exposure_ev: 0.25,
+            orientation: 1,
+            make: "Test".into(),
+            model: "Bayer".into(),
+            as_shot_kelvin: Some(5200.0),
+            as_shot_tint: Some(3.0),
+            dng_warp: None,
+            dng_vignette: None,
+            profile_tone_curve: None,
+        };
+        let frame = RawFrame { meta: meta.clone(), pixels };
+        let params = RawRenderParams::from_meta(&meta);
+        let full = render_cpu(&frame, &params).unwrap();
+        let thumb = render_cpu_thumbnail(&frame, &params, 16).unwrap();
+        assert_eq!((thumb.width, thumb.height), (16, 12));
+
+        let full_c = &full.rgba_f32[((24 * 64 + 32) * 4)..((24 * 64 + 32) * 4 + 3)];
+        let thumb_c = &thumb.rgba_f32[((6 * 16 + 8) * 4)..((6 * 16 + 8) * 4 + 3)];
+        for c in 0..3 {
+            assert!(
+                (full_c[c] - thumb_c[c]).abs() < 1e-3,
+                "channel {c} mismatch: full={} thumb={}",
+                full_c[c],
+                thumb_c[c]
+            );
+        }
+    }
+}

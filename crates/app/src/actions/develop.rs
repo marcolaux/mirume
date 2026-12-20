@@ -1573,6 +1573,15 @@ impl App {
     }
 
 
+    /// Resolves `(path, size, modified_secs)` for `master_key` so background edited-thumbnail
+    /// workers can decode actual RAW sensor data via `SourceFs` and key their RAM LRU cleanly.
+    pub(crate) fn source_meta_for_item(&self, master_key: i64) -> (Option<PathBuf>, u64, Option<f64>) {
+        if let Some(it) = self.snapshot.item_by_key(master_key) {
+            return (Some(it.path.clone()), it.size, it.modified_secs);
+        }
+        (None, 0, None)
+    }
+
     /// Renders one edited grid thumbnail (plus optional CPU histogram) on the
     /// bounded `EditedThumbPool`, so bulk operations never spawn unbounded OS
     /// threads while still keeping per-item renders isolated from the latest-wins
@@ -1589,15 +1598,20 @@ impl App {
         compute_histogram: bool,
     ) {
         self.latest_requested_edited_hash.insert(item_key, recipe.content_hash());
+        let (source_path, source_size, source_modified) = self.source_meta_for_item(master_key);
         let job = LiveThumbJob {
             item_key,
             master_key,
+            source_path,
+            source_size,
+            source_modified,
             recipe,
             lut_resolver: Arc::clone(&self.lut_resolver),
             external_masks,
             is_raw,
             as_shot_wb,
             compute_histogram,
+            persist_to_disk: true,
         };
         self.edited_thumb_pool.submit(job);
     }

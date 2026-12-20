@@ -1,15 +1,22 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use mirume_core::MediaKind;
+use mirume_develop::base_curve::BaseLut;
 use mirume_develop::cpu::{DevelopContext, render_cpu_with_context};
 use mirume_develop::lut::LutResolver;
 use mirume_develop::masks::ExternalMaskProvider;
+use mirume_develop::optics::DngOptics;
 use mirume_develop::tiles::srgb_to_linear;
 use mirume_develop::{EditRecipe, Histogram, MomentsQuality, compute_histogram_cpu};
+use mirume_fsio::SourceFs;
 use mirume_grid::{EDITED_THUMB_JPEG_QUALITY, EDITED_THUMB_MAX_EDGE, EditedThumbStore};
 use mirume_media::{DecodedImage, DecoderScratch, ThumbnailStore};
+use mirume_raw::{CfaPattern, RawRenderParams, render_cpu_thumbnail};
 use mirume_session::Item as SessionItem;
+use mirume_viewer::{RawProvider, SandboxedRawProvider, ViewerItem};
 use winit::event_loop::EventLoopProxy;
 
 use crate::events::UserEvent;
@@ -154,6 +161,126 @@ impl FilmstripThumbCache {
     }
 }
 
+// ---- Shared RAM LRU of scene-linear RAW thumbnails for Grid/Live editing ----------
+
+const RAW_THUMB_CACHE_CAP: usize = 16;
+
+type RawThumbCacheKey = (i64, u64, Option<u64>);
+
+pub(crate) struct CachedRawThumb {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) linear: Vec<[f32; 4]>,
+    pub(crate) orientation: u16,
+    pub(crate) monochrome_sensor: bool,
+    pub(crate) as_shot_wb: Option<(f64, f64)>,
+    pub(crate) base_curve: Option<BaseLut>,
+    pub(crate) dng_optics: Option<DngOptics>,
+}
+
+struct RawThumbLru {
+    map: HashMap<RawThumbCacheKey, Arc<CachedRawThumb>>,
+    order: VecDeque<RawThumbCacheKey>,
+}
+
+/// Shared between [`LiveThumbPreviewWorker`] and [`EditedThumbPool`] so Grid-mode
+/// RAW edits (White Balance, Exposure, Styles, Paste Edits, etc.) always develop
+/// from the actual scene-linear RAW sensor data rather than the camera's baked
+/// embedded JPEG preview, with 0 ms unpack cost on repeated slider drags.
+pub(crate) struct LinearRawThumbCache {
+    provider: SandboxedRawProvider,
+    decode_lock: Mutex<()>,
+    lru: Mutex<RawThumbLru>,
+}
+
+impl LinearRawThumbCache {
+    pub(crate) fn new(fs: Arc<dyn SourceFs>) -> Self {
+        Self {
+            provider: SandboxedRawProvider::new(fs),
+            decode_lock: Mutex::new(()),
+            lru: Mutex::new(RawThumbLru {
+                map: HashMap::with_capacity(RAW_THUMB_CACHE_CAP),
+                order: VecDeque::with_capacity(RAW_THUMB_CACHE_CAP),
+            }),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+        lru.map.clear();
+        lru.order.clear();
+    }
+
+    fn get_cached(&self, key: RawThumbCacheKey) -> Option<Arc<CachedRawThumb>> {
+        let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = lru.map.get(&key).cloned()?;
+        lru.order.retain(|k| *k != key);
+        lru.order.push_back(key);
+        Some(hit)
+    }
+
+    pub(crate) fn get_or_decode(
+        &self,
+        master_key: i64,
+        path: &Path,
+        size: u64,
+        modified: Option<f64>,
+        max_edge: u32,
+    ) -> Option<Arc<CachedRawThumb>> {
+        let key = (master_key, size, modified.map(f64::to_bits));
+        if let Some(hit) = self.get_cached(key) {
+            return Some(hit);
+        }
+        let _decode_guard = self.decode_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = self.get_cached(key) {
+            return Some(hit);
+        }
+        let item = ViewerItem {
+            id: master_key,
+            path: path.to_path_buf(),
+            kind: MediaKind::Raw,
+            orientation: None,
+        };
+        let frame = self.provider.unpack(&item)?;
+        let params = RawRenderParams::from_meta(&frame.meta);
+        let lin_img = render_cpu_thumbnail(&frame, &params, max_edge).ok()?;
+        let linear: Vec<[f32; 4]> = lin_img.rgba_f32.as_chunks::<4>().0.to_vec();
+        let orientation = if (1..=8).contains(&frame.meta.orientation) {
+            frame.meta.orientation
+        } else {
+            1
+        };
+        let dng_optics = (frame.meta.dng_warp.is_some() || frame.meta.dng_vignette.is_some()).then(|| DngOptics {
+            warp: frame.meta.dng_warp.clone(),
+            vignette: frame.meta.dng_vignette.clone(),
+        });
+        let entry = Arc::new(CachedRawThumb {
+            width: lin_img.width,
+            height: lin_img.height,
+            linear,
+            orientation,
+            monochrome_sensor: matches!(frame.meta.cfa, CfaPattern::Monochrome),
+            as_shot_wb: frame.meta.as_shot_kelvin_tint(),
+            base_curve: frame
+                .meta
+                .profile_tone_curve
+                .as_deref()
+                .and_then(mirume_develop::base_curve::from_profile_points),
+            dng_optics,
+        });
+        let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+        if lru.map.len() >= RAW_THUMB_CACHE_CAP
+            && let Some(old_key) = lru.order.pop_front()
+        {
+            lru.map.remove(&old_key);
+        }
+        lru.order.retain(|k| *k != key);
+        lru.order.push_back(key);
+        lru.map.insert(key, Arc::clone(&entry));
+        Some(entry)
+    }
+}
+
 // ---- Throttled ~65 ms latest-wins Live Preview Worker (Grid + Navigator + Histogram) ----
 
 pub(crate) const LIVE_PREVIEW_THROTTLE: Duration = Duration::from_millis(65);
@@ -162,13 +289,18 @@ pub(crate) const GRID_HISTOGRAM_MAX_EDGE: u32 = 256;
 pub(crate) struct LiveThumbJob {
     pub(crate) item_key: i64,
     pub(crate) master_key: i64,
+    pub(crate) source_path: Option<PathBuf>,
+    pub(crate) source_size: u64,
+    pub(crate) source_modified: Option<f64>,
     pub(crate) recipe: EditRecipe,
     pub(crate) lut_resolver: Arc<CombinedLutResolver>,
     pub(crate) external_masks: Option<Arc<ExternalMaskProvider>>,
-    #[allow(dead_code)]
     pub(crate) is_raw: bool,
     pub(crate) as_shot_wb: Option<(f64, f64)>,
     pub(crate) compute_histogram: bool,
+    /// When `false` (transient slider drags), renders are sent to the UI without
+    /// churning `thumbs.sqlite`; committed/seeded renders set `true`.
+    pub(crate) persist_to_disk: bool,
 }
 
 pub(crate) struct LiveThumbPreviewWorker {
@@ -176,7 +308,11 @@ pub(crate) struct LiveThumbPreviewWorker {
 }
 
 impl LiveThumbPreviewWorker {
-    pub(crate) fn spawn(thumbs: Arc<ThumbnailStore>, proxy: EventLoopProxy<UserEvent>) -> Self {
+    pub(crate) fn spawn(
+        thumbs: Arc<ThumbnailStore>,
+        raw_cache: Arc<LinearRawThumbCache>,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Self {
         let slot: Arc<(Mutex<Option<LiveThumbJob>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
         let slot_bg = Arc::clone(&slot);
         let _ = std::thread::Builder::new()
@@ -193,7 +329,7 @@ impl LiveThumbPreviewWorker {
                     };
                     let Some(job) = job else { continue };
                     let t_start = Instant::now();
-                    render_and_send_edited_thumb(&thumbs, &proxy, job);
+                    render_and_send_edited_thumb(&thumbs, &raw_cache, &proxy, job);
                     if let Some(rem) = LIVE_PREVIEW_THROTTLE.checked_sub(t_start.elapsed()) {
                         std::thread::sleep(rem);
                     }
@@ -247,7 +383,11 @@ pub(crate) struct EditedThumbPool {
 impl EditedThumbPool {
     const MAX_QUEUED: usize = 512;
 
-    pub(crate) fn spawn(thumbs: Arc<ThumbnailStore>, proxy: EventLoopProxy<UserEvent>) -> Self {
+    pub(crate) fn spawn(
+        thumbs: Arc<ThumbnailStore>,
+        raw_cache: Arc<LinearRawThumbCache>,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Self {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 4))
             .unwrap_or(2);
@@ -256,6 +396,7 @@ impl EditedThumbPool {
         for idx in 0..workers {
             let q = Arc::clone(&queue);
             let t = Arc::clone(&thumbs);
+            let rc = Arc::clone(&raw_cache);
             let p = proxy.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("mirume-edited-thumb-{idx}"))
@@ -270,7 +411,7 @@ impl EditedThumbPool {
                             guard.pop_front()
                         };
                         match job {
-                            Some(EditedThumbPoolJob::Render(j)) => render_and_send_edited_thumb(&t, &p, *j),
+                            Some(EditedThumbPoolJob::Render(j)) => render_and_send_edited_thumb(&t, &rc, &p, *j),
                             Some(EditedThumbPoolJob::PersistCaptured(j)) => {
                                 persist_captured_edited_thumb(&t, &p, j);
                             }
@@ -351,6 +492,7 @@ fn persist_captured_edited_thumb(
         jpeg: Some(jpeg),
         rgba: Some((job.width, job.height, job.rgba)),
         histogram: None,
+        as_shot_wb: None,
         from_gpu_viewer: true,
     });
 }
@@ -381,15 +523,15 @@ pub(crate) fn recipe_uses_external_masks(recipe: &EditRecipe) -> bool {
 
 pub(crate) fn render_and_send_edited_thumb(
     thumbs: &ThumbnailStore,
+    raw_cache: &LinearRawThumbCache,
     proxy: &EventLoopProxy<UserEvent>,
     job: LiveThumbJob,
 ) {
     let recipe_hash = job.recipe.content_hash();
     let file_key_str = job.item_key.to_string();
     let engine_version = edited_thumb_engine_version(job.recipe.process_version as u32);
-    // Maskless background renders for AI-mask recipes must neither read nor write the
-    // disk cache with maskless output; Viewer GPU captures and mask-complete renders
-    // persist under canonical `recipe_hash` so Grid seeding & restarts hit the exact render.
+    // Maskless background renders for AI-mask recipes must not persist maskless output;
+    // Viewer GPU captures and mask-complete/RAW renders persist under canonical `recipe_hash`.
     let uses_ai_masks = recipe_uses_external_masks(&job.recipe);
     let maskless_ai_fallback = uses_ai_masks && job.external_masks.is_none();
     let neutral = job.recipe.is_visually_neutral();
@@ -402,6 +544,7 @@ pub(crate) fn render_and_send_edited_thumb(
                 jpeg: None,
                 rgba: None,
                 histogram: None,
+                as_shot_wb: None,
                 from_gpu_viewer: false,
             });
             return;
@@ -409,9 +552,9 @@ pub(crate) fn render_and_send_edited_thumb(
     }
 
     // Fast path: reuse persisted edited thumbnail from `thumbs.sqlite` (including exact
-    // GPU-captured RAW/AI-mask renders persisted under `recipe_hash`). Even when Grid mode
-    // also requests a histogram (`compute_histogram == true`), compute it directly from the
-    // persisted developed image instead of falling back to the camera's embedded JPEG preview.
+    // GPU-captured and scene-linear RAW renders persisted under `recipe_hash`). Even when
+    // Grid mode also requests a histogram (`compute_histogram == true`), compute it directly
+    // from the persisted developed image instead of falling back to the camera JPEG preview.
     let mut scratch = DecoderScratch::new();
     if !neutral
         && let Ok(Some((_w, _h, cached_jpeg))) =
@@ -441,62 +584,87 @@ pub(crate) fn render_and_send_edited_thumb(
             jpeg: Some(cached_jpeg),
             rgba,
             histogram,
+            as_shot_wb: None,
             from_gpu_viewer: false,
         });
         return;
     }
 
-    let Ok(Some(orig_bytes)) = thumbs.get(job.master_key) else {
-        if neutral && !job.compute_histogram {
-            let _ = proxy.send_event(UserEvent::EditedThumbReady {
-                file_key: job.item_key,
-                recipe_hash,
-                jpeg: None,
-                rgba: None,
-                histogram: None,
-                from_gpu_viewer: false,
-            });
-        }
-        return;
-    };
-    let Ok(decoded) = scratch.decode_jpeg_bytes(&orig_bytes, EDITED_THUMB_MAX_EDGE) else {
-        return;
-    };
-
-    // `thumbs.sqlite` stores display-referred embedded JPEG previews (never scene-linear
-    // RAW sensor pixels), so `is_raw` stays `false` here to avoid double-applying the RAW
-    // `BaseToneCurve::Auto` S-curve on top of the camera's baked JPEG preview.
     let mut jpeg: Option<Vec<u8>> = None;
     let mut rgba: Option<(u32, u32, Arc<[u8]>)> = None;
     let mut histogram: Option<Arc<Histogram>> = None;
+    let mut resolved_as_shot_wb: Option<(f64, f64)> = None;
 
     if !neutral {
-        let mut linear = Vec::with_capacity((decoded.width as usize) * (decoded.height as usize));
-        for px in decoded.rgba.as_chunks::<4>().0 {
-            linear.push([
-                srgb_to_linear(f32::from(px[0]) / 255.0),
-                srgb_to_linear(f32::from(px[1]) / 255.0),
-                srgb_to_linear(f32::from(px[2]) / 255.0),
-                f32::from(px[3]) / 255.0,
-            ]);
-        }
-        let ctx = DevelopContext {
-            lut_resolver: Some(&*job.lut_resolver as &dyn LutResolver),
-            external_masks: job.external_masks.as_deref(),
-            is_raw: false,
-            as_shot_wb: job.as_shot_wb,
-            orientation: 1,
-            ..DevelopContext::default()
+        // For RAW files, ALWAYS develop from the actual scene-linear RAW sensor data
+        // (via shared RAM LRU + fast box-binned `render_cpu_thumbnail`) so Grid edits
+        // (e.g. White Balance on a B&W-camera-preview CR2) match the Viewer and Export.
+        let raw_thumb = if job.is_raw {
+            job.source_path.as_deref().and_then(|p| {
+                raw_cache.get_or_decode(
+                    job.master_key,
+                    p,
+                    job.source_size,
+                    job.source_modified,
+                    EDITED_THUMB_MAX_EDGE,
+                )
+            })
+        } else {
+            None
         };
-        let (developed, out_w, out_h) = render_cpu_with_context(
-            &linear,
-            decoded.width,
-            decoded.height,
-            &job.recipe,
-            MomentsQuality::Drag,
-            ctx,
-        );
-        if out_w > 0 && out_h > 0 && developed.len() == (out_w as usize) * (out_h as usize) {
+
+        let quality = if job.persist_to_disk { MomentsQuality::Full } else { MomentsQuality::Drag };
+        let developed_opt = if let Some(raw) = raw_thumb {
+            resolved_as_shot_wb = raw.as_shot_wb;
+            let ctx = DevelopContext {
+                orientation: raw.orientation,
+                dng: raw.dng_optics.as_ref(),
+                lut_resolver: Some(&*job.lut_resolver as &dyn LutResolver),
+                external_masks: job.external_masks.as_deref(),
+                is_raw: true,
+                monochrome_sensor: raw.monochrome_sensor,
+                as_shot_wb: raw.as_shot_wb.or(job.as_shot_wb),
+                base_curve: raw.base_curve.as_ref(),
+                ..DevelopContext::default()
+            };
+            Some((
+                render_cpu_with_context(&raw.linear, raw.width, raw.height, &job.recipe, quality, ctx),
+                true,
+            ))
+        } else if let Ok(Some(orig_bytes)) = thumbs.get(job.master_key)
+            && let Ok(decoded) = scratch.decode_jpeg_bytes(&orig_bytes, EDITED_THUMB_MAX_EDGE)
+        {
+            // Display-referred base thumbnail (for non-RAW stills or offline RAW fallback).
+            let mut linear = Vec::with_capacity((decoded.width as usize) * (decoded.height as usize));
+            for px in decoded.rgba.as_chunks::<4>().0 {
+                linear.push([
+                    srgb_to_linear(f32::from(px[0]) / 255.0),
+                    srgb_to_linear(f32::from(px[1]) / 255.0),
+                    srgb_to_linear(f32::from(px[2]) / 255.0),
+                    f32::from(px[3]) / 255.0,
+                ]);
+            }
+            let ctx = DevelopContext {
+                lut_resolver: Some(&*job.lut_resolver as &dyn LutResolver),
+                external_masks: job.external_masks.as_deref(),
+                is_raw: false,
+                as_shot_wb: job.as_shot_wb,
+                orientation: 1,
+                ..DevelopContext::default()
+            };
+            Some((
+                render_cpu_with_context(&linear, decoded.width, decoded.height, &job.recipe, quality, ctx),
+                false,
+            ))
+        } else {
+            None
+        };
+
+        if let Some(((developed, out_w, out_h), used_real_raw)) = developed_opt
+            && out_w > 0
+            && out_h > 0
+            && developed.len() == (out_w as usize) * (out_h as usize)
+        {
             if job.compute_histogram {
                 histogram = Some(Arc::new(compute_histogram_cpu(&developed)));
             }
@@ -510,9 +678,10 @@ pub(crate) fn render_and_send_edited_thumb(
             let out_img = DecodedImage { width: out_w, height: out_h, rgba: rgba_out };
             jpeg = scratch.encode_jpeg(&out_img, EDITED_THUMB_JPEG_QUALITY).ok();
             if let Some(ref jpeg_bytes) = jpeg {
-                // Never persist a camera-JPEG fallback for RAW files (Viewer GPU capture
-                // persists the true RAW-developed thumbnail) or maskless AI-mask fallbacks.
-                if !maskless_ai_fallback && !job.is_raw {
+                // Persist committed renders when authoritative (real RAW or non-RAW still,
+                // and not a maskless AI-mask fallback). Never persist offline camera-JPEG
+                // fallbacks for RAW files.
+                if job.persist_to_disk && !maskless_ai_fallback && (!job.is_raw || used_real_raw) {
                     let _ = thumbs.put_edited_thumb(
                         &file_key_str,
                         job.master_key,
@@ -527,12 +696,11 @@ pub(crate) fn render_and_send_edited_thumb(
             }
         }
     } else if job.compute_histogram {
-        let hist_img = if decoded.width.max(decoded.height) > GRID_HISTOGRAM_MAX_EDGE {
-            scratch
-                .decode_jpeg_bytes(&orig_bytes, GRID_HISTOGRAM_MAX_EDGE)
-                .unwrap_or(decoded)
-        } else {
-            decoded
+        let Ok(Some(orig_bytes)) = thumbs.get(job.master_key) else {
+            return;
+        };
+        let Ok(hist_img) = scratch.decode_jpeg_bytes(&orig_bytes, GRID_HISTOGRAM_MAX_EDGE) else {
+            return;
         };
         let mut linear = Vec::with_capacity((hist_img.width as usize) * (hist_img.height as usize));
         for px in hist_img.rgba.as_chunks::<4>().0 {
@@ -552,6 +720,7 @@ pub(crate) fn render_and_send_edited_thumb(
         jpeg,
         rgba,
         histogram,
+        as_shot_wb: resolved_as_shot_wb,
         from_gpu_viewer: false,
     });
 }
