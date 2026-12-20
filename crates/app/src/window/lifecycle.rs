@@ -108,8 +108,8 @@ impl App {
         {
             use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::WindowAttributesExtX11;
-            attrs = WindowAttributesExtWayland::with_name(attrs, updater::APP_ID, "mirume");
-            attrs = WindowAttributesExtX11::with_name(attrs, "mirume", updater::APP_ID);
+            attrs = WindowAttributesExtWayland::with_name(attrs, crate::updater::APP_ID, "mirume");
+            attrs = WindowAttributesExtX11::with_name(attrs, "mirume", crate::updater::APP_ID);
         }
         if let Some((lx, ly)) = logical_pos {
             attrs = attrs.with_position(winit::dpi::LogicalPosition::new(lx, ly));

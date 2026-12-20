@@ -251,13 +251,14 @@ fn companion_switch_recomputes_develop_and_wb_without_cache_collision() {
     model.set_current(Some(0));
     model.publish();
 
+    let jpg_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let v = model.view_slot().latest().unwrap();
         let st = renderer.prepare(&v, (160.0, 120.0));
         if st.ready && !renderer.needs_frame() {
             break;
         }
-        assert!(Instant::now() < deadline, "companion JPEG never settled");
+        assert!(Instant::now() < jpg_deadline, "companion JPEG never settled");
         std::thread::sleep(Duration::from_millis(2));
     }
     let jpg_px = draw_and_read(&gpu, &tgt, Some(wgpu::Color::BLACK), |pass| renderer.draw(pass));

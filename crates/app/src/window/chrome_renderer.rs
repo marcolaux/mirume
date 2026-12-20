@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use mirume_core::{CommandId, MediaKind, catalog};
+#[cfg(target_os = "macos")]
+use mirume_core::catalog;
+use mirume_core::{CommandId, MediaKind};
 use mirume_develop::lut::LutResolver;
 use mirume_develop::masks::encode_display_scalar;
 use mirume_develop::portrait::PortraitSliders;
@@ -20,11 +22,15 @@ use crate::layer::{ActiveMode, LayerFrameCommit, ModeTransition, PaneLayerViewpo
 #[cfg(target_os = "macos")]
 use crate::mac;
 use crate::workers::{LiveThumbJob, SelectionProbeRequest};
-use super::{ChromeTarget, Win};
+use super::ChromeTarget;
+#[cfg(target_os = "macos")]
+use super::Win;
 use crate::workspace::{compute_multi_exif_summary, compute_multi_tag_counts};
+#[cfg(target_os = "macos")]
+use super::helpers::command_allowed_under_modal;
 use super::helpers::{
     MULTI_GAP_PTS, MULTI_MIN_CELL_PTS, MULTI_PAD_BOTTOM_PTS, MULTI_PAD_SIDE_PTS, MULTI_PAD_TOP_PTS,
-    collect_grid_ui_snapshot, command_allowed_under_modal, grid_tile_image_rect_px, magnifier_ui_to_request, rect_to_px,
+    collect_grid_ui_snapshot, grid_tile_image_rect_px, magnifier_ui_to_request, rect_to_px,
     resolve_gpu_mask_overlay, union_px, viewport_px_rect,
 };
 

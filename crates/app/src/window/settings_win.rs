@@ -63,7 +63,7 @@ impl App {
             .with_visible(false);
         #[cfg(not(target_os = "macos"))]
         {
-            if let Some((rgba, w, h)) = decoded_app_icon()
+            if let Some((rgba, w, h)) = crate::decoded_app_icon()
                 && let Ok(icon) = winit::window::Icon::from_rgba(rgba.clone(), w, h)
             {
                 attrs = attrs.with_window_icon(Some(icon));

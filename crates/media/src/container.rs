@@ -149,11 +149,12 @@ pub(crate) fn iter_boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
         } else if size == 0 {
             size = data.len() - at;
         }
-        if size < header || at + size > data.len() {
+        if size < header {
             return None;
         }
-        let body = &data[at + header..at + size];
-        at += size;
+        let end = at.checked_add(size).filter(|&e| e <= data.len())?;
+        let body = &data[at + header..end];
+        at = end;
         Some((kind, body))
     })
 }
@@ -390,6 +391,21 @@ mod tests {
         assert_eq!(parsed[0], (&b"ftyp"[..], &b"isom"[..]));
         assert_eq!(parsed[1], (&b"free"[..], &[1u8, 2][..]));
         assert_eq!(parsed[2], (&b"mdat"[..], &[9u8, 8, 7][..]));
+    }
+
+    #[test]
+    fn iter_boxes_does_not_overflow_on_huge_64bit_size() {
+        let mut buf = Vec::new();
+        // Valid 8-byte box so `at` is non-zero before the overflowing box.
+        buf.extend_from_slice(&8u32.to_be_bytes());
+        buf.extend_from_slice(b"free");
+        // Malformed 64-bit box with size = u64::MAX - 3 (would overflow `at + size`).
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(b"mdat");
+        buf.extend_from_slice(&(u64::MAX - 3).to_be_bytes());
+
+        let parsed: Vec<(&[u8], &[u8])> = iter_boxes(&buf).collect();
+        assert_eq!(parsed, vec![(&b"free"[..], &[][..])]);
     }
 
     #[test]
