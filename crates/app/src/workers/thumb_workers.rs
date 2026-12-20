@@ -393,29 +393,43 @@ pub(crate) fn render_and_send_edited_thumb(
     let uses_ai_masks = recipe_uses_external_masks(&job.recipe);
     let maskless_ai_fallback = uses_ai_masks && job.external_masks.is_none();
     let neutral = job.recipe.is_visually_neutral();
-    if neutral && !job.compute_histogram {
+    if neutral {
         let _ = thumbs.delete_edited_thumbs_for_file(&file_key_str);
-        let _ = proxy.send_event(UserEvent::EditedThumbReady {
-            file_key: job.item_key,
-            recipe_hash,
-            jpeg: None,
-            rgba: None,
-            histogram: None,
-            from_gpu_viewer: false,
-        });
-        return;
+        if !job.compute_histogram {
+            let _ = proxy.send_event(UserEvent::EditedThumbReady {
+                file_key: job.item_key,
+                recipe_hash,
+                jpeg: None,
+                rgba: None,
+                histogram: None,
+                from_gpu_viewer: false,
+            });
+            return;
+        }
     }
 
     // Fast path: reuse persisted edited thumbnail from `thumbs.sqlite` (including exact
-    // GPU-captured RAW/AI-mask renders persisted under `recipe_hash`) when no live
-    // scene-linear histogram is required.
+    // GPU-captured RAW/AI-mask renders persisted under `recipe_hash`). Even when Grid mode
+    // also requests a histogram (`compute_histogram == true`), compute it directly from the
+    // persisted developed image instead of falling back to the camera's embedded JPEG preview.
     let mut scratch = DecoderScratch::new();
     if !neutral
-        && !job.compute_histogram
         && let Ok(Some((_w, _h, cached_jpeg))) =
             thumbs.get_edited_thumb(&file_key_str, &recipe_hash, engine_version)
         && let Ok(decoded_cached) = scratch.decode_jpeg_bytes(&cached_jpeg, EDITED_THUMB_MAX_EDGE)
     {
+        let histogram = job.compute_histogram.then(|| {
+            let mut linear = Vec::with_capacity((decoded_cached.width as usize) * (decoded_cached.height as usize));
+            for px in decoded_cached.rgba.as_chunks::<4>().0 {
+                linear.push([
+                    srgb_to_linear(f32::from(px[0]) / 255.0),
+                    srgb_to_linear(f32::from(px[1]) / 255.0),
+                    srgb_to_linear(f32::from(px[2]) / 255.0),
+                    1.0,
+                ]);
+            }
+            Arc::new(compute_histogram_cpu(&linear))
+        });
         let rgba = Some((
             decoded_cached.width,
             decoded_cached.height,
@@ -426,7 +440,7 @@ pub(crate) fn render_and_send_edited_thumb(
             recipe_hash,
             jpeg: Some(cached_jpeg),
             rgba,
-            histogram: None,
+            histogram,
             from_gpu_viewer: false,
         });
         return;
