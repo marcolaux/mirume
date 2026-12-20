@@ -38,7 +38,7 @@ pub use edited_thumb::{
 pub use item::{Item, MediaKind, Run, SortOrder, day_number, day_runs, find, locate};
 pub use layout::{CAPTION_STRIP, Hit, Layout, LayoutOptions, Mode, Params, Placed, Rect, Section, caption_fade, caption_height};
 pub use loader::{Decoder, LoaderStats};
-pub use model::{Anchor, CopyGroupRole, GridModel, PlaceAnchor, View, ViewSlot};
+pub use model::{Anchor, CopyGroupRole, GridModel, PlaceAnchor, SCROLL_ANIM_SECS, View, ViewSlot};
 pub use nav::Nav;
 pub use render::{Colors, FrameStats, GridLayer, GridRenderer, GridViewportId, RenderOptions};
 pub use selection::{Modifiers, Selection};

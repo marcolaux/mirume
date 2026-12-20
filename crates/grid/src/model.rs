@@ -116,6 +116,14 @@ impl ViewSlot {
 /// Distance kept between a revealed item and the viewport edge, in points.
 const REVEAL_PAD: f64 = 8.0;
 
+/// Duration of an eased grid scroll jump (e.g. Page Up/Down, Home/End, reveal,
+/// date scrubber jump), in seconds (~140 ms).
+pub const SCROLL_ANIM_SECS: f64 = 0.14;
+
+/// Minimum scroll delta (points) that triggers an eased scroll animation;
+/// smaller sub-pixel deltas snap immediately to avoid spinning frames.
+const SCROLL_ANIM_MIN_DELTA: f64 = 0.5;
+
 pub struct GridModel {
     items: Arc<Vec<Item>>,
     /// Exact `item.id -> index` lookup so anchoring never depends on `(key, id)`
@@ -135,6 +143,8 @@ pub struct GridModel {
     sticky: Option<PlaceAnchor>,
     /// A running tile-size zoom (see [`GridModel::zoom_to`]).
     tile_anim: Option<Tween>,
+    /// A running ~140 ms eased scroll jump (see [`GridModel::scroll_to_eased`]).
+    scroll_anim: Option<Tween>,
     selection: Arc<Selection>,
     copy_rails: Arc<HashMap<i64, CopyGroupRole>>,
     paired_items: Arc<HashSet<i64>>,
@@ -166,6 +176,7 @@ impl GridModel {
             group_by_day: true,
             sticky: None,
             tile_anim: None,
+            scroll_anim: None,
             selection,
             copy_rails: Arc::new(HashMap::new()),
             paired_items: Arc::new(HashSet::new()),
@@ -291,6 +302,7 @@ impl GridModel {
     /// it immediately if items are loaded.
     pub fn set_place_anchor(&mut self, anchor: Option<PlaceAnchor>) {
         self.sticky = anchor;
+        self.scroll_anim = None;
         if self.items.is_empty() {
             return;
         }
@@ -487,13 +499,79 @@ impl GridModel {
 
     // ---- scrolling (by the user: drops the sticky anchor) ---------------------
 
+    /// Immediate scroll to `scroll` (clamped to `0.0..=max_scroll`).
+    /// Cancels any running eased scroll jump and drops the sticky anchor.
     pub fn set_scroll(&mut self, scroll: f64) {
-        let s = scroll.clamp(0.0, self.layout.max_scroll());
+        self.scroll_anim = None;
+        let s = if scroll.is_finite() { scroll.clamp(0.0, self.layout.max_scroll()) } else { self.scroll };
         if s != self.scroll {
             self.scroll = s;
             self.dirty = true;
         }
         self.sticky = None;
+    }
+
+    /// Where the scroll position is heading: the destination of a running eased
+    /// scroll jump, else the current scroll offset.
+    pub fn scroll_target(&self) -> f64 {
+        self.scroll_anim.map_or(self.scroll, |a| a.to).clamp(0.0, self.layout.max_scroll())
+    }
+
+    /// Whether a ~140 ms eased scroll jump is currently running.
+    pub fn is_scroll_animating(&self) -> bool {
+        self.scroll_anim.is_some()
+    }
+
+    /// Immediately cancels any running eased scroll jump at the current scroll position.
+    pub fn stop_scroll_anim(&mut self) {
+        self.scroll_anim = None;
+    }
+
+    /// Smoothly eases the scroll offset to `target` over [`SCROLL_ANIM_SECS`]
+    /// (~140 ms) using cubic ease-out, or snaps immediately when `reduce_motion`
+    /// is `true`. Drops the sticky anchor and settles cleanly to exact `target`.
+    pub fn scroll_to_eased(&mut self, target: f64, reduce_motion: bool, now: Instant) {
+        let max_scroll = self.layout.max_scroll();
+        let clamped = if target.is_finite() {
+            target.clamp(0.0, max_scroll)
+        } else {
+            self.scroll.clamp(0.0, max_scroll)
+        };
+        if reduce_motion {
+            self.set_scroll(clamped);
+            return;
+        }
+        self.sticky = None;
+        if let Some(tw) = self.scroll_anim {
+            if (tw.to - clamped).abs() < 1e-6 {
+                return;
+            }
+            // Sample the in-flight position at `now` so retargeting has zero jump.
+            let mid = tw.at(now).0.clamp(0.0, max_scroll);
+            if mid != self.scroll {
+                self.scroll = mid;
+                self.dirty = true;
+            }
+        }
+        if (clamped - self.scroll).abs() < SCROLL_ANIM_MIN_DELTA {
+            self.scroll_anim = None;
+            if clamped != self.scroll {
+                self.scroll = clamped;
+                self.dirty = true;
+            }
+            return;
+        }
+        self.scroll_anim = Some(Tween::new(self.scroll, clamped, now, SCROLL_ANIM_SECS));
+    }
+
+    /// Smoothly eases scroll by `delta` accumulated from [`Self::scroll_target`],
+    /// or snaps immediately when `reduce_motion` is `true`.
+    pub fn scroll_by_eased(&mut self, delta: f64, reduce_motion: bool, now: Instant) {
+        if !delta.is_finite() {
+            return;
+        }
+        let target = self.scroll_target() + delta;
+        self.scroll_to_eased(target, reduce_motion, now);
     }
 
     pub fn scroll_fraction(&self) -> f64 {
@@ -506,6 +584,15 @@ impl GridModel {
         self.set_scroll(f * self.layout.max_scroll());
     }
 
+    /// Smoothly eases scroll to document fraction `frac` (`0.0..=1.0`), or
+    /// snaps immediately when `reduce_motion` is `true`.
+    pub fn set_scroll_fraction_eased(&mut self, frac: f64, reduce_motion: bool, now: Instant) {
+        let f = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
+        self.scroll_to_eased(f * self.layout.max_scroll(), reduce_motion, now);
+    }
+
+    /// Immediate manual scroll (wheel / trackpad). Cancels any running eased
+    /// scroll jump so direct scrolling stays 1:1 instant with zero lag.
     pub fn scroll_by(&mut self, delta: f64) {
         self.set_scroll(self.scroll + delta);
     }
@@ -516,10 +603,33 @@ impl GridModel {
         self.set_scroll(s);
     }
 
+    /// Smoothly eases scroll so `index` sits in the middle of the viewport, or
+    /// snaps immediately when `reduce_motion` is `true`.
+    pub fn center_on_eased(&mut self, index: u32, reduce_motion: bool, now: Instant) {
+        let s = self.layout.scroll_to_place(index, 0.5);
+        self.scroll_to_eased(s, reduce_motion, now);
+    }
+
     /// Scrolls the least so `index` is fully visible.
     pub fn reveal(&mut self, index: u32) {
         let s = self.layout.reveal(index, self.scroll, REVEAL_PAD);
         self.set_scroll(s);
+    }
+
+    /// Smoothly eases the minimum scroll so `index` is fully visible, or snaps
+    /// immediately when `reduce_motion` is `true`.
+    pub fn reveal_eased(&mut self, index: u32, reduce_motion: bool, now: Instant) {
+        if reduce_motion {
+            self.reveal(index);
+            return;
+        }
+        let base = self.scroll_target();
+        let s = self.layout.reveal(index, base, REVEAL_PAD);
+        if (s - base).abs() > 1e-6 {
+            self.scroll_to_eased(s, false, now);
+        } else {
+            self.sticky = None;
+        }
     }
 
     // ---- relayouts (keep the place) ------------------------------------------
@@ -558,6 +668,7 @@ impl GridModel {
     }
 
     fn relayout(&mut self, params: Params, items: Option<(Vec<Item>, SortOrder)>) {
+        self.scroll_anim = None;
         let anchor = self.sticky.or_else(|| self.capture_anchor());
         self.sticky = anchor;
         let mut removed_fallback: Option<u32> = None;
@@ -614,6 +725,7 @@ impl GridModel {
         let at_top = self.scroll <= 1.0 && matches!(self.sticky, None | Some(PlaceAnchor::Top));
         self.top_inset = next;
         if at_top {
+            self.scroll_anim = None;
             self.layout = Arc::new(Layout::new_with_options(
                 &self.runs,
                 self.items.len() as u32,
@@ -655,7 +767,15 @@ impl GridModel {
                 p,
                 self.layout_options(),
             ));
-            self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll());
+            let max_scroll = self.layout.max_scroll();
+            self.scroll = self.scroll.clamp(0.0, max_scroll);
+            if let Some(tw) = self.scroll_anim.as_mut() {
+                tw.to = tw.to.clamp(0.0, max_scroll);
+                if (tw.to - self.scroll).abs() < SCROLL_ANIM_MIN_DELTA {
+                    self.scroll = tw.to;
+                    self.scroll_anim = None;
+                }
+            }
             if self.sticky.is_some() && !self.items.is_empty() {
                 self.sticky = self.capture_anchor();
             }
@@ -687,9 +807,10 @@ impl GridModel {
         self.tile_anim.map_or(self.layout.params.tile, |a| a.to)
     }
 
-    /// Whether a zoom is still running (the caller keeps repainting).
+    /// Whether a tile-size zoom or eased scroll jump is still running
+    /// (the caller keeps repainting until `false`).
     pub fn is_animating(&self) -> bool {
-        self.tile_anim.is_some()
+        self.tile_anim.is_some() || self.scroll_anim.is_some()
     }
 
     /// Eases the tile size to `target` over ~180 ms, keeping the place: the
@@ -716,6 +837,7 @@ impl GridModel {
         if (target - current).abs() < 1e-6 {
             self.tile_anim = None;
         } else {
+            self.scroll_anim = None;
             self.tile_anim = Some(Tween::new(current, target, now, ZOOM_SECS));
         }
     }
@@ -734,16 +856,31 @@ impl GridModel {
         Some(PlaceAnchor::Item { id: self.items.get(index as usize)?.id, fraction })
     }
 
-    /// Advances a running zoom to `now`. Returns `true` while it needs more
-    /// frames.
+    /// Advances any running tile-size zoom and/or eased scroll jump to `now`.
+    /// Returns `true` while any animation needs more frames.
     pub fn tick(&mut self, now: Instant) -> bool {
-        let Some(tw) = self.tile_anim else { return false };
-        let (v, done) = tw.at(now);
-        if done {
-            self.tile_anim = None;
+        let mut moving = false;
+        if let Some(tw) = self.tile_anim {
+            let (v, done) = tw.at(now);
+            if done {
+                self.tile_anim = None;
+            }
+            self.apply_tile(v);
+            moving |= !done;
         }
-        self.apply_tile(v);
-        !done
+        if let Some(tw) = self.scroll_anim {
+            let (v, done) = tw.at(now);
+            let clamped = v.clamp(0.0, self.layout.max_scroll());
+            if done {
+                self.scroll_anim = None;
+            }
+            if clamped != self.scroll {
+                self.scroll = clamped;
+                self.dirty = true;
+            }
+            moving |= !done;
+        }
+        moving
     }
 
     /// Switches between grid and filmstrip. The focused item, if any, is
@@ -823,6 +960,49 @@ impl GridModel {
             sel.apply(target, Modifiers { toggle: false, ..mods });
         }
         self.reveal(target);
+        self.dirty = true;
+        Some(target)
+    }
+
+    /// Like [`Self::navigate`], but eases scroll jumps (Page Up/Down, Home/End,
+    /// off-screen reveals) over [`SCROLL_ANIM_SECS`] (~140 ms) when
+    /// `!reduce_motion`, or snaps immediately when `reduce_motion` is `true`.
+    pub fn navigate_eased(
+        &mut self,
+        key: Nav,
+        mods: Modifiers,
+        reduce_motion: bool,
+        now: Instant,
+    ) -> Option<u32> {
+        if reduce_motion {
+            return self.navigate(key, mods);
+        }
+        if self.items.is_empty() {
+            return None;
+        }
+        let base_scroll = self.scroll_target();
+        let (target, from) = match self.selection.focus() {
+            Some(from) => (nav::target(&self.layout, from, key), Some(from)),
+            None => match key {
+                Nav::Home | Nav::End => (nav::target(&self.layout, 0, key), None),
+                _ => (self.layout.middle(base_scroll).map(|(i, _)| i).unwrap_or(0), None),
+            },
+        };
+        let sel = Arc::make_mut(&mut self.selection);
+        if mods.toggle && !mods.extend {
+            sel.set_focus(Some(target));
+        } else {
+            sel.apply(target, Modifiers { toggle: false, ..mods });
+        }
+        if let (Some(from), Nav::PageUp | Nav::PageDown) = (from, key) {
+            let (a, _) = self.layout.main_axis(&self.layout.item_rect(from));
+            let (b, _) = self.layout.main_axis(&self.layout.item_rect(target));
+            let desired = (base_scroll + (b - a)).clamp(0.0, self.layout.max_scroll());
+            let final_scroll = self.layout.reveal(target, desired, REVEAL_PAD);
+            self.scroll_to_eased(final_scroll, false, now);
+        } else {
+            self.reveal_eased(target, false, now);
+        }
         self.dirty = true;
         Some(target)
     }
@@ -1516,6 +1696,159 @@ mod tests {
         empty.set_items(saved_items, SortOrder::NewestFirst);
         let r_seeded = empty.layout().item_rect(120);
         assert!(((r_seeded.y - empty.scroll()) - 72.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn eased_scroll_reaches_target_in_140ms_and_settles_to_idle() {
+        use std::time::Duration;
+        let mut m = model(&[400]);
+        assert!(m.publish());
+        assert!(!m.publish());
+
+        let t0 = Instant::now();
+        let target = 2400.0;
+        m.scroll_to_eased(target, false, t0);
+        assert!(m.is_scroll_animating());
+        assert!(m.is_animating());
+        assert_eq!(m.scroll_target(), target);
+        assert_eq!(m.scroll(), 0.0, "nothing moves until the first tick");
+
+        // Step at 120 Hz (~8 ms) through the 140 ms ease-out curve.
+        let mut prev = 0.0;
+        let mut prev_step = f64::INFINITY;
+        for ms in (8u64..140).step_by(8) {
+            assert!(m.tick(t0 + Duration::from_millis(ms)), "should still animate at {ms} ms");
+            let cur = m.scroll();
+            assert!(cur > prev && cur < target, "monotonic ease at {ms} ms: {cur}");
+            let step = cur - prev;
+            assert!(step <= prev_step + 1e-6, "cubic ease-out decelerates at {ms} ms: {step} > {prev_step}");
+            prev_step = step;
+            prev = cur;
+        }
+        // At half duration (70 ms), cubic ease-out is well past halfway (87.5%).
+        let mut m_mid = model(&[400]);
+        m_mid.scroll_to_eased(target, false, t0);
+        assert!(m_mid.tick(t0 + Duration::from_millis(70)));
+        assert!((m_mid.scroll() - target * 0.875).abs() < 1e-3);
+
+        // At 140 ms, lands on exact target and settles to idle.
+        assert!(!m.tick(t0 + Duration::from_millis(140)));
+        assert!(!m.is_scroll_animating());
+        assert!(!m.is_animating());
+        assert_eq!(m.scroll(), target);
+        assert_eq!(m.scroll_target(), target);
+
+        // Zero-idle GPU rendering: final landing frame publishes once, then clean.
+        assert!(m.publish());
+        assert!(!m.tick(t0 + Duration::from_millis(200)));
+        assert!(!m.publish());
+    }
+
+    #[test]
+    fn eased_scroll_snaps_immediately_when_reduce_motion_is_true() {
+        let mut m = model(&[400]);
+        let t0 = Instant::now();
+
+        m.scroll_to_eased(1800.0, true, t0);
+        assert_eq!(m.scroll(), 1800.0);
+        assert!(!m.is_scroll_animating());
+        assert!(!m.is_animating());
+
+        m.scroll_by_eased(400.0, true, t0);
+        assert_eq!(m.scroll(), 2200.0);
+        assert!(!m.is_animating());
+
+        m.set_scroll_fraction_eased(0.5, true, t0);
+        assert!((m.scroll() - m.max_scroll() * 0.5).abs() < 1e-9);
+        assert!(!m.is_animating());
+
+        m.center_on_eased(10, true, t0);
+        assert!(!m.is_animating());
+        let expected_center = m.layout().scroll_to_place(10, 0.5);
+        assert!((m.scroll() - expected_center).abs() < 1e-9);
+
+        m.reveal_eased(390, true, t0);
+        assert!(!m.is_animating());
+        let r = m.layout().item_rect(390);
+        assert!(r.y + r.h <= m.scroll() + m.params().viewport_h + 1e-6);
+
+        m.navigate_eased(Nav::Home, Modifiers::NONE, true, t0);
+        assert_eq!(m.scroll(), 0.0);
+        assert!(!m.is_animating());
+    }
+
+    #[test]
+    fn manual_scroll_by_cancels_eased_scroll_immediately() {
+        use std::time::Duration;
+        let mut m = model(&[400]);
+        let t0 = Instant::now();
+
+        m.scroll_to_eased(3000.0, false, t0);
+        assert!(m.tick(t0 + Duration::from_millis(40)));
+        assert!(m.is_scroll_animating());
+        let mid = m.scroll();
+        assert!(mid > 100.0 && mid < 3000.0);
+
+        // Manual wheel/trackpad scroll cancels the eased jump immediately with 1:1 delta.
+        m.scroll_by(-24.0);
+        assert!(!m.is_scroll_animating());
+        assert!(!m.is_animating());
+        assert!((m.scroll() - (mid - 24.0)).abs() < 1e-9);
+        assert_eq!(m.scroll_target(), m.scroll());
+
+        // Subsequent ticks do not resume the cancelled jump.
+        assert!(!m.tick(t0 + Duration::from_millis(140)));
+        assert!((m.scroll() - (mid - 24.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn eased_scroll_accumulates_and_navigate_eased_smoothly_reaches_target() {
+        use std::time::Duration;
+        let mut m = model(&[400]);
+        let t0 = Instant::now();
+
+        // Repeated scroll_by_eased accumulates from scroll_target() with zero retarget jump.
+        m.scroll_by_eased(500.0, false, t0);
+        assert!(m.tick(t0 + Duration::from_millis(40)));
+        let mid = m.scroll();
+        m.scroll_by_eased(500.0, false, t0 + Duration::from_millis(40));
+        assert_eq!(m.scroll(), mid, "retargeting preserves current on-screen position");
+        assert_eq!(m.scroll_target(), 1000.0);
+        assert!(!m.tick(t0 + Duration::from_millis(40 + 140)));
+        assert_eq!(m.scroll(), 1000.0);
+        assert!(!m.is_animating());
+
+        // navigate_eased(Nav::End) eases smoothly to max_scroll.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(m.navigate_eased(Nav::End, Modifiers::NONE, false, t1), Some(399));
+        assert!(m.is_scroll_animating());
+        assert_eq!(m.scroll_target(), m.max_scroll());
+        assert!(m.tick(t1 + Duration::from_millis(50)));
+        assert!(m.scroll() > 1000.0 && m.scroll() < m.max_scroll());
+        assert!(!m.tick(t1 + Duration::from_millis(150)));
+        assert_eq!(m.scroll(), m.max_scroll());
+        assert!(!m.is_animating());
+
+        // navigate_eased(Nav::PageUp) keeps focus on screen at the settled scroll position.
+        let r_before = m.layout().item_rect(399);
+        let on_screen = r_before.y - m.scroll();
+        let t2 = t1 + Duration::from_secs(1);
+        let to = m.navigate_eased(Nav::PageUp, Modifiers::NONE, false, t2).unwrap();
+        assert!(m.is_scroll_animating());
+        assert!(!m.tick(t2 + Duration::from_millis(150)));
+        let r_after = m.layout().item_rect(to);
+        assert!((r_after.y - m.scroll() - on_screen).abs() < 1e-6);
+
+        // Starting a tile zoom cancels any in-flight eased scroll cleanly.
+        let t3 = t2 + Duration::from_secs(1);
+        m.scroll_to_eased(0.0, false, t3);
+        assert!(m.is_scroll_animating());
+        m.zoom_to(220.0, None, true, t3 + Duration::from_millis(16));
+        assert!(!m.is_scroll_animating());
+        assert!(m.is_animating());
+        assert!(!m.tick(t3 + Duration::from_millis(300)));
+        assert!(!m.is_animating());
+        assert_eq!(m.params().tile, 220.0);
     }
 
     impl GridModel {

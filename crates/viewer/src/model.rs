@@ -384,6 +384,106 @@ pub fn image_rect(img_w: f32, img_h: f32, vp_w: f32, vp_h: f32, zoom: ZoomMode) 
 /// Duration of an animated zoom (fit ↔ 100 %, zoom steps), seconds.
 pub const ZOOM_ANIM_SECS: f32 = 0.2;
 
+/// Exponential decay rate (1/s) for 120 Hz viewer drag-pan inertial coasting
+/// (`tau = 1 / 8.0 = 125 ms`, frame-rate-independent analytical integration).
+pub const PAN_INERTIA_DECAY_RATE: f32 = 8.0;
+/// Minimum release velocity (physical px/s) required to launch inertial pan coasting.
+pub const PAN_INERTIA_MIN_LAUNCH_SPEED: f32 = 80.0;
+/// Maximum tracked/launched pan velocity magnitude (physical px/s).
+pub const PAN_INERTIA_MAX_SPEED: f32 = 12_000.0;
+/// Velocity magnitude (physical px/s) below which inertial coasting settles to idle.
+pub const PAN_INERTIA_STOP_SPEED: f32 = 12.0;
+/// EWMA smoothing time constant (seconds) for drag-pan pointer velocity tracking.
+pub const PAN_VELOCITY_EWMA_TAU: f32 = 0.032;
+/// Maximum idle dwell (seconds) between last drag movement and release before
+/// velocity is considered stopped.
+pub const PAN_DRAG_STALE_SECS: f32 = 0.08;
+/// Grace window (seconds, ~1 frame at 60 Hz) between the last pointer move and
+/// release during which no idle velocity penalty is applied.
+const PAN_DRAG_IDLE_GRACE_SECS: f32 = 0.020;
+
+/// Active pointer drag EWMA velocity tracker for inertial pan coasting.
+#[derive(Clone, Copy, Debug)]
+struct PanDragTracker {
+    velocity: [f32; 2],
+    pending_delta: [f32; 2],
+    last_time: Instant,
+    has_sample: bool,
+}
+
+impl PanDragTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            velocity: [0.0, 0.0],
+            pending_delta: [0.0, 0.0],
+            last_time: now,
+            has_sample: false,
+        }
+    }
+
+    fn record_delta(&mut self, applied_px: [f32; 2], raw_px: [f32; 2], now: Instant) {
+        let clamped_x = raw_px[0].abs() > 1e-4 && applied_px[0].abs() < 1e-4;
+        let clamped_y = raw_px[1].abs() > 1e-4 && applied_px[1].abs() < 1e-4;
+        if clamped_x {
+            self.velocity[0] = 0.0;
+            self.pending_delta[0] = 0.0;
+        }
+        if clamped_y {
+            self.velocity[1] = 0.0;
+            self.pending_delta[1] = 0.0;
+        }
+
+        let dt = now.saturating_duration_since(self.last_time).as_secs_f32();
+        if dt < 1e-4 {
+            self.pending_delta[0] += applied_px[0];
+            self.pending_delta[1] += applied_px[1];
+            return;
+        }
+
+        let dx = self.pending_delta[0] + applied_px[0];
+        let dy = self.pending_delta[1] + applied_px[1];
+        self.pending_delta = [0.0, 0.0];
+        self.last_time = now;
+
+        let mut inst_vx = dx / dt;
+        let mut inst_vy = dy / dt;
+        let speed = inst_vx.hypot(inst_vy);
+        if !speed.is_finite() {
+            inst_vx = 0.0;
+            inst_vy = 0.0;
+        } else if speed > PAN_INERTIA_MAX_SPEED {
+            let s = PAN_INERTIA_MAX_SPEED / speed;
+            inst_vx *= s;
+            inst_vy *= s;
+        }
+
+        if !self.has_sample {
+            self.velocity = [inst_vx, inst_vy];
+            self.has_sample = true;
+        } else {
+            let alpha = 1.0 - (-dt / PAN_VELOCITY_EWMA_TAU).exp();
+            self.velocity[0] += (inst_vx - self.velocity[0]) * alpha;
+            self.velocity[1] += (inst_vy - self.velocity[1]) * alpha;
+        }
+
+        if clamped_x {
+            self.velocity[0] = 0.0;
+        }
+        if clamped_y {
+            self.velocity[1] = 0.0;
+        }
+    }
+}
+
+/// Active exponential-decay inertial pan coast after pointer drag release.
+#[derive(Clone, Copy, Debug)]
+struct PanInertia {
+    velocity: [f32; 2],
+    last_tick: Instant,
+    viewport_px: [f32; 2],
+    img_px: [f32; 2],
+}
+
 /// A running eased zoom between two concrete (scale, pan) states.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ZoomAnim {
@@ -464,11 +564,20 @@ pub fn interpolate_hero_transition(
     }
 }
 
+/// Canonical multi-image full-view layout padding and minimum cell size in
+/// logical points (multiply by `pixels_per_point` for GPU physical pixels so
+/// GPU tiles and UI overlays match 1:1).
+pub const MULTI_PAD_TOP_PTS: f32 = 44.0;
+pub const MULTI_PAD_BOTTOM_PTS: f32 = 56.0;
+pub const MULTI_PAD_SIDE_PTS: f32 = 16.0;
+pub const MULTI_GAP_PTS: f32 = 12.0;
+pub const MULTI_MIN_CELL_PTS: f32 = 136.0;
+
 /// Pure deterministic grid layout for multi-image comparison mode.
 ///
 /// Cell rectangles are `[x, y, w, h]` in the same coordinate space as the
-/// caller's `viewport` (logical points on the UI thread, physical pixels on
-/// the GPU render thread).
+/// caller's `viewport` (logical points on the UI thread for hit-testing and
+/// overlay chrome, physical pixels on the GPU render thread).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MultiGridLayout {
     pub cells: Vec<[f32; 4]>,
@@ -478,9 +587,11 @@ pub struct MultiGridLayout {
     pub max_scroll: f32,
 }
 
-/// Computes deterministic multi-image comparison tile cells inside `viewport`
-/// (`[x, y, w, h]`), centering any partial last row horizontally and clamping
-/// `scroll` into `0.0..=max_scroll`.
+/// Canonical deterministic multi-image comparison tile layout inside `viewport`
+/// (`[x, y, w, h]`), serving both GPU rendering and UI hit-testing/overlay rects.
+///
+/// Centers any partial last row horizontally and clamps `scroll` into
+/// `0.0..=max_scroll`.
 #[allow(clippy::too_many_arguments)]
 pub fn multi_grid_rects(
     count: usize,
@@ -502,16 +613,20 @@ pub fn multi_grid_rects(
         };
     }
 
+    let vx = if viewport[0].is_finite() { viewport[0] } else { 0.0 };
+    let vy = if viewport[1].is_finite() { viewport[1] } else { 0.0 };
+    let vw = if viewport[2].is_finite() { viewport[2].max(0.0) } else { 0.0 };
+    let vh = if viewport[3].is_finite() { viewport[3].max(0.0) } else { 0.0 };
     let pad_top = if pad_top.is_finite() { pad_top.max(0.0) } else { 0.0 };
     let pad_bottom = if pad_bottom.is_finite() { pad_bottom.max(0.0) } else { 0.0 };
     let pad_side = if pad_side.is_finite() { pad_side.max(0.0) } else { 0.0 };
     let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
     let min_cell = if min_cell.is_finite() { min_cell.max(1.0) } else { 1.0 };
 
-    let ix = viewport[0] + pad_side;
-    let iy = viewport[1] + pad_top;
-    let iw = (viewport[2] - 2.0 * pad_side).max(1.0);
-    let ih = (viewport[3] - pad_top - pad_bottom).max(1.0);
+    let ix = vx + pad_side;
+    let iy = vy + pad_top;
+    let iw = (vw - 2.0 * pad_side).max(1.0);
+    let ih = (vh - pad_top - pad_bottom).max(1.0);
 
     let (cols, rows, cell_w, cell_h, content_height, max_scroll) = match count {
         1 => (1, 1, iw, ih, ih, 0.0),
@@ -840,6 +955,8 @@ pub struct ViewerModel {
     multi_min_cell_px: f32,
     zoom: ZoomMode,
     zoom_anim: Option<ZoomAnim>,
+    pan_drag: Option<PanDragTracker>,
+    pan_inertia: Option<PanInertia>,
     direction: i8,
     video_source: Option<VideoFrameSource>,
     log_profile: Option<LogProfile>,
@@ -886,6 +1003,8 @@ impl ViewerModel {
             multi_min_cell_px: 200.0,
             zoom: ZoomMode::Fit,
             zoom_anim: None,
+            pan_drag: None,
+            pan_inertia: None,
             direction: 1,
             video_source: None,
             log_profile: None,
@@ -921,6 +1040,10 @@ impl ViewerModel {
         let prev_id = self.current_item().map(|i| i.id);
         self.items = items;
         self.current = prev_id.and_then(|id| self.items.iter().position(|i| i.id == id));
+        if self.current.is_none() {
+            self.pan_drag = None;
+            self.pan_inertia = None;
+        }
         self.dirty = true;
     }
 
@@ -937,6 +1060,10 @@ impl ViewerModel {
     /// single-image mode).
     pub fn set_multi_items(&mut self, items: Arc<Vec<ViewerItem>>) {
         if !Arc::ptr_eq(&self.multi_items, &items) && *self.multi_items != *items {
+            if items.len() >= 2 {
+                self.pan_drag = None;
+                self.pan_inertia = None;
+            }
             self.multi_items = items;
             self.dirty = true;
         }
@@ -1224,6 +1351,8 @@ impl ViewerModel {
         }
         self.current = next;
         self.zoom_anim = None;
+        self.pan_drag = None;
+        self.pan_inertia = None;
         self.zoom = ZoomMode::Fit;
         self.dirty = true;
         true
@@ -1248,6 +1377,8 @@ impl ViewerModel {
 
     pub fn set_fit(&mut self) {
         self.zoom_anim = None;
+        self.pan_drag = None;
+        self.pan_inertia = None;
         if self.zoom != ZoomMode::Fit {
             self.zoom = ZoomMode::Fit;
             self.dirty = true;
@@ -1256,6 +1387,8 @@ impl ViewerModel {
 
     pub fn set_actual(&mut self, scale: f32) {
         self.zoom_anim = None;
+        self.pan_drag = None;
+        self.pan_inertia = None;
         let scale = scale.clamp(MIN_ZOOM, MAX_ZOOM);
         let next = ZoomMode::Custom { scale, pan: [0.0, 0.0] };
         if self.zoom != next {
@@ -1269,8 +1402,10 @@ impl ViewerModel {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        // Pinch and wheel zoom track the fingers: they cancel any running ease.
+        // Pinch and wheel zoom track the fingers: they cancel any running ease or pan inertia.
         self.zoom_anim = None;
+        self.pan_drag = None;
+        self.pan_inertia = None;
         let (scale, pan) = self.zoom_by_target(factor, anchor_px, viewport_px, img_px);
         self.zoom = ZoomMode::Custom { scale, pan };
         self.dirty = true;
@@ -1325,6 +1460,8 @@ impl ViewerModel {
         img_px: [f32; 2],
         now: Instant,
     ) {
+        self.pan_drag = None;
+        self.pan_inertia = None;
         let fit = fit_scale(img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
         let (from_scale, from_pan) = match self.zoom {
             ZoomMode::Fit => (fit, [0.0, 0.0]),
@@ -1415,6 +1552,28 @@ impl ViewerModel {
         self.zoom_anim.is_some()
     }
 
+    /// Whether inertial drag-pan coasting is running.
+    pub fn is_pan_inertia_animating(&self) -> bool {
+        self.pan_inertia.is_some()
+    }
+
+    /// Whether any viewer animation (zoom ease or inertial pan coast) is active.
+    pub fn is_animating(&self) -> bool {
+        self.zoom_anim.is_some() || self.pan_inertia.is_some()
+    }
+
+    /// Current pan velocity (physical px/s): active coasting velocity if
+    /// coasting, tracked drag EWMA velocity if dragging, else `[0.0, 0.0]`.
+    pub fn pan_velocity(&self) -> [f32; 2] {
+        if let Some(inertia) = self.pan_inertia {
+            inertia.velocity
+        } else if let Some(drag) = self.pan_drag {
+            drag.velocity
+        } else {
+            [0.0, 0.0]
+        }
+    }
+
     /// Advances a running zoom ease to `now`; `true` while more frames are needed.
     pub fn tick_zoom(&mut self, now: Instant) -> bool {
         let Some(a) = self.zoom_anim else { return false };
@@ -1429,10 +1588,91 @@ impl ViewerModel {
         !done
     }
 
-    /// Pans the zoomed image by `delta_px` (in physical pixels).
-    pub fn pan_by(&mut self, delta_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
+    /// Advances active inertial drag-pan coasting to `now` using frame-rate-independent
+    /// analytical exponential decay; clamps cleanly to valid pan bounds (zeroing
+    /// velocity along any clamped edge without oscillation) and settles to idle.
+    pub fn tick_pan_inertia(&mut self, now: Instant) -> bool {
+        let Some(mut inertia) = self.pan_inertia else { return false };
+        let ZoomMode::Custom { scale, pan } = self.zoom else {
+            self.pan_inertia = None;
+            return false;
+        };
+
+        let dt = now.saturating_duration_since(inertia.last_tick).as_secs_f32();
+        if dt <= 0.0 {
+            return true;
+        }
+
+        let decay = (-PAN_INERTIA_DECAY_RATE * dt).exp();
+        let factor = (1.0 - decay) / PAN_INERTIA_DECAY_RATE;
+        let raw_pan = [
+            pan[0] + inertia.velocity[0] * factor,
+            pan[1] + inertia.velocity[1] * factor,
+        ];
+        let next_pan = clamp_pan(
+            raw_pan,
+            scale,
+            inertia.img_px[0],
+            inertia.img_px[1],
+            inertia.viewport_px[0],
+            inertia.viewport_px[1],
+        );
+
+        let mut next_vel = [inertia.velocity[0] * decay, inertia.velocity[1] * decay];
+        if (next_pan[0] - raw_pan[0]).abs() > 1e-4 {
+            next_vel[0] = 0.0;
+        }
+        if (next_pan[1] - raw_pan[1]).abs() > 1e-4 {
+            next_vel[1] = 0.0;
+        }
+
+        if next_pan != pan {
+            self.zoom = ZoomMode::Custom { scale, pan: next_pan };
+            self.dirty = true;
+        }
+
+        let speed = next_vel[0].hypot(next_vel[1]);
+        if !speed.is_finite() || speed < PAN_INERTIA_STOP_SPEED {
+            self.pan_inertia = None;
+            false
+        } else {
+            inertia.velocity = next_vel;
+            inertia.last_tick = now;
+            self.pan_inertia = Some(inertia);
+            true
+        }
+    }
+
+    /// Advances both zoom ease and inertial pan coasting to `now`; returns
+    /// `true` while any animation needs more frames.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let zoom_moving = self.tick_zoom(now);
+        let pan_moving = self.tick_pan_inertia(now);
+        zoom_moving || pan_moving
+    }
+
+    /// Starts a pointer drag-pan gesture at `now`, cancelling any running zoom
+    /// ease or inertial coast and resetting the EWMA velocity tracker.
+    pub fn begin_pan_drag(&mut self, now: Instant) {
         self.zoom_anim = None;
-        let ZoomMode::Custom { scale, pan } = self.zoom else { return };
+        self.pan_inertia = None;
+        self.pan_drag = Some(PanDragTracker::new(now));
+    }
+
+    /// Immediately cancels any active inertial pan coasting and drag tracking
+    /// (e.g. on pointer press, scroll wheel, or tool switch).
+    pub fn stop_pan_inertia(&mut self) {
+        self.pan_inertia = None;
+        self.pan_drag = None;
+    }
+
+    /// Internal helper: applies `delta_px` clamped to valid pan bounds and
+    /// returns the actual applied pan displacement `[dx, dy]`.
+    fn apply_pan_delta(&mut self, delta_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) -> [f32; 2] {
+        if !delta_px[0].is_finite() || !delta_px[1].is_finite() {
+            return [0.0, 0.0];
+        }
+        let ZoomMode::Custom { scale, pan } = self.zoom else { return [0.0, 0.0] };
         let next_pan = clamp_pan(
             [pan[0] + delta_px[0], pan[1] + delta_px[1]],
             scale,
@@ -1441,10 +1681,106 @@ impl ViewerModel {
             viewport_px[0],
             viewport_px[1],
         );
+        let applied = [next_pan[0] - pan[0], next_pan[1] - pan[1]];
         if next_pan != pan {
             self.zoom = ZoomMode::Custom { scale, pan: next_pan };
             self.dirty = true;
         }
+        applied
+    }
+
+    /// Pans the zoomed image during an active pointer drag and updates the EWMA
+    /// velocity tracker for inertial coasting on release.
+    pub fn pan_drag_by(&mut self, delta_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2], now: Instant) {
+        self.zoom_anim = None;
+        self.pan_inertia = None;
+        let applied = self.apply_pan_delta(delta_px, viewport_px, img_px);
+        if !matches!(self.zoom, ZoomMode::Custom { .. }) {
+            self.pan_drag = None;
+            return;
+        }
+        if let Some(tracker) = self.pan_drag.as_mut() {
+            tracker.record_delta(applied, delta_px, now);
+        } else {
+            // Gracefully anchor velocity tracking if `begin_pan_drag` wasn't called first.
+            self.pan_drag = Some(PanDragTracker::new(now));
+        }
+    }
+
+    /// Finishes an active pointer drag-pan gesture at `now` and launches
+    /// exponential-decay inertial coasting when `!reduce_motion` and release
+    /// speed exceeds [`PAN_INERTIA_MIN_LAUNCH_SPEED`]. Returns `true` if
+    /// inertial coasting started.
+    pub fn end_pan_drag(
+        &mut self,
+        viewport_px: [f32; 2],
+        img_px: [f32; 2],
+        reduce_motion: bool,
+        now: Instant,
+    ) -> bool {
+        let drag = self.pan_drag.take();
+        self.pan_inertia = None;
+
+        if reduce_motion {
+            return false;
+        }
+        if !matches!(self.zoom, ZoomMode::Custom { .. }) {
+            return false;
+        }
+        if !viewport_px[0].is_finite()
+            || !viewport_px[1].is_finite()
+            || !img_px[0].is_finite()
+            || !img_px[1].is_finite()
+            || viewport_px[0] <= 0.0
+            || viewport_px[1] <= 0.0
+            || img_px[0] <= 0.0
+            || img_px[1] <= 0.0
+        {
+            return false;
+        }
+
+        let Some(drag) = drag else { return false };
+        if !drag.has_sample {
+            return false;
+        }
+
+        let idle_dt = now.saturating_duration_since(drag.last_time).as_secs_f32();
+        if idle_dt > PAN_DRAG_STALE_SECS {
+            return false;
+        }
+
+        let idle_decay = if idle_dt > PAN_DRAG_IDLE_GRACE_SECS {
+            (-(idle_dt - PAN_DRAG_IDLE_GRACE_SECS) / PAN_VELOCITY_EWMA_TAU).exp()
+        } else {
+            1.0
+        };
+        let mut velocity = [drag.velocity[0] * idle_decay, drag.velocity[1] * idle_decay];
+        let speed = velocity[0].hypot(velocity[1]);
+        if !speed.is_finite() || speed < PAN_INERTIA_MIN_LAUNCH_SPEED {
+            return false;
+        }
+        if speed > PAN_INERTIA_MAX_SPEED {
+            let s = PAN_INERTIA_MAX_SPEED / speed;
+            velocity[0] *= s;
+            velocity[1] *= s;
+        }
+
+        self.pan_inertia = Some(PanInertia {
+            velocity,
+            last_tick: now,
+            viewport_px,
+            img_px,
+        });
+        true
+    }
+
+    /// Pans the zoomed image by `delta_px` (in physical pixels).
+    /// Direct immediate pan; cancels any running zoom ease or pan inertia.
+    pub fn pan_by(&mut self, delta_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
+        self.zoom_anim = None;
+        self.pan_drag = None;
+        self.pan_inertia = None;
+        let _ = self.apply_pan_delta(delta_px, viewport_px, img_px);
     }
 
     /// Destination rectangle `[x, y, w, h]` in physical viewport pixels for an
@@ -1472,6 +1808,8 @@ impl ViewerModel {
     /// Centres the zoomed viewport on normalized image point `center` (`0..=1`).
     pub fn pan_to_normalized(&mut self, center: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
         self.zoom_anim = None;
+        self.pan_drag = None;
+        self.pan_inertia = None;
         let ZoomMode::Custom { scale, pan } = self.zoom else { return };
         let cx = center[0].clamp(0.0, 1.0);
         let cy = center[1].clamp(0.0, 1.0);
@@ -1486,6 +1824,9 @@ impl ViewerModel {
     /// Toggles between Fit and 100% (1:1) centred around `anchor_px`
     /// (or 200% when Fit scale is already within 1% of 1:1).
     pub fn toggle_fit_or_actual(&mut self, anchor_px: [f32; 2], viewport_px: [f32; 2], img_px: [f32; 2]) {
+        self.zoom_anim = None;
+        self.pan_drag = None;
+        self.pan_inertia = None;
         match self.zoom {
             ZoomMode::Fit => {
                 let fit = fit_scale(img_px[0], img_px[1], viewport_px[0], viewport_px[1]);
@@ -2078,5 +2419,276 @@ mod tests {
         m.set_multi_scroll_px(42.5);
         m.set_multi_layout_px(24.0, 20.0, 16.0, 14.0, 220.0);
         assert!(!m.publish());
+    }
+
+    #[test]
+    fn pan_inertia_coasts_decays_and_settles_to_idle() {
+        let mut m = ViewerModel::new();
+        m.set_actual(1.0);
+        let t0 = Instant::now();
+        m.begin_pan_drag(t0);
+        for i in 1..=6u64 {
+            m.pan_drag_by([14.0, -7.0], VP, IMG, t0 + Duration::from_millis(i * 8));
+        }
+        let release_t = t0 + Duration::from_millis(56);
+        let ZoomMode::Custom { pan: pan_at_release, .. } = m.zoom() else { panic!("expected Custom") };
+        assert!(m.end_pan_drag(VP, IMG, false, release_t));
+        assert!(m.is_pan_inertia_animating());
+        assert!(m.is_animating());
+
+        // Step at 120 Hz (8 ms per frame): monotonic coast with strictly shrinking steps.
+        let mut prev_pan = pan_at_release;
+        let mut prev_step = f32::INFINITY;
+        let mut frames = 0u64;
+        loop {
+            frames += 1;
+            let now = release_t + Duration::from_millis(frames * 8);
+            let still_moving = m.tick(now);
+            let ZoomMode::Custom { pan, .. } = m.zoom() else { panic!("expected Custom") };
+            let dx = pan[0] - prev_pan[0];
+            let dy = pan[1] - prev_pan[1];
+            assert!(dx >= 0.0 && dy <= 0.0, "coast must stay in flick direction: dx={dx}, dy={dy}");
+            let step = dx.hypot(dy);
+            assert!(step <= prev_step + 1e-3, "steps must decay: {step} > {prev_step}");
+            prev_step = step;
+            prev_pan = pan;
+            if !still_moving {
+                break;
+            }
+            assert!(frames < 150, "inertia must settle quickly (< 1.2 s), stuck at frame {frames}");
+        }
+
+        assert!(!m.is_pan_inertia_animating());
+        assert!(!m.is_animating());
+        assert!(prev_pan[0] > pan_at_release[0] + 50.0, "must visibly coast after flick");
+        assert!(prev_pan[1] < pan_at_release[1] - 25.0);
+        // Zero-idle rendering: once published, further ticks do not mark dirty.
+        assert!(m.publish());
+        assert!(!m.tick(release_t + Duration::from_secs(2)));
+        assert!(!m.publish());
+
+        // Frame-rate independence: 60 Hz (16 ms) lands at essentially the same resting pan as 120 Hz (8 ms).
+        let mut m60 = ViewerModel::new();
+        m60.set_actual(1.0);
+        m60.begin_pan_drag(t0);
+        for i in 1..=6u64 {
+            m60.pan_drag_by([14.0, -7.0], VP, IMG, t0 + Duration::from_millis(i * 8));
+        }
+        assert!(m60.end_pan_drag(VP, IMG, false, release_t));
+        for f in 1..=100u64 {
+            if !m60.tick(release_t + Duration::from_millis(f * 16)) {
+                break;
+            }
+        }
+        let ZoomMode::Custom { pan: pan60, .. } = m60.zoom() else { panic!("expected Custom") };
+        assert!((pan60[0] - prev_pan[0]).abs() < 2.0, "60Hz vs 120Hz X mismatch: {pan60:?} vs {prev_pan:?}");
+        assert!((pan60[1] - prev_pan[1]).abs() < 2.0, "60Hz vs 120Hz Y mismatch: {pan60:?} vs {prev_pan:?}");
+    }
+
+    #[test]
+    fn pan_inertia_clamps_cleanly_at_edges_without_oscillation() {
+        let mut m = ViewerModel::new();
+        m.set_actual(1.0);
+        let max_x = (IMG[0] - VP[0]) * 0.5;
+        let max_y = (IMG[1] - VP[1]) * 0.5;
+        // Move near right edge (40 px of room left on X, plenty of room on Y).
+        m.pan_by([max_x - 40.0, 0.0], VP, IMG);
+
+        let t0 = Instant::now();
+        m.begin_pan_drag(t0);
+        for i in 1..=4u64 {
+            m.pan_drag_by([8.0, 0.0], VP, IMG, t0 + Duration::from_millis(i * 8));
+        }
+        let release_t = t0 + Duration::from_millis(40);
+        assert!(m.end_pan_drag(VP, IMG, false, release_t));
+
+        // Purely horizontal flick hits right edge and terminates cleanly without bouncing.
+        let mut stopped = false;
+        let mut last_x = max_x - 8.0;
+        for f in 1..=40u64 {
+            let moving = m.tick(release_t + Duration::from_millis(f * 8));
+            let ZoomMode::Custom { pan, .. } = m.zoom() else { panic!() };
+            assert!(pan[0] <= max_x + 1e-4 && pan[0] >= last_x - 1e-4, "must never exceed or bounce: {}", pan[0]);
+            last_x = pan[0];
+            if !moving {
+                stopped = true;
+                assert!((pan[0] - max_x).abs() < 1e-3);
+                break;
+            }
+        }
+        assert!(stopped && !m.is_animating());
+
+        // Diagonal flick near right edge: X clamps & zeros velocity while Y slides smoothly.
+        let mut m2 = ViewerModel::new();
+        m2.set_actual(1.0);
+        m2.pan_by([max_x - 50.0, 0.0], VP, IMG);
+        m2.begin_pan_drag(t0);
+        for i in 1..=4u64 {
+            m2.pan_drag_by([10.0, 10.0], VP, IMG, t0 + Duration::from_millis(i * 8));
+        }
+        assert!(m2.end_pan_drag(VP, IMG, false, release_t));
+        assert!(m2.tick(release_t + Duration::from_millis(24)));
+        let ZoomMode::Custom { pan: mid_pan, .. } = m2.zoom() else { panic!() };
+        assert!((mid_pan[0] - max_x).abs() < 1e-3, "X clamped at right edge");
+        assert_eq!(m2.pan_velocity()[0], 0.0, "X velocity zeroed on edge clamp");
+        assert!(m2.pan_velocity()[1] > 100.0, "Y velocity continues sliding along edge");
+        assert!(mid_pan[1] > 40.0 && mid_pan[1] <= max_y);
+    }
+
+    #[test]
+    fn pan_inertia_cancels_on_interrupts_and_respects_reduce_motion() {
+        let t0 = Instant::now();
+        let launch_flick = |m: &mut ViewerModel| {
+            m.set_actual(1.0);
+            m.begin_pan_drag(t0);
+            for i in 1..=4u64 {
+                m.pan_drag_by([16.0, 8.0], VP, IMG, t0 + Duration::from_millis(i * 8));
+            }
+            assert!(m.end_pan_drag(VP, IMG, false, t0 + Duration::from_millis(40)));
+            assert!(m.is_pan_inertia_animating());
+            assert!(m.is_animating());
+        };
+
+        // 1) reduce_motion = true disables coasting completely.
+        let mut m = ViewerModel::new();
+        m.set_actual(1.0);
+        m.begin_pan_drag(t0);
+        for i in 1..=4u64 {
+            m.pan_drag_by([16.0, 8.0], VP, IMG, t0 + Duration::from_millis(i * 8));
+        }
+        let pan_before = m.zoom();
+        assert!(!m.end_pan_drag(VP, IMG, true, t0 + Duration::from_millis(40)));
+        assert!(!m.is_animating());
+        assert!(!m.tick(t0 + Duration::from_millis(64)));
+        assert_eq!(m.zoom(), pan_before);
+
+        // 2) Slow drag (< PAN_INERTIA_MIN_LAUNCH_SPEED) does not launch inertia.
+        m.begin_pan_drag(t0);
+        for i in 1..=4u64 {
+            m.pan_drag_by([0.2, 0.0], VP, IMG, t0 + Duration::from_millis(i * 16));
+        }
+        assert!(!m.end_pan_drag(VP, IMG, false, t0 + Duration::from_millis(72)));
+        assert!(!m.is_animating());
+
+        // 3) Dwell pause (> PAN_DRAG_STALE_SECS) before release does not launch inertia.
+        m.begin_pan_drag(t0);
+        for i in 1..=4u64 {
+            m.pan_drag_by([16.0, 0.0], VP, IMG, t0 + Duration::from_millis(i * 8));
+        }
+        assert!(!m.end_pan_drag(VP, IMG, false, t0 + Duration::from_millis(200)));
+        assert!(!m.is_animating());
+
+        // 4) New pointer press (`begin_pan_drag` / `stop_pan_inertia`) cancels inertia.
+        launch_flick(&mut m);
+        m.stop_pan_inertia();
+        assert!(!m.is_animating());
+
+        launch_flick(&mut m);
+        m.begin_pan_drag(t0 + Duration::from_millis(48));
+        assert!(!m.is_pan_inertia_animating());
+
+        // 5) Wheel / pinch zoom cancels inertia.
+        launch_flick(&mut m);
+        m.zoom_by(1.1, [500.0, 400.0], VP, IMG);
+        assert!(!m.is_pan_inertia_animating());
+
+        // 6) Animated zoom cancels inertia.
+        launch_flick(&mut m);
+        m.animate_zoom_by(1.2, [500.0, 400.0], VP, IMG, t0 + Duration::from_millis(48));
+        assert!(!m.is_pan_inertia_animating());
+        assert!(m.is_zoom_animating());
+
+        // 7) Direct pan / navigator pan cancels inertia.
+        launch_flick(&mut m);
+        m.pan_by([2.0, 0.0], VP, IMG);
+        assert!(!m.is_animating());
+
+        launch_flick(&mut m);
+        m.pan_to_normalized([0.5, 0.5], VP, IMG);
+        assert!(!m.is_animating());
+
+        // 8) Photo switch (`set_current` / `step`) cancels inertia.
+        m.set_items(items(3));
+        m.set_current(Some(0));
+        launch_flick(&mut m);
+        assert!(m.step(1));
+        assert!(!m.is_animating());
+        assert_eq!(m.zoom(), ZoomMode::Fit);
+    }
+
+    #[test]
+    fn multi_grid_rects_invariants_for_1_2_3_4_6_9_tiles() {
+        let viewport = [12.0, 24.0, 1280.0, 840.0];
+        let pad_top = MULTI_PAD_TOP_PTS;
+        let pad_bottom = MULTI_PAD_BOTTOM_PTS;
+        let pad_side = MULTI_PAD_SIDE_PTS;
+        let gap = MULTI_GAP_PTS;
+        let min_cell = MULTI_MIN_CELL_PTS;
+        let ix = viewport[0] + pad_side;
+        let iy = viewport[1] + pad_top;
+        let iw = viewport[2] - 2.0 * pad_side;
+        let ih = viewport[3] - pad_top - pad_bottom;
+
+        for count in [1usize, 2, 3, 4, 6, 9] {
+            let layout = multi_grid_rects(count, viewport, pad_top, pad_bottom, pad_side, gap, min_cell, 0.0);
+            assert_eq!(layout.cells.len(), count, "count={count}");
+            assert!(layout.cols >= 1 && layout.rows >= 1, "count={count}");
+            assert!(layout.cols * layout.rows >= count, "count={count}");
+            assert!((layout.rows - 1) * layout.cols < count, "count={count}");
+            assert_eq!(layout.max_scroll, 0.0, "count={count} should fit without scrolling");
+
+            // Bounds and positivity.
+            for (i, &[x, y, w, h]) in layout.cells.iter().enumerate() {
+                assert!(w >= 1.0 && h >= 1.0, "count={count} cell {i} positive");
+                assert!(x >= ix - 1e-3 && x + w <= ix + iw + 1e-3, "count={count} cell {i} X in bounds");
+                assert!(y >= iy - 1e-3 && y + h <= iy + ih + 1e-3, "count={count} cell {i} Y in bounds");
+            }
+
+            // Pairwise non-overlap with >= gap separation.
+            for i in 0..count {
+                for j in (i + 1)..count {
+                    let a = layout.cells[i];
+                    let b = layout.cells[j];
+                    let sep_x = (b[0] - (a[0] + a[2])).max(a[0] - (b[0] + b[2]));
+                    let sep_y = (b[1] - (a[1] + a[3])).max(a[1] - (b[1] + b[3]));
+                    assert!(
+                        sep_x.max(sep_y) >= gap - 1e-2,
+                        "count={count} cells {i} and {j} must not overlap: {a:?} vs {b:?}"
+                    );
+                }
+            }
+
+            // Every row (including partial last rows) is horizontally centered in `[ix, ix + iw]`.
+            let inner_mid_x = ix + iw * 0.5;
+            for row in 0..layout.rows {
+                let start = row * layout.cols;
+                let end = (start + layout.cols).min(count);
+                let left = layout.cells[start][0];
+                let right = layout.cells[end - 1][0] + layout.cells[end - 1][2];
+                assert!(
+                    ((left + right) * 0.5 - inner_mid_x).abs() < 1e-2,
+                    "count={count} row {row} not centered"
+                );
+            }
+
+            // Scale invariance: multiplying viewport and layout params by DPR=2.0 scales every cell 2x.
+            let dpr = 2.0f32;
+            let scaled = multi_grid_rects(
+                count,
+                [viewport[0] * dpr, viewport[1] * dpr, viewport[2] * dpr, viewport[3] * dpr],
+                pad_top * dpr,
+                pad_bottom * dpr,
+                pad_side * dpr,
+                gap * dpr,
+                min_cell * dpr,
+                0.0,
+            );
+            assert_eq!((scaled.cols, scaled.rows), (layout.cols, layout.rows));
+            for (a, b) in layout.cells.iter().zip(scaled.cells.iter()) {
+                for k in 0..4 {
+                    assert!((a[k] * dpr - b[k]).abs() < 1e-2, "count={count} DPR mismatch");
+                }
+            }
+        }
     }
 }

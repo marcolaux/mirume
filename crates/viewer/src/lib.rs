@@ -12,11 +12,15 @@ pub use loader::{
     PreviewProvider,
 };
 pub use model::{
-    AsShotWbSlot, CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MAX_ZOOM, MonochromeSlot,
-    MIN_COMPARE_SPLIT, MIN_ZOOM, MagnifierRequest, MultiGridLayout, PointerSample,
+    AsShotWbSlot, CompareMode, HistogramSlot, ImageSizeSlot, MAX_COMPARE_SPLIT, MAX_ZOOM,
+    MIN_COMPARE_SPLIT, MIN_ZOOM, MULTI_GAP_PTS, MULTI_MIN_CELL_PTS, MULTI_PAD_BOTTOM_PTS,
+    MULTI_PAD_SIDE_PTS, MULTI_PAD_TOP_PTS, MagnifierRequest, MonochromeSlot, MultiGridLayout,
+    PAN_DRAG_STALE_SECS, PAN_INERTIA_DECAY_RATE, PAN_INERTIA_MAX_SPEED,
+    PAN_INERTIA_MIN_LAUNCH_SPEED, PAN_INERTIA_STOP_SPEED, PAN_VELOCITY_EWMA_TAU, PointerSample,
     PointerSampleSlot, RenditionKey, ViewSlot, ViewerBackground, ViewerDiagnostics, ViewerItem,
-    ViewerMaskOverlayStyle, ViewerModel, ViewerView, ZoomMode, clamp_pan, ease_out_cubic, fit_scale, image_rect,
-    interpolate_hero_transition, lerp_rect, loupe_rect, loupe_zoom, multi_grid_rects,
+    ViewerMaskOverlayStyle, ViewerModel, ViewerView, ZOOM_ANIM_SECS, ZoomMode, clamp_pan,
+    ease_out_cubic, fit_scale, image_rect, interpolate_hero_transition, lerp_rect, loupe_rect,
+    loupe_zoom, multi_grid_rects,
 };
 pub use raw_loader::{LoadedRaw, RawLoader, RawProvider, SandboxedRawProvider};
 pub use render::{
