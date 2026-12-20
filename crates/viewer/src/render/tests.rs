@@ -850,7 +850,9 @@ fn developed_thumb_capture_delivers_edited_pixels_and_drains_via_poll_thumb_read
 
     // Prepare until the GPU develop renders and enqueues the async thumbnail capture,
     // then drain via `poll_thumb_readback()` alone (simulating immediate return to Grid).
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Use separate deadlines so cold Metal shader compilation on CI runners does not
+    // exhaust the readback drain budget before the first poll runs.
+    let prepare_deadline = Instant::now() + Duration::from_secs(30);
     let mut cap = None;
     loop {
         let v = model.view_slot().latest().unwrap();
@@ -862,16 +864,17 @@ fn developed_thumb_capture_delivers_edited_pixels_and_drains_via_poll_thumb_read
         if st.ready && renderer.has_pending_thumb_readback() {
             break;
         }
-        assert!(Instant::now() < deadline, "viewer never started developed thumb capture");
+        assert!(Instant::now() < prepare_deadline, "viewer never started developed thumb capture");
         std::thread::sleep(Duration::from_millis(2));
     }
 
+    let drain_deadline = Instant::now() + Duration::from_secs(10);
     let cap = cap.unwrap_or_else(|| loop {
         renderer.poll_thumb_readback();
         if let Some(c) = thumb_slot.take() {
             break c;
         }
-        assert!(Instant::now() < deadline, "poll_thumb_readback never completed");
+        assert!(Instant::now() < drain_deadline, "poll_thumb_readback never completed");
         std::thread::sleep(Duration::from_millis(2));
     });
 
