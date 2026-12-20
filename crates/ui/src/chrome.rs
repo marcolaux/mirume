@@ -337,10 +337,6 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
 
             workspace_ui::show_workspace_post_leaf_overlays(ui, rect, &effective_tree, st, &f, &mut out);
         }
-
-        if st.hovered_files > 0 {
-            drop_overlay(ui, full_rect, st.hovered_files, st.extra.reduce_transparency, &f);
-        }
     });
 
     // Floating corner chrome buttons cross-fade smoothly when Sidebar / Inspector close (Swift parity).
@@ -390,6 +386,14 @@ pub fn show(ui: &mut egui::Ui, st: &mut WindowUi, f: Frame<'_>) -> Output {
     dialogs::show_all_dialogs(ui, st, &f, &mut out);
     shortcuts_window(ui.ctx(), st, &f);
     about_window(ui.ctx(), st, &f, &mut out);
+
+    // Full-window Finder drop target (`Order::Foreground`): always spans the full
+    // `window_rect` so the left/right split (`window_rect.center().x`, i.e. 50% of
+    // window width) matches `WindowEvent::DroppedFile`'s `last_cursor_x_frac < 0.5`
+    // identically regardless of whether Sidebar or Inspector is open.
+    if st.hovered_files > 0 {
+        drop_overlay(ui.ctx(), window_rect, st.hovered_files, st.extra.reduce_transparency, &f);
+    }
 
     // Global non-blocking click-through `ToastHud` at bottom-center, clearing
     // filmstrip, viewer HUD, and scan progress bar.
@@ -958,9 +962,9 @@ fn moving_panel(ui: &mut egui::Ui, rect: Rect, st: &mut WindowUi, f: &Frame<'_>)
 /// left half `"Copy & Import…"` (`Icon::FolderOpen`) vs right half `"Add in Place"` (`Icon::Plus`),
 /// highlighting whichever half the pointer hovers.
 /// Renders strictly opaque surfaces when *Reduce Transparency* is enabled.
-fn drop_overlay(ui: &mut egui::Ui, rect: Rect, count: usize, reduce_transparency: bool, f: &Frame<'_>) {
+fn drop_overlay(ctx: &egui::Context, rect: Rect, count: usize, reduce_transparency: bool, f: &Frame<'_>) {
     let p = f.palette;
-    let painter = ui.painter();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("finder-drop-overlay")));
     let scrim = if reduce_transparency {
         crate::design::blend_over_opaque(p.content, Color32::BLACK, if p.dark { 0.35 } else { 0.10 })
     } else {
@@ -983,9 +987,7 @@ fn drop_overlay(ui: &mut egui::Ui, rect: Rect, count: usize, reduce_transparency
         Vec2::new(half_w, container.height()),
     );
 
-    let ptr = ui
-        .ctx()
-        .input(|i| i.pointer.latest_pos().or_else(|| i.pointer.hover_pos()));
+    let ptr = ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.hover_pos()));
     let left_active = ptr.is_some_and(|pos| rect.contains(pos) && pos.x < rect.center().x);
     let right_active = ptr.is_some_and(|pos| rect.contains(pos) && pos.x >= rect.center().x);
     let subtitle = f.tr.count("drop-body", count);
@@ -1029,13 +1031,13 @@ fn drop_overlay(ui: &mut egui::Ui, rect: Rect, count: usize, reduce_transparency
             }
             painter.rect_stroke(zone_rect, radius, Stroke::new(2.5, p.accent), StrokeKind::Inside);
         } else {
-            dashed_round_rect(painter, zone_rect, radius, Stroke::new(1.5, p.tertiary));
+            dashed_round_rect(&painter, zone_rect, radius, Stroke::new(1.5, p.tertiary));
         }
 
         let icon_color = if is_active { p.accent } else { p.secondary };
         let title_color = if is_active { p.accent } else { p.text.gamma_multiply(0.85) };
         let icon_rect = Rect::from_center_size(zone_rect.center() - Vec2::new(0.0, 28.0), Vec2::splat(42.0));
-        icons::paint(painter, icon_rect, icon, icon_color);
+        icons::paint(&painter, icon_rect, icon, icon_color);
         painter.text(
             zone_rect.center() + Vec2::new(0.0, 12.0),
             Align2::CENTER_CENTER,

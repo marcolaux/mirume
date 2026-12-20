@@ -172,6 +172,9 @@ pub(crate) struct Win {
     pub(crate) last_window_title: String,
     pub(crate) last_cursor_x_frac: f32,
     pub(crate) last_drag_cursor_pts: Option<[f32; 2]>,
+    /// Latched left/right drop zone for a multi-file `WindowEvent::DroppedFile` batch
+    /// so every file in one Finder drop obeys the zone highlighted at release.
+    pub(crate) drop_batch_copy_and_import: Option<bool>,
     pub(crate) pane_rects_pts: Vec<(u64, PaneContentKind, egui::Rect)>,
     /// Last committed master/copy recipe awaiting the opt-in develop `.xmp` sidecar write.
     pub(crate) pending_xmp_edit: Option<(i64, Option<String>, EditRecipe)>,

@@ -217,6 +217,11 @@ pub(crate) struct App {
     pub(crate) after_scan_exec: Vec<(CommandId, Vec<String>)>,
     /// `(window, path, copy_and_import_left_zone)`
     pub(crate) pending_drops: Vec<(Option<WindowId>, PathBuf, bool)>,
+    /// Set when a scan/import/relink/trash/remove completes so `apply_ready_snapshot`
+    /// forces viewport thumbnail generation and flushes stale GPU/loader media caches
+    /// *after* the new snapshot actually lands (never against the stale pre-snapshot).
+    pub(crate) pending_force_thumb_sync: bool,
+    pub(crate) pending_refresh_layer_media: bool,
     pub(crate) tr: Tr,
     pub(crate) settings: Settings,
     pub(crate) system_look: SystemLook,
@@ -466,6 +471,9 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if !self.pending_drops.is_empty() {
+            for win in self.windows.values_mut() {
+                win.drop_batch_copy_and_import = None;
+            }
             let drops = std::mem::take(&mut self.pending_drops);
             self.handle_dropped_paths(drops);
         }
@@ -1022,6 +1030,8 @@ fn main() {
         queued: Vec::new(),
         after_scan_exec: Vec::new(),
         pending_drops: Vec::new(),
+        pending_force_thumb_sync: false,
+        pending_refresh_layer_media: false,
         tr: Tr::new(language),
         settings,
         system_look,

@@ -937,3 +937,89 @@ fn slider_label_column_resets_via_public_widget_on_locale_switch() {
         "English slider track must reclaim width after DE -> EN switch, got groove={track_groove:?}"
     );
 }
+
+#[test]
+fn finder_drop_overlay_spans_full_window_and_splits_at_exact_window_midpoint_with_inspector_open() {
+    let ctx = egui::Context::default();
+    let tr = Tr::new(Language::English);
+    let p = Palette::new(SystemLook { dark: true, accent: None });
+    let roots = [PathBuf::from("/photos")];
+    let sidebar_data = SidebarData::default();
+    let scope = SidebarScope::AllMedia;
+    let filter = GridFilter::default();
+    let tabs = [TabHeader { id: 1, title: "All".into(), kind: TabKind::Grid, active: true, filtered: false }];
+    let items = [sample_item(1, "IMG_0001.JPG")];
+    let thumbs = HashMap::new();
+    let thumb_sizes = HashMap::new();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+    let f = make_frame(
+        &tr,
+        &p,
+        &roots,
+        &sidebar_data,
+        &scope,
+        &filter,
+        &tabs,
+        &items,
+        &thumbs,
+        &thumb_sizes,
+        None,
+        false,
+        SurroundBg::Dark,
+    );
+
+    // Sidebar closed (0 pt), Inspector open (320 pt): CentralPanel center would be 440 pt,
+    // while full window center is 600 pt. Drop overlay MUST span full window so hovering
+    // at x = 580 (< 600) highlights the LEFT card ("Copy & Import…") and hovering at
+    // x = 620 (>= 600) highlights the RIGHT card ("Add in Place"), matching DroppedFile's
+    // `last_cursor_x_frac < 0.5`.
+    let mut st = WindowUi {
+        sidebar: false,
+        inspector: true,
+        inspector_width: 320.0,
+        hovered_files: 2,
+        ..WindowUi::default()
+    };
+    st.extra.reduce_motion = true;
+
+    let mut find_active_card = |hover_x: f32| -> Rect {
+        let mut strokes: Vec<(Rect, egui::Stroke)> = Vec::new();
+        let mut full = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::PointerMoved(Pos2::new(hover_x, 400.0))],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = chrome::show(ui, &mut st, f);
+            },
+        );
+        fn collect_strokes(shape: &egui::Shape, out: &mut Vec<(Rect, egui::Stroke)>) {
+            match shape {
+                egui::Shape::Rect(r) if r.stroke.width >= 2.0 => out.push((r.rect, r.stroke)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_strokes(s, out)),
+                _ => {}
+            }
+        }
+        for cs in &full.shapes {
+            collect_strokes(&cs.shape, &mut strokes);
+        }
+        full.textures_delta.clear();
+        strokes
+            .into_iter()
+            .find(|(r, s)| r.width() > 200.0 && r.height() > 200.0 && s.color == p.accent)
+            .map(|(r, _)| r)
+            .expect("expected active accent-stroked drop zone card")
+    };
+
+    let left_card = find_active_card(580.0);
+    let right_card = find_active_card(620.0);
+    assert!(
+        left_card.max.x <= screen.center().x,
+        "hovering at 580 (< 600 window midpoint) must highlight left Copy & Import card, got {left_card:?}"
+    );
+    assert!(
+        right_card.min.x >= screen.center().x,
+        "hovering at 620 (>= 600 window midpoint) must highlight right Add in Place card, got {right_card:?}"
+    );
+}

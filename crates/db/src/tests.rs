@@ -1802,3 +1802,43 @@ fn v7_query_indexes_albums_group_by_and_smart_album_counts_parity() {
     assert_eq!(counts.get(&sa_stars.key), Some(&1)); // keys[1] is binned
     assert_eq!(counts.get(&sa_iso.key), Some(&1)); // keys[3] has NULL iso
 }
+
+#[test]
+fn purge_trashed_files_removes_rows_prunes_empty_partial_roots_and_keeps_whole_roots() {
+    let lib = Library::open_in_memory().unwrap();
+    let vol = volume();
+
+    // 1. Partial root with 1 file: purging that file removes the file, its root_selection, and the empty partial root.
+    let partial_one = lib.add_partial_root("/photos/single", &vol, &["only.jpg".into()]).unwrap();
+    let p1_keys = lib
+        .apply_listing(partial_one.key, &vol.id, &[file("only.jpg", 100, 1.0)], &[])
+        .unwrap();
+
+    // 2. Partial root with 2 files: purging 1 removes only that file & its selection, keeping the root & sibling.
+    let partial_two = lib
+        .add_partial_root("/photos/pair", &vol, &["keep.jpg".into(), "drop.jpg".into()])
+        .unwrap();
+    let p2_keys = lib
+        .apply_listing(
+            partial_two.key,
+            &vol.id,
+            &[file("keep.jpg", 100, 1.0), file("drop.jpg", 200, 2.0)],
+            &[],
+        )
+        .unwrap();
+
+    // 3. Whole root with 1 file: purging that file removes the file row but keeps the whole root folder.
+    let whole = lib.add_root("/photos/whole", &vol).unwrap();
+    let w_keys = lib
+        .apply_listing(whole.key, &vol.id, &[file("gone.jpg", 300, 3.0)], &[])
+        .unwrap();
+
+    let purged = lib.purge_trashed_files(&[p1_keys[0], p2_keys[1], w_keys[0]]).unwrap();
+    assert_eq!(purged, 3);
+    assert!(lib.missing_rows().unwrap().is_empty(), "purged files must not linger in Missing Files");
+
+    let root_paths: Vec<String> = lib.roots().unwrap().into_iter().map(|r| r.path).collect();
+    assert_eq!(root_paths, vec!["/photos/pair".to_owned(), "/photos/whole".to_owned()]);
+    assert_eq!(lib.root_selection(partial_two.key).unwrap(), Some(vec!["keep.jpg".to_owned()]));
+    assert_eq!(lib.root_selection(whole.key).unwrap(), None);
+}

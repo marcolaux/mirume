@@ -216,6 +216,19 @@ impl RawLoader {
         lock(&self.shared.state).failed.clear();
     }
 
+    /// Evicts all cached decoded RAW frames, clears previous failures, and resets
+    /// active/debounce tracking so subsequent requests unpack fresh from disk.
+    pub fn clear_all(&self) {
+        let mut st = lock(&self.shared.state);
+        st.cache.clear();
+        st.failed.clear();
+        st.wanted = None;
+        st.debounce_until = None;
+        st.last_requested_key = None;
+        st.last_change_at = None;
+        self.shared.settled.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn settled_count(&self) -> u64 {
         self.shared.settled.load(Ordering::Acquire)
     }

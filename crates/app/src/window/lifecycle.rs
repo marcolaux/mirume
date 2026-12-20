@@ -429,6 +429,7 @@ impl App {
             last_window_title: String::from("Mirume"),
             last_cursor_x_frac: 0.75,
             last_drag_cursor_pts: None,
+            drop_batch_copy_and_import: None,
             pane_rects_pts: Vec::new(),
             pending_xmp_edit: None,
             cached_multi_exif: None,
@@ -861,6 +862,7 @@ impl App {
             }
             WindowEvent::HoveredFile(_) => {
                 win.ui.hovered_files += 1;
+                win.drop_batch_copy_and_import = None;
                 #[cfg(target_os = "macos")]
                 {
                     win.update_drag_cursor_from_macos();
@@ -870,18 +872,28 @@ impl App {
             WindowEvent::HoveredFileCancelled => {
                 win.ui.hovered_files = 0;
                 win.last_drag_cursor_pts = None;
+                win.drop_batch_copy_and_import = None;
                 win.dirty = true;
             }
             WindowEvent::DroppedFile(path) => {
-                #[cfg(target_os = "macos")]
-                {
-                    win.update_drag_cursor_from_macos();
-                }
+                // Latch the drop zone once on the first `DroppedFile` in a Finder drop batch
+                // so mouse movement mid-batch cannot split files between Copy & Import and Add in Place.
+                let copy_and_import = match win.drop_batch_copy_and_import {
+                    Some(v) => v,
+                    None => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            win.update_drag_cursor_from_macos();
+                        }
+                        // Swift `FinderDropOverlay`: left half = Copy & Import, right half = Add in Place.
+                        let v = win.last_cursor_x_frac < 0.5;
+                        win.drop_batch_copy_and_import = Some(v);
+                        v
+                    }
+                };
                 win.ui.hovered_files = 0;
                 win.last_drag_cursor_pts = None;
                 win.dirty = true;
-                // Swift `FinderDropOverlay`: left half = Copy & Import, right half = Add in Place.
-                let copy_and_import = win.last_cursor_x_frac < 0.5;
                 self.pending_drops.push((Some(id), path, copy_and_import));
             }
             WindowEvent::MouseInput { state, button, .. } => {

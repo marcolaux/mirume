@@ -183,6 +183,67 @@ impl Library {
         Ok(deleted)
     }
 
+    /// Permanently removes trashed `file.key` rows from the catalog (including any
+    /// `root_selection` entries on partial roots) so emptied-bin items do not linger
+    /// as ghost `Missing Files` entries pointing at their old location. If a partial
+    /// root has no remaining `root_selection` entries and no remaining `file` rows,
+    /// the empty partial root itself is pruned cleanly.
+    pub fn purge_trashed_files(&self, keys: &[i64]) -> Result<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted = 0usize;
+        for batch in keys.chunks(2_000) {
+            deleted += self.write(|tx| {
+                let mut touched_partial_roots: HashSet<i64> = HashSet::new();
+                let mut rows_meta: Vec<(i64, String)> = Vec::new();
+                for chunk in batch.chunks(500) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                    let sel_sql = format!("SELECT root_key, relative_path FROM file WHERE key IN ({placeholders})");
+                    let mut st = tx.prepare(&sel_sql)?;
+                    let mut rows = st.query(rusqlite::params_from_iter(chunk.iter()))?;
+                    while let Some(r) = rows.next()? {
+                        rows_meta.push((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+                    }
+                }
+
+                let mut n = 0usize;
+                for chunk in batch.chunks(500) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                    let del_sql = format!("DELETE FROM file WHERE key IN ({placeholders})");
+                    n += tx.execute(&del_sql, rusqlite::params_from_iter(chunk.iter()))?;
+                }
+
+                {
+                    let mut del_sel = tx.prepare_cached(
+                        "DELETE FROM root_selection WHERE root_key = ?1 AND relative_path = ?2",
+                    )?;
+                    for (rk, rel) in &rows_meta {
+                        if del_sel.execute(params![rk, rel])? > 0 {
+                            touched_partial_roots.insert(*rk);
+                        }
+                    }
+                }
+
+                // Prune partial roots that now have neither selected paths nor files.
+                for rk in touched_partial_roots {
+                    let sel_left: i64 = tx
+                        .prepare_cached("SELECT COUNT(*) FROM root_selection WHERE root_key = ?1")?
+                        .query_row([rk], |r| r.get(0))?;
+                    let files_left: i64 = tx
+                        .prepare_cached("SELECT COUNT(*) FROM file WHERE root_key = ?1")?
+                        .query_row([rk], |r| r.get(0))?;
+                    if sel_left == 0 && files_left == 0 {
+                        tx.execute("DELETE FROM root WHERE key = ?1", [rk])?;
+                    }
+                }
+
+                Ok(n)
+            })?;
+        }
+        Ok(deleted)
+    }
+
     /// The paths, relative to the root, that a partial root reads; `None` for a
     /// whole-folder root (PLAN.md, "Adding single files in place").
     pub fn root_selection(&self, root_key: i64) -> Result<Option<Vec<String>>> {

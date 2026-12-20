@@ -266,6 +266,19 @@ impl PreviewLoader {
         lock(&self.shared.state).failed.clear();
     }
 
+    /// Evicts all cached previews, clears previous decode failures, and bumps
+    /// generation so subsequent requests decode fresh bytes from disk.
+    pub fn clear_all(&self) {
+        let mut st = lock(&self.shared.state);
+        st.cache.clear();
+        st.cached_bytes = 0;
+        st.failed.clear();
+        st.queue.clear();
+        st.wanted_keys.clear();
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.shared.settled.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn settled_count(&self) -> u64 {
         self.shared.settled.load(Ordering::Acquire)
     }

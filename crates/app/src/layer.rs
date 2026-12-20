@@ -171,6 +171,7 @@ pub struct LayerHandle {
     magnifier_gen: Arc<AtomicU64>,
     prewarm_viewer: Arc<AtomicBool>,
     refresh_thumbs: Arc<AtomicBool>,
+    clear_media_caches: Arc<AtomicBool>,
     invalidated_thumb_ids: Arc<Mutex<Vec<i64>>>,
     grid_colors: Arc<Mutex<GridColors>>,
     grid_colors_gen: Arc<AtomicU64>,
@@ -203,6 +204,7 @@ impl LayerHandle {
             magnifier_gen: Arc::new(AtomicU64::new(0)),
             prewarm_viewer: Arc::new(AtomicBool::new(false)),
             refresh_thumbs: Arc::new(AtomicBool::new(false)),
+            clear_media_caches: Arc::new(AtomicBool::new(false)),
             invalidated_thumb_ids: Arc::new(Mutex::new(Vec::new())),
             grid_colors: Arc::new(Mutex::new(GridColors::for_appearance(true, None))),
             grid_colors_gen: Arc::new(AtomicU64::new(0)),
@@ -357,6 +359,12 @@ impl LayerHandle {
 
     pub fn refresh_thumbnails(&self) {
         self.refresh_thumbs.store(true, Ordering::Release);
+    }
+
+    /// Revalidates all grid atlas entries and flushes viewer/loader caches after
+    /// structural library changes (Empty Bin, root removal, relink, re-add).
+    pub fn clear_media_caches(&self) {
+        self.clear_media_caches.store(true, Ordering::Release);
     }
 
     pub fn edited_thumbs(&self) -> EditedThumbStore {
@@ -985,7 +993,15 @@ fn set_sub_viewport(pass: &mut wgpu::RenderPass<'_>, rect: PxRect) -> bool {
 
 impl Layer for ContentLayer {
     fn prepare(&mut self, frame: &FrameInfo<'_>) {
-        if self.handle.refresh_thumbs.swap(false, Ordering::AcqRel)
+        if self.handle.clear_media_caches.swap(false, Ordering::AcqRel) {
+            self.handle.refresh_thumbs.store(false, Ordering::Release);
+            if let Some(grid) = self.grid.as_mut() {
+                grid.renderer_mut().invalidate_all();
+            }
+            if let Some(viewer) = self.viewer.as_mut() {
+                viewer.clear_caches();
+            }
+        } else if self.handle.refresh_thumbs.swap(false, Ordering::AcqRel)
             && let Some(grid) = self.grid.as_mut()
         {
             grid.renderer_mut().refresh_thumbnails();
@@ -1246,7 +1262,9 @@ impl Layer for ContentLayer {
     }
 
     fn animating(&self) -> bool {
-        if self.handle.refresh_thumbs.load(Ordering::Acquire) {
+        if self.handle.refresh_thumbs.load(Ordering::Acquire)
+            || self.handle.clear_media_caches.load(Ordering::Acquire)
+        {
             return true;
         }
         if !self.handle.invalidated_thumb_ids.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {

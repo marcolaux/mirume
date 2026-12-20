@@ -418,10 +418,30 @@ impl App {
             self.refresh_session_views();
         }
         let vc_masters = self.snapshot.virtual_copy_masters();
+        let force_thumb_sync = std::mem::take(&mut self.pending_force_thumb_sync);
+        let refresh_layer_media = std::mem::take(&mut self.pending_refresh_layer_media);
+
+        // If the user just dropped/re-added files while looking at Bin or Missing Files,
+        // switch the focused tab back to All Media so the newly added images are immediately
+        // visible and selected instead of hidden behind the Bin/Missing filter.
+        if select_path.is_some()
+            && let Some(win) = self.focused.and_then(|f| self.windows.get_mut(&f))
+            && matches!(win.tab().scope, mirume_ui::chrome::SidebarScope::Bin | mirume_ui::chrome::SidebarScope::MissingFiles)
+        {
+            win.tab_mut().scope = mirume_ui::chrome::SidebarScope::AllMedia;
+            win.tab_mut().multi_scopes.clear();
+            win.tab_mut().viewing = false;
+        }
+
         for win in self.windows.values_mut() {
             win.last_thumb_refresh_rev = win.last_thumb_refresh_rev.wrapping_add(1);
             win.pending_grid_hist_sig = None;
             win.layer.set_virtual_copy_masters(vc_masters.clone());
+            if refresh_layer_media {
+                win.filmstrip_thumbs.clear();
+                win.layer.clear_media_caches();
+                win.renderer.request_frame();
+            }
             if was_loading_initial {
                 win.sync_items_for_tab_switch(&self.snapshot);
             } else {
@@ -434,7 +454,7 @@ impl App {
         {
             win.set_selected(&self.snapshot, Some(idx), true);
         }
-        self.sync_viewport_thumbnails(was_loading_initial);
+        self.sync_viewport_thumbnails(was_loading_initial || force_thumb_sync);
     }
 
 

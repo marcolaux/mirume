@@ -375,6 +375,20 @@ impl Pool {
     /// thumbnails stay drawable while fresh uploads are fetched in the
     /// background (stale-while-revalidate). Any in-flight upload not yet ready
     /// is discarded so stale pixels never overwrite newer edits.
+    /// Returns every unique item id currently resident or revalidating in the pool.
+    pub fn all_ids(&self) -> Vec<i64> {
+        let mut seen = HashSet::with_capacity(self.map.len());
+        let mut ids = Vec::with_capacity(self.map.len());
+        for &(id, _, _) in self.map.keys().chain(self.revalidating.keys()) {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Marks every cached slot for `id` (both original and edited, all size classes)
+    /// stale so the renderer keeps drawing the old pixels while fetching fresh ones.
     pub fn mark_stale(&mut self, id: i64) {
         let g = self.id_gen.entry(id).or_insert(0);
         *g = g.wrapping_add(1);

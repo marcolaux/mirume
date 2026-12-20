@@ -416,6 +416,28 @@ impl ViewerRenderer {
         self.pending = true;
     }
 
+    /// Flushes all cached GPU textures, stand-ins, developed outputs, and
+    /// preview/RAW loader caches so removed/re-added/relinked files reload cleanly.
+    pub fn clear_caches(&mut self) {
+        self.loader.clear_all();
+        if let Some(rl) = &self.raw_loader {
+            rl.clear_all();
+        }
+        self.gpu_cache.clear();
+        self.standin_cache.clear();
+        self.standin_misses.clear();
+        self.edited_thumb_checked.clear();
+        self.developed_cache = None;
+        self.develop_loaded = None;
+        self.active_id = None;
+        self.active_rkey = None;
+        self.items_seen = None;
+        self.hist_min_valid_tag = self.hist_next_tag.wrapping_add(1);
+        self.hist_in_flight.clear();
+        self.histogram_key = None;
+        self.pending = true;
+    }
+
     /// Injects a decoded GPU video frame for `item_id` (useful for custom video
     /// pipelines and deterministic headless GPU tests).
     pub fn inject_video_frame(&mut self, item_id: i64, frame: GpuVideoFrame) {
@@ -509,6 +531,10 @@ impl ViewerLayer {
 
     pub fn invalidate_standins(&mut self, ids: &[i64]) {
         self.renderer.invalidate_standins(ids);
+    }
+
+    pub fn clear_caches(&mut self) {
+        self.renderer.clear_caches();
     }
 
     pub fn histogram_slot(&self) -> HistogramSlot {

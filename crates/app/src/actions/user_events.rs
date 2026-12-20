@@ -13,6 +13,17 @@ use crate::trace;
 use crate::workers::OWN_WRITE_RELOAD_DELAY;
 
 impl App {
+    /// Clears thumbnail/decode failure caches, refreshes known `thumbs.sqlite` rows,
+    /// and schedules a full grid+viewer cache invalidation + forced viewport thumb
+    /// sync once the incoming async `SnapshotWorker` result lands.
+    fn invalidate_media_caches_for_next_snapshot(&mut self) {
+        self.viewport_thumbs.clear_failed();
+        self.viewport_thumbs.refresh_known();
+        self.last_viewport_demand_sig.clear();
+        self.pending_force_thumb_sync = true;
+        self.pending_refresh_layer_media = true;
+    }
+
     pub(crate) fn handle_user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             #[cfg(target_os = "macos")]
@@ -132,9 +143,8 @@ impl App {
             }
             UserEvent::SessionChanged(last_scan) => {
                 self.scanning_roots.clear();
-                self.viewport_thumbs.clear_failed();
+                self.invalidate_media_caches_for_next_snapshot();
                 self.refresh_snapshot(last_scan);
-                self.sync_viewport_thumbnails(true);
                 if !self.after_scan_exec.is_empty() {
                     let cmds = std::mem::take(&mut self.after_scan_exec);
                     for (id, args) in cmds {
@@ -187,6 +197,7 @@ impl App {
                     Err(err) => format!("Import error: {err}"),
                 };
                 self.update_activity(activity_id, None, detail.clone(), Some(1.0), true);
+                self.invalidate_media_caches_for_next_snapshot();
                 self.refresh_session_views();
                 self.refresh_snapshot(None);
                 if let Some(win) = self.windows.get_mut(&window) {
@@ -332,7 +343,7 @@ impl App {
                     None => format!("Removed {removed_files} catalog entries"),
                 };
                 self.update_activity(activity_id, None, detail, Some(1.0), true);
-                self.viewport_thumbs.refresh_known();
+                self.invalidate_media_caches_for_next_snapshot();
                 self.refresh_session_views();
                 self.refresh_snapshot(None);
                 self.mark_all_dirty();
@@ -410,6 +421,7 @@ impl App {
                     None => format!("Relinked {relinked} files ({missing_left} remaining)"),
                 };
                 self.update_activity(activity_id, None, status.clone(), Some(1.0), true);
+                self.invalidate_media_caches_for_next_snapshot();
                 self.refresh_snapshot(None);
                 if let Some(win) = self.windows.get_mut(&window) {
                     win.ui.relink_sheet.open = true;
@@ -469,6 +481,7 @@ impl App {
                     None => format!("Moved {trashed} item(s) to Trash"),
                 };
                 self.update_activity(activity_id, None, detail.clone(), Some(1.0), true);
+                self.invalidate_media_caches_for_next_snapshot();
                 self.refresh_session_views();
                 self.refresh_snapshot(None);
                 if duplicates_sheet
@@ -486,6 +499,7 @@ impl App {
                     None => format!("Restored {restored} file(s) from Trash"),
                 };
                 self.update_activity(activity_id, None, detail, Some(1.0), true);
+                self.invalidate_media_caches_for_next_snapshot();
                 self.refresh_session_views();
                 self.refresh_snapshot(None);
             }
@@ -662,6 +676,7 @@ impl App {
                     Some(e) => format!("Remove error: {e}"),
                 };
                 self.update_activity(activity_id, None, status.clone(), Some(1.0), true);
+                self.invalidate_media_caches_for_next_snapshot();
                 self.refresh_snapshot(None);
                 if let Some(win) = self.windows.get_mut(&window) {
                     if error.is_none() {
@@ -685,9 +700,8 @@ impl App {
                 for root_key in &root_keys {
                     self.scanning_roots.remove(root_key);
                 }
-                self.viewport_thumbs.clear_failed();
+                self.invalidate_media_caches_for_next_snapshot();
                 self.refresh_snapshot_selecting(stats, select_path);
-                self.sync_viewport_thumbnails(true);
                 if !self.queued.is_empty() {
                     let jobs = std::mem::take(&mut self.queued);
                     self.spawn_session_job(jobs);

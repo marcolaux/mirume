@@ -278,13 +278,34 @@ impl App {
                             let total = moves.len();
                             let failed = mirume_fsio::TrashGate::put_back(&moves);
                             let restored = total.saturating_sub(failed.len());
-                            if restored > 0
-                                && let Ok(stats) = handles.scan_roots(None)
-                            {
-                                session
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .record_scan_result(stats);
+                            if restored > 0 {
+                                // Re-register any restored media whose partial root was pruned
+                                // when emptied from Bin before running a fresh scan.
+                                let restored_media: Vec<PathBuf> = moves
+                                    .iter()
+                                    .filter(|m| {
+                                        !failed.iter().any(|f| f.original == m.original)
+                                            && m.original.is_file()
+                                            && !m
+                                                .original
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
+                                    })
+                                    .map(|m| m.original.clone())
+                                    .collect();
+                                if !restored_media.is_empty() {
+                                    let _ = session
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .add_files(&restored_media);
+                                }
+                                if let Ok(stats) = handles.scan_roots(None) {
+                                    session
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .record_scan_result(stats);
+                                }
                             }
                             (restored, None)
                         }
@@ -465,6 +486,7 @@ impl App {
             })
             .collect();
         let library = Arc::clone(&self.library);
+        let thumbs = Arc::clone(&self.thumbs);
         let handles = self.session_handles.clone();
         let session = Arc::clone(&self.session);
         let proxy = self.proxy.clone();
@@ -481,10 +503,18 @@ impl App {
                 match handles.move_files_to_trash(&trash_targets, None) {
                     Ok(rep) => {
                         trashed += rep.moves.len();
-                        session
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_trash_moves(rep.moves);
+                        // Purge emptied-bin catalog rows, partial-root selections, and cached
+                        // thumbnails so removed items never linger as ghost Missing Files rows
+                        // pointing at their old paths or poison future re-adds.
+                        if !rep.forgotten.is_empty() {
+                            if let Err(e) = library.purge_trashed_files(&rep.forgotten) {
+                                error = Some(e.to_string());
+                            }
+                            let _ = thumbs.remove_chunked(&rep.forgotten, 2_000);
+                        }
+                        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                        s.record_trash_moves(rep.moves);
+                        s.sync_roots_and_reload();
                     }
                     Err(e) => error = Some(e.to_string()),
                 }
@@ -520,7 +550,7 @@ impl App {
         let thumbs = Arc::clone(&self.thumbs);
         let proxy = self.proxy.clone();
         let _ = std::thread::Builder::new().name("mirume-remove-files".into()).spawn(move || {
-            let error = match library.delete_files_chunked(&keys_vec, 2_000) {
+            let error = match library.purge_trashed_files(&keys_vec) {
                 Ok(_) => {
                     let _ = thumbs.remove_chunked(&keys_vec, 2_000);
                     None

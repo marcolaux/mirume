@@ -14,6 +14,25 @@ impl GridRenderer {
         self.pending = true;
     }
 
+    /// Marks every cached GPU atlas entry stale and forgets failed thumbnail ids
+    /// so structural catalog mutations (Empty Bin, Remove Root, Relink, re-add)
+    /// revalidate or drop stale pixels even if SQLite reuses a `file.key`.
+    pub fn invalidate_all(&mut self) {
+        let ids = {
+            let mut cache = lock(&self.cache);
+            let ids = cache.pool.all_ids();
+            for &id in &ids {
+                cache.pool.mark_stale(id);
+            }
+            ids
+        };
+        if !ids.is_empty() {
+            self.loader.invalidate_ids(&ids);
+        }
+        self.loader.clear_failed();
+        self.pending = true;
+    }
+
     /// Marks `ids` stale in the GPU thumbnail texture-array cache (keeping the
     /// previous frame's thumbnails drawable until fresh replacements upload) and
     /// forgets previous load failures so updated edited thumbnails (or virtual
