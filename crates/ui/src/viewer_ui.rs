@@ -19,6 +19,7 @@ use mirume_core::{CommandId, MediaKind, catalog};
 use mirume_session::Item as SessionItem;
 
 use crate::ctx_menu;
+use crate::design::{self, ModalSheetConfig};
 use crate::icons::{self, Icon};
 use crate::lucide::Lucide;
 use crate::state::{
@@ -26,7 +27,7 @@ use crate::state::{
     KeyboardFocusArea, Output, OverlayTool, PaneContentKind, PasteToolGroup, SurroundBg, TabHeader, TabKind, WindowUi,
     WorkspaceNodeUi,
 };
-use crate::theme::{Palette, color_label_rgb, semibold};
+use crate::theme::{Palette, color_label_rgb, lerp_color, semibold};
 use crate::widgets;
 
 /// Height of the workspace tab strip (`LeafTabBarView` parity, shown only with
@@ -38,146 +39,12 @@ pub const VIEWER_HUD_HEIGHT: f32 = 36.0;
 /// Generous 44 pt edge-peek dwell trigger band matching Swift `ViewerView.edgeBand`.
 pub const FILMSTRIP_PEEK_ZONE: f32 = 44.0;
 
-/// Multi-image full-view layout padding and minimum cell size (logical points;
-/// must match `mirume_viewer::multi_grid_rects` 1:1 when scaled by `pixels_per_point`).
-pub const MULTI_PAD_TOP_PTS: f32 = 44.0;
-pub const MULTI_PAD_BOTTOM_PTS: f32 = 56.0;
-pub const MULTI_PAD_SIDE_PTS: f32 = 16.0;
-pub const MULTI_GAP_PTS: f32 = 12.0;
-pub const MULTI_MIN_CELL_PTS: f32 = 136.0;
-
-/// Pure deterministic grid layout for multi-image full-view mode (1:1 mirror of
-/// `mirume_viewer::MultiGridLayout`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct MultiGridLayout {
-    pub cells: Vec<[f32; 4]>,
-    pub cols: usize,
-    pub rows: usize,
-    pub content_height: f32,
-    pub max_scroll: f32,
-}
-
-/// Computes deterministic multi-image tile cells inside `viewport` (`[x, y, w, h]`),
-/// centering any partial last row horizontally and clamping `scroll` into `0.0..=max_scroll`.
-/// Matches `mirume_viewer::multi_grid_rects` bit-for-bit.
-#[allow(clippy::too_many_arguments)]
-pub fn multi_grid_rects(
-    count: usize,
-    viewport: [f32; 4],
-    pad_top: f32,
-    pad_bottom: f32,
-    pad_side: f32,
-    gap: f32,
-    min_cell: f32,
-    scroll: f32,
-) -> MultiGridLayout {
-    if count == 0 {
-        return MultiGridLayout {
-            cells: Vec::new(),
-            cols: 0,
-            rows: 0,
-            content_height: 0.0,
-            max_scroll: 0.0,
-        };
-    }
-
-    let pad_top = if pad_top.is_finite() { pad_top.max(0.0) } else { 0.0 };
-    let pad_bottom = if pad_bottom.is_finite() { pad_bottom.max(0.0) } else { 0.0 };
-    let pad_side = if pad_side.is_finite() { pad_side.max(0.0) } else { 0.0 };
-    let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
-    let min_cell = if min_cell.is_finite() { min_cell.max(1.0) } else { 1.0 };
-
-    let ix = viewport[0] + pad_side;
-    let iy = viewport[1] + pad_top;
-    let iw = (viewport[2] - 2.0 * pad_side).max(1.0);
-    let ih = (viewport[3] - pad_top - pad_bottom).max(1.0);
-
-    let (cols, rows, cell_w, cell_h, content_height, max_scroll) = match count {
-        1 => (1, 1, iw, ih, ih, 0.0),
-        2 => {
-            let (c, r) = if iw >= ih * 0.9 { (2, 1) } else { (1, 2) };
-            let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
-            let ch = ((ih - gap * (r - 1) as f32) / r as f32).max(1.0);
-            let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
-            (c, r, cw, ch, ch_total, 0.0)
-        }
-        3 => {
-            let (c, r) = if iw / ih >= 1.85 { (3, 1) } else { (2, 2) };
-            let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
-            let ch = ((ih - gap * (r - 1) as f32) / r as f32).max(1.0);
-            let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
-            (c, r, cw, ch, ch_total, 0.0)
-        }
-        4 => {
-            let (c, r) = (2, 2);
-            let cw = ((iw - gap) * 0.5).max(1.0);
-            let ch = ((ih - gap) * 0.5).max(1.0);
-            let ch_total = 2.0 * ch + gap;
-            (c, r, cw, ch, ch_total, 0.0)
-        }
-        _ => {
-            let mut max_cols_fit_width = 1usize;
-            for c in 1..=count {
-                let cw = (iw - gap * (c - 1) as f32) / c as f32;
-                if cw >= min_cell {
-                    max_cols_fit_width = c;
-                } else {
-                    break;
-                }
-            }
-
-            let mut best_fit: Option<(usize, usize, f32, f32, f32, f32)> = None;
-            for c in 1..=max_cols_fit_width {
-                let r = count.div_ceil(c);
-                let needed_h = r as f32 * min_cell + (r - 1) as f32 * gap;
-                if needed_h <= ih + 1e-3 {
-                    let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
-                    let ch = ((ih - gap * (r - 1) as f32) / r as f32).max(1.0);
-                    let score = cw.min(ch);
-                    let area = cw * ch;
-                    let better = match best_fit {
-                        None => true,
-                        Some((_, _, _, _, best_score, best_area)) => {
-                            score > best_score + 1e-4
-                                || ((score - best_score).abs() <= 1e-4 && area > best_area)
-                        }
-                    };
-                    if better {
-                        best_fit = Some((c, r, cw, ch, score, area));
-                    }
-                }
-            }
-
-            if let Some((c, r, cw, ch, _, _)) = best_fit {
-                let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
-                (c, r, cw, ch, ch_total, 0.0)
-            } else {
-                let c = max_cols_fit_width;
-                let r = count.div_ceil(c);
-                let cw = ((iw - gap * (c - 1) as f32) / c as f32).max(1.0);
-                let ch = (cw * 0.78).max(min_cell);
-                let ch_total = r as f32 * ch + (r - 1) as f32 * gap;
-                let max_s = (ch_total - ih).max(0.0);
-                (c, r, cw, ch, ch_total, max_s)
-            }
-        }
-    };
-
-    let clamped_scroll = if scroll.is_finite() { scroll.clamp(0.0, max_scroll) } else { 0.0 };
-    let mut cells = Vec::with_capacity(count);
-    for idx in 0..count {
-        let row = idx / cols;
-        let col = idx % cols;
-        let items_in_row = if row + 1 == rows { count - row * cols } else { cols };
-        let row_w = items_in_row as f32 * cell_w + (items_in_row.saturating_sub(1)) as f32 * gap;
-        let row_x0 = ix + (iw - row_w) * 0.5;
-        let x = row_x0 + col as f32 * (cell_w + gap);
-        let y = iy + row as f32 * (cell_h + gap) - clamped_scroll;
-        cells.push([x, y, cell_w, cell_h]);
-    }
-
-    MultiGridLayout { cells, cols, rows, content_height, max_scroll }
-}
+/// Canonical multi-image full-view layout constants & solver re-exported from
+/// `mirume_viewer` so UI hit-targets and GPU tiles share one source of truth.
+pub use mirume_viewer::{
+    MULTI_GAP_PTS, MULTI_MIN_CELL_PTS, MULTI_PAD_BOTTOM_PTS, MULTI_PAD_SIDE_PTS, MULTI_PAD_TOP_PTS,
+    MultiGridLayout, multi_grid_rects,
+};
 
 const FILMSTRIP_LEFT_MIN: f32 = 70.0;
 const FILMSTRIP_LEFT_MAX: f32 = 336.0;
@@ -293,14 +160,6 @@ fn is_viewer_zoomed_in(photo_rect: Rect, st: &WindowUi, f: &Frame<'_>) -> bool {
 
 fn cmd(id: CommandId) -> Action {
     Action::Command(id, Vec::new())
-}
-
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |u: u8, v: u8| -> u8 {
-        (f32::from(u) + (f32::from(v) - f32::from(u)) * t).round().clamp(0.0, 255.0) as u8
-    };
-    Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
 }
 
 /// Surround-adaptive Liquid Glass HUD palette: switches to crisp dark ink over
@@ -1933,7 +1792,11 @@ fn paint_floating_bottom_pill(
         0.0
     };
 
-    let show_video_step_shuttle = is_video && max_pill_w >= 460.0;
+    let compact_overflow = max_pill_w < 460.0;
+    let show_inline_secondary = !compact_overflow || max_pill_w >= 300.0;
+    let show_inline_log = is_video && !compact_overflow;
+
+    let show_video_step_shuttle = is_video && !compact_overflow;
     let shuttle_rate = st.extra.video_shuttle_rate;
     let shuttle_label = if shuttle_rate.abs() < 0.05 {
         "1×".to_owned()
@@ -1953,6 +1816,7 @@ fn paint_floating_bottom_pill(
     };
 
     let show_scrub = is_video
+        && !compact_overflow
         && f.video_time.is_some_and(|(_, dur)| dur > 0.05)
         && max_pill_w >= 520.0;
     let scrub_w = if show_scrub { (max_pill_w * 0.16).clamp(64.0, 128.0) } else { 0.0 };
@@ -1967,12 +1831,12 @@ fn paint_floating_bottom_pill(
             .size()
             .x
     });
-    let show_volume_slider = is_video && max_pill_w >= 680.0;
+    let show_volume_slider = is_video && !compact_overflow && max_pill_w >= 680.0;
     let log_text = match f.log_label {
         Some(lbl) => format!("LOG · {lbl}"),
         None => "LOG".to_owned(),
     };
-    let log_w = if is_video {
+    let log_w = if show_inline_log {
         ui.painter()
             .layout_no_wrap(log_text.clone(), FontId::new(10.5, semibold()), glass_p.text)
             .size()
@@ -1982,10 +1846,19 @@ fn paint_floating_bottom_pill(
         0.0
     };
 
-    let show_compare = !is_multi_view && (has_edit || f.compare != CompareChoice::Off) && max_pill_w >= 380.0;
+    let show_compare = !is_multi_view && !compact_overflow && (has_edit || f.compare != CompareChoice::Off);
     let compare_w = if show_compare { measure_compare_pill_width(ui, &glass_p, f) } else { 0.0 };
-    let show_diag = !is_multi_view && !is_video && max_pill_w >= 460.0;
+    let show_diag = !is_multi_view && !is_video && !compact_overflow;
     let diag_w = if show_diag { 24.0 + 4.0 + 24.0 + 4.0 + 44.0 } else { 0.0 };
+    let overflow_w = if compact_overflow {
+        ui.painter()
+            .layout_no_wrap("•••".to_owned(), FontId::new(10.5, semibold()), glass_p.secondary)
+            .size()
+            .x
+            + 12.0
+    } else {
+        0.0
+    };
 
     let gap = 6.0;
     let mut content_w = 0.0f32;
@@ -2015,7 +1888,9 @@ fn paint_floating_bottom_pill(
         if show_volume_slider {
             add_item(52.0);
         }
-        add_item(log_w);
+        if show_inline_log {
+            add_item(log_w);
+        }
         add_item(5.0); // hairline
     }
     if show_compare {
@@ -2026,11 +1901,16 @@ fn paint_floating_bottom_pill(
         add_item(diag_w);
         add_item(5.0); // hairline
     }
-    add_item(26.0); // surround bg swatch
-    if show_filmstrip_pin {
-        add_item(28.0); // filmstrip pin toggle
+    if show_inline_secondary {
+        add_item(26.0); // surround bg swatch
+        if show_filmstrip_pin {
+            add_item(28.0); // filmstrip pin toggle
+        }
+        add_item(28.0); // focus mode
     }
-    add_item(28.0); // focus mode
+    if compact_overflow {
+        add_item(overflow_w); // `•••` overflow menu
+    }
     if show_zoom {
         add_item(5.0); // hairline
         add_item(zoom_w);
@@ -2126,9 +2006,10 @@ fn paint_floating_bottom_pill(
                     }
                 }
 
-                if paint_glass_micro_pill(ui, &glass_p, &log_text, f.log_label.is_some())
-                    .on_hover_text(f.tr.t("cmd-view-cycle-log"))
-                    .clicked()
+                if show_inline_log
+                    && paint_glass_micro_pill(ui, &glass_p, &log_text, f.log_label.is_some())
+                        .on_hover_text(f.tr.t("cmd-view-cycle-log"))
+                        .clicked()
                 {
                     out.actions.push(Action::CycleLogProfile);
                 }
@@ -2174,49 +2055,161 @@ fn paint_floating_bottom_pill(
                 paint_vertical_hairline(ui, &glass_p, 14.0);
             }
 
-            // Surround Background 5-step neutral picker (`Black / Dark / MidGrey / LightGrey / White`).
-            let next_bg = next_surround_bg(f.surround_bg);
-            let bg_tip = format!("{}: {}", f.tr.t("viewer-bg"), surround_bg_label(f, f.surround_bg));
-            let bg_btn = paint_surround_bg_button(ui, &glass_p, f.surround_bg, &bg_tip);
-            if bg_btn.clicked() {
-                out.actions.push(Action::SetSurroundBg(next_bg));
-            }
-            ctx_menu::context_menu(&bg_btn, &glass_p, |ui| {
-                for choice in SurroundBg::ALL {
-                    let lbl = surround_bg_label(f, choice);
-                    if ctx_menu::check(ui, lbl, f.surround_bg == choice).clicked() {
-                        out.actions.push(Action::SetSurroundBg(choice));
-                        ui.close();
+            if show_inline_secondary {
+                // Surround Background 5-step neutral picker (`Black / Dark / MidGrey / LightGrey / White`).
+                let next_bg = next_surround_bg(f.surround_bg);
+                let bg_tip = format!("{}: {}", f.tr.t("viewer-bg"), surround_bg_label(f, f.surround_bg));
+                let bg_btn = paint_surround_bg_button(ui, &glass_p, f.surround_bg, &bg_tip);
+                if bg_btn.clicked() {
+                    out.actions.push(Action::SetSurroundBg(next_bg));
+                }
+                ctx_menu::context_menu(&bg_btn, &glass_p, |ui| {
+                    for choice in SurroundBg::ALL {
+                        let lbl = surround_bg_label(f, choice);
+                        if ctx_menu::check(ui, lbl, f.surround_bg == choice).clicked() {
+                            out.actions.push(Action::SetSurroundBg(choice));
+                            ui.close();
+                        }
+                    }
+                });
+
+                // Filmstrip Pin toggle (shows active when `st.filmstrip_pinned`).
+                if show_filmstrip_pin {
+                    let pin_tip = if st.filmstrip_pinned {
+                        f.tr.t("viewer-unpin-filmstrip")
+                    } else {
+                        f.tr.t("viewer-pin-filmstrip")
+                    };
+                    if widgets::chrome_icon_button(ui, &glass_p, Icon::Filmstrip, st.filmstrip_pinned, &pin_tip).clicked() {
+                        st.filmstrip_pinned = !st.filmstrip_pinned;
+                        if !st.filmstrip_pinned {
+                            *pane_peeked = false;
+                        }
                     }
                 }
-            });
 
-            // Filmstrip Pin toggle (shows active when `st.filmstrip_pinned`).
-            if show_filmstrip_pin {
-                let pin_tip = if st.filmstrip_pinned {
-                    f.tr.t("viewer-unpin-filmstrip")
-                } else {
-                    f.tr.t("viewer-pin-filmstrip")
-                };
-                if widgets::chrome_icon_button(ui, &glass_p, Icon::Filmstrip, st.filmstrip_pinned, &pin_tip).clicked() {
-                    st.filmstrip_pinned = !st.filmstrip_pinned;
-                    if !st.filmstrip_pinned {
-                        *pane_peeked = false;
-                    }
+                // Focus Mode (`⇧F`).
+                if widgets::chrome_icon_button(
+                    ui,
+                    &glass_p,
+                    Icon::Focus,
+                    st.focus_mode,
+                    &format!("{} (⇧F)", f.tr.t("viewer-focus")),
+                )
+                .clicked()
+                {
+                    out.actions.push(Action::ToggleFocusMode);
                 }
             }
 
-            // Focus Mode (`⇧F`).
-            if widgets::chrome_icon_button(
-                ui,
-                &glass_p,
-                Icon::Focus,
-                st.focus_mode,
-                &format!("{} (⇧F)", f.tr.t("viewer-focus")),
-            )
-            .clicked()
-            {
-                out.actions.push(Action::ToggleFocusMode);
+            // Compact overflow `•••` menu when Viewer bottom pill narrows below 460 px.
+            if compact_overflow {
+                let any_overflow_active = f.compare != CompareChoice::Off
+                    || st.diagnostics.focus_peaking
+                    || st.diagnostics.clipping_warnings
+                    || st.diagnostics.loupe_100
+                    || (is_video && f.log_label.is_some());
+                let overflow_btn = paint_glass_micro_pill(ui, &glass_p, "•••", any_overflow_active)
+                    .on_hover_text("More viewer controls");
+                egui::Popup::menu(&overflow_btn)
+                    .id(ui.make_persistent_id(("viewer-bottom-overflow-menu", pane_id)))
+                    .style(design::macos_menu_style(p))
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(188.0);
+                        let mut needs_sep = false;
+
+                        if !is_multi_view && (has_edit || f.compare != CompareChoice::Off) {
+                            let cmp_items = [
+                                (f.tr.t("viewer-compare-off"), matches!(f.compare, CompareChoice::Off), CompareChoice::Off),
+                                ("Side-by-Side".to_owned(), matches!(f.compare, CompareChoice::SideBySide), CompareChoice::SideBySide),
+                                ("Split Wipe".to_owned(), matches!(f.compare, CompareChoice::Split(_)), CompareChoice::Split(0.5)),
+                                (f.tr.t("viewer-before"), matches!(f.compare, CompareChoice::Before), CompareChoice::Before),
+                            ];
+                            for (lbl, active, choice) in cmp_items {
+                                if ctx_menu::check(ui, lbl, active).clicked() {
+                                    out.actions.push(Action::SetCompare(choice));
+                                    ui.close();
+                                }
+                            }
+                            needs_sep = true;
+                        }
+
+                        if !is_multi_view && !is_video {
+                            if needs_sep {
+                                design::menu_separator(ui, p);
+                            }
+                            let mut next_diag = st.diagnostics;
+                            let mut diag_changed = false;
+                            if ctx_menu::check(ui, "Focus Peaking (P)", st.diagnostics.focus_peaking).clicked() {
+                                next_diag.focus_peaking = !next_diag.focus_peaking;
+                                diag_changed = true;
+                            }
+                            if ctx_menu::check(ui, "Clipping Warnings (W)", st.diagnostics.clipping_warnings).clicked() {
+                                next_diag.clipping_warnings = !next_diag.clipping_warnings;
+                                diag_changed = true;
+                            }
+                            if ctx_menu::check(ui, "100% Inspection Loupe", st.diagnostics.loupe_100).clicked() {
+                                next_diag.loupe_100 = !next_diag.loupe_100;
+                                diag_changed = true;
+                            }
+                            if diag_changed {
+                                st.diagnostics = next_diag;
+                                out.actions.push(Action::SetDiagnostics(next_diag));
+                                ui.close();
+                            }
+                            needs_sep = true;
+                        } else if is_video {
+                            if needs_sep {
+                                design::menu_separator(ui, p);
+                            }
+                            if ctx_menu::plain(ui, "Previous Frame (<)").clicked() {
+                                out.actions.push(Action::VideoStepFrames(-1));
+                                ui.close();
+                            }
+                            if ctx_menu::plain(ui, "Next Frame (>)").clicked() {
+                                out.actions.push(Action::VideoStepFrames(1));
+                                ui.close();
+                            }
+                            if ctx_menu::check(ui, &log_text, f.log_label.is_some()).clicked() {
+                                out.actions.push(Action::CycleLogProfile);
+                                ui.close();
+                            }
+                            needs_sep = true;
+                        }
+
+                        if !show_inline_secondary {
+                            if needs_sep {
+                                design::menu_separator(ui, p);
+                            }
+                            for choice in SurroundBg::ALL {
+                                let lbl = format!("{}: {}", f.tr.t("viewer-bg"), surround_bg_label(f, choice));
+                                if ctx_menu::check(ui, lbl, f.surround_bg == choice).clicked() {
+                                    out.actions.push(Action::SetSurroundBg(choice));
+                                    ui.close();
+                                }
+                            }
+                            if show_filmstrip_pin {
+                                design::menu_separator(ui, p);
+                                let pin_lbl = if st.filmstrip_pinned {
+                                    f.tr.t("viewer-unpin-filmstrip")
+                                } else {
+                                    f.tr.t("viewer-pin-filmstrip")
+                                };
+                                if ctx_menu::check(ui, pin_lbl, st.filmstrip_pinned).clicked() {
+                                    st.filmstrip_pinned = !st.filmstrip_pinned;
+                                    if !st.filmstrip_pinned {
+                                        *pane_peeked = false;
+                                    }
+                                    ui.close();
+                                }
+                            }
+                            if ctx_menu::check(ui, format!("{} (⇧F)", f.tr.t("viewer-focus")), st.focus_mode).clicked() {
+                                out.actions.push(Action::ToggleFocusMode);
+                                ui.close();
+                            }
+                        }
+                    });
             }
 
             if show_zoom {
@@ -2612,9 +2605,33 @@ fn paint_multi_viewer_overlay(
         let id = ui.make_persistent_id(("viewer-multi-cell", pane_id, item.key, idx));
         let resp = ui.interact(hit_rect, id, Sense::click());
         let is_primary = primary_key == Some(item.key);
-        let hovered = resp.hovered();
 
-        if resp.double_clicked() || resp.clicked() {
+        // Subtle hover `×` "Remove from selection" corner button when >1 tile is selected.
+        let remove_rect = if multi_items.len() > 1 && cell_rect.width() >= 48.0 && cell_rect.height() >= 48.0 {
+            let candidate = Rect::from_center_size(
+                Pos2::new(cell_rect.max.x - 16.0, cell_rect.min.y + 16.0),
+                Vec2::splat(20.0),
+            );
+            photo.contains_rect(candidate).then_some(candidate)
+        } else {
+            None
+        };
+        let remove_resp = remove_rect.map(|rr| {
+            ui.interact(rr, id.with("survey-remove"), Sense::click())
+                .on_hover_text("Remove from selection")
+        });
+        let remove_hovered = remove_resp.as_ref().is_some_and(Response::hovered);
+        let remove_clicked = remove_resp.as_ref().is_some_and(Response::clicked);
+        let hovered = resp.hovered() || remove_hovered || ui.rect_contains_pointer(hit_rect);
+
+        if remove_clicked {
+            pending_click = Some(Action::ViewerMultiClick {
+                pane_id,
+                file_key: item.key,
+                double: false,
+                toggle: true,
+            });
+        } else if resp.double_clicked() || resp.clicked() {
             let toggle = ui.ctx().input(|i| i.modifiers.command || i.modifiers.mac_cmd || i.modifiers.ctrl);
             pending_click = Some(Action::ViewerMultiClick {
                 pane_id,
@@ -2622,6 +2639,31 @@ fn paint_multi_viewer_overlay(
                 double: resp.double_clicked(),
                 toggle,
             });
+        }
+
+        // Rejected dim veil + crisp top-left `✕` badge matching Grid rejection craft.
+        if item.is_rejected {
+            painter.rect_filled(cell_rect, radius, Color32::from_black_alpha(if p.dark { 104 } else { 68 }));
+            if cell_rect.width() >= 36.0 && cell_rect.height() >= 36.0 {
+                let rej_pill = Rect::from_min_size(
+                    Pos2::new(cell_rect.min.x + 7.0, cell_rect.min.y + 7.0),
+                    Vec2::splat(20.0),
+                );
+                let rej_r = CornerRadius::same(6);
+                painter.rect_filled(rej_pill, rej_r, Color32::from_rgba_unmultiplied(0x14, 0x14, 0x18, 212));
+                painter.rect_stroke(
+                    rej_pill,
+                    rej_r,
+                    Stroke::new(1.0, p.danger.gamma_multiply(0.75)),
+                    StrokeKind::Inside,
+                );
+                icons::paint(
+                    &painter,
+                    Rect::from_center_size(rej_pill.center(), Vec2::splat(11.0)),
+                    Icon::Reject,
+                    p.danger,
+                );
+            }
         }
 
         // Subtle rounded tile border (brighter / accent ring for primary or hovered tile).
@@ -2641,6 +2683,38 @@ fn paint_multi_viewer_overlay(
                 Color32::from_white_alpha(36)
             };
             painter.rect_stroke(cell_rect, radius, Stroke::new(1.0, idle_col), StrokeKind::Inside);
+        }
+
+        // Paint hover `×` corner button smoothly on tile hover.
+        if let Some(rr) = remove_rect {
+            let vis_t = crate::theme::anim_bool(
+                ui.ctx(),
+                id.with("survey-remove-vis"),
+                hovered,
+                0.12,
+                st.extra.reduce_motion,
+            );
+            if vis_t > 0.02 {
+                let btn_hov_t = crate::theme::anim_bool(
+                    ui.ctx(),
+                    id.with("survey-remove-hov"),
+                    remove_hovered,
+                    0.09,
+                    st.extra.reduce_motion,
+                );
+                let bg_alpha = ((176.0 + 48.0 * btn_hov_t) * vis_t).round().clamp(0.0, 255.0) as u8;
+                let bg = Color32::from_rgba_unmultiplied(0x14, 0x14, 0x18, bg_alpha);
+                let rim = Color32::from_white_alpha(((52.0 + 44.0 * btn_hov_t) * vis_t).round().clamp(0.0, 255.0) as u8);
+                let fg = Color32::from_white_alpha(((205.0 + 50.0 * btn_hov_t) * vis_t).round().clamp(0.0, 255.0) as u8);
+                painter.circle_filled(rr.center(), 9.5, bg);
+                painter.circle_stroke(rr.center(), 9.5, Stroke::new(1.0, rim));
+                icons::paint(
+                    &painter,
+                    Rect::from_center_size(rr.center(), Vec2::splat(8.5)),
+                    Icon::Close,
+                    fg,
+                );
+            }
         }
 
         // Compact bottom scrim/caption pill when cell is wide enough (`>= 100 pt`).
@@ -2833,7 +2907,12 @@ fn paint_compare_overlay(
     } else if f.compare == CompareChoice::SideBySide {
         let painter = ui.painter().with_clip_rect(photo);
         let mid_x = photo.center().x;
-        painter.vline(mid_x, photo.y_range(), Stroke::new(1.0, Color32::from_white_alpha(120)));
+        let divider_col = if crate::theme::surround_is_light(f.surround_bg) {
+            Color32::from_black_alpha(120)
+        } else {
+            Color32::from_white_alpha(120)
+        };
+        painter.vline(mid_x, photo.y_range(), Stroke::new(1.0, divider_col));
         paint_compare_glass_badge(ui, &painter, Pos2::new(photo.min.x + 12.0, compare_pill_y), Align2::LEFT_TOP, &f.tr.t("viewer-before"), f.surround_bg, out);
         paint_compare_glass_badge(ui, &painter, Pos2::new(photo.max.x - 12.0, compare_pill_y), Align2::RIGHT_TOP, &f.tr.t("viewer-after"), f.surround_bg, out);
     } else if f.compare == CompareChoice::Before {
@@ -3771,7 +3850,7 @@ pub fn note_popover(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
             ui.horizontal(|ui| {
                 ui.label(RichText::new(f.tr.t("note-popover-hint")).size(10.5).color(p.secondary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if sheet_primary_button(ui, p, &f.tr.t("inspector-save"), true).clicked() {
+                    if design::button_primary(ui, p, &f.tr.t("inspector-save")).clicked() {
                         close_and_save = true;
                     }
                 });
@@ -3811,9 +3890,6 @@ pub fn export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
 
     let p = f.palette;
     let mut close = false;
-    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        close = true;
-    }
 
     let is_batch = st.export_sheet.batch_count > 1;
     let header_title = if is_batch {
@@ -3822,15 +3898,11 @@ pub fn export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
         f.tr.t("export-title")
     };
 
-    egui::Window::new(&header_title)
-        .id(egui::Id::unique("export-sheet-window"))
-        .collapsible(false)
-        .resizable(false)
-        .title_bar(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -24.0])
-        .fixed_size([444.0, 0.0])
-        .frame(sheet_frame(p))
-        .show(ctx, |ui| {
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::fixed("export-sheet-window", None, 444.0),
+        |ui, _handle| {
             // Sheet header.
             ui.horizontal(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -3990,7 +4062,7 @@ pub fn export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if sheet_secondary_button(ui, p, &f.tr.t("export-choose-folder")).clicked() {
+                    if design::button_secondary(ui, p, &f.tr.t("export-choose-folder")).clicked() {
                         out.actions.push(Action::PickExportDestination);
                     }
                 });
@@ -4014,7 +4086,7 @@ pub fn export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if sheet_primary_button(ui, p, &f.tr.t("export-run"), can_export).clicked()
+                    if design::button_primary_enabled(ui, p, &f.tr.t("export-run"), can_export).clicked()
                         && let Some(destination) = st.export_sheet.destination.clone()
                     {
                         out.actions.push(Action::RunExport {
@@ -4027,14 +4099,15 @@ pub fn export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
                             filename: st.export_sheet.filename.trim().to_owned(),
                         });
                     }
-                    if sheet_secondary_button(ui, p, &f.tr.t("export-cancel")).clicked() {
+                    if design::button_secondary(ui, p, &f.tr.t("export-cancel")).clicked() {
                         close = true;
                     }
                 });
             });
-        });
+        },
+    );
 
-    if close {
+    if close || outcome.dismissed {
         st.export_sheet.open = false;
     }
 }
@@ -4042,6 +4115,40 @@ pub fn export_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, out: 
 // ============================================================================
 // 5. Selective Paste Adjustments Sheet (`⌥⇧⌘V`)
 // ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteCatCheckState {
+    None,
+    Some,
+    All,
+}
+
+fn paste_tri_state_checkbox(ui: &mut Ui, p: &Palette, state: PasteCatCheckState) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(14.5), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let radius = CornerRadius::same(4);
+        match state {
+            PasteCatCheckState::None => {
+                let fill = if p.dark { Color32::from_rgb(0x22, 0x22, 0x26) } else { Color32::WHITE };
+                ui.painter().rect_filled(rect, radius, fill);
+                ui.painter()
+                    .rect_stroke(rect, radius, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
+            }
+            PasteCatCheckState::Some => {
+                ui.painter().rect_filled(rect, radius, p.accent);
+                ui.painter().line_segment(
+                    [Pos2::new(rect.left() + 3.5, rect.center().y), Pos2::new(rect.right() - 3.5, rect.center().y)],
+                    Stroke::new(1.8, p.on_accent),
+                );
+            }
+            PasteCatCheckState::All => {
+                ui.painter().rect_filled(rect, radius, p.accent);
+                icons::paint(ui.painter(), rect.shrink(2.5), Icon::Check, p.on_accent);
+            }
+        }
+    }
+    resp
+}
 
 /// Centered macOS modal sheet for selectively pasting copied adjustments
 /// (`st.paste_sheet.open`) across all 28 `PasteToolGroup`s grouped by category.
@@ -4089,19 +4196,12 @@ pub fn paste_edits_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, 
 
     let p = f.palette;
     let mut close = false;
-    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        close = true;
-    }
 
-    egui::Window::new(f.tr.t("inspector-paste-edits"))
-        .id(egui::Id::unique("paste-edits-sheet-window"))
-        .collapsible(false)
-        .resizable(false)
-        .title_bar(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -16.0])
-        .fixed_size([388.0, 0.0])
-        .frame(sheet_frame(p))
-        .show(ctx, |ui| {
+    let outcome = design::modal_sheet_frame(
+        ctx,
+        p,
+        ModalSheetConfig::fixed("paste-edits-sheet-window", None, 388.0),
+        |ui, _handle| {
             // Sheet header.
             ui.horizontal(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -4166,26 +4266,39 @@ pub fn paste_edits_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, 
                         let cat_mask: u32 = cat_groups.iter().fold(0u32, |m, g| m | g.bit());
                         let checked_in_cat = (st.paste_sheet.tool_mask & cat_mask).count_ones() as usize;
                         let all_checked = checked_in_cat == cat_groups.len();
-                        let some_checked = checked_in_cat > 0 && !all_checked;
-                        let prefix = if all_checked {
-                            "☑ "
-                        } else if some_checked {
-                            "⊟ "
+                        let check_state = if all_checked {
+                            PasteCatCheckState::All
+                        } else if checked_in_cat > 0 {
+                            PasteCatCheckState::Some
                         } else {
-                            "☐ "
+                            PasteCatCheckState::None
                         };
-                        let cat_resp = ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(format!("{prefix}{cat}"))
-                                        .font(FontId::new(11.0, semibold()))
-                                        .color(if all_checked || some_checked { p.text } else { p.secondary }),
+                        let mut toggled_cat = false;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            if paste_tri_state_checkbox(ui, p, check_state)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Toggle all tools in this category")
+                                .clicked()
+                            {
+                                toggled_cat = true;
+                            }
+                            let lbl_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(cat)
+                                            .font(FontId::new(11.5, semibold()))
+                                            .color(if check_state != PasteCatCheckState::None { p.text } else { p.secondary }),
+                                    )
+                                    .sense(Sense::click()),
                                 )
-                                .sense(Sense::click()),
-                            )
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Toggle all tools in this category");
-                        if cat_resp.clicked() {
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Toggle all tools in this category");
+                            if lbl_resp.clicked() {
+                                toggled_cat = true;
+                            }
+                        });
+                        if toggled_cat {
                             st.paste_sheet.use_tool_mask = true;
                             if all_checked {
                                 st.paste_sheet.tool_mask &= !cat_mask;
@@ -4218,19 +4331,20 @@ pub fn paste_edits_sheet(ctx: &egui::Context, st: &mut WindowUi, f: &Frame<'_>, 
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if sheet_primary_button(ui, p, &apply_label, any_selected).clicked() || enter_apply {
+                    if design::button_primary_enabled(ui, p, &apply_label, any_selected).clicked() || enter_apply {
                         st.paste_sheet.use_tool_mask = true;
                         out.actions.push(Action::PasteEditsSelective(st.paste_sheet.clone()));
                         close = true;
                     }
-                    if sheet_secondary_button(ui, p, &f.tr.t("export-cancel")).clicked() {
+                    if design::button_secondary(ui, p, &f.tr.t("export-cancel")).clicked() {
                         close = true;
                     }
                 });
             });
-        });
+        },
+    );
 
-    if close {
+    if close || outcome.dismissed {
         st.paste_sheet.open = false;
     }
 }
@@ -4253,57 +4367,6 @@ fn sheet_hairline(ui: &mut Ui, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.hairline));
     ui.add_space(10.0);
-}
-
-fn sheet_primary_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> Response {
-    let font = FontId::new(12.5, semibold());
-    let fg = if enabled { p.on_accent } else { p.tertiary };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
-    let size = Vec2::new((galley.size().x + 24.0).max(76.0), 28.0);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
-
-    if ui.is_rect_visible(rect) {
-        let radius = CornerRadius::same(7);
-        let fill = if !enabled {
-            if p.dark { Color32::from_white_alpha(16) } else { Color32::from_black_alpha(16) }
-        } else if resp.is_pointer_button_down_on() {
-            p.accent.gamma_multiply(0.84)
-        } else if resp.hovered() {
-            p.accent.gamma_multiply(1.08)
-        } else {
-            p.accent
-        };
-        ui.painter().rect_filled(rect, radius, fill);
-        let pos = Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
-        ui.painter().galley(pos, galley, fg);
-    }
-
-    resp
-}
-
-fn sheet_secondary_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
-    let font = FontId::new(12.5, FontFamily::Proportional);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, p.text);
-    let size = Vec2::new((galley.size().x + 22.0).max(72.0), 28.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-
-    if ui.is_rect_visible(rect) {
-        let radius = CornerRadius::same(7);
-        let fill = if resp.is_pointer_button_down_on() {
-            p.pill_active
-        } else if resp.hovered() {
-            if p.dark { Color32::from_rgb(0x45, 0x45, 0x4b) } else { Color32::from_rgb(0xe6, 0xe6, 0xeb) }
-        } else {
-            p.pill_bg
-        };
-        ui.painter().rect_filled(rect, radius, fill);
-        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.pill_stroke), StrokeKind::Inside);
-        let pos = Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
-        ui.painter().galley(pos, galley, p.text);
-    }
-
-    resp
 }
 
 fn mac_paste_tool_row(

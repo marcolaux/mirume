@@ -96,7 +96,7 @@ use mirume_viewer::{
 use winit::application::ApplicationHandler;
 #[cfg(not(target_os = "macos"))]
 use winit::event::MouseScrollDelta;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
@@ -1919,6 +1919,8 @@ struct Win {
     last_thumb_scroll: f64,
     thumb_scroll_dir: f64,
     viewer: ViewerModel,
+    viewer_pointer_down: bool,
+    viewer_pan_dragging: bool,
     extra_grids: HashMap<u64, SecondaryGridPane>,
     extra_viewers: HashMap<u64, SecondaryViewerPane>,
     marquee_base_selection: Option<(egui::Pos2, f64, GridSelection)>,
@@ -4975,6 +4977,8 @@ impl App {
             last_thumb_scroll: 0.0,
             thumb_scroll_dir: 1.0,
             viewer,
+            viewer_pointer_down: false,
+            viewer_pan_dragging: false,
             extra_grids: HashMap::new(),
             extra_viewers: HashMap::new(),
             marquee_base_selection: None,
@@ -5551,11 +5555,21 @@ impl App {
         win.dirty = false;
         win.next_repaint = None;
 
-        // Eased grid zoom and viewer zoom: advance to now, keep frames coming until settled.
+        // 120 Hz eased grid scroll/zoom and viewer zoom/pan-inertia: advance to now until settled.
         {
             let now = Instant::now();
-            let grid_moving = win.grid.tick(now);
-            let viewer_moving = win.viewer.tick_zoom(now);
+            let mut grid_moving = win.grid.tick(now);
+            for sec in win.extra_grids.values_mut() {
+                if sec.grid.tick(now) {
+                    grid_moving = true;
+                }
+            }
+            let mut viewer_moving = win.viewer.tick(now);
+            for sec in win.extra_viewers.values_mut() {
+                if sec.viewer.tick(now) {
+                    viewer_moving = true;
+                }
+            }
             if grid_moving || viewer_moving {
                 win.dirty = true;
             }
@@ -6829,7 +6843,18 @@ impl App {
                         }
                     }
                 }
-                Action::CopyText(text) => self.copy_text_for_window(id, &text),
+                Action::CopyText(text) => {
+                    self.copy_text_for_window(id, &text);
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let msg = if text.contains('/') || text.contains('\\') {
+                            "Copied path"
+                        } else {
+                            "Copied filename"
+                        };
+                        win.ui.push_toast(msg);
+                        win.dirty = true;
+                    }
+                }
                 Action::CopyMediaToClipboard => self.copy_selected_media_to_clipboard(id),
                 Action::CopyFilenameToClipboard => self.copy_selected_filenames_to_clipboard(id),
                 Action::CopyPathToClipboard => self.copy_selected_paths_to_clipboard(id),
@@ -7133,10 +7158,28 @@ impl App {
                         .map(|k| self.snapshot.master_file_key(k))
                         .filter(|k| seen.insert(*k))
                         .collect();
+                    let added_count = masters.len();
+                    let album_name = self
+                        .snapshot
+                        .sidebar_data
+                        .albums
+                        .iter()
+                        .find(|a| a.key == album_key)
+                        .map(|a| a.name.clone());
                     self.snapshot.patch_album_members_in_memory(album_key, &masters, true);
                     self.db_writer.submit(&self.library, move |lib| {
                         let _ = lib.add_to_album_batch(album_key, &masters);
                     });
+                    if added_count > 0
+                        && let Some(win) = self.windows.get_mut(&id)
+                    {
+                        let msg = match album_name {
+                            Some(name) => format!("Added to {name}"),
+                            None => "Added to album".to_owned(),
+                        };
+                        win.ui.push_toast(msg);
+                        win.dirty = true;
+                    }
                     self.sync_windows_from_current_snapshot();
                     self.refresh_snapshot(None);
                 }
@@ -7728,15 +7771,17 @@ impl App {
                 }
                 Action::GridScrollFraction(frac) => {
                     if let Some(win) = self.windows.get_mut(&id) {
+                        let rm = win.ui.extra.reduce_motion;
+                        let now = Instant::now();
                         let unfocused_grid_pid = win
                             .pane_at_pointer(Some(PaneContentKind::Grid))
                             .filter(|&pid| pid != win.workspace.focused_pane_id);
                         if let Some(pid) = unfocused_grid_pid
                             && let Some(sec) = win.extra_grids.get_mut(&pid)
                         {
-                            sec.grid.set_scroll_fraction(f64::from(frac));
+                            sec.grid.set_scroll_fraction_eased(f64::from(frac), rm, now);
                         } else {
-                            win.grid.set_scroll_fraction(f64::from(frac));
+                            win.grid.set_scroll_fraction_eased(f64::from(frac), rm, now);
                         }
                         win.dirty = true;
                     }
@@ -7778,7 +7823,10 @@ impl App {
                             GridKey::PageUp => Nav::PageUp,
                             GridKey::PageDown => Nav::PageDown,
                         };
-                        if let Some(target) = win.grid.navigate(nav, GridModifiers { extend: shift, toggle }) {
+                        let rm = win.ui.extra.reduce_motion;
+                        if let Some(target) =
+                            win.grid.navigate_eased(nav, GridModifiers { extend: shift, toggle }, rm, Instant::now())
+                        {
                             win.set_selected(&self.snapshot, Some(target as usize), false);
                         }
                         win.ui.focus_area = KeyboardFocusArea::Grid;
@@ -7848,6 +7896,8 @@ impl App {
                 }
                 Action::ViewerClose => {
                     if let Some(win) = self.windows.get_mut(&id) {
+                        win.viewer_pan_dragging = false;
+                        win.viewer.stop_pan_inertia();
                         win.tab_mut().viewing = false;
                         win.ui.focus_mode = false;
                         win.ui.focus_area = KeyboardFocusArea::Grid;
@@ -7859,6 +7909,7 @@ impl App {
                 Action::ViewerToggleZoom { pos } => {
                     let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
+                        win.viewer_pan_dragging = false;
                         if let Some(pid) = win.pane_at_pointer(Some(PaneContentKind::Viewer)) {
                             win.focus_pane_preserving_state(&self.snapshot, snap_rev, pid);
                         }
@@ -7878,6 +7929,7 @@ impl App {
                 }
                 Action::ViewerSetFit => {
                     if let Some(win) = self.windows.get_mut(&id) {
+                        win.viewer_pan_dragging = false;
                         match win.viewer_zoom_geometry() {
                             Some((vp, img, _)) if !win.ui.extra.reduce_motion => {
                                 win.viewer.animate_fit(vp, img, Instant::now());
@@ -7889,6 +7941,7 @@ impl App {
                 }
                 Action::ViewerSetActual => {
                     if let Some(win) = self.windows.get_mut(&id) {
+                        win.viewer_pan_dragging = false;
                         match win.viewer_zoom_geometry() {
                             Some((vp, img, _)) if !win.ui.extra.reduce_motion => {
                                 win.viewer.animate_actual_size(vp, img, Instant::now());
@@ -7902,6 +7955,8 @@ impl App {
                     if let Some(win) = self.windows.get_mut(&id)
                         && let Some(rect) = win.viewer_rect_pts.or(win.content_rect_pts)
                     {
+                        win.viewer_pan_dragging = false;
+                        win.viewer.stop_pan_inertia();
                         let s = win.window.scale_factor() as f32;
                         let vp = [rect.width() * s, rect.height() * s];
                         let img = win.viewer_image_px();
@@ -7912,6 +7967,7 @@ impl App {
                 Action::ViewerZoom { factor, pos } => {
                     let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
+                        win.viewer_pan_dragging = false;
                         if let Some(pid) = win.pane_at_pointer(Some(PaneContentKind::Viewer)) {
                             win.focus_pane_preserving_state(&self.snapshot, snap_rev, pid);
                         }
@@ -7927,6 +7983,7 @@ impl App {
                 Action::ViewerZoomStep { factor, pos } => {
                     let snap_rev = self.library.revision();
                     if let Some(win) = self.windows.get_mut(&id) {
+                        win.viewer_pan_dragging = false;
                         if let Some(pid) = win.pane_at_pointer(Some(PaneContentKind::Viewer)) {
                             win.focus_pane_preserving_state(&self.snapshot, snap_rev, pid);
                         }
@@ -7951,7 +8008,24 @@ impl App {
                             let s = win.window.scale_factor() as f32;
                             let vp = [rect.width() * s, rect.height() * s];
                             let img = win.viewer_image_px();
-                            win.viewer.pan_by([delta[0] * s, delta[1] * s], vp, img);
+                            let delta_px = [delta[0] * s, delta[1] * s];
+                            let pointer_drag = win.viewer_pointer_down
+                                || win.ctx.input(|i| {
+                                    i.pointer.button_down(egui::PointerButton::Primary)
+                                        || i.pointer.button_down(egui::PointerButton::Middle)
+                                });
+                            if pointer_drag {
+                                let now = Instant::now();
+                                if !win.viewer_pan_dragging {
+                                    win.viewer.begin_pan_drag(now);
+                                    win.viewer_pan_dragging = true;
+                                }
+                                win.viewer.pan_drag_by(delta_px, vp, img, now);
+                            } else {
+                                win.viewer_pan_dragging = false;
+                                win.viewer.stop_pan_inertia();
+                                win.viewer.pan_by(delta_px, vp, img);
+                            }
                             win.dirty = true;
                         }
                     }
@@ -8105,10 +8179,25 @@ impl App {
                 Action::DevelopCommit(recipe) => {
                     let lib = Arc::clone(&self.library);
                     let mut edited: Option<(i64, bool)> = None;
-                    if let Some(win) = self.windows.get_mut(&id)
-                        && win.commit_recipe(&lib, recipe).is_some()
-                    {
-                        edited = win.active_edit.as_ref().map(|e| (e.item_key, !e.recipe.normalized().is_identity()));
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        let prev_layer_counts = win.active_edit.as_ref().map(|e| {
+                            let layers = e.recipe.effective_mask_layers();
+                            let comps: usize = layers.iter().map(|l| l.mask.components.len()).sum();
+                            (layers.len(), comps)
+                        });
+                        let next_layers = recipe.effective_mask_layers();
+                        let next_layer_count = next_layers.len();
+                        let next_comp_count: usize = next_layers.iter().map(|l| l.mask.components.len()).sum();
+                        if win.commit_recipe(&lib, recipe).is_some() {
+                            if let Some((prev_l, prev_c)) = prev_layer_counts {
+                                if prev_l > next_layer_count {
+                                    win.ui.push_toast("Deleted layer");
+                                } else if prev_l == next_layer_count && prev_c > next_comp_count {
+                                    win.ui.push_toast("Removed mask");
+                                }
+                            }
+                            edited = win.active_edit.as_ref().map(|e| (e.item_key, !e.recipe.normalized().is_identity()));
+                        }
                     }
                     // The edit badge follows at once; the library reload waits for the burst to settle.
                     if let Some((item_key, has_edit)) = edited {
@@ -8143,17 +8232,34 @@ impl App {
                 }
                 Action::DevelopReset => {
                     let lib = Arc::clone(&self.library);
-                    if let Some(win) = self.windows.get_mut(&id) {
-                        win.commit_recipe(&lib, EditRecipe::default());
+                    if let Some(win) = self.windows.get_mut(&id)
+                        && win.commit_recipe(&lib, EditRecipe::default()).is_some()
+                    {
+                        win.ui.push_toast("Reset edits");
                     }
                 }
                 Action::DevelopSyncToSelected => {
-                    let src_opt = self
+                    let (src_opt, sel_count) = self
                         .windows
                         .get(&id)
-                        .and_then(|win| win.active_edit.as_ref().map(|e| e.recipe.normalized()));
+                        .map(|win| {
+                            (
+                                win.active_edit.as_ref().map(|e| e.recipe.normalized()),
+                                win.selected_file_keys().len().max(1),
+                            )
+                        })
+                        .unwrap_or((None, 0));
                     if let Some(src) = src_opt {
                         self.apply_recipe_to_window_selection(id, |_, _| src.clone());
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            let msg = if sel_count > 1 {
+                                format!("Synced edits to {sel_count} photos")
+                            } else {
+                                "Synced edits".to_owned()
+                            };
+                            win.ui.push_toast(msg);
+                            win.dirty = true;
+                        }
                     }
                 }
                 Action::AutoLight => self.run_auto_light(id),
@@ -8416,11 +8522,18 @@ impl App {
                         .and_then(|w| w.active_edit.as_ref().map(|e| e.recipe.normalized()))
                     {
                         self.copied_recipe = Some(recipe);
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.ui.push_toast("Copied edits");
+                        }
                         self.mark_all_dirty();
                     }
                 }
                 Action::PasteEditsAll => {
                     if let Some(src) = self.copied_recipe.clone() {
+                        let sel_count = self
+                            .windows
+                            .get(&id)
+                            .map_or(0, |w| w.selected_file_keys().len().max(usize::from(w.active_edit.is_some())));
                         // Safe quick-paste: exclude Crop, Rotation/Flip, Keystone, and Mask Layers
                         // by default so `⇧⌘V` never wrecks crops or painted masks across a batch.
                         let excluded = mirume_ui::state::PasteToolGroup::Crop.bit()
@@ -8435,13 +8548,39 @@ impl App {
                         self.apply_recipe_to_window_selection(id, |_, current| {
                             apply_selective_paste(current, &src, &safe_opts)
                         });
+                        if sel_count > 0
+                            && let Some(win) = self.windows.get_mut(&id)
+                        {
+                            let msg = if sel_count > 1 {
+                                format!("Pasted edits to {sel_count} photos")
+                            } else {
+                                "Pasted edits".to_owned()
+                            };
+                            win.ui.push_toast(msg);
+                            win.dirty = true;
+                        }
                     }
                 }
                 Action::PasteEditsSelective(opts) => {
                     if let Some(src) = self.copied_recipe.clone() {
+                        let sel_count = self
+                            .windows
+                            .get(&id)
+                            .map_or(0, |w| w.selected_file_keys().len().max(usize::from(w.active_edit.is_some())));
                         self.apply_recipe_to_window_selection(id, |_, current| {
                             apply_selective_paste(current, &src, &opts)
                         });
+                        if sel_count > 0
+                            && let Some(win) = self.windows.get_mut(&id)
+                        {
+                            let msg = if sel_count > 1 {
+                                format!("Pasted edits to {sel_count} photos")
+                            } else {
+                                "Pasted edits".to_owned()
+                            };
+                            win.ui.push_toast(msg);
+                            win.dirty = true;
+                        }
                     }
                 }
                 Action::CreateSnapshot(name) => {
@@ -9509,10 +9648,28 @@ impl App {
                         .map(|k| self.snapshot.master_file_key(*k))
                         .filter(|k| seen.insert(*k))
                         .collect();
+                    let added_count = masters.len();
+                    let album_name = self
+                        .snapshot
+                        .sidebar_data
+                        .albums
+                        .iter()
+                        .find(|a| a.key == album_key)
+                        .map(|a| a.name.clone());
                     self.snapshot.patch_album_members_in_memory(album_key, &masters, true);
                     self.db_writer.submit(&self.library, move |lib| {
                         let _ = lib.add_to_album_batch(album_key, &masters);
                     });
+                    if added_count > 0
+                        && let Some(win) = self.windows.get_mut(&id)
+                    {
+                        let msg = match album_name {
+                            Some(name) => format!("Added to {name}"),
+                            None => "Added to album".to_owned(),
+                        };
+                        win.ui.push_toast(msg);
+                        win.dirty = true;
+                    }
                     self.sync_windows_from_current_snapshot();
                     self.refresh_snapshot(None);
                 }
@@ -10072,8 +10229,9 @@ impl App {
                             None
                         };
                         if let Some(target) = target_idx {
+                            let rm = win.ui.extra.reduce_motion;
                             win.set_selected(&self.snapshot, Some(target), true);
-                            win.grid.reveal(target as u32);
+                            win.grid.reveal_eased(target as u32, rm, Instant::now());
                         }
                     }
                 }
@@ -10173,12 +10331,14 @@ impl App {
                             };
 
                             // Update linked Grid pane.
+                            let rm = win.ui.extra.reduce_motion;
+                            let now = Instant::now();
                             if grid_pid == win.workspace.focused_pane_id {
                                 apply_grid_selection(&mut win.grid, &win.items, new_primary, &new_keys);
                                 win.selected =
                                     new_primary.and_then(|pk| win.items.iter().position(|it| it.key == pk));
                                 if double && let Some(idx) = win.selected {
-                                    win.grid.reveal(idx as u32);
+                                    win.grid.reveal_eased(idx as u32, rm, now);
                                 }
                                 win.tab_mut().selected_key = new_primary;
                                 win.tab_mut().selected_keys = new_keys.clone();
@@ -10197,7 +10357,7 @@ impl App {
                                         && let Some(pk) = new_primary
                                         && let Some(idx) = sec.items.iter().position(|it| it.key == pk)
                                     {
-                                        sec.grid.reveal(idx as u32);
+                                        sec.grid.reveal_eased(idx as u32, rm, now);
                                     }
                                 }
                             }
@@ -10744,7 +10904,17 @@ impl App {
             })
             .unwrap_or_default();
         if !paths.is_empty() {
+            let count = paths.len();
             self.copy_text_for_window(id, &paths.join("\n"));
+            if let Some(win) = self.windows.get_mut(&id) {
+                let msg = if count > 1 {
+                    format!("Copied {count} paths")
+                } else {
+                    "Copied path".to_owned()
+                };
+                win.ui.push_toast(msg);
+                win.dirty = true;
+            }
         }
     }
 
@@ -13380,6 +13550,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested => self.close_window(event_loop, id),
+            WindowEvent::Focused(false) => {
+                win.viewer_pointer_down = false;
+                win.viewer_pan_dragging = false;
+                win.viewer.stop_pan_inertia();
+            }
             WindowEvent::Focused(true) => {
                 self.focused = Some(id);
                 self.refresh_look();
@@ -13437,7 +13612,35 @@ impl ApplicationHandler<UserEvent> for App {
                 let copy_and_import = win.last_cursor_x_frac < 0.5;
                 self.pending_drops.push((Some(id), path, copy_and_import));
             }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if matches!(button, MouseButton::Left | MouseButton::Middle) {
+                    match state {
+                        ElementState::Pressed => {
+                            win.viewer_pointer_down = true;
+                            if win.viewer.is_pan_inertia_animating() {
+                                win.viewer.stop_pan_inertia();
+                                win.dirty = true;
+                            }
+                        }
+                        ElementState::Released => {
+                            win.viewer_pointer_down = false;
+                            if win.viewer_pan_dragging {
+                                win.viewer_pan_dragging = false;
+                                if let Some((vp, img, _)) = win.viewer_zoom_geometry() {
+                                    let rm = win.ui.extra.reduce_motion;
+                                    if win.viewer.end_pan_drag(vp, img, rm, Instant::now()) {
+                                        win.dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
+                if win.viewer.is_pan_inertia_animating() {
+                    win.viewer.stop_pan_inertia();
+                }
                 #[cfg(target_os = "macos")]
                 {
                     let _ = delta;
@@ -14256,6 +14459,7 @@ impl ApplicationHandler<UserEvent> for App {
                     win.tab_mut().selected_key = Some(vc_key);
                     win.active_copy_id = Some(copy_id);
                     win.selected_meta = None;
+                    win.ui.push_toast("Created virtual copy");
                     win.dirty = true;
                 }
                 self.refresh_snapshot(None);
@@ -14498,7 +14702,12 @@ impl ApplicationHandler<UserEvent> for App {
                     wake = Some(wake.map_or(due, |w| w.min(due)));
                 }
             }
-            if win.next_repaint.is_some_and(|t| now >= t) {
+            if win.next_repaint.is_some_and(|t| now >= t)
+                || win.viewer.is_animating()
+                || win.grid.is_animating()
+                || win.extra_grids.values().any(|g| g.grid.is_animating())
+                || win.extra_viewers.values().any(|v| v.viewer.is_animating())
+            {
                 win.dirty = true;
             }
             if win.dirty {

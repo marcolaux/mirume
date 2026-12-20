@@ -305,13 +305,34 @@ pub fn show_grid_pane_with_insets(
         top = r.max.y;
     }
 
-    if st.confirm_empty_bin && top < area.max.y {
-        let h = NOTICE_BAR_HEIGHT.min(area.max.y - top);
-        let r = Rect::from_min_max(Pos2::new(area.min.x, top), Pos2::new(area.max.x, top + h));
-        ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
-            empty_bin_confirm_banner(ui, st, f, out);
-        });
-        top = r.max.y;
+    if st.confirm_empty_bin && (st.rendering_pane_focused || st.rendering_pane_id.is_none()) {
+        let bin_count = f.sidebar_data.binned_count;
+        let body = if bin_count > 0 {
+            format!(
+                "This will permanently delete {bin_count} item{} in the Bin and cannot be undone.",
+                if bin_count == 1 { "" } else { "s" }
+            )
+        } else {
+            "This will permanently delete all items in the Bin and cannot be undone.".to_owned()
+        };
+        match crate::design::confirm_destructive_sheet(
+            ui.ctx(),
+            p,
+            "confirm-empty-bin",
+            "Empty Bin?",
+            &body,
+            "Empty Bin",
+            &f.tr.t("export-cancel"),
+        ) {
+            crate::design::ConfirmOutcome::Confirmed => {
+                st.confirm_empty_bin = false;
+                out.actions.push(Action::EmptyBin);
+            }
+            crate::design::ConfirmOutcome::Cancelled => {
+                st.confirm_empty_bin = false;
+            }
+            crate::design::ConfirmOutcome::Pending => {}
+        }
     }
 
     if ui.is_rect_visible(area) {
@@ -463,6 +484,7 @@ pub fn header_bar_with_insets(
                 interactive_rects.push(rating_btn.rect);
                 Popup::menu(&rating_btn)
                     .id(ui.make_persistent_id("grid-header-rating-popover"))
+                    .style(crate::design::macos_menu_style(p))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(204.0);
@@ -474,6 +496,7 @@ pub fn header_bar_with_insets(
                 interactive_rects.push(kind_btn.rect);
                 Popup::menu(&kind_btn)
                     .id(ui.make_persistent_id("grid-header-kind-popover"))
+                    .style(crate::design::macos_menu_style(p))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(188.0);
@@ -485,6 +508,7 @@ pub fn header_bar_with_insets(
                 interactive_rects.push(color_btn.rect);
                 Popup::menu(&color_btn)
                     .id(ui.make_persistent_id("grid-header-color-popover"))
+                    .style(crate::design::macos_menu_style(p))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(194.0);
@@ -496,6 +520,7 @@ pub fn header_bar_with_insets(
                 interactive_rects.push(tags_btn.rect);
                 Popup::menu(&tags_btn)
                     .id(ui.make_persistent_id("grid-header-tags-popover"))
+                    .style(crate::design::macos_menu_style(p))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(196.0);
@@ -514,6 +539,7 @@ pub fn header_bar_with_insets(
                 interactive_rects.push(filter_btn.rect);
                 Popup::menu(&filter_btn)
                     .id(ui.make_persistent_id("grid-header-filter-popover"))
+                    .style(crate::design::macos_menu_style(p))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(236.0);
@@ -526,6 +552,7 @@ pub fn header_bar_with_insets(
                 interactive_rects.push(fv_btn.rect);
                 Popup::menu(&fv_btn)
                     .id(ui.make_persistent_id("grid-header-filter-view-popover"))
+                    .style(crate::design::macos_menu_style(p))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(244.0);
@@ -545,6 +572,7 @@ pub fn header_bar_with_insets(
                 interactive_rects.push(sort_btn.rect);
                 Popup::menu(&sort_btn)
                     .id(ui.make_persistent_id("grid-header-sort-popover"))
+                    .style(crate::design::macos_menu_style(p))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(152.0);
@@ -582,6 +610,7 @@ pub fn header_bar_with_insets(
                     }
                     Popup::menu(&search_btn)
                         .id(ui.make_persistent_id("grid-header-search-popover"))
+                        .style(crate::design::macos_menu_style(p))
                         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
                             let req = st.search_focus_requested;
@@ -609,6 +638,7 @@ pub fn header_bar_with_insets(
                     interactive_rects.push(size_btn.rect);
                     Popup::menu(&size_btn)
                         .id(ui.make_persistent_id("grid-header-size-popover"))
+                        .style(crate::design::macos_menu_style(p))
                         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
                             ui.set_min_width(188.0);
@@ -844,12 +874,8 @@ fn render_tile_size_row(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Outpu
                 Icon::Grid,
                 sm_fg,
             );
-            if sm_resp.clicked() {
-                let next = (tile - 24.0).clamp(64.0, 320.0);
-                if (next - tile).abs() > 0.25 {
-                    out.actions.push(Action::GridTileSize(next));
-                    tile = next;
-                }
+            if sm_resp.clicked() && tile > 64.25 {
+                out.actions.push(Action::GridZoom { factor: 1.0 / GRID_ZOOM_STEP, pos: None });
             }
 
             if mini_tile_slider(ui, p, &mut tile, 64.0..=320.0, slider_w) {
@@ -864,11 +890,8 @@ fn render_tile_size_row(ui: &mut Ui, p: &Palette, f: &Frame<'_>, out: &mut Outpu
                 Icon::Grid,
                 lg_fg,
             );
-            if lg_resp.clicked() {
-                let next = (tile + 24.0).clamp(64.0, 320.0);
-                if (next - tile).abs() > 0.25 {
-                    out.actions.push(Action::GridTileSize(next));
-                }
+            if lg_resp.clicked() && tile < 319.75 {
+                out.actions.push(Action::GridZoom { factor: GRID_ZOOM_STEP, pos: None });
             }
         },
     );
@@ -1205,46 +1228,6 @@ fn missing_files_relink_banner(ui: &mut Ui, f: &Frame<'_>, out: &mut Output) {
     );
 }
 
-/// Inline flat `.bar` confirmation banner for `"Empty Bin…"` (`st.confirm_empty_bin`).
-fn empty_bin_confirm_banner(ui: &mut Ui, st: &mut WindowUi, f: &Frame<'_>, out: &mut Output) {
-    let p = f.palette;
-    let cancel_label = f.tr.t("export-cancel");
-    crate::design::notice_bar(
-        ui,
-        p,
-        NOTICE_BAR_HEIGHT,
-        crate::design::SemanticTone::Danger,
-        Icon::Trash,
-        "Permanently delete all items in the Bin?",
-        None,
-        |ui| {
-            if crate::design::button(
-                ui,
-                p,
-                "Empty Bin",
-                crate::design::ButtonVariant::Destructive,
-                crate::design::ButtonSize::Small,
-            )
-            .clicked()
-            {
-                st.confirm_empty_bin = false;
-                out.actions.push(Action::EmptyBin);
-            }
-            if crate::design::button(
-                ui,
-                p,
-                &cancel_label,
-                crate::design::ButtonVariant::Secondary,
-                crate::design::ButtonSize::Small,
-            )
-            .clicked()
-            {
-                st.confirm_empty_bin = false;
-            }
-        },
-    );
-}
-
 /// Renders the `52 pt` left-edge flat `.bar` `DateTimelineScroller` (`DateTimelineScroller.swift` parity).
 pub fn paint_date_timeline(ui: &mut Ui, scrubber_rect: Rect, f: &Frame<'_>, out: &mut Output) {
     paint_date_timeline_with_spans(ui, scrubber_rect, &[], false, f, out);
@@ -1433,25 +1416,30 @@ pub fn paint_date_timeline_with_spans(
         StrokeKind::Inside,
     );
 
-    // Hover date callout pill positioned just to the RIGHT of the 52 pt left track,
-    // and HIDDEN while actively dragging (Swift `DateTimelineScroller.swift:80` parity).
-    let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
-    let show_hover_callout = resp.hovered() && !is_dragging && !pointer_down;
+    // Date callout pill positioned just to the RIGHT of the 52 pt left track,
+    // visible continuously on hover AND while actively dragging/scrubbing.
+    let is_scrubbing = is_dragging || resp.is_pointer_button_down_on();
+    let show_callout = resp.hovered() || is_scrubbing;
     let pill_alpha = theme::anim_bool(
         ui.ctx(),
         resp.id.with("date_pill"),
-        show_hover_callout,
+        show_callout,
         ChromeTiming::QUICK_FADE,
         reduce_motion,
     );
     let last_y_id = resp.id.with("date_pill_y");
-    if let Some(pos) = resp.hover_pos() {
-        ui.ctx().data_mut(|d| d.insert_temp(last_y_id, pos.y));
+    let active_ptr_y = if is_scrubbing {
+        resp.interact_pointer_pos()
+            .or_else(|| ui.ctx().input(|i| i.pointer.latest_pos()))
+            .map(|pos| pos.y)
+    } else {
+        resp.hover_pos().map(|pos| pos.y)
+    };
+    if let Some(y) = active_ptr_y {
+        ui.ctx().data_mut(|d| d.insert_temp(last_y_id, y));
     }
     if pill_alpha > 0.01 {
-        let pointer_y = resp
-            .hover_pos()
-            .map(|pos| pos.y)
+        let pointer_y = active_ptr_y
             .or_else(|| ui.ctx().data(|d| d.get_temp::<f32>(last_y_id)))
             .unwrap_or_else(|| thumb_rect.center().y);
         let hover_frac = ((pointer_y - scrubber_rect.top()) / track_h).clamp(0.0, 1.0);
@@ -2557,52 +2545,46 @@ fn new_album_with_selection_modal(
     let mut commit = false;
     let mut cancel = false;
 
-    egui::Window::new(f.tr.t("ctx-new-album-selection"))
-        .id(modal_id.with("window"))
-        .collapsible(false)
-        .resizable(false)
-        .title_bar(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
-        .fixed_size([300.0, 0.0])
-        .show(ctx, |ui| {
-            ui.add_space(4.0);
+    let outcome = crate::design::modal_sheet_frame(
+        ctx,
+        p,
+        crate::design::ModalSheetConfig::fixed("grid-new-album-selection", None, 320.0),
+        |ui, _handle| {
             ui.label(
                 RichText::new(f.tr.t("ctx-new-album-selection"))
                     .font(FontId::new(14.0, semibold()))
                     .color(p.text),
             );
-            ui.add_space(8.0);
-            let edit_resp = ui.add(
-                egui::TextEdit::singleline(&mut modal.name)
-                    .id(modal_id.with("input"))
-                    .hint_text(f.tr.t("sidebar-new-album"))
-                    .desired_width(ui.available_width()),
+            ui.add_space(10.0);
+            let field = crate::design::text_field_with_config(
+                ui,
+                p,
+                modal_id.with("input"),
+                &mut modal.name,
+                crate::design::TextFieldConfig::new(&f.tr.t("sidebar-new-album"), ui.available_width()),
             );
             if modal.just_opened {
-                edit_resp.request_focus();
+                field.response.request_focus();
                 modal.just_opened = false;
             }
-            if (edit_resp.lost_focus() || edit_resp.has_focus()) && ui.input(|i| i.key_pressed(Key::Enter)) {
+            if field.submitted {
                 commit = true;
             }
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let can_create = !modal.name.trim().is_empty();
-                if ui
-                    .add_enabled(can_create, egui::Button::new(f.tr.t("sidebar-new-album")))
-                    .clicked()
-                {
+                if crate::design::button_primary_enabled(ui, p, &f.tr.t("sidebar-new-album"), can_create).clicked() {
                     commit = true;
                 }
-                if ui.button(f.tr.t("export-cancel")).clicked() {
+                if crate::design::button_secondary(ui, p, &f.tr.t("export-cancel")).clicked() {
                     cancel = true;
                 }
             });
-            ui.add_space(2.0);
-        });
+        },
+    );
 
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+    if outcome.dismissed {
         cancel = true;
     }
 
@@ -3458,10 +3440,11 @@ mod tests {
         warm.textures_delta.clear();
 
         // Verify `render_tile_size_row` places small icon on LEFT (`min`) and large icon on RIGHT (`max`)
-        // even inside an RTL parent! Clicking small icon steps down (-24), clicking large steps up (+24).
+        // even inside an RTL parent! Clicking small icon emits smooth `GridZoom` zoom-out (`1/GRID_ZOOM_STEP`),
+        // clicking large icon emits smooth `GridZoom` zoom-in (`GRID_ZOOM_STEP`).
         let sm_click = Pos2::new(row_rect.left() + 9.0, row_rect.center().y);
         let lg_click = Pos2::new(row_rect.right() - 9.0, row_rect.center().y);
-        for (click_pt, expected_tile) in [(sm_click, 136.0f32), (lg_click, 184.0f32)] {
+        for (click_pt, expected_factor) in [(sm_click, 1.0 / GRID_ZOOM_STEP), (lg_click, GRID_ZOOM_STEP)] {
             let mut click_out = Output::default();
             for (t, pressed) in [(0.02, true), (0.04, false)] {
                 let mut f_step = ctx.run_ui(
@@ -3488,11 +3471,10 @@ mod tests {
                 f_step.textures_delta.clear();
             }
             assert!(
-                click_out
-                    .actions
-                    .iter()
-                    .any(|a| matches!(a, Action::GridTileSize(v) if (*v - expected_tile).abs() < 0.5)),
-                "clicking icon at {click_pt:?} should emit GridTileSize({expected_tile}), got {:?}",
+                click_out.actions.iter().any(
+                    |a| matches!(a, Action::GridZoom { factor, pos: None } if (*factor - expected_factor).abs() < 1e-4)
+                ),
+                "clicking icon at {click_pt:?} should emit GridZoom {{ factor: {expected_factor}, pos: None }}, got {:?}",
                 click_out.actions
             );
         }

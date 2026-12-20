@@ -2745,6 +2745,7 @@ dependencies = [
  "mirume-media",
  "mirume-ml",
  "mirume-session",
+ "mirume-viewer",
  "muda",
  "serde",
  "serde_json",

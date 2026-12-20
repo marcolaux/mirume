@@ -277,6 +277,10 @@ inspector-tab-info = Info
 inspector-tab-edit = Bearbeiten
 inspector-mode-easy = Einfach
 inspector-mode-advanced = Erweitert
+inspector-pill-info = Info
+inspector-pill-edit = Edit
+inspector-pill-easy = Basis
+inspector-pill-pro = Pro
 inspector-histogram = Histogramm
 inspector-exif = EXIF
 inspector-camera = Kamera
@@ -666,3 +670,12 @@ confirm-bin-title-count = { $count ->
    *[other] { $count } Objekte in den Papierkorb legen?
 }
 confirm-bin-body = Originaldateien auf dem Datenträger werden nicht gelöscht. Du kannst Objekte jederzeit aus „Aussortiert“ wiederherstellen.
+confirm-delete-action = Löschen
+confirm-delete-smart-album-title = Intelligentes Album „{ $name }“ löschen?
+confirm-delete-smart-album-body = Nur die Definition des intelligenten Albums wird entfernt. Deine Fotos bleiben unverändert.
+confirm-delete-album-group-title = Gruppe „{ $name }“ löschen?
+confirm-delete-album-group-body = Alben in der Gruppe werden auf die oberste Ebene verschoben. Deine Fotos bleiben unverändert.
+confirm-remove-root-title = „{ $name }“ aus der Mediathek entfernen?
+confirm-remove-root-body = Auf dem Datenträger werden keine Dateien verändert oder gelöscht. Du kannst den Ordner jederzeit wieder hinzufügen.
+confirm-remove-root-action = Ordner entfernen
+confirm-leave-team-body = Die Verbindung zu diesem geteilten Team-Ordner wird getrennt. Deine lokale Mediathek und deine Fotos bleiben unverändert.

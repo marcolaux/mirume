@@ -305,29 +305,172 @@ fn paint_overlay_glass_pill(
     out: &mut Output,
     rect: Rect,
     is_light_surround: bool,
-    glass_active: bool,
+    opacity: f32,
 ) {
-    if glass_active {
-        widgets::emit_glass_pill(out, rect, ui.ctx().pixels_per_point(), is_light_surround, 0.0, 0.0, 1.0);
-    } else {
-        let r = CornerRadius::same(((rect.height() * 0.5).round()).clamp(4.0, 255.0) as u8);
-        let (fill, rim) = if is_light_surround {
-            (Color32::from_rgba_unmultiplied(0xf4, 0xf4, 0xf7, 236), Color32::from_black_alpha(44))
-        } else {
-            (Color32::from_rgba_unmultiplied(0x16, 0x16, 0x1a, 232), Color32::from_white_alpha(44))
-        };
-        ui.painter().rect_filled(rect, r, fill);
-        ui.painter().rect_stroke(rect, r, Stroke::new(1.0, rim), StrokeKind::Inside);
-    }
+    crate::theme::emit_glass_pill(ui, out, rect, is_light_surround, 0.0, 0.0, opacity);
 }
 
 fn layer_slider_stack_rect_id() -> egui::Id {
     egui::Id::unique("mirume-layer-slider-stack-last-rect")
 }
 
+fn active_tool_hud_rect_id() -> egui::Id {
+    egui::Id::unique("mirume-active-tool-hud-rect")
+}
+
 fn pointer_in_layer_slider_stack(ctx: &egui::Context, pos: Pos2) -> bool {
     ctx.data(|d| d.get_temp::<Rect>(layer_slider_stack_rect_id()))
         .is_some_and(|r| r.contains(pos))
+}
+
+fn pointer_in_active_tool_hud(ctx: &egui::Context, pos: Pos2) -> bool {
+    ctx.data(|d| d.get_temp::<Rect>(active_tool_hud_rect_id()))
+        .is_some_and(|r| r.contains(pos))
+}
+
+fn pointer_in_overlay_chrome(ctx: &egui::Context, pos: Pos2) -> bool {
+    pointer_in_layer_slider_stack(ctx, pos) || pointer_in_active_tool_hud(ctx, pos)
+}
+
+/// Returns `(tool_name, shortcut_hints)` for the Liquid Glass floating bottom
+/// Active Canvas Tool HUD (for tools without their own dedicated bottom pill).
+fn active_tool_hud_spec(st: &WindowUi) -> Option<(&'static str, &'static str)> {
+    match st.overlay_tool {
+        OverlayTool::None | OverlayTool::Crop | OverlayTool::Keystone => None,
+        OverlayTool::MaskBrush => Some(if st.brush_erase {
+            ("Eraser", "⌥ Paint · [ ] Size · M Mask · Esc")
+        } else {
+            ("Brush", "⌥ Erase · [ ] Size · M Mask · Esc")
+        }),
+        OverlayTool::Heal => Some(("Heal", "⌥ Source · [ ] Size · Esc")),
+        OverlayTool::Clone => Some(("Clone", "⌥ Source · [ ] Size · Esc")),
+        OverlayTool::MaskLinear => Some(("Linear Gradient", "Drag to place · M Mask · Esc")),
+        OverlayTool::MaskRadial => Some(("Radial Gradient", "Drag to place · M Mask · Esc")),
+        OverlayTool::MaskControlPoint => Some(("Control Point", "Drag to place · M Mask · Esc")),
+        OverlayTool::MaskAiSelect => Some(if st.ai_select_exclude {
+            ("AI Select (−)", "Click to exclude · Esc")
+        } else {
+            ("AI Select", "Click subject · ⌥ Exclude · Esc")
+        }),
+        OverlayTool::EyedropperWb => Some(("WB Eyedropper", "Click neutral area · Esc")),
+        OverlayTool::EyedropperColorRange => Some(("Color Range", "Click color to sample · Esc")),
+        OverlayTool::EyedropperLuminanceRange => Some(("Luma Range", "Click tone to sample · Esc")),
+        OverlayTool::EyedropperSkinTone => Some(("Skin Tone", "Click skin tone · Esc")),
+    }
+}
+
+struct ActiveToolHudLayout {
+    rect: Rect,
+    show_hint: bool,
+    title_font: FontId,
+    hint_font: FontId,
+}
+
+fn layout_active_tool_hud(
+    ui: &Ui,
+    photo_rect: Rect,
+    tool_name: &str,
+    hint: &str,
+) -> Option<ActiveToolHudLayout> {
+    let max_pill_w = (photo_rect.width() - 28.0).max(0.0);
+    if max_pill_w < 110.0 {
+        return None;
+    }
+    let title_font = FontId::new(11.5, semibold());
+    let hint_font = FontId::new(11.0, FontFamily::Proportional);
+    let done_font = FontId::new(10.5, semibold());
+
+    let title_w = ui
+        .painter()
+        .layout_no_wrap(tool_name.to_owned(), title_font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let hint_w = ui
+        .painter()
+        .layout_no_wrap(hint.to_owned(), hint_font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let done_w = ui
+        .painter()
+        .layout_no_wrap("Done".to_owned(), done_font, Color32::WHITE)
+        .size()
+        .x
+        + 14.0;
+
+    let pad_x = 22.0;
+    let dot_and_gap = 6.0 + 6.0;
+    let sep_and_gaps = 6.0 + 5.0 + 6.0;
+    let gap = 6.0;
+    let full_w = pad_x + dot_and_gap + title_w + sep_and_gaps + hint_w + gap + done_w;
+    let compact_w = pad_x + dot_and_gap + title_w + gap + done_w;
+    let show_hint = full_w <= max_pill_w;
+    let pill_w = if show_hint { full_w } else { compact_w }.min(max_pill_w);
+    let pill_h = 34.0;
+    let center_y = (photo_rect.max.y - 14.0 - pill_h * 0.5).max(photo_rect.min.y + 44.0);
+    let rect = Rect::from_center_size(Pos2::new(photo_rect.center().x, center_y), Vec2::new(pill_w, pill_h));
+    Some(ActiveToolHudLayout { rect, show_hint, title_font, hint_font })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_active_tool_hud(
+    ui: &mut Ui,
+    photo_rect: Rect,
+    layout: &ActiveToolHudLayout,
+    tool_name: &str,
+    hint: &str,
+    st: &mut WindowUi,
+    f: &Frame<'_>,
+    out: &mut Output,
+) {
+    let is_light = crate::theme::surround_is_light(f.surround_bg);
+    let glass_p = widgets::glass_ink_palette(f.palette, is_light);
+    let hud_opacity = if st.bare_photo_judging { 0.25 } else { 1.0 };
+    let pill_rect = layout.rect;
+
+    let mut done_clicked = false;
+    ui.scope_builder(UiBuilder::new().max_rect(pill_rect), |ui| {
+        ui.set_clip_rect(photo_rect);
+        ui.multiply_opacity(hud_opacity);
+
+        // Absorb pointer clicks on the pill background so canvas tools underneath never fire.
+        let _bg = ui.interact(
+            pill_rect,
+            ui.make_persistent_id(("overlay-active-tool-hud-bg", st.overlay_tool as u8)),
+            Sense::click(),
+        );
+
+        paint_overlay_glass_pill(ui, out, pill_rect, is_light, hud_opacity);
+
+        let inner = pill_rect.shrink2(Vec2::new(11.0, 2.0));
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                // Subtle active-tool accent indicator dot.
+                let (dot_r, _) = ui.allocate_exact_size(Vec2::new(6.0, 14.0), Sense::hover());
+                ui.painter().circle_filled(dot_r.center(), 3.0, glass_p.accent);
+
+                ui.label(RichText::new(tool_name).font(layout.title_font.clone()).color(glass_p.text));
+
+                if layout.show_hint {
+                    let (sep_r, _) = ui.allocate_exact_size(Vec2::new(5.0, 14.0), Sense::hover());
+                    ui.painter().vline(sep_r.center().x, sep_r.y_range(), Stroke::new(1.0, glass_p.hairline));
+                    ui.label(RichText::new(hint).font(layout.hint_font.clone()).color(glass_p.secondary));
+                }
+
+                if overlay_pill_button(ui, &glass_p, "Done", true).clicked() {
+                    done_clicked = true;
+                }
+            },
+        );
+    });
+
+    if done_clicked {
+        dismiss_overlay_tool(st, out);
+    }
 }
 
 // ---- Swift-parity mask halo/dash/dot/cursor drawing helpers ----------------------
@@ -479,6 +622,19 @@ pub fn show_canvas_overlays(
     }
 
     let image_rect = active_image_rect(photo_rect, st, f);
+    crate::theme::set_liquid_glass_active(ui.ctx(), liquid_glass_active(st, f));
+
+    // Pre-compute the Active Canvas Tool HUD rect before dispatching the active
+    // tool handler so hovering/clicking the HUD pill never fires a canvas dab/pick
+    // even on frame 0.
+    let hud_spec = active_tool_hud_spec(st);
+    let hud_layout = hud_spec.and_then(|(name, hint)| layout_active_tool_hud(ui, photo_rect, name, hint));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            active_tool_hud_rect_id(),
+            hud_layout.as_ref().map_or(Rect::NOTHING, |l| l.rect),
+        );
+    });
 
     // Reset per-frame mask-drag flag; active mask drags set it to true below.
     st.is_mask_dragging = false;
@@ -525,6 +681,15 @@ pub fn show_canvas_overlays(
     };
     if st.overlay_tool != OverlayTool::None && st.overlay_tool != OverlayTool::Crop && st.straighten_dragging {
         paint_straighten_preview_guides(ui, photo_rect, image_rect, f);
+    }
+
+    // Floating Liquid Glass Active Canvas Tool HUD (`Brush`, `Heal`/`Clone`,
+    // `Linear`/`Radial`/`Control Point`, `AI Select`, `Eyedropper`) painted ON TOP
+    // of canvas handles with a prominent 1-click `Done` button.
+    if let Some((tool_name, hint)) = active_tool_hud_spec(st)
+        && let Some(layout) = hud_layout.as_ref()
+    {
+        show_active_tool_hud(ui, photo_rect, layout, tool_name, hint, st, f, out);
     }
 
     // Universal Swift-parity floating on-canvas quick settings (`LayerSliderStack`) for ANY active layer.
@@ -639,9 +804,12 @@ fn paint_rotated_frame_outline(painter: &egui::Painter, image_rect: Rect, angle_
 }
 
 /// Paints the crop border and alignment grid (rule-of-thirds normally, plus a
-/// finer 9×9 leveling grid while actively rotating/straightening).
+/// finer 9×9 leveling grid while actively rotating/straightening) with a crisp
+/// 1 px dark halo behind pure-white lines so they stay legible over bright snow/sky.
 fn paint_crop_grid_and_border(painter: &egui::Painter, crop_rect: Rect, fine_grid: bool) {
+    let dark_halo = Color32::from_black_alpha(150);
     if fine_grid {
+        let fine_halo = Stroke::new(1.6, Color32::from_black_alpha(100));
         let fine_stroke = Stroke::new(0.6, Color32::from_white_alpha(64));
         for i in 1..9 {
             if i % 3 == 0 {
@@ -650,18 +818,24 @@ fn paint_crop_grid_and_border(painter: &egui::Painter, crop_rect: Rect, fine_gri
             let frac = i as f32 / 9.0;
             let gx = crop_rect.min.x + crop_rect.width() * frac;
             let gy = crop_rect.min.y + crop_rect.height() * frac;
+            painter.vline(gx, crop_rect.y_range(), fine_halo);
+            painter.hline(crop_rect.x_range(), gy, fine_halo);
             painter.vline(gx, crop_rect.y_range(), fine_stroke);
             painter.hline(crop_rect.x_range(), gy, fine_stroke);
         }
     }
-    let grid_stroke = Stroke::new(0.8, Color32::from_white_alpha(120));
+    let grid_halo = Stroke::new(2.0, dark_halo);
+    let grid_stroke = Stroke::new(0.8, Color32::from_white_alpha(145));
     for i in 1..=2 {
         let frac = i as f32 / 3.0;
         let gx = crop_rect.min.x + crop_rect.width() * frac;
         let gy = crop_rect.min.y + crop_rect.height() * frac;
+        painter.vline(gx, crop_rect.y_range(), grid_halo);
+        painter.hline(crop_rect.x_range(), gy, grid_halo);
         painter.vline(gx, crop_rect.y_range(), grid_stroke);
         painter.hline(crop_rect.x_range(), gy, grid_stroke);
     }
+    painter.rect_stroke(crop_rect.expand(1.0), CornerRadius::ZERO, Stroke::new(3.5, dark_halo), StrokeKind::Inside);
     painter.rect_stroke(crop_rect, CornerRadius::ZERO, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
 }
 
@@ -747,13 +921,21 @@ fn show_crop_overlay(
         (CropDragPart::Left, Pos2::new(crop_rect.left(), crop_rect.center().y), CursorIcon::ResizeHorizontal),
     ];
 
+    let handle_halo = Color32::from_black_alpha(150);
     for (_, center, _) in handles {
         let hrect = Rect::from_center_size(center, Vec2::splat(CROP_HANDLE_VISUAL));
+        // Crisp 1 px dark halo behind pure-white crop handles for snow/sky legibility.
+        painter.rect_stroke(
+            hrect.expand(1.0),
+            CornerRadius::same(3),
+            Stroke::new(1.0, handle_halo),
+            StrokeKind::Inside,
+        );
         painter.rect_filled(hrect, CornerRadius::same(2), Color32::WHITE);
         painter.rect_stroke(
             hrect,
             CornerRadius::same(2),
-            Stroke::new(1.0, Color32::from_black_alpha(160)),
+            Stroke::new(1.0, handle_halo),
             StrokeKind::Inside,
         );
     }
@@ -1005,9 +1187,8 @@ fn show_crop_overlay(
 
     // Floating Straighten Angle Wheel + Auto / Reset / Done GlassPill.
     let glass_p = widgets::glass_ink_palette(f.palette, is_light);
-    let glass_active = liquid_glass_active(st, f);
 
-    paint_overlay_glass_pill(ui, out, pill_rect, is_light, glass_active);
+    paint_overlay_glass_pill(ui, out, pill_rect, is_light, 1.0);
 
     let mut done_clicked = false;
     ui.scope_builder(
@@ -1272,8 +1453,7 @@ fn show_keystone_overlay(
     // Floating Keystone GlassPill: Apply / Reset / Done.
     let is_light = f.surround_bg.is_light();
     let glass_p = widgets::glass_ink_palette(f.palette, is_light);
-    let glass_active = liquid_glass_active(st, f);
-    paint_overlay_glass_pill(ui, out, pill_rect, is_light, glass_active);
+    paint_overlay_glass_pill(ui, out, pill_rect, is_light, 1.0);
 
     let mut apply_keystone = false;
     let mut dismiss_keystone = false;
@@ -1532,7 +1712,7 @@ fn show_linear_mask_overlay(
         let hover_pos = resp
             .hover_pos()
             .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
-        let over_stack = hover_pos.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+        let over_stack = hover_pos.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
         if !pan_override && resp.hovered() && !over_stack {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
@@ -1543,7 +1723,7 @@ fn show_linear_mask_overlay(
         let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
         if resp.drag_started()
             && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
-            && !pointer_in_layer_slider_stack(ui.ctx(), pos)
+            && !pointer_in_overlay_chrome(ui.ctx(), pos)
         {
             let start_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
             let cs = LinearCreateDragState { start_src, cur_src: start_src };
@@ -1635,8 +1815,8 @@ fn show_linear_mask_overlay(
     let hover_pos = resp
         .hover_pos()
         .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
-    let over_stack = hover_pos.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
-    let started_in_stack = press_origin.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+    let over_stack = hover_pos.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
+    let started_in_stack = press_origin.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
 
     let cur_drag = ui.ctx().data(|d| d.get_temp::<LinearDragState>(state_id));
     let hover_zone = if !over_stack {
@@ -2090,7 +2270,7 @@ fn show_radial_mask_overlay(
         let hover_pos = resp
             .hover_pos()
             .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
-        let over_stack = hover_pos.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+        let over_stack = hover_pos.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
         if !pan_override && resp.hovered() && !over_stack {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
@@ -2101,7 +2281,7 @@ fn show_radial_mask_overlay(
         let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
         if resp.drag_started()
             && let Some(pos) = press_origin.or_else(|| resp.interact_pointer_pos())
-            && !pointer_in_layer_slider_stack(ui.ctx(), pos)
+            && !pointer_in_overlay_chrome(ui.ctx(), pos)
         {
             let center_src = screen_to_source_unclamped(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
             let cs = RadialCreateDragState { center_src, cur_src: center_src };
@@ -2248,8 +2428,8 @@ fn show_radial_mask_overlay(
     let hover_pos = resp
         .hover_pos()
         .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
-    let over_stack = hover_pos.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
-    let started_in_stack = press_origin.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+    let over_stack = hover_pos.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
+    let started_in_stack = press_origin.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
 
     let hover_zone = if !over_stack { hover_pos.map(|p| hit_radial_zone(p, &grad)) } else { None };
 
@@ -2604,7 +2784,7 @@ fn show_brush_overlay(
         .hover_pos()
         .or_else(|| resp.interact_pointer_pos())
         .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
-    let over_stack = brush_cursor_pos.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+    let over_stack = brush_cursor_pos.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
 
     // Swift-parity brush cursor: crosshair + solid outer white/halo ring + dashed inner hardness ring (hidden >=95%).
     if !pan_override
@@ -2626,7 +2806,7 @@ fn show_brush_overlay(
     }
 
     let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
-    let started_in_stack = press_origin.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+    let started_in_stack = press_origin.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
     let mut stroke_open = ui.ctx().data(|d| d.get_temp::<bool>(stroke_open_id).unwrap_or(false));
 
     // Emit initial press point immediately on drag_started (never lose the stroke start!).
@@ -2703,7 +2883,7 @@ fn show_brush_overlay(
     } else if !started_in_stack
         && resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos()
-        && !pointer_in_layer_slider_stack(ui.ctx(), pos)
+        && !pointer_in_overlay_chrome(ui.ctx(), pos)
     {
         let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
         out.actions.push(Action::BrushDab {
@@ -2892,7 +3072,7 @@ fn show_retouch_overlay(
     let retouch_hover = resp
         .hover_pos()
         .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
-    let over_stack = retouch_hover.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+    let over_stack = retouch_hover.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
     let alt = ui.ctx().input(|i| i.modifiers.alt);
 
     // `⌥` + scroll wheel / trackpad adjusts brush radius smoothly in Heal/Clone too.
@@ -2932,14 +3112,14 @@ fn show_retouch_overlay(
     }
 
     let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
-    let started_in_stack = press_origin.is_some_and(|p| pointer_in_layer_slider_stack(ui.ctx(), p));
+    let started_in_stack = press_origin.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
     let mut commit_recipe = false;
     let mut preview_recipe = false;
 
     if !started_in_stack
         && resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos()
-        && !pointer_in_layer_slider_stack(ui.ctx(), pos)
+        && !pointer_in_overlay_chrome(ui.ctx(), pos)
     {
         let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
         if alt {
@@ -3102,14 +3282,16 @@ fn show_eyedropper_overlay(
         ui.make_persistent_id(("overlay-eyedropper", kind)),
         overlay_canvas_sense(ui.ctx(), Sense::click()),
     );
-    if !pan_override && resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-    }
-
     let hover_pos = resp
         .hover_pos()
         .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
+    let over_chrome = hover_pos.is_some_and(|p| pointer_in_overlay_chrome(ui.ctx(), p));
+    if !pan_override && resp.hovered() && !over_chrome {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+    }
+
     if !pan_override
+        && !over_chrome
         && let Some(pos) = hover_pos
         && image_rect.intersect(photo_rect).contains(pos)
     {
@@ -3205,6 +3387,7 @@ fn show_eyedropper_overlay(
 
     if resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos()
+        && !pointer_in_overlay_chrome(ui.ctx(), pos)
     {
         let pt = screen_to_source(pos, image_rect, geom.as_ref(), ks.as_ref(), frame_size);
         match kind {
@@ -3298,14 +3481,14 @@ fn show_ai_select_overlay(
     let hover_pos = resp
         .hover_pos()
         .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| photo_rect.contains(*p)));
-    if !pan_override && resp.hovered() && hover_pos.is_some_and(|p| !pointer_in_layer_slider_stack(ui.ctx(), p)) {
+    if !pan_override && resp.hovered() && hover_pos.is_some_and(|p| !pointer_in_overlay_chrome(ui.ctx(), p)) {
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
     }
 
     let alt = ui.ctx().input(|i| i.modifiers.alt);
     if (resp.clicked() || resp.secondary_clicked())
         && let Some(pos) = resp.interact_pointer_pos()
-        && !pointer_in_layer_slider_stack(ui.ctx(), pos)
+        && !pointer_in_overlay_chrome(ui.ctx(), pos)
     {
         // Clicking within 9 pt of an existing include/exclude dot removes it (Swift parity).
         let removed_inc = sel.include.iter().position(|pt| {

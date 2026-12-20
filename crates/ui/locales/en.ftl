@@ -277,6 +277,10 @@ inspector-tab-info = Info
 inspector-tab-edit = Edit
 inspector-mode-easy = Easy
 inspector-mode-advanced = Advanced
+inspector-pill-info = Info
+inspector-pill-edit = Edit
+inspector-pill-easy = Easy
+inspector-pill-pro = Pro
 inspector-histogram = Histogram
 inspector-exif = EXIF
 inspector-camera = Camera
@@ -666,3 +670,12 @@ confirm-bin-title-count = { $count ->
    *[other] Move { $count } Items to Bin?
 }
 confirm-bin-body = Original files on disk are not deleted. You can restore items from the Bin at any time.
+confirm-delete-action = Delete
+confirm-delete-smart-album-title = Delete Smart Album “{ $name }”?
+confirm-delete-smart-album-body = Only the smart album definition is removed. Your photos are untouched.
+confirm-delete-album-group-title = Delete Group “{ $name }”?
+confirm-delete-album-group-body = Albums inside the group will be moved to the top level. Your photos are untouched.
+confirm-remove-root-title = Remove “{ $name }” from Library?
+confirm-remove-root-body = No files on disk are modified or deleted. You can add the folder back at any time.
+confirm-remove-root-action = Remove Folder
+confirm-leave-team-body = You will disconnect from this shared team folder. Your local library and photos remain untouched.

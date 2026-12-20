@@ -27,12 +27,13 @@ use mirume_develop::{
 };
 use mirume_session::Item as SessionItem;
 
+use crate::design;
 use crate::icons::{self, Icon};
 use crate::state::{
     Action, AdvancedEditTab, BurnEdgesTab, ColorBalanceTab, ColorEditorTab, CurveChannel, EasySection, EditMode,
     FilmLutUi, Frame, LevelsChannelChoice, Output, OverlayTool, WindowUi,
 };
-use crate::theme::{Palette, color_label_rgb, semibold};
+use crate::theme::{Palette, color_label_rgb, lerp_color, semibold};
 use crate::widgets::{self, PrecisionSliderOut, SliderGradient, SliderScale};
 
 const COLOR_LABELS: [&str; 7] = ["red", "orange", "yellow", "green", "blue", "purple", "pink"];
@@ -59,12 +60,10 @@ impl EditDelta {
     }
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |u: u8, v: u8| -> u8 {
-        (f32::from(u) + (f32::from(v) - f32::from(u)) * t).round().clamp(0.0, 255.0) as u8
-    };
-    Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+#[inline]
+fn opaque_tint(p: &Palette, tint: Color32, alpha: f32) -> Color32 {
+    let base = Color32::from_rgb(p.sidebar.r(), p.sidebar.g(), p.sidebar.b());
+    design::blend_over_opaque(base, tint, alpha)
 }
 
 fn compact_pill(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str, active: bool) -> Response {
@@ -78,14 +77,14 @@ fn compact_pill(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str, activ
     if ui.is_rect_visible(rect) {
         let radius = CornerRadius::same(6);
         let bg = if active {
-            p.accent.gamma_multiply(if p.dark { 0.24 } else { 0.14 })
+            opaque_tint(p, p.accent, if p.dark { 0.24 } else { 0.14 })
         } else if resp.hovered() {
             p.hover
         } else {
             p.surface_elevated
         };
         let stroke = if active {
-            Stroke::new(1.0, p.accent.gamma_multiply(0.55))
+            Stroke::new(1.0, opaque_tint(p, p.accent, 0.55))
         } else {
             Stroke::new(1.0, p.hairline)
         };
@@ -476,7 +475,7 @@ fn show_preview_thumb_card(
         let stroke = if active {
             Stroke::new(2.0, p.accent)
         } else if resp.hovered() {
-            Stroke::new(1.2, p.accent.gamma_multiply(0.65))
+            Stroke::new(1.2, opaque_tint(p, p.accent, 0.65))
         } else {
             Stroke::new(1.0, p.hairline)
         };
@@ -610,7 +609,7 @@ pub fn show_advanced_tab_bar_7(ui: &mut Ui, p: &Palette, tab: &mut AdvancedEditT
         painter.rect_filled(
             active_cell.shrink(1.5),
             CornerRadius::same(5),
-            p.accent.gamma_multiply(if p.dark { 0.22 } else { 0.14 }),
+            opaque_tint(p, p.accent, if p.dark { 0.22 } else { 0.14 }),
         );
 
         for (idx, (_t, icon, _tip)) in tabs.iter().enumerate() {
@@ -692,8 +691,8 @@ pub(crate) fn show_advanced_tabs(
 
 fn show_editing_layer_banner(ui: &mut Ui, p: &Palette, layer_name: &str, st: &mut WindowUi, out: &mut Output) {
     egui::Frame::NONE
-        .fill(p.accent.gamma_multiply(if p.dark { 0.18 } else { 0.11 }))
-        .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.45)))
+        .fill(opaque_tint(p, p.accent, if p.dark { 0.18 } else { 0.11 }))
+        .stroke(Stroke::new(1.0, opaque_tint(p, p.accent, 0.45)))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
@@ -772,6 +771,7 @@ fn show_tab_base(ui: &mut Ui, p: &Palette, f: &Frame<'_>, recipe: &mut EditRecip
                 egui::ComboBox::from_id_salt("adv-base-log-interp")
                     .selected_text(current_lbl)
                     .width(120.0)
+                    .popup_style(design::macos_menu_style(p))
                     .show_ui(ui, |ui| {
                         for (val, lbl) in [
                             (LogInterpretation::Automatic, "Automatic"),
@@ -2022,6 +2022,36 @@ pub(crate) fn show_5ch_curve_editor(
             });
             curve_modified = true;
         }
+    } else if resp.clicked()
+        && !resp.double_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let hit = pts
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| to_screen(**a).distance(pos).total_cmp(&to_screen(**b).distance(pos)))
+            .filter(|(_, pt)| to_screen(**pt).distance(pos) <= 12.0)
+            .map(|(i, _)| i);
+        if let Some(i) = hit {
+            selected_pt = Some(i);
+            ui.ctx().data_mut(|d| d.insert_temp(sel_key, i));
+        } else if plot.expand(4.0).contains(pos) && pts.len() < 16 {
+            let click_p = from_screen(pos);
+            if !pts.iter().any(|pt| (pt.x - click_p.x).abs() < 0.015) {
+                let existing_lut = bake_curve_lut(pts);
+                let lut_idx = ((click_p.x * 255.0).round() as usize).clamp(0, 255);
+                let spline_y = f64::from(existing_lut[lut_idx].clamp(0.0, 1.0));
+                let spline_screen_y = plot.bottom() - (spline_y as f32) * plot.height();
+                let y = if (pos.y - spline_screen_y).abs() <= 8.0 { spline_y } else { click_p.y };
+                let np = CurvePoint::new(click_p.x, y);
+                let insert_at = pts.partition_point(|pt| pt.x < np.x).clamp(1, pts.len() - 1);
+                pts.insert(insert_at, np);
+                selected_pt = Some(insert_at);
+                ui.ctx().data_mut(|d| d.insert_temp(sel_key, insert_at));
+                curve_modified = true;
+                curve_committed = true;
+            }
+        }
     }
 
     if resp.dragged()
@@ -2064,6 +2094,20 @@ pub(crate) fn show_5ch_curve_editor(
         }
         active_drag = None;
         ui.ctx().data_mut(|d| d.remove_temp::<usize>(drag_key));
+    }
+
+    // Cursor affordance on the Tone Curve canvas: Grabbing while dragging, Grab over points, Crosshair on canvas.
+    if active_drag.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if resp.hovered()
+        && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
+    {
+        let over_pt = pts.iter().any(|pt| to_screen(*pt).distance(pos) <= 12.0);
+        ui.ctx().set_cursor_icon(if over_pt {
+            CursorIcon::Grab
+        } else {
+            CursorIcon::Crosshair
+        });
     }
 
     // Paint canvas
@@ -2808,14 +2852,19 @@ pub fn color_balance_wheel(
             };
             paint_aa_value_arc(painter, center, arc_r, neg_deg, pos_deg, arc_w, col_lo, col_hi, aa);
 
-            // Zero centre tick (`r - 5.5` to `r + 5.5`, `white.opacity(0.4)`)
+            // Zero centre tick (`r - 5.5` to `r + 5.5`): crisp dark ink in Light mode, luminous tick in Dark mode.
             let tick_half = (arc_w * 0.5 + 2.8).min(6.0);
+            let zero_tick_color = if p.dark {
+                Color32::from_white_alpha(118)
+            } else {
+                p.secondary
+            };
             painter.line_segment(
                 [
                     polar_point(center, arc_r - tick_half, centre_deg),
                     polar_point(center, arc_r + tick_half, centre_deg),
                 ],
-                Stroke::new(1.0, Color32::from_white_alpha(104)),
+                Stroke::new(1.0, zero_tick_color),
             );
 
             // Draggable circular arc handle
@@ -3046,7 +3095,20 @@ fn show_hue_range_wheel(
         if active.is_some_and(|s| s.has_moved && s.zone != HueRangeZone::Ignored) {
             committed = true;
         }
+        active = None;
         ui.ctx().data_mut(|d| d.remove_temp::<HueRangeDragState>(drag_key));
+    }
+
+    let hovered_zone = if resp.hovered() {
+        ui.input(|i| i.pointer.hover_pos())
+            .map_or(HueRangeZone::Ignored, |pos| classify(pos, *hue, *width, *smoothness).0)
+    } else {
+        HueRangeZone::Ignored
+    };
+    if active.is_some_and(|s| s.zone != HueRangeZone::Ignored) {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if hovered_zone != HueRangeZone::Ignored {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
 
     if ui.is_rect_visible(rect) {
@@ -3538,13 +3600,13 @@ fn show_tab_color(
                     for (ri, rng) in editor.ranges.iter_mut().enumerate() {
                         let is_sel = ri == sel_idx;
                         let row_fill = if is_sel {
-                            p.accent.gamma_multiply(if p.dark { 0.18 } else { 0.11 })
+                            opaque_tint(p, p.accent, if p.dark { 0.18 } else { 0.11 })
                         } else {
                             p.surface_elevated
                         };
                         egui::Frame::NONE
                             .fill(row_fill)
-                            .stroke(Stroke::new(1.0, if is_sel { p.accent.gamma_multiply(0.45) } else { p.hairline }))
+                            .stroke(Stroke::new(1.0, if is_sel { opaque_tint(p, p.accent, 0.45) } else { p.hairline }))
                             .corner_radius(CornerRadius::same(5))
                             .inner_margin(Margin::symmetric(6, 3))
                             .show(ui, |ui| {
@@ -3794,13 +3856,13 @@ fn show_tab_color(
                     }
                     if ui.is_rect_visible(rect) {
                         let bg = if active {
-                            p.accent.gamma_multiply(if p.dark { 0.22 } else { 0.14 })
+                            opaque_tint(p, p.accent, if p.dark { 0.22 } else { 0.14 })
                         } else if resp.hovered() {
                             p.hover
                         } else {
                             p.surface_elevated
                         };
-                        let stroke = Stroke::new(1.0, if active { p.accent.gamma_multiply(0.55) } else { p.hairline });
+                        let stroke = Stroke::new(1.0, if active { opaque_tint(p, p.accent, 0.55) } else { p.hairline });
                         ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
                         ui.painter().rect_stroke(rect, CornerRadius::same(6), stroke, StrokeKind::Inside);
                         ui.painter().circle_filled(
@@ -4016,7 +4078,7 @@ fn show_darkroom_toning_swatches(
                         let stroke = if active {
                             Stroke::new(2.0, p.accent)
                         } else if sw_resp.hovered() {
-                            Stroke::new(1.2, p.accent.gamma_multiply(0.65))
+                            Stroke::new(1.2, opaque_tint(p, p.accent, 0.65))
                         } else {
                             Stroke::new(1.0, p.pill_stroke)
                         };
@@ -4343,8 +4405,8 @@ fn show_film_lut_notes_card(ui: &mut Ui, p: &Palette, title: &str, notes: &crate
         return;
     }
     egui::Frame::NONE
-        .fill(p.accent.gamma_multiply(if p.dark { 0.11 } else { 0.07 }))
-        .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.32)))
+        .fill(opaque_tint(p, p.accent, if p.dark { 0.11 } else { 0.07 }))
+        .stroke(Stroke::new(1.0, opaque_tint(p, p.accent, 0.32)))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
@@ -4436,7 +4498,7 @@ fn show_tab_looks(
                 .stroke(Stroke::new(
                     1.0,
                     if is_target_slot && existing_count > 1 {
-                        p.accent.gamma_multiply(0.55)
+                        opaque_tint(p, p.accent, 0.55)
                     } else {
                         p.hairline
                     },
@@ -4523,6 +4585,7 @@ fn show_tab_looks(
                             egui::ComboBox::from_id_salt(("adv-lut-domain", slot_idx))
                                 .selected_text(lut_domain_label(domain))
                                 .width(155.0)
+                                .popup_style(design::macos_menu_style(p))
                                 .show_ui(ui, |ui| {
                                     for d in ALL_LUT_DOMAINS {
                                         if ui.selectable_value(&mut domain, d, lut_domain_label(d)).changed()
@@ -4878,8 +4941,8 @@ fn show_tab_looks(
             });
         if let Some(ref_name) = active_ref {
             egui::Frame::NONE
-                .fill(p.accent.gamma_multiply(if p.dark { 0.14 } else { 0.09 }))
-                .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.38)))
+                .fill(opaque_tint(p, p.accent, if p.dark { 0.14 } else { 0.09 }))
+                .stroke(Stroke::new(1.0, opaque_tint(p, p.accent, 0.38)))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
@@ -5713,8 +5776,8 @@ pub(crate) fn show_easy_mode_6(
     if !adv_tools.is_empty() {
         ui.add_space(6.0);
         egui::Frame::NONE
-            .fill(p.accent.gamma_multiply(if p.dark { 0.14 } else { 0.09 }))
-            .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.38)))
+            .fill(opaque_tint(p, p.accent, if p.dark { 0.14 } else { 0.09 }))
+            .stroke(Stroke::new(1.0, opaque_tint(p, p.accent, 0.38)))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
@@ -6378,6 +6441,7 @@ pub fn show_multi_selection_inspector(ui: &mut Ui, st: &mut WindowUi, f: &Frame<
     let add_album_btn = widgets::toolbar_pill_button(ui, p, Some(Icon::Album), &f.tr.t("ctx-add-to-album"), false);
     Popup::menu(&add_album_btn)
         .id(ui.make_persistent_id("multi-add-album-popup"))
+        .style(design::macos_menu_style(p))
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_min_width(168.0);
@@ -6575,7 +6639,7 @@ fn outlined_partial_tag_chip(ui: &mut Ui, p: &Palette, label: &str) -> Response 
         if resp.hovered() {
             ui.painter().rect_filled(rect, r, p.hover);
         }
-        ui.painter().rect_stroke(rect, r, Stroke::new(1.0, p.accent.gamma_multiply(0.55)), StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, r, Stroke::new(1.0, opaque_tint(p, p.accent, 0.55)), StrokeKind::Inside);
         ui.painter().galley(
             Pos2::new(rect.left() + 7.0, rect.center().y - galley.size().y * 0.5),
             galley,
